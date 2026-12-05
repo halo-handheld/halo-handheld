@@ -5,6 +5,7 @@ pub mod audio;
 pub mod far_terrain;
 pub mod shared_pack;
 pub mod texture;
+pub mod hud_pack;
 pub mod ui_pack;
 
 use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};

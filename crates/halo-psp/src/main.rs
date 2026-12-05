@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
 mod hud;
+mod hud_assets;
 mod memory;
 mod models;
 mod audio;
@@ -770,11 +771,13 @@ unsafe fn psp_main_inner() {
         core::str::from_utf8(&audio_dir_buf[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10")
     };
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
+    let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
     let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
 
     let test_menu_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_menu.flag\0");
+    let show_debug_overlay = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_overlay.flag\0");
     let test_bsp_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0");
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0");
@@ -1600,7 +1603,33 @@ unsafe fn psp_main_inner() {
                 shield_int: world.player().shield as i32,
             }
         } else {
-            hud::draw_hud(world)
+            let nav_target = if !shared_ptr.is_null() {
+                let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
+                parse_shared_header(sh_bytes)
+                    .and_then(|sh_hdr| shared_scripts(sh_bytes, sh_hdr))
+                    .and_then(|(triggers, _cams, switches, _rules)| {
+                        switches
+                            .iter()
+                            .find(|sw| sw.from_bsp == streamer.active_bsp)
+                            .and_then(|sw| triggers.get(sw.trigger_index as usize))
+                            .map(|tv| [
+                                tv.pos[0] + (tv.extents[0] * 0.5) * tv.forward[0],
+                                tv.pos[1] + (tv.extents[0] * 0.5) * tv.forward[1],
+                                tv.pos[2] + 0.6,
+                            ])
+                    })
+            } else {
+                None
+            };
+            let hud_ctx = hud::HudViewContext {
+                cam_pos,
+                fwd,
+                right,
+                up: cam_up,
+                half_tan_y,
+                nav_target,
+            };
+            hud::draw_hud(world, &hud_ctx)
         };
         if menu.is_open() {
             menu_ui::draw_menu(
@@ -1625,7 +1654,7 @@ unsafe fn psp_main_inner() {
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
         #[cfg(feature = "profiler")]
-        if !menu.is_open() {
+        if !menu.is_open() && show_debug_overlay {
             use core::fmt::Write;
             let mut l1 = halo_prof::StackBuf::<64>::new();
             let _ = write!(

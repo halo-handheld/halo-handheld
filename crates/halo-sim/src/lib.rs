@@ -334,6 +334,8 @@ pub struct World {
     pub decal_cursor: usize,
     pub next_decal_id: u32,
     pub last_shot_hit: bool,
+    pub last_damage_dir: [f32; 2],
+    pub last_damage_ticks: u8,
     pub aim_assist_active: bool,
     pub ai: [AiState; MAX_BIPEDS],
     pub sounds: [SoundEvent; MAX_SOUND_EVENTS],
@@ -367,6 +369,8 @@ impl World {
             decal_cursor: 0,
             next_decal_id: 1,
             last_shot_hit: false,
+            last_damage_dir: [0.0, 0.0],
+            last_damage_ticks: 0,
             aim_assist_active: false,
             ai: [AiState::EMPTY; MAX_BIPEDS],
             sounds: [SoundEvent::EMPTY; MAX_SOUND_EVENTS],
@@ -499,6 +503,20 @@ impl World {
             let model_id = if (i % 2) == 0 { 3 } else { 4 }; // 3=Elite, 4=Grunt
             let _ = self.spawn_enemy(model_id, pos, core::f32::consts::PI, pb);
         }
+    }
+
+    /// Authentic Halo CE velocity-gated Motion Tracker visibility (OpenCE §6.6):
+    /// moving (not crouched) OR recently firing OR seated in a moving vehicle.
+    pub fn is_visible_on_radar(&self, bi: usize) -> bool {
+        if bi >= MAX_BIPEDS {
+            return false;
+        }
+        let b = &self.bipeds[bi];
+        if !b.active || b.health <= 0.0 {
+            return false;
+        }
+        let speed_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+        (!b.crouching && speed_sq > 0.08) || b.fire_cooldown > 0 || b.fire_anim_ticks > 0
     }
 
     pub fn player(&self) -> &Biped {
@@ -1176,6 +1194,13 @@ impl World {
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
                         self.bipeds[bi].apply_damage(dmg);
+                        if bi == self.player_index {
+                            let sx = self.bipeds[owner_idx].pos[0] - self.bipeds[bi].pos[0];
+                            let sy = self.bipeds[owner_idx].pos[1] - self.bipeds[bi].pos[1];
+                            let sl = sqrtf_approx(sx * sx + sy * sy).max(1e-4);
+                            self.last_damage_dir = [sx / sl, sy / sl];
+                            self.last_damage_ticks = 24;
+                        }
                         self.emit_damage_audio(bi, ps, ph);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
                         let hsid = if p.kind == ProjectileKind::PlasmaBolt {

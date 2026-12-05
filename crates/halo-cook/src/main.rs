@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, hud_pack::cook_hud_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -16,6 +16,7 @@ fn main() {
     let mut all_gameplay_bsps = false;
     let mut audio_only = false;
     let mut shared_only = false;
+    let mut hud_only = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -33,6 +34,7 @@ fn main() {
             "--all-bsps" => all_gameplay_bsps = true,
             "--audio-only" => audio_only = true,
             "--shared-only" => shared_only = true,
+            "--hud" => hud_only = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -64,6 +66,29 @@ fn main() {
     opts.view_config = pack_format::campaign::mission_by_code(&map.header.name)
         .map(|m| m.default_view)
         .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
+
+    // Phase 10B: Cook shared single-atlas Bungie visor HUD pack (`hud.hpak`) from any campaign `.map`
+    if hud_only {
+        if let Some(dir) = out_dir {
+            fs::create_dir_all(&dir).unwrap();
+            let (hud_bytes, hud_stats, _rgba) = cook_hud_pack(&map).unwrap_or_else(|e| {
+                eprintln!("HUD pack cook failed: {}", e);
+                process::exit(1);
+            });
+            let hud_path = Path::new(&dir).join("hud.hpak");
+            fs::write(&hud_path, &hud_bytes).unwrap();
+            println!(
+                "Cooked HUD pack -> {} ({:.1} KB) | sprites={} atlas={}x{} (used_rows={})",
+                hud_path.display(),
+                hud_stats.pack_bytes as f64 / 1024.0,
+                hud_stats.sprite_count,
+                hud_stats.atlas_width,
+                hud_stats.atlas_height,
+                hud_stats.atlas_used_rows,
+            );
+        }
+        return;
+    }
 
     // Phase 10A: Dedicated authentic UI pack cooking for `ui.map`
     if map.header.name.eq_ignore_ascii_case("ui") {
