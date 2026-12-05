@@ -307,7 +307,7 @@ impl MenuState {
             self.last_sfx = MenuSfx::Cursor;
         }
 
-        let confirm = (pressed & (btn::CROSS | btn::START)) != 0;
+        let confirm = (pressed & (btn::CROSS | btn::START | btn::R)) != 0;
         let back = (pressed & btn::CIRCLE) != 0;
         let left = (pressed & btn::LEFT) != 0;
         let right = (pressed & btn::RIGHT) != 0;
