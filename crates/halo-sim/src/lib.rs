@@ -4,6 +4,7 @@
 
 pub mod ai;
 pub mod audio;
+pub mod checkpoint;
 pub mod collision;
 pub mod controls;
 pub mod script;
@@ -119,6 +120,11 @@ pub struct Biped {
     pub model_id: u8,
     /// Animation cycle timer (radians) for idle/walk/fire blending (Steps 3.5-3.6).
     pub anim_phase: f32,
+    pub anim_clip: u8,
+    pub fire_anim_ticks: u8,
+    pub swap_anim_ticks: u8,
+    pub throw_anim_ticks: u8,
+    pub death_ticks: u16,
     /// Fixed waypoint patrol path (Step 3.7): walks between `patrol_a` and `patrol_b` when `has_patrol`.
     pub has_patrol: bool,
     pub patrol_to_b: bool,
@@ -157,6 +163,11 @@ impl Biped {
         flashlight: false,
         model_id: 3,
         anim_phase: 0.0,
+        anim_clip: 0,
+        fire_anim_ticks: 0,
+        swap_anim_ticks: 0,
+        throw_anim_ticks: 0,
+        death_ticks: 0,
         has_patrol: false,
         patrol_to_b: true,
         patrol_a: [0.0; 3],
@@ -309,6 +320,9 @@ pub struct World {
     pub tick_count: u32,
     pub sleeping_enabled: bool,
     pub psp_aim_assist_override: bool,
+    pub aim_assist_mode: controls::AimAssistMode,
+    pub look_sensitivity: f32,
+    pub invert_look_y: bool,
     pub controls: BindingTable,
     pub player_index: usize,
     pub bipeds: [Biped; MAX_BIPEDS],
@@ -338,6 +352,9 @@ impl World {
             tick_count: 0,
             sleeping_enabled: true,
             psp_aim_assist_override: true,
+            aim_assist_mode: controls::AimAssistMode::Psp,
+            look_sensitivity: 1.0,
+            invert_look_y: false,
             controls: BindingTable::stick_aims_preset(),
             player_index: 0,
             bipeds: [Biped::EMPTY; MAX_BIPEDS],
@@ -741,30 +758,40 @@ impl World {
             let player_team = b.team;
             let (sp, cp) = sim_sin_cos(b.pitch);
             let mut aim_dir = [cy * cp, sy * cp, sp];
-            let max_angle = if self.psp_aim_assist_override {
-                spec.psp_aim_assist_rad
-            } else {
-                spec.tag_aim_assist_rad
+            let max_angle = match self.aim_assist_mode {
+                controls::AimAssistMode::Off => 0.0,
+                controls::AimAssistMode::Original => spec.tag_aim_assist_rad,
+                controls::AimAssistMode::Psp => {
+                    if self.psp_aim_assist_override {
+                        spec.psp_aim_assist_rad
+                    } else {
+                        spec.tag_aim_assist_rad
+                    }
+                }
             };
-            // cos(angle) ~ 1 - angle^2 / 2
             let min_cos = 1.0 - 0.5 * max_angle * max_angle;
             let mut best_target: Option<(usize, [f32; 3], f32)> = None;
-            for (ti, tb) in self.bipeds.iter().enumerate() {
-                if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
-                    continue;
-                }
-                let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
-                let dx = tcenter[0] - eye[0];
-                let dy = tcenter[1] - eye[1];
-                let dz = tcenter[2] - eye[2];
-                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                if dist < 0.1 || dist > spec.range_wu {
-                    continue;
-                }
-                let dir = [dx / dist, dy / dist, dz / dist];
-                let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
-                    best_target = Some((ti, dir, d));
+            if max_angle > 0.0 {
+                for (ti, tb) in self.bipeds.iter().enumerate() {
+                    if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
+                        continue;
+                    }
+                    let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
+                    let dx = tcenter[0] - eye[0];
+                    let dy = tcenter[1] - eye[1];
+                    let dz = tcenter[2] - eye[2];
+                    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if dist < 0.1 || dist > spec.range_wu {
+                        continue;
+                    }
+                    let dir = [dx / dist, dy / dist, dz / dist];
+                    let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
+                    if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
+                        // Wall occlusion check: don't highlight or magnetize enemies behind walls!
+                        if !collision::raycast_blocked_world(eye, dir, dist - 0.25, col) {
+                            best_target = Some((ti, dir, d));
+                        }
+                    }
                 }
             }
             if let Some((_ti, target_dir, _)) = best_target {
@@ -806,6 +833,7 @@ impl World {
                 let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
                 self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
                 self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
+                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol { 10 } else { 6 };
                 let fsid = if wkind == WeaponKind::Pistol {
                     pack_format::SoundId::PistolFire
                 } else {
@@ -855,6 +883,7 @@ impl World {
             // Step 2.8: Frag Grenade throw (L tap)
             if cv.throw_grenade && self.bipeds[pi].grenades > 0 {
                 self.bipeds[pi].grenades -= 1;
+                self.bipeds[pi].throw_anim_ticks = 14;
                 let gpos = [eye[0] + aim_dir[0] * 0.35, eye[1] + aim_dir[1] * 0.35, eye[2] + aim_dir[2] * 0.35];
                 let gvel = [
                     aim_dir[0] * 7.5 + self.bipeds[pi].vel[0] * 0.3,
@@ -914,6 +943,47 @@ impl World {
             }
             if b.hit_flash_ticks > 0 {
                 b.hit_flash_ticks -= 1;
+            }
+            if b.fire_anim_ticks > 0 {
+                b.fire_anim_ticks -= 1;
+            }
+            if b.swap_anim_ticks > 0 {
+                b.swap_anim_ticks -= 1;
+            }
+            if b.throw_anim_ticks > 0 {
+                b.throw_anim_ticks -= 1;
+            }
+            if b.health <= 0.0 {
+                if b.anim_clip != pack_format::ANIM_CLIP_DIE {
+                    b.anim_clip = pack_format::ANIM_CLIP_DIE;
+                    b.anim_phase = 0.0;
+                }
+                b.death_ticks = b.death_ticks.saturating_add(1);
+                b.anim_phase += DT;
+            } else {
+                let spd_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                let desired_clip = if b.fire_anim_ticks > 0 {
+                    pack_format::ANIM_CLIP_FIRE
+                } else if spd_sq > 0.16 && b.on_ground {
+                    pack_format::ANIM_CLIP_WALK
+                } else {
+                    pack_format::ANIM_CLIP_IDLE
+                };
+                if desired_clip != b.anim_clip {
+                    b.anim_clip = desired_clip;
+                    if desired_clip == pack_format::ANIM_CLIP_FIRE {
+                        b.anim_phase = 0.0;
+                    }
+                }
+                let rate = if desired_clip == pack_format::ANIM_CLIP_WALK {
+                    (sqrtf_approx(spd_sq) * 0.55).clamp(0.65, 1.8)
+                } else {
+                    1.0
+                };
+                b.anim_phase += DT * rate;
+                if b.anim_phase > 1000.0 {
+                    b.anim_phase -= 1000.0;
+                }
             }
             // Shield recharge (respects per-archetype max_shield)
             if b.shield_delay_ticks > 0 {

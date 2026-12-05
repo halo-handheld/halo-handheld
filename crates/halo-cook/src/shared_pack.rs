@@ -6,6 +6,7 @@ use crate::map_shader_preset;
 use crate::texture::{cook_texture_clut4, cook_texture_clut8};
 use halo_tags::{
     ai::{fnv1a_32, ScenarioEncounters},
+    anim::extract_character_anims,
     model::{ExtractedModel, ModelTriangle},
     script::ScenarioScripts,
     HaloMap,
@@ -14,7 +15,7 @@ use pack_format::{
     quantize_pos, rgb_to_psp5650, ModelId, PackBoneNode, PackEncounter, PackEncountersHeader,
     PackFiringPos, PackModel, PackModelPart, PackModelTexture, PackSpawnPoint, PackSquad,
     PackBspSwitch, PackCameraPoint, PackScriptEntry, PackScriptsHeader, PackTriggerVolume,
-    PackVertex, SharedPackHeader, SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC,
+    PackAnimClip, PackBonePose, PackSkinnedVertex, PackVertex, SharedPackHeader, PART_FLAG_SKINNED, SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC,
     SHARED_VERSION,
 };
 use std::collections::BTreeMap;
@@ -248,6 +249,18 @@ pub fn cook_shared_pack(
             m.triangles.clone()
         };
 
+        // Extract real Bungie Halo CE `antr` skeletal animation clips for characters
+        let antr_path = match *id {
+            ModelId::Elite => Some(r"characters\elite\elite"),
+            ModelId::Grunt => Some(r"characters\grunt\grunt"),
+            ModelId::Marine => Some(r"characters\marine\marine"),
+            _ => None,
+        };
+        let anim_clips = antr_path
+            .map(|ap| extract_character_anims(map, ap, m.nodes.len()))
+            .unwrap_or_default();
+        let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
+
         // Group triangles by shader, then split each shader group by <= 8 bones (Step 3.3!)
         let mut by_shader: BTreeMap<usize, Vec<&ModelTriangle>> = BTreeMap::new();
         for t in &filtered_tris {
@@ -294,15 +307,39 @@ pub fn cook_shared_pack(
                         let q = quantize_pos(v.pos, center, scale);
                         let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
                         let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
-                        let pv = PackVertex {
-                            u,
-                            v: vv,
-                            color565: col565,
-                            x: q[0],
-                            y: q[1],
-                            z: q[2],
-                        };
-                        buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                        if is_skinned {
+                            let mut weights = [0u8; 8];
+                            let l0 = bones_vec.iter().position(|&b| b == v.node0).unwrap_or(0).min(7);
+                            let l1 = bones_vec.iter().position(|&b| b == v.node1).unwrap_or(l0).min(7);
+                            let w0 = ((v.weight0.clamp(0.0, 1.0) * 128.0).round() as u8).min(128);
+                            let w1 = 128u8.saturating_sub(w0);
+                            if l0 == l1 {
+                                weights[l0] = 128;
+                            } else {
+                                weights[l0] = w0;
+                                weights[l1] = w1;
+                            }
+                            let sv = PackSkinnedVertex {
+                                weights,
+                                u,
+                                v: vv,
+                                color: col565,
+                                x: q[0],
+                                y: q[1],
+                                z: q[2],
+                            };
+                            buf.extend_from_slice(bytemuck::bytes_of(&sv));
+                        } else {
+                            let pv = PackVertex {
+                                u,
+                                v: vv,
+                                color565: col565,
+                                x: q[0],
+                                y: q[1],
+                                z: q[2],
+                            };
+                            buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                        }
                     }
                 }
                 let mut bones_arr = [0u8; 8];
@@ -316,7 +353,8 @@ pub fn cook_shared_pack(
                     bones: bones_arr,
                     vertices_offset: v_off,
                     vertex_count: (part_tris.len() * 3) as u32,
-                    _pad: [0; 3],
+                    flags: if is_skinned { PART_FLAG_SKINNED } else { 0 },
+                    _pad: [0; 2],
                 });
             }
         }
@@ -324,6 +362,35 @@ pub fn cook_shared_pack(
         align16(&mut buf);
         let parts_offset = buf.len() as u32;
         buf.extend_from_slice(bytemuck::cast_slice(&parts));
+
+        // Emit cooked `antr` skeletal animation clips (`PackAnimClip` + `PackBonePose`)
+        let mut pack_clips = Vec::with_capacity(anim_clips.len());
+        for cl in &anim_clips {
+            align16(&mut buf);
+            let poses_offset = buf.len() as u32;
+            for bp in &cl.poses {
+                let pb = PackBonePose { rot: bp.rot, pos: bp.pos };
+                buf.extend_from_slice(bytemuck::bytes_of(&pb));
+            }
+            pack_clips.push(PackAnimClip {
+                clip_kind: cl.clip_kind,
+                frame_count: cl.frame_count as u8,
+                node_count: cl.node_count as u8,
+                fps: cl.fps,
+                looping: if cl.looping { 1 } else { 0 },
+                _pad: [0; 3],
+                poses_offset,
+                _pad2: 0,
+            });
+        }
+        let anims_offset = if pack_clips.is_empty() {
+            0
+        } else {
+            align16(&mut buf);
+            let off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&pack_clips));
+            off
+        };
 
         pack_models[mi] = PackModel {
             model_id: *id as u32,
@@ -335,7 +402,8 @@ pub fn cook_shared_pack(
             center,
             scale,
             uv_scale: m.uv_scale,
-            _pad: [0; 2],
+            anim_count: pack_clips.len() as u32,
+            anims_offset,
         };
         model_summary.push((m.path.clone(), parts.len(), filtered_tris.len()));
     }

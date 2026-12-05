@@ -11,6 +11,8 @@ mod hud;
 mod memory;
 mod models;
 mod audio;
+mod font;
+mod menu_ui;
 mod stream;
 #[cfg(feature = "profiler")]
 mod overlay;
@@ -18,7 +20,11 @@ mod overlay;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
+use halo_menu::{MenuAction, MenuScreen, MenuState};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample, Psp3000MemoryReport};
+use halo_sim::checkpoint::{load_checkpoint, save_checkpoint, CHECKPOINT_MAX_BYTES};
+use halo_sim::controls::{ControlsConfig, CONTROLS_BIN_SIZE};
+use pack_format::campaign::{mission_by_id, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT};
 use halo_sim::{collision::{raycast_world, CollisionWorld}, sim_sin_cos, WeaponKind, World};
 use memory::BootMemory;
 use halo_sim::ai::AiViewParams;
@@ -323,6 +329,183 @@ unsafe fn upload_bsp_textures(
     used
 }
 
+
+/// Build null-terminated `ms0:/PSP/GAME/HALO/packs/<code>/<file>\0` into a stack buffer (zero alloc!).
+fn build_mission_path<'a>(code: &str, file: &str, out: &'a mut [u8; 96]) -> &'a [u8] {
+    let mut wi = 0usize;
+    for part in ["ms0:/PSP/GAME/HALO/packs/", code, "/", file] {
+        for &b in part.as_bytes() {
+            if wi + 1 < out.len() {
+                out[wi] = b;
+                wi += 1;
+            }
+        }
+    }
+    out[wi] = 0;
+    &out[..=wi]
+}
+
+fn file_exists_z(path_z: &[u8]) -> bool {
+    unsafe {
+        let fd = sys::sceIoOpen(path_z.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 >= 0 {
+            sys::sceIoClose(fd);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Auto-discover all installed Halo CE campaign missions on `ms0:` (extensible for all 10 maps `a10`..`d40`!).
+fn discover_installed_missions() -> u16 {
+    let mut mask = 0u16;
+    let mut pbuf = [0u8; 96];
+    for i in 0..CAMPAIGN_MISSION_COUNT {
+        let pz = build_mission_path(CAMPAIGN_MISSIONS[i].code, "bsp0.hpak", &mut pbuf);
+        if file_exists_z(pz) {
+            mask |= 1u16 << i;
+        }
+    }
+    if mask == 0 {
+        mask = 1;
+    }
+    mask
+}
+
+fn load_controls_bin() -> ControlsConfig {
+    let mut raw = [0u8; CONTROLS_BIN_SIZE];
+    unsafe {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/controls.bin\0".as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        if fd.0 >= 0 {
+            let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
+            sys::sceIoClose(fd);
+            if n as usize == raw.len() {
+                let (cfg, _ok) = ControlsConfig::from_bytes_or_default(&raw);
+                return cfg;
+            }
+        }
+    }
+    ControlsConfig::default_config()
+}
+
+fn save_controls_bin(cfg: &ControlsConfig) {
+    let mut raw = [0u8; CONTROLS_BIN_SIZE];
+    cfg.to_bytes(&mut raw);
+    unsafe {
+        let fd = sys::sceIoOpen(
+            b"ms0:/PSP/GAME/HALO/controls.bin\0".as_ptr(),
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+            0o777,
+        );
+        if fd.0 >= 0 {
+            sys::sceIoWrite(fd, raw.as_ptr() as *const c_void, raw.len());
+            sys::sceIoClose(fd);
+        }
+    }
+}
+
+fn apply_controls_to_world(world: &mut World, cfg: &ControlsConfig) {
+    world.controls = cfg.table;
+    world.aim_assist_mode = cfg.aim_assist;
+    world.look_sensitivity = cfg.look_scale();
+    world.invert_look_y = cfg.invert_y;
+}
+
+fn write_checkpoint_bin(world: &World, map_id: u8, active_bsp: u16, scratch: &mut [u8]) -> bool {
+    let Some(n) = save_checkpoint(world, map_id, active_bsp, scratch) else {
+        return false;
+    };
+    unsafe {
+        let fd = sys::sceIoOpen(
+            b"ms0:/PSP/GAME/HALO/checkpoint.bin\0".as_ptr(),
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+            0o777,
+        );
+        if fd.0 < 0 {
+            return false;
+        }
+        let mut off = 0usize;
+        while off < n {
+            let w = sys::sceIoWrite(fd, scratch.as_ptr().add(off) as *const c_void, n - off);
+            if w <= 0 {
+                break;
+            }
+            off += w as usize;
+        }
+        sys::sceIoClose(fd);
+        off == n
+    }
+}
+
+fn read_checkpoint_bin(scratch: &mut [u8]) -> Option<usize> {
+    unsafe {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0".as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        if fd.0 < 0 {
+            return None;
+        }
+        let mut off = 0usize;
+        while off < scratch.len() {
+            let r = sys::sceIoRead(fd, scratch.as_mut_ptr().add(off) as *mut c_void, (scratch.len() - off) as u32);
+            if r <= 0 {
+                break;
+            }
+            off += r as usize;
+        }
+        sys::sceIoClose(fd);
+        if off >= CHECKPOINT_MAX_BYTES { Some(off) } else { None }
+    }
+}
+
+fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai_stress_mode: bool) -> usize {
+    let mut loaded_encounters = 0usize;
+    let m = mission_by_id(mission_id);
+    if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
+        if let Some((encs, squads, spawns, fps)) = shared_encounters(sh_bytes, sh_hdr) {
+            loaded_encounters = encs.len();
+            if ai_stress_mode {
+                let _ = world.spawn_a10_large_fight();
+            } else if !m.is_outdoor {
+                for enc in encs {
+                    if enc.bsp_index == 0
+                        && (enc.name_hash == 0x2084_6812 || enc.name_hash == 0x5639_e700)
+                    {
+                        let _ = world.spawn_encounter(enc, squads, spawns, fps);
+                    }
+                }
+                if world.bipeds.iter().filter(|b| b.active).count() <= 1 {
+                    for enc in encs.iter().filter(|e| e.bsp_index == 0 && e.total_actors > 0).take(2) {
+                        let _ = world.spawn_encounter(enc, squads, spawns, fps);
+                    }
+                }
+                let cov_cnt = world.bipeds.iter().filter(|b| b.active && b.team == 1).count();
+                if cov_cnt == 0 {
+                    let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, 0.8, 0.0], core::f32::consts::PI, 0, 0);
+                    let _ = world.spawn_ai_actor(3, 1, 3, [-47.2, 2.2, 0.0], core::f32::consts::PI, 0, 0);
+                    let _ = world.spawn_ai_actor(3, 1, 3, [-47.2, -0.8, 0.0], core::f32::consts::PI, 0, 0);
+                }
+            } else {
+                for enc in encs {
+                    if enc.bsp_index == 0 && enc.total_actors > 0 && enc.total_actors <= 12 {
+                        let _ = world.spawn_encounter(enc, squads, spawns, fps);
+                        if world.bipeds.iter().filter(|b| b.active).count() >= 10 {
+                            break;
+                        }
+                    }
+                }
+                if m.has_vehicles {
+                    world.spawn_a30_vehicles();
+                    let _ = world.spawn_ai_actor(0, 0, 0, [33.5, -96.5, 58.6], 1.55, 0, 0);
+                }
+            }
+        }
+    }
+    if !m.is_outdoor && world.bipeds.iter().filter(|b| b.active).count() <= 1 {
+        let _ = world.spawn_a10_large_fight();
+    }
+    loaded_encounters
+}
+
 fn psp_main() {
     unsafe { psp_main_inner() }
 }
@@ -330,6 +513,7 @@ fn psp_main() {
 unsafe fn psp_main_inner() {
     psp::enable_home_button();
     unsafe { let _ = sys::scePowerSetClockFrequency(333, 333, 166); }
+    font::init_font();
 
     let mut boot_mem = match BootMemory::reserve() {
         Some(m) => m,
@@ -376,7 +560,7 @@ unsafe fn psp_main_inner() {
             .alloc(bytes)
             .map(|p| p as *mut FrameSample)
             .unwrap_or(ptr::null_mut());
-        overlay::Profiler::init(ptr)
+        overlay::Profiler::new(ptr)
     };
 
     // Active 2-level scope: boot `a30` (Halo) if `map_a30.flag` exists, else `a10` (Pillar of Autumn).
@@ -407,7 +591,7 @@ unsafe fn psp_main_inner() {
         .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
     };
 
-    let (pack_len, map_tag) = match pack_loaded {
+    let (pack_len, mut map_tag) = match pack_loaded {
         Some((n, 0)) => (Some(n), "A10"),
         Some((n, 1)) => (Some(n), "A30"),
         Some((n, _)) => (Some(n), "B30"),
@@ -436,9 +620,11 @@ unsafe fn psp_main_inner() {
     let world: &mut World = &mut *world_ptr;
 
     // Step 3.1 & 4.1: Load mission shared.hpak (models + cooked encounters/squads/firing positions)
+    let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(2 * 1024 * 1024) {
+        shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, 2 * 1024 * 1024);
         let sh_paths: &[&[u8]] = if map_tag == "A30" {
             &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
@@ -556,13 +742,47 @@ unsafe fn psp_main_inner() {
         let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/voice_stress.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
     };
-    let audio_map_dir = if map_tag == "A30" {
-        "ms0:/PSP/GAME/HALO/packs/a30"
-    } else {
-        "ms0:/PSP/GAME/HALO/packs/a10"
+    let mut active_mission_id: u8 = if map_tag == "A30" { 1 } else { 0 };
+    world.script_vm.mission_id = active_mission_id;
+    let mut controls_cfg = load_controls_bin();
+    apply_controls_to_world(world, &controls_cfg);
+
+    let audio_bank_cap = 1024 * 1024;
+    let audio_bank_ptr = boot_mem
+        .mission_arena
+        .alloc_aligned(audio_bank_cap, 16)
+        .unwrap_or(ptr::null_mut());
+    let chk_buf_ptr = boot_mem
+        .mission_arena
+        .alloc_aligned(CHECKPOINT_MAX_BYTES, 16)
+        .unwrap_or(ptr::null_mut());
+
+    let mut audio_dir_buf = [0u8; 64];
+    let audio_map_dir = {
+        let m = mission_by_id(active_mission_id);
+        let mut wi = 0usize;
+        for part in ["ms0:/PSP/GAME/HALO/packs/", m.code] {
+            for &b in part.as_bytes() {
+                if wi < audio_dir_buf.len() { audio_dir_buf[wi] = b; wi += 1; }
+            }
+        }
+        core::str::from_utf8(&audio_dir_buf[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10")
     };
-    let audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
+    let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
+
+    let test_menu_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_menu.flag\0");
+    let test_bsp_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0");
+    let installed_mask = discover_installed_missions();
+    let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0");
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || prefer_a30;
+    let start_screen = if test_menu_flag || !automated_run {
+        MenuScreen::MainMenu
+    } else {
+        MenuScreen::None
+    };
+    let mut menu = MenuState::new(start_screen, installed_mask, has_chk);
+    menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
     {
         let sfd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
@@ -584,7 +804,7 @@ unsafe fn psp_main_inner() {
 
     // VRAM allocation: shared model textures stay permanently resident (260 KB),
     // followed by a fixed 768 KB reusable BSP texture slab (0 VRAM leak across BSP switches!).
-    let shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, 440 * 1024);
+    let mut shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, 440 * 1024);
     let bsp_vram_slab = vram.alloc_texture_pixels(512, 1536, TexturePixelFormat::PsmT8); // 768 KB
     let bsp_vram_ptr = bsp_vram_slab.as_mut_ptr_direct_to_vram();
     let bsp_vram_cap = bsp_vram_slab.len() as usize;
@@ -655,9 +875,55 @@ unsafe fn psp_main_inner() {
 
 
 
-        // Phase 5: Timed HaloScript VM, trigger volumes, cutscene skip, and BSP prefetch/switch (`cpu_script_ms <= 3 ms`)
+        // Phase 9: Update halo-menu (Main Menu, Mission Select, Pause, Controls & Settings)
+        let menu_act = menu.update(pad_tick.buttons, &mut controls_cfg, world.script_vm.cutscene.active);
+        let mut pending_mission_load: Option<(u8, u16, bool)> = None;
+        match menu_act {
+            MenuAction::ExitGame => {
+                sys::sceKernelExitGame();
+                break;
+            }
+            MenuAction::SaveControls => {
+                save_controls_bin(&controls_cfg);
+                apply_controls_to_world(world, &controls_cfg);
+            }
+            MenuAction::SaveCheckpoint => {
+                if !chk_buf_ptr.is_null() {
+                    let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                    if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
+                        menu.has_checkpoint = true;
+                        world.script_vm.trigger_game_save();
+                        world.script_vm.pending_checkpoint = false;
+                    }
+                }
+            }
+            MenuAction::LoadCheckpoint => {
+                if !chk_buf_ptr.is_null() {
+                    let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                    if let Some(n) = read_checkpoint_bin(cbuf) {
+                        let mut tmp_map = active_mission_id;
+                        let mut tmp_bsp = streamer.active_bsp;
+                        if n >= 10 && &cbuf[0..4] == b"HCHK" {
+                            tmp_map = cbuf[6];
+                            tmp_bsp = u16::from_le_bytes([cbuf[8], cbuf[9]]);
+                        }
+                        pending_mission_load = Some((tmp_map, tmp_bsp, true));
+                    }
+                }
+            }
+            MenuAction::StartMission(mid) => {
+                pending_mission_load = Some((mid, 0, false));
+            }
+            _ => {}
+        }
+
+        // Phase 5 & 9: Timed HaloScript VM, trigger volumes, cutscene skip, and BSP prefetch/switch
         let t_script_start = sys::sceKernelGetSystemTimeLow();
-        let start_pressed = (pad_tick.buttons & 0x0008) != 0; // PSP Start button skips cutscenes
+        let start_pressed = matches!(menu_act, MenuAction::SkipCutscene);
+        let mut bsp_switched_this_frame = false;
+        let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if menu.is_open() && pending_mission_load.is_none() {
+            (0.0f32, 0.0f32, 0.0f32, halo_sim::ai::AiStepStats::default())
+        } else {
         let mut script_res = halo_sim::script::ScriptStepResult::default();
         if !shared_ptr.is_null() {
             let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
@@ -683,7 +949,6 @@ unsafe fn psp_main_inner() {
         if let Some(pf_bsp) = script_res.prefetch_bsp {
             streamer.request_prefetch(pf_bsp);
         }
-        let mut bsp_switched_this_frame = false;
         if let Some(target_bsp) = script_res.switch_to_bsp {
             if let Some(_new_len) = streamer.try_switch(target_bsp, true) {
                 world.script_vm.complete_bsp_switch(target_bsp);
@@ -758,6 +1023,118 @@ unsafe fn psp_main_inner() {
                 voice_stress,
             );
         }
+        if script_res.trigger_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
+            let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+            if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
+                menu.has_checkpoint = true;
+            }
+        }
+        if script_res.advance_next_mission && !automated_run {
+            let m = mission_by_id(active_mission_id);
+            if let Some(nid) = m.next_mission_id {
+                if (installed_mask & (1u16 << nid)) != 0 {
+                    pending_mission_load = Some((nid, 0, false));
+                } else {
+                    menu.screen = MenuScreen::MainMenu;
+                    menu.cursor = 0;
+                }
+            } else {
+                menu.screen = MenuScreen::MainMenu;
+                menu.cursor = 0;
+            }
+        }
+        (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats)
+        };
+
+        // Extensible Zero-Leak Live Mission / Checkpoint Loader (works for ALL 10 missions in CAMPAIGN_MISSIONS!)
+        if let Some((target_mid, target_bsp, restore_chk)) = pending_mission_load {
+            let m = mission_by_id(target_mid);
+            let mut bsp_file = [0u8; 16];
+            let bsp_name = {
+                let mut sb = halo_prof::StackBuf::<16>::new();
+                use core::fmt::Write;
+                let _ = write!(sb, "bsp{}.hpak", target_bsp);
+                let b = sb.as_bytes();
+                bsp_file[..b.len()].copy_from_slice(b);
+                core::str::from_utf8(&bsp_file[..b.len()]).unwrap_or("bsp0.hpak")
+            };
+            let mut pbuf = [0u8; 96];
+            let bsp_z = build_mission_path(m.code, bsp_name, &mut pbuf);
+            if let Some((n_bsp, _)) = try_load_file(&[bsp_z], boot_mem.section_slot_a.as_mut_slice()) {
+                active_mission_id = m.id;
+                menu.active_mission_id = m.id;
+                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", _ => "MAP" };
+                streamer.reset_for_mission(m.code, n_bsp, target_bsp);
+                tile_is_far = [false; 256];
+
+                let new_bytes = streamer.active_bytes();
+                let mut sp = [0.0f32, 0.0, 1.0];
+                let mut sf = 0.0f32;
+                base_view_cfg = m.default_view;
+                if let Some(nh) = parse_header(new_bytes) {
+                    if let Some((ch, _, ctris)) = pack_collision(new_bytes, nh) {
+                        sp = ch.spawn_pos;
+                        sf = ch.spawn_facing;
+                        base_view_cfg = ch.view_config;
+                        col_tri_count = ctris.len();
+                    }
+                    if let Some((ph, _, _)) = pack_pathfinding(new_bytes, nh) {
+                        loaded_nav_nodes = ph.node_count as usize;
+                    }
+                }
+                bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
+
+                if !shared_buf_ptr.is_null() {
+                    let sh_z = build_mission_path(m.code, "shared.hpak", &mut pbuf);
+                    let sh_slice = core::slice::from_raw_parts_mut(shared_buf_ptr, 2 * 1024 * 1024);
+                    if let Some((n_sh, _)) = try_load_file(&[sh_z], sh_slice) {
+                        shared_ptr = shared_buf_ptr as *const u8;
+                        shared_len = n_sh;
+                        shared_assets.reload(shared_ptr, shared_len);
+                    }
+                }
+                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+
+                if !audio_bank_ptr.is_null() {
+                    let mut abuf_dir = [0u8; 64];
+                    let mut wi = 0usize;
+                    for part in ["ms0:/PSP/GAME/HALO/packs/", m.code] {
+                        for &b in part.as_bytes() {
+                            if wi < abuf_dir.len() { abuf_dir[wi] = b; wi += 1; }
+                        }
+                    }
+                    let adir = core::str::from_utf8(&abuf_dir[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10");
+                    let abuf = core::slice::from_raw_parts_mut(audio_bank_ptr, audio_bank_cap);
+                    audio_info = audio::reload_mission_audio(abuf, adir);
+                }
+
+                if restore_chk && !chk_buf_ptr.is_null() {
+                    let cbuf = core::slice::from_raw_parts(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                    let _ = load_checkpoint(world, cbuf);
+                    apply_controls_to_world(world, &controls_cfg);
+                } else {
+                    *world = World::new(sp, sf);
+                    world.script_vm.mission_id = active_mission_id;
+                    world.script_vm.current_bsp = target_bsp;
+                    apply_controls_to_world(world, &controls_cfg);
+                    if !shared_ptr.is_null() {
+                        let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
+                        loaded_encounters = spawn_mission_entities(world, active_mission_id, sh_bytes, false);
+                    }
+                }
+                last_vcount = sys::sceDisplayGetVcount();
+                next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
+            }
+        }
+        let active_pack = streamer.active_bytes();
+        let col_world = if !active_pack.is_empty() {
+            parse_header(active_pack)
+                .and_then(|h| pack_collision(active_pack, h))
+                .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
+                .unwrap_or(CollisionWorld::EMPTY)
+        } else {
+            CollisionWorld::EMPTY
+        };
         let _ = t_sim_start;
 
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
@@ -1196,7 +1573,25 @@ unsafe fn psp_main_inner() {
         }
 
         // --- 4. Step 2.10: Minimal GE Sprite HUD + Debug Sync Check ---
-        let hud_drawn = hud::draw_hud(world);
+        let hud_drawn = if menu.is_open() {
+            hud::HudDrawnState {
+                mag_ammo: world.player().weapons[world.player().active_weapon as usize].mag_ammo,
+                reserve_ammo: world.player().weapons[world.player().active_weapon as usize].reserve_ammo,
+                grenades: world.player().grenades,
+                health_int: world.player().health as i32,
+                shield_int: world.player().shield as i32,
+            }
+        } else {
+            hud::draw_hud(world)
+        };
+        if menu.is_open() {
+            menu_ui::draw_menu(
+                &menu,
+                &controls_cfg,
+                world.script_vm.mission_ticks,
+                world.script_vm.current_objective_text(),
+            );
+        }
         let sim_w = player.weapons[player.active_weapon as usize];
         if hud_drawn.mag_ammo != sim_w.mag_ammo
             || hud_drawn.reserve_ammo != sim_w.reserve_ammo
@@ -1212,7 +1607,7 @@ unsafe fn psp_main_inner() {
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
         #[cfg(feature = "profiler")]
-        {
+        if !menu.is_open() {
             use core::fmt::Write;
             let mut l1 = halo_prof::StackBuf::<64>::new();
             let _ = write!(
@@ -1428,6 +1823,8 @@ unsafe fn psp_main_inner() {
             {
                 let out_path: &[u8] = if voice_stress {
                     b"ms0:/PSP/GAME/HALO/perf/voice_stress.csv\0"
+                } else if test_menu_flag {
+                    b"ms0:/PSP/GAME/HALO/perf/menu.csv\0"
                 } else {
                     b"ms0:/PSP/GAME/HALO/perf/a10_route.csv\0"
                 };

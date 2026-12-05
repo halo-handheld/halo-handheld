@@ -383,6 +383,97 @@ pub fn init_mission_audio(
     }
 }
 
+
+/// Reload a new mission's `sounds.hbnk` into a fixed pre-allocated buffer (zero RAM drift on mission switch!).
+pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo {
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        a.cmd_count = 0;
+        for i in 0..MAX_VOICES {
+            a.allocator.release(i);
+            push_cmd_locked(VoiceCmd { slot: i as u8, stop: true, ..VoiceCmd::EMPTY });
+        }
+        for s in 0..2 {
+            a.streams[s].active = false;
+            a.streams[s].eof = true;
+            a.streams[s].pending_open = false;
+            a.streams[s].ring.reset();
+        }
+        a.bank_ptr = core::ptr::null();
+        a.bank_len = 0;
+        a.entry_present = [false; SoundId::COUNT];
+    }
+    spin_unlock();
+    unsafe { let _ = sys::sceKernelDelayThread(40_000); }
+
+    let mut bank_path = [0u8; 96];
+    let mut plen = 0usize;
+    for &b in map_dir.as_bytes() {
+        if plen + 16 < bank_path.len() {
+            bank_path[plen] = b;
+            plen += 1;
+        }
+    }
+    let suffix = b"/sounds.hbnk\0";
+    bank_path[plen..plen + suffix.len()].copy_from_slice(suffix);
+
+    let mut loaded_entries = 0u16;
+    let mut bank_kb = 0u32;
+
+    unsafe {
+        let fd = sys::sceIoOpen(bank_path.as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        if fd.0 >= 0 {
+            let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
+            sys::sceIoLseek(fd, 0, IoWhence::Set);
+            if fsize > 0 && (fsize as usize) <= bank_buf.len() {
+                let sz = fsize as usize;
+                let mut read_off = 0usize;
+                while read_off < sz {
+                    let chunk = (sz - read_off).min(65536);
+                    let n = sys::sceIoRead(
+                        fd,
+                        bank_buf.as_mut_ptr().add(read_off) as *mut c_void,
+                        chunk as u32,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    read_off += n as usize;
+                }
+                if read_off == sz {
+                    if let Some((_hdr, entries)) = parse_sound_bank(&bank_buf[..sz]) {
+                        spin_lock();
+                        let a = &mut *AUDIO.get();
+                        a.map_prefix[..plen].copy_from_slice(&bank_path[..plen]);
+                        a.map_prefix_len = plen;
+                        a.bank_ptr = bank_buf.as_ptr();
+                        a.bank_len = sz;
+                        for e in entries {
+                            let idx = e.sound_id as usize;
+                            if idx < SoundId::COUNT {
+                                a.entries[idx] = *e;
+                                a.entry_present[idx] = true;
+                                loaded_entries += 1;
+                            }
+                        }
+                        spin_unlock();
+                        bank_kb = ((sz + 1023) / 1024) as u32;
+                    }
+                }
+            }
+            sys::sceIoClose(fd);
+        }
+    }
+
+    AudioInitInfo {
+        bank_kb,
+        stream_buf_kb: ((STREAM_RING_BUF_BYTES * 2) / 1024) as u32,
+        loaded_entries,
+        thread_ok: AUDIO_RUNNING.load(Ordering::Acquire),
+    }
+}
+
 fn stream_suffix_for(id: SoundId) -> &'static [u8] {
     match id {
         SoundId::MusicLoop => b"/music.hstr\0",

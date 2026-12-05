@@ -1,5 +1,6 @@
 //! Xbox Halo CE (version 5) `.map` file reader and `sbsp` level section extractor (Steps 1.1–1.2).
 pub mod ai;
+pub mod anim;
 pub mod audio;
 pub mod bitmap;
 pub mod model;

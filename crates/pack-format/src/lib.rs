@@ -2,6 +2,7 @@
 #![no_std]
 
 pub mod adpcm;
+pub mod campaign;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -608,7 +609,8 @@ pub struct PackModel {
     pub center: [f32; 3],
     pub scale: [f32; 3],
     pub uv_scale: [f32; 2],
-    pub _pad: [u32; 2],
+    pub anim_count: u32,
+    pub anims_offset: u32,
 }
 
 /// One draw part of a cooked model (Step 3.3: at most 8 bones per part! 32 bytes).
@@ -621,7 +623,8 @@ pub struct PackModelPart {
     pub bones: [u8; 8],
     pub vertices_offset: u32,
     pub vertex_count: u32,
-    pub _pad: [u32; 3],
+    pub flags: u32,
+    pub _pad: [u32; 2],
 }
 
 /// Rest-pose skeleton bone node (32 bytes, 16-byte aligned).
@@ -632,6 +635,100 @@ pub struct PackBoneNode {
     pub _pad: u16,
     pub pos: [f32; 3],
     pub rot: [f32; 4], // xyzw quaternion
+}
+
+
+pub const PART_FLAG_SKINNED: u32 = 1 << 0;
+
+pub const ANIM_CLIP_IDLE: u8 = 0;
+pub const ANIM_CLIP_WALK: u8 = 1;
+pub const ANIM_CLIP_FIRE: u8 = 2;
+pub const ANIM_CLIP_DIE: u8 = 3;
+
+/// PSP GE hardware 8-bone skinned vertex (`WEIGHT_8BIT | WEIGHTS8 | TEXTURE_16BIT | COLOR_5650 | VERTEX_16BIT`, 20 bytes).
+/// Weights are unsigned `0..=128` where `128 == 1.0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackSkinnedVertex {
+    pub weights: [u8; 8],
+    pub u: i16,
+    pub v: i16,
+    pub color: u16,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
+
+/// Cooked Halo CE `antr` skeletal animation clip header (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackAnimClip {
+    pub clip_kind: u8,
+    pub frame_count: u8,
+    pub node_count: u8,
+    pub fps: u8,
+    pub looping: u8,
+    pub _pad: [u8; 3],
+    pub poses_offset: u32,
+    pub _pad2: u32,
+}
+
+/// One bone local pose in a cooked `antr` keyframe (20 bytes).
+/// Quaternion is Bungie Halo CE conjugate convention (`xyzw / 32767.0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackBonePose {
+    pub rot: [i16; 4],
+    pub pos: [f32; 3],
+}
+
+pub fn model_part_skinned_vertices<'a>(bytes: &'a [u8], part: &PackModelPart) -> Option<&'a [PackSkinnedVertex]> {
+    if (part.flags & PART_FLAG_SKINNED) == 0 {
+        return None;
+    }
+    let start = part.vertices_offset as usize;
+    let len = (part.vertex_count as usize).checked_mul(core::mem::size_of::<PackSkinnedVertex>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn model_nodes<'a>(bytes: &'a [u8], model: &PackModel) -> Option<&'a [PackBoneNode]> {
+    if model.node_count == 0 || model.nodes_offset == 0 {
+        return None;
+    }
+    let start = model.nodes_offset as usize;
+    let len = (model.node_count as usize).checked_mul(core::mem::size_of::<PackBoneNode>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn model_anims<'a>(bytes: &'a [u8], model: &PackModel) -> Option<&'a [PackAnimClip]> {
+    if model.anim_count == 0 || model.anims_offset == 0 {
+        return None;
+    }
+    let start = model.anims_offset as usize;
+    let len = (model.anim_count as usize).checked_mul(core::mem::size_of::<PackAnimClip>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn anim_clip_poses<'a>(bytes: &'a [u8], clip: &PackAnimClip) -> Option<&'a [PackBonePose]> {
+    let count = (clip.frame_count as usize).checked_mul(clip.node_count as usize)?;
+    if count == 0 || clip.poses_offset == 0 {
+        return None;
+    }
+    let start = clip.poses_offset as usize;
+    let len = count.checked_mul(core::mem::size_of::<PackBonePose>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
 }
 
 pub fn parse_shared_header(bytes: &[u8]) -> Option<&SharedPackHeader> {

@@ -7,6 +7,7 @@ members = [
     "crates/halo-sim",
     "crates/halo-tags",
     "crates/halo-cook",
+    "crates/halo-menu",
     "crates/halo-psp",
     "tools/perf-report",
 ]
@@ -17,6 +18,7 @@ default-members = [
     "crates/halo-sim",
     "crates/halo-tags",
     "crates/halo-cook",
+    "crates/halo-menu",
     "tools/perf-report",
 ]
 
@@ -36,6 +38,7 @@ pack-format = { path = "crates/pack-format" }
 psp-math = { path = "crates/psp-math" }
 halo-prof = { path = "crates/halo-prof" }
 halo-sim = { path = "crates/halo-sim" }
+halo-menu = { path = "crates/halo-menu" }
 halo-tags = { path = "crates/halo-tags" }
 
 [profile.release]
@@ -46,5 +49,5 @@ panic = "abort"
 debug = 1 # keep symbols for the on-device profiler
 
 # When the halo-menu crate exists, add:
-# [profile.release.package.halo-menu]
-# opt-level = "s"
+[profile.release.package.halo-menu]
+opt-level = "s"

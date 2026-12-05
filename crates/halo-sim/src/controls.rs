@@ -455,3 +455,301 @@ mod tests {
         assert_eq!(t.bindings[Action::Crouch as usize], old_jump);
     }
 }
+
+
+// ============================================================================
+// Phase 9 (Steps 9.4-9.9): Control Presets, Aim Assist, Sensitivity, Invert Y & `controls.bin`
+// ============================================================================
+
+pub const CONTROLS_BIN_MAGIC: [u8; 4] = *b"HCTL";
+pub const CONTROLS_BIN_VERSION: u16 = 1;
+pub const CONTROLS_BIN_SIZE: usize = 16 + ACTION_COUNT * 12 + 4; // 236 bytes
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlPreset {
+    StickAims = 0,  // Default + Dual-stick PPSSPP/Vita (Step 9.6)
+    StickMoves = 1, // Analog stick moves, face buttons look
+    Southpaw = 2,   // Swapped L/R triggers & inverted stick layout
+}
+
+impl ControlPreset {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::StickMoves,
+            2 => Self::Southpaw,
+            _ => Self::StickAims,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StickAims => "STICK AIMS (DUAL-STICK)",
+            Self::StickMoves => "STICK MOVES",
+            Self::Southpaw => "SOUTHPAW",
+        }
+    }
+}
+
+/// Step 9.5: Aim assist setting (`Off`, `Original`, `PSP`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AimAssistMode {
+    Off = 0,
+    Original = 1,
+    Psp = 2,
+}
+
+impl AimAssistMode {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Original,
+            _ => Self::Psp,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Original => "ORIGINAL",
+            Self::Psp => "PSP (DEFAULT)",
+        }
+    }
+}
+
+pub const fn action_name(a: Action) -> &'static str {
+    match a {
+        Action::MoveForward => "MOVE FWD",
+        Action::MoveBack => "MOVE BACK",
+        Action::MoveLeft => "MOVE LEFT",
+        Action::MoveRight => "MOVE RIGHT",
+        Action::LookAim => "LOOK / AIM",
+        Action::Fire => "FIRE",
+        Action::ThrowGrenade => "GRENADE",
+        Action::Melee => "MELEE",
+        Action::Jump => "JUMP",
+        Action::Crouch => "CROUCH",
+        Action::Reload => "RELOAD",
+        Action::Use => "ACTION / USE",
+        Action::ChangeWeapon => "SWITCH WPN",
+        Action::ChangeGrenade => "SWITCH GREN",
+        Action::ScopeZoom => "SCOPE ZOOM",
+        Action::Flashlight => "FLASHLIGHT",
+        Action::Pause => "PAUSE",
+        Action::SkipCutscene => "SKIP SCENE",
+    }
+}
+
+pub const fn button_name(mask: u32) -> &'static str {
+    if mask == (btn::L | btn::R) { return "L + R"; }
+    match mask {
+        btn::TRIANGLE => "TRIANGLE",
+        btn::CROSS => "CROSS",
+        btn::SQUARE => "SQUARE",
+        btn::CIRCLE => "CIRCLE",
+        btn::L => "L TRIG",
+        btn::R => "R TRIG",
+        btn::UP => "D-UP",
+        btn::DOWN => "D-DOWN",
+        btn::LEFT => "D-LEFT",
+        btn::RIGHT => "D-RIGHT",
+        btn::SELECT => "SELECT",
+        btn::START => "START",
+        0 => "UNBOUND",
+        _ => "CHORD",
+    }
+}
+
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+impl BindingTable {
+    pub const fn from_preset(preset: ControlPreset) -> Self {
+        let mut t = Self::stick_aims_preset();
+        match preset {
+            ControlPreset::StickAims => {}
+            ControlPreset::StickMoves => {
+                // Swap face buttons and D-pad jump/crouch for classic PSP stick-move players
+                t.bindings[Action::Jump as usize] = Binding { primary: btn::CROSS, secondary: 0, trigger: TriggerKind::Press };
+                t.bindings[Action::Crouch as usize] = Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous };
+            }
+            ControlPreset::Southpaw => {
+                // Swap Fire (L) and Grenade (R)
+                t.bindings[Action::Fire as usize] = Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::Continuous };
+                t.bindings[Action::ThrowGrenade as usize] = Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::TapOnRelease };
+            }
+        }
+        t
+    }
+}
+
+/// Complete persisted player control settings (`ms0:/PSP/GAME/HALO/controls.bin`).
+#[derive(Clone, Copy, Debug)]
+pub struct ControlsConfig {
+    pub preset: ControlPreset,
+    pub aim_assist: AimAssistMode,
+    pub sensitivity: u8, // 1..=10, default 5
+    pub invert_y: bool,
+    pub table: BindingTable,
+}
+
+impl ControlsConfig {
+    pub const fn default_config() -> Self {
+        Self {
+            preset: ControlPreset::StickAims,
+            aim_assist: AimAssistMode::Psp,
+            sensitivity: 5,
+            invert_y: false,
+            table: BindingTable::stick_aims_preset(),
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: ControlPreset) {
+        let ct = self.table.crouch_toggle;
+        self.preset = preset;
+        self.table = BindingTable::from_preset(preset);
+        self.table.crouch_toggle = ct;
+    }
+
+    /// Sensitivity scalar applied to analog look rate (`0.5x` at 1 -> `1.0x` at 5 -> `1.75x` at 10).
+    #[inline]
+    pub fn look_scale(&self) -> f32 {
+        let s = self.sensitivity.clamp(1, 10) as f32;
+        0.375 + s * 0.125
+    }
+
+    /// Serialize to fixed 236-byte `controls.bin` buffer with CRC32 integrity check.
+    pub fn to_bytes(&self, out: &mut [u8; CONTROLS_BIN_SIZE]) {
+        out.fill(0);
+        out[0..4].copy_from_slice(&CONTROLS_BIN_MAGIC);
+        out[4..6].copy_from_slice(&CONTROLS_BIN_VERSION.to_le_bytes());
+        out[6] = self.preset as u8;
+        out[7] = self.aim_assist as u8;
+        out[8] = self.sensitivity.clamp(1, 10);
+        out[9] = if self.invert_y { 1 } else { 0 };
+        out[10] = if self.table.crouch_toggle { 1 } else { 0 };
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.table.deadzone.to_le_bytes());
+        let mut off = 16usize;
+        for i in 0..ACTION_COUNT {
+            let b = self.table.bindings[i];
+            out[off..off + 4].copy_from_slice(&b.primary.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&b.secondary.to_le_bytes());
+            out[off + 8] = b.trigger as u8;
+            off += 12;
+        }
+        let crc = crc32_ieee(&out[..CONTROLS_BIN_SIZE - 4]);
+        out[CONTROLS_BIN_SIZE - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Deserialize from `controls.bin`. Returns `default_config()` if missing, truncated, or CRC-damaged!
+    pub fn from_bytes_or_default(bytes: &[u8]) -> (Self, bool) {
+        if bytes.len() < CONTROLS_BIN_SIZE {
+            return (Self::default_config(), false);
+        }
+        let slice = &bytes[..CONTROLS_BIN_SIZE];
+        if slice[0..4] != CONTROLS_BIN_MAGIC {
+            return (Self::default_config(), false);
+        }
+        let ver = u16::from_le_bytes([slice[4], slice[5]]);
+        if ver != CONTROLS_BIN_VERSION {
+            return (Self::default_config(), false);
+        }
+        let stored_crc = u32::from_le_bytes([
+            slice[CONTROLS_BIN_SIZE - 4],
+            slice[CONTROLS_BIN_SIZE - 3],
+            slice[CONTROLS_BIN_SIZE - 2],
+            slice[CONTROLS_BIN_SIZE - 1],
+        ]);
+        if stored_crc != crc32_ieee(&slice[..CONTROLS_BIN_SIZE - 4]) {
+            return (Self::default_config(), false);
+        }
+
+        let mut cfg = Self::default_config();
+        cfg.preset = ControlPreset::from_u8(slice[6]);
+        cfg.aim_assist = AimAssistMode::from_u8(slice[7]);
+        cfg.sensitivity = slice[8].clamp(1, 10);
+        cfg.invert_y = slice[9] != 0;
+        cfg.table.crouch_toggle = slice[10] != 0;
+        let dz = f32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
+        if dz >= 0.05 && dz <= 0.5 {
+            cfg.table.deadzone = dz;
+        }
+        let mut off = 16usize;
+        for i in 0..ACTION_COUNT {
+            let primary = u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]);
+            let secondary = u32::from_le_bytes([slice[off + 4], slice[off + 5], slice[off + 6], slice[off + 7]]);
+            let trig = match slice[off + 8] {
+                0 => TriggerKind::Continuous,
+                1 => TriggerKind::Press,
+                2 => TriggerKind::TapOnRelease,
+                3 => TriggerKind::HoldThreshold,
+                4 => TriggerKind::Chord,
+                _ => TriggerKind::AnalogStick,
+            };
+            cfg.table.bindings[i] = Binding { primary, secondary, trigger: trig };
+            off += 12;
+        }
+        (cfg, true)
+    }
+}
+
+#[cfg(test)]
+mod phase9_controls_tests {
+    use super::*;
+
+    #[test]
+    fn step_9_4_controls_bin_roundtrip_and_corrupt_fallback() {
+        let mut cfg = ControlsConfig::default_config();
+        cfg.aim_assist = AimAssistMode::Original;
+        cfg.sensitivity = 8;
+        cfg.invert_y = true;
+        cfg.table.crouch_toggle = true;
+        assert!(cfg.table.remap(Action::Jump, Binding { primary: btn::CIRCLE, secondary: 0, trigger: TriggerKind::Press }).is_ok());
+
+        let mut raw = [0u8; CONTROLS_BIN_SIZE];
+        cfg.to_bytes(&mut raw);
+        let (loaded, ok) = ControlsConfig::from_bytes_or_default(&raw);
+        assert!(ok);
+        assert_eq!(loaded.aim_assist, AimAssistMode::Original);
+        assert_eq!(loaded.sensitivity, 8);
+        assert!(loaded.invert_y);
+        assert!(loaded.table.crouch_toggle);
+        assert_eq!(loaded.table.bindings[Action::Jump as usize].primary, btn::CIRCLE);
+
+        // Corrupt 1 byte -> must reject CRC and load safe default!
+        raw[42] ^= 0xFF;
+        let (fallback, ok2) = ControlsConfig::from_bytes_or_default(&raw);
+        assert!(!ok2);
+        assert_eq!(fallback.aim_assist, AimAssistMode::Psp);
+        assert_eq!(fallback.sensitivity, 5);
+        assert!(!fallback.invert_y);
+        assert!(!fallback.table.crouch_toggle);
+    }
+
+    #[test]
+    fn step_9_4_crouch_hold_and_toggle_modes() {
+        let mut hold_tbl = BindingTable::stick_aims_preset();
+        hold_tbl.crouch_toggle = false;
+        let c1 = hold_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        let c2 = hold_tbl.update(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] });
+        assert!(c1.crouch && !c2.crouch, "hold crouch must release when button released");
+
+        let mut tog_tbl = BindingTable::stick_aims_preset();
+        tog_tbl.crouch_toggle = true;
+        let t1 = tog_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        let t2 = tog_tbl.update(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] });
+        let t3 = tog_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        assert!(t1.crouch && t2.crouch && !t3.crouch, "toggle crouch must latch then untoggle");
+    }
+}

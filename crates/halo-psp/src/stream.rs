@@ -255,4 +255,24 @@ impl BspStreamer {
             core::slice::from_raw_parts(sh.slot_ptrs[s] as *const u8, len)
         }
     }
+
+    /// Reset streamer to a newly loaded mission (any 3-char map code: `a10`, `a30`, `b30`, ..., `d40`).
+    pub fn reset_for_mission(&mut self, map_code: &str, bsp_len: usize, active_bsp: u16) {
+        unsafe {
+            let sh = &mut *(&raw mut STREAM);
+            let mb = map_code.as_bytes();
+            sh.map_dir = [
+                mb.first().copied().unwrap_or(b'a').to_ascii_lowercase(),
+                mb.get(1).copied().unwrap_or(b'1').to_ascii_lowercase(),
+                mb.get(2).copied().unwrap_or(b'0').to_ascii_lowercase(),
+                0,
+            ];
+            sh.state.store(STATE_IDLE, Ordering::Release);
+            sh.loaded_bsp.store(u32::MAX, Ordering::Release);
+            sh.loaded_bytes.store(0, Ordering::Release);
+        }
+        self.active_slot = 0;
+        self.active_bsp = active_bsp;
+        self.slot_lens = [bsp_len, 0];
+    }
 }

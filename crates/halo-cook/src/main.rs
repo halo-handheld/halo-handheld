@@ -15,6 +15,7 @@ fn main() {
     let mut bsp_index: Option<usize> = None;
     let mut all_gameplay_bsps = false;
     let mut audio_only = false;
+    let mut shared_only = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -31,6 +32,7 @@ fn main() {
             "--no-split" => opts.split_edges = false,
             "--all-bsps" => all_gameplay_bsps = true,
             "--audio-only" => audio_only = true,
+            "--shared-only" => shared_only = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -59,12 +61,9 @@ fn main() {
         opts.spawn_facing = facing;
         println!("Player start: ({:.2}, {:.2}, {:.2}) facing={:.3} rad", pos[0], pos[1], pos[2], facing);
     }
-    opts.view_config = match map.header.name.as_str() {
-        "a10" => ViewConfig::PILLAR_OF_AUTUMN,
-        "a30" => ViewConfig::HALO_OUTDOOR,
-        "b30" => ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR,
-        _ => ViewConfig::PILLAR_OF_AUTUMN,
-    };
+    opts.view_config = pack_format::campaign::mission_by_code(&map.header.name)
+        .map(|m| m.default_view)
+        .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
 
     let bsps = map.extract_bsps().unwrap_or_else(|e| {
         eprintln!("Failed to extract BSPs: {}", e);
@@ -183,7 +182,7 @@ fn main() {
                 }
             }
         };
-        if !audio_only {
+        if !audio_only && !shared_only {
         for bi in targets {
             let bsp = &bsps[bi];
             let pf = extract_pathfinding(&map, bi).ok();
@@ -244,6 +243,7 @@ fn main() {
             }
         }
         // Phase 7: Cook mission audio bank (`sounds.hbnk`) + ADPCM stream files (`*.hstr`)
+        if !shared_only {
         let cooked_audio = cook_mission_audio(&map).unwrap_or_else(|e| {
             eprintln!("Audio cook failed: {}", e);
             process::exit(1);
@@ -269,6 +269,7 @@ fn main() {
         );
         for st in &cooked_audio.streams {
             println!("    stream {:20} dur={:.2}s ({:.1} KB)", st.filename, st.duration_ms as f64 / 1000.0, st.bytes.len() as f64 / 1024.0);
+        }
         }
     }
 }

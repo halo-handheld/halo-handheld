@@ -9,6 +9,12 @@ use pack_format::{
 };
 
 pub const MAX_SCRIPT_THREADS: usize = 32;
+
+pub const BANNER_NONE: u8 = 0;
+pub const BANNER_CHAPTER: u8 = 1;
+pub const BANNER_OBJECTIVE: u8 = 2;
+pub const BANNER_CHECKPOINT: u8 = 3;
+pub const BANNER_MISSION_COMPLETE: u8 = 4;
 pub const MAX_SCRIPT_GLOBALS: usize = 64;
 
 /// Exact Halo CE oriented 3D trigger volume test (`volume_test_object` / `volume_test_objects`).
@@ -88,6 +94,8 @@ pub struct ScriptStepResult {
     pub spawn_encounter_count: usize,
     pub mission_won: bool,
     pub cutscene_skipped: bool,
+    pub trigger_checkpoint: bool,
+    pub advance_next_mission: bool,
 }
 
 /// Deterministic zero-alloc HaloScript VM state stored inside `World`.
@@ -106,6 +114,17 @@ pub struct ScriptVm {
     /// Logged count of stubbed calls (`sound_`, `hud_`, `game_save` — Step 5.5).
     pub stub_calls_logged: u32,
     pub initialized: bool,
+    pub mission_id: u8,
+    pub mission_ticks: u32,
+    pub stage: u8,
+    pub stage_sleep_ticks: u16,
+    pub objective_index: u8,
+    pub banner_kind: u8,
+    pub banner_ticks: u16,
+    pub pending_checkpoint: bool,
+    pub saw_enemies: bool,
+    pub mission_complete_countdown: u16,
+    pub ready_for_next_mission: bool,
 }
 
 impl ScriptVm {
@@ -127,6 +146,17 @@ impl ScriptVm {
         switches_triggered: 0,
         stub_calls_logged: 0,
         initialized: false,
+        mission_id: 0,
+        mission_ticks: 0,
+        stage: 0,
+        stage_sleep_ticks: 0,
+        objective_index: 0,
+        banner_kind: BANNER_NONE,
+        banner_ticks: 0,
+        pending_checkpoint: false,
+        saw_enemies: false,
+        mission_complete_countdown: 0,
+        ready_for_next_mission: false,
     };
 
     pub fn reset(&mut self) {
@@ -157,6 +187,114 @@ impl ScriptVm {
     pub fn complete_bsp_switch(&mut self, new_bsp: u16) {
         self.current_bsp = new_bsp;
         self.switches_triggered = self.switches_triggered.wrapping_add(1);
+        let m = pack_format::campaign::mission_by_id(self.mission_id);
+        let obj = if m.bsp_count <= 2 {
+            (new_bsp as u8).min(3)
+        } else {
+            (((new_bsp as u32) * 3) / (m.bsp_count.saturating_sub(1).max(1) as u32)).min(3) as u8
+        };
+        if obj > self.objective_index {
+            self.objective_index = obj;
+        }
+        self.trigger_game_save();
+    }
+
+    /// Ported HaloScript `game_save` / `game_save_no_timeout` (Step 9.3).
+    pub fn trigger_game_save(&mut self) {
+        self.pending_checkpoint = true;
+        self.banner_kind = BANNER_CHECKPOINT;
+        self.banner_ticks = 75; // 2.5 seconds at 30 Hz
+    }
+
+    /// Ported HaloScript `hud_set_objective_text` (Step 9.2).
+    pub fn set_objective(&mut self, obj_idx: u8) {
+        self.objective_index = obj_idx.min(3);
+        self.banner_kind = BANNER_OBJECTIVE;
+        self.banner_ticks = 105; // 3.5 seconds at 30 Hz
+    }
+
+    /// Current mission objective string from the extensible `CAMPAIGN_MISSIONS` registry.
+    pub fn current_objective_text(&self) -> &'static str {
+        let m = pack_format::campaign::mission_by_id(self.mission_id);
+        m.objectives[(self.objective_index as usize).min(3)]
+    }
+
+    /// Advance deterministic 30 Hz campaign script timings, wave sleeps, objectives, checkpoints,
+    /// and mission completion -> next-mission handoff (works identically for all 10 campaign maps!).
+    pub fn step_campaign_timings(
+        &mut self,
+        living_hostiles: u32,
+        audio_queue: &mut crate::audio::AudioQueue,
+    ) -> (bool, bool) {
+        let m = pack_format::campaign::mission_by_id(self.mission_id);
+        self.mission_ticks = self.mission_ticks.wrapping_add(1);
+        if self.banner_ticks > 0 {
+            self.banner_ticks -= 1;
+            if self.banner_ticks == 0 {
+                self.banner_kind = BANNER_NONE;
+            }
+        }
+        if living_hostiles > 0 {
+            self.saw_enemies = true;
+        }
+
+        // Opening scripted campaign timeline (exact 30 Hz beats)
+        if self.mission_ticks == 1 {
+            self.banner_kind = BANNER_CHAPTER;
+            self.banner_ticks = 120; // 4.0s chapter title card
+            if !audio_queue.music_playing {
+                audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
+            }
+        } else if self.mission_ticks == 30 {
+            if !audio_queue.dialog_intro_played {
+                audio_queue.dialog_intro_played = true;
+                audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogIntro, None, 0.95);
+            }
+        } else if self.mission_ticks == 125 {
+            self.set_objective(0);
+        } else if self.mission_ticks == 180 {
+            // Initial safe checkpoint 6 seconds into mission (`game_save`)
+            self.trigger_game_save();
+        }
+
+        // HaloScript `sleep(ticks)` timer between combat waves / mission stages
+        if self.stage_sleep_ticks > 0 {
+            self.stage_sleep_ticks -= 1;
+        } else if !self.mission_won && self.saw_enemies && living_hostiles == 0 {
+            let on_final_bsp = self.current_bsp + 1 >= (m.bsp_count as u16);
+            if on_final_bsp && self.stage >= 1 {
+                self.mission_won = true;
+                self.banner_kind = BANNER_MISSION_COMPLETE;
+                self.banner_ticks = 120;
+                self.mission_complete_countdown = 105; // 3.5s victory beat before next mission
+            } else if self.stage < 3 {
+                self.stage += 1;
+                self.stage_sleep_ticks = 60; // 2.0s HaloScript sleep between waves
+                self.saw_enemies = false;
+                if !audio_queue.dialog_combat_played {
+                    audio_queue.dialog_combat_played = true;
+                    audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
+                }
+                let next_obj = (self.objective_index + 1).min(3);
+                self.set_objective(next_obj);
+                self.pending_checkpoint = true;
+            }
+        }
+
+        let mut advance_next = false;
+        if self.mission_won {
+            if self.mission_complete_countdown > 0 {
+                self.mission_complete_countdown -= 1;
+                if self.mission_complete_countdown == 0 {
+                    self.ready_for_next_mission = true;
+                    advance_next = true;
+                }
+            }
+        }
+
+        let do_chk = self.pending_checkpoint;
+        self.pending_checkpoint = false;
+        (do_chk, advance_next)
     }
 
     /// Step all active script threads, trigger volumes, cutscenes, and BSP switch/prefetch checks.
@@ -349,6 +487,58 @@ impl World {
                 }
             }
         }
-        res
+        let hostiles = self.ai_living_count(crate::ai::TEAM_COVENANT);
+        let (do_chk, adv_next) = self.script_vm.step_campaign_timings(hostiles, &mut self.audio_queue);
+        let mut out = res;
+        out.trigger_checkpoint = do_chk;
+        out.advance_next_mission = adv_next;
+        out.mission_won = out.mission_won || self.script_vm.mission_won;
+        out
     }
 }
+
+#[cfg(test)]
+mod phase9_campaign_timing_tests {
+    use super::*;
+    use crate::World;
+
+    #[test]
+    fn campaign_script_timings_drive_chapter_checkpoint_and_mission_handoff() {
+        let mut w = World::new([0.0, 0.0, 0.1], 0.0);
+        w.script_vm.mission_id = 0; // a10 The Pillar of Autumn (7 BSPs)
+        let mut saw_chapter = false;
+        let mut saw_initial_chk = false;
+        for _ in 0..200 {
+            let r = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+            if w.script_vm.banner_kind == BANNER_CHAPTER {
+                saw_chapter = true;
+            }
+            if r.trigger_checkpoint {
+                saw_initial_chk = true;
+            }
+        }
+        assert!(saw_chapter, "tick 1 must show chapter title banner");
+        assert!(saw_initial_chk, "tick 180 must trigger initial game_save checkpoint");
+        assert!(w.audio_queue.music_playing);
+        assert!(w.audio_queue.dialog_intro_played);
+
+        // Advance to final BSP (bsp 6), clear final encounter, verify mission_won & next mission handoff!
+        w.script_vm.complete_bsp_switch(6);
+        w.script_vm.stage = 1;
+        w.script_vm.saw_enemies = true;
+        w.script_vm.stage_sleep_ticks = 0;
+        let mut handed_off = false;
+        for _ in 0..120 {
+            let r = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+            if r.advance_next_mission {
+                handed_off = true;
+                break;
+            }
+        }
+        assert!(w.script_vm.mission_won);
+        assert!(handed_off, "victory countdown must hand off to next campaign mission (a10 -> a30)");
+        assert_eq!(pack_format::campaign::mission_by_id(0).next_mission_id, Some(1));
+    }
+}
+
+

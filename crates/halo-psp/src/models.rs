@@ -4,12 +4,13 @@ use core::ffi::c_void;
 use core::ptr;
 use halo_sim::{sim_sin_cos, Biped, ProjectileKind, WeaponKind, World};
 use pack_format::{
-    model_part_vertices, model_parts, parse_shared_header, shared_models, shared_textures, ModelId,
-    PackModel, PackModelTexture, SurfacePreset,
+    anim_clip_poses, model_anims, model_nodes, model_part_skinned_vertices, model_part_vertices,
+    model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
+    PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
 };
 use psp::sys::{
     self, BlendFactor, BlendOp, ClutPixelFormat, GuPrimitive, GuState, MatrixMode, MipmapLevel,
-    ScePspFVector3, TextureColorComponent, TextureEffect, TexturePixelFormat, VertexType,
+    ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent, TextureEffect, TexturePixelFormat, VertexType,
 };
 use psp::vram_alloc::SimpleVramAllocator;
 
@@ -44,11 +45,144 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
     ]
 };
 
+
+const MAX_SKEL_NODES: usize = 32;
+
+#[derive(Clone, Copy)]
+struct RigidPose {
+    rot: [f32; 4],
+    pos: [f32; 3],
+}
+
+impl RigidPose {
+    const IDENTITY: Self = Self {
+        rot: [0.0, 0.0, 0.0, 1.0],
+        pos: [0.0, 0.0, 0.0],
+    };
+}
+
+#[inline]
+fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+fn q_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+#[inline]
+fn q_rot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + q[1] * tz - q[2] * ty,
+        v[1] + q[3] * ty + q[2] * tx - q[0] * tz,
+        v[2] + q[3] * tz + q[0] * ty - q[1] * tx,
+    ]
+}
+
+#[inline]
+fn q_nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let sb = if dot < 0.0 { -1.0 } else { 1.0 };
+    let r = [
+        a[0] + (b[0] * sb - a[0]) * t,
+        a[1] + (b[1] * sb - a[1]) * t,
+        a[2] + (b[2] * sb - a[2]) * t,
+        a[3] + (b[3] * sb - a[3]) * t,
+    ];
+    let len_sq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+    if len_sq > 1e-8 {
+        let inv = 1.0 / psp_math::sqrtf_approx(len_sq);
+        [r[0] * inv, r[1] * inv, r[2] * inv, r[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn pose_mul(parent: RigidPose, child: RigidPose) -> RigidPose {
+    let rp = q_rot(parent.rot, child.pos);
+    RigidPose {
+        rot: q_mul(parent.rot, child.rot),
+        pos: [parent.pos[0] + rp[0], parent.pos[1] + rp[1], parent.pos[2] + rp[2]],
+    }
+}
+
+#[inline]
+fn pose_inv(p: RigidPose) -> RigidPose {
+    let ir = q_conj(p.rot);
+    let ip = q_rot(ir, [-p.pos[0], -p.pos[1], -p.pos[2]]);
+    RigidPose { rot: ir, pos: ip }
+}
+
+#[inline]
+fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) -> ScePspFMatrix4 {
+    let [qx, qy, qz, qw] = delta.rot;
+    let xx = qx * qx; let yy = qy * qy; let zz = qz * qz;
+    let xy = qx * qy; let xz = qx * qz; let yz = qy * qz;
+    let wx = qw * qx; let wy = qw * qy; let wz = qw * qz;
+
+    let r00 = 1.0 - 2.0 * (yy + zz);
+    let r01 = 2.0 * (xy - wz);
+    let r02 = 2.0 * (xz + wy);
+    let r10 = 2.0 * (xy + wz);
+    let r11 = 1.0 - 2.0 * (xx + zz);
+    let r12 = 2.0 * (yz - wx);
+    let r20 = 2.0 * (xz - wy);
+    let r21 = 2.0 * (yz + wx);
+    let r22 = 1.0 - 2.0 * (xx + yy);
+
+    let inv_sx = 1.0 / scale[0].max(1e-4);
+    let inv_sy = 1.0 / scale[1].max(1e-4);
+    let inv_sz = 1.0 / scale[2].max(1e-4);
+
+    let rc0 = r00 * center[0] + r01 * center[1] + r02 * center[2];
+    let rc1 = r10 * center[0] + r11 * center[1] + r12 * center[2];
+    let rc2 = r20 * center[0] + r21 * center[1] + r22 * center[2];
+
+    ScePspFMatrix4 {
+        x: ScePspFVector4 {
+            x: r00,
+            y: r10 * scale[0] * inv_sy,
+            z: r20 * scale[0] * inv_sz,
+            w: 0.0,
+        },
+        y: ScePspFVector4 {
+            x: r01 * scale[1] * inv_sx,
+            y: r11,
+            z: r21 * scale[1] * inv_sz,
+            w: 0.0,
+        },
+        z: ScePspFVector4 {
+            x: r02 * scale[2] * inv_sx,
+            y: r12 * scale[2] * inv_sy,
+            z: r22,
+            w: 0.0,
+        },
+        w: ScePspFVector4 {
+            x: (delta.pos[0] + rc0 - center[0]) * inv_sx,
+            y: (delta.pos[1] + rc1 - center[1]) * inv_sy,
+            z: (delta.pos[2] + rc2 - center[2]) * inv_sz,
+            w: 1.0,
+        },
+    }
+}
+
 pub struct SharedAssets {
     pub data_ptr: *const u8,
     pub data_len: usize,
     pub tex_ptrs: [*const c_void; MAX_SHARED_TEXTURES],
     pub vram_used_bytes: usize,
+    slab_ptr: *mut u8,
+    slab_cap: usize,
 }
 
 impl SharedAssets {
@@ -58,41 +192,54 @@ impl SharedAssets {
         vram: &SimpleVramAllocator,
         vram_remaining: usize,
     ) -> Self {
+        let slab_h = ((vram_remaining + 511) / 512).max(1) as u32;
+        let slab = vram.alloc_texture_pixels(512, slab_h, TexturePixelFormat::PsmT8);
+        let slab_ptr = slab.as_mut_ptr_direct_to_vram() as *mut u8;
+        let slab_cap = slab.len() as usize;
         let mut s = Self {
             data_ptr,
             data_len,
             tex_ptrs: [ptr::null(); MAX_SHARED_TEXTURES],
             vram_used_bytes: 0,
+            slab_ptr,
+            slab_cap,
         };
+        s.reload(data_ptr, data_len);
+        s
+    }
+
+    /// Re-upload shared model textures into the same reusable VRAM slab (0 VRAM leak on mission switch!).
+    pub unsafe fn reload(&mut self, data_ptr: *const u8, data_len: usize) {
+        self.data_ptr = data_ptr;
+        self.data_len = data_len;
+        self.tex_ptrs = [ptr::null(); MAX_SHARED_TEXTURES];
+        self.vram_used_bytes = 0;
         if data_ptr.is_null() || data_len < 32 {
-            return s;
+            return;
         }
         let bytes = core::slice::from_raw_parts(data_ptr, data_len);
-        let Some(hdr) = parse_shared_header(bytes) else { return s };
-        let Some(textures) = shared_textures(bytes, hdr) else { return s };
+        let Some(hdr) = parse_shared_header(bytes) else { return };
+        let Some(textures) = shared_textures(bytes, hdr) else { return };
 
+        let mut cursor = 0usize;
         for (ti, tx) in textures.iter().enumerate().take(MAX_SHARED_TEXTURES) {
             let start = tx.pixels_offset as usize;
             let len = tx.pixel_bytes as usize;
             if start + len > bytes.len() {
                 continue;
             }
-            if s.vram_used_bytes + len <= vram_remaining {
-                let pfmt = if tx.bpp == 4 {
-                    TexturePixelFormat::PsmT4
-                } else {
-                    TexturePixelFormat::PsmT8
-                };
-                let chunk = vram.alloc_texture_pixels(tx.width as u32, tx.height as u32, pfmt);
-                let dst = chunk.as_mut_ptr_direct_to_vram();
+            cursor = (cursor + 15) & !15;
+            if !self.slab_ptr.is_null() && cursor + len <= self.slab_cap {
+                let dst = self.slab_ptr.add(cursor);
                 ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst, len);
-                s.tex_ptrs[ti] = dst as *const c_void;
-                s.vram_used_bytes += len;
+                self.tex_ptrs[ti] = dst as *const c_void;
+                cursor += len;
+                self.vram_used_bytes = cursor;
             } else {
-                s.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
+                self.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
             }
         }
-        s
+        sys::sceKernelDcacheWritebackAll();
     }
 
     fn bytes(&self) -> Option<&[u8]> {
@@ -178,6 +325,162 @@ impl SharedAssets {
             }
             self.bind_texture(bytes, textures, part.texture_index, bound_tex, tex_changes);
             if let Some(verts) = model_part_vertices(bytes, part) {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            }
+        }
+        sys::sceGuDisable(GuState::Blend);
+        tris
+    }
+
+    /// Draw a hardware 8-bone skinned character model evaluated from its real cooked Halo CE `antr` clip!
+    pub unsafe fn draw_skinned_model(
+        &self,
+        model: &PackModel,
+        clip_kind: u8,
+        anim_time: f32,
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(hdr) = parse_shared_header(bytes) else { return 0 };
+        let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
+        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        let nodes = model_nodes(bytes, model).unwrap_or(&[]);
+        let anims = model_anims(bytes, model).unwrap_or(&[]);
+        let ncnt = nodes.len().min(MAX_SKEL_NODES);
+
+        let mut ge_bones = [ScePspFMatrix4 {
+            x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+            y: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+            z: ScePspFVector4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+            w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        }; MAX_SKEL_NODES];
+
+        if ncnt > 0 && !anims.is_empty() {
+            let clip = anims
+                .iter()
+                .find(|c| c.clip_kind == clip_kind)
+                .unwrap_or(&anims[0]);
+            if let Some(poses) = anim_clip_poses(bytes, clip) {
+                let fcnt = clip.frame_count as usize;
+                let fps = (clip.fps as f32).max(1.0);
+                let raw_f = (anim_time * fps).max(0.0);
+                let (f0, f1, frac) = if fcnt <= 1 {
+                    (0, 0, 0.0)
+                } else if clip.looping != 0 {
+                    let f_mod = raw_f % (fcnt as f32);
+                    let i0 = (f_mod as usize) % fcnt;
+                    let i1 = (i0 + 1) % fcnt;
+                    (i0, i1, f_mod - (i0 as f32))
+                } else {
+                    let max_f = (fcnt - 1) as f32;
+                    let clamped = raw_f.min(max_f);
+                    let i0 = (clamped as usize).min(fcnt - 1);
+                    let i1 = (i0 + 1).min(fcnt - 1);
+                    (i0, i1, clamped - (i0 as f32))
+                };
+
+                let mut bind_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                let c_ncnt = clip.node_count as usize;
+
+                for n in 0..ncnt {
+                    let bn = &nodes[n];
+                    let bl = RigidPose {
+                        rot: q_conj(bn.rot),
+                        pos: bn.pos,
+                    };
+                    bind_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                        pose_mul(bind_g[bn.parent as usize], bl)
+                    } else {
+                        bl
+                    };
+
+                    let al = if n < c_ncnt {
+                        let p0 = &poses[f0 * c_ncnt + n];
+                        let p1 = &poses[f1 * c_ncnt + n];
+                        let q0 = q_conj([
+                            p0.rot[0] as f32 / 32767.0,
+                            p0.rot[1] as f32 / 32767.0,
+                            p0.rot[2] as f32 / 32767.0,
+                            p0.rot[3] as f32 / 32767.0,
+                        ]);
+                        let q1 = q_conj([
+                            p1.rot[0] as f32 / 32767.0,
+                            p1.rot[1] as f32 / 32767.0,
+                            p1.rot[2] as f32 / 32767.0,
+                            p1.rot[3] as f32 / 32767.0,
+                        ]);
+                        RigidPose {
+                            rot: q_nlerp(q0, q1, frac),
+                            pos: [
+                                p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
+                                p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
+                                p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
+                            ],
+                        }
+                    } else {
+                        bl
+                    };
+                    anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                        pose_mul(anim_g[bn.parent as usize], al)
+                    } else {
+                        al
+                    };
+
+                    let delta = pose_mul(anim_g[n], pose_inv(bind_g[n]));
+                    ge_bones[n] = delta_to_ge_bone_matrix(delta, model.center, model.scale);
+                }
+            }
+        }
+
+        let trans = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
+        let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
+        sys::sceGumTranslate(&trans);
+        sys::sceGumScale(&scl);
+
+        let mut tris = 0u32;
+        for part in parts {
+            if part.preset >= SurfacePreset::Additive as u8 {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+            }
+            self.bind_texture(bytes, textures, part.texture_index, bound_tex, tex_changes);
+
+            if (part.flags & PART_FLAG_SKINNED) != 0 {
+                if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                    let bc = (part.bone_count as usize).min(8);
+                    for k in 0..8 {
+                        let global_b = if k < bc { (part.bones[k] as usize).min(MAX_SKEL_NODES - 1) } else { 0 };
+                        sys::sceGuBoneMatrix(k as u32, &ge_bones[global_b]);
+                    }
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::WEIGHT_8BIT
+                            | VertexType::WEIGHTS8
+                            | VertexType::TEXTURE_16BIT
+                            | VertexType::COLOR_5650
+                            | VertexType::VERTEX_16BIT
+                            | VertexType::TRANSFORM_3D,
+                        sverts.len() as i32,
+                        ptr::null_mut(),
+                        sverts.as_ptr() as *const c_void,
+                    );
+                    tris += (sverts.len() / 3) as u32;
+                }
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
                     VertexType::TEXTURE_16BIT
@@ -310,16 +613,16 @@ impl SharedAssets {
                 _ => elite_m.or(grunt_m),
             };
             if let Some(m) = model {
-                let (bob_s, _) = sim_sin_cos(b.anim_phase);
-                let bob_z = if b.has_patrol { bob_s.abs() * 0.045 } else { bob_s * 0.015 };
-                let sway = if b.has_patrol { bob_s * 0.08 } else { 0.0 };
-
+                let flinch = if b.hit_flash_ticks > 0 { -0.14 * (b.hit_flash_ticks as f32 / 6.0) } else { 0.0 };
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] + bob_z };
+                let pos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] };
                 sys::sceGumTranslate(&pos);
-                sys::sceGumRotateZ(b.yaw + sway);
-                tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                sys::sceGumRotateZ(b.yaw);
+                if flinch != 0.0 {
+                    sys::sceGumRotateY(flinch);
+                }
+                tris += self.draw_skinned_model(m, b.anim_clip, b.anim_phase, &mut bound_tex, tex_changes);
 
                 // Step 3.9: Round blob shadow underneath each character
                 sys::sceGuDisable(GuState::Texture2D);
@@ -495,9 +798,87 @@ impl SharedAssets {
             WeaponKind::Pistol => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;
-        let recoil = if player.fire_cooldown > 0 { 0.015 } else { 0.0 };
-        let reload_dip = if player.reload_timer > 0 { -0.09 } else { 0.0 };
         let mut bound_tex: u16 = u16::MAX - 1;
+
+        // 1. Halo CE figure-8 walk bob + gentle idle breathing
+        let spd = psp_math::sqrtf_approx(player.vel[0] * player.vel[0] + player.vel[1] * player.vel[1]);
+        let move_blend = if player.on_ground { (spd / 2.2).clamp(0.0, 1.0) } else { 0.0 };
+        let (ws, wc) = sim_sin_cos(player.anim_phase * 7.8);
+        let (is_s, _) = sim_sin_cos(player.anim_phase * 1.9);
+        let bob_x = ws * 0.0085 * move_blend;
+        let bob_y = (wc.abs() - 0.5) * 0.0095 * move_blend + is_s * 0.0018 * (1.0 - move_blend);
+        let bob_roll = -ws * 0.032 * move_blend;
+
+        // 2. Firing recoil kickback + muzzle climb
+        let fire_max = if matches!(id, ModelId::PistolFp) { 10.0f32 } else { 6.0f32 };
+        let fire_t = (player.fire_anim_ticks as f32 / fire_max).clamp(0.0, 1.0);
+        let fire_kick = fire_t * fire_t;
+        let recoil_z = fire_kick * if matches!(id, ModelId::PistolFp) { 0.028 } else { 0.019 };
+        let recoil_pitch = fire_kick * if matches!(id, ModelId::PistolFp) { 0.16 } else { 0.075 };
+        let recoil_y = fire_kick * 0.006;
+
+        // 3. Multi-stage reload tilt, drop, and magazine slap
+        let mut rel_y = 0.0f32;
+        let mut rel_pitch = 0.0f32;
+        let mut rel_roll = 0.0f32;
+        if player.reload_timer > 0 {
+            let spec = player.current_weapon_spec();
+            let u = 1.0 - (player.reload_timer as f32 / (spec.reload_ticks as f32).max(1.0));
+            let env = if u < 0.18 {
+                u / 0.18
+            } else if u < 0.80 {
+                1.0
+            } else {
+                ((1.0 - u) / 0.20).max(0.0)
+            };
+            let slap = if u > 0.72 && u < 0.88 {
+                let (ss, _) = sim_sin_cos(((u - 0.72) / 0.16) * core::f32::consts::PI);
+                ss * 0.022
+            } else {
+                0.0
+            };
+            rel_y = -0.072 * env + slap;
+            rel_pitch = -0.34 * env;
+            rel_roll = 0.42 * env;
+        }
+
+        // 4. Melee bash lunge & cross-screen swing (`melee_cooldown` 18 -> 0)
+        let mut melee_x = 0.0f32;
+        let mut melee_y = 0.0f32;
+        let mut melee_z = 0.0f32;
+        let mut melee_yaw = 0.0f32;
+        let mut melee_pitch = 0.0f32;
+        if player.melee_cooldown > 0 {
+            let u = 1.0 - (player.melee_cooldown as f32 / 18.0);
+            let thrust = if u < 0.35 {
+                u / 0.35
+            } else {
+                ((1.0 - u) / 0.65).max(0.0)
+            };
+            melee_x = -0.075 * thrust;
+            melee_y = 0.015 * thrust;
+            melee_z = -0.095 * thrust;
+            melee_yaw = 0.52 * thrust;
+            melee_pitch = -0.24 * thrust;
+        }
+
+        // 5. Weapon switch lower/raise (`swap_anim_ticks` 12 -> 0)
+        let swap_t = (player.swap_anim_ticks as f32 / 12.0).clamp(0.0, 1.0);
+        let swap_y = -0.14 * swap_t * swap_t;
+        let swap_pitch = -0.45 * swap_t;
+
+        // 6. Frag grenade throw dip (`throw_anim_ticks` 14 -> 0)
+        let throw_t = (player.throw_anim_ticks as f32 / 14.0).clamp(0.0, 1.0);
+        let (ts, _) = sim_sin_cos(throw_t * core::f32::consts::PI);
+        let throw_y = -0.055 * ts;
+        let throw_x = 0.032 * ts;
+
+        // 7. Shield-hit flinch
+        let flinch_roll = if player.hit_flash_ticks > 0 {
+            0.09 * (player.hit_flash_ticks as f32 / 6.0)
+        } else {
+            0.0
+        };
 
         sys::sceGuDisable(GuState::Fog);
         sys::sceGuDisable(GuState::CullFace);
@@ -505,8 +886,6 @@ impl SharedAssets {
         sys::sceGuTexScale(32.0, 32.0);
         sys::sceGuTexOffset(0.0, 0.0);
 
-        // Dedicated Halo CE FP weapon projection (`near = 0.015` so receiver/display never near-clips,
-        // `fovy = 52 deg` matching Halo CE's FP viewmodel FOV).
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumPushMatrix();
         sys::sceGumLoadIdentity();
@@ -517,22 +896,19 @@ impl SharedAssets {
         sys::sceGumMatrixMode(MatrixMode::Model);
         sys::sceGumLoadIdentity();
 
-        // Exact Bungie Halo CE `first-person idle` frame 0 `frame gun` camera-space transforms
-        // extracted directly from `a10.map` `antr` tags (`x_psp = -y_halo`, `y_psp = z_halo`, `z_psp = -x_halo`):
-        // - MA5B Assault Rifle: Halo (+0.0674, -0.0396, -0.0889) -> PSP (+0.0396, -0.0889, -0.0674), yaw=+0.006, pitch=+0.008
-        // - M6D Pistol:         Halo (+0.1518, -0.0180, -0.0696) -> PSP (+0.0180, -0.0696, -0.1518), yaw=+0.006, pitch=+0.015
         let (mx, my, mz, aim_yaw, aim_pitch) = match id {
             ModelId::AssaultRifleFp => (0.062f32, -0.095f32, -0.042f32, 0.006f32, 0.008f32),
             _ => (0.0180f32, -0.0696f32, -0.1518f32, 0.006f32, 0.015f32),
         };
         let mount = ScePspFVector3 {
-            x: mx,
-            y: my + reload_dip,
-            z: mz + recoil,
+            x: mx + bob_x + melee_x + throw_x,
+            y: my + bob_y + recoil_y + rel_y + melee_y + swap_y + throw_y,
+            z: mz + recoil_z + melee_z,
         };
         sys::sceGumTranslate(&mount);
-        sys::sceGumRotateY(aim_yaw);
-        sys::sceGumRotateX(aim_pitch - core::f32::consts::FRAC_PI_2);
+        sys::sceGumRotateY(aim_yaw + melee_yaw);
+        sys::sceGumRotateZ(bob_roll + rel_roll + flinch_roll);
+        sys::sceGumRotateX(aim_pitch + recoil_pitch + rel_pitch + melee_pitch + swap_pitch - core::f32::consts::FRAC_PI_2);
         sys::sceGumRotateZ(core::f32::consts::FRAC_PI_2);
 
         let tris = self.draw_model(model, &mut bound_tex, tex_changes);

@@ -865,7 +865,7 @@ impl World {
                 self.bipeds[idx].vel[0] = (dx / d) * spd;
                 self.bipeds[idx].vel[1] = (dy / d) * spd;
                 self.bipeds[idx].wake();
-                self.bipeds[idx].anim_phase += 0.22 * (dt_scale as f32);
+                
                 if new_behavior == AiBehavior::Flee && self.ai[idx].behavior != AiBehavior::Flee {
             self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
         }
@@ -959,6 +959,7 @@ impl World {
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
                     let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, 45);
+                    self.bipeds[idx].fire_anim_ticks = 9;
                     let asid = match self.ai[idx].weapon_kind {
                         2 => pack_format::SoundId::PlasmaRifleFire,
                         3 | 4 => pack_format::SoundId::PlasmaPistolFire,
