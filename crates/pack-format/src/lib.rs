@@ -3,6 +3,7 @@
 
 pub mod adpcm;
 pub mod campaign;
+pub mod fp_pack;
 pub mod hud_pack;
 pub mod ui_pack;
 

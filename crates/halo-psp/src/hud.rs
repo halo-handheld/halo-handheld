@@ -82,8 +82,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // Right-aligned tight italic reserve ammo digits centered vertically (`y: 10..18`)
         let res_x = if w.reserve_ammo >= 100 { 22 } else if w.reserve_ammo >= 10 { 29 } else { 36 };
         draw_hud_number(res_x, 10, 10, 8, w.reserve_ammo as u32, 1, visor_tint);
-        // `x [bullet]` icon neatly centered (`x: 52..78, y: 10..18`)
-        draw_sprite(HudSpriteId::IconBullet, 52, 10, 78, 18, visor_tint);
+        // Weapon ammo icon (`x [bullet]` for UNSC, `x [plasma]` for Covenant!)
+        let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
+        if is_plasma {
+            draw_sprite(HudSpriteId::IconPlasma, 46, 10, 82, 18, visor_tint);
+        } else {
+            draw_sprite(HudSpriteId::IconBullet, 52, 10, 78, 18, visor_tint);
+        }
 
         // Slanted grenade box right beside it (`x: 97..136, y: 7..21`, matching 14px height!)
         let g_tint = if p.grenades == 0 { HALO_CYAN_DIM } else { HALO_CYAN_BRIGHT };
@@ -129,7 +134,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
             }
             WeaponKind::Pistol => {
-                // 12-round M6D Pistol: 1 crisp row x 12 slanted bullets (`x: 11..93, y: 23..35`)
                 let bx0 = 11i16;
                 let bx1 = 93i16;
                 let by0 = 23i16;
@@ -140,6 +144,29 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let rx1 = bx0 + (((bx1 - bx0) as f32) * frac + 0.5) as i16;
                     draw_sprite_subuv(
                         HudSpriteId::MeterPistolBullets,
+                        0.0,
+                        0.0,
+                        frac,
+                        1.0,
+                        bx0,
+                        by0,
+                        rx1,
+                        by1,
+                        visor_tint,
+                    );
+                }
+            }
+            WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => {
+                let bx0 = 11i16;
+                let bx1 = 93i16;
+                let by0 = 23i16;
+                let by1 = 35i16;
+                draw_sprite(HudSpriteId::MeterPlasmaBar, bx0, by0, bx1, by1, HALO_CYAN_DIM);
+                let frac = (w.mag_ammo as f32 / 100.0).clamp(0.0, 1.0);
+                if frac > 0.0 {
+                    let rx1 = bx0 + (((bx1 - bx0) as f32) * frac + 0.5) as i16;
+                    draw_sprite_subuv(
+                        HudSpriteId::MeterPlasmaBar,
                         0.0,
                         0.0,
                         frac,
@@ -332,6 +359,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             match w.kind {
                 WeaponKind::AssaultRifle => (HudSpriteId::ReticleAr, 18i16),
                 WeaponKind::Pistol => (HudSpriteId::ReticlePistol, if p.scoped { 14i16 } else { 12i16 }),
+                WeaponKind::PlasmaRifle => (HudSpriteId::ReticlePlasmaRifle, 18i16),
+                WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
             }
         };
         draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
@@ -357,13 +386,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             }
         }
 
-        // -----------------------------------------------------------------
-        // 6. MA5B Top-Rail Live Digital Ammo Counter (`60..00`)
-        // -----------------------------------------------------------------
-        if in_veh.is_none() && !p.scoped && w.kind == WeaponKind::AssaultRifle {
-            let ar_col = if low_mag { HALO_RED_ALERT } else { 0xF0FF_EA78 };
-            draw_hud_number(344, 202, 10, 9, w.mag_ammo as u32, 2, ar_col);
-        }
+        // (MA5B live 3D digital ammo counter now renders directly on the 3D Assault Rifle display!)
 
         // -----------------------------------------------------------------
         // 7. 3D Projected Orange Halo CE Navpoint Chevron + Distance
@@ -531,5 +554,6 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
     match w.kind {
         WeaponKind::AssaultRifle => w.mag_ammo <= 10,
         WeaponKind::Pistol => w.mag_ammo <= 2,
+        WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
 }

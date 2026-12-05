@@ -1,0 +1,268 @@
+//! Authentic OpenCE `first_person_weapons_update` State Machine (`#![no_std]`, zero `alloc`, Phase 10C).
+//!
+//! Reference: `halo-ce-gameplay-reference.md` §5.2:
+//! - Runs after `effects_update` with the global simulation RNG seed strictly untouched!
+//! - Drives exact retail Xbox Halo CE 30 Hz `antr` clip durations (87f AR reload, 35f Pistol ready flip,
+//!   37f/38f left-hand grenade throw, 37f/45f melee bash, 11f put-away, idle/moving/posing).
+//! - Supports `Unarmed` state (for `a10` Cryo Bay & Bridge prior to receiving Keyes's Pistol).
+
+use crate::WeaponKind;
+use pack_format::fp_pack::FpClipKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpAnimState {
+    Unarmed,
+    Idle,
+    Moving,
+    Firing,
+    ReloadFull,
+    ReloadEmpty,
+    Ready,
+    PutAway,
+    Melee,
+    ThrowGrenade,
+    Posing,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FpWeaponController {
+    pub state: FpAnimState,
+    /// Weapon visually displayed right now (stays on old weapon during 11-tick `PutAway`, then swaps!).
+    pub visual_weapon: WeaponKind,
+    /// Pending weapon to equip once `PutAway` finishes.
+    pub pending_weapon: Option<WeaponKind>,
+    /// Elapsed ticks inside the current animation clip (30 Hz).
+    pub state_ticks: u16,
+    /// Exact retail duration of the current non-looping clip (30 Hz).
+    pub state_duration: u16,
+    /// Idle counter before playing `Posing` fidget (deterministic, NEVER touches global `rng_state`!).
+    pub idle_ticks: u16,
+    /// Walking phase counter for smooth `Moving` clip playback.
+    pub move_ticks: u16,
+    pub unarmed: bool,
+}
+
+impl FpWeaponController {
+    pub const fn new(start_weapon: WeaponKind) -> Self {
+        Self {
+            state: FpAnimState::Ready,
+            visual_weapon: start_weapon,
+            pending_weapon: None,
+            state_ticks: 0,
+            state_duration: Self::clip_duration(start_weapon, FpAnimState::Ready),
+            idle_ticks: 0,
+            move_ticks: 0,
+            unarmed: false,
+        }
+    }
+
+    pub const fn clip_duration(w: WeaponKind, st: FpAnimState) -> u16 {
+        match (w, st) {
+            (WeaponKind::AssaultRifle, FpAnimState::Firing) => 21,
+            (WeaponKind::AssaultRifle, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 87,
+            (WeaponKind::AssaultRifle, FpAnimState::Ready) => 29,
+            (WeaponKind::AssaultRifle, FpAnimState::PutAway) => 11,
+            (WeaponKind::AssaultRifle, FpAnimState::Melee) => 37,
+            (WeaponKind::AssaultRifle, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::AssaultRifle, FpAnimState::Posing) => 118,
+
+            (WeaponKind::Pistol, FpAnimState::Firing) => 15,
+            (WeaponKind::Pistol, FpAnimState::ReloadFull) => 65,
+            (WeaponKind::Pistol, FpAnimState::ReloadEmpty) => 67,
+            (WeaponKind::Pistol, FpAnimState::Ready) => 35, // Iconic 35-frame Pistol flip!
+            (WeaponKind::Pistol, FpAnimState::PutAway) => 11,
+            (WeaponKind::Pistol, FpAnimState::Melee) => 45,
+            (WeaponKind::Pistol, FpAnimState::ThrowGrenade) => 38,
+            (WeaponKind::Pistol, FpAnimState::Posing) => 133,
+
+            (WeaponKind::PlasmaRifle, FpAnimState::Firing) => 22,
+            (WeaponKind::PlasmaRifle, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 58,
+            (WeaponKind::PlasmaRifle, FpAnimState::Ready) => 29,
+            (WeaponKind::PlasmaRifle, FpAnimState::PutAway) => 11,
+            (WeaponKind::PlasmaRifle, FpAnimState::Melee) => 36,
+            (WeaponKind::PlasmaRifle, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::PlasmaRifle, FpAnimState::Posing) => 105,
+
+            (WeaponKind::PlasmaPistol, FpAnimState::Firing) => 13,
+            (WeaponKind::PlasmaPistol, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 34,
+            (WeaponKind::PlasmaPistol, FpAnimState::Ready) => 14,
+            (WeaponKind::PlasmaPistol, FpAnimState::PutAway) => 11,
+            (WeaponKind::PlasmaPistol, FpAnimState::Melee) => 33,
+            (WeaponKind::PlasmaPistol, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::PlasmaPistol, FpAnimState::Posing) => 119,
+
+            (_, FpAnimState::Idle) => 80,
+            (_, FpAnimState::Moving) => 26,
+            (_, FpAnimState::Unarmed) => 1,
+        }
+    }
+
+    pub fn active_clip_kind(&self) -> FpClipKind {
+        match self.state {
+            FpAnimState::Unarmed | FpAnimState::Idle => FpClipKind::Idle,
+            FpAnimState::Moving => FpClipKind::Moving,
+            FpAnimState::Firing => FpClipKind::Firing,
+            FpAnimState::ReloadFull => FpClipKind::ReloadFull,
+            FpAnimState::ReloadEmpty => FpClipKind::ReloadEmpty,
+            FpAnimState::Ready => FpClipKind::Ready,
+            FpAnimState::PutAway => FpClipKind::PutAway,
+            FpAnimState::Melee => FpClipKind::Melee,
+            FpAnimState::ThrowGrenade => FpClipKind::ThrowGrenade,
+            FpAnimState::Posing => FpClipKind::Posing,
+        }
+    }
+
+    pub fn set_unarmed(&mut self, unarmed: bool, current_weapon: WeaponKind) {
+        if self.unarmed == unarmed {
+            return;
+        }
+        self.unarmed = unarmed;
+        if unarmed {
+            self.state = FpAnimState::Unarmed;
+            self.state_ticks = 0;
+            self.state_duration = 1;
+            self.pending_weapon = None;
+        } else {
+            self.visual_weapon = current_weapon;
+            self.enter(FpAnimState::Ready);
+        }
+    }
+
+    fn enter(&mut self, next: FpAnimState) {
+        self.state = next;
+        self.state_ticks = 0;
+        self.state_duration = Self::clip_duration(self.visual_weapon, next);
+        if next != FpAnimState::Idle {
+            self.idle_ticks = 0;
+        }
+    }
+
+    pub fn on_fire(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Firing);
+    }
+
+    pub fn on_reload(&mut self, weapon: WeaponKind, was_empty: bool) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.pending_weapon = None;
+        self.enter(if was_empty {
+            FpAnimState::ReloadEmpty
+        } else {
+            FpAnimState::ReloadFull
+        });
+    }
+
+    pub fn on_melee(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.enter(FpAnimState::Melee);
+    }
+
+    pub fn on_throw_grenade(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.enter(FpAnimState::ThrowGrenade);
+    }
+
+    pub fn on_weapon_swap(&mut self, old_weapon: WeaponKind, new_weapon: WeaponKind) {
+        if self.unarmed {
+            self.visual_weapon = new_weapon;
+            return;
+        }
+        if old_weapon == new_weapon {
+            self.visual_weapon = new_weapon;
+            self.enter(FpAnimState::Ready);
+            return;
+        }
+        self.visual_weapon = old_weapon;
+        self.pending_weapon = Some(new_weapon);
+        self.enter(FpAnimState::PutAway);
+    }
+
+    /// Step OpenCE `first_person_weapons_update` by 1 tick (30 Hz). NEVER touches global RNG!
+    pub fn step(&mut self, current_weapon: WeaponKind, is_moving: bool) {
+        if self.unarmed {
+            self.state = FpAnimState::Unarmed;
+            return;
+        }
+
+        // Handle non-looping action states first
+        match self.state {
+            FpAnimState::PutAway => {
+                self.state_ticks += 1;
+                if self.state_ticks >= self.state_duration {
+                    self.visual_weapon = self.pending_weapon.take().unwrap_or(current_weapon);
+                    self.enter(FpAnimState::Ready);
+                }
+                return;
+            }
+            FpAnimState::Ready
+            | FpAnimState::Firing
+            | FpAnimState::ReloadFull
+            | FpAnimState::ReloadEmpty
+            | FpAnimState::Melee
+            | FpAnimState::ThrowGrenade => {
+                self.state_ticks += 1;
+                if self.state_ticks >= self.state_duration {
+                    self.visual_weapon = current_weapon;
+                    self.enter(if is_moving {
+                        FpAnimState::Moving
+                    } else {
+                        FpAnimState::Idle
+                    });
+                }
+                return;
+            }
+            FpAnimState::Posing => {
+                if is_moving {
+                    self.enter(FpAnimState::Moving);
+                    return;
+                }
+                self.state_ticks += 1;
+                if self.state_ticks >= self.state_duration {
+                    self.enter(FpAnimState::Idle);
+                }
+                return;
+            }
+            FpAnimState::Idle | FpAnimState::Moving | FpAnimState::Unarmed => {}
+        }
+
+        self.visual_weapon = current_weapon;
+        if is_moving {
+            if self.state != FpAnimState::Moving {
+                self.state = FpAnimState::Moving;
+                self.state_ticks = 0;
+            }
+            self.move_ticks = self.move_ticks.wrapping_add(1);
+            self.state_ticks = self.move_ticks;
+            self.idle_ticks = 0;
+        } else {
+            if self.state != FpAnimState::Idle {
+                self.state = FpAnimState::Idle;
+                self.state_ticks = 0;
+            }
+            self.state_ticks = self.state_ticks.wrapping_add(1);
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+            // Play Bungie's `posing` idle fidget after ~7 seconds of standing completely still
+            if self.idle_ticks >= 210 {
+                self.enter(FpAnimState::Posing);
+            }
+        }
+    }
+
+    /// Normalized clip progress `0.0..=1.0` for non-looping clips, or looping tick counter.
+    pub fn clip_tick_f32(&self) -> f32 {
+        self.state_ticks as f32
+    }
+}

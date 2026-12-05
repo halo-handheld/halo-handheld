@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, hud_pack::cook_hud_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -17,6 +17,7 @@ fn main() {
     let mut audio_only = false;
     let mut shared_only = false;
     let mut hud_only = false;
+    let mut fp_only = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -35,6 +36,7 @@ fn main() {
             "--audio-only" => audio_only = true,
             "--shared-only" => shared_only = true,
             "--hud" => hud_only = true,
+            "--fp" => fp_only = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -66,6 +68,33 @@ fn main() {
     opts.view_config = pack_format::campaign::mission_by_code(&map.header.name)
         .map(|m| m.default_view)
         .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
+
+    // Phase 10C: Cook unified Master Chief FP hands + weapon skeletal pack (`fp_weapons.hpak`)
+    if fp_only {
+        if let Some(dir) = out_dir {
+            fs::create_dir_all(&dir).unwrap();
+            let (fp_bytes, fp_stats) = cook_fp_weapons_pack(&map).unwrap_or_else(|e| {
+                eprintln!("FP weapons pack cook failed: {}", e);
+                process::exit(1);
+            });
+            let fp_path = Path::new(&dir).join("fp_weapons.hpak");
+            fs::write(&fp_path, &fp_bytes).unwrap();
+            println!(
+                "Cooked FP weapons pack -> {} ({:.1} KB) | weapons={} textures={}",
+                fp_path.display(),
+                fp_stats.pack_bytes as f64 / 1024.0,
+                fp_stats.weapon_count,
+                fp_stats.tex_count,
+            );
+            for (nm, nodes, parts, tris, clips) in &fp_stats.summary {
+                println!(
+                    "    fp {:16} nodes={:2} parts={:2} (<=8 bones) tris={:4} clips={:2}",
+                    nm, nodes, parts, tris, clips
+                );
+            }
+        }
+        return;
+    }
 
     // Phase 10B: Cook shared single-atlas Bungie visor HUD pack (`hud.hpak`) from any campaign `.map`
     if hud_only {

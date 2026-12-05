@@ -7,6 +7,7 @@ pub mod audio;
 pub mod checkpoint;
 pub mod collision;
 pub mod controls;
+pub mod fp_weapon;
 pub mod script;
 pub mod vehicle;
 
@@ -45,6 +46,14 @@ pub struct PoolFull;
 pub enum WeaponKind {
     AssaultRifle = 0,
     Pistol = 1,
+    PlasmaRifle = 2,
+    PlasmaPistol = 3,
+}
+
+impl WeaponKind {
+    pub const fn fp_id(self) -> u8 {
+        self as u8
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +74,7 @@ pub const WEAPON_AR: WeaponSpec = WeaponSpec {
     kind: WeaponKind::AssaultRifle,
     mag_size: 60,
     fire_cooldown_ticks: 2, // 15 rounds/sec at 30 Hz
-    reload_ticks: 45,
+    reload_ticks: 87,
     damage: 11.0,
     range_wu: 35.0,
     tag_aim_assist_rad: 0.052, // ~3.0 deg
@@ -76,11 +85,33 @@ pub const WEAPON_PISTOL: WeaponSpec = WeaponSpec {
     kind: WeaponKind::Pistol,
     mag_size: 12,
     fire_cooldown_ticks: 8, // ~3.75 rounds/sec
-    reload_ticks: 38,
+    reload_ticks: 65,
     damage: 25.0,
     range_wu: 60.0,
     tag_aim_assist_rad: 0.044, // ~2.5 deg
     psp_aim_assist_rad: 0.087, // ~5.0 deg (Step 2.9 PSP override)
+};
+
+pub const WEAPON_PLASMA_RIFLE: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::PlasmaRifle,
+    mag_size: 100,
+    fire_cooldown_ticks: 4,
+    reload_ticks: 58,
+    damage: 11.0,
+    range_wu: 42.0,
+    tag_aim_assist_rad: 0.055,
+    psp_aim_assist_rad: 0.095,
+};
+
+pub const WEAPON_PLASMA_PISTOL: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::PlasmaPistol,
+    mag_size: 100,
+    fire_cooldown_ticks: 6,
+    reload_ticks: 34,
+    damage: 9.0,
+    range_wu: 38.0,
+    tag_aim_assist_rad: 0.055,
+    psp_aim_assist_rad: 0.095,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +213,8 @@ impl Biped {
         match self.weapons[self.active_weapon as usize].kind {
             WeaponKind::AssaultRifle => &WEAPON_AR,
             WeaponKind::Pistol => &WEAPON_PISTOL,
+            WeaponKind::PlasmaRifle => &WEAPON_PLASMA_RIFLE,
+            WeaponKind::PlasmaPistol => &WEAPON_PLASMA_PISTOL,
         }
     }
 
@@ -347,6 +380,7 @@ pub struct World {
     pub respawn_timer: u16,
     pub vehicles: [Vehicle; MAX_VEHICLES],
     pub audio_queue: audio::AudioQueue,
+    pub fp_weapon: fp_weapon::FpWeaponController,
 }
 
 impl World {
@@ -382,6 +416,7 @@ impl World {
             respawn_timer: 0,
             vehicles: [Vehicle::EMPTY; MAX_VEHICLES],
             audio_queue: audio::AudioQueue::new(),
+            fp_weapon: fp_weapon::FpWeaponController::new(WeaponKind::AssaultRifle),
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -704,10 +739,14 @@ impl World {
             b.pitch = (b.pitch + cv.look_pitch * look_scale * 0.85).clamp(-1.38, 1.38);
             b.crouching = cv.crouch;
 
+            let mut swapped_weapons: Option<(WeaponKind, WeaponKind)> = None;
             if cv.change_weapon {
+                let old_k = b.weapons[b.active_weapon as usize].kind;
                 b.active_weapon ^= 1;
+                let new_k = b.weapons[b.active_weapon as usize].kind;
                 b.reload_timer = 0;
                 b.scoped = false; // un-scope when switching weapons
+                swapped_weapons = Some((old_k, new_k));
             }
             // Authentic Halo CE: M6D Pistol has 2x scope zoom; MA5B Assault Rifle does not scope
             if cv.scope_zoom {
@@ -749,10 +788,11 @@ impl World {
             let spec = b.current_weapon_spec();
             let wslot = &mut b.weapons[b.active_weapon as usize];
             let auto_reload = cv.fire && wslot.mag_ammo == 0;
-            let mut started_reload: Option<WeaponKind> = None;
+            let mut started_reload: Option<(WeaponKind, bool)> = None;
             if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
-                b.reload_timer = spec.reload_ticks;
-                started_reload = Some(wslot.kind);
+                let was_empty = wslot.mag_ammo == 0;
+                b.reload_timer = if was_empty && wslot.kind == WeaponKind::Pistol { 67 } else { spec.reload_ticks };
+                started_reload = Some((wslot.kind, was_empty));
             }
             if b.reload_timer > 0 {
                 b.reload_timer -= 1;
@@ -820,7 +860,11 @@ impl World {
                 aim_dir = target_dir;
             }
 
-            if let Some(rk) = started_reload {
+            if let Some((old_k, new_k)) = swapped_weapons {
+                self.fp_weapon.on_weapon_swap(old_k, new_k);
+            }
+            if let Some((rk, was_empty)) = started_reload {
+                self.fp_weapon.on_reload(rk, was_empty);
                 let rsid = if rk == WeaponKind::Pistol {
                     pack_format::SoundId::PistolReload
                 } else {
@@ -854,6 +898,7 @@ impl World {
                 self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
                 self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
                 self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol { 10 } else { 6 };
+                self.fp_weapon.on_fire(wkind);
                 let fsid = if wkind == WeaponKind::Pistol {
                     pack_format::SoundId::PistolFire
                 } else {
@@ -882,9 +927,7 @@ impl World {
                         hit_biped = Some((ti, proj));
                     }
                 }
-                // Muzzle flash particle
-                let mpos = [eye[0] + aim_dir[0] * 0.55, eye[1] + aim_dir[1] * 0.55, eye[2] + aim_dir[2] * 0.55 - 0.1];
-                self.spawn_particle(mpos, [0.0, 0.0, 0.2], 0xE040_D0FF, 0.045, 2);
+                // FP muzzle flash is rendered in 3D camera space using real Bungie `flash h ar fp` / `flash h pistol` bitmaps.
                 if let Some((ti, hit_t)) = hit_biped {
                     let prev_sh = self.bipeds[ti].shield;
                     let prev_hp = self.bipeds[ti].health;
@@ -902,8 +945,10 @@ impl World {
 
             // Step 2.8: Frag Grenade throw (L tap)
             if cv.throw_grenade && self.bipeds[pi].grenades > 0 {
+                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
                 self.bipeds[pi].grenades -= 1;
                 self.bipeds[pi].throw_anim_ticks = 14;
+                self.fp_weapon.on_throw_grenade(wkind);
                 let gpos = [eye[0] + aim_dir[0] * 0.35, eye[1] + aim_dir[1] * 0.35, eye[2] + aim_dir[2] * 0.35];
                 let gvel = [
                     aim_dir[0] * 7.5 + self.bipeds[pi].vel[0] * 0.3,
@@ -916,7 +961,9 @@ impl World {
 
             // Melee hit check (L + R)
             if cv.melee && self.bipeds[pi].melee_cooldown == 0 {
+                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
                 self.bipeds[pi].melee_cooldown = 18;
+                self.fp_weapon.on_melee(wkind);
                 let mut melee_hit: Option<(usize, f32, f32)> = None;
                 for (ti, tb) in self.bipeds.iter_mut().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
@@ -1240,6 +1287,12 @@ impl World {
             } else {
                 pt.active = false;
             }
+        }
+        {
+            let p = &self.bipeds[self.player_index];
+            let cur_w = p.weapons[p.active_weapon as usize].kind;
+            let moving = p.on_ground && (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]) > 0.15;
+            self.fp_weapon.step(cur_w, moving);
         }
         self.tick_count = self.tick_count.wrapping_add(1);
     }
@@ -1748,5 +1801,42 @@ mod phase6_vehicle_tests {
         }
         assert!(w.vehicles[bi].pos[0] > 4.0 && w.vehicles[bi].pos[2] > 1.0, "Banshee must climb & fly");
         assert!(w.vehicles[pi].unloaded_troops, "Pelican dropship must unload troops at waypoint");
+    }
+}
+
+#[cfg(test)]
+mod phase10c_fp_weapon_tests {
+    use super::*;
+    use crate::fp_weapon::FpAnimState;
+
+    #[test]
+    fn phase_10c_opence_fp_state_machine_and_rng_invariance() {
+        let mut w = World::new([0.0, 0.0, 0.5], 0.0);
+        assert_eq!(w.fp_weapon.state, FpAnimState::Ready);
+        assert_eq!(w.fp_weapon.state_duration, 29);
+
+        let rng_before = w.rng_state;
+        for _ in 0..35 {
+            w.fp_weapon.step(WeaponKind::AssaultRifle, false);
+        }
+        assert_eq!(w.rng_state, rng_before, "FP weapon update must NEVER mutate global RNG seed!");
+        assert_eq!(w.fp_weapon.state, FpAnimState::Idle);
+
+        w.fp_weapon.on_weapon_swap(WeaponKind::AssaultRifle, WeaponKind::Pistol);
+        assert_eq!(w.fp_weapon.state, FpAnimState::PutAway);
+        assert_eq!(w.fp_weapon.visual_weapon, WeaponKind::AssaultRifle);
+        for _ in 0..11 {
+            w.fp_weapon.step(WeaponKind::Pistol, false);
+        }
+        assert_eq!(w.fp_weapon.state, FpAnimState::Ready);
+        assert_eq!(w.fp_weapon.visual_weapon, WeaponKind::Pistol);
+        assert_eq!(w.fp_weapon.state_duration, 35);
+
+        w.fp_weapon.on_reload(WeaponKind::AssaultRifle, true);
+        assert_eq!(w.fp_weapon.state, FpAnimState::ReloadEmpty);
+        assert_eq!(w.fp_weapon.state_duration, 87);
+
+        w.fp_weapon.set_unarmed(true, WeaponKind::AssaultRifle);
+        assert_eq!(w.fp_weapon.state, FpAnimState::Unarmed);
     }
 }

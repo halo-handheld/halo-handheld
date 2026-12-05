@@ -794,8 +794,8 @@ impl SharedAssets {
             return Some(0);
         }
         let id = match player.weapons[player.active_weapon as usize].kind {
-            WeaponKind::AssaultRifle => ModelId::AssaultRifleFp,
-            WeaponKind::Pistol => ModelId::PistolFp,
+            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle => ModelId::AssaultRifleFp,
+            WeaponKind::Pistol | WeaponKind::PlasmaPistol => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;
         let mut bound_tex: u16 = u16::MAX - 1;

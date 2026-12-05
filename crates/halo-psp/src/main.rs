@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
 mod hud;
+mod fp_renderer;
 mod hud_assets;
 mod memory;
 mod models;
@@ -772,6 +773,7 @@ unsafe fn psp_main_inner() {
     };
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
+    let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
     let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
@@ -1564,6 +1566,8 @@ unsafe fn psp_main_inner() {
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
             if player_in_veh.is_some() {
                 // 3rd-person vehicle camera: FP weapon hidden
+            } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
+                triangles_drawn += w_tris;
             } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
                 triangles_drawn += w_tris;
             } else {
@@ -1576,8 +1580,8 @@ unsafe fn psp_main_inner() {
                 let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
                 let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
                 let w_scale = match player.weapons[player.active_weapon as usize].kind {
-                    WeaponKind::AssaultRifle => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
-                    WeaponKind::Pistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
+                    WeaponKind::Pistol | WeaponKind::PlasmaPistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
+                    _ => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
                 };
                 let w_pos = ScePspFVector3 { x: 0.22, y: -0.20 + reload_dip, z: -0.15 + recoil };
                 sys::sceGumTranslate(&w_pos);

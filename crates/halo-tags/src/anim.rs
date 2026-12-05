@@ -250,3 +250,144 @@ pub fn extract_character_anims(
     }
     out
 }
+
+#[derive(Clone, Debug)]
+pub struct AntrNode {
+    pub name: String,
+    pub parent: i16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedFpClip {
+    pub clip_kind: u8,
+    pub name: String,
+    pub node_count: usize,
+    pub frame_count: usize,
+    pub orig_frames: u16,
+    pub fps: u8,
+    pub looping: bool,
+    pub poses: Vec<ExtractedBonePose>,
+}
+
+/// Extract the unified skeleton node table (`+0x68`, 64 bytes/entry) from an `antr` tag.
+pub fn extract_antr_nodes(map: &HaloMap, antr_path: &str) -> Vec<AntrNode> {
+    let Some(tag) = map
+        .tags
+        .iter()
+        .find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(antr_path))
+    else {
+        return Vec::new();
+    };
+    if tag.data_va < map.magic_delta {
+        return Vec::new();
+    }
+    let aoff = (tag.data_va - map.magic_delta) as usize;
+    let Some(nc) = r_u32(&map.data, aoff + 0x68) else { return Vec::new() };
+    let Some(nva) = r_u32(&map.data, aoff + 0x6C) else { return Vec::new() };
+    if nc == 0 || nva < map.magic_delta {
+        return Vec::new();
+    }
+    let nbase = (nva - map.magic_delta) as usize;
+    let mut out = Vec::with_capacity(nc as usize);
+    for ni in 0..(nc as usize) {
+        let no = nbase + ni * 64;
+        if no + 38 > map.data.len() {
+            break;
+        }
+        let raw = &map.data[no..no + 32];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
+        let name = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let par_raw = r_i16(&map.data, no + 36).unwrap_or(-1);
+        let parent = if ni == 0 { -1 } else { par_raw };
+        out.push(AntrNode { name, parent });
+    }
+    out
+}
+
+/// Extract real Bungie first-person weapon clips (`Idle`, `Moving`, `Firing`, `ReloadFull`,
+/// `ReloadEmpty`, `Ready`, `PutAway`, `Melee`, `ThrowGrenade`, `Posing`) preserving exact retail
+/// 30 Hz `orig_frames` durations (87f AR reload, 35f Pistol ready flip, etc.).
+pub fn extract_fp_weapon_anims(
+    map: &HaloMap,
+    antr_path: &str,
+    expected_nodes: usize,
+) -> Vec<ExtractedFpClip> {
+    let Some(tag) = map
+        .tags
+        .iter()
+        .find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(antr_path))
+    else {
+        return Vec::new();
+    };
+    if tag.data_va < map.magic_delta {
+        return Vec::new();
+    }
+    let aoff = (tag.data_va - map.magic_delta) as usize;
+    let Some(anim_cnt) = r_u32(&map.data, aoff + 0x74) else { return Vec::new() };
+    let Some(anim_va) = r_u32(&map.data, aoff + 0x78) else { return Vec::new() };
+    if anim_cnt == 0 || anim_va < map.magic_delta {
+        return Vec::new();
+    }
+    let abase = (anim_va - map.magic_delta) as usize;
+
+    let mut names: Vec<(usize, String, u16)> = Vec::with_capacity(anim_cnt as usize);
+    for ai in 0..(anim_cnt as usize) {
+        let ao = abase + ai * 180;
+        if ao + 180 > map.data.len() {
+            break;
+        }
+        let raw = &map.data[ao..ao + 32];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
+        let fc = r_u16(&map.data, ao + 0x22).unwrap_or(0);
+        names.push((ai, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase(), fc));
+    }
+
+    // (FpClipKind u8, looping, max_keyframes, exact/substring match priority list)
+    let queries: [(u8, bool, usize, &[&str]); 10] = [
+        (0, true,  20, &["first-person idle"]),
+        (1, true,  14, &["first-person moving"]),
+        (2, false, 16, &["first-person firing", "first-person fire-1"]),
+        (3, false, 44, &["first-person reload-full", "first-person overheating"]),
+        (4, false, 36, &["first-person reload-empty", "first-person reload-full", "first-person overheating"]),
+        (5, false, 35, &["first-person ready"]),
+        (6, false, 12, &["first-person put-away"]),
+        (7, false, 24, &["first-person melee"]),
+        (8, false, 20, &["first-person throw-grenade"]),
+        (9, false, 24, &["first-person posing"]),
+    ];
+
+    let mut out = Vec::new();
+    for (kind, looping, max_kf, pats) in queries {
+        let mut found = None;
+        'pat: for pat in pats {
+            // Exact match first, then substring
+            for (ai, nm, fc) in &names {
+                if nm == pat {
+                    found = Some((*ai, *fc));
+                    break 'pat;
+                }
+            }
+            for (ai, nm, fc) in &names {
+                if nm.contains(pat) {
+                    found = Some((*ai, *fc));
+                    break 'pat;
+                }
+            }
+        }
+        if let Some((ai, orig_fc)) = found {
+            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf) {
+                out.push(ExtractedFpClip {
+                    clip_kind: clip.clip_kind,
+                    name: clip.name,
+                    node_count: clip.node_count,
+                    frame_count: clip.frame_count,
+                    orig_frames: orig_fc,
+                    fps: clip.fps,
+                    looping: clip.looping,
+                    poses: clip.poses,
+                });
+            }
+        }
+    }
+    out
+}
