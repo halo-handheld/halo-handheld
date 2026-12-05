@@ -1,0 +1,484 @@
+//! Xbox Halo CE (version 5) `.map` file reader and `sbsp` level section extractor (Steps 1.1–1.2).
+pub mod sha256;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+pub const MAP_HEADER_SIZE: usize = 2048;
+pub const MAP_MAGIC_HEAD: [u8; 4] = *b"daeh";
+pub const MAP_MAGIC_FOOT: [u8; 4] = *b"toof";
+pub const XBOX_VERSION: u32 = 5;
+pub const XBOX_INDEX_HEADER_SIZE: usize = 36;
+pub const XBOX_TAG_ENTRY_SIZE: usize = 32;
+
+#[derive(Clone, Debug)]
+pub struct MapHeader {
+    pub version: u32,
+    pub decompressed_len: u32,
+    pub tag_index_offset: u32,
+    pub tag_metadata_size: u32,
+    pub name: String,
+    pub build: String,
+    pub map_type: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TagEntry {
+    pub class: [u8; 4],
+    pub id: u32,
+    pub path: String,
+    pub data_va: u32,
+}
+
+impl TagEntry {
+    pub fn class_str(&self) -> String {
+        // On-disk fourcc is reversed little-endian (e.g. "rncs" -> "scnr").
+        let rev = [self.class[3], self.class[2], self.class[1], self.class[0]];
+        String::from_utf8_lossy(&rev).into_owned()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BspVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct BspMaterial {
+    pub shader_class: String,
+    pub shader_path: String,
+    pub lightmap_index: i16,
+    pub surface_start: u32,
+    pub surface_count: u32,
+    pub vertices: Vec<BspVertex>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BspCluster {
+    pub index: u32,
+    pub surface_indices: Vec<u32>,
+    pub portal_indices: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BspSection {
+    pub index: usize,
+    pub name: String,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub ground_area: f32,
+    pub surfaces: Vec<[u16; 3]>,
+    pub materials: Vec<BspMaterial>,
+    pub clusters: Vec<BspCluster>,
+    pub portal_count: usize,
+    /// Raw PVS visibility bytes from `sbsp.cluster_data` (padded row bytes per cluster).
+    pub cluster_pvs: Vec<u8>,
+}
+
+pub struct HaloMap {
+    pub header: MapHeader,
+    pub data: Vec<u8>,
+    pub scenario_tag_id: u32,
+    pub magic_delta: u32,
+    pub tags: Vec<TagEntry>,
+}
+
+fn read_u16(buf: &[u8], off: usize) -> Result<u16, String> {
+    let b: [u8; 2] = buf
+        .get(off..off + 2)
+        .ok_or_else(|| format!("EOF reading u16 at 0x{:x}", off))?
+        .try_into()
+        .unwrap();
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_i16(buf: &[u8], off: usize) -> Result<i16, String> {
+    Ok(read_u16(buf, off)? as i16)
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+    let b: [u8; 4] = buf
+        .get(off..off + 4)
+        .ok_or_else(|| format!("EOF reading u32 at 0x{:x}", off))?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_f32(buf: &[u8], off: usize) -> Result<f32, String> {
+    Ok(f32::from_bits(read_u32(buf, off)?))
+}
+
+fn read_cstr(buf: &[u8], off: usize) -> Result<String, String> {
+    if off >= buf.len() {
+        return Err(format!("string offset 0x{:x} out of bounds", off));
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
+}
+
+impl HaloMap {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let raw = fs::read(path.as_ref()).map_err(|e| format!("failed to read map: {}", e))?;
+        Self::from_bytes(&raw)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < MAP_HEADER_SIZE {
+            return Err("file smaller than 2048-byte Halo map header".into());
+        }
+        if raw[0..4] != MAP_MAGIC_HEAD {
+            return Err(format!("bad map header magic: {:?}", &raw[0..4]));
+        }
+        if raw[2044..2048] != MAP_MAGIC_FOOT {
+            return Err(format!("bad map header footer: {:?}", &raw[2044..2048]));
+        }
+        let version = read_u32(raw, 4)?;
+        if version != XBOX_VERSION {
+            return Err(format!("unsupported map version {} (expected Xbox v5)", version));
+        }
+        let decompressed_len = read_u32(raw, 8)?;
+        let tag_index_offset = read_u32(raw, 16)?;
+        let tag_metadata_size = read_u32(raw, 20)?;
+        let name = read_cstr(&raw[32..64], 0)?;
+        let build = read_cstr(&raw[64..96], 0)?;
+        let map_type = read_u32(raw, 96)?;
+
+        let header = MapHeader {
+            version,
+            decompressed_len,
+            tag_index_offset,
+            tag_metadata_size,
+            name,
+            build,
+            map_type,
+        };
+
+        // Retail Xbox maps are zlib-compressed after the 2048-byte header (magic 0x78 ...).
+        let data = if raw.len() < decompressed_len as usize
+            && raw.len() > MAP_HEADER_SIZE + 2
+            && raw[MAP_HEADER_SIZE] == 0x78
+        {
+            let body = miniz_oxide::inflate::decompress_to_vec_zlib(&raw[MAP_HEADER_SIZE..])
+                .map_err(|e| format!("zlib inflate failed: {:?}", e))?;
+            let mut full = Vec::with_capacity(MAP_HEADER_SIZE + body.len());
+            full.extend_from_slice(&raw[..MAP_HEADER_SIZE]);
+            full.extend_from_slice(&body);
+            full
+        } else {
+            raw.to_vec()
+        };
+
+        let idx_off = tag_index_offset as usize;
+        let tag_array_va = read_u32(&data, idx_off)?;
+        let scenario_tag_id = read_u32(&data, idx_off + 4)?;
+        let tag_count = read_u32(&data, idx_off + 12)? as usize;
+        let sig = data
+            .get(idx_off + 32..idx_off + 36)
+            .ok_or("EOF reading tag index signature")?;
+        if sig != b"sgat" {
+            return Err(format!("bad tag index signature: {:?}", sig));
+        }
+
+        let tag_array_off = idx_off + XBOX_INDEX_HEADER_SIZE;
+        let magic_delta = tag_array_va.wrapping_sub(tag_array_off as u32);
+
+        let mut tags = Vec::with_capacity(tag_count);
+        for i in 0..tag_count {
+            let off = tag_array_off + i * XBOX_TAG_ENTRY_SIZE;
+            let class: [u8; 4] = data[off..off + 4].try_into().unwrap();
+            let id = read_u32(&data, off + 12)?;
+            let name_va = read_u32(&data, off + 16)?;
+            let data_va = read_u32(&data, off + 20)?;
+            let name_off = name_va.wrapping_sub(magic_delta) as usize;
+            let path = read_cstr(&data, name_off)?;
+            tags.push(TagEntry {
+                class,
+                id,
+                path,
+                data_va,
+            });
+        }
+
+        Ok(Self {
+            header,
+            data,
+            scenario_tag_id,
+            magic_delta,
+            tags,
+        })
+    }
+
+    /// SHA-256 hex digest of `<class> <path>\n` across all tags (Step 1.1 verification).
+    pub fn tag_list_sha256(&self) -> String {
+        let mut buf = String::with_capacity(self.tags.len() * 48);
+        for (i, t) in self.tags.iter().enumerate() {
+            if i > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(&t.class_str());
+            buf.push(' ');
+            buf.push_str(&t.path);
+        }
+        sha256::to_hex(&sha256::sha256(buf.as_bytes()))
+    }
+
+    /// Extract all `sbsp` level sections referenced by the map's `scnr` tag (Step 1.2).
+    pub fn extract_bsps(&self) -> Result<Vec<BspSection>, String> {
+        let scnr = self
+            .tags
+            .iter()
+            .find(|t| t.id == self.scenario_tag_id)
+            .ok_or("scenario tag not found in tag index")?;
+        let scnr_off = scnr.data_va.wrapping_sub(self.magic_delta) as usize;
+        let bsp_count = read_u32(&self.data, scnr_off + 0x5A4)? as usize;
+        let bsp_va = read_u32(&self.data, scnr_off + 0x5A8)?;
+        let bsp_ref_off = bsp_va.wrapping_sub(self.magic_delta) as usize;
+
+        let mut sections = Vec::with_capacity(bsp_count);
+        for bi in 0..bsp_count {
+            let entry_off = bsp_ref_off + bi * 32;
+            let bsp_start = read_u32(&self.data, entry_off)? as usize;
+            let _bsp_size = read_u32(&self.data, entry_off + 4)? as usize;
+            let bsp_va_base = read_u32(&self.data, entry_off + 8)?;
+            let bsp_name_va = read_u32(&self.data, entry_off + 20)?;
+            let bsp_name = read_cstr(&self.data, bsp_name_va.wrapping_sub(self.magic_delta) as usize)?;
+
+            let sbsp_va = read_u32(&self.data, bsp_start)?;
+            let sbsp_sig = &self.data[bsp_start + 20..bsp_start + 24];
+            if sbsp_sig != b"psbs" {
+                return Err(format!("BSP {} bad signature {:?}", bi, sbsp_sig));
+            }
+            let bsp_delta = bsp_va_base.wrapping_sub(bsp_start as u32);
+            let sbsp_off = sbsp_va.wrapping_sub(bsp_delta) as usize;
+
+            let min_x = read_f32(&self.data, sbsp_off + 0x0C8)?;
+            let max_x = read_f32(&self.data, sbsp_off + 0x0CC)?;
+            let min_y = read_f32(&self.data, sbsp_off + 0x0D0)?;
+            let max_y = read_f32(&self.data, sbsp_off + 0x0D4)?;
+            let min_z = read_f32(&self.data, sbsp_off + 0x0D8)?;
+            let max_z = read_f32(&self.data, sbsp_off + 0x0DC)?;
+
+            let surf_cnt = read_u32(&self.data, sbsp_off + 0x0F8)? as usize;
+            let surf_va = read_u32(&self.data, sbsp_off + 0x0FC)?;
+            let surf_off = surf_va.wrapping_sub(bsp_delta) as usize;
+            let mut surfaces = Vec::with_capacity(surf_cnt);
+            for si in 0..surf_cnt {
+                let o = surf_off + si * 6;
+                surfaces.push([
+                    read_u16(&self.data, o)?,
+                    read_u16(&self.data, o + 2)?,
+                    read_u16(&self.data, o + 4)?,
+                ]);
+            }
+
+            // Lightmaps -> Materials -> Xbox compressed vertices (32 bytes each)
+            let lm_cnt = read_u32(&self.data, sbsp_off + 0x104)? as usize;
+            let lm_va = read_u32(&self.data, sbsp_off + 0x108)?;
+            let lm_off = lm_va.wrapping_sub(bsp_delta) as usize;
+            let mut materials = Vec::new();
+            let mut actual_min = [f32::INFINITY; 3];
+            let mut actual_max = [f32::NEG_INFINITY; 3];
+
+            for li in 0..lm_cnt {
+                let loff = lm_off + li * 32;
+                let lightmap_index = read_i16(&self.data, loff)?;
+                let mat_cnt = read_u32(&self.data, loff + 20)? as usize;
+                let mat_va = read_u32(&self.data, loff + 24)?;
+                let mat_base = mat_va.wrapping_sub(bsp_delta) as usize;
+
+                for mi in 0..mat_cnt {
+                    let moff = mat_base + mi * 256;
+                    let sh_cls_raw: [u8; 4] = self.data[moff..moff + 4].try_into().unwrap();
+                    let sh_cls_rev = [sh_cls_raw[3], sh_cls_raw[2], sh_cls_raw[1], sh_cls_raw[0]];
+                    let shader_class = String::from_utf8_lossy(&sh_cls_rev).into_owned();
+                    let sh_name_va = read_u32(&self.data, moff + 4)?;
+                    let shader_path = if sh_name_va != 0 {
+                        read_cstr(&self.data, sh_name_va.wrapping_sub(self.magic_delta) as usize)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+
+                    let surface_start = read_u32(&self.data, moff + 0x14)?;
+                    let surface_count = read_u32(&self.data, moff + 0x18)?;
+                    let vert_count = read_u32(&self.data, moff + 0xB4)? as usize;
+                    let cv_size = read_u32(&self.data, moff + 0xEC)? as usize;
+                    let cv_ptr = read_u32(&self.data, moff + 0xF8)?;
+
+                    let mut vertices = Vec::with_capacity(vert_count);
+                    if vert_count > 0 && cv_ptr != 0 && cv_size >= vert_count * 32 {
+                        let cv_off = cv_ptr.wrapping_sub(bsp_delta) as usize;
+                        for vi in 0..vert_count {
+                            let vo = cv_off + vi * 32;
+                            let pos = [
+                                read_f32(&self.data, vo)?,
+                                read_f32(&self.data, vo + 4)?,
+                                read_f32(&self.data, vo + 8)?,
+                            ];
+                            let uv = [
+                                read_f32(&self.data, vo + 24)?,
+                                read_f32(&self.data, vo + 28)?,
+                            ];
+                            for k in 0..3 {
+                                if pos[k] < actual_min[k] {
+                                    actual_min[k] = pos[k];
+                                }
+                                if pos[k] > actual_max[k] {
+                                    actual_max[k] = pos[k];
+                                }
+                            }
+                            vertices.push(BspVertex { pos, uv });
+                        }
+                    }
+
+                    materials.push(BspMaterial {
+                        shader_class,
+                        shader_path,
+                        lightmap_index,
+                        surface_start,
+                        surface_count,
+                        vertices,
+                    });
+                }
+            }
+
+            // Clusters (+0x134, 104 bytes each) & PVS cluster_data (+0x140) & portals (+0x154)
+            let cl_cnt = read_u32(&self.data, sbsp_off + 0x134)? as usize;
+            let cl_va = read_u32(&self.data, sbsp_off + 0x138)?;
+            let cl_off = cl_va.wrapping_sub(bsp_delta) as usize;
+            let cd_size = read_u32(&self.data, sbsp_off + 0x140)? as usize;
+            let cd_ptr = read_u32(&self.data, sbsp_off + 0x14C)?;
+            let portal_count = read_u32(&self.data, sbsp_off + 0x154)? as usize;
+
+            let cluster_pvs = if cd_size > 0 && cd_ptr != 0 {
+                let cd_off = cd_ptr.wrapping_sub(bsp_delta) as usize;
+                self.data
+                    .get(cd_off..cd_off + cd_size)
+                    .unwrap_or(&[])
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+
+            let mut clusters = Vec::with_capacity(cl_cnt);
+            for ci in 0..cl_cnt {
+                let coff = cl_off + ci * 104;
+                let sc_cnt = read_u32(&self.data, coff + 0x34)? as usize;
+                let sc_va = read_u32(&self.data, coff + 0x38)?;
+                let mut seen = HashSet::new();
+                let mut surface_indices = Vec::new();
+                if sc_cnt > 0 && sc_va != 0 {
+                    let sc_off = sc_va.wrapping_sub(bsp_delta) as usize;
+                    for si in 0..sc_cnt {
+                        let soff = sc_off + si * 36;
+                        let idx_cnt = read_u32(&self.data, soff + 24)? as usize;
+                        let idx_va = read_u32(&self.data, soff + 28)?;
+                        if idx_cnt > 0 && idx_va != 0 {
+                            let ioff = idx_va.wrapping_sub(bsp_delta) as usize;
+                            for k in 0..idx_cnt {
+                                let surf_i = read_u32(&self.data, ioff + k * 4)?;
+                                if seen.insert(surf_i) {
+                                    surface_indices.push(surf_i);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let p_cnt = read_u32(&self.data, coff + 0x5C)? as usize;
+                let p_va = read_u32(&self.data, coff + 0x60)?;
+                let mut portal_indices = Vec::with_capacity(p_cnt);
+                if p_cnt > 0 && p_va != 0 {
+                    let poff = p_va.wrapping_sub(bsp_delta) as usize;
+                    for k in 0..p_cnt {
+                        portal_indices.push(read_u16(&self.data, poff + k * 2)?);
+                    }
+                }
+
+                clusters.push(BspCluster {
+                    index: ci as u32,
+                    surface_indices,
+                    portal_indices,
+                });
+            }
+
+            let bounds_min = if actual_min[0].is_finite() {
+                actual_min
+            } else {
+                [min_x, min_y, min_z]
+            };
+            let bounds_max = if actual_max[0].is_finite() {
+                actual_max
+            } else {
+                [max_x, max_y, max_z]
+            };
+            let ground_area = (bounds_max[0] - bounds_min[0]).max(0.0)
+                * (bounds_max[1] - bounds_min[1]).max(0.0);
+
+            sections.push(BspSection {
+                index: bi,
+                name: bsp_name,
+                bounds_min,
+                bounds_max,
+                ground_area,
+                surfaces,
+                materials,
+                clusters,
+                portal_count,
+                cluster_pvs,
+            });
+        }
+
+        Ok(sections)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn reads_synthetic_xbox_map_header_and_tag_index() {
+        let mut data = vec![0u8; 4096];
+        data[0..4].copy_from_slice(&MAP_MAGIC_HEAD);
+        put_u32(&mut data, 4, XBOX_VERSION);
+        put_u32(&mut data, 8, 4096);
+        put_u32(&mut data, 16, 2048); // tag_index_offset
+        put_u32(&mut data, 20, 2048);
+        data[32..36].copy_from_slice(b"test");
+        data[64..69].copy_from_slice(b"01.10");
+        data[2044..2048].copy_from_slice(&MAP_MAGIC_FOOT);
+
+        let idx = 2048usize;
+        let va_base = 0x803a_6000u32;
+        let tag_arr_off = idx + XBOX_INDEX_HEADER_SIZE;
+        let tag_arr_va = va_base + XBOX_INDEX_HEADER_SIZE as u32;
+        put_u32(&mut data, idx, tag_arr_va);
+        put_u32(&mut data, idx + 4, 0xE174_0000);
+        put_u32(&mut data, idx + 12, 1); // 1 tag
+        data[idx + 32..idx + 36].copy_from_slice(b"sgat");
+
+        let name_off = tag_arr_off + XBOX_TAG_ENTRY_SIZE;
+        let name_va = tag_arr_va + XBOX_TAG_ENTRY_SIZE as u32;
+        data[tag_arr_off..tag_arr_off + 4].copy_from_slice(b"rncs");
+        put_u32(&mut data, tag_arr_off + 12, 0xE174_0000);
+        put_u32(&mut data, tag_arr_off + 16, name_va);
+        put_u32(&mut data, tag_arr_off + 20, name_va + 32);
+        data[name_off..name_off + 11].copy_from_slice(b"levels\\t\\t\0");
+
+        let map = HaloMap::from_bytes(&data).expect("valid synthetic map");
+        assert_eq!(map.header.name, "test");
+        assert_eq!(map.tags.len(), 1);
+        assert_eq!(map.tags[0].class_str(), "scnr");
+        assert_eq!(map.tags[0].path, "levels\\t\\t");
+        assert_eq!(map.tag_list_sha256().len(), 64);
+    }
+}

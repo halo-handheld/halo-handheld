@@ -1,6 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["crates/halo-psp"]
+members = [
+    "crates/pack-format",
+    "crates/psp-math",
+    "crates/halo-prof",
+    "crates/halo-tags",
+    "crates/halo-cook",
+    "crates/halo-psp",
+    "tools/perf-report",
+]
+default-members = [
+    "crates/pack-format",
+    "crates/psp-math",
+    "crates/halo-prof",
+    "crates/halo-tags",
+    "crates/halo-cook",
+    "tools/perf-report",
+]
 
 [workspace.package]
 edition = "2021"
@@ -12,6 +28,12 @@ publish = false
 #   cargo install --locked --git https://github.com/overdrivenpotato/rust-psp \
 #     --rev 0aeb0b54fff77497959fc62ac4e433d382dd11d9 cargo-psp
 psp = { git = "https://github.com/overdrivenpotato/rust-psp", rev = "0aeb0b54fff77497959fc62ac4e433d382dd11d9" }
+bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+pack-format = { path = "crates/pack-format" }
+psp-math = { path = "crates/psp-math" }
+halo-prof = { path = "crates/halo-prof" }
+halo-tags = { path = "crates/halo-tags" }
 
 [profile.release]
 opt-level = 3

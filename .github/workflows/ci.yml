@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Run host tests
+        run: cargo test --locked
+
+  psp-build:
+    name: PSP cross build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-psp (pinned rev)
+        run: |
+          cargo install --locked \
+            --git https://github.com/overdrivenpotato/rust-psp \
+            --rev 0aeb0b54fff77497959fc62ac4e433d382dd11d9 \
+            cargo-psp
+      - name: Build halo-psp (profiler on)
+        run: ./tools/build-eboot.sh --release
+      - name: Build halo-psp (profiler off, verify no profiler symbols)
+        run: |
+          (cd crates/halo-psp && cargo psp --release --no-default-features)
+      - name: Upload EBOOT.PBP
+        uses: actions/upload-artifact@v4
+        with:
+          name: halo-psp-eboot
+          path: target/mipsel-sony-psp/release/EBOOT.PBP

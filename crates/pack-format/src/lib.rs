@@ -1,0 +1,203 @@
+//! Pack layout shared by `halo-cook` (writer) and `halo-psp` (reader).
+#![no_std]
+
+use bytemuck::{Pod, Zeroable};
+
+pub const PACK_MAGIC: [u8; 4] = *b"HPAK";
+pub const PACK_VERSION: u32 = 1;
+
+/// Flat, 16-byte-aligned level section pack header (40 bytes, matches PLAN.md).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub cluster_count: u32,
+    pub clusters_offset: u32,    // offset from the start of the pack
+    pub texture_count: u32,
+    pub textures_offset: u32,
+    pub visibility_offset: u32,  // one bit row per cluster
+    pub collision_offset: u32,
+    pub far_tiles_offset: u32,   // 0 if the section has no distant terrain
+    pub pathfinding_offset: u32, // walkable surfaces for AI routes
+}
+
+/// Packed GE vertex: GU_TEXTURE_16BIT | GU_COLOR_5650 | GU_VERTEX_16BIT (12 bytes).
+/// Positions are 16-bit signed integers scaled by the cluster's local bounding transform.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackVertex {
+    pub u: i16,
+    pub v: i16,
+    pub color565: u16,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
+
+/// One cluster record inside the pack's cluster table (64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackCluster {
+    /// Center of the cluster's quantization box in world units.
+    pub center: [f32; 3],
+    /// Half-extents of the quantization box (maps i16::MAX -> extent).
+    pub scale: [f32; 3],
+    /// Axis-aligned bounding box min/max in world coordinates.
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    /// Byte offset from start of pack to `PackVertex` array (16-byte aligned).
+    pub vertices_offset: u32,
+    /// Number of vertices (3 per triangle; non-indexed triangle list for GE fast path).
+    pub vertex_count: u32,
+    /// Byte offset from start of pack to prebuilt GE display list (0 if none).
+    pub display_list_offset: u32,
+    /// Flat RGB565 cluster debug color (used in Step 1.3 before textures/lightmaps).
+    pub flat_color565: u16,
+    pub _pad: u16,
+}
+
+/// Pack RGBA8888 into PSP RGB5650 (R in bits 0..5, G in 5..11, B in 11..16).
+#[inline]
+pub const fn rgb_to_psp5650(r: u8, g: u8, b: u8) -> u16 {
+    let r5 = (r as u16) >> 3;
+    let g6 = (g as u16) >> 2;
+    let b5 = (b as u16) >> 3;
+    (b5 << 11) | (g6 << 5) | r5
+}
+
+/// Quantize a world-space position relative to `center` and `scale` into i16.
+#[inline]
+pub fn quantize_pos(p: [f32; 3], center: [f32; 3], scale: [f32; 3]) -> [i16; 3] {
+    let mut out = [0i16; 3];
+    let mut i = 0;
+    while i < 3 {
+        let s = if scale[i] > 1e-6 { scale[i] } else { 1.0 };
+        let norm = (p[i] - center[i]) / s;
+        let clamped = if norm < -1.0 {
+            -1.0
+        } else if norm > 1.0 {
+            1.0
+        } else {
+            norm
+        };
+        out[i] = (clamped * 32767.0) as i16;
+        i += 1;
+    }
+    out
+}
+
+/// Returns true if cluster `from` can see cluster `to`, read from the precomputed bit table.
+pub fn cluster_visible(table: &[u8], cluster_count: u32, from: u32, to: u32) -> bool {
+    if from >= cluster_count || to >= cluster_count {
+        return false;
+    }
+    let row_bytes = (cluster_count as usize + 7) / 8;
+    let idx = from as usize * row_bytes + to as usize / 8;
+    if idx >= table.len() {
+        return false;
+    }
+    let byte = table[idx];
+    byte & (1 << (to % 8)) != 0
+}
+
+/// Set visibility bit `(from, to)` in a precomputed visibility bit table.
+pub fn set_cluster_visible(table: &mut [u8], cluster_count: u32, from: u32, to: u32) {
+    if from >= cluster_count || to >= cluster_count {
+        return;
+    }
+    let row_bytes = (cluster_count as usize + 7) / 8;
+    let idx = from as usize * row_bytes + to as usize / 8;
+    if idx < table.len() {
+        table[idx] |= 1 << (to % 8);
+    }
+}
+
+/// Validate and borrow a `PackHeader` from raw pack bytes.
+pub fn parse_header(bytes: &[u8]) -> Option<&PackHeader> {
+    if bytes.len() < core::mem::size_of::<PackHeader>() {
+        return None;
+    }
+    let hdr: &PackHeader = bytemuck::try_from_bytes(&bytes[..core::mem::size_of::<PackHeader>()]).ok()?;
+    if hdr.magic != PACK_MAGIC || hdr.version != PACK_VERSION {
+        return None;
+    }
+    Some(hdr)
+}
+
+/// Borrow the cluster slice from raw pack bytes.
+pub fn pack_clusters<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<&'a [PackCluster]> {
+    let start = hdr.clusters_offset as usize;
+    let count = hdr.cluster_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<PackCluster>())?;
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..end]).ok()
+}
+
+/// Borrow one cluster's vertices from raw pack bytes.
+pub fn cluster_vertices<'a>(bytes: &'a [u8], cluster: &PackCluster) -> Option<&'a [PackVertex]> {
+    let start = cluster.vertices_offset as usize;
+    let count = cluster.vertex_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<PackVertex>())?;
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_size_is_stable() {
+        assert_eq!(core::mem::size_of::<PackHeader>(), 40);
+    }
+
+    #[test]
+    fn vertex_and_cluster_sizes_are_aligned() {
+        assert_eq!(core::mem::size_of::<PackVertex>(), 12);
+        assert_eq!(core::mem::size_of::<PackCluster>(), 64);
+    }
+
+    #[test]
+    fn cluster_visible_reads_the_right_bit() {
+        // 10 clusters, so 2 bytes per row. Cluster 3 sees cluster 9 only.
+        let mut table = [0u8; 20];
+        table[3 * 2 + 1] = 1 << 1;
+        assert!(cluster_visible(&table, 10, 3, 9));
+        assert!(!cluster_visible(&table, 10, 3, 8));
+        assert!(!cluster_visible(&table, 10, 9, 3));
+    }
+
+    #[test]
+    fn set_and_read_visibility_bit() {
+        let mut table = [0u8; 20];
+        set_cluster_visible(&mut table, 10, 4, 7);
+        assert!(cluster_visible(&table, 10, 4, 7));
+        assert!(!cluster_visible(&table, 10, 7, 4));
+    }
+
+    #[test]
+    fn pack_header_round_trip() {
+        let hdr = PackHeader {
+            magic: PACK_MAGIC,
+            version: PACK_VERSION,
+            cluster_count: 2,
+            clusters_offset: 48,
+            texture_count: 0,
+            textures_offset: 0,
+            visibility_offset: 0,
+            collision_offset: 0,
+            far_tiles_offset: 0,
+            pathfinding_offset: 0,
+        };
+        let bytes = bytemuck::bytes_of(&hdr);
+        let parsed = parse_header(bytes).expect("valid header");
+        assert_eq!(*parsed, hdr);
+    }
+}

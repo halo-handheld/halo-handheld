@@ -1,5 +1,7 @@
 /target
-# Game data never goes in the repo (PLAN.md "Ground rules").
-/data
+**/*.rs.bk
 *.map
+*.hpak
 *.iso
+*.xiso
+.DS_Store

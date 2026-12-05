@@ -1,0 +1,112 @@
+use halo_cook::{cook_bsp, CookOptions};
+use halo_tags::HaloMap;
+use std::{env, fs, path::Path, process};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("Usage: halo-cook <map_file> [--out <dir>] [--bsp <index>] [--no-split]");
+        process::exit(2);
+    }
+
+    let mut map_path = None;
+    let mut out_dir = None;
+    let mut bsp_index: Option<usize> = None;
+    let mut opts = CookOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out_dir = args.get(i).cloned();
+            }
+            "--bsp" => {
+                i += 1;
+                bsp_index = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--no-split" => opts.split_edges = false,
+            p if !p.starts_with("--") => map_path = Some(p.to_string()),
+            other => {
+                eprintln!("Unknown arg: {}", other);
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let map_path = map_path.expect("missing map path");
+    let map = HaloMap::open(&map_path).unwrap_or_else(|e| {
+        eprintln!("Failed to open {}: {}", map_path, e);
+        process::exit(1);
+    });
+
+    println!(
+        "Map: {} (build {}, Xbox v{}, {} tags)",
+        map.header.name,
+        map.header.build,
+        map.header.version,
+        map.tags.len()
+    );
+    println!("Tag-list SHA-256: {}", map.tag_list_sha256());
+
+    let bsps = map.extract_bsps().unwrap_or_else(|e| {
+        eprintln!("Failed to extract BSPs: {}", e);
+        process::exit(1);
+    });
+
+    for b in &bsps {
+        println!(
+            "  BSP[{}] {} | tris={} clusters={} portals={} area={:.1} m^2 | bounds=({:.1}..{:.1}, {:.1}..{:.1}, {:.1}..{:.1})",
+            b.index,
+            b.name,
+            b.surfaces.len(),
+            b.clusters.len(),
+            b.portal_count,
+            b.ground_area,
+            b.bounds_min[0], b.bounds_max[0],
+            b.bounds_min[1], b.bounds_max[1],
+            b.bounds_min[2], b.bounds_max[2],
+        );
+    }
+
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(&dir).unwrap();
+        let targets: Vec<usize> = match bsp_index {
+            Some(idx) => vec![idx],
+            None => {
+                // Default: largest ground-area BSP (Step 1.2/1.3: outdoor section of b30)
+                let best = bsps
+                    .iter()
+                    .max_by(|a, b| a.ground_area.total_cmp(&b.ground_area))
+                    .map(|b| b.index)
+                    .unwrap_or(0);
+                vec![best]
+            }
+        };
+        for bi in targets {
+            let bsp = &bsps[bi];
+            let (pack, stats) = cook_bsp(bsp, &opts).unwrap_or_else(|e| {
+                eprintln!("Cook failed for BSP {}: {}", bi, e);
+                process::exit(1);
+            });
+            let out_path = Path::new(&dir).join(format!("bsp{}.hpak", bi));
+            fs::write(&out_path, &pack).unwrap();
+            let mb = stats.pack_bytes as f64 / (1024.0 * 1024.0);
+            println!(
+                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} tris={} -> {} (+{:.2}%)",
+                stats.bsp_name,
+                out_path.display(),
+                mb,
+                stats.clusters,
+                stats.input_triangles,
+                stats.output_triangles,
+                stats.added_triangle_pct,
+            );
+            if stats.pack_bytes > 9 * 1024 * 1024 {
+                eprintln!("WARNING: pack exceeds 9 MB level section slot!");
+                process::exit(1);
+            }
+        }
+    }
+}
