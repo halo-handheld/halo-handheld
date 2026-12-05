@@ -55,7 +55,6 @@ const SCREEN_HEIGHT: u32 = 272;
 const BUF_WIDTH: u32 = 512;
 const VBLANKS_PER_FRAME: u32 = 2;
 const MAX_CACHED_TEXTURES: usize = 128;
-const METERS_PER_WU: f32 = 3.048;
 
 static GE_FINISH_US: AtomicU32 = AtomicU32::new(0);
 
@@ -120,18 +119,23 @@ static FP_WEAPON_VERTS: [ColorVert; 36] = [
     ColorVert { color: 0xFF38_4048, x:  0.06, y: -0.08, z: -0.05 },
 ];
 
-const SKY_SEGS: usize = 12;
-const SKY_VERTS_COUNT: usize = SKY_SEGS * 9;
+const SKY_SEGS: usize = 16;
+const SKY_VERTS_COUNT: usize = SKY_SEGS * 15;
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
 fn init_sky_dome(horizon_abgr: u32) {
-    let mid_abgr: u32 = 0xFFD0_9450;
-    let zenith_abgr: u32 = 0xFFB8_6828;
-    let r = 40.0f32;
-    let z_bot = -6.0f32;
-    let z_mid = 16.0f32;
-    let z_top = 38.0f32;
-    let r_mid = 34.0f32;
+    // 4-ring sky dome with a solid fog-matched horizon mist band (nadir -> +8 deg)
+    // so 100%-fogged cliffs, hills, trees & buildings dissolve seamlessly into the sky!
+    // Gentle Halo CE sky gradient: solid fog mist up to +20 deg (covering canyon cliff tops!)
+    // then smoothly deepening toward Halo sky blue at zenith so tall fogged cliffs never silhouette!
+    let mid_abgr: u32 = 0xFFD4_A46C;
+    let zenith_abgr: u32 = 0xFFC4_8648;
+    let r = 22.0f32;
+    let r_mid = 17.0f32;
+    let z_nadir = -22.0f32;
+    let z_band = 8.0f32;
+    let z_mid = 15.0f32;
+    let z_top = 22.0f32;
 
     let mut idx = 0usize;
     for s in 0..SKY_SEGS {
@@ -139,23 +143,34 @@ fn init_sky_dome(horizon_abgr: u32) {
         let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SKY_SEGS as f32);
         let (s0, c0) = sim_sin_cos(a0);
         let (s1, c1) = sim_sin_cos(a1);
-        let b0 = ColorVert { color: horizon_abgr, x: c0 * r, y: s0 * r, z: z_bot };
-        let b1 = ColorVert { color: horizon_abgr, x: c1 * r, y: s1 * r, z: z_bot };
+        let n0 = ColorVert { color: horizon_abgr, x: c0 * r, y: s0 * r, z: z_nadir };
+        let n1 = ColorVert { color: horizon_abgr, x: c1 * r, y: s1 * r, z: z_nadir };
+        let b0 = ColorVert { color: horizon_abgr, x: c0 * r, y: s0 * r, z: z_band };
+        let b1 = ColorVert { color: horizon_abgr, x: c1 * r, y: s1 * r, z: z_band };
         let m0 = ColorVert { color: mid_abgr, x: c0 * r_mid, y: s0 * r_mid, z: z_mid };
         let m1 = ColorVert { color: mid_abgr, x: c1 * r_mid, y: s1 * r_mid, z: z_mid };
         let top = ColorVert { color: zenith_abgr, x: 0.0, y: 0.0, z: z_top };
         unsafe {
-            SKY_DOME[idx] = b0;
-            SKY_DOME[idx + 1] = m0;
-            SKY_DOME[idx + 2] = b1;
-            SKY_DOME[idx + 3] = b1;
-            SKY_DOME[idx + 4] = m0;
-            SKY_DOME[idx + 5] = m1;
-            SKY_DOME[idx + 6] = m0;
-            SKY_DOME[idx + 7] = top;
-            SKY_DOME[idx + 8] = m1;
+            // Solid horizon-mist lower skirt (nadir -> +3.2 wu)
+            SKY_DOME[idx] = n0;
+            SKY_DOME[idx + 1] = b0;
+            SKY_DOME[idx + 2] = n1;
+            SKY_DOME[idx + 3] = n1;
+            SKY_DOME[idx + 4] = b0;
+            SKY_DOME[idx + 5] = b1;
+            // Horizon mist -> mid sky gradient
+            SKY_DOME[idx + 6] = b0;
+            SKY_DOME[idx + 7] = m0;
+            SKY_DOME[idx + 8] = b1;
+            SKY_DOME[idx + 9] = b1;
+            SKY_DOME[idx + 10] = m0;
+            SKY_DOME[idx + 11] = m1;
+            // Mid sky -> zenith cap
+            SKY_DOME[idx + 12] = m0;
+            SKY_DOME[idx + 13] = top;
+            SKY_DOME[idx + 14] = m1;
         }
-        idx += 9;
+        idx += 15;
     }
     unsafe {
         sys::sceKernelDcacheWritebackRange(
@@ -273,7 +288,7 @@ fn find_camera_clusters(clusters: &[PackCluster], cam: [f32; 3]) -> ([u32; 8], u
     (out, cnt)
 }
 
-unsafe fn apply_surface_preset(preset: SurfacePreset) {
+unsafe fn apply_surface_preset(preset: SurfacePreset, fog_abgr: u32) {
     match preset {
         SurfacePreset::Opaque => {
             sys::sceGuDisable(GuState::AlphaTest);
@@ -281,18 +296,22 @@ unsafe fn apply_surface_preset(preset: SurfacePreset) {
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuDepthMask(0);
             sys::sceGuEnable(GuState::CullFace);
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
         }
         SurfacePreset::AlphaTest => {
             sys::sceGuEnable(GuState::AlphaTest);
             sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x7F, 0xFF);
             sys::sceGuDisable(GuState::Blend);
             sys::sceGuDepthMask(0);
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
         }
         SurfacePreset::Additive => {
             sys::sceGuDisable(GuState::AlphaTest);
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
             sys::sceGuDepthMask(1);
+            // Additive surfaces fog to black so glows/waterfalls dissolve cleanly instead of bright boxes
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
         }
         SurfacePreset::AlphaBlend => {
             sys::sceGuDisable(GuState::AlphaTest);
@@ -305,6 +324,7 @@ unsafe fn apply_surface_preset(preset: SurfacePreset) {
                 0,
             );
             sys::sceGuDepthMask(1);
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
         }
     }
 }
@@ -839,7 +859,8 @@ unsafe fn psp_main_inner() {
     );
     let mut tex_vram_used_bytes: usize = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
 
-    init_sky_dome(base_view_cfg.sky_color_abgr);
+    let mut last_sky_dome_abgr: u32 = 0xFFDC_B686;
+    init_sky_dome(last_sky_dome_abgr);
 
     let dl_ptr0 = boot_mem.display_block.ptr as *mut c_void;
     let dl_ptr1 = boot_mem.display_block.ptr.add(1024 * 1024) as *mut c_void;
@@ -1182,17 +1203,30 @@ unsafe fn psp_main_inner() {
             base_view_cfg
         };
         let frontend_3d = menu.is_frontend() && ui_assets::is_loaded();
-        let sky_abgr = if frontend_3d { 0xFF12_0602 } else { view_cfg.sky_color_abgr };
+        let is_outdoor = view_cfg.distant_terrain != 0;
+        // Classic PSP / Minecraft distance fog: fog reaches 100% opaque BEFORE far_plane & cull limits
+        // so distant clusters, corridors, props & enemies dissolve seamlessly into atmospheric mist!
+        let sky_abgr = if frontend_3d {
+            0xFF12_0602
+        } else if is_outdoor {
+            0xFFDC_B686
+        } else {
+            0xFF28_201A
+        };
+        if is_outdoor && sky_abgr != last_sky_dome_abgr {
+            init_sky_dome(sky_abgr);
+            last_sky_dome_abgr = sky_abgr;
+        }
         sys::sceGuClearColor(sky_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
-        // Enforce generous world clip planes so buildings, corridors & valleys NEVER cut out transparently!
-        // (World uses near=0.22 for 2.75x sharper 16-bit Z-buffer precision; FP weapon clears depth & uses near=0.01.)
-        let min_far = if view_cfg.distant_terrain != 0 { 88.0f32 } else { 26.0f32 };
-        let min_fog = if view_cfg.distant_terrain != 0 { 48.0f32 } else { 15.0f32 };
-        let far_plane = (view_cfg.far_plane / METERS_PER_WU).max(min_far);
-        let fog_start = (view_cfg.fog_start / METERS_PER_WU).max(min_fog);
+        let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
+        let (fog_start, fog_end, far_plane) = if is_outdoor {
+            (18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
+        } else {
+            (8.5f32 * zoom_mul, 22.0f32 * zoom_mul, 25.0f32 * zoom_mul)
+        };
         let fov_deg = if player.scoped { 38.0f32 } else { 65.0f32 };
         let half_tan_y = if player.scoped { 0.3443f32 } else { 0.63707f32 };
 
@@ -1284,7 +1318,7 @@ unsafe fn psp_main_inner() {
             }
 
             sys::sceGuEnable(GuState::Fog);
-            sys::sceGuFog(fog_start, far_plane, sky_abgr);
+            sys::sceGuFog(fog_start, fog_end, sky_abgr);
 
             let bytes = active_pack;
             if let Some(hdr) = parse_header(bytes) {
@@ -1436,7 +1470,7 @@ unsafe fn psp_main_inner() {
                         let b = &batches[cmd.batch_idx as usize];
 
                         if b.preset != bound_preset {
-                            apply_surface_preset(SurfacePreset::from_u8(b.preset));
+                            apply_surface_preset(SurfacePreset::from_u8(b.preset), sky_abgr);
                             bound_preset = b.preset;
                         }
                         if b.texture_index != bound_tex {
@@ -1496,7 +1530,7 @@ unsafe fn psp_main_inner() {
                         let sw_out = 52.0f32;
                         let sw_in = 45.0f32;
                         let mut near_tile_tris = 0u32;
-                        apply_surface_preset(SurfacePreset::Opaque);
+                        apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
 
                         let mut ft_order = [(0usize, 0.0f32); 256];
                         let mut ft_cnt = 0usize;
@@ -1626,7 +1660,7 @@ unsafe fn psp_main_inner() {
                         }
                     }
 
-                    apply_surface_preset(SurfacePreset::Opaque);
+                    apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
                     sys::sceGuTexScale(1.0, 1.0);
                 }
             }
@@ -1637,6 +1671,7 @@ unsafe fn psp_main_inner() {
                 &frustum.planes,
                 right,
                 cam_up,
+                sky_abgr,
                 &mut texture_changes,
             );
             triangles_drawn += obj_tris;
@@ -1651,6 +1686,7 @@ unsafe fn psp_main_inner() {
                     &frustum.planes,
                     cam_pos,
                     active_mission_id != 0,
+                    sky_abgr,
                     prop_budget,
                     &mut texture_changes,
                 );

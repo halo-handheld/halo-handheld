@@ -145,6 +145,7 @@ pub unsafe fn draw_world_props(
     frustum_planes: &[[f32; 4]; 6],
     cam_pos: [f32; 3],
     is_outdoor: bool,
+    fog_abgr: u32,
     tri_budget: u32,
     tex_changes: &mut u32,
 ) -> u32 {
@@ -163,7 +164,7 @@ pub unsafe fn draw_world_props(
     }
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
-    let max_dist_large = if is_outdoor { 72.0f32 } else { 36.0f32 };
+    let max_dist_large = if is_outdoor { 56.0f32 } else { 26.0f32 };
     let max_dist_small = if is_outdoor { 28.0f32 } else { 22.0f32 };
 
     let mut list = [DrawInst {
@@ -370,6 +371,7 @@ pub unsafe fn draw_world_props(
                         sys::sceGuDisable(GuState::Blend);
                         sys::sceGuDepthMask(0);
                         sys::sceGuDisable(GuState::CullFace);
+                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                     }
                     PROP_BLEND_ALPHA_BLEND => {
                         sys::sceGuDisable(GuState::AlphaTest);
@@ -383,6 +385,7 @@ pub unsafe fn draw_world_props(
                         );
                         sys::sceGuDepthMask(1);
                         sys::sceGuDisable(GuState::CullFace);
+                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                     }
                     PROP_BLEND_ADDITIVE => {
                         sys::sceGuDisable(GuState::AlphaTest);
@@ -396,12 +399,14 @@ pub unsafe fn draw_world_props(
                         );
                         sys::sceGuDepthMask(1);
                         sys::sceGuDisable(GuState::CullFace);
+                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
                     }
                     _ => {
                         sys::sceGuDisable(GuState::AlphaTest);
                         sys::sceGuDisable(GuState::Blend);
                         sys::sceGuDepthMask(0);
                         sys::sceGuEnable(GuState::CullFace);
+                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                     }
                 }
                 last_blend = part.blend;
@@ -453,6 +458,7 @@ pub unsafe fn draw_world_props(
     sys::sceGuDisable(GuState::Blend);
     sys::sceGuDisable(GuState::AlphaTest);
     sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
     sys::sceGuTexScale(1.0, 1.0);
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();

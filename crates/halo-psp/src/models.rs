@@ -505,6 +505,7 @@ impl SharedAssets {
         frustum_planes: &[[f32; 4]; 6],
         cam_right: [f32; 3],
         cam_up: [f32; 3],
+        fog_abgr: u32,
         tex_changes: &mut u32,
     ) -> (u32, u32, u32) {
         let mut tris = 0u32;
@@ -588,7 +589,7 @@ impl SharedAssets {
 
         // 1. Enemies (culled by distance + frustum, Step 3.8)
         let ppos_e = world.player().pos;
-        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 24.0 * 24.0 } else { 48.0 * 48.0 };
+        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 24.0 * 24.0 } else { 54.0 * 54.0 };
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || b.health <= 0.0 {
                 continue;
@@ -687,6 +688,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
@@ -727,6 +729,7 @@ impl SharedAssets {
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                 tris += (wi / 3) as u32;
             }
         }
@@ -744,6 +747,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
@@ -782,6 +786,7 @@ impl SharedAssets {
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                 tris += (wi / 3) as u32;
             }
         }
