@@ -93,6 +93,21 @@ pub unsafe fn draw_hud(world: &World) -> HudDrawnState {
     // Center dot
     draw_rect(cx - 1, cy - 1, cx + 1, cy + 1, xhair_col);
 
+    // Authentic Halo CE M6D 2x Scope binocular brackets & outer reticle
+    if p.scoped {
+        let sc = 0xC0FF_D040;
+        draw_rect(cx - 72, cy - 48, cx - 54, cy - 46, sc);
+        draw_rect(cx - 72, cy - 48, cx - 70, cy - 30, sc);
+        draw_rect(cx + 54, cy - 48, cx + 72, cy - 46, sc);
+        draw_rect(cx + 70, cy - 48, cx + 72, cy - 30, sc);
+        draw_rect(cx - 72, cy + 46, cx - 54, cy + 48, sc);
+        draw_rect(cx - 72, cy + 30, cx - 70, cy + 48, sc);
+        draw_rect(cx + 54, cy + 46, cx + 72, cy + 48, sc);
+        draw_rect(cx + 70, cy + 30, cx + 72, cy + 48, sc);
+        draw_rect(cx - 64, cy, cx - 22, cy + 1, 0x90FF_D040);
+        draw_rect(cx + 22, cy, cx + 64, cy + 1, 0x90FF_D040);
+    }
+
     // 2. Top-right Shield & Health bars
     let bar_x = 372i16;
     let bar_w = 100i16;
@@ -137,6 +152,12 @@ pub unsafe fn draw_hud(world: &World) -> HudDrawnState {
             let _ = write!(ammo_line, "{} {:02}/{:03} G:{}", wname, w.mag_ammo, w.reserve_ammo, p.grenades);
         }
         crate::overlay::Profiler::draw_text(352, 251, 0xFFFF_E080, ammo_line.as_str());
+        if p.scoped {
+            crate::overlay::Profiler::draw_text(cx + 52, cy - 56, 0xFFFF_D040, "2X");
+        }
+        if p.health <= 0.0 {
+            crate::overlay::Profiler::draw_text(184, 124, 0xFF20_40FF, "RESPAWNING...");
+        }
     }
 
     HudDrawnState {

@@ -287,6 +287,11 @@ pub fn cook_bsp_with_pathfinding(
             .and_then(|ti| shader_to_pack_tex.get(ti).copied())
             .unwrap_or(u16::MAX);
         let preset = map_shader_preset(mat.surface_kind) as u8;
+        // Skip untextured additive/alpha-blend light-cone / beam quads (e.g. a30light*, light pin)
+        // that lack a diffuse bitmap and would otherwise render as solid opaque white/blue sky sheets.
+        if pack_tex == u16::MAX && preset >= SurfacePreset::Additive as u8 {
+            return;
+        }
 
         // When a real diffuse texture is bound, vertex color holds pure baked lightmap (white albedo)
         // so GE `TextureEffect::Modulate` produces exact textured + lightmapped shading.

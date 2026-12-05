@@ -444,8 +444,8 @@ impl ViewConfig {
     pub const HALO_OUTDOOR: Self = Self {
         fog_start: 70.0,
         far_plane: 140.0,
-        far_switch_out: 50.0,
-        far_switch_in: 45.0,
+        far_switch_out: 85.0,
+        far_switch_in: 75.0,
         sky_color_abgr: 0xFFE0_BA88,
         distant_terrain: 1,
     };

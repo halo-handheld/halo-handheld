@@ -227,7 +227,7 @@ pub fn cook_shared_pack(
         // Vertex-cluster dense FP weapon models (> 1,000 tris) to ~700 tris for PSP 480x272 screen
         let filtered_tris: Vec<ModelTriangle> = if m.triangles.len() > 260 {
             let extent = scale[0].max(scale[1]).max(scale[2]);
-            let grid_res = if *_is_fp { 16.0 } else { 9.0 };
+            let grid_res = if *_is_fp { 18.0 } else { 18.0 };
             let inv = grid_res / extent.max(1e-4);
             m.triangles
                 .iter()

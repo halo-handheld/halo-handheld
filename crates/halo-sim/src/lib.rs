@@ -322,6 +322,9 @@ pub struct World {
     pub sound_cursor: usize,
     pub rng_state: u32,
     pub script_vm: ScriptVm,
+    pub spawn_pos: [f32; 3],
+    pub spawn_facing: f32,
+    pub respawn_timer: u16,
 }
 
 impl World {
@@ -346,6 +349,9 @@ impl World {
             sound_cursor: 0,
             rng_state: 0x1357_9BDF,
             script_vm: ScriptVm::EMPTY,
+            spawn_pos,
+            spawn_facing,
+            respawn_timer: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -473,6 +479,25 @@ impl World {
         &self.bipeds[self.player_index]
     }
 
+    /// Clear distant non-player AI from a previous BSP on `switch_bsp` so new encounters spawn cleanly.
+    pub fn despawn_distant_ai(&mut self, max_dist_wu: f32) {
+        let p = self.bipeds[self.player_index].pos;
+        let max_d2 = max_dist_wu * max_dist_wu;
+        for i in 0..MAX_BIPEDS {
+            if i == self.player_index || !self.bipeds[i].active {
+                continue;
+            }
+            let b = &self.bipeds[i];
+            let dx = b.pos[0] - p[0];
+            let dy = b.pos[1] - p[1];
+            let dz = b.pos[2] - p[2];
+            if dx * dx + dy * dy + dz * dz > max_d2 || b.health <= 0.0 {
+                self.bipeds[i].active = false;
+                self.ai[i].enabled = false;
+            }
+        }
+    }
+
     /// Deterministic 64-bit FNV-1a world state hash over every active biped and projectile (Steps 2.2, 2.5, 2.8).
     pub fn world_state_hash(&self) -> u64 {
         #[inline]
@@ -542,26 +567,56 @@ impl World {
         self.last_shot_hit = false;
         self.aim_assist_active = false;
 
-        // 1. Apply player controls to player biped
+        // 1. Apply player controls to player biped (with clean 2s auto-respawn if killed!)
         let pi = self.player_index;
-        if self.bipeds[pi].active {
+        if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
+            self.bipeds[pi].scoped = false;
+            self.bipeds[pi].vel[0] *= 0.6;
+            self.bipeds[pi].vel[1] *= 0.6;
+            if self.respawn_timer == 0 {
+                self.respawn_timer = 60; // 2.0 seconds at 30 Hz
+            } else {
+                self.respawn_timer -= 1;
+                if self.respawn_timer == 0 {
+                    let b = &mut self.bipeds[pi];
+                    b.pos = self.spawn_pos;
+                    b.vel = [0.0; 3];
+                    b.yaw = self.spawn_facing;
+                    b.pitch = 0.0;
+                    b.health = 75.0;
+                    b.shield = 75.0;
+                    b.shield_delay_ticks = 0;
+                    b.grenades = 4;
+                    b.weapons[0].mag_ammo = 60;
+                    b.weapons[1].mag_ammo = 12;
+                    b.reload_timer = 0;
+                    b.hit_flash_ticks = 0;
+                }
+            }
+        } else if self.bipeds[pi].active {
             let b = &mut self.bipeds[pi];
             b.wake();
 
-            let look_scale = if b.scoped { 0.032 } else { 0.068 };
+            let look_scale = if b.scoped { 0.030 } else { 0.068 };
             b.yaw += cv.look_yaw * look_scale;
             b.pitch = (b.pitch + cv.look_pitch * look_scale * 0.85).clamp(-1.38, 1.38);
             b.crouching = cv.crouch;
 
-            if cv.scope_zoom {
-                b.scoped = !b.scoped;
-            }
-            if cv.flashlight {
-                b.flashlight = !b.flashlight;
-            }
             if cv.change_weapon {
                 b.active_weapon ^= 1;
                 b.reload_timer = 0;
+                b.scoped = false; // un-scope when switching weapons
+            }
+            // Authentic Halo CE: M6D Pistol has 2x scope zoom; MA5B Assault Rifle does not scope
+            if cv.scope_zoom {
+                if b.weapons[b.active_weapon as usize].kind == WeaponKind::Pistol {
+                    b.scoped = !b.scoped;
+                } else {
+                    b.scoped = false;
+                }
+            }
+            if cv.flashlight {
+                b.flashlight = !b.flashlight;
             }
 
             let (sy, cy) = sim_sin_cos(b.yaw);
@@ -591,7 +646,8 @@ impl World {
             // Reload handling
             let spec = b.current_weapon_spec();
             let wslot = &mut b.weapons[b.active_weapon as usize];
-            if cv.reload && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
+            let auto_reload = cv.fire && wslot.mag_ammo == 0;
+            if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
                 b.reload_timer = spec.reload_ticks;
             }
             if b.reload_timer > 0 {
@@ -612,6 +668,7 @@ impl World {
 
             // Step 2.9: Aim assist pull toward nearest non-player biped inside weapon cone
             let eye = b.eye_pos();
+            let player_team = b.team;
             let (sp, cp) = sim_sin_cos(b.pitch);
             let mut aim_dir = [cy * cp, sy * cp, sp];
             let max_angle = if self.psp_aim_assist_override {
@@ -623,7 +680,7 @@ impl World {
             let min_cos = 1.0 - 0.5 * max_angle * max_angle;
             let mut best_target: Option<(usize, [f32; 3], f32)> = None;
             for (ti, tb) in self.bipeds.iter().enumerate() {
-                if ti == pi || !tb.active || tb.health <= 0.0 {
+                if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
                     continue;
                 }
                 let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
@@ -1335,5 +1392,45 @@ mod phase5_script_tests {
         assert!(w.script_vm.mission_won);
         w.script_vm.reset();
         assert!(!w.script_vm.mission_won);
+    }
+}
+
+#[cfg(test)]
+mod playability_qa_tests {
+    use super::*;
+
+    #[test]
+    fn qa_pistol_only_scope_and_auto_reload_and_respawn() {
+        let mut w = World::new([1.0, 2.0, 0.0], 0.5);
+        // On AR (weapon 0), scope_zoom does NOT enable scope
+        let mut cv = ControlValues::default();
+        cv.scope_zoom = true;
+        w.tick_controls(cv, &[]);
+        assert!(!w.player().scoped, "MA5B AR must not scope");
+
+        // Switch to Pistol (weapon 1) -> scope_zoom enables 2x scope!
+        let mut sw = ControlValues::default();
+        sw.change_weapon = true;
+        w.tick_controls(sw, &[]);
+        w.tick_controls(cv, &[]);
+        assert!(w.player().scoped, "M6D Pistol must enable 2x scope");
+
+        // Empty mag + press fire -> auto-reload triggers!
+        w.bipeds[0].weapons[1].mag_ammo = 0;
+        let mut fire = ControlValues::default();
+        fire.fire = true;
+        w.tick_controls(fire, &[]);
+        assert!(w.player().reload_timer > 0, "Firing empty mag must auto-reload");
+
+        // Kill player -> auto-respawns after 60 ticks with full health & shield at spawn_pos!
+        w.bipeds[0].pos = [9.0, 9.0, 0.0];
+        w.bipeds[0].health = 0.0;
+        w.bipeds[0].shield = 0.0;
+        for _ in 0..62 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert_eq!(w.player().health, 75.0);
+        assert_eq!(w.player().shield, 75.0);
+        assert_eq!(w.player().pos, [1.0, 2.0, 0.0]);
     }
 }

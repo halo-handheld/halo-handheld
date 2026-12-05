@@ -383,10 +383,11 @@ impl SharedAssets {
                     let ux = cam_up[0] * s;
                     let uy = cam_up[1] * s;
                     let uz = cam_up[2] * s;
-                    let v0 = SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
-                    let v1 = SimpleVert { color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
-                    let v2 = SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
-                    let v3 = SimpleVert { color: c, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz };
+                    // Diamond/star flare (tapered tips -> half the area of a blocky square!)
+                    let v0 = SimpleVert { color: c, x: x - rx, y: y - ry, z: z - rz };
+                    let v1 = SimpleVert { color: c, x: x - ux, y: y - uy, z: z - uz };
+                    let v2 = SimpleVert { color: c, x: x + rx, y: y + ry, z: z + rz };
+                    let v3 = SimpleVert { color: c, x: x + ux, y: y + uy, z: z + uz };
                     verts.add(wi).write(v0);
                     verts.add(wi + 1).write(v1);
                     verts.add(wi + 2).write(v2);
@@ -420,6 +421,10 @@ impl SharedAssets {
         player: &Biped,
         tex_changes: &mut u32,
     ) -> Option<u32> {
+        // Authentic Halo CE: hide FP weapon model while looking through 2x Pistol scope or dead!
+        if player.scoped || player.health <= 0.0 {
+            return Some(0);
+        }
         let id = match player.weapons[player.active_weapon as usize].kind {
             WeaponKind::AssaultRifle => ModelId::AssaultRifleFp,
             WeaponKind::Pistol => ModelId::PistolFp,

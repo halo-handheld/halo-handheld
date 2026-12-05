@@ -477,10 +477,11 @@ unsafe fn psp_main_inner() {
                 if ai_stress_mode {
                     let _ = world.spawn_a10_large_fight();
                 } else if map_tag == "A10" {
-                    // Spawn real a10a Cryo Bay & First-Fight encounters (Marines + Covenant)!
+                    // Spawn authentic a10a Cryo Bay + hallway encounters (Marines + Covenant with real sightlines,
+                    // without spawning a point-blank Elite 1.8 m from the Cryo Tube on tick 0!)
                     for e in encs {
                         let nm = e.name_str();
-                        if nm == "cryo_search"
+                        if nm == "cryo_tech"
                             || nm == "containment_1"
                             || nm == "containment_1_anti"
                             || nm == "first_contact"
@@ -489,8 +490,10 @@ unsafe fn psp_main_inner() {
                             let _ = world.spawn_encounter(e, squads, spawns, fps);
                         }
                     }
-                    // Also place 2 allied Marines right beside Cryo Bay exit for immediate squad feel
-                    let _ = world.spawn_ai_actor(0, 0, 0, [-53.8, 1.5, 0.05], 0.0, 0, 0);
+                    // Place 1 allied Marine beside the Cryo Bay rail & 2 Covenant guards by the exit doorway (~6.5 wu away)
+                    let _ = world.spawn_ai_actor(0, 0, 0, [-53.0, 1.6, 0.05], 0.0, 0, 0);
+                    let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, -0.9, 0.05], core::f32::consts::PI, 0, 0);
+                    let _ = world.spawn_ai_actor(3, 1, 3, [-48.6, 1.1, 0.05], core::f32::consts::PI, 0, 0);
                 } else if map_tag == "A30" {
                     // Spawn Halo landing zone encounters (`the_last_stand` + `first_marine`)!
                     for e in encs {
@@ -531,6 +534,15 @@ unsafe fn psp_main_inner() {
         let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/record_video.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
     };
+    // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
+    {
+        let sfd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if sfd.0 >= 0 {
+            sys::sceIoClose(sfd);
+            world.bipeds[0].pos = [-37.0, -16.2, 0.05];
+            world.bipeds[0].yaw = core::f32::consts::FRAC_PI_2;
+        }
+    }
     let vid_readback_ptr: *mut u16 = if record_video {
         boot_mem
             .mission_arena
@@ -646,6 +658,7 @@ unsafe fn psp_main_inner() {
         if let Some(target_bsp) = script_res.switch_to_bsp {
             if let Some(_new_len) = streamer.try_switch(target_bsp, true) {
                 world.script_vm.complete_bsp_switch(target_bsp);
+                world.despawn_distant_ai(12.0);
                 let new_bytes = streamer.active_bytes();
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
                 tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
@@ -969,9 +982,13 @@ unsafe fn psp_main_inner() {
                             if !frustum.intersects_aabb(tile.aabb_min, tile.aabb_max) {
                                 continue;
                             }
-                            let depth = (tile.center[0] - cam_pos[0]) * fwd[0]
-                                + (tile.center[1] - cam_pos[1]) * fwd[1]
-                                + (tile.center[2] - cam_pos[2]) * fwd[2];
+                            let nx = cam_pos[0].clamp(tile.aabb_min[0], tile.aabb_max[0]);
+                            let ny = cam_pos[1].clamp(tile.aabb_min[1], tile.aabb_max[1]);
+                            let nz = cam_pos[2].clamp(tile.aabb_min[2], tile.aabb_max[2]);
+                            let dx = nx - cam_pos[0];
+                            let dy = ny - cam_pos[1];
+                            let dz = nz - cam_pos[2];
+                            let depth = psp_math::sqrtf_approx(dx * dx + dy * dy + dz * dz);
                             if tile_is_far[ti] {
                                 if depth < sw_in { tile_is_far[ti] = false; }
                             } else if depth >= sw_out {
