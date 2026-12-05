@@ -250,23 +250,51 @@ pub fn make_collision_tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> PackColli
 }
 
 
-/// Borrowed level collision geometry (optionally accelerated by a 16x16 2D spatial grid).
+/// Borrowed level collision geometry (optionally accelerated by a 16x16 2D spatial grid)
+/// plus optional cooked `props.hpak` bytes for exact zero-alloc static object collision.
 #[derive(Clone, Copy)]
 pub struct CollisionWorld<'a> {
     pub header: Option<&'a PackCollisionHeader>,
     pub cells: &'a [PackCollisionCell],
     pub tris: &'a [PackCollisionTri],
+    pub prop_bytes: &'a [u8],
+    pub bsp_mask: u16,
 }
 
 impl<'a> CollisionWorld<'a> {
-    pub const EMPTY: Self = Self { header: None, cells: &[], tris: &[] };
+    pub const EMPTY: Self = Self {
+        header: None,
+        cells: &[],
+        tris: &[],
+        prop_bytes: &[],
+        bsp_mask: 0xFFFF,
+    };
 
     pub fn from_flat(tris: &'a [PackCollisionTri]) -> Self {
-        Self { header: None, cells: &[], tris }
+        Self {
+            header: None,
+            cells: &[],
+            tris,
+            prop_bytes: &[],
+            bsp_mask: 0xFFFF,
+        }
     }
 
     pub fn from_pack(header: &'a PackCollisionHeader, cells: &'a [PackCollisionCell], tris: &'a [PackCollisionTri]) -> Self {
-        Self { header: Some(header), cells, tris }
+        Self {
+            header: Some(header),
+            cells,
+            tris,
+            prop_bytes: &[],
+            bsp_mask: 0xFFFF,
+        }
+    }
+
+    #[inline]
+    pub fn with_props(mut self, prop_bytes: &'a [u8], bsp_mask: u16) -> Self {
+        self.prop_bytes = prop_bytes;
+        self.bsp_mask = bsp_mask;
+        self
     }
 }
 
@@ -280,11 +308,35 @@ pub fn resolve_biped_collision_world(
     world: CollisionWorld<'_>,
 ) -> SlideResult {
     let Some(hdr) = world.header else {
-        return resolve_biped_collision(pos, vel, radius, height, world.tris);
+        let mut res = resolve_biped_collision(pos, vel, radius, height, world.tris);
+        if !world.prop_bytes.is_empty() {
+            resolve_prop_collisions(
+                &mut res.pos,
+                &mut res.vel,
+                radius,
+                height,
+                &mut res.on_ground,
+                world.prop_bytes,
+                world.bsp_mask,
+            );
+        }
+        return res;
     };
     let dim = hdr.grid_dim as i32;
     if dim <= 0 || world.cells.len() < (dim * dim) as usize {
-        return resolve_biped_collision(pos, vel, radius, height, world.tris);
+        let mut res = resolve_biped_collision(pos, vel, radius, height, world.tris);
+        if !world.prop_bytes.is_empty() {
+            resolve_prop_collisions(
+                &mut res.pos,
+                &mut res.vel,
+                radius,
+                height,
+                &mut res.on_ground,
+                world.prop_bytes,
+                world.bsp_mask,
+            );
+        }
+        return res;
     }
 
     let mut on_ground = false;
@@ -358,6 +410,18 @@ pub fn resolve_biped_collision_world(
         }
     }
 
+    if !world.prop_bytes.is_empty() {
+        resolve_prop_collisions(
+            &mut pos,
+            &mut vel,
+            radius,
+            height,
+            &mut on_ground,
+            world.prop_bytes,
+            world.bsp_mask,
+        );
+    }
+
     if !on_ground && vel[2] <= 0.1 {
         let gx = (((pos[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
         let gy = (((pos[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
@@ -365,7 +429,22 @@ pub fn resolve_biped_collision_world(
         let start = cell.start as usize;
         let end = (start + cell.count as usize).min(world.tris.len());
         let probe_origin = [pos[0], pos[1], pos[2] + radius];
-        if let Some(hit) = raycast(probe_origin, [0.0, 0.0, -1.0], radius + 0.06, &world.tris[start..end]) {
+        let mut best_t = radius + 0.06;
+        let mut best_hit = raycast(probe_origin, [0.0, 0.0, -1.0], best_t, &world.tris[start..end]);
+        if let Some(h) = best_hit {
+            best_t = h.t;
+        }
+        if !world.prop_bytes.is_empty() {
+            raycast_props(
+                probe_origin,
+                [0.0, 0.0, -1.0],
+                &mut best_t,
+                &mut best_hit,
+                world.prop_bytes,
+                world.bsp_mask,
+            );
+        }
+        if let Some(hit) = best_hit {
             if hit.normal[2] >= 0.65 {
                 pos[2] = hit.point[2];
                 if vel[2] < 0.0 { vel[2] = 0.0; }
@@ -421,11 +500,26 @@ pub fn raycast_world(
     world: CollisionWorld<'_>,
 ) -> Option<RayHit> {
     let Some(hdr) = world.header else {
-        return raycast(origin, dir, max_t, world.tris);
+        let mut best_t = max_t;
+        let mut best_hit = raycast(origin, dir, max_t, world.tris);
+        if let Some(h) = best_hit { best_t = h.t; }
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
+        return best_hit;
     };
     let dim = hdr.grid_dim as i32;
     if dim <= 0 || world.cells.len() < (dim * dim) as usize {
-        return raycast(origin, dir, max_t, world.tris);
+        let mut best_t = max_t;
+        let mut best_hit = raycast(origin, dir, max_t, world.tris);
+        if let Some(h) = best_hit { best_t = h.t; }
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
+        return best_hit;
     }
 
     let end_p = [
@@ -506,6 +600,9 @@ pub fn raycast_world(
         if cx < 0 || cx >= dim || cy < 0 || cy >= dim {
             break;
         }
+    }
+    if !world.prop_bytes.is_empty() {
+        raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
     }
     best_hit
 }
@@ -677,4 +774,647 @@ pub fn raycast_blocked_world(
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10D/10E: Exact zero-alloc collision for cooked `props.hpak` scenery
+// (rocks, boulders, crashed escape pod, pine tree trunks, crates, consoles,
+// Cryo tubes, light bridge) + reusable OBB collision for Vehicles & Doors.
+// ---------------------------------------------------------------------------
+
+const INV_PROP_Q: f32 = 1.0 / 32767.0;
+
+/// Build 3x3 orthogonal rotation basis `R = Rz(yaw) * Ry(pitch) * Rx(roll)` matching `prop_renderer.rs`.
+/// Columns are `(R*x_hat, R*y_hat, R*z_hat)`.
+#[inline]
+pub fn prop_rot_basis(rot: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sy, cy) = crate::sim_sin_cos(rot[0]);
+    let (sp, cp) = crate::sim_sin_cos(rot[1]);
+    let (sr, cr) = crate::sim_sin_cos(rot[2]);
+    // Column 0 = R * (1,0,0)
+    let c0 = [cy * cp, sy * cp, -sp];
+    // Column 1 = R * (0,1,0)
+    let c1 = [cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr];
+    // Column 2 = R * (0,0,1)
+    let c2 = [cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr];
+    [c0, c1, c2]
+}
+
+#[inline]
+fn rot_local_to_world(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2],
+        r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2],
+        r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+#[inline]
+fn rot_world_to_local(r: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+/// Returns `true` if this `PackPropPlacement` is a static solid collider (scenery or static machine).
+#[inline]
+fn is_static_solid_prop(pl: &pack_format::prop_pack::PackPropPlacement, m: &pack_format::prop_pack::PackPropModel) -> bool {
+    use pack_format::prop_pack::*;
+    if (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0 || m.radius < 0.24 {
+        return false;
+    }
+    match pl.kind {
+        PROP_KIND_SCENERY => true,
+        PROP_KIND_MACHINE => match pl.subtype {
+            MACH_SUB_CRYOTUBE | MACH_SUB_SHIELD_PAD | MACH_SUB_BRIDGE_OR_BEAM => true,
+            MACH_SUB_DECOR => m.radius >= 0.40,
+            _ => false, // doors are handled dynamically by resolve_door_collisions
+        },
+        _ => false,
+    }
+}
+
+/// Classify a prop model's collision shape from its cooked parts (100% data-driven):
+/// - `(true, false)`  => solid opaque triangle mesh (rocks, boulders, escape pod, crates, consoles, Cryo tubes)
+/// - `(false, true)`  => tall alpha-test tree (solid narrow wooden trunk cylinder, walk through canopy!)
+/// - `(false, false)` => non-solid (additive beam emitter, glass decal, tiny foliage)
+#[inline]
+fn classify_prop_model(
+    prop_bytes: &[u8],
+    m: &pack_format::prop_pack::PackPropModel,
+) -> (bool, bool) {
+    use pack_format::prop_pack::{prop_parts, PROP_BLEND_ALPHA_TEST, PROP_BLEND_OPAQUE};
+    let mut has_opaque = false;
+    let mut has_alpha_test = false;
+    for part in prop_parts(prop_bytes, m) {
+        if part.vert_count < 3 {
+            continue;
+        }
+        if part.blend == PROP_BLEND_OPAQUE {
+            has_opaque = true;
+        } else if part.blend == PROP_BLEND_ALPHA_TEST {
+            has_alpha_test = true;
+        }
+    }
+    if has_opaque {
+        (true, false)
+    } else if has_alpha_test && m.scale[2] > 1.5 * m.scale[0].max(m.scale[1]) {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+/// Exact zero-alloc capsule collision against all solid static props in `props.hpak`.
+pub fn resolve_prop_collisions(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    radius: f32,
+    height: f32,
+    on_ground: &mut bool,
+    prop_bytes: &[u8],
+    bsp_mask: u16,
+) {
+    use pack_format::prop_pack::{
+        parse_prop_header, prop_models, prop_parts, prop_placements, prop_verts, PROP_BLEND_OPAQUE,
+    };
+    let Some(hdr) = parse_prop_header(prop_bytes) else {
+        return;
+    };
+    let models = prop_models(prop_bytes, hdr);
+    let placements = prop_placements(prop_bytes, hdr);
+    // Match Halo CE's nimble cyborg prop-clearance capsule (0.18 wu radius, 0.58 wu doorway headroom)
+    // so narrow ship doorways (like a30's Bumblebee escape pod) remain cleanly walkable while rocks/walls block solidly!
+    let radius = if radius < 0.40 { (radius * 0.80).clamp(0.14, 0.18) } else { radius };
+    let r2 = radius * radius;
+    let prop_h = height.min(0.58);
+    let z_offsets = [radius, (prop_h - radius).max(radius)];
+
+    for pl in placements {
+        if (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let Some(m) = models.get(pl.model_index as usize) else {
+            continue;
+        };
+        if !is_static_solid_prop(pl, m) {
+            continue;
+        }
+        // Ultra-fast broadphase reject (zero trig!)
+        let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
+        let broad_r = m.radius + center_mag + radius + height + 0.5;
+        let dx0 = pos[0] - pl.pos[0];
+        let dy0 = pos[1] - pl.pos[1];
+        let dz0 = pos[2] - pl.pos[2];
+        if dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > broad_r * broad_r {
+            continue;
+        }
+
+        let (has_opaque, is_tree) = classify_prop_model(prop_bytes, m);
+        if is_tree {
+            // Solid vertical wooden trunk cylinder; outer pine branches remain walkthrough
+            let z_lo = pl.pos[2] - 0.5;
+            let z_hi = pl.pos[2] + m.center[2] + m.scale[2];
+            if pos[2] + height < z_lo || pos[2] > z_hi {
+                continue;
+            }
+            let trunk_r = (m.scale[0].min(m.scale[1]) * 0.14).clamp(0.16, 0.28);
+            let min_d = trunk_r + radius;
+            let d2 = dx0 * dx0 + dy0 * dy0;
+            if d2 < min_d * min_d {
+                let d = sqrtf_approx(d2);
+                let (nx, ny) = if d > 1e-4 { (dx0 / d, dy0 / d) } else { (1.0, 0.0) };
+                let push = min_d - d;
+                pos[0] += nx * push;
+                pos[1] += ny * push;
+                let vn = vel[0] * nx + vel[1] * ny;
+                if vn < 0.0 {
+                    vel[0] -= nx * vn;
+                    vel[1] -= ny * vn;
+                }
+            }
+            continue;
+        }
+        if !has_opaque {
+            continue;
+        }
+
+        let basis = prop_rot_basis(pl.rot);
+        let sx = m.scale[0];
+        let sy = m.scale[1];
+        let sz = m.scale[2];
+        let inv_qx = if sx > 1e-5 { 32767.0 / sx } else { 0.0 };
+        let inv_qy = if sy > 1e-5 { 32767.0 / sy } else { 0.0 };
+        let inv_qz = if sz > 1e-5 { 32767.0 / sz } else { 0.0 };
+        let sx_q = sx * INV_PROP_Q;
+        let sy_q = sy * INV_PROP_Q;
+        let sz_q = sz * INV_PROP_Q;
+
+        for &z_off in &z_offsets {
+            let rel = [pos[0] - pl.pos[0], pos[1] - pl.pos[1], pos[2] + z_off - pl.pos[2]];
+            let mut lcenter = rot_world_to_local(&basis, rel);
+            // Local-space AABB reject
+            if (lcenter[0] - m.center[0]).abs() > sx + radius + 0.05
+                || (lcenter[1] - m.center[1]).abs() > sy + radius + 0.05
+                || (lcenter[2] - m.center[2]).abs() > sz + radius + 0.05
+            {
+                continue;
+            }
+
+            // Compute quantized i16 AABB once per sphere for fast integer triangle rejection
+            let qx0 = (((lcenter[0] - radius - m.center[0]) * inv_qx) as i32 - 2).clamp(-32768, 32767);
+            let qx1 = (((lcenter[0] + radius - m.center[0]) * inv_qx) as i32 + 2).clamp(-32768, 32767);
+            let qy0 = (((lcenter[1] - radius - m.center[1]) * inv_qy) as i32 - 2).clamp(-32768, 32767);
+            let qy1 = (((lcenter[1] + radius - m.center[1]) * inv_qy) as i32 + 2).clamp(-32768, 32767);
+            let qz0 = (((lcenter[2] - radius - m.center[2]) * inv_qz) as i32 - 2).clamp(-32768, 32767);
+            let qz1 = (((lcenter[2] + radius - m.center[2]) * inv_qz) as i32 + 2).clamp(-32768, 32767);
+
+            for part in prop_parts(prop_bytes, m) {
+                if part.blend != PROP_BLEND_OPAQUE {
+                    continue;
+                }
+                let verts = prop_verts(prop_bytes, part);
+                let tri_count = verts.len() / 3;
+                for ti in 0..tri_count {
+                    let a = &verts[ti * 3];
+                    let b = &verts[ti * 3 + 1];
+                    let c = &verts[ti * 3 + 2];
+                    let ax = a.x as i32; let bx = b.x as i32; let cx = c.x as i32;
+                    if (ax > qx1 && bx > qx1 && cx > qx1) || (ax < qx0 && bx < qx0 && cx < qx0) {
+                        continue;
+                    }
+                    let ay = a.y as i32; let by = b.y as i32; let cy = c.y as i32;
+                    if (ay > qy1 && by > qy1 && cy > qy1) || (ay < qy0 && by < qy0 && cy < qy0) {
+                        continue;
+                    }
+                    let az = a.z as i32; let bz = b.z as i32; let cz = c.z as i32;
+                    if (az > qz1 && bz > qz1 && cz > qz1) || (az < qz0 && bz < qz0 && cz < qz0) {
+                        continue;
+                    }
+                    let v0 = [m.center[0] + (a.x as f32) * sx_q, m.center[1] + (a.y as f32) * sy_q, m.center[2] + (a.z as f32) * sz_q];
+                    let v1 = [m.center[0] + (b.x as f32) * sx_q, m.center[1] + (b.y as f32) * sy_q, m.center[2] + (b.z as f32) * sz_q];
+                    let v2 = [m.center[0] + (c.x as f32) * sx_q, m.center[1] + (c.y as f32) * sy_q, m.center[2] + (c.z as f32) * sz_q];
+                    // PSP GE FrontFace=Clockwise => visible front normal is cross(v2-v0, v1-v0).
+                    // Skip invisible back-faces so hollow ship hulls (a30 escape pod) never trap the player on invisible walls!
+                    let fnrm = cross(sub(v2, v0), sub(v1, v0));
+                    if dot(sub(lcenter, v0), fnrm) < -0.01 {
+                        continue;
+                    }
+                    let q = closest_point_on_triangle(lcenter, v0, v1, v2);
+                    let diff = sub(lcenter, q);
+                    let dist_sq = dot(diff, diff);
+                    if dist_sq < r2 && dist_sq > 1e-10 {
+                        let dist = sqrtf_approx(dist_sq);
+                        let pen = radius - dist;
+                        let ln = scale(diff, 1.0 / dist);
+                        let wn = rot_local_to_world(&basis, ln);
+                        if pen <= 1e-5 {
+                            if wn[2] >= 0.65 {
+                                *on_ground = true;
+                            }
+                            continue;
+                        }
+                        // Halo CE step-up (~0.16 wu): smoothly step over low doorway sills (escape pod lip) & small rock ledges
+                        if z_off <= radius + 1e-3 && wn[2] < 0.65 {
+                            let wq = rot_local_to_world(&basis, q);
+                            let contact_z = pl.pos[2] + wq[2];
+                            let step_dz = contact_z - pos[2];
+                            if step_dz > 0.0 && step_dz <= 0.16 {
+                                pos[2] = contact_z;
+                                let lstep = rot_world_to_local(&basis, [0.0, 0.0, step_dz]);
+                                lcenter[0] += lstep[0];
+                                lcenter[1] += lstep[1];
+                                lcenter[2] += lstep[2];
+                                if vel[2] < 0.0 { vel[2] = 0.0; }
+                                *on_ground = true;
+                                continue;
+                            }
+                        }
+                        lcenter[0] += ln[0] * pen;
+                        lcenter[1] += ln[1] * pen;
+                        lcenter[2] += ln[2] * pen;
+                        pos[0] += wn[0] * pen;
+                        pos[1] += wn[1] * pen;
+                        pos[2] += wn[2] * pen;
+                        let vn = dot(*vel, wn);
+                        if vn < 0.0 {
+                            vel[0] -= wn[0] * vn;
+                            vel[1] -= wn[1] * vn;
+                            vel[2] -= wn[2] * vn;
+                        }
+                        if wn[2] >= 0.65 {
+                            *on_ground = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Raycast against all solid static props (opaque meshes + pine tree trunks) in `props.hpak`.
+pub fn raycast_props(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    best_t: &mut f32,
+    best_hit: &mut Option<RayHit>,
+    prop_bytes: &[u8],
+    bsp_mask: u16,
+) {
+    use pack_format::prop_pack::{
+        parse_prop_header, prop_models, prop_parts, prop_placements, prop_verts, PROP_BLEND_OPAQUE,
+    };
+    let Some(hdr) = parse_prop_header(prop_bytes) else {
+        return;
+    };
+    let models = prop_models(prop_bytes, hdr);
+    let placements = prop_placements(prop_bytes, hdr);
+
+    for pl in placements {
+        if (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let Some(m) = models.get(pl.model_index as usize) else {
+            continue;
+        };
+        if !is_static_solid_prop(pl, m) {
+            continue;
+        }
+        // Broadphase ray-sphere reject around placement origin
+        let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
+        let broad_r = m.radius + center_mag + 0.5;
+        let oc = [pl.pos[0] - origin[0], pl.pos[1] - origin[1], pl.pos[2] - origin[2]];
+        let proj = dot(oc, dir);
+        if proj < -broad_r || proj > *best_t + broad_r {
+            continue;
+        }
+        let clamped_t = proj.clamp(0.0, *best_t);
+        let px = origin[0] + dir[0] * clamped_t - pl.pos[0];
+        let py = origin[1] + dir[1] * clamped_t - pl.pos[1];
+        let pz = origin[2] + dir[2] * clamped_t - pl.pos[2];
+        if px * px + py * py + pz * pz > broad_r * broad_r {
+            continue;
+        }
+
+        let (has_opaque, is_tree) = classify_prop_model(prop_bytes, m);
+        if is_tree {
+            // 2D ray vs vertical cylinder trunk
+            let trunk_r = (m.scale[0].min(m.scale[1]) * 0.14).clamp(0.16, 0.28);
+            let a = dir[0] * dir[0] + dir[1] * dir[1];
+            if a > 1e-8 {
+                let fx = origin[0] - pl.pos[0];
+                let fy = origin[1] - pl.pos[1];
+                let b = 2.0 * (fx * dir[0] + fy * dir[1]);
+                let c = fx * fx + fy * fy - trunk_r * trunk_r;
+                let disc = b * b - 4.0 * a * c;
+                if disc >= 0.0 {
+                    let t = (-b - sqrtf_approx(disc)) / (2.0 * a);
+                    if t > 1e-4 && t < *best_t {
+                        let hz = origin[2] + dir[2] * t;
+                        if hz >= pl.pos[2] - 0.5 && hz <= pl.pos[2] + m.center[2] + m.scale[2] {
+                            let hx = origin[0] + dir[0] * t;
+                            let hy = origin[1] + dir[1] * t;
+                            let nx = hx - pl.pos[0];
+                            let ny = hy - pl.pos[1];
+                            let nl = sqrtf_approx(nx * nx + ny * ny).max(1e-4);
+                            *best_t = t;
+                            *best_hit = Some(RayHit {
+                                t,
+                                point: [hx, hy, hz],
+                                normal: [nx / nl, ny / nl, 0.0],
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !has_opaque {
+            continue;
+        }
+
+        let basis = prop_rot_basis(pl.rot);
+        let lorig = rot_world_to_local(&basis, sub(origin, pl.pos));
+        let ldir = rot_world_to_local(&basis, dir);
+
+        // Local ray vs model AABB slab test
+        let bmin = [m.center[0] - m.scale[0], m.center[1] - m.scale[1], m.center[2] - m.scale[2]];
+        let bmax = [m.center[0] + m.scale[0], m.center[1] + m.scale[1], m.center[2] + m.scale[2]];
+        let Some((t_enter, t_exit)) = ray_aabb_interval(lorig, ldir, bmin, bmax, *best_t) else {
+            continue;
+        };
+
+        let sx = m.scale[0];
+        let sy = m.scale[1];
+        let sz = m.scale[2];
+        let inv_qx = if sx > 1e-5 { 32767.0 / sx } else { 0.0 };
+        let inv_qy = if sy > 1e-5 { 32767.0 / sy } else { 0.0 };
+        let inv_qz = if sz > 1e-5 { 32767.0 / sz } else { 0.0 };
+        let sx_q = sx * INV_PROP_Q;
+        let sy_q = sy * INV_PROP_Q;
+        let sz_q = sz * INV_PROP_Q;
+
+        let p0 = [lorig[0] + ldir[0] * t_enter, lorig[1] + ldir[1] * t_enter, lorig[2] + ldir[2] * t_enter];
+        let p1 = [lorig[0] + ldir[0] * t_exit, lorig[1] + ldir[1] * t_exit, lorig[2] + ldir[2] * t_exit];
+        let qx0 = (((p0[0].min(p1[0]) - m.center[0]) * inv_qx) as i32 - 2).clamp(-32768, 32767);
+        let qx1 = (((p0[0].max(p1[0]) - m.center[0]) * inv_qx) as i32 + 2).clamp(-32768, 32767);
+        let qy0 = (((p0[1].min(p1[1]) - m.center[1]) * inv_qy) as i32 - 2).clamp(-32768, 32767);
+        let qy1 = (((p0[1].max(p1[1]) - m.center[1]) * inv_qy) as i32 + 2).clamp(-32768, 32767);
+        let qz0 = (((p0[2].min(p1[2]) - m.center[2]) * inv_qz) as i32 - 2).clamp(-32768, 32767);
+        let qz1 = (((p0[2].max(p1[2]) - m.center[2]) * inv_qz) as i32 + 2).clamp(-32768, 32767);
+
+        for part in prop_parts(prop_bytes, m) {
+            if part.blend != PROP_BLEND_OPAQUE {
+                continue;
+            }
+            let verts = prop_verts(prop_bytes, part);
+            let tri_count = verts.len() / 3;
+            for ti in 0..tri_count {
+                let a = &verts[ti * 3];
+                let b = &verts[ti * 3 + 1];
+                let c = &verts[ti * 3 + 2];
+                let ax = a.x as i32; let bx = b.x as i32; let cx = c.x as i32;
+                if (ax > qx1 && bx > qx1 && cx > qx1) || (ax < qx0 && bx < qx0 && cx < qx0) {
+                    continue;
+                }
+                let ay = a.y as i32; let by = b.y as i32; let cy = c.y as i32;
+                if (ay > qy1 && by > qy1 && cy > qy1) || (ay < qy0 && by < qy0 && cy < qy0) {
+                    continue;
+                }
+                let az = a.z as i32; let bz = b.z as i32; let cz = c.z as i32;
+                if (az > qz1 && bz > qz1 && cz > qz1) || (az < qz0 && bz < qz0 && cz < qz0) {
+                    continue;
+                }
+                let v0 = [m.center[0] + (a.x as f32) * sx_q, m.center[1] + (a.y as f32) * sy_q, m.center[2] + (a.z as f32) * sz_q];
+                let v1 = [m.center[0] + (b.x as f32) * sx_q, m.center[1] + (b.y as f32) * sy_q, m.center[2] + (b.z as f32) * sz_q];
+                let v2 = [m.center[0] + (c.x as f32) * sx_q, m.center[1] + (c.y as f32) * sy_q, m.center[2] + (c.z as f32) * sz_q];
+                let e1 = sub(v1, v0);
+                let e2 = sub(v2, v0);
+                let pv = cross(ldir, e2);
+                let det = dot(e1, pv);
+                if det.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = sub(lorig, v0);
+                let u = dot(tvec, pv) * inv_det;
+                if u < 0.0 || u > 1.0 {
+                    continue;
+                }
+                let qv = cross(tvec, e1);
+                let v = dot(ldir, qv) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = dot(e2, qv) * inv_det;
+                if t > 1e-4 && t < *best_t {
+                    let mut ln = cross(e1, e2);
+                    let nlen = sqrtf_approx(dot(ln, ln));
+                    if nlen > 1e-6 {
+                        ln = scale(ln, 1.0 / nlen);
+                    } else {
+                        ln = [0.0, 0.0, 1.0];
+                    }
+                    if dot(ln, ldir) > 0.0 {
+                        ln = [-ln[0], -ln[1], -ln[2]];
+                    }
+                    let wn = rot_local_to_world(&basis, ln);
+                    *best_t = t;
+                    *best_hit = Some(RayHit {
+                        t,
+                        point: [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t],
+                        normal: wn,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn ray_aabb_interval(
+    orig: [f32; 3],
+    dir: [f32; 3],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    max_t: f32,
+) -> Option<(f32, f32)> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    for a in 0..3 {
+        if dir[a].abs() < 1e-7 {
+            if orig[a] < bmin[a] || orig[a] > bmax[a] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[a];
+            let mut t0 = (bmin[a] - orig[a]) * inv;
+            let mut t1 = (bmax[a] - orig[a]) * inv;
+            if t0 > t1 {
+                core::mem::swap(&mut t0, &mut t1);
+            }
+            if t0 > tmin { tmin = t0; }
+            if t1 < tmax { tmax = t1; }
+            if tmax < tmin {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
+}
+
+/// Resolve a vertical biped capsule against a yaw-oriented bounding box (used for Vehicles & Closed Doors).
+/// Supports standing cleanly on top (`on_ground = true`) as well as solid side blocking.
+pub fn resolve_capsule_vs_obb(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    radius: f32,
+    height: f32,
+    on_ground: &mut bool,
+    box_pos: [f32; 3],
+    box_yaw: f32,
+    local_center: [f32; 3],
+    local_half: [f32; 3],
+) {
+    let (sy, cy) = crate::sim_sin_cos(box_yaw);
+    let bmin = [
+        local_center[0] - local_half[0],
+        local_center[1] - local_half[1],
+        local_center[2] - local_half[2],
+    ];
+    let bmax = [
+        local_center[0] + local_half[0],
+        local_center[1] + local_half[1],
+        local_center[2] + local_half[2],
+    ];
+    let z_offsets = [radius, (height - radius).max(radius)];
+    let r2 = radius * radius;
+
+    for &z_off in &z_offsets {
+        let wx = pos[0] - box_pos[0];
+        let wy = pos[1] - box_pos[1];
+        let wz = pos[2] + z_off - box_pos[2];
+        // Rotate into OBB local frame via Rz(-yaw)
+        let lx = cy * wx + sy * wy;
+        let ly = -sy * wx + cy * wy;
+        let lz = wz;
+
+        let cx = lx.clamp(bmin[0], bmax[0]);
+        let cy_p = ly.clamp(bmin[1], bmax[1]);
+        let cz = lz.clamp(bmin[2], bmax[2]);
+        let dx = lx - cx;
+        let dy = ly - cy_p;
+        let dz = lz - cz;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 >= r2 {
+            continue;
+        }
+
+        let (lnx, lny, lnz, pen) = if d2 > 1e-10 {
+            let d = sqrtf_approx(d2);
+            (dx / d, dy / d, dz / d, radius - d)
+        } else {
+            // Sphere center inside box: push out along nearest face
+            let px_lo = (lx - bmin[0]).abs();
+            let px_hi = (bmax[0] - lx).abs();
+            let py_lo = (ly - bmin[1]).abs();
+            let py_hi = (bmax[1] - ly).abs();
+            let pz_hi = (bmax[2] - lz).abs();
+            let mut best = px_lo;
+            let mut n = (-1.0f32, 0.0f32, 0.0f32);
+            if px_hi < best { best = px_hi; n = (1.0, 0.0, 0.0); }
+            if py_lo < best { best = py_lo; n = (0.0, -1.0, 0.0); }
+            if py_hi < best { best = py_hi; n = (0.0, 1.0, 0.0); }
+            if pz_hi < best { best = pz_hi; n = (0.0, 0.0, 1.0); }
+            (n.0, n.1, n.2, best + radius)
+        };
+
+        // Rotate normal back to world frame via Rz(+yaw)
+        let wnx = cy * lnx - sy * lny;
+        let wny = sy * lnx + cy * lny;
+        let wnz = lnz;
+        pos[0] += wnx * pen;
+        pos[1] += wny * pen;
+        pos[2] += wnz * pen;
+        let vn = vel[0] * wnx + vel[1] * wny + vel[2] * wnz;
+        if vn < 0.0 {
+            vel[0] -= wnx * vn;
+            vel[1] -= wny * vn;
+            vel[2] -= wnz * vn;
+        }
+        if wnz >= 0.65 {
+            *on_ground = true;
+        }
+    }
+}
+
+/// Raycast against a yaw-oriented bounding box (used for Vehicles & Closed Doors).
+pub fn raycast_obb(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+    box_pos: [f32; 3],
+    box_yaw: f32,
+    local_center: [f32; 3],
+    local_half: [f32; 3],
+) -> Option<RayHit> {
+    let (sy, cy) = crate::sim_sin_cos(box_yaw);
+    let rel = sub(origin, box_pos);
+    let lorig = [cy * rel[0] + sy * rel[1], -sy * rel[0] + cy * rel[1], rel[2]];
+    let ldir = [cy * dir[0] + sy * dir[1], -sy * dir[0] + cy * dir[1], dir[2]];
+    let bmin = [
+        local_center[0] - local_half[0],
+        local_center[1] - local_half[1],
+        local_center[2] - local_half[2],
+    ];
+    let bmax = [
+        local_center[0] + local_half[0],
+        local_center[1] + local_half[1],
+        local_center[2] + local_half[2],
+    ];
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    let mut hit_axis = 0usize;
+    let mut hit_sign = -1.0f32;
+
+    for a in 0..3 {
+        if ldir[a].abs() < 1e-7 {
+            if lorig[a] < bmin[a] || lorig[a] > bmax[a] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / ldir[a];
+            let mut t0 = (bmin[a] - lorig[a]) * inv;
+            let mut t1 = (bmax[a] - lorig[a]) * inv;
+            let mut sgn = -1.0f32;
+            if t0 > t1 {
+                core::mem::swap(&mut t0, &mut t1);
+                sgn = 1.0;
+            }
+            if t0 > tmin {
+                tmin = t0;
+                hit_axis = a;
+                hit_sign = sgn;
+            }
+            if t1 < tmax {
+                tmax = t1;
+            }
+            if tmax < tmin {
+                return None;
+            }
+        }
+    }
+    if tmin <= 1e-4 || tmin >= max_t {
+        return None;
+    }
+    let mut ln = [0.0f32; 3];
+    ln[hit_axis] = hit_sign;
+    let wn = [cy * ln[0] - sy * ln[1], sy * ln[0] + cy * ln[1], ln[2]];
+    Some(RayHit {
+        t: tmin,
+        point: [origin[0] + dir[0] * tmin, origin[1] + dir[1] * tmin, origin[2] + dir[2] * tmin],
+        normal: wn,
+    })
 }

@@ -96,6 +96,16 @@ impl Vehicle {
         }
     }
 
+    /// Exact 1:1 local-space OBB `(center, half_extents)` matching cooked `shared.hpak` vehicle hulls.
+    pub fn collider_box(&self) -> ([f32; 3], [f32; 3]) {
+        match self.kind {
+            VehicleKind::Warthog => ([0.01, 0.0, 0.51], [0.96, 0.48, 0.52]),
+            VehicleKind::Banshee => ([-0.16, 0.0, 0.80], [0.89, 1.09, 0.75]),
+            VehicleKind::Pelican => ([-0.28, 0.0, 1.57], [5.30, 3.84, 1.67]),
+            VehicleKind::CovenantDropship => ([0.07, 0.0, 1.94], [4.57, 2.95, 1.73]),
+        }
+    }
+
     pub fn speed_wu(&self) -> f32 {
         sqrtf_approx(self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1] + self.vel[2] * self.vel[2])
     }

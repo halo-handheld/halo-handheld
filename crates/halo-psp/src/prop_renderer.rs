@@ -22,7 +22,7 @@ use psp::sys::{
 };
 
 const PROP_PACK_CAP: usize = 1536 * 1024;
-const MAX_VISIBLE_PROPS: usize = 30;
+const MAX_VISIBLE_PROPS: usize = 64;
 
 struct PropPackSlot {
     buf_ptr: *mut u8,
@@ -34,7 +34,16 @@ static mut PROP_PACK: PropPackSlot = PropPackSlot {
     len: 0,
 };
 
-/// Allocate the reusable `1,280 KB` prop pack buffer once at boot inside `mission_arena`.
+/// Return the currently loaded `props.hpak` byte slice for zero-alloc simulation collision.
+pub unsafe fn loaded_prop_bytes() -> &'static [u8] {
+    if PROP_PACK.buf_ptr.is_null() || PROP_PACK.len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(PROP_PACK.buf_ptr, PROP_PACK.len)
+    }
+}
+
+/// Allocate the reusable `1,536 KB` prop pack buffer once at boot inside `mission_arena`.
 pub unsafe fn alloc_prop_slab(arena: &mut Arena) -> bool {
     if !PROP_PACK.buf_ptr.is_null() {
         return true;
@@ -182,22 +191,39 @@ pub unsafe fn draw_world_props(
             list[cnt] = inst;
             cnt += 1;
         } else {
-            // Replace farthest item if this one is closer
-            let mut far_i = 0usize;
-            let mut far_d = list[0].dist_sq;
+            // Evict lowest-priority / farthest slot so nearby doors, ships & rocks NEVER phase out!
+            let mut worst_i = 0usize;
             for i in 1..MAX_VISIBLE_PROPS {
-                if list[i].dist_sq > far_d {
-                    far_d = list[i].dist_sq;
-                    far_i = i;
+                let better_drop = (list[i].priority > list[worst_i].priority)
+                    || (list[i].priority == list[worst_i].priority && list[i].dist_sq > list[worst_i].dist_sq);
+                if better_drop {
+                    worst_i = i;
                 }
             }
-            if inst.dist_sq < far_d {
-                list[far_i] = inst;
+            let inst_beats = (inst.priority < list[worst_i].priority)
+                || (inst.priority == list[worst_i].priority && inst.dist_sq < list[worst_i].dist_sq);
+            if inst_beats {
+                list[worst_i] = inst;
             }
         }
     };
 
-    // 1. Static Scenery placements
+    let world_bound = |pos: [f32; 3], rot: [f32; 3], midx: u16, fallback_r: f32| -> ([f32; 3], f32) {
+        if let Some(md) = models.get(midx as usize) {
+            let (sy, cy) = halo_sim::sim_sin_cos(rot[0]);
+            let wc = [
+                pos[0] + cy * md.center[0] - sy * md.center[1],
+                pos[1] + sy * md.center[0] + cy * md.center[1],
+                pos[2] + md.center[2],
+            ];
+            let br = md.radius.max(fallback_r) + 1.25;
+            (wc, br)
+        } else {
+            (pos, fallback_r.max(1.0) + 1.25)
+        }
+    };
+
+    // 1. Static Scenery placements (rocks, crashed escape pod, pine trees, UNSC crates/consoles)
     for pl in placements {
         if pl.kind != PROP_KIND_SCENERY
             || pl.model_index == u16::MAX
@@ -206,20 +232,24 @@ pub unsafe fn draw_world_props(
         {
             continue;
         }
-        let dx = pl.pos[0] - cam_pos[0];
-        let dy = pl.pos[1] - cam_pos[1];
-        let dz = pl.pos[2] - cam_pos[2];
+        let (wc, br) = world_bound(pl.pos, pl.rot, pl.model_index, pl.radius);
+        let dx = wc[0] - cam_pos[0];
+        let dy = wc[1] - cam_pos[1];
+        let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        let lim = if pl.radius >= 1.2 { max_dist_large } else { max_dist_small };
+        let lim = if pl.radius >= 1.2 { max_dist_large + br } else { max_dist_small + br };
         if d2 > lim * lim {
             continue;
         }
-        if !sphere_in_frustum(frustum_planes, pl.pos, pl.radius.max(0.8)) {
+        // Never frustum-cull objects right beside/around the player (prevents ship/rock near-plane pop!)
+        let close_guard = br + 3.5;
+        if d2 > close_guard * close_guard && !sphere_in_frustum(frustum_planes, wc, br) {
             continue;
         }
+        let prio = if d2 <= 14.0 * 14.0 { 0u8 } else { 1u8 };
         push_inst(DrawInst {
             model_idx: pl.model_index,
-            priority: 1,
+            priority: prio,
             dist_sq: d2,
             pos: pl.pos,
             rot: pl.rot,
@@ -232,15 +262,17 @@ pub unsafe fn draw_world_props(
         if !m.active || m.model_index == u16::MAX || (m.bsp_mask & bsp_bit) == 0 {
             continue;
         }
-        let dx = m.pos[0] - cam_pos[0];
-        let dy = m.pos[1] - cam_pos[1];
-        let dz = m.pos[2] - cam_pos[2];
+        let (wc, br) = world_bound(m.pos, m.rot, m.model_index, m.radius);
+        let dx = wc[0] - cam_pos[0];
+        let dy = wc[1] - cam_pos[1];
+        let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        let lim = if m.radius >= 1.5 { max_dist_large } else { 32.0 };
+        let lim = if m.radius >= 1.5 { max_dist_large + br } else { 32.0 + br };
         if d2 > lim * lim {
             continue;
         }
-        if !sphere_in_frustum(frustum_planes, m.pos, m.radius.max(1.0)) {
+        let close_guard = br + 3.5;
+        if d2 > close_guard * close_guard && !sphere_in_frustum(frustum_planes, wc, br) {
             continue;
         }
         push_inst(DrawInst {
@@ -347,11 +379,18 @@ pub unsafe fn draw_world_props(
         if parts.is_empty() {
             continue;
         }
+        let mut model_tris = 0u32;
+        for part in parts {
+            model_tris += (prop_verts(bytes, part).len() / 3) as u32;
+        }
+        if model_tris == 0 || (tris_drawn > 0 && tris_drawn + model_tris > tri_budget) {
+            continue;
+        }
 
         for part in parts {
             let verts = prop_verts(bytes, part);
             let pt_tris = (verts.len() / 3) as u32;
-            if pt_tris == 0 || tris_drawn + pt_tris > tri_budget {
+            if pt_tris == 0 {
                 continue;
             }
 

@@ -13,7 +13,7 @@ pub mod script;
 pub mod vehicle;
 
 use ai::{AiState, SoundEvent, MAX_SOUND_EVENTS, TEAM_COVENANT, TEAM_HUMAN};
-use collision::{raycast_world, resolve_biped_collision_world, CollisionWorld};
+use collision::{raycast_obb, raycast_world, resolve_biped_collision_world, resolve_capsule_vs_obb, CollisionWorld, RayHit};
 use controls::{BindingTable, ControlValues};
 use script::ScriptVm;
 use vehicle::{Vehicle, MAX_VEHICLES};
@@ -926,7 +926,7 @@ impl World {
                 };
                 self.audio_queue.push_2d(fsid, 0.92);
 
-                let world_hit = raycast_world(eye, aim_dir, spec.range_wu, col);
+                let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
                 self.emit_sound(eye, 10.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
@@ -1170,9 +1170,9 @@ impl World {
                 p.vel[2] += GRAVITY * DT;
                 let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
                 let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
-                if step_len > 1e-5 && !collision_tris.is_empty() {
+                if step_len > 1e-5 {
                     let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                    if let Some(hit) = raycast_world(p.pos, dir, step_len + 0.05, col) {
+                    if let Some(hit) = self.raycast_all(p.pos, dir, step_len + 0.05, col) {
                         let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
                         p.pos = [
                             hit.point[0] + hit.normal[0] * 0.04,
@@ -1227,11 +1227,7 @@ impl World {
                 let mut hit_something = false;
                 if step_len > 1e-5 {
                     let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                    let world_hit = if !collision_tris.is_empty() {
-                        raycast_world(p.pos, dir, step_len + 0.04, col)
-                    } else {
-                        None
-                    };
+                    let world_hit = self.raycast_all(p.pos, dir, step_len + 0.04, col);
                     let max_bt = world_hit.map_or(step_len + 0.04, |h| h.t);
 
                     // Check opposing bipeds along segment
@@ -1314,7 +1310,8 @@ impl World {
         }
         // Phase 10D: Step animated doors/machines, dynamic door collision, and pickups/weapon swap!
         self.step_machines();
-        self.resolve_door_collisions();
+        self.resolve_door_collisions(col);
+        self.resolve_vehicle_collisions();
         self.step_pickups(cv.use_action);
         {
             let p = &self.bipeds[self.player_index];
@@ -2058,42 +2055,149 @@ impl World {
         }
     }
 
-    fn resolve_door_collisions(&mut self) {
-        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
-        let pi = self.player_index;
-        if !self.bipeds[pi].active || self.bipeds[pi].health <= 0.0 {
-            return;
+    #[inline]
+    fn door_obb(&self, m: &props::SimMachine, prop_bytes: &[u8]) -> ([f32; 3], [f32; 3]) {
+        use pack_format::prop_pack::{parse_prop_header, prop_models};
+        if !prop_bytes.is_empty() && m.model_index != u16::MAX {
+            if let Some(hdr) = parse_prop_header(prop_bytes) {
+                if let Some(pm) = prop_models(prop_bytes, hdr).get(m.model_index as usize) {
+                    return (
+                        pm.center,
+                        [pm.scale[0].max(0.10), pm.scale[1].max(0.10), pm.scale[2].max(0.35)],
+                    );
+                }
+            }
         }
-        let mut px = self.bipeds[pi].pos[0];
-        let mut py = self.bipeds[pi].pos[1];
-        let pz = self.bipeds[pi].pos[2];
-        let pr = self.gameplay.collision_radius.max(0.22);
+        ([0.0, 0.0, 0.60], [0.14, (m.radius * 0.72).clamp(0.45, 1.35), 0.65])
+    }
+
+    /// Combined world raycast across BSP + cooked static props/trees + active vehicles + closed doors.
+    pub fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+        col: CollisionWorld<'_>,
+    ) -> Option<RayHit> {
+        let mut best_hit = raycast_world(origin, dir, max_t, col);
+        let mut best_t = best_hit.map_or(max_t, |h| h.t);
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
 
         for m in &self.machines {
             if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
                 continue;
             }
-            let dz = pz - m.pos[2];
-            if dz < -0.8 || dz > 2.4 {
-                continue;
-            }
-            let dx = px - m.pos[0];
-            let dy = py - m.pos[1];
-            let block_r = (m.radius * 0.55).clamp(0.45, 1.15) + pr;
-            let d2 = dx * dx + dy * dy;
-            if d2 < block_r * block_r {
-                let d = sqrtf_approx(d2);
-                if d > 1e-4 {
-                    let push = block_r - d;
-                    px += (dx / d) * push;
-                    py += (dy / d) * push;
-                } else {
-                    px += block_r;
-                }
+            let (ctr, half) = self.door_obb(m, col.prop_bytes);
+            if let Some(h) = raycast_obb(origin, dir, best_t, m.pos, m.rot[0], ctr, half) {
+                best_t = h.t;
+                best_hit = Some(h);
             }
         }
-        self.bipeds[pi].pos[0] = px;
-        self.bipeds[pi].pos[1] = py;
+        for v in &self.vehicles {
+            if !v.active {
+                continue;
+            }
+            let (ctr, half) = v.collider_box();
+            if let Some(h) = raycast_obb(origin, dir, best_t, v.pos, v.yaw, ctr, half) {
+                best_t = h.t;
+                best_hit = Some(h);
+            }
+        }
+        best_hit
+    }
+
+    fn resolve_door_collisions(&mut self, col: CollisionWorld<'_>) {
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let pr = self.gameplay.collision_radius.max(0.22);
+
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                continue;
+            }
+            let mut pos = self.bipeds[bi].pos;
+            let mut vel = self.bipeds[bi].vel;
+            let mut on_ground = self.bipeds[bi].on_ground;
+            let h = if self.bipeds[bi].crouching { 0.45 } else { 0.70 };
+
+            for mi in 0..props::MAX_MACHINES {
+                let m = &self.machines[mi];
+                if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
+                    continue;
+                }
+                let dx = pos[0] - m.pos[0];
+                let dy = pos[1] - m.pos[1];
+                let dz = pos[2] - m.pos[2];
+                let br = m.radius + pr + 1.0;
+                if dx * dx + dy * dy + dz * dz > br * br {
+                    continue;
+                }
+                let (ctr, half) = self.door_obb(m, col.prop_bytes);
+                resolve_capsule_vs_obb(&mut pos, &mut vel, pr, h, &mut on_ground, m.pos, m.rot[0], ctr, half);
+            }
+            self.bipeds[bi].pos = pos;
+            self.bipeds[bi].vel = vel;
+            self.bipeds[bi].on_ground = on_ground;
+        }
+    }
+
+    fn resolve_vehicle_collisions(&mut self) {
+        let pr = self.gameplay.collision_radius.max(0.22);
+
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                continue;
+            }
+            let mut pos = self.bipeds[bi].pos;
+            let mut vel = self.bipeds[bi].vel;
+            let mut on_ground = self.bipeds[bi].on_ground;
+            let h = if self.bipeds[bi].crouching { 0.45 } else { 0.70 };
+
+            for vi in 0..vehicle::MAX_VEHICLES {
+                let v = &self.vehicles[vi];
+                if !v.active {
+                    continue;
+                }
+                let (ctr, half) = v.collider_box();
+                let br = half[0] + half[1] + half[2] + pr + 1.0;
+                let dx = pos[0] - v.pos[0];
+                let dy = pos[1] - v.pos[1];
+                let dz = pos[2] - v.pos[2];
+                if dx * dx + dy * dy + dz * dz > br * br {
+                    continue;
+                }
+                resolve_capsule_vs_obb(&mut pos, &mut vel, pr, h, &mut on_ground, v.pos, v.yaw, ctr, half);
+            }
+            self.bipeds[bi].pos = pos;
+            self.bipeds[bi].vel = vel;
+            self.bipeds[bi].on_ground = on_ground;
+        }
+
+        // Ground vehicle vs other active vehicles (e.g. Warthog colliding with Spirit Dropship)
+        for i in 0..vehicle::MAX_VEHICLES {
+            if !self.vehicles[i].active || self.vehicles[i].kind != vehicle::VehicleKind::Warthog {
+                continue;
+            }
+            let mut vpos = self.vehicles[i].pos;
+            let mut vvel = self.vehicles[i].vel;
+            let mut vog = self.vehicles[i].on_ground;
+            for j in 0..vehicle::MAX_VEHICLES {
+                if i == j || !self.vehicles[j].active {
+                    continue;
+                }
+                let other = &self.vehicles[j];
+                let (ctr, half) = other.collider_box();
+                let br = half[0] + half[1] + 2.0;
+                let dx = vpos[0] - other.pos[0];
+                let dy = vpos[1] - other.pos[1];
+                let dz = vpos[2] - other.pos[2];
+                if dx * dx + dy * dy + dz * dz > br * br {
+                    continue;
+                }
+                resolve_capsule_vs_obb(&mut vpos, &mut vvel, 0.85, 1.0, &mut vog, other.pos, other.yaw, ctr, half);
+            }
+            self.vehicles[i].pos = vpos;
+            self.vehicles[i].vel = vvel;
+        }
     }
 
     pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8) {
@@ -2424,5 +2528,143 @@ mod phase10d_props_tests {
         }
         assert_eq!(w.bipeds[0].weapons[0].kind, WeaponKind::PlasmaRifle, "Hold-Use must swap into Plasma Rifle");
         assert!(w.pickups[2].active && w.pickups[2].subtype == WEAP_SUB_AR, "Swapped-out AR must drop onto floor");
+    }
+
+    #[test]
+    fn phase10d_prop_rock_tree_vehicle_and_door_collisions() {
+        use pack_format::prop_pack::*;
+        extern crate std;
+        let mut buf: std::vec::Vec<u8> = std::vec::Vec::new();
+        let hdr_size = core::mem::size_of::<PropPackHeader>();
+        buf.resize(hdr_size, 0);
+
+        let q = 32767i16;
+        let corners = [
+            [-q, -q, -q], [q, -q, -q], [q, q, -q], [-q, q, -q],
+            [-q, -q,  q], [q, -q,  q], [q, q,  q], [-q, q,  q],
+        ];
+        let faces: [[usize; 4]; 6] = [
+            [4, 5, 6, 7],
+            [0, 3, 2, 1],
+            [1, 2, 6, 5],
+            [0, 4, 7, 3],
+            [3, 7, 6, 2],
+            [0, 1, 5, 4],
+        ];
+        let rock_verts_off = buf.len() as u32;
+        for f in &faces {
+            for &idx in &[f[0], f[2], f[1], f[0], f[3], f[2]] {
+                let c = corners[idx];
+                let v = PackPropVert { u: 0, v: 0, color: 0xFFFF, x: c[0], y: c[1], z: c[2] };
+                let vb = unsafe { core::slice::from_raw_parts(&v as *const _ as *const u8, core::mem::size_of::<PackPropVert>()) };
+                buf.extend_from_slice(vb);
+            }
+        }
+        let tree_verts_off = buf.len() as u32;
+        for _ in 0..3 {
+            let v = PackPropVert { u: 0, v: 0, color: 0xFFFF, x: 0, y: 0, z: q };
+            let vb = unsafe { core::slice::from_raw_parts(&v as *const _ as *const u8, core::mem::size_of::<PackPropVert>()) };
+            buf.extend_from_slice(vb);
+        }
+        while buf.len() % 4 != 0 { buf.push(0); }
+
+        let parts_off = buf.len() as u32;
+        let p_rock = PackPropPart { tex_index: 0, blend: PROP_BLEND_OPAQUE, leaf_side: 0, vert_off: rock_verts_off, vert_count: 36 };
+        let p_tree = PackPropPart { tex_index: 0, blend: PROP_BLEND_ALPHA_TEST, leaf_side: 0, vert_off: tree_verts_off, vert_count: 3 };
+        for pt in &[p_rock, p_tree] {
+            let pb = unsafe { core::slice::from_raw_parts(pt as *const _ as *const u8, core::mem::size_of::<PackPropPart>()) };
+            buf.extend_from_slice(pb);
+        }
+        while buf.len() % 4 != 0 { buf.push(0); }
+
+        let models_off = buf.len() as u32;
+        let m_rock = PackPropModel {
+            center: [0.0, 0.0, 0.5],
+            scale: [1.0, 1.0, 0.5],
+            radius: 1.5,
+            door_slide_axis: [0.0; 3],
+            door_slide_dist: 0.0,
+            part_off: parts_off,
+            part_count: 1,
+            flags: 0,
+        };
+        let m_tree = PackPropModel {
+            center: [0.0, 0.0, 2.5],
+            scale: [1.4, 1.4, 3.0],
+            radius: 3.6,
+            door_slide_axis: [0.0; 3],
+            door_slide_dist: 0.0,
+            part_off: parts_off + core::mem::size_of::<PackPropPart>() as u32,
+            part_count: 1,
+            flags: 0,
+        };
+        for md in &[m_rock, m_tree] {
+            let mb = unsafe { core::slice::from_raw_parts(md as *const _ as *const u8, core::mem::size_of::<PackPropModel>()) };
+            buf.extend_from_slice(mb);
+        }
+        while buf.len() % 4 != 0 { buf.push(0); }
+
+        let placements_off = buf.len() as u32;
+        let pl_rock = PackPropPlacement {
+            kind: PROP_KIND_SCENERY, subtype: 0, model_index: 0, name_index: -1, bsp_mask: 0xFFFF,
+            pos: [5.0, 0.0, 0.0], rot: [0.0; 3], radius: 1.5, transition_ticks: 0, open_hold_ticks: 0, flags: 0, _pad: 0,
+        };
+        let pl_tree = PackPropPlacement {
+            kind: PROP_KIND_SCENERY, subtype: 0, model_index: 1, name_index: -1, bsp_mask: 0xFFFF,
+            pos: [0.0, 6.0, 0.0], rot: [0.0; 3], radius: 3.6, transition_ticks: 0, open_hold_ticks: 0, flags: 0, _pad: 0,
+        };
+        for pl in &[pl_rock, pl_tree] {
+            let lb = unsafe { core::slice::from_raw_parts(pl as *const _ as *const u8, core::mem::size_of::<PackPropPlacement>()) };
+            buf.extend_from_slice(lb);
+        }
+
+        let hdr = PropPackHeader {
+            magic: PROP_PACK_MAGIC,
+            version: PROP_PACK_VERSION,
+            model_count: 2,
+            models_off,
+            tex_count: 0,
+            tex_off: placements_off,
+            placement_count: 2,
+            placements_off,
+            name_count: 0,
+            names_off: placements_off,
+            pickup_model_idx: [u16::MAX; 9],
+            _pad_u16: 0,
+            gameplay: PackGameplayGlobals::default(),
+            starting_profile: PackStartingProfile::default(),
+        };
+        let hb = unsafe { core::slice::from_raw_parts(&hdr as *const _ as *const u8, hdr_size) };
+        buf[..hdr_size].copy_from_slice(hb);
+
+        let col = CollisionWorld::EMPTY.with_props(&buf, 0xFFFF);
+
+        // 1. Biped walking into rock at x=5 (surface at x=4.0) is stopped at x <= 4.0 - radius
+        let r1 = resolve_biped_collision_world([3.92, 0.0, 0.1], [2.0, 0.0, 0.0], 0.22, 0.70, 2, col);
+        assert!(r1.pos[0] <= 3.83, "biped walked through rock! x={}", r1.pos[0]);
+
+        // 2. Biped standing on top of rock (top at z=1.0) lands cleanly on_ground
+        let r2 = resolve_biped_collision_world([5.0, 0.0, 0.96], [0.0, 0.0, -1.0], 0.22, 0.70, 2, col);
+        assert!(r2.on_ground && r2.pos[2] >= 0.99, "biped fell through rock top! z={} og={}", r2.pos[2], r2.on_ground);
+
+        // 3. Pine tree at (0, 6): outer canopy at y=5.2 is walkthrough, trunk at y=5.85 blocks solidly
+        let t_canopy = resolve_biped_collision_world([0.0, 5.2, 0.1], [0.0, 1.0, 0.0], 0.22, 0.70, 1, col);
+        assert!((t_canopy.pos[1] - 5.2).abs() < 1e-3, "tree canopy should be walkthrough");
+        let t_trunk = resolve_biped_collision_world([0.0, 5.85, 0.1], [0.0, 1.0, 0.0], 0.22, 0.70, 1, col);
+        assert!(t_trunk.pos[1] < 5.65, "tree trunk must block biped! y={}", t_trunk.pos[1]);
+
+        // 4. Raycast hits rock face at x=4.0 (t=4.0) and tree trunk
+        let rhit = raycast_world([0.0, 0.0, 0.5], [1.0, 0.0, 0.0], 10.0, col).expect("bullet must hit rock");
+        assert!((rhit.t - 4.0).abs() < 0.02, "expected rock hit at t=4.0, got {}", rhit.t);
+        let thit = raycast_world([0.0, 0.0, 0.8], [0.0, 1.0, 0.0], 10.0, col).expect("bullet must hit tree trunk");
+        assert!(thit.t > 5.5 && thit.t < 6.0, "expected tree trunk hit ~5.8, got {}", thit.t);
+
+        // 5. Vehicle OBB collision (Covenant Spirit Dropship at x=12) blocks walking & bullets!
+        let mut w = World::new([7.4, 0.0, 0.5], 0.0);
+        let _ = w.spawn_vehicle(vehicle::VehicleKind::CovenantDropship, [12.0, 0.0, 0.0], 0.0);
+        w.resolve_vehicle_collisions();
+        assert!(w.player().pos[0] < 7.35, "Dropship hull must push player out! x={}", w.player().pos[0]);
+        let vhit = w.raycast_all([0.0, 0.0, 1.5], [1.0, 0.0, 0.0], 20.0, CollisionWorld::EMPTY).expect("bullet must hit dropship");
+        assert!((vhit.t - 7.5).abs() < 0.2, "expected dropship hull hit ~7.5, got {}", vhit.t);
     }
 }

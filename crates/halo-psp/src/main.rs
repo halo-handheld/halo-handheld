@@ -1025,6 +1025,8 @@ unsafe fn psp_main_inner() {
 
         // Refresh active_pack pointer in case a BSP slot switch just happened
         let active_pack = streamer.active_bytes();
+        let prop_col_bytes = prop_renderer::loaded_prop_bytes();
+        let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
         let col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
@@ -1032,7 +1034,7 @@ unsafe fn psp_main_inner() {
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
             CollisionWorld::EMPTY
-        };
+        }.with_props(prop_col_bytes, cur_bsp_mask);
 
         // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
         let t_ai_start = sys::sceKernelGetSystemTimeLow();
@@ -1181,6 +1183,8 @@ unsafe fn psp_main_inner() {
             }
         }
         let active_pack = streamer.active_bytes();
+        let prop_col_bytes = prop_renderer::loaded_prop_bytes();
+        let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
         let col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
@@ -1188,7 +1192,7 @@ unsafe fn psp_main_inner() {
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
             CollisionWorld::EMPTY
-        };
+        }.with_props(prop_col_bytes, cur_bsp_mask);
         let _ = t_sim_start;
 
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
@@ -1372,7 +1376,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if view_cfg.distant_terrain != 0 { 4_600 } else { 6_800 };
+                    let bsp_tri_budget: u32 = if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -1680,7 +1684,7 @@ unsafe fn psp_main_inner() {
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Animated Doors, Cryo Tubes, Trees, Pickups) ---
             {
                 let fp_reserve = if player_in_veh.is_some() || player.scoped { 0u32 } else { 3_620u32 };
-                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(2_600);
+                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(4_200);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
                     &frustum.planes,
