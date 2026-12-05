@@ -200,6 +200,8 @@ impl SharedAssets {
         &self,
         world: &World,
         frustum_planes: &[[f32; 4]; 6],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
         tex_changes: &mut u32,
     ) -> (u32, u32, u32) {
         let mut tris = 0u32;
@@ -323,11 +325,14 @@ impl SharedAssets {
                         p.pos[1] - p.vel[1] * 0.035,
                         p.pos[2] - p.vel[2] * 0.035,
                     ];
-                    let w = if p.kind == ProjectileKind::PlasmaBolt { 0.065 } else { 0.03 };
-                    let v0 = SimpleVert { color: c, x: p.pos[0], y: p.pos[1], z: p.pos[2] - w };
-                    let v1 = SimpleVert { color: c, x: p.pos[0], y: p.pos[1], z: p.pos[2] + w };
-                    let v2 = SimpleVert { color: c, x: tail[0], y: tail[1], z: tail[2] + w * 0.5 };
-                    let v3 = SimpleVert { color: c, x: tail[0], y: tail[1], z: tail[2] - w * 0.5 };
+                    let w = if p.kind == ProjectileKind::PlasmaBolt { 0.024 } else { 0.012 };
+                    let ux = cam_up[0] * w;
+                    let uy = cam_up[1] * w;
+                    let uz = cam_up[2] * w;
+                    let v0 = SimpleVert { color: c, x: p.pos[0] - ux, y: p.pos[1] - uy, z: p.pos[2] - uz };
+                    let v1 = SimpleVert { color: c, x: p.pos[0] + ux, y: p.pos[1] + uy, z: p.pos[2] + uz };
+                    let v2 = SimpleVert { color: c, x: tail[0] + ux * 0.4, y: tail[1] + uy * 0.4, z: tail[2] + uz * 0.4 };
+                    let v3 = SimpleVert { color: c, x: tail[0] - ux * 0.4, y: tail[1] - uy * 0.4, z: tail[2] - uz * 0.4 };
                     verts.add(wi).write(v0);
                     verts.add(wi + 1).write(v1);
                     verts.add(wi + 2).write(v2);
@@ -372,10 +377,16 @@ impl SharedAssets {
                     let s = pt.size;
                     let c = pt.color_abgr;
                     let [x, y, z] = pt.pos;
-                    let v0 = SimpleVert { color: c, x: x - s, y, z: z - s };
-                    let v1 = SimpleVert { color: c, x: x + s, y, z: z - s };
-                    let v2 = SimpleVert { color: c, x: x + s, y, z: z + s };
-                    let v3 = SimpleVert { color: c, x: x - s, y, z: z + s };
+                    let rx = cam_right[0] * s;
+                    let ry = cam_right[1] * s;
+                    let rz = cam_right[2] * s;
+                    let ux = cam_up[0] * s;
+                    let uy = cam_up[1] * s;
+                    let uz = cam_up[2] * s;
+                    let v0 = SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
+                    let v1 = SimpleVert { color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
+                    let v2 = SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
+                    let v3 = SimpleVert { color: c, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz };
                     verts.add(wi).write(v0);
                     verts.add(wi + 1).write(v1);
                     verts.add(wi + 2).write(v2);
@@ -429,14 +440,20 @@ impl SharedAssets {
         sys::sceGumMatrixMode(MatrixMode::Model);
         sys::sceGumLoadIdentity();
 
-        // Mount Halo Z-up / +X-forward weapon model cleanly into PSP camera space (-Z forward, +Y up, +X right)
+        // Authentic 1:1 Halo CE first-person weapon framing:
+        // Lower-right shoulder hold with subtle inward barrel convergence toward crosshair.
+        let (mx, my, mz, aim_yaw, aim_pitch) = match id {
+            ModelId::AssaultRifleFp => (0.095f32, -0.122f32, -0.185f32, 0.085f32, -0.025f32),
+            _ => (0.082f32, -0.092f32, -0.170f32, 0.090f32, -0.015f32),
+        };
         let mount = ScePspFVector3 {
-            x: 0.08,
-            y: -0.09 + reload_dip,
-            z: -0.22 + recoil,
+            x: mx,
+            y: my + reload_dip,
+            z: mz + recoil,
         };
         sys::sceGumTranslate(&mount);
-        sys::sceGumRotateX(-core::f32::consts::FRAC_PI_2);
+        sys::sceGumRotateY(aim_yaw);
+        sys::sceGumRotateX(aim_pitch - core::f32::consts::FRAC_PI_2);
         sys::sceGumRotateZ(core::f32::consts::FRAC_PI_2);
 
         let tris = self.draw_model(model, &mut bound_tex, tex_changes);

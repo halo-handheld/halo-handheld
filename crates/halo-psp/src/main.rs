@@ -648,16 +648,24 @@ unsafe fn psp_main_inner() {
         let mut drawn_enemies_frame: u32 = 0;
 
         if let Some(plen) = pack_len {
+            // NOTE: rust-psp's `sceGumLookAt` has an upstream bug where `gum_look_at` shadows
+            // its `&mut` output parameter and leaves the View matrix as Identity!
+            // Build the exact right-handed look-at ScePspFMatrix4 directly and load via `sceGumLoadMatrix`.
             sys::sceGumMatrixMode(MatrixMode::View);
-            sys::sceGumLoadIdentity();
             let eye = ScePspFVector3 { x: cam_pos[0], y: cam_pos[1], z: cam_pos[2] };
-            let target = ScePspFVector3 {
-                x: cam_pos[0] + fwd[0],
-                y: cam_pos[1] + fwd[1],
-                z: cam_pos[2] + fwd[2],
+            let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let view_mat = sys::ScePspFMatrix4 {
+                x: sys::ScePspFVector4 { x: right[0], y: cam_up[0], z: -fwd[0], w: 0.0 },
+                y: sys::ScePspFVector4 { x: right[1], y: cam_up[1], z: -fwd[1], w: 0.0 },
+                z: sys::ScePspFVector4 { x: right[2], y: cam_up[2], z: -fwd[2], w: 0.0 },
+                w: sys::ScePspFVector4 {
+                    x: -dot3(right, cam_pos),
+                    y: -dot3(cam_up, cam_pos),
+                    z: dot3(fwd, cam_pos),
+                    w: 1.0,
+                },
             };
-            let up = ScePspFVector3 { x: 0.0, y: 0.0, z: 1.0 };
-            sys::sceGumLookAt(&eye, &target, &up);
+            sys::sceGumLoadMatrix(&view_mat);
 
             // Outdoor sky dome only on outdoor missions
             if view_cfg.distant_terrain != 0 {
@@ -960,6 +968,8 @@ unsafe fn psp_main_inner() {
             let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
                 world,
                 &frustum.planes,
+                right,
+                cam_up,
                 &mut texture_changes,
             );
             triangles_drawn += obj_tris;
@@ -1060,6 +1070,38 @@ unsafe fn psp_main_inner() {
         }
         last_vcount = now_vcount;
         next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
+
+        #[cfg(feature = "profiler")]
+        if frame_idx == 20 {
+            let cur_fb = if (frame_idx & 1) == 0 {
+                fbp0.as_mut_ptr_direct_to_vram() as *const u16
+            } else {
+                fbp1.as_mut_ptr_direct_to_vram() as *const u16
+            };
+            let fd = sys::sceIoOpen(
+                b"ms0:/PSP/GAME/HALO/perf/frame.ppm\0".as_ptr(),
+                IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+                0o777,
+            );
+            if fd.0 >= 0 {
+                let hdr = b"P6\n480 272\n255\n";
+                sys::sceIoWrite(fd, hdr.as_ptr() as *const c_void, hdr.len());
+                let mut row_rgb = [0u8; 480 * 3];
+                for y in 0..272usize {
+                    for x in 0..480usize {
+                        let px = *cur_fb.add(y * (BUF_WIDTH as usize) + x);
+                        let r = ((px & 0x1F) as u8) << 3;
+                        let g = (((px >> 5) & 0x3F) as u8) << 2;
+                        let b = (((px >> 11) & 0x1F) as u8) << 3;
+                        row_rgb[x * 3] = r | (r >> 5);
+                        row_rgb[x * 3 + 1] = g | (g >> 6);
+                        row_rgb[x * 3 + 2] = b | (b >> 5);
+                    }
+                    sys::sceIoWrite(fd, row_rgb.as_ptr() as *const c_void, row_rgb.len());
+                }
+                sys::sceIoClose(fd);
+            }
+        }
 
         sys::sceGuSwapBuffers();
 

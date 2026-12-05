@@ -956,7 +956,7 @@ impl World {
                     let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, 45);
 
                     let flash_col = if my_team == TEAM_COVENANT { 0xFFFF_D040 } else { 0xE040_D0FF };
-                    self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.14, 3);
+                    self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.045, 2);
                     self.emit_sound(muzzle, 10.0, my_team);
                     stats.shots_fired += 1;
 

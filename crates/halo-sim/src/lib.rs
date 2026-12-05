@@ -671,12 +671,12 @@ impl World {
                 }
                 // Muzzle flash particle
                 let mpos = [eye[0] + aim_dir[0] * 0.55, eye[1] + aim_dir[1] * 0.55, eye[2] + aim_dir[2] * 0.55 - 0.1];
-                self.spawn_particle(mpos, [0.0, 0.0, 0.2], 0xE040_D0FF, 0.12, 3);
+                self.spawn_particle(mpos, [0.0, 0.0, 0.2], 0xE040_D0FF, 0.045, 2);
                 if let Some((ti, hit_t)) = hit_biped {
                     self.bipeds[ti].apply_damage(spec.damage);
                     self.last_shot_hit = true;
                     let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
-                    self.spawn_particle(hp, [0.0, 0.0, 0.8], 0xFF80_FF40, 0.14, 8);
+                    self.spawn_particle(hp, [0.0, 0.0, 0.8], 0xFF80_FF40, 0.05, 6);
                 } else if let Some(wh) = world_hit {
                     self.add_decal(wh.point, wh.normal);
                 }
@@ -849,7 +849,7 @@ impl World {
                     for k in 0..8 {
                         let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
                         let (sa, ca) = sim_sin_cos(ang);
-                        self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.28, 16);
+                        self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.16, 14);
                     }
                     self.projectiles[i].active = false;
                 }
@@ -895,11 +895,11 @@ impl World {
                         self.bipeds[bi].apply_damage(dmg);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
                         let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
-                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.16, 7);
+                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.055, 6);
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
                         let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
-                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.10, 6);
+                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.04, 5);
                         hit_something = true;
                     } else {
                         p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];

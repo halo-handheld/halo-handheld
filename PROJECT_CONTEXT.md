@@ -1,0 +1,70 @@
+# Halo: Combat Evolved — Native PSP Port (`halo-psp`) Project Context
+
+> Living status, architecture, decisions, controls, and phase log for the native Rust PSP port of **Halo: Combat Evolved** (Xbox retail v5 `.map`, build `01.10.12.2276`).
+
+---
+
+## 1. Active Scope & Constraints
+- **Campaign Focus (for now):** First two campaign missions only:
+  1. **The Pillar of Autumn (`a10.map`)** — 7 gameplay BSP sections (`a10a`..`a10g`)
+  2. **Halo (`a30.map`)** — 2 huge outdoor BSP sections (`a30_a`, `a30_b`)
+  *(Remaining 8 missions deferred until `a10` + `a30` are playable end-to-end.)*
+- **Target Hardware:** **PSP-3000** (64 MB RAM via `MEMSIZE=1`, 333 MHz MIPS R4000 + VFPU, GE GPU, 2 MB eDRAM VRAM).
+- **Day-to-Day Testing:** **PPSSPP** (`/Applications/PPSSPPSDL.app`) with automated CSV performance captures (`perf-report`) and 480×272 framebuffer screenshots (`perf/frame.ppm`).
+- **Thermal Policy (Dev Machine):** Monitor Apple Silicon SoC sensors via `<HOME>/.gemini/antigravity/scratch/check_temp.py`. Always compile with `CARGO_BUILD_JOBS=1`. Pause and wait for cooldown whenever `soc_avg >= 56.0°C`.
+- **Clean Repo Rule:** No Xbox `.map`, `.iso`, or `.hpak` game assets are ever committed to git. Extracted maps live in `~/Desktop/halo-psp-plan/extracted-rev2/maps/`, cooked packs in `~/Desktop/halo-psp-plan/cooked-packs/`, and PPSSPP runtime files in `~/.config/ppsspp/PSP/GAME/HALO/`.
+
+---
+
+## 2. Repository Architecture
+| Crate / Tool | Purpose | Key Constraints |
+|---|---|---|
+| `crates/pack-format` | Flat 16-byte-aligned binary formats (`HPAK` level packs + `SHPK` shared packs) | `#![no_std]`, 40-byte `PackHeader`, `PACK_VERSION = 1` |
+| `crates/psp-math` | `Vec3`, `Vec4`, `Mat4` scalar + PSP `vfpu_asm!` (`vmmul.q`, `vtfm4.q`) | `#![no_std]`, `< 1e-5` parity vs scalar |
+| `crates/halo-prof` | 14-field CSV profiler, 32-bit wrapping microsecond timer, 16-byte bump `Arena` | `#![no_std]`, zero symbols when `--no-default-features` |
+| `crates/halo-tags` | Xbox v5 zlib `.map` reader: `sbsp`, `bitm` (Morton/DXT1/3/5), `mode` models, `scnr` encounters, `sbsp` pathfinding | Host-only (`std`) |
+| `crates/halo-cook` | Offline asset cooker (`bspN.hpak` ≤ 9 MB slot, `shared.hpak` ≤ 10 MB row) | Edge split, lightmap bake, CLUT8/CLUT4 swizzle, far terrain, navmesh |
+| `crates/halo-sim` | Deterministic 30 Hz gameplay, collision, weapons, AI & tiered scheduler | `#![no_std]`, **ZERO `alloc`**, `World` = 26 KB |
+| `crates/halo-psp` | Native PSP EBOOT renderer (GE/GUM), VRAM texture cache, HUD, profiler | `mipsel-sony-psp`, `MEMSIZE=1` (40 MB reserved at boot) |
+| `tools/perf-report` | Automated CSV budget, 5%-regression, and missed-frame gate evaluator | Matches `PLAN.md` budgets |
+
+---
+
+## 3. Completed Phases & Gate Baselines
+
+| Phase | Commit | Key Deliverables | Strict Gate Metrics (PPSSPP) |
+|---|---|---|---|
+| **Phase 0** | `66d6a15` | CI, `pack-format`, `psp-math` VFPU (`vfpu_ok=true`), `halo-prof`, `perf-report`, `MEMSIZE=1` 40 MB boot reserve (`full_40mb=true`), 816 KB VRAM double-buffered `Psm5650`+`Psm4444` | 0 profiler symbols without feature; 0 missed frames |
+| **Phase 1** | `73c0c82` | Xbox v5 `.map`/`sbsp`/`bitm` extractor, lightmap bake, CLUT8 swizzled 1.2 MB VRAM cache, 6-plane frustum + PVS culling, 32 m far terrain + 256 KB 512² sheet, sky dome, 4 surface presets | `b30a` (`1.84 MB`): `tris p99 = 6,714`, `far_tris = 132`, `tex_changes = 54`, `mean_err = 1.03/255` — **PASS** |
+| **Phase 2** | `2e8678b` | Zero-alloc `halo-sim`, 18-action `BindingTable`, 32-bit raycast & capsule-tri spatial grid, MA5B AR / M6D Pistol / Frag Grenades / Melee, PSP aim-assist override, 2-vertex GE sprite HUD | `a10a`: `tris p99 = 13,812`, `tex_changes = 15`, `cpu_sim = 0.58 ms`, `hud_mismatches = 0` — **PASS** |
+| **Phase 3** | `c341858` | Xbox `mode` lowest-LOD extractor, `shared.hpak` (`≤8` bones/part, 128 px CLUT8 FP weapons, 64 px CLUT4 characters), 20 patrolling Elites & Grunts, blob shadows, 256 particles, 32 decals | 20-enemy gate: `tris p99 = 14,919`, `tex_changes = 36`, `cpu_sim = 2.84 ms`, `vram_tex = 336 KB` — **PASS** |
+| **Phase 4** | `977f03d` | `scnr` encounters (`a10`: 39 encs / 2,381 FPs; `a30`: 22 encs / 4,645 FPs), `sbsp` walkable navmesh (`a10a`: 2,568 nodes / 80 KB; `a30_a`: 7,463 nodes / 193 KB), sight/hearing perception, navmesh movement, Elite/Grunt/Marine combat & grenades, `≤16` 30 Hz tiered AI scheduler, early-out 2D DDA LOS | `fight`: `cpu_ai p99 = 1.38 ms`, `tris = 10,355`, `tx = 20` (**PASS**)<br>`ai-stress` (20 combat AI, `16/18` @ 30 Hz): `cpu_ai p99 = 4.76 ms`, `tris = 14,817`, `tx = 36` (**PASS**) |
+
+---
+
+## 4. Critical Platform Findings & Upstream Workarounds
+1. **`rust-psp::sceGumLookAt` upstream bug:** `gum_look_at` shadows its `&mut ScePspFMatrix4` parameter with `let mut mat = ...` and never writes back, leaving the View matrix as Identity! **Fix:** Build the exact right-handed look-at `ScePspFMatrix4` directly in `halo-psp/src/main.rs` and load via `sceGumLoadMatrix`.
+2. **Halo CE units & winding:** `1 Halo world unit (wu) = 3.048 m`. Xbox `sbsp` triangles are **CW** front-facing (`FrontFaceDirection::Clockwise`), `VERSION = 5`, tag index header = **36 bytes** (vs PC 40), `sbsp` offsets shifted `-0x10` vs PC.
+3. **`cargo-psp` `mksfo` lacks `MEMSIZE=1`:** Patched via `tools/patch-sfo-memsize.py` + `pack-pbp` in `tools/build-eboot.sh`.
+4. **`rust-psp` `vfpu_asm!` register aliases:** Needs `global_asm!(".set __psp_regnum_$ra, 31", ...)` and `vtfm4.q C200, E000, C100` (transposed `E000`) for column-major `Mat4`.
+5. **`PsmT4` / `TEXTURE_16BIT`:** `TEXTURE_16BIT` maps `i16` to `[-1, +1)` → pack `(uv * 1024.0) as i16` with `sceGuTexScale(32.0, 32.0)`. `PsmT4` packs even pixel in low nibble, odd in high nibble, swizzled with `row_bytes = width / 2`.
+
+---
+
+## 5. PPSSPP PC Keyboard Controls (`tools/ppsspp_pc_controls.ini`)
+Synced to `~/.config/ppsspp/PSP/SYSTEM/controls.ini` (gamepad `10-xxx` preserved):
+- **Move:** `W` `A` `S` `D` (`△` `□` `×` `○`)
+- **Look:** `Arrow Keys` or `I` `J` `K` `L` (Analog Stick)
+- **Fire:** `F` or `Enter` (`R`) | **Grenade:** `G` (`L`)
+- **Jump:** `Space` (D-Up) | **Crouch:** `C` / `LShift` (D-Down)
+- **Reload / Use:** `R` (D-Left) | **Switch Weapon:** `Q` / `Tab` (D-Right)
+- **Scope Zoom:** `E` (`Select`) | **Pause:** `P` (`Start`)
+
+---
+
+## 6. Roadmap (Next Phases for `a10` + `a30`)
+- [x] **Visual Polish (in progress):** 1:1 Halo CE FP weapon framing (AR & Pistol), camera-billboarded realistic-scale plasma bolts & muzzle flashes, verified via live 480×272 PSP framebuffer screenshots.
+- [ ] **Phase 5 — HaloScript & Level Section Streaming:** Cook all 7 gameplay BSPs of `a10` (`a10a`..`a10g`) and both BSPs of `a30` (`a30_a`, `a30_b`), extract `scnr` trigger volumes & HaloScript nodes, stream next BSP asynchronously into `section_slot_b` / swap slots seamlessly with zero hitches.
+- [ ] **Phase 6 — Vehicles:** Warthog physics, turret/driver seats, and outdoor driving across *Halo* (`a30_a` & `a30_b`).
+- [ ] **Phase 7 — Audio:** Xbox ADPCM weapon/impact/music extraction and low-overhead streaming playback.
+- [ ] **Phase 9 — Menus, Level Select (`a10` / `a30`), Controls Remap, Checkpoints & Polish.**
