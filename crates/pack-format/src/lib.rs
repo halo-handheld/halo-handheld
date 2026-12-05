@@ -22,8 +22,28 @@ pub struct PackHeader {
     pub pathfinding_offset: u32, // walkable surfaces for AI routes
 }
 
+/// The 4 GE render surface presets (PLAN.md "Rendering" item 5, Step 1.13).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SurfacePreset {
+    Opaque = 0,
+    AlphaTest = 1,
+    Additive = 2,
+    AlphaBlend = 3,
+}
+
+impl SurfacePreset {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Opaque,
+            1 => Self::AlphaTest,
+            2 => Self::Additive,
+            _ => Self::AlphaBlend,
+        }
+    }
+}
+
 /// Packed GE vertex: GU_TEXTURE_16BIT | GU_COLOR_5650 | GU_VERTEX_16BIT (12 bytes).
-/// Positions are 16-bit signed integers scaled by the cluster's local bounding transform.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PackVertex {
@@ -35,29 +55,110 @@ pub struct PackVertex {
     pub z: i16,
 }
 
-/// One cluster record inside the pack's cluster table (64 bytes, 16-byte aligned).
+/// One swizzled 8-bit palette (CLUT) texture record inside the pack (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackTexture {
+    pub width: u16,
+    pub height: u16,
+    /// Offset to 256 x u32 ABGR8888 CLUT palette (1024 bytes, 16-byte aligned).
+    pub palette_offset: u32,
+    /// Offset to PSP-swizzled 8-bit pixel indices (`width * height` bytes, 16-byte aligned).
+    pub pixels_offset: u32,
+    pub pixel_bytes: u32,
+    /// `SurfacePreset` default for this texture's shader.
+    pub preset: u8,
+    pub mip_count: u8,
+    pub _pad: [u8; 14],
+}
+
+/// One material draw batch inside a cluster (16 bytes, sorted opaque/alpha-test -> additive/blend).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackBatch {
+    /// Index into `PackTexture` table (`u16::MAX` = untextured vertex color only).
+    pub texture_index: u16,
+    /// `SurfacePreset` as u8.
+    pub preset: u8,
+    pub _pad: u8,
+    /// Byte offset from start of pack to `PackVertex` array (16-byte aligned).
+    pub vertices_offset: u32,
+    /// Number of vertices (3 per triangle).
+    pub vertex_count: u32,
+    pub _reserved: u32,
+}
+
+/// One cluster record inside the pack's cluster table (80 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct PackCluster {
-    /// Center of the cluster's quantization box in world units.
     pub center: [f32; 3],
-    /// Half-extents of the quantization box (maps i16::MAX -> extent).
     pub scale: [f32; 3],
-    /// Axis-aligned bounding box min/max in world coordinates.
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
-    /// Byte offset from start of pack to `PackVertex` array (16-byte aligned).
+    /// Legacy/flat vertex buffer offset (0 if batches are used).
     pub vertices_offset: u32,
-    /// Number of vertices (3 per triangle; non-indexed triangle list for GE fast path).
     pub vertex_count: u32,
-    /// Byte offset from start of pack to prebuilt GE display list (0 if none).
     pub display_list_offset: u32,
-    /// Flat RGB565 cluster debug color (used in Step 1.3 before textures/lightmaps).
     pub flat_color565: u16,
     pub _pad: u16,
+    /// Byte offset from start of pack to `PackBatch` array (16-byte aligned).
+    pub batches_offset: u32,
+    pub batch_count: u32,
+    pub _pad2: [u32; 2],
 }
 
-/// Pack RGBA8888 into PSP RGB5650 (R in bits 0..5, G in 5..11, B in 11..16).
+/// Per-mission / per-section view distance & fog config (Step 1.7, PLAN.md "View distance").
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ViewConfig {
+    pub fog_start: f32,
+    pub far_plane: f32,
+    pub far_switch_out: f32,
+    pub far_switch_in: f32,
+    pub sky_color_abgr: u32,
+    pub distant_terrain: u32,
+}
+
+impl ViewConfig {
+    pub const SILENT_CARTOGRAPHER_OUTDOOR: Self = Self {
+        fog_start: 70.0,
+        far_plane: 140.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFFD8_B48C,
+        distant_terrain: 1,
+    };
+
+    pub const INTERIOR_OVERRIDE: Self = Self {
+        fog_start: 35.0,
+        far_plane: 60.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFF20_1814,
+        distant_terrain: 0,
+    };
+
+    pub fn zoomed(self, factor: f32) -> Self {
+        Self {
+            fog_start: self.fog_start * factor,
+            far_plane: self.far_plane * factor,
+            far_switch_out: (self.far_switch_out * factor).min(self.far_plane * factor),
+            far_switch_in: (self.far_switch_in * factor).min(self.far_plane * factor),
+            ..self
+        }
+    }
+}
+
+/// Deterministic camera path keyframe (Step 1.4, 20 bytes per frame).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct CameraKeyframe {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
 #[inline]
 pub const fn rgb_to_psp5650(r: u8, g: u8, b: u8) -> u16 {
     let r5 = (r as u16) >> 3;
@@ -66,7 +167,6 @@ pub const fn rgb_to_psp5650(r: u8, g: u8, b: u8) -> u16 {
     (b5 << 11) | (g6 << 5) | r5
 }
 
-/// Quantize a world-space position relative to `center` and `scale` into i16.
 #[inline]
 pub fn quantize_pos(p: [f32; 3], center: [f32; 3], scale: [f32; 3]) -> [i16; 3] {
     let mut out = [0i16; 3];
@@ -87,7 +187,6 @@ pub fn quantize_pos(p: [f32; 3], center: [f32; 3], scale: [f32; 3]) -> [i16; 3] 
     out
 }
 
-/// Returns true if cluster `from` can see cluster `to`, read from the precomputed bit table.
 pub fn cluster_visible(table: &[u8], cluster_count: u32, from: u32, to: u32) -> bool {
     if from >= cluster_count || to >= cluster_count {
         return false;
@@ -101,7 +200,6 @@ pub fn cluster_visible(table: &[u8], cluster_count: u32, from: u32, to: u32) -> 
     byte & (1 << (to % 8)) != 0
 }
 
-/// Set visibility bit `(from, to)` in a precomputed visibility bit table.
 pub fn set_cluster_visible(table: &mut [u8], cluster_count: u32, from: u32, to: u32) {
     if from >= cluster_count || to >= cluster_count {
         return;
@@ -113,7 +211,6 @@ pub fn set_cluster_visible(table: &mut [u8], cluster_count: u32, from: u32, to: 
     }
 }
 
-/// Validate and borrow a `PackHeader` from raw pack bytes.
 pub fn parse_header(bytes: &[u8]) -> Option<&PackHeader> {
     if bytes.len() < core::mem::size_of::<PackHeader>() {
         return None;
@@ -125,7 +222,6 @@ pub fn parse_header(bytes: &[u8]) -> Option<&PackHeader> {
     Some(hdr)
 }
 
-/// Borrow the cluster slice from raw pack bytes.
 pub fn pack_clusters<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<&'a [PackCluster]> {
     let start = hdr.clusters_offset as usize;
     let count = hdr.cluster_count as usize;
@@ -137,7 +233,45 @@ pub fn pack_clusters<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<&'a [PackC
     bytemuck::try_cast_slice(&bytes[start..end]).ok()
 }
 
-/// Borrow one cluster's vertices from raw pack bytes.
+pub fn pack_textures<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<&'a [PackTexture]> {
+    if hdr.texture_count == 0 || hdr.textures_offset == 0 {
+        return Some(&[]);
+    }
+    let start = hdr.textures_offset as usize;
+    let count = hdr.texture_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<PackTexture>())?;
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..end]).ok()
+}
+
+pub fn cluster_batches<'a>(bytes: &'a [u8], cluster: &PackCluster) -> Option<&'a [PackBatch]> {
+    if cluster.batch_count == 0 || cluster.batches_offset == 0 {
+        return Some(&[]);
+    }
+    let start = cluster.batches_offset as usize;
+    let count = cluster.batch_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<PackBatch>())?;
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..end]).ok()
+}
+
+pub fn batch_vertices<'a>(bytes: &'a [u8], batch: &PackBatch) -> Option<&'a [PackVertex]> {
+    let start = batch.vertices_offset as usize;
+    let count = batch.vertex_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<PackVertex>())?;
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..end]).ok()
+}
+
 pub fn cluster_vertices<'a>(bytes: &'a [u8], cluster: &PackCluster) -> Option<&'a [PackVertex]> {
     let start = cluster.vertices_offset as usize;
     let count = cluster.vertex_count as usize;
@@ -159,14 +293,15 @@ mod tests {
     }
 
     #[test]
-    fn vertex_and_cluster_sizes_are_aligned() {
+    fn structs_are_16_byte_aligned() {
         assert_eq!(core::mem::size_of::<PackVertex>(), 12);
-        assert_eq!(core::mem::size_of::<PackCluster>(), 64);
+        assert_eq!(core::mem::size_of::<PackTexture>(), 32);
+        assert_eq!(core::mem::size_of::<PackBatch>(), 16);
+        assert_eq!(core::mem::size_of::<PackCluster>(), 80);
     }
 
     #[test]
     fn cluster_visible_reads_the_right_bit() {
-        // 10 clusters, so 2 bytes per row. Cluster 3 sees cluster 9 only.
         let mut table = [0u8; 20];
         table[3 * 2 + 1] = 1 << 1;
         assert!(cluster_visible(&table, 10, 3, 9));
@@ -189,9 +324,9 @@ mod tests {
             version: PACK_VERSION,
             cluster_count: 2,
             clusters_offset: 48,
-            texture_count: 0,
-            textures_offset: 0,
-            visibility_offset: 0,
+            texture_count: 1,
+            textures_offset: 208,
+            visibility_offset: 240,
             collision_offset: 0,
             far_tiles_offset: 0,
             pathfinding_offset: 0,
@@ -200,63 +335,6 @@ mod tests {
         let parsed = parse_header(bytes).expect("valid header");
         assert_eq!(*parsed, hdr);
     }
-}
-
-/// Per-mission / per-section view distance & fog config (Step 1.7, PLAN.md "View distance").
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct ViewConfig {
-    pub fog_start: f32,
-    pub far_plane: f32,
-    pub far_switch_out: f32,
-    pub far_switch_in: f32,
-    pub sky_color_abgr: u32,
-    pub distant_terrain: u32, // 1 = enabled, 0 = disabled
-}
-
-impl ViewConfig {
-    pub const SILENT_CARTOGRAPHER_OUTDOOR: Self = Self {
-        fog_start: 70.0,
-        far_plane: 140.0,
-        far_switch_out: 50.0,
-        far_switch_in: 45.0,
-        sky_color_abgr: 0xFFD8_B48C,
-        distant_terrain: 1,
-    };
-
-    pub const INTERIOR_OVERRIDE: Self = Self {
-        fog_start: 35.0,
-        far_plane: 60.0,
-        far_switch_out: 50.0,
-        far_switch_in: 45.0,
-        sky_color_abgr: 0xFF20_1814,
-        distant_terrain: 0,
-    };
-
-    /// Apply scope zoom factor (PLAN.md: multiply fog_start and far_plane by 1.5).
-    pub fn zoomed(self, factor: f32) -> Self {
-        Self {
-            fog_start: self.fog_start * factor,
-            far_plane: self.far_plane * factor,
-            far_switch_out: (self.far_switch_out * factor).min(self.far_plane * factor),
-            far_switch_in: (self.far_switch_in * factor).min(self.far_plane * factor),
-            ..self
-        }
-    }
-}
-
-/// Deterministic camera path keyframe (Step 1.4, 20 bytes per frame).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct CameraKeyframe {
-    pub pos: [f32; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-}
-
-#[cfg(test)]
-mod view_and_cam_tests {
-    use super::*;
 
     #[test]
     fn view_config_zoom_scales_fog_and_far() {
@@ -279,4 +357,74 @@ mod view_and_cam_tests {
         let parsed: &CameraKeyframe = bytemuck::from_bytes(bytes);
         assert_eq!(*parsed, kf);
     }
+}
+
+/// Header at `PackHeader::far_tiles_offset` describing all 32 m x 32 m outdoor terrain tiles (Step 1.8 & 1.11).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackFarHeader {
+    pub tile_count: u32,
+    /// Texture index in `PackHeader::textures_offset` for the shared 512x512 far texture sheet (Step 1.11).
+    pub far_sheet_tex_index: u32,
+    pub _pad: [u32; 2],
+}
+
+/// One 32 m x 32 m outdoor terrain tile with both near batches and a <=10% far mesh + skirt (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackFarTile {
+    pub center: [f32; 3],
+    pub scale: [f32; 3],
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    /// Near-mesh `PackBatch` array (drawn when depth < 50 m).
+    pub near_batches_offset: u32,
+    pub near_batch_count: u32,
+    /// Far-mesh `PackVertex` array (<=10% of near tris + 2 m skirts, drawn with shared far sheet when depth >= 50 m).
+    pub far_vertices_offset: u32,
+    pub far_vertex_count: u32,
+}
+
+pub fn pack_far_tiles<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<(&'a PackFarHeader, &'a [PackFarTile])> {
+    if hdr.far_tiles_offset == 0 {
+        return None;
+    }
+    let off = hdr.far_tiles_offset as usize;
+    let fhdr_sz = core::mem::size_of::<PackFarHeader>();
+    if off + fhdr_sz > bytes.len() {
+        return None;
+    }
+    let fhdr: &PackFarHeader = bytemuck::try_from_bytes(&bytes[off..off + fhdr_sz]).ok()?;
+    let tiles_start = off + fhdr_sz;
+    let tiles_bytes = (fhdr.tile_count as usize).checked_mul(core::mem::size_of::<PackFarTile>())?;
+    let tiles_end = tiles_start.checked_add(tiles_bytes)?;
+    if tiles_end > bytes.len() {
+        return None;
+    }
+    let tiles = bytemuck::try_cast_slice(&bytes[tiles_start..tiles_end]).ok()?;
+    Some((fhdr, tiles))
+}
+
+pub fn far_tile_near_batches<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<&'a [PackBatch]> {
+    if tile.near_batch_count == 0 || tile.near_batches_offset == 0 {
+        return Some(&[]);
+    }
+    let start = tile.near_batches_offset as usize;
+    let len = (tile.near_batch_count as usize).checked_mul(core::mem::size_of::<PackBatch>())?;
+    if start + len > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn far_tile_far_vertices<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<&'a [PackVertex]> {
+    if tile.far_vertex_count == 0 || tile.far_vertices_offset == 0 {
+        return Some(&[]);
+    }
+    let start = tile.far_vertices_offset as usize;
+    let len = (tile.far_vertex_count as usize).checked_mul(core::mem::size_of::<PackVertex>())?;
+    if start + len > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
 }

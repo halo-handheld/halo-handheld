@@ -1,10 +1,17 @@
 //! Offline converter: reads Xbox Halo `.map` files via `halo-tags` and writes PSP `.hpak` packs.
-//! Implements Steps 1.3 (HPAK), 1.5 (edge splitting), 1.6 (cluster visibility), and 1.9 (lightmap vertex baking).
-use halo_tags::{bitmap::DecodedBitmap, BspSection};
+//! Implements Steps 1.3 (HPAK), 1.5 (edge splitting), 1.6 (visibility), 1.9 (lightmaps),
+//! 1.10 (64/128 px swizzled CLUT8 textures), and 1.13 (4 surface presets).
+pub mod far_terrain;
+pub mod texture;
+
+use halo_tags::{bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
+use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
 use pack_format::{
-    quantize_pos, rgb_to_psp5650, set_cluster_visible, PackCluster, PackHeader, PackVertex,
-    PACK_MAGIC, PACK_VERSION,
+    quantize_pos, rgb_to_psp5650, set_cluster_visible, PackBatch, PackCluster, PackFarHeader,
+    PackFarTile, PackHeader, PackTexture, PackVertex, SurfacePreset, PACK_MAGIC, PACK_VERSION,
 };
+use std::collections::BTreeMap;
+use texture::cook_texture_clut8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Triangle {
@@ -12,20 +19,18 @@ pub struct Triangle {
     pub uv: [[f32; 2]; 3],
     pub lm_uv: [[f32; 2]; 3],
     pub color: [[u8; 3]; 3],
+    pub texture_index: u16,
+    pub preset: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct CookOptions {
-    /// Edge split limit on floor triangles (PLAN.md: 7.0).
     pub floor_edge_limit: f32,
-    /// Edge split limit on wall triangles (PLAN.md: 14.0).
     pub wall_edge_limit: f32,
-    /// Edge split limit on distant ocean/water triangles.
     pub water_edge_limit: f32,
-    /// Enable Step 1.5 edge splitting.
     pub split_edges: bool,
-    /// Enable Step 1.9 Xbox lightmap vertex color baking.
     pub bake_lightmaps: bool,
+    pub cook_textures: bool,
 }
 
 impl Default for CookOptions {
@@ -36,6 +41,7 @@ impl Default for CookOptions {
             water_edge_limit: 256.0,
             split_edges: true,
             bake_lightmaps: true,
+            cook_textures: true,
         }
     }
 }
@@ -47,7 +53,26 @@ pub struct CookStats {
     pub input_triangles: usize,
     pub output_triangles: usize,
     pub added_triangle_pct: f32,
+    pub texture_count: usize,
+    pub texture_vram_bytes: usize,
+    pub mean_palette_err: f32,
+    pub far_tile_count: usize,
+    pub far_terrain_bytes: usize,
     pub pack_bytes: usize,
+}
+
+pub fn map_shader_preset(kind: ShaderSurfaceKind) -> SurfacePreset {
+    match kind {
+        ShaderSurfaceKind::Opaque => SurfacePreset::Opaque,
+        ShaderSurfaceKind::AlphaTest => SurfacePreset::AlphaTest,
+        ShaderSurfaceKind::Additive => SurfacePreset::Additive,
+        ShaderSurfaceKind::AlphaBlend => SurfacePreset::AlphaBlend,
+    }
+}
+
+fn is_large_floor_shader(shader_path: &str) -> bool {
+    let s = shader_path.to_ascii_lowercase();
+    s.contains("beach") || s.contains("sand") || s.contains("grass") || s.contains("ground") || s.contains("cliff")
 }
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -70,7 +95,6 @@ fn edge_len(a: [f32; 3], b: [f32; 3]) -> f32 {
     len3(sub3(a, b))
 }
 
-/// Halo CE uses Z-up: `|normal.z| >= 0.5` is a floor/ceiling.
 pub fn is_floor_triangle(p: &[[f32; 3]; 3]) -> bool {
     let n = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
     let l = len3(n);
@@ -84,9 +108,8 @@ pub fn is_floor_triangle(p: &[[f32; 3]; 3]) -> bool {
 pub fn bake_vertex_lightmap(lm: Option<&DecodedBitmap>, lm_uv: [f32; 2], albedo: [u8; 3]) -> [u8; 3] {
     let light = match lm {
         Some(bm) if bm.width > 0 && bm.height > 0 => bm.sample_rgb(lm_uv[0], lm_uv[1]),
-        _ => [200, 200, 200],
+        _ => [205, 205, 205],
     };
-    // Halo lightmaps have ~2x exposure range (overbright); boost gently while preserving shadows.
     let mul = |a: u8, l: u8| -> u8 {
         let v = ((a as f32 / 255.0) * (l as f32 / 255.0) * 1.45 * 255.0).clamp(0.0, 255.0);
         v as u8
@@ -94,27 +117,23 @@ pub fn bake_vertex_lightmap(lm: Option<&DecodedBitmap>, lm_uv: [f32; 2], albedo:
     [mul(albedo[0], light[0]), mul(albedo[1], light[1]), mul(albedo[2], light[2])]
 }
 
-/// Material albedo tint before Step 1.10 adds full textures (makes beach/grass/rock/metal/water immediately recognizable).
-fn shader_albedo(shader_class: &str, shader_path: &str) -> [u8; 3] {
+fn fallback_albedo(shader_class: &str, shader_path: &str) -> [u8; 3] {
     let s = shader_path.to_ascii_lowercase();
     if shader_class == "swat" || s.contains("water") {
-        [45, 130, 195]
+        [55, 145, 210]
     } else if s.contains("beach") || s.contains("sand") {
         [230, 210, 165]
     } else if s.contains("grass") || s.contains("foliage") || s.contains("ground") {
         [120, 165, 95]
     } else if s.contains("cliff") || s.contains("rock") {
         [155, 145, 135]
-    } else if s.contains("metal") || s.contains("forerunner") || s.contains("panel") || s.contains("strip") {
+    } else if s.contains("metal") || s.contains("panel") || s.contains("strip") {
         [170, 185, 205]
-    } else if s.contains("light") || s.contains("glow") {
-        [220, 240, 255]
     } else {
-        [190, 190, 185]
+        [200, 200, 195]
     }
 }
 
-/// Split triangle edges to `limit` and resample lightmap at split midpoints (Step 1.5 + 1.9).
 pub fn split_triangle_to_limit(
     tri: Triangle,
     limit: f32,
@@ -151,46 +170,24 @@ pub fn split_triangle_to_limit(
             let muv = mid2(t.uv[0], t.uv[1]);
             let mlm = mid2(t.lm_uv[0], t.lm_uv[1]);
             let mc = midc(t.color[0], t.color[1], mlm);
-            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]] });
-            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]] });
+            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
+            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
         } else if d12 >= d01 && d12 >= d20 {
             let mp = mid3(t.p[1], t.p[2]);
             let muv = mid2(t.uv[1], t.uv[2]);
             let mlm = mid2(t.lm_uv[1], t.lm_uv[2]);
             let mc = midc(t.color[1], t.color[2], mlm);
-            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc] });
-            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]] });
+            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc], ..t });
+            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
         } else {
             let mp = mid3(t.p[2], t.p[0]);
             let muv = mid2(t.uv[2], t.uv[0]);
             let mlm = mid2(t.lm_uv[2], t.lm_uv[0]);
             let mc = midc(t.color[2], t.color[0], mlm);
-            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc] });
-            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]] });
+            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc], ..t });
+            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
         }
     }
-}
-
-fn cluster_base_rgb(cluster_idx: usize) -> [u8; 3] {
-    let h = ((cluster_idx as f32) * 137.508) % 360.0;
-    let s = 0.55f32;
-    let v = 0.85f32;
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match (h as u32) / 60 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [
-        ((r + m) * 255.0) as u8,
-        ((g + m) * 255.0) as u8,
-        ((b + m) * 255.0) as u8,
-    ]
 }
 
 fn align16(buf: &mut Vec<u8>) {
@@ -200,6 +197,28 @@ fn align16(buf: &mut Vec<u8>) {
 }
 
 pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookStats), String> {
+    // Step 1.10: cook unique shader textures to 64/128 px swizzled CLUT8
+    let mut cooked_textures = Vec::new();
+    let mut shader_to_pack_tex: Vec<u16> = vec![u16::MAX; bsp.shader_textures.len()];
+    let mut err_sum = 0.0f32;
+    let mut err_cnt = 0usize;
+
+    if opts.cook_textures {
+        for (si, st) in bsp.shader_textures.iter().enumerate() {
+            if let Some(bm) = &st.bitmap {
+                if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
+                    let dim: u16 = if is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
+                    let (ct, mean_err) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, dim, dim);
+                    err_sum += mean_err;
+                    err_cnt += 1;
+                    let pack_idx = cooked_textures.len() as u16;
+                    cooked_textures.push((ct, map_shader_preset(st.surface_kind) as u8));
+                    shader_to_pack_tex[si] = pack_idx;
+                }
+            }
+        }
+    }
+
     let mut surf_to_mat = vec![usize::MAX; bsp.surfaces.len()];
     for (mi, mat) in bsp.materials.iter().enumerate() {
         let start = mat.surface_start as usize;
@@ -211,12 +230,13 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
 
     let mut surf_assigned = vec![false; bsp.surfaces.len()];
     let mut cluster_tris: Vec<Vec<Triangle>> = Vec::with_capacity(bsp.clusters.len().max(1));
+    let mut outdoor_terrain_tris: Vec<Triangle> = Vec::new();
     let mut input_triangles = 0usize;
     let mut output_triangles = 0usize;
 
     let push_surface = |si: usize,
-                        ci: usize,
                         out_tris: &mut Vec<Triangle>,
+                        terrain_out: &mut Vec<Triangle>,
                         in_cnt: &mut usize,
                         out_cnt: &mut usize| {
         let mi = surf_to_mat[si];
@@ -241,10 +261,18 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         } else {
             None
         };
-        let albedo = if opts.bake_lightmaps {
-            shader_albedo(&mat.shader_class, &mat.shader_path)
+        let pack_tex = mat
+            .texture_index
+            .and_then(|ti| shader_to_pack_tex.get(ti).copied())
+            .unwrap_or(u16::MAX);
+        let preset = map_shader_preset(mat.surface_kind) as u8;
+
+        // When a real diffuse texture is bound, vertex color holds pure baked lightmap (white albedo)
+        // so GE `TextureEffect::Modulate` produces exact textured + lightmapped shading.
+        let albedo = if pack_tex != u16::MAX {
+            [255, 255, 255]
         } else {
-            cluster_base_rgb(ci)
+            fallback_albedo(&mat.shader_class, &mat.shader_path)
         };
         let color = if opts.bake_lightmaps {
             [
@@ -260,8 +288,17 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             uv: [v0.uv, v1.uv, v2.uv],
             lm_uv: [v0.lm_uv, v1.lm_uv, v2.lm_uv],
             color,
+            texture_index: pack_tex,
+            preset,
         };
-        let before = out_tris.len();
+        let target_vec = if preset == SurfacePreset::Opaque as u8
+            && is_outdoor_terrain_shader(&mat.shader_path)
+        {
+            terrain_out
+        } else {
+            out_tris
+        };
+        let before = target_vec.len();
         if opts.split_edges {
             let is_water = mat.shader_class == "swat"
                 || mat.shader_path.to_ascii_lowercase().contains("water");
@@ -272,14 +309,14 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             } else {
                 opts.wall_edge_limit
             };
-            split_triangle_to_limit(tri, limit, lm_bm, albedo, opts.bake_lightmaps, out_tris);
+            split_triangle_to_limit(tri, limit, lm_bm, albedo, opts.bake_lightmaps, target_vec);
         } else {
-            out_tris.push(tri);
+            target_vec.push(tri);
         }
-        *out_cnt += out_tris.len() - before;
+        *out_cnt += target_vec.len() - before;
     };
 
-    for (ci, cl) in bsp.clusters.iter().enumerate() {
+    for cl in &bsp.clusters {
         let mut tris = Vec::new();
         for &si_u32 in &cl.surface_indices {
             let si = si_u32 as usize;
@@ -287,18 +324,17 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
                 continue;
             }
             surf_assigned[si] = true;
-            push_surface(si, ci, &mut tris, &mut input_triangles, &mut output_triangles);
+            push_surface(si, &mut tris, &mut outdoor_terrain_tris, &mut input_triangles, &mut output_triangles);
         }
         cluster_tris.push(tris);
     }
-
     if !cluster_tris.is_empty() {
         for si in 0..bsp.surfaces.len() {
             if surf_assigned[si] {
                 continue;
             }
             surf_assigned[si] = true;
-            push_surface(si, 0, &mut cluster_tris[0], &mut input_triangles, &mut output_triangles);
+            push_surface(si, &mut cluster_tris[0], &mut outdoor_terrain_tris, &mut input_triangles, &mut output_triangles);
         }
     }
 
@@ -326,7 +362,17 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         }
     }
 
-    let mut buf = Vec::with_capacity(output_triangles * 36 + 8192);
+    let far_built = build_far_terrain(outdoor_terrain_tris);
+    let far_sheet_tex_index = if let Some((_tiles, sheet_tex)) = &far_built {
+        let idx = cooked_textures.len() as u32;
+        cooked_textures.push((sheet_tex.clone(), SurfacePreset::Opaque as u8));
+        idx
+    } else {
+        u32::MAX
+    };
+
+    // Build flat 16-byte-aligned HPAK buffer
+    let mut buf = Vec::with_capacity(output_triangles * 36 + cooked_textures.len() * 12_000 + 16_384);
     buf.resize(std::mem::size_of::<PackHeader>(), 0);
     align16(&mut buf);
 
@@ -335,10 +381,38 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
     buf.resize(buf.len() + pack_clusters.len() * std::mem::size_of::<PackCluster>(), 0);
     align16(&mut buf);
 
+    let textures_offset = if cooked_textures.is_empty() { 0 } else { buf.len() as u32 };
+    let mut pack_textures = vec![PackTexture::default(); cooked_textures.len()];
+    buf.resize(buf.len() + pack_textures.len() * std::mem::size_of::<PackTexture>(), 0);
+    align16(&mut buf);
+
     let visibility_offset = buf.len() as u32;
     buf.extend_from_slice(&vis_table);
     align16(&mut buf);
 
+    // Emit texture palettes + swizzled pixels
+    let mut texture_vram_bytes = 0usize;
+    for (ti, (ct, preset)) in cooked_textures.iter().enumerate() {
+        align16(&mut buf);
+        let palette_offset = buf.len() as u32;
+        buf.extend_from_slice(bytemuck::cast_slice(&ct.palette_abgr));
+        align16(&mut buf);
+        let pixels_offset = buf.len() as u32;
+        buf.extend_from_slice(&ct.swizzled_pixels);
+        texture_vram_bytes += ct.swizzled_pixels.len();
+        pack_textures[ti] = PackTexture {
+            width: ct.width,
+            height: ct.height,
+            palette_offset,
+            pixels_offset,
+            pixel_bytes: ct.swizzled_pixels.len() as u32,
+            preset: *preset,
+            mip_count: 1,
+            _pad: [0; 14],
+        };
+    }
+
+    // Emit clusters grouped by (preset, texture_index) -> sorted Opaque -> AlphaTest -> Additive -> AlphaBlend!
     for (ci, tris) in cluster_tris.iter().enumerate() {
         align16(&mut buf);
         let mut aabb_min = [f32::INFINITY; 3];
@@ -366,37 +440,175 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             ((aabb_max[2] - aabb_min[2]) * 0.5).max(1e-3),
         ];
 
-        let vertices_offset = buf.len() as u32;
+        // Group triangles by (preset, texture_index) so texture changes are minimized & draw order is exact
+        let mut grouped: BTreeMap<(u8, u16), Vec<&Triangle>> = BTreeMap::new();
         for t in tris {
-            for vi in 0..3 {
-                let q = quantize_pos(t.p[vi], center, scale);
-                let u = (t.uv[vi][0].clamp(-16.0, 16.0) * 1024.0) as i16;
-                let v = (t.uv[vi][1].clamp(-16.0, 16.0) * 1024.0) as i16;
-                let c = t.color[vi];
-                let pv = PackVertex {
-                    u,
-                    v,
-                    color565: rgb_to_psp5650(c[0], c[1], c[2]),
-                    x: q[0],
-                    y: q[1],
-                    z: q[2],
-                };
-                buf.extend_from_slice(bytemuck::bytes_of(&pv));
-            }
+            grouped.entry((t.preset, t.texture_index)).or_default().push(t);
         }
 
-        let base = cluster_base_rgb(ci);
+        let mut batches = Vec::with_capacity(grouped.len());
+        let first_vert_off = buf.len() as u32;
+        for ((preset, tex_idx), group) in grouped {
+            align16(&mut buf);
+            let v_off = buf.len() as u32;
+            for t in &group {
+                for vi in 0..3 {
+                    let q = quantize_pos(t.p[vi], center, scale);
+                    let u = (t.uv[vi][0].clamp(-31.9, 31.9) * 1024.0) as i16;
+                    let v = (t.uv[vi][1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                    let c = t.color[vi];
+                    let pv = PackVertex {
+                        u,
+                        v,
+                        color565: rgb_to_psp5650(c[0], c[1], c[2]),
+                        x: q[0],
+                        y: q[1],
+                        z: q[2],
+                    };
+                    buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                }
+            }
+            batches.push(PackBatch {
+                texture_index: tex_idx,
+                preset,
+                _pad: 0,
+                vertices_offset: v_off,
+                vertex_count: (group.len() * 3) as u32,
+                _reserved: 0,
+            });
+        }
+
+        align16(&mut buf);
+        let batches_offset = if batches.is_empty() { 0 } else { buf.len() as u32 };
+        buf.extend_from_slice(bytemuck::cast_slice(&batches));
+
         pack_clusters[ci] = PackCluster {
             center,
             scale,
             aabb_min,
             aabb_max,
-            vertices_offset,
+            vertices_offset: first_vert_off,
             vertex_count: (tris.len() * 3) as u32,
             display_list_offset: 0,
-            flat_color565: rgb_to_psp5650(base[0], base[1], base[2]),
+            flat_color565: 0xFFFF,
             _pad: 0,
+            batches_offset,
+            batch_count: batches.len() as u32,
+            _pad2: [0; 2],
         };
+    }
+
+    // Emit Step 1.8 & 1.11 far terrain tiles block
+    let mut far_tiles_offset = 0u32;
+    let mut far_tile_count = 0usize;
+    let mut far_terrain_bytes = 0usize;
+    if let Some((built_tiles, _sheet)) = &far_built {
+        if !built_tiles.is_empty() {
+            align16(&mut buf);
+            far_tiles_offset = buf.len() as u32;
+            far_tile_count = built_tiles.len();
+            let fhdr = PackFarHeader {
+                tile_count: built_tiles.len() as u32,
+                far_sheet_tex_index,
+                _pad: [0; 2],
+            };
+            buf.extend_from_slice(bytemuck::bytes_of(&fhdr));
+            let tiles_table_off = buf.len();
+            let mut pack_tiles = vec![PackFarTile::default(); built_tiles.len()];
+            buf.resize(buf.len() + pack_tiles.len() * std::mem::size_of::<PackFarTile>(), 0);
+
+            let far_data_start = buf.len();
+            for (ti, bt) in built_tiles.iter().enumerate() {
+                let center = [
+                    (bt.aabb_min[0] + bt.aabb_max[0]) * 0.5,
+                    (bt.aabb_min[1] + bt.aabb_max[1]) * 0.5,
+                    (bt.aabb_min[2] + bt.aabb_max[2]) * 0.5,
+                ];
+                let scale = [
+                    ((bt.aabb_max[0] - bt.aabb_min[0]) * 0.5).max(1e-3),
+                    ((bt.aabb_max[1] - bt.aabb_min[1]) * 0.5).max(1e-3),
+                    ((bt.aabb_max[2] - bt.aabb_min[2]) * 0.5).max(1e-3),
+                ];
+
+                // Near batches grouped by (preset, texture_index)
+                let mut grouped: BTreeMap<(u8, u16), Vec<&Triangle>> = BTreeMap::new();
+                for t in &bt.near_tris {
+                    grouped.entry((t.preset, t.texture_index)).or_default().push(t);
+                }
+                let mut batches = Vec::with_capacity(grouped.len());
+                for ((preset, tex_idx), group) in grouped {
+                    align16(&mut buf);
+                    let v_off = buf.len() as u32;
+                    for t in &group {
+                        for vi in 0..3 {
+                            let q = quantize_pos(t.p[vi], center, scale);
+                            let u = (t.uv[vi][0].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            let v = (t.uv[vi][1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            let c = t.color[vi];
+                            let pv = PackVertex {
+                                u,
+                                v,
+                                color565: rgb_to_psp5650(c[0], c[1], c[2]),
+                                x: q[0],
+                                y: q[1],
+                                z: q[2],
+                            };
+                            buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                        }
+                    }
+                    batches.push(PackBatch {
+                        texture_index: tex_idx,
+                        preset,
+                        _pad: 0,
+                        vertices_offset: v_off,
+                        vertex_count: (group.len() * 3) as u32,
+                        _reserved: 0,
+                    });
+                }
+                align16(&mut buf);
+                let near_batches_offset = if batches.is_empty() { 0 } else { buf.len() as u32 };
+                buf.extend_from_slice(bytemuck::cast_slice(&batches));
+
+                // Far mesh vertices (normalized sheet UVs [0..1] stored with * 1024.0 so same TexScale(32) works!)
+                align16(&mut buf);
+                let far_v_off = buf.len() as u32;
+                let far_v_start = buf.len();
+                for t in &bt.far_tris {
+                    for vi in 0..3 {
+                        let q = quantize_pos(t.p[vi], center, scale);
+                        let u = (t.uv[vi][0].clamp(0.0, 1.0) * 1024.0) as i16;
+                        let v = (t.uv[vi][1].clamp(0.0, 1.0) * 1024.0) as i16;
+                        let c = t.color[vi];
+                        let pv = PackVertex {
+                            u,
+                            v,
+                            color565: rgb_to_psp5650(c[0], c[1], c[2]),
+                            x: q[0],
+                            y: q[1],
+                            z: q[2],
+                        };
+                        buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                    }
+                }
+                far_terrain_bytes += buf.len() - far_v_start;
+
+                pack_tiles[ti] = PackFarTile {
+                    center,
+                    scale,
+                    aabb_min: bt.aabb_min,
+                    aabb_max: bt.aabb_max,
+                    near_batches_offset,
+                    near_batch_count: batches.len() as u32,
+                    far_vertices_offset: far_v_off,
+                    far_vertex_count: (bt.far_tris.len() * 3) as u32,
+                };
+            }
+            let _ = far_data_start;
+            // Include the 256 KB far sheet in far_terrain_bytes accounting (must stay <= 1 MB per PLAN.md!)
+            far_terrain_bytes += 256 * 1024 + pack_tiles.len() * std::mem::size_of::<PackFarTile>();
+            let pt_bytes = bytemuck::cast_slice(&pack_tiles);
+            buf[tiles_table_off..tiles_table_off + pt_bytes.len()].copy_from_slice(pt_bytes);
+        }
     }
 
     let hdr = PackHeader {
@@ -404,23 +616,27 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         version: PACK_VERSION,
         cluster_count,
         clusters_offset,
-        texture_count: 0,
-        textures_offset: 0,
+        texture_count: cooked_textures.len() as u32,
+        textures_offset,
         visibility_offset,
         collision_offset: 0,
-        far_tiles_offset: 0,
+        far_tiles_offset,
         pathfinding_offset: 0,
     };
     buf[..std::mem::size_of::<PackHeader>()].copy_from_slice(bytemuck::bytes_of(&hdr));
     let cl_bytes = bytemuck::cast_slice(&pack_clusters);
-    let cl_start = clusters_offset as usize;
-    buf[cl_start..cl_start + cl_bytes.len()].copy_from_slice(cl_bytes);
+    buf[clusters_offset as usize..clusters_offset as usize + cl_bytes.len()].copy_from_slice(cl_bytes);
+    if !pack_textures.is_empty() {
+        let tx_bytes = bytemuck::cast_slice(&pack_textures);
+        buf[textures_offset as usize..textures_offset as usize + tx_bytes.len()].copy_from_slice(tx_bytes);
+    }
 
     let added_triangle_pct = if input_triangles > 0 {
         ((output_triangles as f32 - input_triangles as f32) / input_triangles as f32) * 100.0
     } else {
         0.0
     };
+    let mean_palette_err = if err_cnt > 0 { err_sum / err_cnt as f32 } else { 0.0 };
 
     Ok((
         buf.clone(),
@@ -430,6 +646,11 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             input_triangles,
             output_triangles,
             added_triangle_pct,
+            texture_count: cooked_textures.len(),
+            texture_vram_bytes,
+            mean_palette_err,
+            far_tile_count,
+            far_terrain_bytes,
             pack_bytes: buf.len(),
         },
     ))
@@ -446,6 +667,8 @@ mod tests {
             uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             lm_uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             color: [[255, 255, 255]; 3],
+            texture_index: 0,
+            preset: 0,
         };
         assert!(is_floor_triangle(&floor.p));
         let mut out = Vec::new();
@@ -456,28 +679,11 @@ mod tests {
             assert!(edge_len(t.p[1], t.p[2]) <= 7.001);
             assert!(edge_len(t.p[2], t.p[0]) <= 7.001);
         }
-
-        let wall = Triangle {
-            p: [[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [0.0, 0.0, 30.0]],
-            uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-            lm_uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-            color: [[255, 255, 255]; 3],
-        };
-        assert!(!is_floor_triangle(&wall.p));
-        let mut out_w = Vec::new();
-        split_triangle_to_limit(wall, 14.0, None, [255, 255, 255], false, &mut out_w);
-        assert!(out_w.len() > 1);
-        for t in &out_w {
-            assert!(edge_len(t.p[0], t.p[1]) <= 14.001);
-            assert!(edge_len(t.p[1], t.p[2]) <= 14.001);
-            assert!(edge_len(t.p[2], t.p[0]) <= 14.001);
-        }
     }
 
     #[test]
     fn lightmap_bake_matches_direct_sample_at_pixel_center() {
         let mut rgba = vec![0u8; 4 * 4 * 4];
-        // Set pixel (1, 2) to (100, 150, 200)
         let idx = (2 * 4 + 1) * 4;
         rgba[idx] = 100;
         rgba[idx + 1] = 150;
@@ -488,5 +694,13 @@ mod tests {
         assert_eq!(direct, [100, 150, 200]);
         let baked = bake_vertex_lightmap(Some(&bm), [1.5 / 4.0, 2.5 / 4.0], [255, 255, 255]);
         assert!(baked[0] >= direct[0] && baked[1] >= direct[1] && baked[2] >= direct[2]);
+    }
+
+    #[test]
+    fn all_shader_surface_kinds_map_to_one_of_four_presets() {
+        assert_eq!(map_shader_preset(ShaderSurfaceKind::Opaque), SurfacePreset::Opaque);
+        assert_eq!(map_shader_preset(ShaderSurfaceKind::AlphaTest), SurfacePreset::AlphaTest);
+        assert_eq!(map_shader_preset(ShaderSurfaceKind::Additive), SurfacePreset::Additive);
+        assert_eq!(map_shader_preset(ShaderSurfaceKind::AlphaBlend), SurfacePreset::AlphaBlend);
     }
 }

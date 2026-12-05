@@ -4,7 +4,7 @@ pub mod sha256;
 
 use bitmap::{decode_xbox_bitmap, DecodedBitmap};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -49,10 +49,28 @@ pub struct BspVertex {
     pub lm_uv: [f32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderSurfaceKind {
+    Opaque,
+    AlphaTest,
+    Additive,
+    AlphaBlend,
+}
+
+#[derive(Clone, Debug)]
+pub struct BspShaderTexture {
+    pub shader_class: String,
+    pub shader_path: String,
+    pub surface_kind: ShaderSurfaceKind,
+    pub bitmap: Option<DecodedBitmap>,
+}
+
 #[derive(Clone, Debug)]
 pub struct BspMaterial {
     pub shader_class: String,
     pub shader_path: String,
+    pub texture_index: Option<usize>,
+    pub surface_kind: ShaderSurfaceKind,
     pub lightmap_index: i16,
     pub surface_start: u32,
     pub surface_count: u32,
@@ -81,6 +99,8 @@ pub struct BspSection {
     pub cluster_pvs: Vec<u8>,
     /// Decoded Xbox lightmap bitmap pages (indexed by `BspMaterial::lightmap_index`).
     pub lightmap_bitmaps: Vec<DecodedBitmap>,
+    /// Deduplicated decoded diffuse textures for shaders used in this BSP.
+    pub shader_textures: Vec<BspShaderTexture>,
 }
 
 pub struct HaloMap {
@@ -232,6 +252,88 @@ impl HaloMap {
         sha256::to_hex(&sha256::sha256(buf.as_bytes()))
     }
 
+
+    /// Classify a Halo CE shader tag into one of the 4 PSP surface presets (Step 1.13)
+    /// and find its primary diffuse `bitm` tag id.
+    pub fn classify_shader(&self, shader_class: &str, shader_tag_id: u32) -> (ShaderSurfaceKind, Option<u32>) {
+        let Some(tag) = self.tags.iter().find(|t| t.id == shader_tag_id) else {
+            return (ShaderSurfaceKind::Opaque, None);
+        };
+        let off = tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let read_ref_id = |rel: usize| -> Option<u32> {
+            let p = off.checked_add(rel)?;
+            if self.data.get(p..p + 4)? == b"mtib" {
+                let tid = read_u32(&self.data, p + 12).ok()?;
+                if tid != 0 && tid != u32::MAX {
+                    return Some(tid);
+                }
+            }
+            None
+        };
+        match shader_class {
+            "senv" => {
+                // senv flags at +0x28: bit 0 = alpha_tested
+                let flags = read_u16(&self.data, off + 0x28).unwrap_or(0);
+                let kind = if (flags & 1) != 0 {
+                    ShaderSurfaceKind::AlphaTest
+                } else {
+                    ShaderSurfaceKind::Opaque
+                };
+                (kind, read_ref_id(0x088))
+            }
+            "sotr" | "schi" | "scex" => {
+                // Transparent chicago / generic: framebuffer blend function at +0x32 (2=add, 3=add_src, 0=alpha_blend)
+                let blend = read_u16(&self.data, off + 0x32).unwrap_or(0);
+                let kind = if blend == 2 || blend == 3 || blend == 4 {
+                    ShaderSurfaceKind::Additive
+                } else {
+                    ShaderSurfaceKind::AlphaBlend
+                };
+                // Primary map tagref at +0x088 (or scan first valid mtib ref in shader)
+                let tid = read_ref_id(0x088).or_else(|| {
+                    (0..0x180).step_by(4).find_map(|r| read_ref_id(r))
+                });
+                (kind, tid)
+            }
+            "sgla" => {
+                let tid = read_ref_id(0x158).or_else(|| read_ref_id(0x0AC));
+                (ShaderSurfaceKind::AlphaBlend, tid)
+            }
+            "swat" => {
+                let tid = read_ref_id(0x04C).or_else(|| read_ref_id(0x09C));
+                (ShaderSurfaceKind::AlphaBlend, tid)
+            }
+            "spla" | "smet" => {
+                let tid = (0..0x180).step_by(4).find_map(|r| read_ref_id(r));
+                (ShaderSurfaceKind::Additive, tid)
+            }
+            _ => {
+                let tid = (0..0x180).step_by(4).find_map(|r| read_ref_id(r));
+                (ShaderSurfaceKind::Opaque, tid)
+            }
+        }
+    }
+
+    pub fn decode_first_bitmap(&self, bitm_tag_id: u32) -> Option<DecodedBitmap> {
+        let bm_tag = self.tags.iter().find(|t| t.id == bitm_tag_id)?;
+        let bitm_off = bm_tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let bd_cnt = read_u32(&self.data, bitm_off + 0x60).ok()? as usize;
+        let bd_va = read_u32(&self.data, bitm_off + 0x64).ok()?;
+        if bd_cnt == 0 || bd_va == 0 {
+            return None;
+        }
+        let e = bd_va.wrapping_sub(self.magic_delta) as usize;
+        let w = read_u16(&self.data, e + 4).ok()? as u32;
+        let h = read_u16(&self.data, e + 6).ok()? as u32;
+        let fmt = read_u16(&self.data, e + 12).ok()?;
+        let flags = read_u16(&self.data, e + 14).ok()?;
+        let poff = read_u32(&self.data, e + 24).ok()? as usize;
+        let psize = read_u32(&self.data, e + 28).ok()? as usize;
+        let swizzled = (flags & 0x08) != 0;
+        let raw = self.data.get(poff..poff.saturating_add(psize))?;
+        decode_xbox_bitmap(raw, w, h, fmt, swizzled)
+    }
+
     /// Extract all `sbsp` level sections referenced by the map's `scnr` tag (Step 1.2).
     pub fn extract_bsps(&self) -> Result<Vec<BspSection>, String> {
         let scnr = self
@@ -313,6 +415,8 @@ impl HaloMap {
             let lm_va = read_u32(&self.data, sbsp_off + 0x108)?;
             let lm_off = lm_va.wrapping_sub(bsp_delta) as usize;
             let mut materials = Vec::new();
+            let mut shader_textures: Vec<BspShaderTexture> = Vec::new();
+            let mut shader_to_tex: HashMap<u32, usize> = HashMap::new();
             let mut actual_min = [f32::INFINITY; 3];
             let mut actual_max = [f32::NEG_INFINITY; 3];
 
@@ -329,11 +433,27 @@ impl HaloMap {
                     let sh_cls_rev = [sh_cls_raw[3], sh_cls_raw[2], sh_cls_raw[1], sh_cls_raw[0]];
                     let shader_class = String::from_utf8_lossy(&sh_cls_rev).into_owned();
                     let sh_name_va = read_u32(&self.data, moff + 4)?;
+                    let sh_tid = read_u32(&self.data, moff + 12)?;
                     let shader_path = if sh_name_va != 0 {
                         read_cstr(&self.data, sh_name_va.wrapping_sub(self.magic_delta) as usize)
                             .unwrap_or_default()
                     } else {
                         String::new()
+                    };
+                    let (surface_kind, texture_index) = if let Some(&ti) = shader_to_tex.get(&sh_tid) {
+                        (shader_textures[ti].surface_kind, Some(ti))
+                    } else {
+                        let (kind, bitm_tid) = self.classify_shader(&shader_class, sh_tid);
+                        let bitmap = bitm_tid.and_then(|id| self.decode_first_bitmap(id));
+                        let ti = shader_textures.len();
+                        shader_textures.push(BspShaderTexture {
+                            shader_class: shader_class.clone(),
+                            shader_path: shader_path.clone(),
+                            surface_kind: kind,
+                            bitmap,
+                        });
+                        shader_to_tex.insert(sh_tid, ti);
+                        (kind, Some(ti))
                     };
 
                     let surface_start = read_u32(&self.data, moff + 0x14)?;
@@ -382,6 +502,8 @@ impl HaloMap {
                     materials.push(BspMaterial {
                         shader_class,
                         shader_path,
+                        texture_index,
+                        surface_kind,
                         lightmap_index,
                         surface_start,
                         surface_count,
@@ -475,6 +597,7 @@ impl HaloMap {
                 portal_count,
                 cluster_pvs,
                 lightmap_bitmaps,
+                shader_textures,
             });
         }
 

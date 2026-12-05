@@ -1,0 +1,257 @@
+//! Step 1.10 texture pipeline: downscale to 64/128 px, median-cut 8-bit CLUT quantization,
+//! and PSP GE 16-byte x 8-row texture swizzling.
+
+#[derive(Clone, Debug)]
+pub struct CookedTexture {
+    pub width: u16,
+    pub height: u16,
+    /// 256 ABGR8888 palette entries (PSP GE `ClutPixelFormat::Psm8888`).
+    pub palette_abgr: [u32; 256],
+    /// PSP-swizzled 8-bit pixel indices (`width * height` bytes).
+    pub swizzled_pixels: Vec<u8>,
+}
+
+/// Box-filter downscale (or nearest upscale) RGBA8888 to `(dst_w, dst_h)`.
+pub fn resize_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    if src_w == 0 || src_h == 0 || src.is_empty() {
+        return out;
+    }
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let o = ((sy * src_w + sx) * 4) as usize;
+                    sum[0] += src[o] as u32;
+                    sum[1] += src[o + 1] as u32;
+                    sum[2] += src[o + 2] as u32;
+                    sum[3] += src[o + 3] as u32;
+                    cnt += 1;
+                }
+            }
+            let d = ((dy * dst_w + dx) * 4) as usize;
+            if cnt > 0 {
+                out[d] = (sum[0] / cnt) as u8;
+                out[d + 1] = (sum[1] / cnt) as u8;
+                out[d + 2] = (sum[2] / cnt) as u8;
+                out[d + 3] = (sum[3] / cnt) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Fast median-cut 8-bit RGBA palette quantizer (up to 256 colors).
+/// Returns `(palette_abgr, linear_indices, mean_abs_channel_error)`.
+pub fn quantize_rgba_to_clut8(rgba: &[u8]) -> ([u32; 256], Vec<u8>, f32) {
+    let n_px = rgba.len() / 4;
+    if n_px == 0 {
+        return ([0xFFFF_FFFF; 256], Vec::new(), 0.0);
+    }
+
+    let mut pixels: Vec<[u8; 4]> = rgba
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
+
+    // Median-cut boxes: each box is a mutable slice range into `pixels`
+    let mut boxes: Vec<(usize, usize)> = vec![(0, pixels.len())];
+    while boxes.len() < 256 {
+        // Pick box with largest channel range (preferring non-trivial boxes)
+        let mut best_bi = None;
+        let mut best_range = 0u32;
+        let mut best_ch = 0usize;
+        for (bi, &(lo, hi)) in boxes.iter().enumerate() {
+            if hi - lo <= 1 {
+                continue;
+            }
+            let mut mn = [255u8; 4];
+            let mut mx = [0u8; 4];
+            for p in &pixels[lo..hi] {
+                for c in 0..4 {
+                    if p[c] < mn[c] { mn[c] = p[c]; }
+                    if p[c] > mx[c] { mx[c] = p[c]; }
+                }
+            }
+            for c in 0..4 {
+                let r = (mx[c] - mn[c]) as u32;
+                if r > best_range {
+                    best_range = r;
+                    best_bi = Some(bi);
+                    best_ch = c;
+                }
+            }
+        }
+        let Some(bi) = best_bi else { break };
+        if best_range == 0 {
+            break;
+        }
+        let (lo, hi) = boxes[bi];
+        let mid = (lo + hi) / 2;
+        pixels[lo..hi].select_nth_unstable_by_key(mid - lo, |p| p[best_ch]);
+        boxes[bi] = (lo, mid);
+        boxes.push((mid, hi));
+    }
+
+    let mut palette_rgba = [[0u8; 4]; 256];
+    let mut palette_abgr = [0xFF00_0000u32; 256];
+    let used = boxes.len().min(256);
+    for (i, &(lo, hi)) in boxes.iter().take(used).enumerate() {
+        let mut sum = [0u64; 4];
+        let cnt = (hi - lo).max(1) as u64;
+        for p in &pixels[lo..hi] {
+            for c in 0..4 {
+                sum[c] += p[c] as u64;
+            }
+        }
+        let r = (sum[0] / cnt) as u8;
+        let g = (sum[1] / cnt) as u8;
+        let b = (sum[2] / cnt) as u8;
+        let a = (sum[3] / cnt) as u8;
+        palette_rgba[i] = [r, g, b, a];
+        palette_abgr[i] = ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
+    }
+
+    // Map each original pixel to nearest palette entry and measure mean per-channel error
+    let mut indices = Vec::with_capacity(n_px);
+    let mut total_err: u64 = 0;
+    for chunk in rgba.chunks_exact(4) {
+        let r = chunk[0] as i32;
+        let g = chunk[1] as i32;
+        let b = chunk[2] as i32;
+        let a = chunk[3] as i32;
+        let mut best_i = 0usize;
+        let mut best_d = i32::MAX;
+        for (i, pal) in palette_rgba.iter().take(used).enumerate() {
+            let dr = r - pal[0] as i32;
+            let dg = g - pal[1] as i32;
+            let db = b - pal[2] as i32;
+            let da = a - pal[3] as i32;
+            let d = dr * dr + dg * dg + db * db + da * da;
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+                if d == 0 {
+                    break;
+                }
+            }
+        }
+        let pal = palette_rgba[best_i];
+        total_err += (r - pal[0] as i32).unsigned_abs() as u64
+            + (g - pal[1] as i32).unsigned_abs() as u64
+            + (b - pal[2] as i32).unsigned_abs() as u64;
+        indices.push(best_i as u8);
+    }
+
+    let mean_err = total_err as f32 / (n_px as f32 * 3.0);
+    (palette_abgr, indices, mean_err)
+}
+
+/// PSP GE texture swizzle: packs linear bytes into 16-byte x 8-row tiles.
+/// `row_bytes` must be a multiple of 16 and `height` a multiple of 8.
+pub fn swizzle_psp_bytes(linear: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+    assert_eq!(row_bytes % 16, 0);
+    assert_eq!(height % 8, 0);
+    assert_eq!(linear.len(), row_bytes * height);
+
+    let mut out = vec![0u8; linear.len()];
+    let row_blocks = row_bytes / 16;
+    let mut dst = 0usize;
+    for by in 0..(height / 8) {
+        for bx in 0..row_blocks {
+            for r in 0..8 {
+                let src = (by * 8 + r) * row_bytes + bx * 16;
+                out[dst..dst + 16].copy_from_slice(&linear[src..src + 16]);
+                dst += 16;
+            }
+        }
+    }
+    out
+}
+
+/// Inverse of `swizzle_psp_bytes` (used by unit tests to verify lossless round-trip).
+pub fn unswizzle_psp_bytes(swizzled: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+    assert_eq!(row_bytes % 16, 0);
+    assert_eq!(height % 8, 0);
+    assert_eq!(swizzled.len(), row_bytes * height);
+
+    let mut out = vec![0u8; swizzled.len()];
+    let row_blocks = row_bytes / 16;
+    let mut src = 0usize;
+    for by in 0..(height / 8) {
+        for bx in 0..row_blocks {
+            for r in 0..8 {
+                let dst = (by * 8 + r) * row_bytes + bx * 16;
+                out[dst..dst + 16].copy_from_slice(&swizzled[src..src + 16]);
+                src += 16;
+            }
+        }
+    }
+    out
+}
+
+/// Cook an RGBA8888 bitmap into a PSP swizzled 8-bit CLUT texture of size `(dst_w, dst_h)`.
+pub fn cook_texture_clut8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u16,
+    dst_h: u16,
+) -> (CookedTexture, f32) {
+    let resized = resize_rgba(rgba, src_w, src_h, dst_w as u32, dst_h as u32);
+    let (palette_abgr, linear, mean_err) = quantize_rgba_to_clut8(&resized);
+    let swizzled_pixels = swizzle_psp_bytes(&linear, dst_w as usize, dst_h as usize);
+    (
+        CookedTexture {
+            width: dst_w,
+            height: dst_h,
+            palette_abgr,
+            swizzled_pixels,
+        },
+        mean_err,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psp_swizzle_round_trip_is_lossless() {
+        let mut linear = vec![0u8; 64 * 64];
+        for (i, b) in linear.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        let swiz = swizzle_psp_bytes(&linear, 64, 64);
+        assert_ne!(swiz, linear);
+        let back = unswizzle_psp_bytes(&swiz, 64, 64);
+        assert_eq!(back, linear);
+    }
+
+    #[test]
+    fn palette_quantizer_keeps_mean_error_at_or_below_4() {
+        // 64x64 smooth gradient + multi-hue sample texture (Step 1.10 unit test)
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let o = (y * 64 + x) * 4;
+                rgba[o] = (x * 4) as u8;
+                rgba[o + 1] = (y * 4) as u8;
+                rgba[o + 2] = (((x + y) * 2) & 0xFF) as u8;
+                rgba[o + 3] = 255;
+            }
+        }
+        let (_tex, mean_err) = cook_texture_clut8(&rgba, 64, 64, 64, 64);
+        assert!(
+            mean_err <= 4.0,
+            "mean channel error {:.2} exceeded Step 1.10 budget (4.0)",
+            mean_err
+        );
+    }
+}

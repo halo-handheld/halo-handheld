@@ -94,14 +94,19 @@ fn main() {
             fs::write(&out_path, &pack).unwrap();
             let mb = stats.pack_bytes as f64 / (1024.0 * 1024.0);
             println!(
-                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} tris={} -> {} (+{:.2}%)",
+                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} far_tiles={} ({} KB) | tris={} -> {} (+{:.2}%) | textures={} ({} KB VRAM, mean_err={:.2}/255)",
                 stats.bsp_name,
                 out_path.display(),
                 mb,
                 stats.clusters,
+                stats.far_tile_count,
+                stats.far_terrain_bytes / 1024,
                 stats.input_triangles,
                 stats.output_triangles,
                 stats.added_triangle_pct,
+                stats.texture_count,
+                stats.texture_vram_bytes / 1024,
+                stats.mean_palette_err,
             );
             if stats.pack_bytes > 9 * 1024 * 1024 {
                 eprintln!("WARNING: pack exceeds 9 MB level section slot!");
