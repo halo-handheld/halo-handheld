@@ -51,6 +51,42 @@ fn bit_set(flags: [u32; 2], node: usize) -> bool {
     ((flags[word] >> (node & 31)) & 1) != 0
 }
 
+#[inline]
+fn q_mul_std(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+fn compose_overlay_rot(base_raw: [i16; 4], delta_raw: [i16; 4]) -> [i16; 4] {
+    // Halo `antr` stores conjugate local quaternions (-x, -y, -z, w).
+    let qb = [
+        -(base_raw[0] as f32) / 32767.0,
+        -(base_raw[1] as f32) / 32767.0,
+        -(base_raw[2] as f32) / 32767.0,
+        (base_raw[3] as f32) / 32767.0,
+    ];
+    let qd = [
+        -(delta_raw[0] as f32) / 32767.0,
+        -(delta_raw[1] as f32) / 32767.0,
+        -(delta_raw[2] as f32) / 32767.0,
+        (delta_raw[3] as f32) / 32767.0,
+    ];
+    let q = q_mul_std(qb, qd);
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-6);
+    // Re-conjugate back into Bungie `antr` storage convention
+    [
+        ((-q[0] / len) * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+        ((-q[1] / len) * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+        ((-q[2] / len) * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+        ((q[3] / len) * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+    ]
+}
+
 fn decode_antr_clip(
     map: &HaloMap,
     anim_off: usize,
@@ -58,6 +94,7 @@ fn decode_antr_clip(
     looping: bool,
     expected_nodes: usize,
     max_keyframes: usize,
+    overlay_base: Option<&[ExtractedBonePose]>,
 ) -> Option<ExtractedAnimClip> {
     if anim_off + 180 > map.data.len() {
         return None;
@@ -66,6 +103,8 @@ fn decode_antr_clip(
     let nend = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
     let name = String::from_utf8_lossy(&raw_name[..nend]).into_owned();
 
+    let anim_type = r_u16(&map.data, anim_off + 0x20)?;
+    let is_overlay = anim_type == 1;
     let fcnt = r_u16(&map.data, anim_off + 0x22)? as usize;
     let fsize = r_u16(&map.data, anim_off + 0x24)? as usize;
     let ncnt = r_u16(&map.data, anim_off + 0x2C)? as usize;
@@ -104,30 +143,38 @@ fn decode_antr_clip(
         return None;
     }
 
-    // Parse default_data once into per-node defaults
+    // Parse default_data once into per-node defaults (guarded by def_sz > 0 so we never read file offset 0!)
     let mut def_rot = vec![[0i16, 0, 0, 32767]; ncnt];
     let mut def_pos = vec![[0.0f32; 3]; ncnt];
-    let mut dcur = def_off;
-    for n in 0..ncnt {
-        if !bit_set(rfl, n) {
-            def_rot[n] = [
-                r_i16(&map.data, dcur)?,
-                r_i16(&map.data, dcur + 2)?,
-                r_i16(&map.data, dcur + 4)?,
-                r_i16(&map.data, dcur + 6)?,
-            ];
-            dcur += 8;
+    if let Some(base) = overlay_base {
+        for n in 0..ncnt.min(base.len()) {
+            def_rot[n] = base[n].rot;
+            def_pos[n] = base[n].pos;
         }
-        if !bit_set(tfl, n) {
-            def_pos[n] = [
-                r_f32(&map.data, dcur)?,
-                r_f32(&map.data, dcur + 4)?,
-                r_f32(&map.data, dcur + 8)?,
-            ];
-            dcur += 12;
-        }
-        if !bit_set(sfl, n) {
-            dcur += 4;
+    }
+    if def_sz > 0 && def_off > 0 {
+        let mut dcur = def_off;
+        for n in 0..ncnt {
+            if !bit_set(rfl, n) {
+                def_rot[n] = [
+                    r_i16(&map.data, dcur)?,
+                    r_i16(&map.data, dcur + 2)?,
+                    r_i16(&map.data, dcur + 4)?,
+                    r_i16(&map.data, dcur + 6)?,
+                ];
+                dcur += 8;
+            }
+            if !bit_set(tfl, n) {
+                def_pos[n] = [
+                    r_f32(&map.data, dcur)?,
+                    r_f32(&map.data, dcur + 4)?,
+                    r_f32(&map.data, dcur + 8)?,
+                ];
+                dcur += 12;
+            }
+            if !bit_set(sfl, n) {
+                dcur += 4;
+            }
         }
     }
 
@@ -152,7 +199,15 @@ fn decode_antr_clip(
                     r_i16(&map.data, fcur + 6)?,
                 ];
                 fcur += 8;
-                q
+                if is_overlay {
+                    if let Some(base) = overlay_base.and_then(|b| b.get(n)) {
+                        compose_overlay_rot(base.rot, q)
+                    } else {
+                        q
+                    }
+                } else {
+                    q
+                }
             } else {
                 def_rot[n]
             };
@@ -163,7 +218,15 @@ fn decode_antr_clip(
                     r_f32(&map.data, fcur + 8)?,
                 ];
                 fcur += 12;
-                p
+                if is_overlay {
+                    if let Some(base) = overlay_base.and_then(|b| b.get(n)) {
+                        [base.pos[0] + p[0], base.pos[1] + p[1], base.pos[2] + p[2]]
+                    } else {
+                        p
+                    }
+                } else {
+                    p
+                }
             } else {
                 def_pos[n]
             };
@@ -243,7 +306,7 @@ pub fn extract_character_anims(
             }
         }
         if let Some(ai) = found_idx {
-            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf) {
+            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf, None) {
                 out.push(clip);
             }
         }
@@ -356,7 +419,8 @@ pub fn extract_fp_weapon_anims(
         (9, false, 24, &["first-person posing"]),
     ];
 
-    let mut out = Vec::new();
+    let mut out: Vec<ExtractedFpClip> = Vec::new();
+    let mut idle_frame0: Option<Vec<ExtractedBonePose>> = None;
     for (kind, looping, max_kf, pats) in queries {
         let mut found = None;
         'pat: for pat in pats {
@@ -375,7 +439,11 @@ pub fn extract_fp_weapon_anims(
             }
         }
         if let Some((ai, orig_fc)) = found {
-            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf) {
+            let base_slice = idle_frame0.as_deref();
+            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf, base_slice) {
+                if kind == 0 && clip.poses.len() >= clip.node_count {
+                    idle_frame0 = Some(clip.poses[..clip.node_count].to_vec());
+                }
                 out.push(ExtractedFpClip {
                     clip_kind: clip.clip_kind,
                     name: clip.name,
