@@ -97,3 +97,14 @@ impl BootMemory {
         })
     }
 }
+
+impl BootMemory {
+    /// Query live PSP kernel free RAM in KiB (`total_free_kb`, `max_contiguous_free_kb`).
+    pub fn kernel_free_kb() -> (u32, u32) {
+        unsafe {
+            let total = sys::sceKernelTotalFreeMemSize();
+            let max_blk = sys::sceKernelMaxFreeMemSize();
+            ((total / 1024) as u32, (max_blk / 1024) as u32)
+        }
+    }
+}

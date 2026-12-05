@@ -207,6 +207,80 @@ impl Arena {
     }
 }
 
+
+/// Robust PSP-3000 64 MB RAM & 2 MB eDRAM VRAM memory budget snapshot (PLAN.md memory map).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Psp3000MemoryReport {
+    pub full_40mb: bool,
+    pub mission_arena_used_kb: u32,
+    pub mission_arena_hw_kb: u32,
+    pub mission_arena_cap_kb: u32,
+    pub world_bytes: u32,
+    pub shared_pack_kb: u32,
+    pub profiler_kb: u32,
+    pub input_kb: u32,
+    pub display_block_cap_kb: u32,
+    pub slot_a_used_kb: u32,
+    pub slot_b_used_kb: u32,
+    pub slot_cap_kb: u32,
+    pub active_slot: u8,
+    pub active_bsp: u16,
+    pub kernel_total_free_kb: u32,
+    pub kernel_max_free_kb: u32,
+    pub vram_fb_depth_kb: u32,
+    pub vram_bsp_tex_kb: u32,
+    pub vram_shared_tex_kb: u32,
+    pub vram_total_kb: u32,
+    pub reload_drift_bytes: i32,
+    pub bsp_switches: u32,
+    pub last_stream_ms: f32,
+    pub last_stream_mbps: f32,
+}
+
+impl Psp3000MemoryReport {
+    /// Verifies EVERY PSP-3000 64 MB RAM & 2 MB VRAM nominality invariant.
+    pub fn is_nominal(&self) -> bool {
+        let vram_used = self.vram_fb_depth_kb + self.vram_bsp_tex_kb + self.vram_shared_tex_kb;
+        self.full_40mb
+            && self.mission_arena_hw_kb <= 19_456
+            && self.slot_a_used_kb <= 9_216
+            && self.slot_b_used_kb <= 9_216
+            && self.kernel_total_free_kb >= 6_144
+            && vram_used <= self.vram_total_kb
+            && self.reload_drift_bytes == 0
+    }
+
+    pub fn write_report<W: Write>(&self, w: &mut W) -> core::fmt::Result {
+        let vram_used = self.vram_fb_depth_kb + self.vram_bsp_tex_kb + self.vram_shared_tex_kb;
+        let vram_free = self.vram_total_kb.saturating_sub(vram_used);
+        writeln!(w, "=== PSP-3000 MEMORY & STREAMING REPORT ===")?;
+        writeln!(w, "status={} full_40mb_mode={} reload_drift_bytes={}",
+            if self.is_nominal() { "NOMINAL" } else { "WARNING" },
+            self.full_40mb,
+            self.reload_drift_bytes
+        )?;
+        writeln!(w, "RAM_MISSION_ARENA: used={}KB hw={}KB / {}KB (world={}B shared={}KB prof={}KB inp={}KB)",
+            self.mission_arena_used_kb, self.mission_arena_hw_kb, self.mission_arena_cap_kb,
+            self.world_bytes, self.shared_pack_kb, self.profiler_kb, self.input_kb
+        )?;
+        writeln!(w, "RAM_SECTION_SLOTS: slot_a={}KB slot_b={}KB / {}KB each (active_slot={} bsp={})",
+            self.slot_a_used_kb, self.slot_b_used_kb, self.slot_cap_kb,
+            if self.active_slot == 0 { 'A' } else { 'B' }, self.active_bsp
+        )?;
+        writeln!(w, "RAM_DISPLAY_LISTS: cap={}KB", self.display_block_cap_kb)?;
+        writeln!(w, "RAM_KERNEL_RESERVE: total_free={}KB max_contig_free={}KB (budget >= 6144KB)",
+            self.kernel_total_free_kb, self.kernel_max_free_kb
+        )?;
+        writeln!(w, "VRAM_2MB_EDRAM: fb_depth={}KB bsp_tex={}KB shared_tex={}KB used={}KB free={}KB / {}KB",
+            self.vram_fb_depth_kb, self.vram_bsp_tex_kb, self.vram_shared_tex_kb,
+            vram_used, vram_free, self.vram_total_kb
+        )?;
+        writeln!(w, "STREAMING: switches={} last_load_ms={:.2} last_read_mbps={:.2}",
+            self.bsp_switches, self.last_stream_ms, self.last_stream_mbps
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +353,41 @@ mod tests {
         arena.reset_mission();
         assert_eq!(arena.high_water_bytes(), 0);
         assert_eq!(arena.high_water_kb(), 0);
+    }
+
+    #[test]
+    fn psp3000_memory_report_checks_nominality() {
+        let mut r = Psp3000MemoryReport {
+            full_40mb: true,
+            mission_arena_used_kb: 2140,
+            mission_arena_hw_kb: 2140,
+            mission_arena_cap_kb: 19_456,
+            world_bytes: 28_000,
+            shared_pack_kb: 450,
+            profiler_kb: 72,
+            input_kb: 8,
+            display_block_cap_kb: 3_072,
+            slot_a_used_kb: 5050,
+            slot_b_used_kb: 4800,
+            slot_cap_kb: 9_216,
+            active_slot: 0,
+            active_bsp: 0,
+            kernel_total_free_kb: 12_000,
+            kernel_max_free_kb: 10_000,
+            vram_fb_depth_kb: 816,
+            vram_bsp_tex_kb: 76,
+            vram_shared_tex_kb: 260,
+            vram_total_kb: 2_048,
+            reload_drift_bytes: 0,
+            bsp_switches: 1,
+            last_stream_ms: 42.5,
+            last_stream_mbps: 115.0,
+        };
+        assert!(r.is_nominal());
+        let mut buf = StackBuf::<1024>::new();
+        r.write_report(&mut buf).unwrap();
+        assert!(buf.as_str().contains("status=NOMINAL"));
+        r.kernel_total_free_kb = 4000;
+        assert!(!r.is_nominal());
     }
 }

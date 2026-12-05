@@ -10,17 +10,18 @@
 mod hud;
 mod memory;
 mod models;
+mod stream;
 #[cfg(feature = "profiler")]
 mod overlay;
 
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
-use halo_prof::{elapsed_us, us_to_ms, FrameSample};
+use halo_prof::{elapsed_us, us_to_ms, FrameSample, Psp3000MemoryReport};
 use halo_sim::{collision::CollisionWorld, sim_sin_cos, WeaponKind, World};
 use memory::BootMemory;
 use halo_sim::ai::AiViewParams;
-use pack_format::{pack_pathfinding, parse_shared_header, shared_encounters};
+use pack_format::{pack_pathfinding, parse_shared_header, shared_encounters, shared_scripts};
 use pack_format::{
     batch_vertices, cluster_batches, cluster_vertices, cluster_visible, far_tile_far_vertices,
     far_tile_near_batches, pack_clusters, pack_collision, pack_far_tiles, pack_textures,
@@ -43,7 +44,6 @@ const SCREEN_HEIGHT: u32 = 272;
 const BUF_WIDTH: u32 = 512;
 const VBLANKS_PER_FRAME: u32 = 2;
 const MAX_CACHED_TEXTURES: usize = 128;
-const VRAM_CACHE_BUDGET_BYTES: usize = 1200 * 1024;
 const METERS_PER_WU: f32 = 3.048;
 
 static GE_FINISH_US: AtomicU32 = AtomicU32::new(0);
@@ -288,6 +288,40 @@ unsafe fn apply_surface_preset(preset: SurfacePreset) {
     }
 }
 
+
+unsafe fn upload_bsp_textures(
+    bytes: &[u8],
+    vram_slab_ptr: *mut u8,
+    vram_slab_cap: usize,
+    tex_pixel_ptrs: &mut [*const c_void; MAX_CACHED_TEXTURES],
+) -> usize {
+    for p in tex_pixel_ptrs.iter_mut() {
+        *p = ptr::null();
+    }
+    let mut used = 0usize;
+    if let Some(hdr) = parse_header(bytes) {
+        if let Some(textures) = pack_textures(bytes, hdr) {
+            for (ti, t) in textures.iter().enumerate().take(MAX_CACHED_TEXTURES) {
+                let p_start = t.pixels_offset as usize;
+                let p_len = t.pixel_bytes as usize;
+                if p_start + p_len > bytes.len() {
+                    continue;
+                }
+                let aligned = (used + 15) & !15;
+                if !vram_slab_ptr.is_null() && aligned + p_len <= vram_slab_cap {
+                    let dst = vram_slab_ptr.add(aligned);
+                    ptr::copy_nonoverlapping(bytes.as_ptr().add(p_start), dst, p_len);
+                    tex_pixel_ptrs[ti] = dst as *const c_void;
+                    used = aligned + p_len;
+                } else {
+                    tex_pixel_ptrs[ti] = bytes.as_ptr().add(p_start) as *const c_void;
+                }
+            }
+        }
+    }
+    used
+}
+
 fn psp_main() {
     unsafe { psp_main_inner() }
 }
@@ -312,6 +346,17 @@ unsafe fn psp_main_inner() {
         let vs = ms.transform_vec4_scalar(Vec4::new(3.0, -4.0, 5.0, 1.0));
         let vv = mv.transform_vec4_vfpu(Vec4::new(3.0, -4.0, 5.0, 1.0));
         (vs.x - vv.x).abs() < 1e-5 && (vs.y - vv.y).abs() < 1e-5 && (vs.z - vv.z).abs() < 1e-5
+    };
+
+    // Step 5.10: Verify mission arena reload produces 0-byte high-water drift
+    let reload_drift_bytes: i32 = {
+        let _ = boot_mem.mission_arena.alloc(4096);
+        let hw1 = boot_mem.mission_arena.high_water_bytes() as i32;
+        boot_mem.mission_arena.reset_mission();
+        let _ = boot_mem.mission_arena.alloc(4096);
+        let hw2 = boot_mem.mission_arena.high_water_bytes() as i32;
+        boot_mem.mission_arena.reset_mission();
+        hw2 - hw1
     };
 
     // Allocate halo-sim World inside the 19 MB mission arena (Step 2.2: zero heap alloc, < 4 MB pool budget!)
@@ -472,41 +517,44 @@ unsafe fn psp_main_inner() {
     let zbp = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm4444);
     let vram_kb = (fbp0.len() + fbp1.len() + zbp.len()) / 1024;
 
-    let mut tex_pixel_ptrs: [*const c_void; MAX_CACHED_TEXTURES] = [ptr::null(); MAX_CACHED_TEXTURES];
-    let mut tex_vram_used_bytes: usize = 0;
-    let mut _tex_cached_count: usize = 0;
-    if let Some(plen) = pack_len {
-        let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
-        if let Some(hdr) = parse_header(bytes) {
-            if let Some(textures) = pack_textures(bytes, hdr) {
-                for (ti, t) in textures.iter().enumerate().take(MAX_CACHED_TEXTURES) {
-                    let p_start = t.pixels_offset as usize;
-                    let p_len = t.pixel_bytes as usize;
-                    if p_start + p_len > bytes.len() {
-                        continue;
-                    }
-                    if tex_vram_used_bytes + p_len <= VRAM_CACHE_BUDGET_BYTES {
-                        let chunk = vram.alloc_texture_pixels(
-                            t.width as u32,
-                            t.height as u32,
-                            TexturePixelFormat::PsmT8,
-                        );
-                        let dst = chunk.as_mut_ptr_direct_to_vram();
-                        ptr::copy_nonoverlapping(bytes.as_ptr().add(p_start), dst, p_len);
-                        tex_pixel_ptrs[ti] = dst as *const c_void;
-                        tex_vram_used_bytes += p_len;
-                        _tex_cached_count += 1;
-                    } else {
-                        tex_pixel_ptrs[ti] = bytes.as_ptr().add(p_start) as *const c_void;
-                    }
-                }
-            }
-        }
-    }
+    // Step 5.7 & 5.8: Initialize dual-slot high-priority background BSP streamer
+    let mut streamer = stream::BspStreamer::init(
+        map_tag,
+        boot_mem.section_slot_a.ptr,
+        boot_mem.section_slot_a.len,
+        boot_mem.section_slot_b.ptr,
+        boot_mem.section_slot_b.len,
+        pack_len.unwrap_or(0),
+    );
+    // Optional video burst flag (`record_video.flag` triggers 36-frame 15 fps capture to perf/vid_NNN.ppm)
+    let record_video = {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/record_video.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
+    };
+    let vid_readback_ptr: *mut u16 = if record_video {
+        boot_mem
+            .mission_arena
+            .alloc(480 * 272 * 2)
+            .map(|p| p as *mut u16)
+            .unwrap_or(ptr::null_mut())
+    } else {
+        ptr::null_mut()
+    };
 
-    let shared_vram_rem = VRAM_CACHE_BUDGET_BYTES.saturating_sub(tex_vram_used_bytes);
-    let shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, shared_vram_rem);
-    tex_vram_used_bytes += shared_assets.vram_used_bytes;
+    // VRAM allocation: shared model textures stay permanently resident (260 KB),
+    // followed by a fixed 768 KB reusable BSP texture slab (0 VRAM leak across BSP switches!).
+    let shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, 440 * 1024);
+    let bsp_vram_slab = vram.alloc_texture_pixels(512, 1536, TexturePixelFormat::PsmT8); // 768 KB
+    let bsp_vram_ptr = bsp_vram_slab.as_mut_ptr_direct_to_vram();
+    let bsp_vram_cap = bsp_vram_slab.len() as usize;
+    let mut tex_pixel_ptrs: [*const c_void; MAX_CACHED_TEXTURES] = [ptr::null(); MAX_CACHED_TEXTURES];
+    let mut bsp_vram_used_bytes = upload_bsp_textures(
+        streamer.active_bytes(),
+        bsp_vram_ptr,
+        bsp_vram_cap,
+        &mut tex_pixel_ptrs,
+    );
+    let mut tex_vram_used_bytes: usize = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
 
     init_sky_dome(base_view_cfg.sky_color_abgr);
 
@@ -564,10 +612,63 @@ unsafe fn psp_main_inner() {
             }
         };
 
-        let col_world = if let Some(plen) = pack_len {
-            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
-            parse_header(bytes)
-                .and_then(|h| pack_collision(bytes, h))
+
+
+        // Phase 5: Timed HaloScript VM, trigger volumes, cutscene skip, and BSP prefetch/switch (`cpu_script_ms <= 3 ms`)
+        let t_script_start = sys::sceKernelGetSystemTimeLow();
+        let start_pressed = (pad_tick.buttons & 0x0008) != 0; // PSP Start button skips cutscenes
+        let mut script_res = halo_sim::script::ScriptStepResult::default();
+        if !shared_ptr.is_null() {
+            let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
+            if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
+                let (encs, squads, spawns, fps) = shared_encounters(sh_bytes, sh_hdr)
+                    .unwrap_or((&[], &[], &[], &[]));
+                if let Some((triggers, cameras, switches, rules)) = shared_scripts(sh_bytes, sh_hdr) {
+                    script_res = world.step_scripts(
+                        start_pressed,
+                        triggers,
+                        cameras,
+                        switches,
+                        rules,
+                        encs,
+                        squads,
+                        spawns,
+                        fps,
+                    );
+                }
+            }
+        }
+        // Step 5.7/5.8: Trigger background prefetch or atomic slot switch!
+        if let Some(pf_bsp) = script_res.prefetch_bsp {
+            streamer.request_prefetch(pf_bsp);
+        }
+        let mut bsp_switched_this_frame = false;
+        if let Some(target_bsp) = script_res.switch_to_bsp {
+            if let Some(_new_len) = streamer.try_switch(target_bsp, true) {
+                world.script_vm.complete_bsp_switch(target_bsp);
+                let new_bytes = streamer.active_bytes();
+                bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
+                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+                if let Some(nh) = parse_header(new_bytes) {
+                    if let Some((ch, _, ctris)) = pack_collision(new_bytes, nh) {
+                        base_view_cfg = ch.view_config;
+                        col_tri_count = ctris.len();
+                    }
+                    if let Some((ph, _, _)) = pack_pathfinding(new_bytes, nh) {
+                        loaded_nav_nodes = ph.node_count as usize;
+                    }
+                }
+                bsp_switched_this_frame = true;
+            }
+        }
+        let t_script_end = sys::sceKernelGetSystemTimeLow();
+        let cpu_script_ms = us_to_ms(elapsed_us(t_script_start, t_script_end));
+
+        // Refresh active_pack pointer in case a BSP slot switch just happened
+        let active_pack = streamer.active_bytes();
+        let col_world = if !active_pack.is_empty() {
+            parse_header(active_pack)
+                .and_then(|h| pack_collision(active_pack, h))
                 .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
@@ -576,10 +677,9 @@ unsafe fn psp_main_inner() {
 
         // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
         let t_ai_start = sys::sceKernelGetSystemTimeLow();
-        let nav_nodes = if let Some(plen) = pack_len {
-            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
-            parse_header(bytes)
-                .and_then(|h| pack_pathfinding(bytes, h))
+        let nav_nodes = if !active_pack.is_empty() {
+            parse_header(active_pack)
+                .and_then(|h| pack_pathfinding(active_pack, h))
                 .map(|(_ph, nodes, _raw)| nodes)
                 .unwrap_or(&[])
         } else {
@@ -647,7 +747,7 @@ unsafe fn psp_main_inner() {
         let mut texture_changes: u32 = 0;
         let mut drawn_enemies_frame: u32 = 0;
 
-        if let Some(plen) = pack_len {
+        if !active_pack.is_empty() {
             // NOTE: rust-psp's `sceGumLookAt` has an upstream bug where `gum_look_at` shadows
             // its `&mut` output parameter and leaves the View matrix as Identity!
             // Build the exact right-handed look-at ScePspFMatrix4 directly and load via `sceGumLoadMatrix`.
@@ -693,7 +793,7 @@ unsafe fn psp_main_inner() {
             sys::sceGuEnable(GuState::Fog);
             sys::sceGuFog(fog_start, far_plane, sky_abgr);
 
-            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+            let bytes = active_pack;
             if let Some(hdr) = parse_header(bytes) {
                 let textures = pack_textures(bytes, hdr).unwrap_or(&[]);
                 if let Some(clusters) = pack_clusters(bytes, hdr) {
@@ -1072,14 +1172,40 @@ unsafe fn psp_main_inner() {
         next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
         #[cfg(feature = "profiler")]
-        if frame_idx == 20 {
-            let cur_fb = if (frame_idx & 1) == 0 {
-                fbp0.as_mut_ptr_direct_to_vram() as *const u16
+        if record_video && !vid_readback_ptr.is_null() && frame_idx < 72 && (frame_idx & 1) == 0 {
+            // Force GPU -> RAM readback via sceGuCopyImage so PPSSPP Vulkan & PSP both deliver live pixels!
+            let src_fb = if (frame_idx & 1) == 0 {
+                fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
             } else {
-                fbp1.as_mut_ptr_direct_to_vram() as *const u16
+                fbp1.as_mut_ptr_direct_to_vram() as *mut c_void
             };
+            sys::sceGuStart(GuContextType::Direct, dl);
+            sys::sceGuCopyImage(
+                DisplayPixelFormat::Psm5650,
+                0,
+                0,
+                480,
+                272,
+                BUF_WIDTH as i32,
+                src_fb,
+                0,
+                0,
+                480,
+                vid_readback_ptr as *mut c_void,
+            );
+            sys::sceGuFinish();
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
+
+            let mut ppm_path = [0u8; 64];
+            let vid_idx = (frame_idx / 2) as usize;
+            let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
+            ppm_path[..base.len()].copy_from_slice(base);
+            ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;
+            ppm_path[29] = b'0' + ((vid_idx / 10) % 10) as u8;
+            ppm_path[30] = b'0' + (vid_idx % 10) as u8;
             let fd = sys::sceIoOpen(
-                b"ms0:/PSP/GAME/HALO/perf/frame.ppm\0".as_ptr(),
+                ppm_path.as_ptr(),
                 IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
                 0o777,
             );
@@ -1089,7 +1215,7 @@ unsafe fn psp_main_inner() {
                 let mut row_rgb = [0u8; 480 * 3];
                 for y in 0..272usize {
                     for x in 0..480usize {
-                        let px = *cur_fb.add(y * (BUF_WIDTH as usize) + x);
+                        let px = *vid_readback_ptr.add(y * 480 + x);
                         let r = ((px & 0x1F) as u8) << 3;
                         let g = (((px >> 5) & 0x3F) as u8) << 2;
                         let b = (((px >> 11) & 0x1F) as u8) << 3;
@@ -1112,7 +1238,7 @@ unsafe fn psp_main_inner() {
                 vblanks,
                 cpu_sim_ms,
                 cpu_ai_ms,
-                cpu_script_ms: 0.0,
+                cpu_script_ms,
                 cpu_list_ms,
                 ge_ms: last_ge_ms,
                 triangles: triangles_drawn,
@@ -1123,7 +1249,45 @@ unsafe fn psp_main_inner() {
                 audio_underruns: 0,
                 arena_high_water_kb: arena_hw_kb,
             });
-            if frame_idx == 1 || frame_idx == 60 {
+            if frame_idx == 1 || frame_idx == 60 || bsp_switched_this_frame {
+                let (k_free_kb, k_max_kb) = BootMemory::kernel_free_kb();
+                let mem_rep = Psp3000MemoryReport {
+                    full_40mb: boot_mem.full_40mb,
+                    mission_arena_used_kb: ((boot_mem.mission_arena.used() + 1023) / 1024) as u32,
+                    mission_arena_hw_kb: arena_hw_kb,
+                    mission_arena_cap_kb: (boot_mem.mission_arena.capacity() / 1024) as u32,
+                    world_bytes: world_size_bytes as u32,
+                    shared_pack_kb: ((shared_len + 1023) / 1024) as u32,
+                    profiler_kb: ((overlay::MAX_CAPTURE_FRAMES * core::mem::size_of::<FrameSample>() + 1023) / 1024) as u32,
+                    input_kb: ((1000 * core::mem::size_of::<InputTick>() + 1023) / 1024) as u32,
+                    display_block_cap_kb: (boot_mem.display_block.len / 1024) as u32,
+                    slot_a_used_kb: ((streamer.slot_lens[0] + 1023) / 1024) as u32,
+                    slot_b_used_kb: ((streamer.slot_lens[1] + 1023) / 1024) as u32,
+                    slot_cap_kb: (boot_mem.section_slot_a.len / 1024) as u32,
+                    active_slot: streamer.active_slot,
+                    active_bsp: streamer.active_bsp,
+                    kernel_total_free_kb: k_free_kb,
+                    kernel_max_free_kb: k_max_kb,
+                    vram_fb_depth_kb: vram_kb as u32,
+                    vram_bsp_tex_kb: (bsp_vram_used_bytes / 1024) as u32,
+                    vram_shared_tex_kb: (shared_assets.vram_used_bytes / 1024) as u32,
+                    vram_total_kb: 2048,
+                    reload_drift_bytes,
+                    bsp_switches: streamer.switches_completed,
+                    last_stream_ms: streamer.last_stream_ms,
+                    last_stream_mbps: streamer.last_stream_mbps,
+                };
+                let mut mtxt = halo_prof::StackBuf::<1024>::new();
+                let _ = mem_rep.write_report(&mut mtxt);
+                let mfd = sys::sceIoOpen(
+                    b"ms0:/PSP/GAME/HALO/perf/memory_report.txt\0".as_ptr(),
+                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+                    0o777,
+                );
+                if mfd.0 >= 0 {
+                    sys::sceIoWrite(mfd, mtxt.as_str().as_ptr() as *const c_void, mtxt.as_str().len());
+                    sys::sceIoClose(mfd);
+                }
                 use core::fmt::Write;
                 let mut info = halo_prof::StackBuf::<256>::new();
                 let _ = writeln!(

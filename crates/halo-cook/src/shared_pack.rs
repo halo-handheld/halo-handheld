@@ -7,12 +7,15 @@ use crate::texture::{cook_texture_clut4, cook_texture_clut8};
 use halo_tags::{
     ai::{fnv1a_32, ScenarioEncounters},
     model::{ExtractedModel, ModelTriangle},
+    script::ScenarioScripts,
     HaloMap,
 };
 use pack_format::{
     quantize_pos, rgb_to_psp5650, ModelId, PackBoneNode, PackEncounter, PackEncountersHeader,
     PackFiringPos, PackModel, PackModelPart, PackModelTexture, PackSpawnPoint, PackSquad,
-    PackVertex, SharedPackHeader, SHARED_MAGIC, SHARED_VERSION,
+    PackBspSwitch, PackCameraPoint, PackScriptEntry, PackScriptsHeader, PackTriggerVolume,
+    PackVertex, SharedPackHeader, SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC,
+    SHARED_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -69,6 +72,9 @@ pub struct SharedCookStats {
     pub encounter_count: usize,
     pub squad_count: usize,
     pub firing_pos_count: usize,
+    pub trigger_count: usize,
+    pub camera_count: usize,
+    pub switch_count: usize,
 }
 
 fn align16(buf: &mut Vec<u8>) {
@@ -87,7 +93,11 @@ struct CookedSharedTex {
 }
 
 /// Cook the mission's shared models (`shared.hpak`) from `map`.
-pub fn cook_shared_pack(map: &HaloMap, encounters: Option<&ScenarioEncounters>) -> (Vec<u8>, SharedCookStats) {
+pub fn cook_shared_pack(
+    map: &HaloMap,
+    encounters: Option<&ScenarioEncounters>,
+    scripts: Option<&ScenarioScripts>,
+) -> (Vec<u8>, SharedCookStats) {
     let specs: &[(ModelId, &str, bool)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true),
         (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true),
@@ -420,6 +430,115 @@ pub fn cook_shared_pack(map: &HaloMap, encounters: Option<&ScenarioEncounters>) 
         }
     }
 
+    // Phase 5: Append trigger volumes, cutscene camera points, BSP switches, and compiled script rules.
+    let mut scripts_offset: u32 = 0;
+    let mut trig_cnt = 0usize;
+    let mut cam_cnt = 0usize;
+    let mut sw_cnt = 0usize;
+    if let Some(sc) = scripts {
+        let mut p_trigs: Vec<PackTriggerVolume> = Vec::with_capacity(sc.trigger_volumes.len());
+        for tv in &sc.trigger_volumes {
+            let mut nb = [0u8; 28];
+            let b = tv.name.as_bytes();
+            let clen = b.len().min(27);
+            nb[..clen].copy_from_slice(&b[..clen]);
+            p_trigs.push(PackTriggerVolume {
+                name: nb,
+                name_hash: fnv1a_32(tv.name.as_bytes()),
+                forward: tv.forward,
+                up: tv.up,
+                pos: tv.pos,
+                extents: tv.extents,
+            });
+        }
+        let mut p_cams: Vec<PackCameraPoint> = Vec::with_capacity(sc.camera_points.len());
+        for cp in &sc.camera_points {
+            p_cams.push(PackCameraPoint {
+                name_hash: fnv1a_32(cp.name.as_bytes()),
+                pos: cp.pos,
+                orient: cp.orient,
+                _pad: 0,
+            });
+        }
+        let mut p_sws: Vec<PackBspSwitch> = Vec::with_capacity(sc.bsp_switches.len());
+        let mut p_rules: Vec<PackScriptEntry> = Vec::new();
+        for sw in &sc.bsp_switches {
+            p_sws.push(PackBspSwitch {
+                trigger_index: sw.trigger_index,
+                from_bsp: sw.from_bsp,
+                to_bsp: sw.to_bsp,
+                load_radius_wu_x10: (sw.load_radius_wu * 10.0) as u16,
+                load_start_pos: sw.load_start_pos,
+                switch_pos: sw.switch_pos,
+            });
+            p_rules.push(PackScriptEntry {
+                name_hash: fnv1a_32(sw.name.as_bytes()),
+                script_type: 2, // continuous
+                bsp_index: sw.from_bsp as i16,
+                trigger_index: sw.trigger_index as i16,
+                action_kind: SCRIPT_ACT_SWITCH_BSP,
+                arg0: sw.to_bsp as i32,
+                arg1: sw.from_bsp as i32,
+                arg2: 0,
+                _pad: [0; 2],
+            });
+        }
+        // Compile per-BSP encounter activation rules (Step 5.4: scripts start encounters on BSP entry)
+        if let Some(sc_enc) = encounters {
+            for (ei, e) in sc_enc.encounters.iter().enumerate() {
+                if e.bsp_index >= 0 && e.total_actors > 0 {
+                    p_rules.push(PackScriptEntry {
+                        name_hash: fnv1a_32(e.name.as_bytes()),
+                        script_type: 0, // startup-on-bsp
+                        bsp_index: e.bsp_index,
+                        trigger_index: -1,
+                        action_kind: SCRIPT_ACT_AI_PLACE,
+                        arg0: ei as i32,
+                        arg1: e.total_actors as i32,
+                        arg2: 0,
+                        _pad: [0; 2],
+                    });
+                }
+            }
+        }
+
+        align16(&mut buf);
+        scripts_offset = buf.len() as u32;
+        buf.resize(buf.len() + std::mem::size_of::<PackScriptsHeader>(), 0);
+
+        align16(&mut buf);
+        let trigs_off = buf.len() as u32;
+        buf.extend_from_slice(bytemuck::cast_slice(&p_trigs));
+
+        align16(&mut buf);
+        let cams_off = buf.len() as u32;
+        buf.extend_from_slice(bytemuck::cast_slice(&p_cams));
+
+        align16(&mut buf);
+        let sws_off = buf.len() as u32;
+        buf.extend_from_slice(bytemuck::cast_slice(&p_sws));
+
+        align16(&mut buf);
+        let rules_off = buf.len() as u32;
+        buf.extend_from_slice(bytemuck::cast_slice(&p_rules));
+
+        let sh = PackScriptsHeader {
+            trigger_count: p_trigs.len() as u32,
+            triggers_offset: trigs_off,
+            camera_count: p_cams.len() as u32,
+            cameras_offset: cams_off,
+            switch_count: p_sws.len() as u32,
+            switches_offset: sws_off,
+            script_count: p_rules.len() as u32,
+            scripts_offset: rules_off,
+        };
+        let sh_b = bytemuck::bytes_of(&sh);
+        buf[scripts_offset as usize..scripts_offset as usize + sh_b.len()].copy_from_slice(sh_b);
+        trig_cnt = p_trigs.len();
+        cam_cnt = p_cams.len();
+        sw_cnt = p_sws.len();
+    }
+
     let hdr = SharedPackHeader {
         magic: SHARED_MAGIC,
         version: SHARED_VERSION,
@@ -428,7 +547,7 @@ pub fn cook_shared_pack(map: &HaloMap, encounters: Option<&ScenarioEncounters>) 
         texture_count: pack_textures.len() as u32,
         textures_offset,
         encounters_offset,
-        _pad: 0,
+        scripts_offset,
     };
     buf[..std::mem::size_of::<SharedPackHeader>()].copy_from_slice(bytemuck::bytes_of(&hdr));
     if !pack_models.is_empty() {
@@ -449,6 +568,9 @@ pub fn cook_shared_pack(map: &HaloMap, encounters: Option<&ScenarioEncounters>) 
         encounter_count: enc_count,
         squad_count: sq_count,
         firing_pos_count: fp_count,
+        trigger_count: trig_cnt,
+        camera_count: cam_cnt,
+        switch_count: sw_cnt,
     };
     (buf, stats)
 }

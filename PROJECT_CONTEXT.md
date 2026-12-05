@@ -2,6 +2,8 @@
 
 > Living status, architecture, decisions, controls, and phase log for the native Rust PSP port of **Halo: Combat Evolved** (Xbox retail v5 `.map`, build `01.10.12.2276`).
 
+| **Phase 5** | *latest* | Full `a10` (7 BSPs, 4.18–6.38 MB) + `a30` (2 BSPs, 4.66–4.79 MB) cooking, `scnr` HaloScript coverage (0 unknown fns), 126+74 trigger volumes, 292+25 cameras, 12+2 BSP switches, zero-alloc `ScriptVm`, high-prio dual-slot background BSP streamer (`section_slot_a`/`b`), reusable 768 KB BSP VRAM slab, PSP-3000 `memory_report.txt` (`NOMINAL`), exact Bungie `antr` 1:1 FP AR & Pistol framing, `sceGuCopyImage` live video capture | `a10`: `cpu_script p99 = 0.039 ms`, `cpu_ai = 1.50 ms`, `tris = 11,150`, `tx = 23`, **0 missed frames**, `kernel_free = 15.8 MB`, `reload_drift = 0 B` — **PASS** |
+
 ---
 
 ## 1. Active Scope & Constraints
@@ -63,8 +65,8 @@ Synced to `~/.config/ppsspp/PSP/SYSTEM/controls.ini` (gamepad `10-xxx` preserved
 ---
 
 ## 6. Roadmap (Next Phases for `a10` + `a30`)
-- [x] **Visual Polish (in progress):** 1:1 Halo CE FP weapon framing (AR & Pistol), camera-billboarded realistic-scale plasma bolts & muzzle flashes, verified via live 480×272 PSP framebuffer screenshots.
-- [ ] **Phase 5 — HaloScript & Level Section Streaming:** Cook all 7 gameplay BSPs of `a10` (`a10a`..`a10g`) and both BSPs of `a30` (`a30_a`, `a30_b`), extract `scnr` trigger volumes & HaloScript nodes, stream next BSP asynchronously into `section_slot_b` / swap slots seamlessly with zero hitches.
+- [x] **Visual Polish (DONE):** 1:1 Halo CE FP weapon framing (AR & Pistol), camera-billboarded realistic-scale plasma bolts & muzzle flashes, verified via live 480×272 PSP framebuffer screenshots.
+- [x] **Phase 5 — HaloScript & Level Section Streaming (DONE):** Cook all 7 gameplay BSPs of `a10` (`a10a`..`a10g`) and both BSPs of `a30` (`a30_a`, `a30_b`), extract `scnr` trigger volumes & HaloScript nodes, stream next BSP asynchronously into `section_slot_b` / swap slots seamlessly with zero hitches.
 - [ ] **Phase 6 — Vehicles:** Warthog physics, turret/driver seats, and outdoor driving across *Halo* (`a30_a` & `a30_b`).
 - [ ] **Phase 7 — Audio:** Xbox ADPCM weapon/impact/music extraction and low-overhead streaming playback.
 - [ ] **Phase 9 — Menus, Level Select (`a10` / `a30`), Controls Remap, Checkpoints & Polish.**

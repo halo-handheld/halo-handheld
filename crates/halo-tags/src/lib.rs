@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod bitmap;
 pub mod model;
+pub mod script;
 pub mod sha256;
 
 use bitmap::{decode_xbox_bitmap, DecodedBitmap};

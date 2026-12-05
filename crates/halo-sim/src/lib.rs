@@ -5,10 +5,12 @@
 pub mod ai;
 pub mod collision;
 pub mod controls;
+pub mod script;
 
 use ai::{AiState, SoundEvent, MAX_SOUND_EVENTS, TEAM_COVENANT, TEAM_HUMAN};
 use collision::{raycast_world, resolve_biped_collision_world, CollisionWorld};
 use controls::{BindingTable, ControlValues};
+use script::ScriptVm;
 use pack_format::{InputTick, PackCollisionTri};
 use psp_math::sqrtf_approx;
 
@@ -319,6 +321,7 @@ pub struct World {
     pub sounds: [SoundEvent; MAX_SOUND_EVENTS],
     pub sound_cursor: usize,
     pub rng_state: u32,
+    pub script_vm: ScriptVm,
 }
 
 impl World {
@@ -342,6 +345,7 @@ impl World {
             sounds: [SoundEvent::EMPTY; MAX_SOUND_EVENTS],
             sound_cursor: 0,
             rng_state: 0x1357_9BDF,
+            script_vm: ScriptVm::EMPTY,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -504,6 +508,10 @@ impl World {
                 mix(&mut h, &self.ai[i].target_idx.to_le_bytes());
                 mix(&mut h, &self.ai[i].chosen_fp.to_le_bytes());
             }
+        }
+        if self.script_vm.initialized {
+            mix(&mut h, &self.script_vm.current_bsp.to_le_bytes());
+            mix(&mut h, &[self.script_vm.cutscene.active as u8, self.script_vm.mission_won as u8]);
         }
         for (i, p) in self.projectiles.iter().enumerate() {
             if !p.active {
@@ -1226,5 +1234,106 @@ mod phase4_ai_tests {
             hashes
         };
         assert_eq!(run(), run(), "large-fight scene must be bit-for-bit deterministic");
+    }
+}
+
+#[cfg(test)]
+mod phase5_script_tests {
+    use super::*;
+    use crate::script::volume_test_point;
+    use pack_format::{PackBspSwitch, PackCameraPoint, PackScriptEntry, PackTriggerVolume, SCRIPT_ACT_GAME_WON};
+
+    #[test]
+    fn step_5_6_oriented_trigger_volume_test() {
+        let vol = PackTriggerVolume {
+            name: [0; 28],
+            name_hash: 0,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            pos: [-38.0, -16.0, 0.0],
+            extents: [2.0, 2.0, 1.5],
+        };
+        assert!(volume_test_point(&vol, [-37.0, -15.0, 0.5]));
+        assert!(!volume_test_point(&vol, [-39.0, -15.0, 0.5]));
+        assert!(!volume_test_point(&vol, [-37.0, -13.5, 0.5]));
+    }
+
+    #[test]
+    fn step_5_7_switch_bsp_prefetch_and_trigger() {
+        let vol = PackTriggerVolume {
+            name: [0; 28],
+            name_hash: 1,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            pos: [-38.0, -16.0, 0.0],
+            extents: [2.0, 2.0, 1.5],
+        };
+        let sw = PackBspSwitch {
+            trigger_index: 0,
+            from_bsp: 0,
+            to_bsp: 1,
+            load_radius_wu_x10: 80, // 8.0 wu
+            load_start_pos: [-44.0, -15.0, 0.0],
+            switch_pos: [-37.0, -15.0, 0.0],
+        };
+        let mut w = World::new([-45.0, -15.0, 0.0], 0.0);
+        // Near load_start_pos -> requests prefetch of BSP 1 before reaching trigger!
+        let r1 = w.step_scripts(false, &[vol], &[], &[sw], &[], &[], &[], &[], &[]);
+        assert_eq!(r1.prefetch_bsp, Some(1));
+        assert_eq!(r1.switch_to_bsp, None);
+
+        // Step inside bsp0,1 trigger -> fires switch_bsp(1)!
+        w.bipeds[0].pos = [-37.0, -15.0, 0.2];
+        let r2 = w.step_scripts(false, &[vol], &[], &[sw], &[], &[], &[], &[], &[]);
+        assert_eq!(r2.switch_to_bsp, Some(1));
+        w.script_vm.complete_bsp_switch(1);
+        assert_eq!(w.script_vm.current_bsp, 1);
+    }
+
+    #[test]
+    fn step_5_9_cutscene_skip_matches_natural_end_state() {
+        let cam = PackCameraPoint { name_hash: 42, pos: [1.0, 2.0, 3.0], orient: [0.0, 0.0, 0.0], _pad: 0 };
+        let end_pos = [-50.0, 2.0, 0.0];
+
+        // Run A: let cutscene finish naturally (60 ticks)
+        let mut wa = World::new([-55.0, 0.0, 0.0], 0.0);
+        wa.script_vm.start_cutscene(&cam, 60, Some(end_pos));
+        for _ in 0..60 {
+            wa.step_scripts(false, &[], &[cam], &[], &[], &[], &[], &[], &[]);
+        }
+
+        // Run B: press Start on tick 5 to skip immediately
+        let mut wb = World::new([-55.0, 0.0, 0.0], 0.0);
+        wb.script_vm.start_cutscene(&cam, 60, Some(end_pos));
+        for t in 0..6 {
+            wb.step_scripts(t == 5, &[], &[cam], &[], &[], &[], &[], &[], &[]);
+        }
+
+        assert!(!wa.script_vm.cutscene.active);
+        assert!(!wb.script_vm.cutscene.active);
+        assert_eq!(wa.player().pos, end_pos);
+        assert_eq!(wb.player().pos, wa.player().pos);
+        assert_eq!(wa.world_state_hash(), wb.world_state_hash());
+    }
+
+    #[test]
+    fn step_5_10_mission_win_and_reset() {
+        let rule = PackScriptEntry {
+            name_hash: 99,
+            script_type: 0,
+            bsp_index: 0,
+            trigger_index: -1,
+            action_kind: SCRIPT_ACT_GAME_WON,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            _pad: [0; 2],
+        };
+        let mut w = World::new([0.0; 3], 0.0);
+        let r = w.step_scripts(false, &[], &[], &[], &[rule], &[], &[], &[], &[]);
+        assert!(r.mission_won);
+        assert!(w.script_vm.mission_won);
+        w.script_vm.reset();
+        assert!(!w.script_vm.mission_won);
     }
 }

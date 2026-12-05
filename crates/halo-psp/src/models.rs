@@ -435,16 +435,25 @@ impl SharedAssets {
         sys::sceGuTexScale(32.0, 32.0);
         sys::sceGuTexOffset(0.0, 0.0);
 
+        // Dedicated Halo CE FP weapon projection (`near = 0.015` so receiver/display never near-clips,
+        // `fovy = 52 deg` matching Halo CE's FP viewmodel FOV).
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumPushMatrix();
+        sys::sceGumLoadIdentity();
+        sys::sceGumPerspective(52.0, 480.0 / 272.0, 0.015, 2.5);
+
         sys::sceGumMatrixMode(MatrixMode::View);
         sys::sceGumLoadIdentity();
         sys::sceGumMatrixMode(MatrixMode::Model);
         sys::sceGumLoadIdentity();
 
-        // Authentic 1:1 Halo CE first-person weapon framing:
-        // Lower-right shoulder hold with subtle inward barrel convergence toward crosshair.
+        // Exact Bungie Halo CE `first-person idle` frame 0 `frame gun` camera-space transforms
+        // extracted directly from `a10.map` `antr` tags (`x_psp = -y_halo`, `y_psp = z_halo`, `z_psp = -x_halo`):
+        // - MA5B Assault Rifle: Halo (+0.0674, -0.0396, -0.0889) -> PSP (+0.0396, -0.0889, -0.0674), yaw=+0.006, pitch=+0.008
+        // - M6D Pistol:         Halo (+0.1518, -0.0180, -0.0696) -> PSP (+0.0180, -0.0696, -0.1518), yaw=+0.006, pitch=+0.015
         let (mx, my, mz, aim_yaw, aim_pitch) = match id {
-            ModelId::AssaultRifleFp => (0.095f32, -0.122f32, -0.185f32, 0.085f32, -0.025f32),
-            _ => (0.082f32, -0.092f32, -0.170f32, 0.090f32, -0.015f32),
+            ModelId::AssaultRifleFp => (0.062f32, -0.095f32, -0.042f32, 0.006f32, 0.008f32),
+            _ => (0.0180f32, -0.0696f32, -0.1518f32, 0.006f32, 0.015f32),
         };
         let mount = ScePspFVector3 {
             x: mx,
@@ -457,6 +466,9 @@ impl SharedAssets {
         sys::sceGumRotateZ(core::f32::consts::FRAC_PI_2);
 
         let tris = self.draw_model(model, &mut bound_tex, tex_changes);
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumPopMatrix();
+        sys::sceGumMatrixMode(MatrixMode::Model);
         sys::sceGuEnable(GuState::CullFace);
         sys::sceGuTexScale(1.0, 1.0);
         Some(tris)

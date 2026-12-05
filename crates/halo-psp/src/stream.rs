@@ -1,0 +1,258 @@
+//! Steps 5.7 & 5.8: Dual 9 MB Section Slot Streaming with High-Priority PSP Loader Thread.
+//!
+//! Sierra-III lessons enforced:
+//! - Background loader thread runs ABOVE the game thread's priority (`prio - 4`).
+//! - Waits on a PSP kernel semaphore (`sceKernelWaitSema`) with 0% CPU burn when idle.
+//! - Reads into the inactive 9 MB slot in 64 KB chunks so the game thread drops 0 frames.
+
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use halo_prof::{elapsed_us, us_to_ms};
+use psp::sys::{self, IoOpenFlags, SceUid, ThreadAttributes};
+
+const STATE_IDLE: u8 = 0;
+const STATE_LOADING: u8 = 1;
+const STATE_READY: u8 = 2;
+const STATE_ERROR: u8 = 3;
+
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+struct StreamShared {
+    sema: SceUid,
+    state: AtomicU8,
+    req_slot: AtomicU8,
+    req_bsp: AtomicU32,
+    loaded_bsp: AtomicU32,
+    loaded_bytes: AtomicU32,
+    last_load_us: AtomicU32,
+    map_dir: [u8; 4], // e.g. *b"a10\0" or *b"a30\0"
+    slot_ptrs: [*mut u8; 2],
+    slot_caps: [usize; 2],
+}
+
+static mut STREAM: StreamShared = StreamShared {
+    sema: SceUid(0),
+    state: AtomicU8::new(STATE_IDLE),
+    req_slot: AtomicU8::new(1),
+    req_bsp: AtomicU32::new(0),
+    loaded_bsp: AtomicU32::new(u32::MAX),
+    loaded_bytes: AtomicU32::new(0),
+    last_load_us: AtomicU32::new(0),
+    map_dir: *b"a10\0",
+    slot_ptrs: [ptr::null_mut(), ptr::null_mut()],
+    slot_caps: [0, 0],
+};
+
+unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i32 {
+    loop {
+        let sema = (&raw const STREAM).read().sema;
+        if sys::sceKernelWaitSema(sema, 1, ptr::null_mut()) < 0 {
+            sys::sceKernelDelayThread(10_000);
+            continue;
+        }
+        let sh = &*(&raw const STREAM);
+        if sh.state.load(Ordering::Acquire) != STATE_LOADING {
+            continue;
+        }
+        let slot = (sh.req_slot.load(Ordering::Relaxed) & 1) as usize;
+        let bsp = sh.req_bsp.load(Ordering::Relaxed);
+        let dst = sh.slot_ptrs[slot];
+        let cap = sh.slot_caps[slot];
+
+        // Build null-terminated path: "ms0:/PSP/GAME/HALO/packs/<map>/bsp<N>.hpak\0"
+        let mut path = [0u8; 64];
+        let prefix = b"ms0:/PSP/GAME/HALO/packs/";
+        let mut wi = 0usize;
+        for &b in prefix {
+            path[wi] = b;
+            wi += 1;
+        }
+        for &b in &sh.map_dir {
+            if b == 0 { break; }
+            path[wi] = b;
+            wi += 1;
+        }
+        for &b in b"/bsp" {
+            path[wi] = b;
+            wi += 1;
+        }
+        if bsp >= 10 {
+            path[wi] = b'0' + ((bsp / 10) % 10) as u8;
+            wi += 1;
+        }
+        path[wi] = b'0' + (bsp % 10) as u8;
+        wi += 1;
+        for &b in b".hpak\0" {
+            path[wi] = b;
+            wi += 1;
+        }
+
+        let t0 = sys::sceKernelGetSystemTimeLow();
+        let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 < 0 || dst.is_null() {
+            sh.loaded_bytes.store(0, Ordering::Relaxed);
+            sh.state.store(STATE_ERROR, Ordering::Release);
+            continue;
+        }
+
+        let mut total = 0usize;
+        while total < cap {
+            let chunk = (cap - total).min(READ_CHUNK_BYTES);
+            let n = sys::sceIoRead(fd, dst.add(total) as *mut c_void, chunk as u32);
+            if n <= 0 {
+                break;
+            }
+            total += n as usize;
+            // Brief 100us yield between 64 KB reads so 30 Hz render thread never misses a vblank
+            sys::sceKernelDelayThread(100);
+        }
+        sys::sceIoClose(fd);
+
+        if total > 40 {
+            sys::sceKernelDcacheWritebackRange(dst as *const c_void, total as u32);
+            let t1 = sys::sceKernelGetSystemTimeLow();
+            sh.last_load_us.store(elapsed_us(t0, t1), Ordering::Relaxed);
+            sh.loaded_bytes.store(total as u32, Ordering::Relaxed);
+            sh.loaded_bsp.store(bsp, Ordering::Relaxed);
+            sh.state.store(STATE_READY, Ordering::Release);
+        } else {
+            sh.loaded_bytes.store(0, Ordering::Relaxed);
+            sh.state.store(STATE_ERROR, Ordering::Release);
+        }
+    }
+}
+
+pub struct BspStreamer {
+    pub active_slot: u8,
+    pub active_bsp: u16,
+    pub slot_lens: [usize; 2],
+    pub switches_completed: u32,
+    pub last_stream_ms: f32,
+    pub last_stream_mbps: f32,
+    pub thread_started: bool,
+}
+
+impl BspStreamer {
+    pub unsafe fn init(
+        map_tag: &str,
+        slot_a_ptr: *mut u8,
+        slot_a_cap: usize,
+        slot_b_ptr: *mut u8,
+        slot_b_cap: usize,
+        initial_len: usize,
+    ) -> Self {
+        let mut dir = *b"a10\0";
+        if map_tag == "A30" {
+            dir = *b"a30\0";
+        } else if map_tag == "B30" {
+            dir = *b"b30\0";
+        }
+        let sema = sys::sceKernelCreateSema(b"halo_stream_s\0".as_ptr(), 0, 0, 1, ptr::null_mut());
+        let sh = &mut *(&raw mut STREAM);
+        sh.sema = sema;
+        sh.state.store(STATE_IDLE, Ordering::Relaxed);
+        sh.loaded_bsp.store(u32::MAX, Ordering::Relaxed);
+        sh.loaded_bytes.store(0, Ordering::Relaxed);
+        sh.map_dir = dir;
+        sh.slot_ptrs = [slot_a_ptr, slot_b_ptr];
+        sh.slot_caps = [slot_a_cap, slot_b_cap];
+
+        // Start loader thread strictly ABOVE game thread priority (`cur_prio - 4`, lower = higher on PSP!)
+        let cur_prio = sys::sceKernelGetThreadCurrentPriority();
+        let loader_prio = (cur_prio - 4).max(16);
+        let tid = sys::sceKernelCreateThread(
+            b"halo_bsp_ldr\0".as_ptr(),
+            loader_thread_entry,
+            loader_prio,
+            16 * 1024,
+            ThreadAttributes::USER,
+            ptr::null_mut(),
+        );
+        let started = if tid.0 >= 0 && sema.0 >= 0 {
+            sys::sceKernelStartThread(tid, 0, ptr::null_mut()) >= 0
+        } else {
+            false
+        };
+
+        Self {
+            active_slot: 0,
+            active_bsp: 0,
+            slot_lens: [initial_len, 0],
+            switches_completed: 0,
+            last_stream_ms: 0.0,
+            last_stream_mbps: 0.0,
+            thread_started: started,
+        }
+    }
+
+    /// Begin asynchronous prefetch of `target_bsp` into the inactive 9 MB slot.
+    pub unsafe fn request_prefetch(&self, target_bsp: u16) {
+        if !self.thread_started || target_bsp == self.active_bsp {
+            return;
+        }
+        let sh = &*(&raw const STREAM);
+        let st = sh.state.load(Ordering::Acquire);
+        if st == STATE_LOADING {
+            return;
+        }
+        if st == STATE_READY && sh.loaded_bsp.load(Ordering::Relaxed) == target_bsp as u32 {
+            return; // already streamed and ready!
+        }
+        let inactive = self.active_slot ^ 1;
+        sh.req_slot.store(inactive, Ordering::Relaxed);
+        sh.req_bsp.store(target_bsp as u32, Ordering::Relaxed);
+        sh.state.store(STATE_LOADING, Ordering::Release);
+        let _ = sys::sceKernelSignalSema(sh.sema, 1);
+    }
+
+    /// Check if `target_bsp` is ready in the inactive slot; if not yet started, kick it off and wait if `blocking`.
+    /// Returns `Some(new_pack_len)` when the slot swap succeeds!
+    pub unsafe fn try_switch(&mut self, target_bsp: u16, blocking: bool) -> Option<usize> {
+        if target_bsp == self.active_bsp {
+            return None;
+        }
+        self.request_prefetch(target_bsp);
+        let sh = &*(&raw const STREAM);
+        if blocking {
+            for _ in 0..400 {
+                let st = sh.state.load(Ordering::Acquire);
+                if st == STATE_READY || st == STATE_ERROR {
+                    break;
+                }
+                sys::sceKernelDelayThread(2_000);
+            }
+        }
+        if sh.state.load(Ordering::Acquire) == STATE_READY
+            && sh.loaded_bsp.load(Ordering::Relaxed) == target_bsp as u32
+        {
+            let new_len = sh.loaded_bytes.load(Ordering::Relaxed) as usize;
+            let load_us = sh.last_load_us.load(Ordering::Relaxed);
+            let load_ms = us_to_ms(load_us);
+            let mb = (new_len as f32) / (1024.0 * 1024.0);
+            let mbps = if load_ms > 0.01 { mb / (load_ms * 0.001) } else { 0.0 };
+
+            let new_slot = self.active_slot ^ 1;
+            self.active_slot = new_slot;
+            self.active_bsp = target_bsp;
+            self.slot_lens[new_slot as usize] = new_len;
+            self.switches_completed += 1;
+            self.last_stream_ms = load_ms;
+            self.last_stream_mbps = mbps;
+            sh.state.store(STATE_IDLE, Ordering::Release);
+            return Some(new_len);
+        }
+        None
+    }
+
+    pub unsafe fn active_bytes(&self) -> &[u8] {
+        let sh = &*(&raw const STREAM);
+        let s = (self.active_slot & 1) as usize;
+        let len = self.slot_lens[s];
+        if len == 0 || sh.slot_ptrs[s].is_null() {
+            &[]
+        } else {
+            core::slice::from_raw_parts(sh.slot_ptrs[s] as *const u8, len)
+        }
+    }
+}

@@ -568,7 +568,8 @@ pub struct SharedPackHeader {
     pub textures_offset: u32,
     /// Byte offset to `PackEncountersHeader` inside `shared.hpak` (0 if none, Step 4.1).
     pub encounters_offset: u32,
-    pub _pad: u32,
+    /// Byte offset to `PackScriptsHeader` inside `shared.hpak` (0 if none, Phase 5).
+    pub scripts_offset: u32,
 }
 
 /// Texture format inside `PackTexture::mip_count` / `PackModelTexture`: 8 = PsmT8 (256 colors), 4 = PsmT4 (16 colors).
@@ -862,5 +863,138 @@ mod phase4_format_tests {
         assert_eq!(core::mem::size_of::<PackFiringPos>(), 16);
         assert_eq!(core::mem::size_of::<PackPathfindingHeader>(), 32);
         assert_eq!(core::mem::size_of::<PackNavNode>(), 24);
+    }
+}
+
+// ================= Phase 5: Scripts, Trigger Volumes, Cameras & BSP Switches =================
+
+/// Header at `SharedPackHeader::scripts_offset` (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackScriptsHeader {
+    pub trigger_count: u32,
+    pub triggers_offset: u32,
+    pub camera_count: u32,
+    pub cameras_offset: u32,
+    pub switch_count: u32,
+    pub switches_offset: u32,
+    pub script_count: u32,
+    pub scripts_offset: u32,
+}
+
+/// One scenario trigger volume (oriented 3D box, 80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackTriggerVolume {
+    pub name: [u8; 28],
+    pub name_hash: u32,
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+    pub pos: [f32; 3],
+    pub extents: [f32; 3],
+}
+
+impl PackTriggerVolume {
+    pub fn name_str(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+/// One scenario cutscene camera point (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackCameraPoint {
+    pub name_hash: u32,
+    pub pos: [f32; 3],
+    pub orient: [f32; 3],
+    pub _pad: u32,
+}
+
+/// One BSP switch point & prefetch trigger (32 bytes, Steps 5.7 & 5.8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackBspSwitch {
+    pub trigger_index: u16,
+    pub from_bsp: u16,
+    pub to_bsp: u16,
+    /// Load-start trigger radius around `load_start_pos` in tenths of a world unit.
+    pub load_radius_wu_x10: u16,
+    pub load_start_pos: [f32; 3],
+    pub switch_pos: [f32; 3],
+}
+
+/// Action opcode for compiled mission script rule (Phase 5 VM).
+pub const SCRIPT_ACT_AI_PLACE: u16 = 1;
+pub const SCRIPT_ACT_SWITCH_BSP: u16 = 2;
+pub const SCRIPT_ACT_CINEMATIC: u16 = 3;
+pub const SCRIPT_ACT_GAME_WON: u16 = 4;
+
+/// One compiled mission script rule (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackScriptEntry {
+    pub name_hash: u32,
+    /// 0=startup, 1=dormant, 2=continuous, 3=static
+    pub script_type: u16,
+    pub bsp_index: i16,
+    pub trigger_index: i16,
+    pub action_kind: u16,
+    pub arg0: i32,
+    pub arg1: i32,
+    pub arg2: i32,
+    pub _pad: [u32; 2],
+}
+
+pub fn shared_scripts<'a>(
+    bytes: &'a [u8],
+    hdr: &SharedPackHeader,
+) -> Option<(
+    &'a [PackTriggerVolume],
+    &'a [PackCameraPoint],
+    &'a [PackBspSwitch],
+    &'a [PackScriptEntry],
+)> {
+    if hdr.scripts_offset == 0 {
+        return None;
+    }
+    let off = hdr.scripts_offset as usize;
+    let sh_sz = core::mem::size_of::<PackScriptsHeader>();
+    if off.checked_add(sh_sz)? > bytes.len() {
+        return None;
+    }
+    let sh: &PackScriptsHeader = bytemuck::try_from_bytes(&bytes[off..off + sh_sz]).ok()?;
+
+    let t_s = sh.triggers_offset as usize;
+    let t_e = t_s.checked_add((sh.trigger_count as usize).checked_mul(core::mem::size_of::<PackTriggerVolume>())?)?;
+    let c_s = sh.cameras_offset as usize;
+    let c_e = c_s.checked_add((sh.camera_count as usize).checked_mul(core::mem::size_of::<PackCameraPoint>())?)?;
+    let w_s = sh.switches_offset as usize;
+    let w_e = w_s.checked_add((sh.switch_count as usize).checked_mul(core::mem::size_of::<PackBspSwitch>())?)?;
+    let r_s = sh.scripts_offset as usize;
+    let r_e = r_s.checked_add((sh.script_count as usize).checked_mul(core::mem::size_of::<PackScriptEntry>())?)?;
+    if t_e > bytes.len() || c_e > bytes.len() || w_e > bytes.len() || r_e > bytes.len() {
+        return None;
+    }
+
+    let triggers = bytemuck::try_cast_slice(&bytes[t_s..t_e]).ok()?;
+    let cameras = bytemuck::try_cast_slice(&bytes[c_s..c_e]).ok()?;
+    let switches = bytemuck::try_cast_slice(&bytes[w_s..w_e]).ok()?;
+    let scripts = bytemuck::try_cast_slice(&bytes[r_s..r_e]).ok()?;
+    Some((triggers, cameras, switches, scripts))
+}
+
+#[cfg(test)]
+mod phase5_format_tests {
+    use super::*;
+
+    #[test]
+    fn phase5_structs_are_aligned() {
+        assert_eq!(core::mem::size_of::<SharedPackHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackScriptsHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackTriggerVolume>(), 80);
+        assert_eq!(core::mem::size_of::<PackCameraPoint>(), 32);
+        assert_eq!(core::mem::size_of::<PackBspSwitch>(), 32);
+        assert_eq!(core::mem::size_of::<PackScriptEntry>(), 32);
     }
 }

@@ -1,6 +1,6 @@
 use halo_cook::{cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, CookOptions};
 use pack_format::ViewConfig;
-use halo_tags::{ai::{extract_encounters, extract_pathfinding}, HaloMap};
+use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
 
 fn main() {
@@ -13,6 +13,7 @@ fn main() {
     let mut map_path = None;
     let mut out_dir = None;
     let mut bsp_index: Option<usize> = None;
+    let mut all_gameplay_bsps = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -27,6 +28,7 @@ fn main() {
                 bsp_index = args.get(i).and_then(|s| s.parse().ok());
             }
             "--no-split" => opts.split_edges = false,
+            "--all-bsps" => all_gameplay_bsps = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -106,16 +108,77 @@ fn main() {
 
     if let Some(dir) = out_dir {
         fs::create_dir_all(&dir).unwrap();
-        let targets: Vec<usize> = match bsp_index {
-            Some(idx) => vec![idx],
-            None => {
-                // Default: largest ground-area BSP (Step 1.2/1.3: outdoor section of b30)
-                let best = bsps
-                    .iter()
-                    .max_by(|a, b| a.ground_area.total_cmp(&b.ground_area))
-                    .map(|b| b.index)
-                    .unwrap_or(0);
-                vec![best]
+        let scripts = extract_scenario_scripts(&map, &bsps).unwrap_or_else(|e| {
+            eprintln!("Warning: script extraction failed: {}", e);
+            halo_tags::script::ScenarioScripts {
+                trigger_volumes: Vec::new(),
+                camera_points: Vec::new(),
+                bsp_switches: Vec::new(),
+                coverage: Vec::new(),
+                script_count: 0,
+                global_count: 0,
+                total_call_sites: 0,
+                unknown_count: 0,
+            }
+        });
+
+        // Step 5.1: Print HaloScript Coverage Report grouped by family
+        {
+            let mut fam_counts: std::collections::BTreeMap<&str, (usize, u32, usize)> = std::collections::BTreeMap::new();
+            let mut ported = 0usize;
+            let mut stubs = 0usize;
+            let mut missing = 0usize;
+            for c in &scripts.coverage {
+                match c.status {
+                    ScriptFuncStatus::Ported => ported += 1,
+                    ScriptFuncStatus::Stub => stubs += 1,
+                    ScriptFuncStatus::Missing => missing += 1,
+                }
+                let e = fam_counts.entry(c.family.as_str()).or_insert((0, 0, 0));
+                e.0 += 1;
+                e.1 += c.calls;
+                if c.status == ScriptFuncStatus::Stub { e.2 += 1; }
+            }
+            println!(
+                "Script Coverage Report ({} scripts, {} globals, {} unique fns, {} calls | ported={} stub={} missing={} unknown={}):",
+                scripts.script_count, scripts.global_count, scripts.coverage.len(), scripts.total_call_sites,
+                ported, stubs, missing, scripts.unknown_count
+            );
+            for (fam, (fns, calls, st)) in &fam_counts {
+                println!("    family {:12} fns={:3} calls={:4} stubs={}", fam, fns, calls, st);
+            }
+        }
+
+        // Step 5.7: Print Switch Report
+        if !scripts.bsp_switches.is_empty() {
+            println!("BSP Switch Report ({} switch triggers):", scripts.bsp_switches.len());
+            for sw in &scripts.bsp_switches {
+                println!(
+                    "    {:8} bsp {} -> {} | switch=({:.1},{:.1},{:.1}) load_start=({:.1},{:.1},{:.1}) r={:.1}wu",
+                    sw.name, sw.from_bsp, sw.to_bsp,
+                    sw.switch_pos[0], sw.switch_pos[1], sw.switch_pos[2],
+                    sw.load_start_pos[0], sw.load_start_pos[1], sw.load_start_pos[2],
+                    sw.load_radius_wu
+                );
+            }
+        }
+
+        let targets: Vec<usize> = if all_gameplay_bsps {
+            bsps.iter()
+                .filter(|b| !b.name.contains("space") && !b.name.contains("hangar"))
+                .map(|b| b.index)
+                .collect()
+        } else {
+            match bsp_index {
+                Some(idx) => vec![idx],
+                None => {
+                    let best = bsps
+                        .iter()
+                        .max_by(|a, b| a.ground_area.total_cmp(&b.ground_area))
+                        .map(|b| b.index)
+                        .unwrap_or(0);
+                    vec![best]
+                }
             }
         };
         for bi in targets {
@@ -152,11 +215,11 @@ fn main() {
             }
         }
         // Step 3.1: Also cook mission shared pack (FP weapons, grenades, characters)
-        let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters));
+        let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters), Some(&scripts));
         let sh_path = Path::new(&dir).join("shared.hpak");
         fs::write(&sh_path, &sh_buf).unwrap();
         println!(
-            "Cooked shared pack -> {} ({:.1} KB / 10 MB row) | models={} textures={} ({} KB VRAM) | encounters={} squads={} firing_pos={}",
+            "Cooked shared pack -> {} ({:.1} KB / 10 MB row) | models={} textures={} ({} KB VRAM) | encounters={} squads={} firing_pos={} | triggers={} cams={} switches={}",
             sh_path.display(),
             sh_stats.pack_bytes as f64 / 1024.0,
             sh_stats.model_count,
@@ -165,6 +228,9 @@ fn main() {
             sh_stats.encounter_count,
             sh_stats.squad_count,
             sh_stats.firing_pos_count,
+            sh_stats.trigger_count,
+            sh_stats.camera_count,
+            sh_stats.switch_count,
         );
         for (name, parts, tris) in &sh_stats.model_summary {
             println!("    model {:38} parts={:2} (<=8 bones) tris={}", name, parts, tris);
