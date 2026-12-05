@@ -105,6 +105,10 @@ pub fn cook_shared_pack(
         (ModelId::Elite, "characters\\elite\\elite", false),
         (ModelId::Grunt, "characters\\grunt\\grunt", false),
         (ModelId::Marine, "characters\\marine_armored\\marine_armored", false),
+        (ModelId::Warthog, "vehicles\\warthog\\warthog", false),
+        (ModelId::Banshee, "vehicles\\banshee\\banshee", false),
+        (ModelId::Pelican, "vehicles\\pelican\\pelican", false),
+        (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();

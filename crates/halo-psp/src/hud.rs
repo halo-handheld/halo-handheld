@@ -146,7 +146,21 @@ pub unsafe fn draw_hud(world: &World) -> HudDrawnState {
             WeaponKind::AssaultRifle => "AR",
             WeaponKind::Pistol => "M6D",
         };
-        if p.reload_timer > 0 {
+        if let Some((vi, seat)) = world.biped_vehicle(world.player_index) {
+            let v = &world.vehicles[vi];
+            let vname = match v.kind {
+                halo_sim::vehicle::VehicleKind::Warthog => "HOG",
+                halo_sim::vehicle::VehicleKind::Banshee => "BSH",
+                _ => "VEH",
+            };
+            let sname = match seat {
+                halo_sim::vehicle::SeatRole::Driver => "DRV",
+                halo_sim::vehicle::SeatRole::Gunner => "GUN",
+                halo_sim::vehicle::SeatRole::Passenger => "PAS",
+            };
+            let kmh = (v.speed_wu() * 3.048 * 3.6) as u32;
+            let _ = write!(ammo_line, "{} [{}] {:02}K", vname, sname, kmh);
+        } else if p.reload_timer > 0 {
             let _ = write!(ammo_line, "{} RELOAD G:{}", wname, p.grenades);
         } else {
             let _ = write!(ammo_line, "{} {:02}/{:03} G:{}", wname, w.mag_ammo, w.reserve_ammo, p.grenades);
@@ -157,6 +171,18 @@ pub unsafe fn draw_hud(world: &World) -> HudDrawnState {
         }
         if p.health <= 0.0 {
             crate::overlay::Profiler::draw_text(184, 124, 0xFF20_40FF, "RESPAWNING...");
+        } else if world.biped_vehicle(world.player_index).is_none() {
+            for v in &world.vehicles {
+                if !v.active || v.model_id() >= 8 { continue; }
+                let dx = v.pos[0] - p.pos[0];
+                let dy = v.pos[1] - p.pos[1];
+                let dz = v.pos[2] - p.pos[2];
+                if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
+                    let msg = if v.model_id() == 6 { "[R] DRIVE WARTHOG" } else { "[R] FLY BANSHEE" };
+                    crate::overlay::Profiler::draw_text(168, 224, 0xFFFF_E080, msg);
+                    break;
+                }
+            }
         }
     }
 

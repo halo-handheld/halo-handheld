@@ -10,10 +10,10 @@ use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
 use pack_format::{
     quantize_pos, rgb_to_psp5650, set_cluster_visible, PackBatch, PackCluster, PackFarHeader,
     PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackNavNode, PackPathfindingHeader, PackTexture, PackVertex,
-    SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION,
+    SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION, TEX_FMT_DXT1,
 };
 use std::collections::BTreeMap;
-use texture::cook_texture_clut8;
+use texture::{cook_texture_clut8, cook_texture_psp_dxt1};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Triangle {
@@ -222,17 +222,34 @@ pub fn cook_bsp_with_pathfinding(
     let mut err_sum = 0.0f32;
     let mut err_cnt = 0usize;
 
+    let mut tex_is_dxt1: Vec<bool> = Vec::new();
+    let mut tex_dxt1_bytes: Vec<Vec<u8>> = Vec::new();
     if opts.cook_textures {
         for (si, st) in bsp.shader_textures.iter().enumerate() {
             if let Some(bm) = &st.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
+                    let preset = map_shader_preset(st.surface_kind) as u8;
                     let dim: u16 = if is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
-                    let (ct, mean_err) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, dim, dim);
-                    err_sum += mean_err;
-                    err_cnt += 1;
-                    let pack_idx = cooked_textures.len() as u16;
-                    cooked_textures.push((ct, map_shader_preset(st.surface_kind) as u8));
-                    shader_to_pack_tex[si] = pack_idx;
+                    // NZ:P optimization: encode opaque 128x128 textures as PSP hardware PsmDxt1 (4 bpp, zero CLUT loads!)
+                    if preset == SurfacePreset::Opaque as u8 && dim >= 128 {
+                        let (dxt, mean_err) = cook_texture_psp_dxt1(&bm.rgba, bm.width, bm.height, dim, dim);
+                        err_sum += mean_err;
+                        err_cnt += 1;
+                        let pack_idx = cooked_textures.len() as u16;
+                        cooked_textures.push((texture::CookedTexture { width: dim, height: dim, palette_abgr: [0; 256], swizzled_pixels: Vec::new() }, preset));
+                        tex_is_dxt1.push(true);
+                        tex_dxt1_bytes.push(dxt);
+                        shader_to_pack_tex[si] = pack_idx;
+                    } else {
+                        let (ct, mean_err) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, dim, dim);
+                        err_sum += mean_err;
+                        err_cnt += 1;
+                        let pack_idx = cooked_textures.len() as u16;
+                        cooked_textures.push((ct, preset));
+                        tex_is_dxt1.push(false);
+                        tex_dxt1_bytes.push(Vec::new());
+                        shader_to_pack_tex[si] = pack_idx;
+                    }
                 }
             }
         }
@@ -529,23 +546,42 @@ pub fn cook_bsp_with_pathfinding(
     // Emit texture palettes + swizzled pixels
     let mut texture_vram_bytes = 0usize;
     for (ti, (ct, preset)) in cooked_textures.iter().enumerate() {
-        align16(&mut buf);
-        let palette_offset = buf.len() as u32;
-        buf.extend_from_slice(bytemuck::cast_slice(&ct.palette_abgr));
-        align16(&mut buf);
-        let pixels_offset = buf.len() as u32;
-        buf.extend_from_slice(&ct.swizzled_pixels);
-        texture_vram_bytes += ct.swizzled_pixels.len();
-        pack_textures[ti] = PackTexture {
-            width: ct.width,
-            height: ct.height,
-            palette_offset,
-            pixels_offset,
-            pixel_bytes: ct.swizzled_pixels.len() as u32,
-            preset: *preset,
-            mip_count: 1,
-            _pad: [0; 14],
-        };
+        let is_dxt = tex_is_dxt1.get(ti).copied().unwrap_or(false);
+        if is_dxt {
+            align16(&mut buf);
+            let pixels_offset = buf.len() as u32;
+            let dxt = &tex_dxt1_bytes[ti];
+            buf.extend_from_slice(dxt);
+            texture_vram_bytes += dxt.len();
+            pack_textures[ti] = PackTexture {
+                width: ct.width,
+                height: ct.height,
+                palette_offset: 0,
+                pixels_offset,
+                pixel_bytes: dxt.len() as u32,
+                preset: *preset,
+                mip_count: TEX_FMT_DXT1,
+                _pad: [0; 14],
+            };
+        } else {
+            align16(&mut buf);
+            let palette_offset = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&ct.palette_abgr));
+            align16(&mut buf);
+            let pixels_offset = buf.len() as u32;
+            buf.extend_from_slice(&ct.swizzled_pixels);
+            texture_vram_bytes += ct.swizzled_pixels.len();
+            pack_textures[ti] = PackTexture {
+                width: ct.width,
+                height: ct.height,
+                palette_offset,
+                pixels_offset,
+                pixel_bytes: ct.swizzled_pixels.len() as u32,
+                preset: *preset,
+                mip_count: 1,
+                _pad: [0; 14],
+            };
+        }
     }
 
     // Emit clusters grouped by (preset, texture_index) -> sorted Opaque -> AlphaTest -> Additive -> AlphaBlend!

@@ -18,14 +18,14 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample, Psp3000MemoryReport};
-use halo_sim::{collision::CollisionWorld, sim_sin_cos, WeaponKind, World};
+use halo_sim::{collision::{raycast_world, CollisionWorld}, sim_sin_cos, WeaponKind, World};
 use memory::BootMemory;
 use halo_sim::ai::AiViewParams;
 use pack_format::{pack_pathfinding, parse_shared_header, shared_encounters, shared_scripts};
 use pack_format::{
     batch_vertices, cluster_batches, cluster_vertices, cluster_visible, far_tile_far_vertices,
     far_tile_near_batches, pack_clusters, pack_collision, pack_far_tiles, pack_textures,
-    parse_header, InputTick, PackCluster, SurfacePreset, ViewConfig,
+    parse_header, InputTick, PackCluster, SurfacePreset, ViewConfig, TEX_FMT_DXT1,
 };
 use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, ClutPixelFormat, CtrlMode, DepthFunc,
@@ -377,17 +377,33 @@ unsafe fn psp_main_inner() {
         overlay::Profiler::init(ptr)
     };
 
-    // Active 2-level scope: try Pillar of Autumn (`a10`) first, then Halo (`a30`), then `b30`.
-    let pack_loaded = try_load_file(
-        &[
-            b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
-            b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
-            b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
-            b"bsp0.hpak\0",
-        ],
-        boot_mem.section_slot_a.as_mut_slice(),
-    )
-    .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some());
+    // Active 2-level scope: boot `a30` (Halo) if `map_a30.flag` exists, else `a10` (Pillar of Autumn).
+    let prefer_a30 = {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/map_a30.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
+    };
+    let pack_loaded = if prefer_a30 {
+        try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
+        .map(|(n, ci)| (n, if ci == 0 { 1 } else { 0 }))
+    } else {
+        try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
+                b"bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
+    };
 
     let (pack_len, map_tag) = match pack_loaded {
         Some((n, 0)) => (Some(n), "A10"),
@@ -422,14 +438,12 @@ unsafe fn psp_main_inner() {
     let mut shared_len: usize = 0;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(2 * 1024 * 1024) {
         let slice = core::slice::from_raw_parts_mut(buf_ptr, 2 * 1024 * 1024);
-        if let Some((n, _)) = try_load_file(
-            &[
-                b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0",
-                b"shared.hpak\0",
-            ],
-            slice,
-        ) {
+        let sh_paths: &[&[u8]] = if map_tag == "A30" {
+            &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+        } else {
+            &[b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"shared.hpak\0"]
+        };
+        if let Some((n, _)) = try_load_file(sh_paths, slice) {
             shared_ptr = buf_ptr as *const u8;
             shared_len = n;
         }
@@ -495,13 +509,15 @@ unsafe fn psp_main_inner() {
                     let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, -0.9, 0.05], core::f32::consts::PI, 0, 0);
                     let _ = world.spawn_ai_actor(3, 1, 3, [-48.6, 1.1, 0.05], core::f32::consts::PI, 0, 0);
                 } else if map_tag == "A30" {
-                    // Spawn Halo landing zone encounters (`the_last_stand` + `first_marine`)!
+                    // Spawn Halo landing zone encounters + Phase 6 Warthog, Banshee, Pelican & Marine Gunner!
                     for e in encs {
                         let nm = e.name_str();
                         if nm == "the_last_stand" || nm == "first_marine" {
                             let _ = world.spawn_encounter(e, squads, spawns, fps);
                         }
                     }
+                    world.spawn_a30_vehicles();
+                    let _ = world.spawn_ai_actor(0, 0, 0, [33.5, -96.5, 58.6], 1.55, 0, 0);
                 }
             }
         }
@@ -743,10 +759,29 @@ unsafe fn psp_main_inner() {
         sys::sceGumLoadIdentity();
         sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.08, far_plane);
 
-        let cam_pos = player.eye_pos();
         let (syaw, cyaw) = sim_sin_cos(player.yaw);
         let (spitch, cpitch) = sim_sin_cos(player.pitch);
         let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
+        let player_in_veh = world.biped_vehicle(world.player_index);
+        let cam_pos = if let Some((vi, _seat)) = player_in_veh {
+            let v = &world.vehicles[vi];
+            let (chase_dist, chase_up) = if v.model_id() == 7 { (4.5f32, 1.3f32) } else { (3.6f32, 1.35f32) };
+            let pivot = [v.pos[0], v.pos[1], v.pos[2] + chase_up];
+            let back_dir = [-fwd[0], -fwd[1], -fwd[2]];
+            let actual_d = if !col_world.tris.is_empty() {
+                raycast_world(pivot, back_dir, chase_dist, col_world)
+                    .map_or(chase_dist, |h| (h.t - 0.3).max(0.8))
+            } else {
+                chase_dist
+            };
+            [
+                pivot[0] + back_dir[0] * actual_d,
+                pivot[1] + back_dir[1] * actual_d,
+                pivot[2] + back_dir[2] * actual_d,
+            ]
+        } else {
+            player.eye_pos()
+        };
         let right = [syaw, -cyaw, 0.0];
         let cam_up = [
             right[1] * fwd[2] - right[2] * fwd[1],
@@ -929,10 +964,15 @@ unsafe fn psp_main_inner() {
                                 && !tex_pixel_ptrs[b.texture_index as usize].is_null()
                             {
                                 let tx = &textures[b.texture_index as usize];
-                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
                                 sys::sceGuEnable(GuState::Texture2D);
-                                sys::sceGuClutLoad(32, pal_ptr);
-                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                if tx.mip_count == TEX_FMT_DXT1 {
+                                    // NZ:P optimization: hardware PsmDxt1 (4 bpp, ZERO CLUT load!)
+                                    sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
+                                } else {
+                                    let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
+                                    sys::sceGuClutLoad(32, pal_ptr);
+                                    sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                }
                                 sys::sceGuTexImage(
                                     MipmapLevel::None,
                                     tx.width as i32,
@@ -1014,10 +1054,14 @@ unsafe fn psp_main_inner() {
                                             && !tex_pixel_ptrs[b.texture_index as usize].is_null()
                                         {
                                             let tx = &textures[b.texture_index as usize];
-                                            let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
                                             sys::sceGuEnable(GuState::Texture2D);
-                                            sys::sceGuClutLoad(32, pal_ptr);
-                                            sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                            if tx.mip_count == TEX_FMT_DXT1 {
+                                                sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
+                                            } else {
+                                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
+                                                sys::sceGuClutLoad(32, pal_ptr);
+                                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                            }
                                             sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, tex_pixel_ptrs[b.texture_index as usize]);
                                             texture_changes += 1;
                                         } else {
@@ -1094,7 +1138,9 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
+            if player_in_veh.is_some() {
+                // 3rd-person vehicle camera: FP weapon hidden
+            } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
                 triangles_drawn += w_tris;
             } else {
                 sys::sceGuDisable(GuState::Fog);

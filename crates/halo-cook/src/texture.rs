@@ -371,3 +371,135 @@ mod clut4_tests {
         assert_eq!(t4.palette_abgr.len(), 16);
     }
 }
+
+/// Encode RGBA8888 into PSP hardware `PsmDxt1` (4 bpp, 8 bytes per 4x4 block, ZERO CLUT palette!).
+/// PSP GE DXT1 block word order (differs from PC/Xbox): `[indices: u32, c0: u16, c1: u16]` (unswizzled).
+/// Directly inspired by Nazi Zombies: Portable (`nzportable`) PSP VRAM optimization.
+pub fn cook_texture_psp_dxt1(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u16, dst_h: u16) -> (Vec<u8>, f32) {
+    let resized = resize_rgba(rgba, src_w, src_h, dst_w as u32, dst_h as u32);
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let bx_cnt = (w + 3) / 4;
+    let by_cnt = (h + 3) / 4;
+    let mut out = Vec::with_capacity(bx_cnt * by_cnt * 8);
+
+    #[inline]
+    fn pack565(r: u8, g: u8, b: u8) -> u16 {
+        (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+    }
+    #[inline]
+    fn unpack565(c: u16) -> [i32; 3] {
+        let r = ((c >> 11) & 0x1F) as i32;
+        let g = ((c >> 5) & 0x3F) as i32;
+        let b = (c & 0x1F) as i32;
+        [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+    }
+
+    let mut err_sum = 0.0f64;
+    let mut px_cnt = 0usize;
+
+    for by in 0..by_cnt {
+        for bx in 0..bx_cnt {
+            // Find min/max RGB endpoints in 4x4 block (fast bbox endpoint selection)
+            let mut min_c = [255u8; 3];
+            let mut max_c = [0u8; 3];
+            let mut block = [[0u8; 3]; 16];
+            for py in 0..4 {
+                for px in 0..4 {
+                    let sx = (bx * 4 + px).min(w - 1);
+                    let sy = (by * 4 + py).min(h - 1);
+                    let o = (sy * w + sx) * 4;
+                    let rgb = [resized[o], resized[o + 1], resized[o + 2]];
+                    block[py * 4 + px] = rgb;
+                    for ch in 0..3 {
+                        if rgb[ch] < min_c[ch] { min_c[ch] = rgb[ch]; }
+                        if rgb[ch] > max_c[ch] { max_c[ch] = rgb[ch]; }
+                    }
+                }
+            }
+            // Inset endpoints slightly by 1/16 to reduce RMS quantization error
+            for ch in 0..3 {
+                let inset = (max_c[ch] - min_c[ch]) >> 4;
+                min_c[ch] = min_c[ch].saturating_add(inset);
+                max_c[ch] = max_c[ch].saturating_sub(inset);
+            }
+            let mut c0 = pack565(max_c[0], max_c[1], max_c[2]);
+            let mut c1 = pack565(min_c[0], min_c[1], min_c[2]);
+            if c0 < c1 {
+                core::mem::swap(&mut c0, &mut c1);
+            }
+            // Ensure 4-color opaque mode (`c0 > c1`) whenever possible
+            if c0 == c1 {
+                let p0 = unpack565(c0);
+                for rgb in &block {
+                    err_sum += ((rgb[0] as i32 - p0[0]).abs()
+                        + (rgb[1] as i32 - p0[1]).abs()
+                        + (rgb[2] as i32 - p0[2]).abs()) as f64 / 3.0;
+                    px_cnt += 1;
+                }
+                // PSP DXT1 block layout: indices (u32) FIRST, then c0 (u16), c1 (u16)
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&c0.to_le_bytes());
+                out.extend_from_slice(&c1.to_le_bytes());
+                continue;
+            }
+            let p0 = unpack565(c0);
+            let p1 = unpack565(c1);
+            let pal = [
+                p0,
+                p1,
+                [(2 * p0[0] + p1[0] + 1) / 3, (2 * p0[1] + p1[1] + 1) / 3, (2 * p0[2] + p1[2] + 1) / 3],
+                [(p0[0] + 2 * p1[0] + 1) / 3, (p0[1] + 2 * p1[1] + 1) / 3, (p0[2] + 2 * p1[2] + 1) / 3],
+            ];
+            let mut bits = 0u32;
+            for (pi, rgb) in block.iter().enumerate() {
+                let mut best_i = 0u32;
+                let mut best_d = i32::MAX;
+                for (ci, pc) in pal.iter().enumerate() {
+                    let dr = rgb[0] as i32 - pc[0];
+                    let dg = rgb[1] as i32 - pc[1];
+                    let db = rgb[2] as i32 - pc[2];
+                    let d = dr * dr + dg * dg + db * db;
+                    if d < best_d {
+                        best_d = d;
+                        best_i = ci as u32;
+                    }
+                }
+                bits |= best_i << (pi * 2);
+                let pc = pal[best_i as usize];
+                err_sum += ((rgb[0] as i32 - pc[0]).abs()
+                    + (rgb[1] as i32 - pc[1]).abs()
+                    + (rgb[2] as i32 - pc[2]).abs()) as f64 / 3.0;
+                px_cnt += 1;
+            }
+            // PSP DXT1 block layout: indices (u32) FIRST, then c0 (u16), c1 (u16)
+            out.extend_from_slice(&bits.to_le_bytes());
+            out.extend_from_slice(&c0.to_le_bytes());
+            out.extend_from_slice(&c1.to_le_bytes());
+        }
+    }
+    let mean_err = if px_cnt > 0 { (err_sum / px_cnt as f64) as f32 } else { 0.0 };
+    (out, mean_err)
+}
+
+#[cfg(test)]
+mod psp_dxt1_tests {
+    use super::*;
+
+    #[test]
+    fn psp_dxt1_halves_vram_with_low_error() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let o = (y * 64 + x) * 4;
+                rgba[o] = (x * 4) as u8;
+                rgba[o + 1] = (y * 4) as u8;
+                rgba[o + 2] = 100;
+                rgba[o + 3] = 255;
+            }
+        }
+        let (dxt, err) = cook_texture_psp_dxt1(&rgba, 64, 64, 64, 64);
+        assert_eq!(dxt.len(), 2048, "64x64 DXT1 must be 2 KB (4 bpp)");
+        assert!(err < 4.5, "DXT1 smooth gradient error too high: {}", err);
+    }
+}

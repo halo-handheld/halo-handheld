@@ -217,6 +217,71 @@ impl SharedAssets {
         let grunt_m = self.find_model(ModelId::Grunt);
         let marine_m = self.find_model(ModelId::Marine);
         let gren_m = self.find_model(ModelId::FragGrenade);
+        let hog_m = self.find_model(ModelId::Warthog);
+        let banshee_m = self.find_model(ModelId::Banshee);
+        let pelican_m = self.find_model(ModelId::Pelican);
+        let spirit_m = self.find_model(ModelId::CovenantDropship);
+
+        // 0. Phase 6: Draw active vehicles (Warthog, Banshee, Pelican, Covenant Dropship) + blob shadows!
+        for v in &world.vehicles {
+            if !v.active {
+                continue;
+            }
+            let r_cull = if v.model_id() >= 8 { 4.0 } else { 2.0 };
+            let vmin = [v.pos[0] - r_cull, v.pos[1] - r_cull, v.pos[2] - 0.5];
+            let vmax = [v.pos[0] + r_cull, v.pos[1] + r_cull, v.pos[2] + r_cull];
+            let mut vis = true;
+            for pl in frustum_planes {
+                let px = if pl[0] >= 0.0 { vmax[0] } else { vmin[0] };
+                let py = if pl[1] >= 0.0 { vmax[1] } else { vmin[1] };
+                let pz = if pl[2] >= 0.0 { vmax[2] } else { vmin[2] };
+                if pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0 {
+                    vis = false;
+                    break;
+                }
+            }
+            if !vis {
+                continue;
+            }
+            let vmodel = match v.model_id() {
+                6 => hog_m,
+                7 => banshee_m,
+                8 => pelican_m,
+                _ => spirit_m,
+            };
+            if let Some(m) = vmodel {
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                let pos = ScePspFVector3 { x: v.pos[0], y: v.pos[1], z: v.pos[2] };
+                sys::sceGumTranslate(&pos);
+                sys::sceGumRotateZ(v.yaw);
+                sys::sceGumRotateY(-v.pitch);
+                tris += self.draw_model(m, &mut bound_tex, tex_changes);
+
+                // Scaled round blob shadow underneath vehicle (Phase 6 model rule)
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDepthMask(1);
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                let spos = ScePspFVector3 { x: v.pos[0], y: v.pos[1], z: v.pos[2] + 0.02 };
+                let sscl = ScePspFVector3 { x: 2.8, y: 2.8, z: 1.0 };
+                sys::sceGumTranslate(&spos);
+                sys::sceGumScale(&sscl);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    SHADOW_BLOB.len() as i32,
+                    ptr::null_mut(),
+                    SHADOW_BLOB.as_ptr() as *const c_void,
+                );
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+                bound_tex = u16::MAX - 1;
+                tris += (SHADOW_BLOB.len() / 3) as u32;
+            }
+        }
 
         // 1. Enemies (culled by far plane + behind-camera check, Step 3.8)
         for (i, b) in world.bipeds.iter().enumerate() {

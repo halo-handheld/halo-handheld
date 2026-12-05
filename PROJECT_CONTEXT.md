@@ -42,6 +42,8 @@
 | **Phase 3** | `c341858` | Xbox `mode` lowest-LOD extractor, `shared.hpak` (`≤8` bones/part, 128 px CLUT8 FP weapons, 64 px CLUT4 characters), 20 patrolling Elites & Grunts, blob shadows, 256 particles, 32 decals | 20-enemy gate: `tris p99 = 14,919`, `tex_changes = 36`, `cpu_sim = 2.84 ms`, `vram_tex = 336 KB` — **PASS** |
 | **Phase 4** | `977f03d` | `scnr` encounters (`a10`: 39 encs / 2,381 FPs; `a30`: 22 encs / 4,645 FPs), `sbsp` walkable navmesh (`a10a`: 2,568 nodes / 80 KB; `a30_a`: 7,463 nodes / 193 KB), sight/hearing perception, navmesh movement, Elite/Grunt/Marine combat & grenades, `≤16` 30 Hz tiered AI scheduler, early-out 2D DDA LOS | `fight`: `cpu_ai p99 = 1.38 ms`, `tris = 10,355`, `tx = 20` (**PASS**)<br>`ai-stress` (20 combat AI, `16/18` @ 30 Hz): `cpu_ai p99 = 4.76 ms`, `tris = 14,817`, `tx = 36` (**PASS**) |
 
+| **Phase 6** | *latest* | NZ:P-inspired PSP hardware `PsmDxt1` (4 bpp, zero CLUT loads) + strict `align(16)` VFPU safety; Xbox `a30` vehicle models (`Warthog` 486 tris, `Banshee` 172 tris, `Pelican` 675 tris, `CovenantDropship` 1,625 tris — all `<=8` bones/part, 64 px CLUT4), zero-alloc `vehicle.rs` (4-wheel Warthog suspension/steering/powerslide/roadkill, 3 seats, LAAG chaingun, auto-boarding AI Marine gunner, Banshee 3D flight + AI patrol, Pelican dropship unload, 3rd-person wall-clamped chase cam, `map_a30.flag` switch) | `a30-vehicles`: `tris p99 = 7,941`, `far_tris = 46`, `tx = 46`, `cpu_sim = 5.36 ms`, `cpu_ai = 0.148 ms`, `free VRAM = 546 KB`, **0 missed frames** (**PASS**)<br>`a10` regression: `tris = 12,082`, `tx = 24`, **0 missed frames** (**PASS**) |
+
 ---
 
 ## 4. Critical Platform Findings & Upstream Workarounds
@@ -67,6 +69,6 @@ Synced to `~/.config/ppsspp/PSP/SYSTEM/controls.ini` (gamepad `10-xxx` preserved
 ## 6. Roadmap (Next Phases for `a10` + `a30`)
 - [x] **Visual Polish (DONE):** 1:1 Halo CE FP weapon framing (AR & Pistol), camera-billboarded realistic-scale plasma bolts & muzzle flashes, verified via live 480×272 PSP framebuffer screenshots.
 - [x] **Phase 5 — HaloScript & Level Section Streaming (DONE):** Cook all 7 gameplay BSPs of `a10` (`a10a`..`a10g`) and both BSPs of `a30` (`a30_a`, `a30_b`), extract `scnr` trigger volumes & HaloScript nodes, stream next BSP asynchronously into `section_slot_b` / swap slots seamlessly with zero hitches.
-- [ ] **Phase 6 — Vehicles:** Warthog physics, turret/driver seats, and outdoor driving across *Halo* (`a30_a` & `a30_b`).
+- [x] **Phase 6 — Vehicles (DONE):** Warthog physics, turret/driver seats, and outdoor driving across *Halo* (`a30_a` & `a30_b`).
 - [ ] **Phase 7 — Audio:** Xbox ADPCM weapon/impact/music extraction and low-overhead streaming playback.
 - [ ] **Phase 9 — Menus, Level Select (`a10` / `a30`), Controls Remap, Checkpoints & Polish.**

@@ -5,6 +5,8 @@ use bytemuck::{Pod, Zeroable};
 
 pub const PACK_MAGIC: [u8; 4] = *b"HPAK";
 pub const PACK_VERSION: u32 = 1;
+/// `PackTexture::mip_count` marker for PSP hardware DXT1 (4 bpp, zero CLUT loads — NZ:P optimization).
+pub const TEX_FMT_DXT1: u8 = 0xD1;
 
 /// Flat, 16-byte-aligned level section pack header (40 bytes, matches PLAN.md).
 #[repr(C)]
@@ -554,6 +556,10 @@ pub enum ModelId {
     Elite = 3,
     Grunt = 4,
     Marine = 5,
+    Warthog = 6,
+    Banshee = 7,
+    Pelican = 8,
+    CovenantDropship = 9,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).

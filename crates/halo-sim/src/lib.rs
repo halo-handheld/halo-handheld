@@ -6,11 +6,13 @@ pub mod ai;
 pub mod collision;
 pub mod controls;
 pub mod script;
+pub mod vehicle;
 
 use ai::{AiState, SoundEvent, MAX_SOUND_EVENTS, TEAM_COVENANT, TEAM_HUMAN};
 use collision::{raycast_world, resolve_biped_collision_world, CollisionWorld};
 use controls::{BindingTable, ControlValues};
 use script::ScriptVm;
+use vehicle::{Vehicle, MAX_VEHICLES};
 use pack_format::{InputTick, PackCollisionTri};
 use psp_math::sqrtf_approx;
 
@@ -325,6 +327,7 @@ pub struct World {
     pub spawn_pos: [f32; 3],
     pub spawn_facing: f32,
     pub respawn_timer: u16,
+    pub vehicles: [Vehicle; MAX_VEHICLES],
 }
 
 impl World {
@@ -352,6 +355,7 @@ impl World {
             spawn_pos,
             spawn_facing,
             respawn_timer: 0,
+            vehicles: [Vehicle::EMPTY; MAX_VEHICLES],
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -538,6 +542,16 @@ impl World {
             mix(&mut h, &self.script_vm.current_bsp.to_le_bytes());
             mix(&mut h, &[self.script_vm.cutscene.active as u8, self.script_vm.mission_won as u8]);
         }
+        for (i, v) in self.vehicles.iter().enumerate() {
+            if !v.active { continue; }
+            mix(&mut h, &(i as u32).to_le_bytes());
+            mix(&mut h, &[v.kind as u8]);
+            for k in 0..3 { mix_f32(&mut h, v.pos[k]); }
+            for k in 0..3 { mix_f32(&mut h, v.vel[k]); }
+            mix_f32(&mut h, v.yaw);
+            mix_f32(&mut h, v.pitch);
+            for s in 0..3 { mix(&mut h, &v.seats[s].to_le_bytes()); }
+        }
         for (i, p) in self.projectiles.iter().enumerate() {
             if !p.active {
                 continue;
@@ -567,6 +581,10 @@ impl World {
         self.last_shot_hit = false;
         self.aim_assist_active = false;
 
+        // 0. Phase 6: Step vehicles (enter/exit, Warthog driving/turret/AI gunner, Banshee flight, dropships)
+        self.step_vehicles(cv, col);
+        let player_in_vehicle = self.biped_vehicle(self.player_index).is_some();
+
         // 1. Apply player controls to player biped (with clean 2s auto-respawn if killed!)
         let pi = self.player_index;
         if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
@@ -593,7 +611,7 @@ impl World {
                     b.hit_flash_ticks = 0;
                 }
             }
-        } else if self.bipeds[pi].active {
+        } else if self.bipeds[pi].active && !player_in_vehicle {
             let b = &mut self.bipeds[pi];
             b.wake();
 
@@ -778,8 +796,20 @@ impl World {
             }
         }
 
-        // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization)
-        for b in self.bipeds.iter_mut() {
+        // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization & vehicle seats)
+        let mut seated_mask: u64 = 0;
+        for v in &self.vehicles {
+            if !v.active { continue; }
+            for &s in &v.seats {
+                if s >= 0 && (s as usize) < MAX_BIPEDS {
+                    seated_mask |= 1u64 << (s as usize);
+                }
+            }
+        }
+        for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
+            if (seated_mask & (1u64 << bi_idx)) != 0 {
+                continue;
+            }
             if !b.active {
                 continue;
             }
@@ -1432,5 +1462,71 @@ mod playability_qa_tests {
         assert_eq!(w.player().health, 75.0);
         assert_eq!(w.player().shield, 75.0);
         assert_eq!(w.player().pos, [1.0, 2.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod phase6_vehicle_tests {
+    use super::*;
+    use crate::ai::{TEAM_COVENANT, TEAM_HUMAN};
+    use crate::vehicle::{SeatRole, VehicleKind};
+
+    #[test]
+    fn step_6_3_to_6_5_warthog_drive_seats_chaingun_and_ai_gunner() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let vi = w.spawn_vehicle(VehicleKind::Warthog, [1.5, 0.0, 0.0], 0.0).unwrap();
+        // Spawn an allied Marine nearby + a Covenant Elite ahead
+        let mi = w.spawn_ai_actor(0, TEAM_HUMAN, 0, [1.5, 2.0, 0.0], 0.0, 0, 0).unwrap();
+        let _ei = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [8.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+
+        // Press Reload/Use to enter Warthog Driver seat
+        let mut enter = ControlValues::default();
+        enter.reload = true;
+        w.tick_controls(enter, &[]);
+        assert_eq!(w.biped_vehicle(0), Some((vi, SeatRole::Driver)));
+        // Step 6.13: Allied Marine automatically boarded the Gunner turret seat!
+        assert_eq!(w.biped_vehicle(mi), Some((vi, SeatRole::Gunner)));
+
+        // Drive forward for 30 ticks -> Warthog accelerates and AI Marine fires chaingun!
+        let start_x = w.vehicles[vi].pos[0];
+        let mut drive = ControlValues::default();
+        drive.move_forward = 1.0;
+        for _ in 0..30 {
+            w.tick_controls(drive, &[]);
+        }
+        assert!(w.vehicles[vi].pos[0] > start_x + 2.5, "Warthog must drive forward smoothly");
+
+        // Switch seats (Driver -> Passenger since Marine occupies Gunner, then exit!)
+        let mut sw = ControlValues::default();
+        sw.change_weapon = true;
+        w.tick_controls(sw, &[]);
+        assert_eq!(w.biped_vehicle(0), Some((vi, SeatRole::Passenger)));
+        w.tick_controls(enter, &[]);
+        assert_eq!(w.biped_vehicle(0), None, "Use button exits Warthog");
+    }
+
+    #[test]
+    fn step_6_10_and_6_16_banshee_flight_and_dropship_unload() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let bi = w.spawn_vehicle(VehicleKind::Banshee, [1.0, 0.0, 0.0], 0.0).unwrap();
+        let pi = w.spawn_vehicle(VehicleKind::Pelican, [0.0, 10.0, 5.0], 0.0).unwrap();
+        w.vehicles[pi].has_waypoint = true;
+        w.vehicles[pi].waypoint = [0.0, 10.0, 4.8]; // close to unload point
+
+        let mut enter = ControlValues::default();
+        enter.reload = true;
+        w.tick_controls(enter, &[]);
+        assert_eq!(w.biped_vehicle(0), Some((bi, SeatRole::Driver)));
+
+        // Pitch up and fly forward + fire twin plasma cannons
+        w.bipeds[0].pitch = 0.35;
+        let mut fly = ControlValues::default();
+        fly.move_forward = 1.0;
+        fly.fire = true;
+        for _ in 0..30 {
+            w.tick_controls(fly, &[]);
+        }
+        assert!(w.vehicles[bi].pos[0] > 4.0 && w.vehicles[bi].pos[2] > 1.0, "Banshee must climb & fly");
+        assert!(w.vehicles[pi].unloaded_troops, "Pelican dropship must unload troops at waypoint");
     }
 }
