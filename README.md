@@ -20,3 +20,8 @@ cd crates/halo-psp && cargo psp --release
 
 Output: `target/mipsel-sony-psp/release/EBOOT.PBP`. Copy it to `ms0:/PSP/GAME/HALO/` on a
 custom-firmware PSP, or open it in PPSSPP.
+
+## Active Scope
+
+- **Levels:** Focusing on the first two campaign missions for now — **The Pillar of Autumn (`a10.map`)** and **Halo (`a30.map`)** (with `b30a` used for Phase 1 outdoor stress testing; other 8 missions deferred).
+- **Hardware / Testing:** Targeting **PSP-3000** (64 MB mode via `MEMSIZE=1`), developing and verifying count gates in **PPSSPP** first.

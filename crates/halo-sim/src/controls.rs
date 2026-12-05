@@ -1,0 +1,457 @@
+//! Step 2.4: Data-driven PSP control binding table (PLAN.md "Controls").
+//! No simulation code names a PSP button directly; all inputs come through `BindingTable`.
+use pack_format::InputTick;
+
+/// Standard PSP `CtrlButtons` bit flags (matches `psp::sys::CtrlButtons`).
+pub mod btn {
+    pub const SELECT: u32   = 0x0000_0001;
+    pub const START: u32    = 0x0000_0008;
+    pub const UP: u32       = 0x0000_0010;
+    pub const RIGHT: u32    = 0x0000_0020;
+    pub const DOWN: u32     = 0x0000_0040;
+    pub const LEFT: u32     = 0x0000_0080;
+    pub const L: u32        = 0x0000_0100;
+    pub const R: u32        = 0x0000_0200;
+    pub const TRIANGLE: u32 = 0x0000_1000;
+    pub const CIRCLE: u32   = 0x0000_2000;
+    pub const CROSS: u32    = 0x0000_4000;
+    pub const SQUARE: u32   = 0x0000_8000;
+
+    // System buttons that the PSP reserves (cannot be bound — PLAN.md).
+    pub const HOME: u32     = 0x0001_0000;
+    pub const HOLD: u32     = 0x0002_0000;
+    pub const NOTE: u32     = 0x0080_0000;
+    pub const SCREEN: u32   = 0x0040_0000;
+    pub const VOLUP: u32    = 0x0010_0000;
+    pub const VOLDOWN: u32  = 0x0020_0000;
+    pub const SYSTEM_MASK: u32 = HOME | HOLD | NOTE | SCREEN | VOLUP | VOLDOWN;
+}
+
+/// 9 ticks at 30 Hz = 300 ms (PLAN.md: tap < 300 ms, hold >= 300 ms).
+pub const HOLD_TICKS: u8 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Action {
+    MoveForward = 0,
+    MoveBack = 1,
+    MoveLeft = 2,
+    MoveRight = 3,
+    LookAim = 4,
+    Fire = 5,
+    ThrowGrenade = 6,
+    Melee = 7,
+    Jump = 8,
+    Crouch = 9,
+    Reload = 10,
+    Use = 11,
+    ChangeWeapon = 12,
+    ChangeGrenade = 13,
+    ScopeZoom = 14,
+    Flashlight = 15,
+    Pause = 16,
+    SkipCutscene = 17,
+}
+
+pub const ACTION_COUNT: usize = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerKind {
+    Continuous,
+    Press,
+    TapOnRelease,
+    HoldThreshold,
+    Chord,
+    AnalogStick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub primary: u32,
+    pub secondary: u32,
+    pub trigger: TriggerKind,
+}
+
+impl Binding {
+    pub const UNBOUND: Self = Self { primary: 0, secondary: 0, trigger: TriggerKind::Press };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemapError {
+    SystemButtonForbidden,
+    StartProtected,
+    RequiredActionCannotUnbind,
+}
+
+/// Normalized per-tick control values consumed by `halo-sim`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ControlValues {
+    pub move_forward: f32, // [-1, +1]
+    pub move_right: f32,   // [-1, +1]
+    pub look_yaw: f32,     // [-1, +1]
+    pub look_pitch: f32,   // [-1, +1]
+    pub fire: bool,
+    pub throw_grenade: bool,
+    pub melee: bool,
+    pub jump: bool,
+    pub crouch: bool,
+    pub reload: bool,
+    pub use_action: bool,
+    pub change_weapon: bool,
+    pub change_grenade: bool,
+    pub scope_zoom: bool,
+    pub flashlight: bool,
+    pub pause: bool,
+    pub skip_cutscene: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BindingTable {
+    pub bindings: [Binding; ACTION_COUNT],
+    pub crouch_toggle: bool,
+    pub deadzone: f32,
+    // Internal per-button hold duration trackers for tap/hold resolution
+    hold_l: u8,
+    l_chord_used: bool,
+    hold_dleft: u8,
+    dleft_fired_hold: bool,
+    hold_dright: u8,
+    dright_fired_hold: bool,
+    hold_select: u8,
+    select_fired_hold: bool,
+    prev_buttons: u32,
+    crouch_state: bool,
+}
+
+impl BindingTable {
+    /// PLAN.md default "Stick aims" preset (18 actions in 14 rows).
+    pub const fn stick_aims_preset() -> Self {
+        Self {
+            bindings: [
+                Binding { primary: btn::TRIANGLE, secondary: 0, trigger: TriggerKind::Continuous },   // MoveForward
+                Binding { primary: btn::CROSS, secondary: 0, trigger: TriggerKind::Continuous },      // MoveBack
+                Binding { primary: btn::SQUARE, secondary: 0, trigger: TriggerKind::Continuous },     // MoveLeft
+                Binding { primary: btn::CIRCLE, secondary: 0, trigger: TriggerKind::Continuous },     // MoveRight
+                Binding { primary: 0, secondary: 0, trigger: TriggerKind::AnalogStick },              // LookAim
+                Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::Continuous },          // Fire
+                Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::TapOnRelease },        // ThrowGrenade
+                Binding { primary: btn::L, secondary: btn::R, trigger: TriggerKind::Chord },          // Melee (L held + R)
+                Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Press },              // Jump
+                Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous },       // Crouch
+                Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::TapOnRelease },     // Reload
+                Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::HoldThreshold },    // Use
+                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::TapOnRelease },    // ChangeWeapon
+                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::HoldThreshold },   // ChangeGrenade
+                Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::TapOnRelease },   // ScopeZoom
+                Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::HoldThreshold },  // Flashlight
+                Binding { primary: btn::START, secondary: 0, trigger: TriggerKind::Press },           // Pause
+                Binding { primary: btn::START, secondary: 0, trigger: TriggerKind::Press },           // SkipCutscene
+            ],
+            crouch_toggle: false,
+            deadzone: 0.18,
+            hold_l: 0,
+            l_chord_used: false,
+            hold_dleft: 0,
+            dleft_fired_hold: false,
+            hold_dright: 0,
+            dright_fired_hold: false,
+            hold_select: 0,
+            select_fired_hold: false,
+            prev_buttons: 0,
+            crouch_state: false,
+        }
+    }
+
+    /// Remap an action to `new_binding`. Enforces PLAN.md rules:
+    /// - Rejects system buttons (Home, Vol, Screen, Note, Hold).
+    /// - Protects Start (Pause/SkipCutscene cannot leave Start; nothing else can take Start).
+    /// - Swaps bindings if another action already uses `new_binding`.
+    pub fn remap(&mut self, action: Action, new_binding: Binding) -> Result<Option<Action>, RemapError> {
+        if ((new_binding.primary | new_binding.secondary) & btn::SYSTEM_MASK) != 0 {
+            return Err(RemapError::SystemButtonForbidden);
+        }
+        let is_start_action = matches!(action, Action::Pause | Action::SkipCutscene);
+        if is_start_action && new_binding.primary != btn::START {
+            return Err(RemapError::StartProtected);
+        }
+        if !is_start_action && (new_binding.primary == btn::START || new_binding.secondary == btn::START) {
+            return Err(RemapError::StartProtected);
+        }
+        if new_binding.primary == 0 && new_binding.trigger != TriggerKind::AnalogStick {
+            if matches!(
+                action,
+                Action::Fire | Action::MoveForward | Action::MoveBack | Action::MoveLeft | Action::MoveRight | Action::LookAim | Action::Pause
+            ) {
+                return Err(RemapError::RequiredActionCannotUnbind);
+            }
+        }
+
+        let idx = action as usize;
+        let old = self.bindings[idx];
+        let mut swapped = None;
+        for i in 0..ACTION_COUNT {
+            if i != idx && self.bindings[i] == new_binding && new_binding != Binding::UNBOUND {
+                self.bindings[i] = old;
+                swapped = Some(match i {
+                    0 => Action::MoveForward,
+                    1 => Action::MoveBack,
+                    2 => Action::MoveLeft,
+                    3 => Action::MoveRight,
+                    4 => Action::LookAim,
+                    5 => Action::Fire,
+                    6 => Action::ThrowGrenade,
+                    7 => Action::Melee,
+                    8 => Action::Jump,
+                    9 => Action::Crouch,
+                    10 => Action::Reload,
+                    11 => Action::Use,
+                    12 => Action::ChangeWeapon,
+                    13 => Action::ChangeGrenade,
+                    14 => Action::ScopeZoom,
+                    15 => Action::Flashlight,
+                    16 => Action::Pause,
+                    _ => Action::SkipCutscene,
+                });
+                break;
+            }
+        }
+        self.bindings[idx] = new_binding;
+        Ok(swapped)
+    }
+
+    /// Translate one tick's raw PSP pad state into normalized `ControlValues`.
+    pub fn update(&mut self, tick: InputTick) -> ControlValues {
+        let cur = tick.buttons & !btn::SYSTEM_MASK;
+        let pressed = cur & !self.prev_buttons;
+        let released = self.prev_buttons & !cur;
+
+        let mut cv = ControlValues::default();
+
+        // Analog stick look
+        let sx = (tick.lx as f32 - 128.0) / 128.0;
+        let sy = (tick.ly as f32 - 128.0) / 128.0;
+        if sx.abs() > self.deadzone {
+            cv.look_yaw = -sx;
+        }
+        if sy.abs() > self.deadzone {
+            cv.look_pitch = -sy;
+        }
+
+        // Movement bindings
+        let b_fwd = self.bindings[Action::MoveForward as usize].primary;
+        let b_back = self.bindings[Action::MoveBack as usize].primary;
+        let b_left = self.bindings[Action::MoveLeft as usize].primary;
+        let b_right = self.bindings[Action::MoveRight as usize].primary;
+        if (cur & b_fwd) != 0 { cv.move_forward += 1.0; }
+        if (cur & b_back) != 0 { cv.move_forward -= 1.0; }
+        if (cur & b_right) != 0 { cv.move_right += 1.0; }
+        if (cur & b_left) != 0 { cv.move_right -= 1.0; }
+
+        // L + R Melee chord vs R immediate Fire vs L tap-on-release Grenade
+        let b_melee = self.bindings[Action::Melee as usize];
+        let b_fire = self.bindings[Action::Fire as usize].primary;
+        let b_gren = self.bindings[Action::ThrowGrenade as usize].primary;
+        let l_down = (cur & b_gren) != 0;
+        let r_down = (cur & b_fire) != 0;
+        let r_pressed = (pressed & b_fire) != 0;
+
+        if l_down && (cur & b_melee.primary) != 0 && (pressed & b_melee.secondary) != 0 {
+            cv.melee = true;
+            self.l_chord_used = true;
+        } else if r_down && !l_down {
+            // R alone fires on the exact same tick with zero delay
+            cv.fire = true;
+        } else if r_pressed && !l_down {
+            cv.fire = true;
+        }
+
+        if l_down {
+            self.hold_l = self.hold_l.saturating_add(1);
+        } else {
+            if (released & b_gren) != 0 && !self.l_chord_used && self.hold_l < HOLD_TICKS {
+                cv.throw_grenade = true;
+            }
+            self.hold_l = 0;
+            self.l_chord_used = false;
+        }
+
+        // Jump & Crouch
+        let b_jump = self.bindings[Action::Jump as usize].primary;
+        let b_crouch = self.bindings[Action::Crouch as usize].primary;
+        cv.jump = (pressed & b_jump) != 0;
+        if self.crouch_toggle {
+            if (pressed & b_crouch) != 0 {
+                self.crouch_state = !self.crouch_state;
+            }
+            cv.crouch = self.crouch_state;
+        } else {
+            cv.crouch = (cur & b_crouch) != 0;
+        }
+
+        // Tap vs Hold helper for D-pad Left (Reload/Use), D-pad Right (ChangeWeapon/ChangeGrenade), Select (Zoom/Flashlight)
+        let eval_tap_hold = |mask: u32, hold_cnt: &mut u8, fired_hold: &mut bool| -> (bool, bool) {
+            let mut tap = false;
+            let mut hold = false;
+            if (cur & mask) != 0 {
+                *hold_cnt = hold_cnt.saturating_add(1);
+                if *hold_cnt >= HOLD_TICKS && !*fired_hold {
+                    hold = true;
+                    *fired_hold = true;
+                }
+            } else {
+                if (released & mask) != 0 && *hold_cnt > 0 && *hold_cnt < HOLD_TICKS && !*fired_hold {
+                    tap = true;
+                }
+                *hold_cnt = 0;
+                *fired_hold = false;
+            }
+            (tap, hold)
+        };
+
+        let (reload, use_act) = eval_tap_hold(
+            self.bindings[Action::Reload as usize].primary,
+            &mut self.hold_dleft,
+            &mut self.dleft_fired_hold,
+        );
+        cv.reload = reload;
+        cv.use_action = use_act;
+
+        let (ch_wep, ch_gren) = eval_tap_hold(
+            self.bindings[Action::ChangeWeapon as usize].primary,
+            &mut self.hold_dright,
+            &mut self.dright_fired_hold,
+        );
+        cv.change_weapon = ch_wep;
+        cv.change_grenade = ch_gren;
+
+        let (zoom, flash) = eval_tap_hold(
+            self.bindings[Action::ScopeZoom as usize].primary,
+            &mut self.hold_select,
+            &mut self.select_fired_hold,
+        );
+        cv.scope_zoom = zoom;
+        cv.flashlight = flash;
+
+        // Start: Pause & Cutscene Skip
+        let b_pause = self.bindings[Action::Pause as usize].primary;
+        if (pressed & b_pause) != 0 {
+            cv.pause = true;
+            cv.skip_cutscene = true;
+        }
+
+        self.prev_buttons = cur;
+        cv
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neutral() -> InputTick {
+        InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }
+    }
+
+    #[test]
+    fn all_18_actions_map_from_default_preset() {
+        let mut t = BindingTable::stick_aims_preset();
+
+        // 1-4: Move forward/back/left/right
+        assert!(t.update(InputTick { buttons: btn::TRIANGLE, ..neutral() }).move_forward > 0.5);
+        assert!(t.update(InputTick { buttons: btn::CROSS, ..neutral() }).move_forward < -0.5);
+        assert!(t.update(InputTick { buttons: btn::SQUARE, ..neutral() }).move_right < -0.5);
+        assert!(t.update(InputTick { buttons: btn::CIRCLE, ..neutral() }).move_right > 0.5);
+
+        // 5: Analog stick look
+        let lk = t.update(InputTick { buttons: 0, lx: 255, ly: 0, _pad: [0, 0] });
+        assert!(lk.look_yaw < -0.5 && lk.look_pitch > 0.5);
+
+        // 6: R alone fires on the exact same tick
+        assert!(t.update(InputTick { buttons: btn::R, ..neutral() }).fire);
+
+        // 7: L tapped alone (< 9 ticks) throws grenade on release
+        t.update(InputTick { buttons: btn::L, ..neutral() });
+        t.update(InputTick { buttons: btn::L, ..neutral() });
+        let rel = t.update(neutral());
+        assert!(rel.throw_grenade && !rel.melee);
+
+        // 8: L held then R -> Melee and NO grenade on release
+        t.update(InputTick { buttons: btn::L, ..neutral() });
+        let mel = t.update(InputTick { buttons: btn::L | btn::R, ..neutral() });
+        assert!(mel.melee && !mel.fire);
+        let after_mel = t.update(neutral());
+        assert!(!after_mel.throw_grenade);
+
+        // 9-10: Jump & Crouch
+        assert!(t.update(InputTick { buttons: btn::UP, ..neutral() }).jump);
+        assert!(t.update(InputTick { buttons: btn::DOWN, ..neutral() }).crouch);
+
+        // 11-12: D-pad Left tap = Reload, hold (>= 9 ticks) = Use
+        t.update(InputTick { buttons: btn::LEFT, ..neutral() });
+        assert!(t.update(neutral()).reload);
+        let mut saw_use = false;
+        for _ in 0..HOLD_TICKS {
+            if t.update(InputTick { buttons: btn::LEFT, ..neutral() }).use_action {
+                saw_use = true;
+            }
+        }
+        assert!(saw_use);
+        assert!(!t.update(neutral()).reload);
+
+        // 13-14: D-pad Right tap = ChangeWeapon, hold = ChangeGrenade
+        t.update(InputTick { buttons: btn::RIGHT, ..neutral() });
+        assert!(t.update(neutral()).change_weapon);
+        let mut saw_chg_gren = false;
+        for _ in 0..HOLD_TICKS {
+            if t.update(InputTick { buttons: btn::RIGHT, ..neutral() }).change_grenade {
+                saw_chg_gren = true;
+            }
+        }
+        assert!(saw_chg_gren);
+        assert!(!t.update(neutral()).change_weapon);
+
+        // 15-16: Select tap = ScopeZoom, hold = Flashlight
+        t.update(InputTick { buttons: btn::SELECT, ..neutral() });
+        assert!(t.update(neutral()).scope_zoom);
+        let mut saw_flash = false;
+        for _ in 0..HOLD_TICKS {
+            if t.update(InputTick { buttons: btn::SELECT, ..neutral() }).flashlight {
+                saw_flash = true;
+            }
+        }
+        assert!(saw_flash);
+        assert!(!t.update(neutral()).scope_zoom);
+
+        // 17-18: Start = Pause + SkipCutscene
+        let st = t.update(InputTick { buttons: btn::START, ..neutral() });
+        assert!(st.pause && st.skip_cutscene);
+    }
+
+    #[test]
+    fn remap_swaps_protects_start_and_rejects_system_buttons() {
+        let mut t = BindingTable::stick_aims_preset();
+
+        // System button rejected
+        assert_eq!(
+            t.remap(Action::Jump, Binding { primary: btn::HOME, secondary: 0, trigger: TriggerKind::Press }),
+            Err(RemapError::SystemButtonForbidden)
+        );
+        // Moving Pause off Start rejected
+        assert_eq!(
+            t.remap(Action::Pause, Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::Press }),
+            Err(RemapError::StartProtected)
+        );
+        // Binding Jump onto Start rejected
+        assert_eq!(
+            t.remap(Action::Jump, Binding { primary: btn::START, secondary: 0, trigger: TriggerKind::Press }),
+            Err(RemapError::StartProtected)
+        );
+        // Remapping Jump onto Crouch's button swaps them cleanly
+        let crouch_b = t.bindings[Action::Crouch as usize];
+        let old_jump = t.bindings[Action::Jump as usize];
+        let swapped = t.remap(Action::Jump, crouch_b).expect("swap succeeds");
+        assert_eq!(swapped, Some(Action::Crouch));
+        assert_eq!(t.bindings[Action::Jump as usize], crouch_b);
+        assert_eq!(t.bindings[Action::Crouch as usize], old_jump);
+    }
+}

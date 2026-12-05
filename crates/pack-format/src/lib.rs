@@ -110,7 +110,7 @@ pub struct PackCluster {
 
 /// Per-mission / per-section view distance & fog config (Step 1.7, PLAN.md "View distance").
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct ViewConfig {
     pub fog_start: f32,
     pub far_plane: f32,
@@ -427,4 +427,116 @@ pub fn far_tile_far_vertices<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<
         return None;
     }
     bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+impl ViewConfig {
+    /// The Pillar of Autumn (`a10`): interior ship corridors (Step 2.1, PLAN.md "View distance").
+    pub const PILLAR_OF_AUTUMN: Self = Self {
+        fog_start: 24.0,
+        far_plane: 40.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFF18_1412,
+        distant_terrain: 0,
+    };
+
+    /// Halo (`a30`): open ring valley hills (PLAN.md "View distance").
+    pub const HALO_OUTDOOR: Self = Self {
+        fog_start: 70.0,
+        far_plane: 140.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFFE0_BA88,
+        distant_terrain: 1,
+    };
+}
+
+/// Recorded PSP pad state for one 30 Hz tick (Step 2.1 input file record, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct InputTick {
+    pub buttons: u32,
+    pub lx: u8,
+    pub ly: u8,
+    pub _pad: [u8; 2],
+}
+
+pub const COLLISION_GRID_DIM: usize = 16;
+pub const COLLISION_GRID_CELLS: usize = COLLISION_GRID_DIM * COLLISION_GRID_DIM;
+
+/// One spatial grid cell pointing into the sorted `PackCollisionTri` array (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackCollisionCell {
+    pub start: u32,
+    pub count: u32,
+}
+
+/// Header at `PackHeader::collision_offset` holding mission spawn, ViewConfig, and 16x16 spatial grid (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackCollisionHeader {
+    pub tri_count: u32,
+    pub spawn_pos: [f32; 3],
+    pub spawn_facing: f32,
+    pub view_config: ViewConfig,
+    pub grid_min: [f32; 2],
+    pub grid_inv_cell: [f32; 2],
+    pub grid_dim: u32,
+}
+
+/// One precomputed collision triangle (64 bytes, 16-byte aligned for fast `no_std` ray & sphere tests).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackCollisionTri {
+    pub v0: [f32; 3],
+    pub _p0: f32,
+    pub v1: [f32; 3],
+    pub _p1: f32,
+    pub v2: [f32; 3],
+    pub _p2: f32,
+    pub normal: [f32; 3],
+    pub d: f32, // plane equation: dot(normal, p) + d = 0
+}
+
+pub fn pack_collision<'a>(
+    bytes: &'a [u8],
+    hdr: &PackHeader,
+) -> Option<(&'a PackCollisionHeader, &'a [PackCollisionCell], &'a [PackCollisionTri])> {
+    if hdr.collision_offset == 0 {
+        return None;
+    }
+    let off = hdr.collision_offset as usize;
+    let chdr_sz = core::mem::size_of::<PackCollisionHeader>();
+    if off + chdr_sz > bytes.len() {
+        return None;
+    }
+    let chdr: &PackCollisionHeader = bytemuck::try_from_bytes(&bytes[off..off + chdr_sz]).ok()?;
+    let cell_count = (chdr.grid_dim as usize).checked_mul(chdr.grid_dim as usize)?;
+    let cells_start = off + chdr_sz;
+    let cells_bytes = cell_count.checked_mul(core::mem::size_of::<PackCollisionCell>())?;
+    let tris_start = cells_start.checked_add(cells_bytes)?;
+    let tris_bytes = (chdr.tri_count as usize).checked_mul(core::mem::size_of::<PackCollisionTri>())?;
+    if tris_start.checked_add(tris_bytes)? > bytes.len() {
+        return None;
+    }
+    let cells = bytemuck::try_cast_slice(&bytes[cells_start..tris_start]).ok()?;
+    let tris = bytemuck::try_cast_slice(&bytes[tris_start..tris_start + tris_bytes]).ok()?;
+    Some((chdr, cells, tris))
+}
+
+#[cfg(test)]
+mod phase2_format_tests {
+    use super::*;
+
+    #[test]
+    fn input_tick_and_collision_sizes_are_aligned() {
+        assert_eq!(core::mem::size_of::<InputTick>(), 8);
+        assert_eq!(core::mem::size_of::<PackCollisionHeader>(), 64);
+        assert_eq!(core::mem::size_of::<PackCollisionTri>(), 64);
+
+        let t = InputTick { buttons: 0x1020, lx: 200, ly: 64, _pad: [0, 0] };
+        let back: &InputTick = bytemuck::from_bytes(bytemuck::bytes_of(&t));
+        assert_eq!(*back, t);
+    }
 }

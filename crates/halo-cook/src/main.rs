@@ -1,4 +1,5 @@
 use halo_cook::{cook_bsp, CookOptions};
+use pack_format::ViewConfig;
 use halo_tags::HaloMap;
 use std::{env, fs, path::Path, process};
 
@@ -49,6 +50,17 @@ fn main() {
         map.tags.len()
     );
     println!("Tag-list SHA-256: {}", map.tag_list_sha256());
+    if let Some((pos, facing)) = map.player_start() {
+        opts.spawn_pos = pos;
+        opts.spawn_facing = facing;
+        println!("Player start: ({:.2}, {:.2}, {:.2}) facing={:.3} rad", pos[0], pos[1], pos[2], facing);
+    }
+    opts.view_config = match map.header.name.as_str() {
+        "a10" => ViewConfig::PILLAR_OF_AUTUMN,
+        "a30" => ViewConfig::HALO_OUTDOOR,
+        "b30" => ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR,
+        _ => ViewConfig::PILLAR_OF_AUTUMN,
+    };
 
     let bsps = map.extract_bsps().unwrap_or_else(|e| {
         eprintln!("Failed to extract BSPs: {}", e);
@@ -94,7 +106,7 @@ fn main() {
             fs::write(&out_path, &pack).unwrap();
             let mb = stats.pack_bytes as f64 / (1024.0 * 1024.0);
             println!(
-                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} far_tiles={} ({} KB) | tris={} -> {} (+{:.2}%) | textures={} ({} KB VRAM, mean_err={:.2}/255)",
+                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} far_tiles={} ({} KB) | tris={} -> {} (+{:.2}%) | col_tris={} | textures={} ({} KB VRAM, mean_err={:.2}/255)",
                 stats.bsp_name,
                 out_path.display(),
                 mb,
@@ -104,6 +116,7 @@ fn main() {
                 stats.input_triangles,
                 stats.output_triangles,
                 stats.added_triangle_pct,
+                stats.collision_tris,
                 stats.texture_count,
                 stats.texture_vram_bytes / 1024,
                 stats.mean_palette_err,

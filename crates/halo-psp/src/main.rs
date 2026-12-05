@@ -1,11 +1,13 @@
-//! halo-psp: Phase 0 (816 KB VRAM, 40 MB MEMSIZE=1 boot map, 30 fps pacing, GE timing, profiler overlay/CSV)
-//! + Phase 1 (HPAK loader, PVS + 6-plane frustum culling, ViewConfig + hardware fog,
-//!            Xbox lightmap vertex colors, 1.2 MB VRAM swizzled CLUT8 texture cache,
-//!            sky dome, 4 surface presets, and deterministic 1,000-frame camera path).
+//! halo-psp: Phase 0 (816 KB VRAM, 40 MB MEMSIZE=1, 30 fps pacing, GE timing, profiler overlay/CSV)
+//! + Phase 1 (HPAK loader, PVS + 6-plane frustum culling, ViewConfig + fog, Xbox lightmap vertex colors,
+//!            1.2 MB VRAM swizzled CLUT8 cache, 32 m far terrain + 512 px sheet, sky dome, 4 surface presets)
+//! + Phase 2 (30 Hz `halo-sim` world, BSP collision, data-driven 18-action controls, first-person camera,
+//!            first-person weapon viewmodel, firing/grenades/aim-assist, and minimal GE sprite HUD).
 #![no_std]
 #![no_main]
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
+mod hud;
 mod memory;
 #[cfg(feature = "profiler")]
 mod overlay;
@@ -14,18 +16,19 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample};
+use halo_sim::{collision::CollisionWorld, sim_sin_cos, WeaponKind, World};
 use memory::BootMemory;
 use pack_format::{
     batch_vertices, cluster_batches, cluster_vertices, cluster_visible, far_tile_far_vertices,
-    far_tile_near_batches, pack_clusters, pack_far_tiles, pack_textures, parse_header,
-    CameraKeyframe, PackCluster, SurfacePreset, ViewConfig,
+    far_tile_near_batches, pack_clusters, pack_collision, pack_far_tiles, pack_textures,
+    parse_header, InputTick, PackCluster, SurfacePreset, ViewConfig,
 };
 use psp::sys::{
-    self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, ClutPixelFormat, CtrlButtons, CtrlMode,
-    DepthFunc, DisplayPixelFormat, FrontFaceDirection, GuCallbackId, GuContextType, GuPrimitive,
-    GuState, GuSyncBehavior, GuSyncMode, GuTexWrapMode, IoOpenFlags, MatrixMode, MipmapLevel,
-    SceCtrlData, ScePspFVector3, ShadingModel, TextureColorComponent, TextureEffect,
-    TextureFilter, TexturePixelFormat, VertexType,
+    self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, ClutPixelFormat, CtrlMode, DepthFunc,
+    DisplayPixelFormat, FrontFaceDirection, GuCallbackId, GuContextType, GuPrimitive, GuState,
+    GuSyncBehavior, GuSyncMode, GuTexWrapMode, IoOpenFlags, MatrixMode, MipmapLevel, SceCtrlData,
+    ScePspFVector3, ShadingModel, TextureColorComponent, TextureEffect, TextureFilter,
+    TexturePixelFormat, VertexType,
 };
 use psp::vram_alloc::get_vram_allocator;
 use psp_math::{Mat4, Vec3, Vec4};
@@ -35,9 +38,10 @@ psp::module!("halo_psp", 1, 0);
 const SCREEN_WIDTH: u32 = 480;
 const SCREEN_HEIGHT: u32 = 272;
 const BUF_WIDTH: u32 = 512;
-const VBLANKS_PER_FRAME: u32 = 2; // 60 Hz / 2 = 30 fps
+const VBLANKS_PER_FRAME: u32 = 2;
 const MAX_CACHED_TEXTURES: usize = 128;
-const VRAM_CACHE_BUDGET_BYTES: usize = 1200 * 1024; // 1.2 MB VRAM texture cache (PLAN.md)
+const VRAM_CACHE_BUDGET_BYTES: usize = 1200 * 1024;
+const METERS_PER_WU: f32 = 3.048;
 
 static GE_FINISH_US: AtomicU32 = AtomicU32::new(0);
 
@@ -55,19 +59,58 @@ struct ColorVert {
     z: f32,
 }
 
-static TEST_TRI: [ColorVert; 3] = [
-    ColorVert { color: 0xFF00_00FF, x:  0.0, y:  0.7, z: -2.0 },
-    ColorVert { color: 0xFF00_FF00, x:  0.7, y: -0.7, z: -2.0 },
-    ColorVert { color: 0xFFFF_0000, x: -0.7, y: -0.7, z: -2.0 },
+/// Step 2.7: First-person weapon box mesh (12 tris = 36 verts, camera-space right-hand mount).
+/// Replaced with cooked Xbox `weapons\assault rifle\fp\fp` mesh + 128px CLUT8 texture in Step 2.7b.
+static FP_WEAPON_VERTS: [ColorVert; 36] = [
+    // Front face (muzzle)
+    ColorVert { color: 0xFF30_3438, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF30_3438, x:  0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF50_5860, x:  0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFF30_3438, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF50_5860, x:  0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFF50_5860, x: -0.05, y:  0.05, z: -0.55 },
+    // Top cowling (MA5B dark steel + cyan ammo display accent)
+    ColorVert { color: 0xFF70_7880, x: -0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFF70_7880, x:  0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFFE0_C050, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF70_7880, x: -0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFFE0_C050, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFFE0_C050, x: -0.06, y:  0.08, z: -0.05 },
+    // Left side (facing camera center)
+    ColorVert { color: 0xFF58_6068, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF68_7078, x: -0.05, y:  0.05, z: -0.55 },
+    ColorVert { color: 0xFF48_5058, x: -0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF58_6068, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF48_5058, x: -0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF38_3E44, x: -0.06, y: -0.08, z: -0.05 },
+    // Right side
+    ColorVert { color: 0xFF40_464C, x:  0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF30_353A, x:  0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF48_5058, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF40_464C, x:  0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF48_5058, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF58_6068, x:  0.05, y:  0.05, z: -0.55 },
+    // Bottom
+    ColorVert { color: 0xFF28_2C30, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF28_2C30, x: -0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF28_2C30, x:  0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF28_2C30, x: -0.05, y: -0.06, z: -0.55 },
+    ColorVert { color: 0xFF28_2C30, x:  0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF28_2C30, x:  0.05, y: -0.06, z: -0.55 },
+    // Back cap
+    ColorVert { color: 0xFF38_4048, x: -0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF50_5860, x: -0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF50_5860, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF38_4048, x: -0.06, y: -0.08, z: -0.05 },
+    ColorVert { color: 0xFF50_5860, x:  0.06, y:  0.08, z: -0.05 },
+    ColorVert { color: 0xFF38_4048, x:  0.06, y: -0.08, z: -0.05 },
 ];
 
-/// Step 1.12: simple Z-up hemisphere sky dome (12 segments x 2 rings = 36 triangles, 108 verts).
 const SKY_SEGS: usize = 12;
-const SKY_VERTS_COUNT: usize = SKY_SEGS * 9; // lower ring (6 verts/seg) + upper cap (3 verts/seg)
+const SKY_VERTS_COUNT: usize = SKY_SEGS * 9;
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
 fn init_sky_dome(horizon_abgr: u32) {
-    // Deep afternoon zenith blue, mid sky blue, warm horizon matching hardware fog
     let mid_abgr: u32 = 0xFFD0_9450;
     let zenith_abgr: u32 = 0xFFB8_6828;
     let r = 40.0f32;
@@ -80,24 +123,20 @@ fn init_sky_dome(horizon_abgr: u32) {
     for s in 0..SKY_SEGS {
         let a0 = (s as f32) * (core::f32::consts::TAU / SKY_SEGS as f32);
         let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SKY_SEGS as f32);
-        let (s0, c0) = sin_cos(a0);
-        let (s1, c1) = sin_cos(a1);
-
+        let (s0, c0) = sim_sin_cos(a0);
+        let (s1, c1) = sim_sin_cos(a1);
         let b0 = ColorVert { color: horizon_abgr, x: c0 * r, y: s0 * r, z: z_bot };
         let b1 = ColorVert { color: horizon_abgr, x: c1 * r, y: s1 * r, z: z_bot };
         let m0 = ColorVert { color: mid_abgr, x: c0 * r_mid, y: s0 * r_mid, z: z_mid };
         let m1 = ColorVert { color: mid_abgr, x: c1 * r_mid, y: s1 * r_mid, z: z_mid };
         let top = ColorVert { color: zenith_abgr, x: 0.0, y: 0.0, z: z_top };
-
         unsafe {
-            // Two triangles for lower band (inward-facing)
             SKY_DOME[idx] = b0;
             SKY_DOME[idx + 1] = m0;
             SKY_DOME[idx + 2] = b1;
             SKY_DOME[idx + 3] = b1;
             SKY_DOME[idx + 4] = m0;
             SKY_DOME[idx + 5] = m1;
-            // Top cap triangle
             SKY_DOME[idx + 6] = m0;
             SKY_DOME[idx + 7] = top;
             SKY_DOME[idx + 8] = m1;
@@ -112,30 +151,8 @@ fn init_sky_dome(horizon_abgr: u32) {
     }
 }
 
-fn sin_cos(mut x: f32) -> (f32, f32) {
-    const PI: f32 = core::f32::consts::PI;
-    const TWO_PI: f32 = core::f32::consts::TAU;
-    while x > PI {
-        x -= TWO_PI;
-    }
-    while x < -PI {
-        x += TWO_PI;
-    }
-    let b = 4.0 / PI;
-    let c = -4.0 / (PI * PI);
-    let y = b * x + c * x * x.abs();
-    let s = 0.225 * (y * y.abs() - y) + y;
-    let mut cx = x + core::f32::consts::FRAC_PI_2;
-    if cx > PI {
-        cx -= TWO_PI;
-    }
-    let yc = b * cx + c * cx * cx.abs();
-    let co = 0.225 * (yc * yc.abs() - yc) + yc;
-    (s, co)
-}
-
-fn try_load_file(candidates: &[&[u8]], dst: &mut [u8]) -> Option<usize> {
-    for path in candidates {
+fn try_load_file(candidates: &[&[u8]], dst: &mut [u8]) -> Option<(usize, usize)> {
+    for (ci, path) in candidates.iter().enumerate() {
         unsafe {
             let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
             if fd.0 < 0 {
@@ -145,7 +162,7 @@ fn try_load_file(candidates: &[&[u8]], dst: &mut [u8]) -> Option<usize> {
             sys::sceIoClose(fd);
             if n > 0 {
                 sys::sceKernelDcacheWritebackRange(dst.as_ptr() as *const c_void, n as u32);
-                return Some(n as usize);
+                return Some((n as usize, ci));
             }
         }
     }
@@ -206,7 +223,8 @@ impl Frustum {
 }
 
 fn find_camera_cluster(clusters: &[PackCluster], cam: [f32; 3]) -> Option<u32> {
-    let mut best: Option<(u32, f32)> = None;
+    let mut best_inside: Option<(u32, f32)> = None;
+    let mut best_near: Option<(u32, f32)> = None;
     for (i, c) in clusters.iter().enumerate() {
         if cam[0] >= c.aabb_min[0]
             && cam[0] <= c.aabb_max[0]
@@ -215,20 +233,24 @@ fn find_camera_cluster(clusters: &[PackCluster], cam: [f32; 3]) -> Option<u32> {
             && cam[2] >= c.aabb_min[2]
             && cam[2] <= c.aabb_max[2]
         {
-            return Some(i as u32);
+            let vol = (c.aabb_max[0] - c.aabb_min[0])
+                * (c.aabb_max[1] - c.aabb_min[1])
+                * (c.aabb_max[2] - c.aabb_min[2]);
+            if best_inside.map_or(true, |(_, bv)| vol < bv) {
+                best_inside = Some((i as u32, vol));
+            }
         }
         let dx = cam[0] - c.center[0];
         let dy = cam[1] - c.center[1];
         let dz = cam[2] - c.center[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        if best.map_or(true, |(_, bd)| d2 < bd) {
-            best = Some((i as u32, d2));
+        if best_near.map_or(true, |(_, bd)| d2 < bd) {
+            best_near = Some((i as u32, d2));
         }
     }
-    best.map(|(i, _)| i)
+    best_inside.or(best_near).map(|(i, _)| i)
 }
 
-/// Apply one of the 4 GE surface presets (Step 1.13).
 unsafe fn apply_surface_preset(preset: SurfacePreset) {
     match preset {
         SurfacePreset::Opaque => {
@@ -289,7 +311,12 @@ unsafe fn psp_main_inner() {
         (vs.x - vv.x).abs() < 1e-5 && (vs.y - vv.y).abs() < 1e-5 && (vs.z - vv.z).abs() < 1e-5
     };
 
-    let _ = boot_mem.mission_arena.alloc(64 * 1024);
+    // Allocate halo-sim World inside the 19 MB mission arena (Step 2.2: zero heap alloc, < 4 MB pool budget!)
+    let world_size_bytes = core::mem::size_of::<World>();
+    let world_ptr = boot_mem
+        .mission_arena
+        .alloc(world_size_bytes)
+        .expect("mission arena fits World") as *mut World;
 
     #[cfg(feature = "profiler")]
     let mut profiler = {
@@ -302,47 +329,73 @@ unsafe fn psp_main_inner() {
         overlay::Profiler::init(ptr)
     };
 
-    // Load b30a HPAK straight into Section Slot A
-    let pack_len = try_load_file(
+    // Active 2-level scope: try Pillar of Autumn (`a10`) first, then Halo (`a30`), then `b30`.
+    let pack_loaded = try_load_file(
         &[
+            b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+            b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
             b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
             b"bsp0.hpak\0",
-            b"packs/b30/bsp0.hpak\0",
         ],
         boot_mem.section_slot_a.as_mut_slice(),
     )
-    .filter(|&n| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some());
-    let mut show_pack = pack_len.is_some();
+    .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some());
 
-    // Load optional deterministic camera path (Step 1.4) into mission arena (up to 1000 keyframes = 20 KB)
-    let mut cam_path_ptr: *const CameraKeyframe = ptr::null();
-    let mut cam_path_len: usize = 0;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1000 * core::mem::size_of::<CameraKeyframe>()) {
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, 1000 * core::mem::size_of::<CameraKeyframe>());
-        if let Some(n) = try_load_file(
-            &[b"ms0:/PSP/GAME/HALO/cartographer.cam\0", b"cartographer.cam\0"],
-            slice,
-        ) {
-            cam_path_len = n / core::mem::size_of::<CameraKeyframe>();
-            cam_path_ptr = buf_ptr as *const CameraKeyframe;
+    let (pack_len, map_tag) = match pack_loaded {
+        Some((n, 0)) => (Some(n), "A10"),
+        Some((n, 1)) => (Some(n), "A30"),
+        Some((n, _)) => (Some(n), "B30"),
+        None => (None, "NONE"),
+    };
+
+    // Extract spawn point & ViewConfig directly from the loaded pack's collision header
+    let mut spawn_pos = [0.0f32, 0.0f32, 1.0f32];
+    let mut spawn_facing = 0.0f32;
+    let mut base_view_cfg = ViewConfig::PILLAR_OF_AUTUMN;
+    let mut col_tri_count = 0usize;
+    if let Some(plen) = pack_len {
+        let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+        if let Some(hdr) = parse_header(bytes) {
+            if let Some((chdr, _cells, ctris)) = pack_collision(bytes, hdr) {
+                spawn_pos = chdr.spawn_pos;
+                spawn_facing = chdr.spawn_facing;
+                base_view_cfg = chdr.view_config;
+                col_tri_count = ctris.len();
+            }
         }
     }
-    let mut play_cam_path = cam_path_len > 0;
+
+    // Initialize World in mission arena (no stack blowup!)
+    world_ptr.write(World::new(spawn_pos, spawn_facing));
+    let world: &mut World = &mut *world_ptr;
+
+    // Optional Step 2.1 deterministic input file (`a10_route.inp`, up to 1000 ticks = 8 KB)
+    let mut input_file_ptr: *const InputTick = ptr::null();
+    let mut input_file_len: usize = 0;
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1000 * core::mem::size_of::<InputTick>()) {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, 1000 * core::mem::size_of::<InputTick>());
+        if let Some((n, _)) = try_load_file(
+            &[b"ms0:/PSP/GAME/HALO/a10_route.inp\0", b"a10_route.inp\0"],
+            slice,
+        ) {
+            input_file_len = n / core::mem::size_of::<InputTick>();
+            input_file_ptr = buf_ptr as *const InputTick;
+        }
+    }
 
     sys::sceCtrlSetSamplingCycle(0);
     sys::sceCtrlSetSamplingMode(CtrlMode::Analog);
 
-    // VRAM allocation: 816 KB frame/depth buffers + up to 1.2 MB texture cache (Steps 0.3 & 1.10)
+    // VRAM allocation: 816 KB frame/depth + up to 1.2 MB texture cache
     let vram = get_vram_allocator().unwrap();
     let fbp0 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let fbp1 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let zbp = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm4444);
     let vram_kb = (fbp0.len() + fbp1.len() + zbp.len()) / 1024;
 
-    // Upload cooked swizzled CLUT8 textures into the 1.2 MB VRAM texture cache (Step 1.10)
     let mut tex_pixel_ptrs: [*const c_void; MAX_CACHED_TEXTURES] = [ptr::null(); MAX_CACHED_TEXTURES];
     let mut tex_vram_used_bytes: usize = 0;
-    let mut tex_cached_count: usize = 0;
+    let mut _tex_cached_count: usize = 0;
     if let Some(plen) = pack_len {
         let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
         if let Some(hdr) = parse_header(bytes) {
@@ -363,9 +416,8 @@ unsafe fn psp_main_inner() {
                         ptr::copy_nonoverlapping(bytes.as_ptr().add(p_start), dst, p_len);
                         tex_pixel_ptrs[ti] = dst as *const c_void;
                         tex_vram_used_bytes += p_len;
-                        tex_cached_count += 1;
+                        _tex_cached_count += 1;
                     } else {
-                        // Overflow cleanly to main RAM (SM64-PSP / PLAN.md design)
                         tex_pixel_ptrs[ti] = bytes.as_ptr().add(p_start) as *const c_void;
                     }
                 }
@@ -373,7 +425,7 @@ unsafe fn psp_main_inner() {
         }
     }
 
-    init_sky_dome(ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR.sky_color_abgr);
+    init_sky_dome(base_view_cfg.sky_color_abgr);
 
     let dl_ptr0 = boot_mem.display_block.ptr as *mut c_void;
     let dl_ptr1 = boot_mem.display_block.ptr.add(1024 * 1024) as *mut c_void;
@@ -381,17 +433,8 @@ unsafe fn psp_main_inner() {
 
     sys::sceGuInit();
     sys::sceGuStart(GuContextType::Direct, dlists[0]);
-    sys::sceGuDrawBuffer(
-        DisplayPixelFormat::Psm5650,
-        fbp0.as_mut_ptr_from_zero() as *mut c_void,
-        BUF_WIDTH as i32,
-    );
-    sys::sceGuDispBuffer(
-        SCREEN_WIDTH as i32,
-        SCREEN_HEIGHT as i32,
-        fbp1.as_mut_ptr_from_zero() as *mut c_void,
-        BUF_WIDTH as i32,
-    );
+    sys::sceGuDrawBuffer(DisplayPixelFormat::Psm5650, fbp0.as_mut_ptr_from_zero() as *mut c_void, BUF_WIDTH as i32);
+    sys::sceGuDispBuffer(SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, fbp1.as_mut_ptr_from_zero() as *mut c_void, BUF_WIDTH as i32);
     sys::sceGuDepthBuffer(zbp.as_mut_ptr_from_zero() as *mut c_void, BUF_WIDTH as i32);
     sys::sceGuOffset(2048 - (SCREEN_WIDTH / 2), 2048 - (SCREEN_HEIGHT / 2));
     sys::sceGuViewport(2048, 2048, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
@@ -413,117 +456,88 @@ unsafe fn psp_main_inner() {
     sys::sceDisplayWaitVblankStart();
     sys::sceGuDisplay(true);
 
-    let mut cam_pos = [14.0f32, -26.0f32, 12.0f32];
-    let mut cam_yaw = 2.2f32;
-    let mut cam_pitch = -0.25f32;
-    let mut fog_enabled = true;
-    let mut prev_buttons = CtrlButtons::empty();
-
-    // Step 1.8 hysteresis state per outdoor terrain tile (true = currently using far mesh)
     let mut tile_is_far = [false; 256];
     let mut frame_idx: u32 = 0;
-    let mut missed_frames: u32 = 0;
+    let mut _missed_frames: u32 = 0;
+    let mut hud_mismatches: u32 = 0;
     let mut last_vcount = sys::sceDisplayGetVcount();
     let mut next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
-    let mut last_ge_ms: f32 = 0.0;
+    let mut last_ge_ms: f32;
 
     loop {
+        // --- 1. 30 Hz Simulation Tick (Steps 2.1 - 2.9), timed by cpu_sim_ms ---
         let t_sim_start = sys::sceKernelGetSystemTimeLow();
 
-        let mut pad = SceCtrlData::default();
-        sys::sceCtrlReadBufferPositive(&mut pad, 1);
-        let pressed = pad.buttons & !prev_buttons;
-        prev_buttons = pad.buttons;
-
-        if pressed.contains(CtrlButtons::DOWN) && pack_len.is_some() {
-            show_pack = !show_pack;
-        }
-        if pressed.contains(CtrlButtons::RIGHT) {
-            fog_enabled = !fog_enabled;
-        }
-        if pressed.contains(CtrlButtons::LEFT) && cam_path_len > 0 {
-            play_cam_path = !play_cam_path;
-        }
-        if pad.buttons.contains(CtrlButtons::SELECT) {
-            let stall_start = sys::sceKernelGetSystemTimeLow();
-            while elapsed_us(stall_start, sys::sceKernelGetSystemTimeLow()) < 40_000 {}
-        }
-
-        if play_cam_path && !cam_path_ptr.is_null() && cam_path_len > 0 {
-            let kf = *cam_path_ptr.add((frame_idx as usize) % cam_path_len);
-            cam_pos = kf.pos;
-            cam_yaw = kf.yaw;
-            cam_pitch = kf.pitch;
+        let pad_tick = if !input_file_ptr.is_null() && (frame_idx as usize) < input_file_len {
+            *input_file_ptr.add(frame_idx as usize)
         } else {
-            let sx = (pad.lx as f32 - 128.0) / 128.0;
-            let sy = (pad.ly as f32 - 128.0) / 128.0;
-            if sx.abs() > 0.18 {
-                cam_yaw -= sx * 0.055;
+            let mut pad = SceCtrlData::default();
+            sys::sceCtrlReadBufferPositive(&mut pad, 1);
+            InputTick {
+                buttons: pad.buttons.bits(),
+                lx: pad.lx,
+                ly: pad.ly,
+                _pad: [0, 0],
             }
-            if sy.abs() > 0.18 {
-                cam_pitch = (cam_pitch - sy * 0.045).clamp(-1.35, 1.35);
-            }
-        }
+        };
 
-        let (syaw, cyaw) = sin_cos(cam_yaw);
-        let (spitch, cpitch) = sin_cos(cam_pitch);
-        let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
-        let right = [syaw, -cyaw, 0.0];
+        let col_world = if let Some(plen) = pack_len {
+            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+            parse_header(bytes)
+                .and_then(|h| pack_collision(bytes, h))
+                .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
+                .unwrap_or(CollisionWorld::EMPTY)
+        } else {
+            CollisionWorld::EMPTY
+        };
 
-        if !play_cam_path {
-            let speed = if pad.buttons.contains(CtrlButtons::UP) { 2.2 } else { 0.7 };
-            if pad.buttons.contains(CtrlButtons::TRIANGLE) {
-                for k in 0..3 { cam_pos[k] += fwd[k] * speed; }
-            }
-            if pad.buttons.contains(CtrlButtons::CROSS) {
-                for k in 0..3 { cam_pos[k] -= fwd[k] * speed; }
-            }
-            if pad.buttons.contains(CtrlButtons::CIRCLE) {
-                for k in 0..3 { cam_pos[k] += right[k] * speed; }
-            }
-            if pad.buttons.contains(CtrlButtons::SQUARE) {
-                for k in 0..3 { cam_pos[k] -= right[k] * speed; }
-            }
-            if pad.buttons.contains(CtrlButtons::RTRIGGER) {
-                cam_pos[2] += speed * 0.8;
-            }
-            if pad.buttons.contains(CtrlButtons::LTRIGGER) {
-                cam_pos[2] -= speed * 0.8;
-            }
-        }
+        world.tick_pad(pad_tick, col_world);
 
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
         let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_start, t_sim_end));
 
+        // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
         let t_list_start = sys::sceKernelGetSystemTimeLow();
         let dl = dlists[(frame_idx & 1) as usize];
         sys::sceGuStart(GuContextType::Direct, dl);
 
-        let view_cfg = ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR;
-        let sky_abgr: u32 = if show_pack { view_cfg.sky_color_abgr } else { 0xFF33_2211 };
+        let player = *world.player();
+        let view_cfg = if player.scoped {
+            base_view_cfg.zoomed(1.5)
+        } else {
+            base_view_cfg
+        };
+        let sky_abgr = view_cfg.sky_color_abgr;
         sys::sceGuClearColor(sky_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
-        sys::sceGumMatrixMode(MatrixMode::Projection);
-        sys::sceGumLoadIdentity();
-        const METERS_PER_WU: f32 = 3.048;
         let far_plane = view_cfg.far_plane / METERS_PER_WU;
         let fog_start = view_cfg.fog_start / METERS_PER_WU;
-        sys::sceGumPerspective(65.0, 480.0 / 272.0, 0.1, far_plane);
+        let fov_deg = if player.scoped { 38.0f32 } else { 65.0f32 };
+        let half_tan_y = if player.scoped { 0.3443f32 } else { 0.63707f32 };
 
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumLoadIdentity();
+        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.08, far_plane);
+
+        let cam_pos = player.eye_pos();
+        let (syaw, cyaw) = sim_sin_cos(player.yaw);
+        let (spitch, cpitch) = sim_sin_cos(player.pitch);
+        let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
+        let right = [syaw, -cyaw, 0.0];
         let cam_up = [
             right[1] * fwd[2] - right[2] * fwd[1],
             right[2] * fwd[0] - right[0] * fwd[2],
             right[0] * fwd[1] - right[1] * fwd[0],
         ];
-        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, 0.63707, 480.0 / 272.0, 0.1, far_plane);
+        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, 0.08, far_plane);
 
         let mut triangles_drawn: u32 = 0;
         let mut far_tile_triangles: u32 = 0;
         let mut texture_changes: u32 = 0;
 
-        if show_pack {
+        if let Some(plen) = pack_len {
             sys::sceGumMatrixMode(MatrixMode::View);
             sys::sceGumLoadIdentity();
             let eye = ScePspFVector3 { x: cam_pos[0], y: cam_pos[1], z: cam_pos[2] };
@@ -535,33 +549,33 @@ unsafe fn psp_main_inner() {
             let up = ScePspFVector3 { x: 0.0, y: 0.0, z: 1.0 };
             sys::sceGumLookAt(&eye, &target, &up);
 
-            // Step 1.12: Draw sky dome centered on camera before level section (depth write & fog off)
-            sys::sceGuDisable(GuState::Fog);
-            sys::sceGuDisable(GuState::Texture2D);
-            sys::sceGuDisable(GuState::DepthTest);
-            sys::sceGuDepthMask(1);
-            sys::sceGuDisable(GuState::CullFace);
-            sys::sceGumMatrixMode(MatrixMode::Model);
-            sys::sceGumLoadIdentity();
-            sys::sceGumTranslate(&eye);
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                SKY_VERTS_COUNT as i32,
-                ptr::null_mut(),
-                &raw const SKY_DOME as *const c_void,
-            );
-            triangles_drawn += (SKY_VERTS_COUNT / 3) as u32;
-            sys::sceGuEnable(GuState::DepthTest);
-            sys::sceGuDepthMask(0);
-            sys::sceGuEnable(GuState::CullFace);
-
-            if fog_enabled {
-                sys::sceGuEnable(GuState::Fog);
-                sys::sceGuFog(fog_start, far_plane, sky_abgr);
+            // Outdoor sky dome only on outdoor missions
+            if view_cfg.distant_terrain != 0 {
+                sys::sceGuDisable(GuState::Fog);
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::DepthTest);
+                sys::sceGuDepthMask(1);
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                sys::sceGumTranslate(&eye);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    SKY_VERTS_COUNT as i32,
+                    ptr::null_mut(),
+                    &raw const SKY_DOME as *const c_void,
+                );
+                triangles_drawn += (SKY_VERTS_COUNT / 3) as u32;
+                sys::sceGuEnable(GuState::DepthTest);
+                sys::sceGuDepthMask(0);
+                sys::sceGuEnable(GuState::CullFace);
             }
 
-            let bytes = &boot_mem.section_slot_a.as_slice()[..pack_len.unwrap()];
+            sys::sceGuEnable(GuState::Fog);
+            sys::sceGuFog(fog_start, far_plane, sky_abgr);
+
+            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
             if let Some(hdr) = parse_header(bytes) {
                 let textures = pack_textures(bytes, hdr).unwrap_or(&[]);
                 if let Some(clusters) = pack_clusters(bytes, hdr) {
@@ -572,8 +586,7 @@ unsafe fn psp_main_inner() {
                         &[]
                     };
 
-                    // Collect visible cluster indices once
-                    let mut vis_clusters = [0usize; 128];
+                    let mut vis_clusters = [0usize; 256];
                     let mut vis_count = 0usize;
                     for (ci, cl) in clusters.iter().enumerate() {
                         if cl.vertex_count == 0 {
@@ -595,101 +608,143 @@ unsafe fn psp_main_inner() {
                         }
                     }
 
-                    // Set shared CLUT8 + UV scale (32.0 maps i16/1024 into full [-32, +32] UV repeat!)
                     sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
                     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                     sys::sceGuTexScale(32.0, 32.0);
                     sys::sceGuTexOffset(0.0, 0.0);
                     sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
 
-                    let mut bound_tex: u16 = u16::MAX - 1;
-                    let mut bound_preset: u8 = 255;
+                    // Collect visible batches and sort by (preset, texture_index, cluster) so each
+                    // texture binds AT MOST ONCE per frame per pass (~19 changes instead of ~195!).
+                    #[derive(Clone, Copy)]
+                    struct DrawCmd {
+                        sort_key: u32, // (preset << 24) | (tex_idx << 8) | (cluster_idx & 0xFF)
+                        cluster_idx: u16,
+                        batch_idx: u16,
+                    }
+                    let mut cmds = [DrawCmd { sort_key: 0, cluster_idx: 0, batch_idx: 0 }; 1024];
+                    let mut cmd_count = 0usize;
 
-                    // Step 1.13: Two passes — Pass 0: Opaque + AlphaTest; Pass 1: Additive + AlphaBlend
-                    for pass in 0..2u8 {
-                        for &ci in &vis_clusters[..vis_count] {
-                            let cl = &clusters[ci];
+                    for &ci in &vis_clusters[..vis_count] {
+                        let cl = &clusters[ci];
+                        if cl.batch_count > 0 {
+                            if let Some(batches) = cluster_batches(bytes, cl) {
+                                for (bi, b) in batches.iter().enumerate() {
+                                    if cmd_count < cmds.len() {
+                                        let key = ((b.preset as u32) << 24)
+                                            | (((b.texture_index as u32) & 0xFFFF) << 8)
+                                            | ((ci as u32) & 0xFF);
+                                        cmds[cmd_count] = DrawCmd {
+                                            sort_key: key,
+                                            cluster_idx: ci as u16,
+                                            batch_idx: bi as u16,
+                                        };
+                                        cmd_count += 1;
+                                    }
+                                }
+                            }
+                        } else if let Some(verts) = cluster_vertices(bytes, cl) {
+                            sys::sceGuDisable(GuState::Texture2D);
                             sys::sceGumMatrixMode(MatrixMode::Model);
                             sys::sceGumLoadIdentity();
                             let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
                             let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
                             sys::sceGumTranslate(&trans);
                             sys::sceGumScale(&scl);
-
-                            if cl.batch_count > 0 {
-                                if let Some(batches) = cluster_batches(bytes, cl) {
-                                    for b in batches {
-                                        let is_trans = b.preset >= SurfacePreset::Additive as u8;
-                                        if (pass == 0 && is_trans) || (pass == 1 && !is_trans) {
-                                            continue;
-                                        }
-                                        if b.preset != bound_preset {
-                                            apply_surface_preset(SurfacePreset::from_u8(b.preset));
-                                            bound_preset = b.preset;
-                                        }
-                                        if b.texture_index != bound_tex {
-                                            if (b.texture_index as usize) < textures.len()
-                                                && (b.texture_index as usize) < MAX_CACHED_TEXTURES
-                                                && !tex_pixel_ptrs[b.texture_index as usize].is_null()
-                                            {
-                                                let tx = &textures[b.texture_index as usize];
-                                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
-                                                sys::sceGuEnable(GuState::Texture2D);
-                                                sys::sceGuClutLoad(32, pal_ptr);
-                                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                                sys::sceGuTexImage(
-                                                    MipmapLevel::None,
-                                                    tx.width as i32,
-                                                    tx.height as i32,
-                                                    tx.width as i32,
-                                                    tex_pixel_ptrs[b.texture_index as usize],
-                                                );
-                                                texture_changes += 1;
-                                            } else {
-                                                sys::sceGuDisable(GuState::Texture2D);
-                                            }
-                                            bound_tex = b.texture_index;
-                                        }
-                                        if let Some(verts) = batch_vertices(bytes, b) {
-                                            sys::sceGumDrawArray(
-                                                GuPrimitive::Triangles,
-                                                VertexType::TEXTURE_16BIT
-                                                    | VertexType::COLOR_5650
-                                                    | VertexType::VERTEX_16BIT
-                                                    | VertexType::TRANSFORM_3D,
-                                                verts.len() as i32,
-                                                ptr::null_mut(),
-                                                verts.as_ptr() as *const c_void,
-                                            );
-                                            triangles_drawn += (verts.len() / 3) as u32;
-                                        }
-                                    }
-                                }
-                            } else if pass == 0 {
-                                if let Some(verts) = cluster_vertices(bytes, cl) {
-                                    sys::sceGuDisable(GuState::Texture2D);
-                                    sys::sceGumDrawArray(
-                                        GuPrimitive::Triangles,
-                                        VertexType::TEXTURE_16BIT
-                                            | VertexType::COLOR_5650
-                                            | VertexType::VERTEX_16BIT
-                                            | VertexType::TRANSFORM_3D,
-                                        verts.len() as i32,
-                                        ptr::null_mut(),
-                                        verts.as_ptr() as *const c_void,
-                                    );
-                                    triangles_drawn += (verts.len() / 3) as u32;
-                                }
-                            }
+                            sys::sceGumDrawArray(
+                                GuPrimitive::Triangles,
+                                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                verts.len() as i32,
+                                ptr::null_mut(),
+                                verts.as_ptr() as *const c_void,
+                            );
+                            triangles_drawn += (verts.len() / 3) as u32;
                         }
                     }
-                    // Steps 1.8 & 1.11: Draw 32 m x 32 m outdoor terrain tiles (near batches < 50 m, far meshes >= 50 m)
+
+                    // Fast in-place shell sort (zero heap alloc, O(N log N))
+                    let mut gap = cmd_count / 2;
+                    while gap > 0 {
+                        let mut i = gap;
+                        while i < cmd_count {
+                            let tmp = cmds[i];
+                            let mut j = i;
+                            while j >= gap && cmds[j - gap].sort_key > tmp.sort_key {
+                                cmds[j] = cmds[j - gap];
+                                j -= gap;
+                            }
+                            cmds[j] = tmp;
+                            i += 1;
+                        }
+                        gap /= 2;
+                    }
+
+                    let mut bound_tex: u16 = u16::MAX - 1;
+                    let mut bound_preset: u8 = 255;
+                    let mut bound_cluster: u16 = u16::MAX;
+
+                    for cmd in &cmds[..cmd_count] {
+                        let cl = &clusters[cmd.cluster_idx as usize];
+                        let Some(batches) = cluster_batches(bytes, cl) else { continue };
+                        let b = &batches[cmd.batch_idx as usize];
+
+                        if b.preset != bound_preset {
+                            apply_surface_preset(SurfacePreset::from_u8(b.preset));
+                            bound_preset = b.preset;
+                        }
+                        if b.texture_index != bound_tex {
+                            if (b.texture_index as usize) < textures.len()
+                                && (b.texture_index as usize) < MAX_CACHED_TEXTURES
+                                && !tex_pixel_ptrs[b.texture_index as usize].is_null()
+                            {
+                                let tx = &textures[b.texture_index as usize];
+                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
+                                sys::sceGuEnable(GuState::Texture2D);
+                                sys::sceGuClutLoad(32, pal_ptr);
+                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                sys::sceGuTexImage(
+                                    MipmapLevel::None,
+                                    tx.width as i32,
+                                    tx.height as i32,
+                                    tx.width as i32,
+                                    tex_pixel_ptrs[b.texture_index as usize],
+                                );
+                                texture_changes += 1;
+                            } else {
+                                sys::sceGuDisable(GuState::Texture2D);
+                            }
+                            bound_tex = b.texture_index;
+                        }
+                        if cmd.cluster_idx != bound_cluster {
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadIdentity();
+                            let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
+                            let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
+                            sys::sceGumTranslate(&trans);
+                            sys::sceGumScale(&scl);
+                            bound_cluster = cmd.cluster_idx;
+                        }
+                        if let Some(verts) = batch_vertices(bytes, b) {
+                            sys::sceGumDrawArray(
+                                GuPrimitive::Triangles,
+                                VertexType::TEXTURE_16BIT
+                                    | VertexType::COLOR_5650
+                                    | VertexType::VERTEX_16BIT
+                                    | VertexType::TRANSFORM_3D,
+                                verts.len() as i32,
+                                ptr::null_mut(),
+                                verts.as_ptr() as *const c_void,
+                            );
+                            triangles_drawn += (verts.len() / 3) as u32;
+                        }
+                    }
+
+                    // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
                         let sw_out = view_cfg.far_switch_out / METERS_PER_WU;
                         let sw_in = view_cfg.far_switch_in / METERS_PER_WU;
                         apply_surface_preset(SurfacePreset::Opaque);
 
-                        // Pass A: Near terrain tiles (depth < switch threshold)
                         let mut far_list = [0usize; 256];
                         let mut far_list_len = 0usize;
                         for (ti, tile) in far_tiles.iter().enumerate().take(256) {
@@ -700,9 +755,7 @@ unsafe fn psp_main_inner() {
                                 + (tile.center[1] - cam_pos[1]) * fwd[1]
                                 + (tile.center[2] - cam_pos[2]) * fwd[2];
                             if tile_is_far[ti] {
-                                if depth < sw_in {
-                                    tile_is_far[ti] = false;
-                                }
+                                if depth < sw_in { tile_is_far[ti] = false; }
                             } else if depth >= sw_out {
                                 tile_is_far[ti] = true;
                             }
@@ -730,13 +783,7 @@ unsafe fn psp_main_inner() {
                                             sys::sceGuEnable(GuState::Texture2D);
                                             sys::sceGuClutLoad(32, pal_ptr);
                                             sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                            sys::sceGuTexImage(
-                                                MipmapLevel::None,
-                                                tx.width as i32,
-                                                tx.height as i32,
-                                                tx.width as i32,
-                                                tex_pixel_ptrs[b.texture_index as usize],
-                                            );
+                                            sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, tex_pixel_ptrs[b.texture_index as usize]);
                                             texture_changes += 1;
                                         } else {
                                             sys::sceGuDisable(GuState::Texture2D);
@@ -746,10 +793,7 @@ unsafe fn psp_main_inner() {
                                     if let Some(verts) = batch_vertices(bytes, b) {
                                         sys::sceGumDrawArray(
                                             GuPrimitive::Triangles,
-                                            VertexType::TEXTURE_16BIT
-                                                | VertexType::COLOR_5650
-                                                | VertexType::VERTEX_16BIT
-                                                | VertexType::TRANSFORM_3D,
+                                            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                             verts.len() as i32,
                                             ptr::null_mut(),
                                             verts.as_ptr() as *const c_void,
@@ -760,25 +804,15 @@ unsafe fn psp_main_inner() {
                             }
                         }
 
-                        // Pass B: All far terrain tiles together with ONE single texture bind (512x512 shared sheet!)
                         if far_list_len > 0 {
                             let sheet_idx = fhdr.far_sheet_tex_index as usize;
-                            if sheet_idx < textures.len()
-                                && sheet_idx < MAX_CACHED_TEXTURES
-                                && !tex_pixel_ptrs[sheet_idx].is_null()
-                            {
+                            if sheet_idx < textures.len() && sheet_idx < MAX_CACHED_TEXTURES && !tex_pixel_ptrs[sheet_idx].is_null() {
                                 let tx = &textures[sheet_idx];
                                 let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
                                 sys::sceGuEnable(GuState::Texture2D);
                                 sys::sceGuClutLoad(32, pal_ptr);
                                 sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                sys::sceGuTexImage(
-                                    MipmapLevel::None,
-                                    tx.width as i32,
-                                    tx.height as i32,
-                                    tx.width as i32,
-                                    tex_pixel_ptrs[sheet_idx],
-                                );
+                                sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, tex_pixel_ptrs[sheet_idx]);
                                 texture_changes += 1;
                             } else {
                                 sys::sceGuDisable(GuState::Texture2D);
@@ -794,10 +828,7 @@ unsafe fn psp_main_inner() {
                                     sys::sceGumScale(&scl);
                                     sys::sceGumDrawArray(
                                         GuPrimitive::Triangles,
-                                        VertexType::TEXTURE_16BIT
-                                            | VertexType::COLOR_5650
-                                            | VertexType::VERTEX_16BIT
-                                            | VertexType::TRANSFORM_3D,
+                                        VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                         verts.len() as i32,
                                         ptr::null_mut(),
                                         verts.as_ptr() as *const c_void,
@@ -810,26 +841,52 @@ unsafe fn psp_main_inner() {
                         }
                     }
 
-                    // Restore opaque depth write state after transparent pass
                     apply_surface_preset(SurfacePreset::Opaque);
                     sys::sceGuTexScale(1.0, 1.0);
                 }
             }
-        } else {
+
+            // --- 3. Step 2.7: First-Person Weapon Viewmodel (drawn over world, fixed to camera) ---
             sys::sceGuDisable(GuState::Fog);
             sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
             sys::sceGumMatrixMode(MatrixMode::View);
             sys::sceGumLoadIdentity();
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumLoadIdentity();
+            let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
+            let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
+            let w_scale = match player.weapons[player.active_weapon as usize].kind {
+                WeaponKind::AssaultRifle => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
+                WeaponKind::Pistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
+            };
+            let w_pos = ScePspFVector3 {
+                x: 0.22,
+                y: -0.20 + reload_dip,
+                z: -0.15 + recoil,
+            };
+            sys::sceGumTranslate(&w_pos);
+            sys::sceGumScale(&w_scale);
             sys::sceGumDrawArray(
                 GuPrimitive::Triangles,
                 VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                3,
+                FP_WEAPON_VERTS.len() as i32,
                 ptr::null_mut(),
-                TEST_TRI.as_ptr() as *const c_void,
+                FP_WEAPON_VERTS.as_ptr() as *const c_void,
             );
-            triangles_drawn = 1;
+            triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
+        }
+
+        // --- 4. Step 2.10: Minimal GE Sprite HUD + Debug Sync Check ---
+        let hud_drawn = hud::draw_hud(world);
+        let sim_w = player.weapons[player.active_weapon as usize];
+        if hud_drawn.mag_ammo != sim_w.mag_ammo
+            || hud_drawn.reserve_ammo != sim_w.reserve_ammo
+            || hud_drawn.grenades != player.grenades
+            || hud_drawn.health_int != player.health as i32
+            || hud_drawn.shield_int != player.shield as i32
+        {
+            hud_mismatches += 1;
         }
 
         let t_list_end = sys::sceKernelGetSystemTimeLow();
@@ -840,35 +897,30 @@ unsafe fn psp_main_inner() {
         {
             use core::fmt::Write;
             let mut l1 = halo_prof::StackBuf::<64>::new();
-            let mode = if !show_pack {
-                "TRI"
-            } else if play_cam_path {
-                "PATH"
-            } else {
-                "FLY"
-            };
-            let mem = if boot_mem.full_40mb { "40M" } else { "FB" };
             let _ = write!(
                 l1,
-                "HALO [{}] MEM:{} VRAM:{}K+{}K F:{}",
-                mode, mem, vram_kb, tex_vram_used_bytes / 1024, frame_idx
+                "HALO [{}] 40M:{} VRAM:{}K+{}K T:{}",
+                map_tag,
+                if boot_mem.full_40mb { "OK" } else { "FB" },
+                vram_kb,
+                tex_vram_used_bytes / 1024,
+                world.tick_count
             );
             overlay::Profiler::draw_text(4, 4, 0xFF00_FFFF, l1.as_str());
 
             let mut l2 = halo_prof::StackBuf::<64>::new();
             let _ = write!(
                 l2,
-                "LIST:{:.2}ms GE:{:.2}ms TRIS:{} TX:{}",
-                cpu_list_ms, last_ge_ms, triangles_drawn, texture_changes
+                "SIM:{:.2}ms LIST:{:.2}ms TRIS:{} TX:{}",
+                cpu_sim_ms, cpu_list_ms, triangles_drawn, texture_changes
             );
             overlay::Profiler::draw_text(4, 14, 0xFFFF_FFFF, l2.as_str());
 
             let mut l3 = halo_prof::StackBuf::<64>::new();
-            let csv_tag = if profiler.is_written() { "CSV:OK" } else { "CSV:REC" };
             let _ = write!(
                 l3,
-                "MISS:{} ARENA:{}K {} POS:({:.0},{:.0},{:.0})",
-                missed_frames, arena_hw_kb, csv_tag, cam_pos[0], cam_pos[1], cam_pos[2]
+                "POS:({:.1},{:.1},{:.1}) GND:{} ARENA:{}K",
+                player.pos[0], player.pos[1], player.pos[2], player.on_ground as u8, arena_hw_kb
             );
             overlay::Profiler::draw_text(4, 24, 0xFFAA_FFAA, l3.as_str());
         }
@@ -885,7 +937,7 @@ unsafe fn psp_main_inner() {
         let now_vcount = sys::sceDisplayGetVcount();
         let vblanks = now_vcount.wrapping_sub(last_vcount);
         if frame_idx > 0 && vblanks >= 3 {
-            missed_frames += 1;
+            _missed_frames += 1;
         }
         last_vcount = now_vcount;
         next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
@@ -910,22 +962,26 @@ unsafe fn psp_main_inner() {
                 audio_underruns: 0,
                 arena_high_water_kb: arena_hw_kb,
             });
-            if frame_idx == 1 {
+            if frame_idx == 1 || frame_idx == 60 {
                 use core::fmt::Write;
                 let mut info = halo_prof::StackBuf::<256>::new();
                 let _ = writeln!(
                     info,
-                    "full_40mb={} vfpu_ok={} vram_fb_kb={} vram_tex_kb={} tex_cached={} pack_len={} triangles={} far_tris={} tex_changes={} cam_path={} arena_hw_kb={}",
+                    "map={} tick={} full_40mb={} vfpu_ok={} world_bytes={} col_tris={} vram_tex_kb={} triangles={} tex_changes={} pos=({:.2},{:.2},{:.2}) gnd={} ammo={}/{} hud_mismatches={} hash=0x{:016x} arena_hw_kb={}",
+                    map_tag,
+                    world.tick_count,
                     boot_mem.full_40mb,
                     vfpu_ok,
-                    vram_kb,
+                    world_size_bytes,
+                    col_tri_count,
                     tex_vram_used_bytes / 1024,
-                    tex_cached_count,
-                    pack_len.unwrap_or(0),
                     triangles_drawn,
-                    far_tile_triangles,
                     texture_changes,
-                    cam_path_len,
+                    player.pos[0], player.pos[1], player.pos[2],
+                    player.on_ground,
+                    sim_w.mag_ammo, sim_w.reserve_ammo,
+                    hud_mismatches,
+                    world.world_state_hash(),
                     arena_hw_kb
                 );
                 unsafe {
@@ -942,16 +998,10 @@ unsafe fn psp_main_inner() {
                     }
                 }
             }
-            let save_now = pressed.contains(CtrlButtons::START)
-                || profiler.recorded_count() == 60
-                || (!profiler.is_written() && profiler.recorded_count() >= overlay::MAX_CAPTURE_FRAMES);
-            if save_now {
-                let path: &[u8] = if show_pack {
-                    b"ms0:/PSP/GAME/HALO/perf/b30a.csv\0"
-                } else {
-                    b"ms0:/PSP/GAME/HALO/perf/triangle.csv\0"
-                };
-                profiler.write_csv(path);
+            if profiler.recorded_count() == 60
+                || (!profiler.is_written() && profiler.recorded_count() >= overlay::MAX_CAPTURE_FRAMES)
+            {
+                profiler.write_csv(b"ms0:/PSP/GAME/HALO/perf/a10_route.csv\0");
             }
         }
 

@@ -4,6 +4,7 @@ members = [
     "crates/pack-format",
     "crates/psp-math",
     "crates/halo-prof",
+    "crates/halo-sim",
     "crates/halo-tags",
     "crates/halo-cook",
     "crates/halo-psp",
@@ -13,6 +14,7 @@ default-members = [
     "crates/pack-format",
     "crates/psp-math",
     "crates/halo-prof",
+    "crates/halo-sim",
     "crates/halo-tags",
     "crates/halo-cook",
     "tools/perf-report",
@@ -33,6 +35,7 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 pack-format = { path = "crates/pack-format" }
 psp-math = { path = "crates/psp-math" }
 halo-prof = { path = "crates/halo-prof" }
+halo-sim = { path = "crates/halo-sim" }
 halo-tags = { path = "crates/halo-tags" }
 
 [profile.release]

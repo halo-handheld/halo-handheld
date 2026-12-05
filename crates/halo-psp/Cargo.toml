@@ -14,3 +14,4 @@ psp.workspace = true
 pack-format.workspace = true
 halo-prof.workspace = true
 psp-math.workspace = true
+halo-sim.workspace = true

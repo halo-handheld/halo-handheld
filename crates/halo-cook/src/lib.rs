@@ -8,7 +8,8 @@ use halo_tags::{bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
 use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
 use pack_format::{
     quantize_pos, rgb_to_psp5650, set_cluster_visible, PackBatch, PackCluster, PackFarHeader,
-    PackFarTile, PackHeader, PackTexture, PackVertex, SurfacePreset, PACK_MAGIC, PACK_VERSION,
+    PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackTexture, PackVertex,
+    SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION,
 };
 use std::collections::BTreeMap;
 use texture::cook_texture_clut8;
@@ -31,6 +32,9 @@ pub struct CookOptions {
     pub split_edges: bool,
     pub bake_lightmaps: bool,
     pub cook_textures: bool,
+    pub spawn_pos: [f32; 3],
+    pub spawn_facing: f32,
+    pub view_config: ViewConfig,
 }
 
 impl Default for CookOptions {
@@ -42,6 +46,9 @@ impl Default for CookOptions {
             split_edges: true,
             bake_lightmaps: true,
             cook_textures: true,
+            spawn_pos: [0.0, 0.0, 1.0],
+            spawn_facing: 0.0,
+            view_config: ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR,
         }
     }
 }
@@ -58,6 +65,7 @@ pub struct CookStats {
     pub mean_palette_err: f32,
     pub far_tile_count: usize,
     pub far_terrain_bytes: usize,
+    pub collision_tris: usize,
     pub pack_bytes: usize,
 }
 
@@ -231,12 +239,14 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
     let mut surf_assigned = vec![false; bsp.surfaces.len()];
     let mut cluster_tris: Vec<Vec<Triangle>> = Vec::with_capacity(bsp.clusters.len().max(1));
     let mut outdoor_terrain_tris: Vec<Triangle> = Vec::new();
+    let mut collision_tris: Vec<PackCollisionTri> = Vec::new();
     let mut input_triangles = 0usize;
     let mut output_triangles = 0usize;
 
     let push_surface = |si: usize,
                         out_tris: &mut Vec<Triangle>,
                         terrain_out: &mut Vec<Triangle>,
+                        col_out: &mut Vec<PackCollisionTri>,
                         in_cnt: &mut usize,
                         out_cnt: &mut usize| {
         let mi = surf_to_mat[si];
@@ -283,6 +293,22 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         } else {
             [albedo, albedo, albedo]
         };
+        // Solid opaque & alpha-test surfaces go into the collision mesh (Step 2.3)
+        if preset <= SurfacePreset::AlphaTest as u8 {
+            let n_raw = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
+            let l = len3(n_raw);
+            if l > 1e-5 {
+                let normal = [n_raw[0] / l, n_raw[1] / l, n_raw[2] / l];
+                let d = -(normal[0] * p[0][0] + normal[1] * p[0][1] + normal[2] * p[0][2]);
+                col_out.push(PackCollisionTri {
+                    v0: p[0], _p0: 0.0,
+                    v1: p[1], _p1: 0.0,
+                    v2: p[2], _p2: 0.0,
+                    normal,
+                    d,
+                });
+            }
+        }
         let tri = Triangle {
             p,
             uv: [v0.uv, v1.uv, v2.uv],
@@ -324,7 +350,7 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
                 continue;
             }
             surf_assigned[si] = true;
-            push_surface(si, &mut tris, &mut outdoor_terrain_tris, &mut input_triangles, &mut output_triangles);
+            push_surface(si, &mut tris, &mut outdoor_terrain_tris, &mut collision_tris, &mut input_triangles, &mut output_triangles);
         }
         cluster_tris.push(tris);
     }
@@ -334,24 +360,77 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
                 continue;
             }
             surf_assigned[si] = true;
-            push_surface(si, &mut cluster_tris[0], &mut outdoor_terrain_tris, &mut input_triangles, &mut output_triangles);
+            push_surface(si, &mut cluster_tris[0], &mut outdoor_terrain_tris, &mut collision_tris, &mut input_triangles, &mut output_triangles);
         }
     }
+
+    // Recursively split large clusters (> 1,200 tris, e.g. Cryo Bay cl[0]) into compact XY sub-clusters
+    // (up to 4x4 = 16 chunks) so 6-plane frustum culling discards behind-the-camera geometry cleanly!
+    fn split_quad(tris: Vec<Triangle>, depth: u8, out: &mut Vec<Vec<Triangle>>) {
+        if tris.len() <= 1200 || depth == 0 {
+            if !tris.is_empty() {
+                out.push(tris);
+            }
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for t in &tris {
+            for p in &t.p {
+                if p[0] < min_x { min_x = p[0]; }
+                if p[0] > max_x { max_x = p[0]; }
+                if p[1] < min_y { min_y = p[1]; }
+                if p[1] > max_y { max_y = p[1]; }
+            }
+        }
+        let mid_x = (min_x + max_x) * 0.5;
+        let mid_y = (min_y + max_y) * 0.5;
+        let mut quads: [Vec<Triangle>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for t in tris {
+            let cx = (t.p[0][0] + t.p[1][0] + t.p[2][0]) / 3.0;
+            let cy = (t.p[0][1] + t.p[1][1] + t.p[2][1]) / 3.0;
+            let q = (if cx >= mid_x { 1 } else { 0 }) | (if cy >= mid_y { 2 } else { 0 });
+            quads[q].push(t);
+        }
+        for q in quads {
+            if !q.is_empty() {
+                split_quad(q, depth - 1, out);
+            }
+        }
+    }
+
+    let orig_cluster_count = cluster_tris.len();
+    let mut split_clusters: Vec<Vec<Triangle>> = Vec::with_capacity(orig_cluster_count * 2);
+    let mut parent_cluster: Vec<usize> = Vec::with_capacity(orig_cluster_count * 2);
+    for (orig_ci, tris) in cluster_tris.into_iter().enumerate() {
+        let mut parts = Vec::new();
+        split_quad(tris, 2, &mut parts);
+        for p in parts {
+            split_clusters.push(p);
+            parent_cluster.push(orig_ci);
+        }
+    }
+    let cluster_tris = split_clusters;
 
     let cluster_count = cluster_tris.len() as u32;
     let row_bytes = ((cluster_count as usize) + 7) / 8;
     let mut vis_table = vec![0u8; cluster_count as usize * row_bytes];
-    let pvs_row = if cluster_count > 0 && !bsp.cluster_pvs.is_empty() {
-        bsp.cluster_pvs.len() / cluster_count as usize
+    let pvs_row = if orig_cluster_count > 0 && !bsp.cluster_pvs.is_empty() {
+        bsp.cluster_pvs.len() / orig_cluster_count
     } else {
         0
     };
+    let orig_row_bytes = (orig_cluster_count + 7) / 8;
     for from in 0..cluster_count {
+        let p_from = parent_cluster[from as usize];
         set_cluster_visible(&mut vis_table, cluster_count, from, from);
-        if pvs_row >= row_bytes {
-            let src_row = &bsp.cluster_pvs[from as usize * pvs_row..];
+        if pvs_row >= orig_row_bytes {
+            let src_row = &bsp.cluster_pvs[p_from * pvs_row..];
             for to in 0..cluster_count {
-                if (src_row[(to / 8) as usize] & (1 << (to % 8))) != 0 {
+                let p_to = parent_cluster[to as usize];
+                if p_from == p_to || (src_row[p_to / 8] & (1 << (p_to % 8))) != 0 {
                     set_cluster_visible(&mut vis_table, cluster_count, from, to);
                 }
             }
@@ -611,6 +690,66 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         }
     }
 
+    // Step 2.3: Build 16x16 2D spatial grid over collision_tris (~100x faster cpu_sim_ms!)
+    let dim = COLLISION_GRID_DIM;
+    let mut g_min = [f32::INFINITY; 2];
+    let mut g_max = [f32::NEG_INFINITY; 2];
+    for t in &collision_tris {
+        for p in [t.v0, t.v1, t.v2] {
+            if p[0] < g_min[0] { g_min[0] = p[0]; }
+            if p[0] > g_max[0] { g_max[0] = p[0]; }
+            if p[1] < g_min[1] { g_min[1] = p[1]; }
+            if p[1] > g_max[1] { g_max[1] = p[1]; }
+        }
+    }
+    if !g_min[0].is_finite() {
+        g_min = [-1.0, -1.0];
+        g_max = [1.0, 1.0];
+    }
+    let span_x = (g_max[0] - g_min[0]).max(1.0);
+    let span_y = (g_max[1] - g_min[1]).max(1.0);
+    let inv_cell = [dim as f32 / span_x, dim as f32 / span_y];
+
+    let mut buckets: Vec<Vec<PackCollisionTri>> = vec![Vec::new(); dim * dim];
+    for t in &collision_tris {
+        let tx0 = t.v0[0].min(t.v1[0]).min(t.v2[0]);
+        let tx1 = t.v0[0].max(t.v1[0]).max(t.v2[0]);
+        let ty0 = t.v0[1].min(t.v1[1]).min(t.v2[1]);
+        let ty1 = t.v0[1].max(t.v1[1]).max(t.v2[1]);
+        let gx0 = (((tx0 - g_min[0]) * inv_cell[0]) as i32).clamp(0, dim as i32 - 1);
+        let gx1 = (((tx1 - g_min[0]) * inv_cell[0]) as i32).clamp(0, dim as i32 - 1);
+        let gy0 = (((ty0 - g_min[1]) * inv_cell[1]) as i32).clamp(0, dim as i32 - 1);
+        let gy1 = (((ty1 - g_min[1]) * inv_cell[1]) as i32).clamp(0, dim as i32 - 1);
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                buckets[(gy as usize) * dim + (gx as usize)].push(*t);
+            }
+        }
+    }
+    let mut grid_cells = Vec::with_capacity(dim * dim);
+    let mut grid_tris = Vec::with_capacity(collision_tris.len());
+    for b in buckets {
+        let start = grid_tris.len() as u32;
+        let count = b.len() as u32;
+        grid_tris.extend_from_slice(&b);
+        grid_cells.push(PackCollisionCell { start, count });
+    }
+
+    align16(&mut buf);
+    let collision_offset = buf.len() as u32;
+    let chdr = PackCollisionHeader {
+        tri_count: grid_tris.len() as u32,
+        spawn_pos: opts.spawn_pos,
+        spawn_facing: opts.spawn_facing,
+        view_config: opts.view_config,
+        grid_min: g_min,
+        grid_inv_cell: inv_cell,
+        grid_dim: dim as u32,
+    };
+    buf.extend_from_slice(bytemuck::bytes_of(&chdr));
+    buf.extend_from_slice(bytemuck::cast_slice(&grid_cells));
+    buf.extend_from_slice(bytemuck::cast_slice(&grid_tris));
+
     let hdr = PackHeader {
         magic: PACK_MAGIC,
         version: PACK_VERSION,
@@ -619,7 +758,7 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         texture_count: cooked_textures.len() as u32,
         textures_offset,
         visibility_offset,
-        collision_offset: 0,
+        collision_offset,
         far_tiles_offset,
         pathfinding_offset: 0,
     };
@@ -651,6 +790,7 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             mean_palette_err,
             far_tile_count,
             far_terrain_bytes,
+            collision_tris: collision_tris.len(),
             pack_bytes: buf.len(),
         },
     ))

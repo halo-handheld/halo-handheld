@@ -52,8 +52,17 @@ name = "halo-psp"
 version = "0.1.0"
 dependencies = [
  "halo-prof",
+ "halo-sim",
  "pack-format",
  "psp",
+ "psp-math",
+]
+
+[[package]]
+name = "halo-sim"
+version = "0.1.0"
+dependencies = [
+ "pack-format",
  "psp-math",
 ]
 

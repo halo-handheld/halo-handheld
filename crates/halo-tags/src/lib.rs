@@ -334,6 +334,24 @@ impl HaloMap {
         decode_xbox_bitmap(raw, w, h, fmt, swizzled)
     }
 
+
+    /// Read the first `player_starting_locations` entry from the `scnr` tag (`+0x354`, 52 bytes each).
+    pub fn player_start(&self) -> Option<([f32; 3], f32)> {
+        let scnr = self.tags.iter().find(|t| t.id == self.scenario_tag_id)?;
+        let scnr_off = scnr.data_va.wrapping_sub(self.magic_delta) as usize;
+        let cnt = read_u32(&self.data, scnr_off + 0x354).ok()? as usize;
+        let va = read_u32(&self.data, scnr_off + 0x358).ok()?;
+        if cnt == 0 || va == 0 {
+            return None;
+        }
+        let off = va.wrapping_sub(self.magic_delta) as usize;
+        let x = read_f32(&self.data, off).ok()?;
+        let y = read_f32(&self.data, off + 4).ok()?;
+        let z = read_f32(&self.data, off + 8).ok()?;
+        let facing = read_f32(&self.data, off + 12).ok()?;
+        Some(([x, y, z], facing))
+    }
+
     /// Extract all `sbsp` level sections referenced by the map's `scnr` tag (Step 1.2).
     pub fn extract_bsps(&self) -> Result<Vec<BspSection>, String> {
         let scnr = self
