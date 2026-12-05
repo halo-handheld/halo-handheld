@@ -74,3 +74,13 @@ Synced to `~/.config/ppsspp/PSP/SYSTEM/controls.ini` (gamepad `10-xxx` preserved
 - [x] **Phase 6 — Vehicles (DONE):** Warthog physics, turret/driver seats, and outdoor driving across *Halo* (`a30_a` & `a30_b`).
 - [x] **Phase 7 — Audio (DONE):** Xbox IMA ADPCM weapon/impact/vehicle/AI SFX (`sounds.hbnk`), 3D spatialization + 16-voice priority mixer, Memory Stick music & dialogue streaming (`0` underruns across BSP switches & 900-tick 16-voice stress test), `333 MHz` PSP-3000 clock boost.
 - [x] **Phase 9 + Real Animations (DONE):** Hardware 8-bone `antr` skeletal animations & FP weapon animations, extensible 10-mission campaign registry & timed scripting (`0` stubs), `halo-menu` (Main, Mission Select, Pause, Controls & Remap → `controls.bin`), `checkpoint.bin` (900-tick parity), Full Halo CE HUD + Motion Tracker Radar.
+
+
+### Plan Revision v2.0 — True 1:1 Halo: Combat Evolved Parity Roadmap (Active!)
+Guided by `<HOME>/Desktop/halo-psp-plan/research/halo-ce-gameplay-reference.md`, `ui.map` / `a10.map` / `a30.map` retail Xbox assets, and Sierra-III's data-driven architecture (see `<HOME>/Desktop/halo-psp-plan/phases/phase-10-true-1to1-parity.md`):
+- [ ] **Phase 10A — Authentic `ui.map` Main Menu:** 3D rotating Halo Ringworld (`levels\ui\ui`), `halo_logo`, Gregorian chant theme (`title1`), Bungie UI fonts, Difficulty Select (`Easy/Normal/Heroic/Legendary`), mission preview thumbnails.
+- [ ] **Phase 10B — Authentic Bungie Bitmap HUD:** Real `bitm` curved weapon/ammo/grenade visor panel (top-left), curved shield/segmented health bars (top-right), circular sweeping Motion Tracker (bottom-left), weapon-accurate reticles, live MA5B digital ammo screen.
+- [ ] **Phase 10C — Master Chief FP Hands & Weapon `antr`:** Real `characters\cyborg\fp\fp` hands + real `weapons\assault rifle\fp\fp` (13 clips, 87f reload) & `pistol\fp\fp` (10 clips, 35f ready flip), unarmed state, Plasma weapons.
+- [ ] **Phase 10D — Placed Map Objects, Animated Doors & Tag Dump:** `scnr` `mach` animated doors/Cryo Tub/Look Lights/Shield Pad, `scen` scenery, `weap`/`eqip` pickups & Health Packs, `player_starting_profiles`, `halo-cook --dump-gameplay`.
+- [ ] **Phase 10E — Real HaloScript Bytecode VM, Cutscenes & Full `a10`/`a30`:** Real `script_syntax_data` AST interpreter, `cinematic_start`/`camera_set`/`recording_play` cutscenes, real `a10` Cryo Bay tutorial → Bridge/Keyes Pistol → all 7 BSPs → `a30` Warthog & Marine rescues (zero mission-specific Rust code!).
+- [ ] **Phase 10F — Explosions, Camera Shake & OpenCE §9 Parity:** Real `effe`/`jpt!` explosion timings & hull shakes, breakable glass, C1–C5 checkpoint safety, 92-tick death camera + revert, headshots, plasma overheat/battery, off-screen corpse physics.
