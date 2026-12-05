@@ -25,6 +25,7 @@ fn main() {
                 }
             }
             "--bring-up" => opts.bring_up = true,
+            "--audio-fallback" => opts.budgets.cpu_audio_ms = 3.0,
             "--counts-only" => opts.counts_only = true,
             p if !p.starts_with("--") => run_path = Some(p.to_string()),
             other => {

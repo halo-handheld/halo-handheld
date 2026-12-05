@@ -94,7 +94,7 @@ fn classify_family_and_status(name: &str) -> (&'static str, ScriptFuncStatus) {
     } else if name.starts_with("unit_") || name.starts_with("vehicle_") || name == "player0" || name == "player1" || name == "players" {
         ("unit_", ScriptFuncStatus::Ported)
     } else if name.starts_with("sound_") || name.starts_with("music_") {
-        ("sound_", ScriptFuncStatus::Stub) // Step 5.5: deferred to Phase 7.5
+        ("sound_", ScriptFuncStatus::Ported) // Phase 7.5: ported in halo-sim::audio & script
     } else if name.starts_with("hud_") || name.starts_with("show_hud") {
         ("hud_", ScriptFuncStatus::Stub) // Step 5.5: deferred to Phase 9.2
     } else if name.starts_with("game_save") || name.starts_with("checkpoint") {

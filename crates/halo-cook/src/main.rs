@@ -1,4 +1,4 @@
-use halo_cook::{cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, CookOptions};
+use halo_cook::{audio::cook_mission_audio, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -14,6 +14,7 @@ fn main() {
     let mut out_dir = None;
     let mut bsp_index: Option<usize> = None;
     let mut all_gameplay_bsps = false;
+    let mut audio_only = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -29,6 +30,7 @@ fn main() {
             }
             "--no-split" => opts.split_edges = false,
             "--all-bsps" => all_gameplay_bsps = true,
+            "--audio-only" => audio_only = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -181,6 +183,7 @@ fn main() {
                 }
             }
         };
+        if !audio_only {
         for bi in targets {
             let bsp = &bsps[bi];
             let pf = extract_pathfinding(&map, bi).ok();
@@ -214,8 +217,9 @@ fn main() {
                 process::exit(1);
             }
         }
-        // Step 3.1: Also cook mission shared pack (FP weapons, grenades, characters)
-        let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters), Some(&scripts));
+        }
+        let sh_stats = if !audio_only {
+            let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters), Some(&scripts));
         let sh_path = Path::new(&dir).join("shared.hpak");
         fs::write(&sh_path, &sh_buf).unwrap();
         println!(
@@ -232,8 +236,39 @@ fn main() {
             sh_stats.camera_count,
             sh_stats.switch_count,
         );
-        for (name, parts, tris) in &sh_stats.model_summary {
-            println!("    model {:38} parts={:2} (<=8 bones) tris={}", name, parts, tris);
+            Some(sh_stats)
+        } else { None };
+        if let Some(sh_stats) = sh_stats {
+            for (name, parts, tris) in &sh_stats.model_summary {
+                println!("    model {:38} parts={:2} (<=8 bones) tris={}", name, parts, tris);
+            }
+        }
+        // Phase 7: Cook mission audio bank (`sounds.hbnk`) + ADPCM stream files (`*.hstr`)
+        let cooked_audio = cook_mission_audio(&map).unwrap_or_else(|e| {
+            eprintln!("Audio cook failed: {}", e);
+            process::exit(1);
+        });
+        let bank_path = Path::new(&dir).join("sounds.hbnk");
+        fs::write(&bank_path, &cooked_audio.bank_bytes).unwrap();
+        for st in &cooked_audio.streams {
+            let sp = Path::new(&dir).join(&st.filename);
+            fs::write(&sp, &st.bytes).unwrap();
+        }
+        println!(
+            "Cooked audio -> {} ({:.1} KB bank + {} KB stream bufs = {} KB / 5120 KB) | sfx={} streams={} ({:.1} KB on disk) | music_snr={:.1} dB | limit={} ms | subtitles={}",
+            bank_path.display(),
+            cooked_audio.stats.bank_bytes as f64 / 1024.0,
+            cooked_audio.stats.stream_buf_kb,
+            cooked_audio.stats.total_audio_ram_kb,
+            cooked_audio.stats.resident_count,
+            cooked_audio.stats.stream_count,
+            cooked_audio.stats.stream_disk_bytes as f64 / 1024.0,
+            cooked_audio.stats.music_snr_db,
+            cooked_audio.stats.length_limit_ms,
+            cooked_audio.stats.has_subtitles,
+        );
+        for st in &cooked_audio.streams {
+            println!("    stream {:20} dur={:.2}s ({:.1} KB)", st.filename, st.duration_ms as f64 / 1000.0, st.bytes.len() as f64 / 1024.0);
         }
     }
 }

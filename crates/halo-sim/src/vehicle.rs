@@ -503,6 +503,7 @@ impl World {
         let muzzle = [vpos[0] + dir[0] * 0.65, vpos[1] + dir[1] * 0.65, vpos[2] + 0.85 + dir[2] * 0.4];
         let vel = [dir[0] * 16.0, dir[1] * 16.0, dir[2] * 16.0];
         let _ = self.spawn_projectile(ProjectileKind::Bullet, shooter_idx as u16, muzzle, vel, 40);
+        self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, muzzle, 0.95);
         self.spawn_particle(muzzle, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
         self.emit_sound(muzzle, 14.0, TEAM_HUMAN);
     }

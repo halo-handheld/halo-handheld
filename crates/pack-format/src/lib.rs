@@ -1,6 +1,8 @@
 //! Pack layout shared by `halo-cook` (writer) and `halo-psp` (reader).
 #![no_std]
 
+pub mod adpcm;
+
 use bytemuck::{Pod, Zeroable};
 
 pub const PACK_MAGIC: [u8; 4] = *b"HPAK";
@@ -1002,5 +1004,360 @@ mod phase5_format_tests {
         assert_eq!(core::mem::size_of::<PackCameraPoint>(), 32);
         assert_eq!(core::mem::size_of::<PackBspSwitch>(), 32);
         assert_eq!(core::mem::size_of::<PackScriptEntry>(), 32);
+    }
+}
+
+
+// ============================================================================
+// Phase 7: Audio Sound Bank (`sounds.hbnk`) & Stream (`*.hstr`) Formats
+// ============================================================================
+
+pub const SOUND_BANK_MAGIC: [u8; 4] = *b"HBNK";
+pub const SOUND_BANK_VERSION: u16 = 1;
+pub const STREAM_MAGIC: [u8; 4] = *b"HSTR";
+pub const STREAM_VERSION: u16 = 1;
+
+/// Step 7.11 hard audio memory budget: sound bank + all stream ring buffers <= 5,120 KB (5 MB).
+pub const AUDIO_BUDGET_KB: u32 = 5_120;
+/// Step 7.9 default length threshold: sounds longer than 5,000 ms stream from Memory Stick.
+pub const DEFAULT_STREAM_LENGTH_LIMIT_MS: u32 = 5_000;
+/// Stream ring buffer size per active stream (32 KB music + 32 KB dialogue = 64 KB total).
+pub const STREAM_RING_BUF_BYTES: usize = 32 * 1024;
+pub const STREAM_SLOT_COUNT: usize = 2;
+pub const STREAM_TOTAL_BUF_KB: u32 = ((STREAM_RING_BUF_BYTES * STREAM_SLOT_COUNT) / 1024) as u32;
+
+pub const SOUND_FLAG_STREAM: u16 = 1 << 0;
+pub const SOUND_FLAG_LOOPING: u16 = 1 << 1;
+
+/// Canonical mission sound IDs (Phase 7.5).
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundId {
+    AssaultRifleFire = 0,
+    AssaultRifleDryFire = 1,
+    AssaultRifleReload = 2,
+    AssaultRifleReady = 3,
+    PistolFire = 4,
+    PistolReload = 5,
+    PlasmaRifleFire = 6,
+    PlasmaRifleHit = 7,
+    PlasmaPistolFire = 8,
+    FragThrow = 9,
+    FragBounce = 10,
+    FragExplode = 11,
+    MeleeImpact = 12,
+    BulletImpact = 13,
+    ShieldHit = 14,
+    ShieldLow = 15,
+    ShieldDepleted = 16,
+    ShieldCharge = 17,
+    Footstep = 18,
+    ElitePain = 19,
+    EliteDeath = 20,
+    GruntPain = 21,
+    GruntFlee = 22,
+    MarinePain = 23,
+    WarthogEngine = 24,
+    WarthogChaingun = 25,
+    BansheeEngine = 26,
+    PelicanEngine = 27,
+    MusicLoop = 28,
+    DialogIntro = 29,
+    DialogCombat = 30,
+}
+
+impl SoundId {
+    pub const COUNT: usize = 31;
+
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            0 => Some(Self::AssaultRifleFire),
+            1 => Some(Self::AssaultRifleDryFire),
+            2 => Some(Self::AssaultRifleReload),
+            3 => Some(Self::AssaultRifleReady),
+            4 => Some(Self::PistolFire),
+            5 => Some(Self::PistolReload),
+            6 => Some(Self::PlasmaRifleFire),
+            7 => Some(Self::PlasmaRifleHit),
+            8 => Some(Self::PlasmaPistolFire),
+            9 => Some(Self::FragThrow),
+            10 => Some(Self::FragBounce),
+            11 => Some(Self::FragExplode),
+            12 => Some(Self::MeleeImpact),
+            13 => Some(Self::BulletImpact),
+            14 => Some(Self::ShieldHit),
+            15 => Some(Self::ShieldLow),
+            16 => Some(Self::ShieldDepleted),
+            17 => Some(Self::ShieldCharge),
+            18 => Some(Self::Footstep),
+            19 => Some(Self::ElitePain),
+            20 => Some(Self::EliteDeath),
+            21 => Some(Self::GruntPain),
+            22 => Some(Self::GruntFlee),
+            23 => Some(Self::MarinePain),
+            24 => Some(Self::WarthogEngine),
+            25 => Some(Self::WarthogChaingun),
+            26 => Some(Self::BansheeEngine),
+            27 => Some(Self::PelicanEngine),
+            28 => Some(Self::MusicLoop),
+            29 => Some(Self::DialogIntro),
+            30 => Some(Self::DialogCombat),
+            _ => None,
+        }
+    }
+
+    pub const fn default_class(self) -> SoundClass {
+        match self {
+            Self::DialogIntro | Self::DialogCombat => SoundClass::Dialogue,
+            Self::MusicLoop => SoundClass::Music,
+            Self::AssaultRifleFire
+            | Self::AssaultRifleDryFire
+            | Self::AssaultRifleReload
+            | Self::AssaultRifleReady
+            | Self::PistolFire
+            | Self::PistolReload
+            | Self::FragThrow
+            | Self::WarthogChaingun => SoundClass::PlayerWeapon,
+            Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
+                SoundClass::UiShield
+            }
+            Self::FragExplode => SoundClass::Explosion,
+            Self::WarthogEngine | Self::BansheeEngine | Self::PelicanEngine => SoundClass::Vehicle,
+            Self::PlasmaRifleFire | Self::PlasmaPistolFire => SoundClass::AiWeapon,
+            Self::ElitePain
+            | Self::EliteDeath
+            | Self::GruntPain
+            | Self::GruntFlee
+            | Self::MarinePain => SoundClass::AiSpeech,
+            Self::PlasmaRifleHit | Self::FragBounce | Self::MeleeImpact | Self::BulletImpact => {
+                SoundClass::Impact
+            }
+            Self::Footstep => SoundClass::Footstep,
+        }
+    }
+
+    /// Default 3D attenuation range `(min_dist, max_dist)` in Halo world units (meters)
+    /// when a `snd!` tag leaves `min_dist == 0 && max_dist == 0`.
+    pub const fn default_range(self) -> (f32, f32) {
+        match self {
+            Self::MusicLoop | Self::DialogIntro | Self::DialogCombat => (0.0, 0.0),
+            Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
+                (0.0, 0.0)
+            }
+            Self::FragExplode => (6.0, 55.0),
+            Self::PelicanEngine => (15.0, 75.0),
+            Self::BansheeEngine => (5.0, 45.0),
+            Self::WarthogEngine => (4.0, 35.0),
+            Self::WarthogChaingun
+            | Self::AssaultRifleFire
+            | Self::PistolFire
+            | Self::PlasmaRifleFire
+            | Self::PlasmaPistolFire => (3.0, 40.0),
+            Self::ElitePain
+            | Self::EliteDeath
+            | Self::GruntPain
+            | Self::GruntFlee
+            | Self::MarinePain => (2.5, 28.0),
+            Self::Footstep => (1.0, 12.0),
+            _ => (2.0, 22.0),
+        }
+    }
+}
+
+/// Sound priority class (lower numeric value = higher priority; Dialogue & Music streams are never evicted).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SoundClass {
+    Dialogue = 0,
+    Music = 1,
+    PlayerWeapon = 2,
+    UiShield = 3,
+    Explosion = 4,
+    Vehicle = 5,
+    AiWeapon = 6,
+    AiSpeech = 7,
+    Impact = 8,
+    Footstep = 9,
+}
+
+impl SoundClass {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Dialogue,
+            1 => Self::Music,
+            2 => Self::PlayerWeapon,
+            3 => Self::UiShield,
+            4 => Self::Explosion,
+            5 => Self::Vehicle,
+            6 => Self::AiWeapon,
+            7 => Self::AiSpeech,
+            8 => Self::Impact,
+            _ => Self::Footstep,
+        }
+    }
+
+    /// Higher return value = higher priority in voice allocation (Step 7.7).
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::Dialogue => 100,
+            Self::Music => 95,
+            Self::PlayerWeapon => 80,
+            Self::UiShield => 75,
+            Self::Explosion => 70,
+            Self::Vehicle => 60,
+            Self::AiWeapon => 50,
+            Self::AiSpeech => 40,
+            Self::Impact => 30,
+            Self::Footstep => 20,
+        }
+    }
+
+    pub const fn is_protected_stream(self) -> bool {
+        matches!(self, Self::Dialogue | Self::Music)
+    }
+}
+
+/// Header at offset 0 of `sounds.hbnk` (24 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SoundBankHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub entry_count: u16,
+    pub stream_count: u16,
+    pub stream_buf_budget_kb: u16,
+    pub length_limit_ms: u32,
+    pub total_bytes: u32,
+    pub _pad: u32,
+}
+
+/// One sound table entry inside `sounds.hbnk` (28 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackSoundEntry {
+    pub sound_id: u16,
+    pub class: u8,
+    pub channels: u8,
+    pub sample_rate: u16,
+    pub flags: u16,
+    pub min_dist: f32,
+    pub max_dist: f32,
+    pub data_offset: u32,
+    pub data_bytes: u32,
+    pub duration_ms: u32,
+}
+
+/// Header at offset 0 of each `.hstr` ADPCM stream file (20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct StreamHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub sound_id: u16,
+    pub channels: u8,
+    pub is_looping: u8,
+    pub sample_rate: u16,
+    pub data_bytes: u32,
+    pub duration_ms: u32,
+}
+
+pub fn parse_sound_bank(bytes: &[u8]) -> Option<(&SoundBankHeader, &[PackSoundEntry])> {
+    let hdr_sz = core::mem::size_of::<SoundBankHeader>();
+    if bytes.len() < hdr_sz {
+        return None;
+    }
+    let hdr: &SoundBankHeader = bytemuck::try_from_bytes(&bytes[..hdr_sz]).ok()?;
+    if hdr.magic != SOUND_BANK_MAGIC || hdr.version != SOUND_BANK_VERSION {
+        return None;
+    }
+    let ent_sz = core::mem::size_of::<PackSoundEntry>();
+    let tbl_end = hdr_sz.checked_add((hdr.entry_count as usize).checked_mul(ent_sz)?)?;
+    if tbl_end > bytes.len() {
+        return None;
+    }
+    let entries: &[PackSoundEntry] = bytemuck::try_cast_slice(&bytes[hdr_sz..tbl_end]).ok()?;
+    Some((hdr, entries))
+}
+
+pub fn parse_stream_header(bytes: &[u8]) -> Option<&StreamHeader> {
+    let hdr_sz = core::mem::size_of::<StreamHeader>();
+    if bytes.len() < hdr_sz {
+        return None;
+    }
+    let hdr: &StreamHeader = bytemuck::try_from_bytes(&bytes[..hdr_sz]).ok()?;
+    if hdr.magic != STREAM_MAGIC || hdr.version != STREAM_VERSION {
+        return None;
+    }
+    Some(hdr)
+}
+
+#[cfg(test)]
+mod phase7_audio_format_tests {
+    use super::*;
+
+    #[test]
+    fn phase7_structs_are_aligned() {
+        assert_eq!(core::mem::size_of::<SoundBankHeader>(), 24);
+        assert_eq!(core::mem::size_of::<PackSoundEntry>(), 28);
+        assert_eq!(core::mem::size_of::<StreamHeader>(), 20);
+    }
+
+    #[test]
+    fn adpcm_mono_and_stereo_roundtrip_high_snr() {
+        // Generate a 10-block (650 samples) 440 Hz + 880 Hz signal at 22,050 Hz
+        let mut orig = [0i16; adpcm::XBOX_ADPCM_BLOCK_SAMPLES * 10];
+        for (i, s) in orig.iter_mut().enumerate() {
+            let t = i as f32 / 22050.0;
+            let v = ((2.0 * core::f32::consts::PI * 440.0 * t).sin() * 0.6
+                + (2.0 * core::f32::consts::PI * 880.0 * t).sin() * 0.3)
+                * 24000.0;
+            *s = v as i16;
+        }
+        let mut idx = 0i32;
+        let mut sig_pow = 0.0f64;
+        let mut err_pow = 0.0f64;
+        for blk_i in 0..10 {
+            let mut in_blk = [0i16; adpcm::XBOX_ADPCM_BLOCK_SAMPLES];
+            in_blk.copy_from_slice(&orig[blk_i * 65..(blk_i + 1) * 65]);
+            let mut enc = [0u8; adpcm::XBOX_ADPCM_MONO_BLOCK_BYTES];
+            adpcm::encode_mono_block(&in_blk, &mut idx, &mut enc);
+            let mut dec = [0i16; adpcm::XBOX_ADPCM_BLOCK_SAMPLES];
+            adpcm::decode_mono_block(&enc, &mut dec);
+            for j in 0..65 {
+                let s = in_blk[j] as f64;
+                let e = (in_blk[j] as f64) - (dec[j] as f64);
+                sig_pow += s * s;
+                err_pow += e * e;
+            }
+        }
+        let snr_db = 10.0 * (sig_pow / err_pow.max(1e-9)).log10();
+        // IMA ADPCM 4-bit standard SNR on mid-band tone is ~28-38 dB
+        assert!(snr_db >= 25.0, "mono ADPCM SNR too low: {snr_db:.2} dB");
+
+        // Stereo block round-trip
+        let mut orig_l = [0i16; 65];
+        let mut orig_r = [0i16; 65];
+        for j in 0..65 {
+            let t = j as f32 / 22050.0;
+            orig_l[j] = ((2.0 * core::f32::consts::PI * 330.0 * t).sin() * 20000.0) as i16;
+            orig_r[j] = ((2.0 * core::f32::consts::PI * 660.0 * t).cos() * 18000.0) as i16;
+        }
+        let mut il = 0i32;
+        let mut ir = 0i32;
+        let mut enc_st = [0u8; adpcm::XBOX_ADPCM_STEREO_BLOCK_BYTES];
+        adpcm::encode_stereo_block(&orig_l, &orig_r, &mut il, &mut ir, &mut enc_st);
+        let mut dec_l = [0i16; 65];
+        let mut dec_r = [0i16; 65];
+        adpcm::decode_stereo_block(&enc_st, &mut dec_l, &mut dec_r);
+        let mut sp = 0.0f64;
+        let mut ep = 0.0f64;
+        for j in 0..65 {
+            let dl = (orig_l[j] as f64) - (dec_l[j] as f64);
+            let dr = (orig_r[j] as f64) - (dec_r[j] as f64);
+            sp += (orig_l[j] as f64).powi(2) + (orig_r[j] as f64).powi(2);
+            ep += dl * dl + dr * dr;
+        }
+        let st_snr = 10.0 * (sp / ep.max(1e-9)).log10();
+        assert!(st_snr >= 22.0, "stereo ADPCM SNR too low: {st_snr:.2} dB");
     }
 }

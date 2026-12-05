@@ -19,6 +19,8 @@ pub const MAX_SOUND_EVENTS: usize = 16;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
+pub const ACTOR_ELITE: u8 = 2;
+pub const ACTOR_GRUNT: u8 = 3;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -864,7 +866,10 @@ impl World {
                 self.bipeds[idx].vel[1] = (dy / d) * spd;
                 self.bipeds[idx].wake();
                 self.bipeds[idx].anim_phase += 0.22 * (dt_scale as f32);
-                if new_behavior == AiBehavior::Flee || new_behavior == AiBehavior::MoveToFiringPos || new_behavior == AiBehavior::TakeCover {
+                if new_behavior == AiBehavior::Flee && self.ai[idx].behavior != AiBehavior::Flee {
+            self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
+        }
+        if new_behavior == AiBehavior::Flee || new_behavior == AiBehavior::MoveToFiringPos || new_behavior == AiBehavior::TakeCover {
                     self.bipeds[idx].yaw = lib_atan2(dy, dx);
                 }
             } else {
@@ -954,6 +959,13 @@ impl World {
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
                     let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, 45);
+                    let asid = match self.ai[idx].weapon_kind {
+                        2 => pack_format::SoundId::PlasmaRifleFire,
+                        3 | 4 => pack_format::SoundId::PlasmaPistolFire,
+                        1 => pack_format::SoundId::PistolFire,
+                        _ => pack_format::SoundId::AssaultRifleFire,
+                    };
+                    self.audio_queue.push_3d(asid, muzzle, 0.8);
 
                     let flash_col = if my_team == TEAM_COVENANT { 0xFFFF_D040 } else { 0xE040_D0FF };
                     self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.045, 2);

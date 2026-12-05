@@ -1,6 +1,7 @@
 //! Offline converter: reads Xbox Halo `.map` files via `halo-tags` and writes PSP `.hpak` packs.
 //! Implements Steps 1.3 (HPAK), 1.5 (edge splitting), 1.6 (visibility), 1.9 (lightmaps),
 //! 1.10 (64/128 px swizzled CLUT8 textures), and 1.13 (4 surface presets).
+pub mod audio;
 pub mod far_terrain;
 pub mod shared_pack;
 pub mod texture;

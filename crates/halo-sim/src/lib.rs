@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod ai;
+pub mod audio;
 pub mod collision;
 pub mod controls;
 pub mod script;
@@ -328,6 +329,7 @@ pub struct World {
     pub spawn_facing: f32,
     pub respawn_timer: u16,
     pub vehicles: [Vehicle; MAX_VEHICLES],
+    pub audio_queue: audio::AudioQueue,
 }
 
 impl World {
@@ -356,6 +358,7 @@ impl World {
             spawn_facing,
             respawn_timer: 0,
             vehicles: [Vehicle::EMPTY; MAX_VEHICLES],
+            audio_queue: audio::AudioQueue::new(),
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -576,8 +579,52 @@ impl World {
     }
 
     /// Step the simulation by one 30 Hz tick using normalized `ControlValues` and spatial collision.
+
+    /// Emit appropriate 2D/3D impact, shield, pain, and death audio events (Phase 7.5).
+    pub fn emit_damage_audio(&mut self, target_idx: usize, prev_shield: f32, prev_hp: f32) {
+        if target_idx >= MAX_BIPEDS {
+            return;
+        }
+        let b = &self.bipeds[target_idx];
+        let pos = b.pos;
+        if b.is_player {
+            if prev_shield > 0.0 && b.shield <= 0.0 {
+                self.audio_queue.push_2d(pack_format::SoundId::ShieldDepleted, 0.95);
+            } else if prev_shield > b.shield {
+                self.audio_queue.push_2d(pack_format::SoundId::ShieldHit, 0.85);
+            }
+            return;
+        }
+        let died = prev_hp > 0.0 && b.health <= 0.0;
+        if died {
+            if !self.audio_queue.dialog_combat_played && b.team == TEAM_COVENANT {
+                self.audio_queue.dialog_combat_played = true;
+                self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
+            }
+            match self.ai[target_idx].actor_kind {
+                ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteDeath, pos, 0.95),
+                ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.9),
+                _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.85),
+            }
+        } else if (self.tick_count & 3) == 0 {
+            match self.ai[target_idx].actor_kind {
+                ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::ElitePain, pos, 0.75),
+                ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.75),
+                _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.7),
+            }
+        }
+    }
+
     pub fn tick_controls_world(&mut self, cv: ControlValues, col: CollisionWorld<'_>) {
         let collision_tris = col.tris;
+        self.audio_queue.clear_tick();
+        if self.tick_count == 1 && !self.audio_queue.music_playing {
+            self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
+        }
+        if self.tick_count == 30 && !self.audio_queue.dialog_intro_played {
+            self.audio_queue.dialog_intro_played = true;
+            self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogIntro, None, 0.95);
+        }
         self.last_shot_hit = false;
         self.aim_assist_active = false;
 
@@ -665,8 +712,10 @@ impl World {
             let spec = b.current_weapon_spec();
             let wslot = &mut b.weapons[b.active_weapon as usize];
             let auto_reload = cv.fire && wslot.mag_ammo == 0;
+            let mut started_reload: Option<WeaponKind> = None;
             if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
                 b.reload_timer = spec.reload_ticks;
+                started_reload = Some(wslot.kind);
             }
             if b.reload_timer > 0 {
                 b.reload_timer -= 1;
@@ -683,6 +732,9 @@ impl World {
             if b.melee_cooldown > 0 {
                 b.melee_cooldown -= 1;
             }
+            let player_moving_ground = b.on_ground && (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]) > 0.35;
+            let player_pos_now = b.pos;
+            let dryfire_now = cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.weapons[b.active_weapon as usize].mag_ammo == 0 && b.weapons[b.active_weapon as usize].reserve_ammo == 0;
 
             // Step 2.9: Aim assist pull toward nearest non-player biped inside weapon cone
             let eye = b.eye_pos();
@@ -721,6 +773,29 @@ impl World {
                 aim_dir = target_dir;
             }
 
+            if let Some(rk) = started_reload {
+                let rsid = if rk == WeaponKind::Pistol {
+                    pack_format::SoundId::PistolReload
+                } else {
+                    pack_format::SoundId::AssaultRifleReload
+                };
+                self.audio_queue.push_2d(rsid, 0.8);
+            }
+            if dryfire_now {
+                self.bipeds[pi].fire_cooldown = 10;
+                self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.7);
+            }
+            if player_moving_ground {
+                if self.audio_queue.footstep_timer == 0 {
+                    self.audio_queue.footstep_timer = 13;
+                    self.audio_queue.push_3d(pack_format::SoundId::Footstep, player_pos_now, 0.45);
+                } else {
+                    self.audio_queue.footstep_timer -= 1;
+                }
+            } else {
+                self.audio_queue.footstep_timer = 4;
+            }
+
             // Step 2.8: Weapon Fire (hitscan raycast against world + bipeds)
             let can_fire = {
                 let b = &self.bipeds[pi];
@@ -728,8 +803,15 @@ impl World {
             };
             if can_fire {
                 let spec = self.bipeds[pi].current_weapon_spec();
+                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
                 self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
                 self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
+                let fsid = if wkind == WeaponKind::Pistol {
+                    pack_format::SoundId::PistolFire
+                } else {
+                    pack_format::SoundId::AssaultRifleFire
+                };
+                self.audio_queue.push_2d(fsid, 0.92);
 
                 let world_hit = raycast_world(eye, aim_dir, spec.range_wu, col);
                 self.emit_sound(eye, 10.0, TEAM_HUMAN);
@@ -756,12 +838,17 @@ impl World {
                 let mpos = [eye[0] + aim_dir[0] * 0.55, eye[1] + aim_dir[1] * 0.55, eye[2] + aim_dir[2] * 0.55 - 0.1];
                 self.spawn_particle(mpos, [0.0, 0.0, 0.2], 0xE040_D0FF, 0.045, 2);
                 if let Some((ti, hit_t)) = hit_biped {
+                    let prev_sh = self.bipeds[ti].shield;
+                    let prev_hp = self.bipeds[ti].health;
                     self.bipeds[ti].apply_damage(spec.damage);
+                    self.emit_damage_audio(ti, prev_sh, prev_hp);
                     self.last_shot_hit = true;
                     let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
+                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, hp, 0.6);
                     self.spawn_particle(hp, [0.0, 0.0, 0.8], 0xFF80_FF40, 0.05, 6);
                 } else if let Some(wh) = world_hit {
                     self.add_decal(wh.point, wh.normal);
+                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
                 }
             }
 
@@ -775,11 +862,13 @@ impl World {
                     aim_dir[2] * 7.5 + 1.5,
                 ];
                 let _ = self.spawn_projectile(ProjectileKind::FragGrenade, pi as u16, gpos, gvel, 75);
+                self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.85);
             }
 
             // Melee hit check (L + R)
             if cv.melee && self.bipeds[pi].melee_cooldown == 0 {
                 self.bipeds[pi].melee_cooldown = 18;
+                let mut melee_hit: Option<(usize, f32, f32)> = None;
                 for (ti, tb) in self.bipeds.iter_mut().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
                         continue;
@@ -788,10 +877,17 @@ impl World {
                     let dy = tb.pos[1] - eye[1];
                     let dz = (tb.pos[2] + 0.42) - eye[2];
                     if dx * dx + dy * dy + dz * dz <= 1.2 * 1.2 {
+                        let ps = tb.shield;
+                        let ph = tb.health;
                         tb.apply_damage(45.0);
+                        melee_hit = Some((ti, ps, ph));
                         self.last_shot_hit = true;
                         break;
                     }
+                }
+                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, if melee_hit.is_some() { 0.95 } else { 0.5 });
+                if let Some((ti, ps, ph)) = melee_hit {
+                    self.emit_damage_audio(ti, ps, ph);
                 }
             }
         }
@@ -822,8 +918,19 @@ impl World {
             // Shield recharge (respects per-archetype max_shield)
             if b.shield_delay_ticks > 0 {
                 b.shield_delay_ticks -= 1;
+                if b.is_player && b.shield_delay_ticks == 0 && b.shield < b.max_shield && b.health > 0.0 {
+                    self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
+                }
             } else if b.max_shield > 0.0 && b.shield < b.max_shield && b.health > 0.0 {
                 b.shield = (b.shield + 25.0 * DT).min(b.max_shield);
+            }
+            if b.is_player && b.health > 0.0 && b.shield < 18.0 {
+                if self.audio_queue.shield_low_timer == 0 {
+                    self.audio_queue.shield_low_timer = 36;
+                    self.audio_queue.push_2d(pack_format::SoundId::ShieldLow, 0.6);
+                } else {
+                    self.audio_queue.shield_low_timer -= 1;
+                }
             }
 
             let prev_pos = b.pos;
@@ -914,6 +1021,9 @@ impl World {
                         p.vel[0] = (p.vel[0] - 1.45 * vn * hit.normal[0]) * 0.7;
                         p.vel[1] = (p.vel[1] - 1.45 * vn * hit.normal[1]) * 0.7;
                         p.vel[2] = (p.vel[2] - 1.45 * vn * hit.normal[2]) * 0.7;
+                        if vn.abs() > 0.8 {
+                            self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, 0.7);
+                        }
                     } else {
                         p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                     }
@@ -941,6 +1051,7 @@ impl World {
                         }
                     }
                     self.emit_sound(p.pos, 16.0, owner_team);
+                    self.audio_queue.push_3d(pack_format::SoundId::FragExplode, p.pos, 1.0);
                     for k in 0..8 {
                         let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
                         let (sa, ca) = sim_sin_cos(ang);
@@ -987,8 +1098,17 @@ impl World {
 
                     if let Some((bi, ht)) = hit_b {
                         let dmg = if p.kind == ProjectileKind::PlasmaBolt { 8.5 } else { 6.5 };
+                        let ps = self.bipeds[bi].shield;
+                        let ph = self.bipeds[bi].health;
                         self.bipeds[bi].apply_damage(dmg);
+                        self.emit_damage_audio(bi, ps, ph);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
+                        let hsid = if p.kind == ProjectileKind::PlasmaBolt {
+                            pack_format::SoundId::PlasmaRifleHit
+                        } else {
+                            pack_format::SoundId::BulletImpact
+                        };
+                        self.audio_queue.push_3d(hsid, hp, 0.75);
                         let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
                         self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.055, 6);
                         hit_something = true;

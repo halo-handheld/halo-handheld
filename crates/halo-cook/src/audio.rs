@@ -1,0 +1,395 @@
+//! Phase 7 Audio Cooker: Xbox `snd!` -> `sounds.hbnk` + `*.hstr` streams (Steps 7.1, 7.8, 7.9, 7.11).
+
+use bytemuck::bytes_of;
+use halo_tags::audio::{extract_sound_by_name, has_dialogue_subtitles, ExtractedSound};
+use halo_tags::HaloMap;
+use pack_format::adpcm::{
+    decode_mono_block, decode_stereo_block, encode_mono_block, encode_stereo_block,
+    XBOX_ADPCM_BLOCK_SAMPLES, XBOX_ADPCM_MONO_BLOCK_BYTES, XBOX_ADPCM_STEREO_BLOCK_BYTES,
+};
+use pack_format::{
+    PackSoundEntry, SoundBankHeader, SoundId, StreamHeader, AUDIO_BUDGET_KB,
+    DEFAULT_STREAM_LENGTH_LIMIT_MS, SOUND_BANK_MAGIC, SOUND_BANK_VERSION, SOUND_FLAG_LOOPING,
+    SOUND_FLAG_STREAM, STREAM_MAGIC, STREAM_TOTAL_BUF_KB, STREAM_VERSION,
+};
+
+pub struct CookedStreamFile {
+    pub filename: String,
+    pub sound_id: SoundId,
+    pub duration_ms: u32,
+    pub bytes: Vec<u8>,
+}
+
+pub struct CookedAudioStats {
+    pub entry_count: usize,
+    pub resident_count: usize,
+    pub stream_count: usize,
+    pub bank_bytes: usize,
+    pub stream_buf_kb: u32,
+    pub total_audio_ram_kb: u32,
+    pub stream_disk_bytes: usize,
+    pub music_snr_db: f32,
+    pub has_subtitles: bool,
+    pub length_limit_ms: u32,
+}
+
+pub struct CookedAudioMission {
+    pub bank_bytes: Vec<u8>,
+    pub streams: Vec<CookedStreamFile>,
+    pub stats: CookedAudioStats,
+}
+
+fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
+    // (candidate tag paths, chain_all_perms, is_looping)
+    match id {
+        SoundId::AssaultRifleFire => (&[r"sound\sfx\weapons\assault rifle\fire"], false, false),
+        SoundId::AssaultRifleDryFire => (&[r"sound\sfx\weapons\assault rifle\dryfire"], false, false),
+        SoundId::AssaultRifleReload => (&[r"sound\sfx\weapons\weapon_anims\ar_reload"], false, false),
+        SoundId::AssaultRifleReady => (&[r"sound\sfx\weapons\assault rifle\weapon ready"], false, false),
+        SoundId::PistolFire => (&[r"sound\sfx\weapons\pistol\fire"], false, false),
+        SoundId::PistolReload => (&[r"sound\sfx\weapons\weapon_anims\pistol_reload", r"sound\sfx\weapons\weapon_anims\ar_reload"], false, false),
+        SoundId::PlasmaRifleFire => (&[r"sound\sfx\weapons\plasma rifle\fire"], false, false),
+        SoundId::PlasmaRifleHit => (&[r"sound\sfx\weapons\plasma rifle\plasmahit"], false, false),
+        SoundId::PlasmaPistolFire => (&[r"sound\sfx\weapons\plasma rifle\chargefire", r"sound\sfx\weapons\plasma rifle\fire"], false, false),
+        SoundId::FragThrow => (&[r"sound\sfx\weapons\frag grenade\throwgren"], false, false),
+        SoundId::FragBounce => (&[r"sound\sfx\weapons\frag grenade\bouncedirt"], false, false),
+        SoundId::FragExplode => (&[r"sound\sfx\weapons\frag grenade\expl"], false, false),
+        SoundId::MeleeImpact => (&[r"sound\sfx\impulse\melee\assault_impact"], false, false),
+        SoundId::BulletImpact => (&[r"sound\sfx\weapons\shield fx\hits"], false, false),
+        SoundId::ShieldHit => (&[r"sound\sfx\ui\shield_hit"], false, false),
+        SoundId::ShieldLow => (&[r"sound\sfx\ui\shield_low"], false, false),
+        SoundId::ShieldDepleted => (&[r"sound\sfx\ui\shield_depleted"], false, false),
+        SoundId::ShieldCharge => (&[r"sound\sfx\ui\shield_charge"], false, false),
+        SoundId::Footstep => (&[r"sound\sfx\impulse\footsteps\cyborg\grtcement\walk", r"sound\sfx\impulse\footsteps\cyborg\dirt\walk"], false, false),
+        SoundId::ElitePain => (&[r"sound\dialog\elite\conditional\combat2\involuntary\painmajor"], false, false),
+        SoundId::EliteDeath => (&[r"sound\dialog\elite\conditional\combat2\involuntary\deathquiet"], false, false),
+        SoundId::GruntPain => (&[r"sound\dialog\grunt\conditional\combat2\involuntary\pain_body_major"], false, false),
+        SoundId::GruntFlee => (&[r"sound\dialog\grunt\conditional\combat2\armsflailing\panic_run_away"], false, false),
+        SoundId::MarinePain => (&[r"sound\dialog\marines\bisenti\conditional\combat2\involuntary\painmajor"], false, false),
+        SoundId::WarthogEngine => (&[r"sound\sfx\vehicles\warthog_7_engine"], false, true),
+        SoundId::WarthogChaingun => (&[r"sound\sfx\weapons\chaingun\fire"], false, false),
+        SoundId::BansheeEngine => (&[r"sound\sfx\vehicles\banshee_engine", r"sound\sfx\vehicles\warthog_7_engine"], false, true),
+        SoundId::PelicanEngine => (&[r"sound\sfx\vehicles\pelican_engine"], false, true),
+        SoundId::MusicLoop => (&[r"sound\music\haloperc\loops", r"sound\music\strnglp2\loops"], true, true),
+        SoundId::DialogIntro => (&[r"sound\dialog\a10\a10_080_cryotech", r"sound\dialog\a30\a30_040_cortana"], false, false),
+        SoundId::DialogCombat => (&[r"sound\dialog\a10\a10_682_cortana", r"sound\dialog\a30\a30_060_cortana"], false, false),
+    }
+}
+
+/// Compute Signal-to-Noise Ratio in dB between reference PCM and decoded PCM (Step 7.1).
+pub fn compute_snr_db(reference: &[i16], decoded: &[i16]) -> f32 {
+    let n = reference.len().min(decoded.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sig = 0.0f64;
+    let mut err = 0.0f64;
+    for i in 0..n {
+        let r = reference[i] as f64;
+        let d = (reference[i] as f64) - (decoded[i] as f64);
+        sig += r * r;
+        err += d * d;
+    }
+    if err < 1e-9 {
+        return 99.0;
+    }
+    (10.0 * (sig / err).log10()) as f32
+}
+
+/// Downsample 44.1 kHz stereo Xbox IMA ADPCM to 22.05 kHz stereo Xbox IMA ADPCM,
+/// returning `(encoded_bytes, snr_db)`.
+fn resample_stereo_44k_to_22k(adpcm_44k: &[u8]) -> (Vec<u8>, f32) {
+    let blk_cnt = adpcm_44k.len() / XBOX_ADPCM_STEREO_BLOCK_BYTES;
+    let mut l_44 = Vec::with_capacity(blk_cnt * XBOX_ADPCM_BLOCK_SAMPLES);
+    let mut r_44 = Vec::with_capacity(blk_cnt * XBOX_ADPCM_BLOCK_SAMPLES);
+    let mut dl = [0i16; XBOX_ADPCM_BLOCK_SAMPLES];
+    let mut dr = [0i16; XBOX_ADPCM_BLOCK_SAMPLES];
+    for bi in 0..blk_cnt {
+        let off = bi * XBOX_ADPCM_STEREO_BLOCK_BYTES;
+        let blk: &[u8; XBOX_ADPCM_STEREO_BLOCK_BYTES] = adpcm_44k[off..off + 72].try_into().unwrap();
+        decode_stereo_block(blk, &mut dl, &mut dr);
+        l_44.extend_from_slice(&dl);
+        r_44.extend_from_slice(&dr);
+    }
+    // 2:1 box-filtered decimation to 22,050 Hz
+    let n22 = l_44.len() / 2;
+    let mut l_22 = Vec::with_capacity(n22);
+    let mut r_22 = Vec::with_capacity(n22);
+    for i in 0..n22 {
+        l_22.push(((l_44[i * 2] as i32 + l_44[i * 2 + 1] as i32) >> 1) as i16);
+        r_22.push(((r_44[i * 2] as i32 + r_44[i * 2 + 1] as i32) >> 1) as i16);
+    }
+    // Encode to 72-byte stereo Xbox IMA ADPCM blocks & measure round-trip SNR
+    let out_blocks = n22 / XBOX_ADPCM_BLOCK_SAMPLES;
+    let mut out = Vec::with_capacity(out_blocks * XBOX_ADPCM_STEREO_BLOCK_BYTES);
+    let mut il = 0i32;
+    let mut ir = 0i32;
+    let mut sig = 0.0f64;
+    let mut err = 0.0f64;
+    for bi in 0..out_blocks {
+        let s = bi * XBOX_ADPCM_BLOCK_SAMPLES;
+        let sl: &[i16; 65] = l_22[s..s + 65].try_into().unwrap();
+        let sr: &[i16; 65] = r_22[s..s + 65].try_into().unwrap();
+        let mut enc = [0u8; XBOX_ADPCM_STEREO_BLOCK_BYTES];
+        encode_stereo_block(sl, sr, &mut il, &mut ir, &mut enc);
+        decode_stereo_block(&enc, &mut dl, &mut dr);
+        for j in 0..65 {
+            let el = (sl[j] as f64) - (dl[j] as f64);
+            let er = (sr[j] as f64) - (dr[j] as f64);
+            sig += (sl[j] as f64).powi(2) + (sr[j] as f64).powi(2);
+            err += el * el + er * er;
+        }
+        out.extend_from_slice(&enc);
+    }
+    let snr = if err < 1e-9 {
+        99.0
+    } else {
+        (10.0 * (sig / err).log10()) as f32
+    };
+    (out, snr)
+}
+
+/// Normalize an extracted sound to 22,050 Hz Xbox IMA ADPCM (mono for SFX/dialog, stereo for music).
+fn normalize_sound(snd: &ExtractedSound, want_stereo: bool) -> (Vec<u8>, u8, f32) {
+    if snd.sample_rate == 22_050 && snd.channels == 1 && !want_stereo {
+        // Already exact 22.05 kHz mono Xbox IMA ADPCM — zero generational loss!
+        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_MONO_BLOCK_BYTES) * XBOX_ADPCM_MONO_BLOCK_BYTES;
+        return (snd.adpcm_data[..aligned].to_vec(), 1, 99.0);
+    }
+    if snd.sample_rate == 44_100 && snd.channels == 2 && want_stereo {
+        let (out, snr) = resample_stereo_44k_to_22k(&snd.adpcm_data);
+        return (out, 2, snr);
+    }
+    if snd.sample_rate == 22_050 && snd.channels == 2 && want_stereo {
+        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_STEREO_BLOCK_BYTES) * XBOX_ADPCM_STEREO_BLOCK_BYTES;
+        return (snd.adpcm_data[..aligned].to_vec(), 2, 99.0);
+    }
+    // Generic decode -> mono 22.05 kHz -> encode
+    let mut mono = Vec::new();
+    if snd.channels == 2 {
+        let cnt = snd.adpcm_data.len() / 72;
+        let mut dl = [0i16; 65];
+        let mut dr = [0i16; 65];
+        for bi in 0..cnt {
+            let blk: &[u8; 72] = snd.adpcm_data[bi * 72..bi * 72 + 72].try_into().unwrap();
+            decode_stereo_block(blk, &mut dl, &mut dr);
+            for j in 0..65 {
+                mono.push(((dl[j] as i32 + dr[j] as i32) >> 1) as i16);
+            }
+        }
+    } else {
+        let cnt = snd.adpcm_data.len() / 36;
+        let mut dm = [0i16; 65];
+        for bi in 0..cnt {
+            let blk: &[u8; 36] = snd.adpcm_data[bi * 36..bi * 36 + 36].try_into().unwrap();
+            decode_mono_block(blk, &mut dm);
+            mono.extend_from_slice(&dm);
+        }
+    }
+    if snd.sample_rate == 44_100 {
+        let mut down = Vec::with_capacity(mono.len() / 2);
+        for i in 0..(mono.len() / 2) {
+            down.push(((mono[i * 2] as i32 + mono[i * 2 + 1] as i32) >> 1) as i16);
+        }
+        mono = down;
+    }
+    let out_blocks = mono.len() / 65;
+    let mut out = Vec::with_capacity(out_blocks * 36);
+    let mut idx = 0i32;
+    let mut decoded_all = Vec::with_capacity(out_blocks * 65);
+    let mut dm = [0i16; 65];
+    for bi in 0..out_blocks {
+        let sl: &[i16; 65] = mono[bi * 65..bi * 65 + 65].try_into().unwrap();
+        let mut enc = [0u8; 36];
+        encode_mono_block(sl, &mut idx, &mut enc);
+        decode_mono_block(&enc, &mut dm);
+        decoded_all.extend_from_slice(&dm);
+        out.extend_from_slice(&enc);
+    }
+    let snr = compute_snr_db(&mono[..decoded_all.len()], &decoded_all);
+    (out, 1, snr)
+}
+
+pub fn stream_filename_for(id: SoundId) -> String {
+    match id {
+        SoundId::MusicLoop => "music.hstr".to_string(),
+        SoundId::DialogIntro => "dialog_intro.hstr".to_string(),
+        SoundId::DialogCombat => "dialog_combat.hstr".to_string(),
+        other => format!("stream_{}.hstr", other as u16),
+    }
+}
+
+/// Cook `sounds.hbnk` + `*.hstr` stream files for a mission map (`a10` / `a30`).
+/// Enforces Step 7.9 (all streams > `length_limit_ms`) and Step 7.11 (bank + stream bufs <= 5,120 KB).
+pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
+    let length_limit_ms = DEFAULT_STREAM_LENGTH_LIMIT_MS;
+    let has_subtitles = has_dialogue_subtitles(map);
+
+    let mut entries: Vec<PackSoundEntry> = Vec::new();
+    let mut resident_payload: Vec<u8> = Vec::new();
+    let mut streams: Vec<CookedStreamFile> = Vec::new();
+    let mut music_snr_db = 99.0f32;
+
+    for raw_id in 0..SoundId::COUNT {
+        let id = SoundId::from_u16(raw_id as u16).unwrap();
+        let (queries, chain_all, is_looping) = sound_queries(id);
+        let mut extracted: Option<ExtractedSound> = None;
+        for q in queries {
+            if let Some(s) = extract_sound_by_name(map, q, chain_all) {
+                extracted = Some(s);
+                break;
+            }
+        }
+        let Some(snd) = extracted else {
+            continue;
+        };
+
+        let want_stereo = matches!(id, SoundId::MusicLoop);
+        let (adpcm, channels, snr) = normalize_sound(&snd, want_stereo);
+        if matches!(id, SoundId::MusicLoop) {
+            music_snr_db = snr;
+        }
+        let blk_sz = if channels == 2 { 72 } else { 36 };
+        let blocks = adpcm.len() / blk_sz;
+        let samples = blocks * XBOX_ADPCM_BLOCK_SAMPLES;
+        let duration_ms = ((samples as u64 * 1000) / 22_050) as u32;
+
+        // Step 7.9: sounds longer than `length_limit_ms` (5,000 ms) stream from Memory Stick!
+        let is_stream = duration_ms > length_limit_ms;
+        let mut flags: u16 = 0;
+        if is_stream {
+            flags |= SOUND_FLAG_STREAM;
+        }
+        if is_looping {
+            flags |= SOUND_FLAG_LOOPING;
+        }
+
+        let (def_min, def_max) = id.default_range();
+        let (min_dist, max_dist) = if snd.max_dist > snd.min_dist && snd.max_dist > 0.1 {
+            (snd.min_dist, snd.max_dist)
+        } else {
+            (def_min, def_max)
+        };
+
+        if is_stream {
+            // Write standalone `.hstr` file next to packs
+            let sh = StreamHeader {
+                magic: STREAM_MAGIC,
+                version: STREAM_VERSION,
+                sound_id: id as u16,
+                channels,
+                is_looping: if is_looping { 1 } else { 0 },
+                sample_rate: 22_050,
+                data_bytes: adpcm.len() as u32,
+                duration_ms,
+            };
+            let mut sbuf = Vec::with_capacity(core::mem::size_of::<StreamHeader>() + adpcm.len());
+            sbuf.extend_from_slice(bytes_of(&sh));
+            sbuf.extend_from_slice(&adpcm);
+            streams.push(CookedStreamFile {
+                filename: stream_filename_for(id),
+                sound_id: id,
+                duration_ms,
+                bytes: sbuf,
+            });
+            entries.push(PackSoundEntry {
+                sound_id: id as u16,
+                class: id.default_class() as u8,
+                channels,
+                sample_rate: 22_050,
+                flags,
+                min_dist,
+                max_dist,
+                data_offset: 0,
+                data_bytes: adpcm.len() as u32,
+                duration_ms,
+            });
+        } else {
+            // Resident in `sounds.hbnk` (4-byte aligned offset)
+            while resident_payload.len() % 4 != 0 {
+                resident_payload.push(0);
+            }
+            let rel_off = resident_payload.len() as u32;
+            resident_payload.extend_from_slice(&adpcm);
+            entries.push(PackSoundEntry {
+                sound_id: id as u16,
+                class: id.default_class() as u8,
+                channels,
+                sample_rate: 22_050,
+                flags,
+                min_dist,
+                max_dist,
+                data_offset: rel_off,
+                data_bytes: adpcm.len() as u32,
+                duration_ms,
+            });
+        }
+    }
+
+    let hdr_sz = core::mem::size_of::<SoundBankHeader>();
+    let tbl_sz = entries.len() * core::mem::size_of::<PackSoundEntry>();
+    let data_base = (hdr_sz + tbl_sz) as u32;
+    for e in &mut entries {
+        if (e.flags & SOUND_FLAG_STREAM) == 0 {
+            e.data_offset += data_base;
+        }
+    }
+
+    let total_bank_bytes = (data_base as usize) + resident_payload.len();
+    let hdr = SoundBankHeader {
+        magic: SOUND_BANK_MAGIC,
+        version: SOUND_BANK_VERSION,
+        entry_count: entries.len() as u16,
+        stream_count: streams.len() as u16,
+        stream_buf_budget_kb: STREAM_TOTAL_BUF_KB as u16,
+        length_limit_ms,
+        total_bytes: total_bank_bytes as u32,
+        _pad: 0,
+    };
+
+    let mut bank_bytes = Vec::with_capacity(total_bank_bytes);
+    bank_bytes.extend_from_slice(bytes_of(&hdr));
+    for e in &entries {
+        bank_bytes.extend_from_slice(bytes_of(e));
+    }
+    bank_bytes.extend_from_slice(&resident_payload);
+
+    let bank_kb = ((bank_bytes.len() + 1023) / 1024) as u32;
+    let total_audio_ram_kb = bank_kb + STREAM_TOTAL_BUF_KB;
+    if total_audio_ram_kb > AUDIO_BUDGET_KB {
+        return Err(format!(
+            "Step 7.11 audio memory budget exceeded: {} KB (bank {} KB + stream bufs {} KB) > {} KB",
+            total_audio_ram_kb, bank_kb, STREAM_TOTAL_BUF_KB, AUDIO_BUDGET_KB
+        ));
+    }
+
+    // Step 7.9 invariant: every stream file must exceed length_limit_ms
+    for st in &streams {
+        if st.duration_ms <= length_limit_ms {
+            return Err(format!(
+                "Step 7.9 stream {} duration {} ms <= length limit {} ms",
+                st.filename, st.duration_ms, length_limit_ms
+            ));
+        }
+    }
+
+    let stream_disk_bytes: usize = streams.iter().map(|s| s.bytes.len()).sum();
+    let stats = CookedAudioStats {
+        entry_count: entries.len(),
+        resident_count: entries.len() - streams.len(),
+        stream_count: streams.len(),
+        bank_bytes: bank_bytes.len(),
+        stream_buf_kb: STREAM_TOTAL_BUF_KB,
+        total_audio_ram_kb,
+        stream_disk_bytes,
+        music_snr_db,
+        has_subtitles,
+        length_limit_ms,
+    };
+
+    Ok(CookedAudioMission {
+        bank_bytes,
+        streams,
+        stats,
+    })
+}

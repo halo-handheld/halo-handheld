@@ -10,6 +10,7 @@
 mod hud;
 mod memory;
 mod models;
+mod audio;
 mod stream;
 #[cfg(feature = "profiler")]
 mod overlay;
@@ -328,6 +329,7 @@ fn psp_main() {
 
 unsafe fn psp_main_inner() {
     psp::enable_home_button();
+    unsafe { let _ = sys::scePowerSetClockFrequency(333, 333, 166); }
 
     let mut boot_mem = match BootMemory::reserve() {
         Some(m) => m,
@@ -550,6 +552,17 @@ unsafe fn psp_main_inner() {
         let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/record_video.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
     };
+    let voice_stress = {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/voice_stress.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
+    };
+    let audio_map_dir = if map_tag == "A30" {
+        "ms0:/PSP/GAME/HALO/packs/a30"
+    } else {
+        "ms0:/PSP/GAME/HALO/packs/a10"
+    };
+    let audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
+    let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
     {
         let sfd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
@@ -732,6 +745,19 @@ unsafe fn psp_main_inner() {
         world.tick_pad(pad_tick, col_world);
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
         let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_only_start, t_sim_end));
+        {
+            let pl = world.player();
+            let (sy, cy) = halo_sim::sim_sin_cos(pl.yaw);
+            // Halo Z-up: forward = (cy, sy, 0), right = (sy, -cy, 0)
+            let listener_right = [sy, -cy, 0.0];
+            audio::submit_tick_events(
+                world.audio_queue.slice(),
+                pl.eye_pos(),
+                listener_right,
+                world.tick_count,
+                voice_stress,
+            );
+        }
         let _ = t_sim_start;
 
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
@@ -1222,6 +1248,7 @@ unsafe fn psp_main_inner() {
         sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
         let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
         last_ge_ms = us_to_ms(elapsed_us(ge_start_us, ge_end_us));
+        audio::signal_vblank_window();
 
         while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
             sys::sceDisplayWaitVblankStart();
@@ -1296,6 +1323,7 @@ unsafe fn psp_main_inner() {
 
         #[cfg(feature = "profiler")]
         {
+            let (cpu_audio_ms, audio_voices, audio_underruns) = audio::take_frame_audio_stats();
             profiler.record(FrameSample {
                 frame: frame_idx,
                 vblanks,
@@ -1307,9 +1335,9 @@ unsafe fn psp_main_inner() {
                 triangles: triangles_drawn,
                 far_tile_triangles,
                 texture_changes,
-                cpu_audio_ms: 0.0,
-                audio_voices: 0,
-                audio_underruns: 0,
+                cpu_audio_ms,
+                audio_voices,
+                audio_underruns,
                 arena_high_water_kb: arena_hw_kb,
             });
             if frame_idx == 1 || frame_idx == 60 || bsp_switched_this_frame {
@@ -1339,6 +1367,8 @@ unsafe fn psp_main_inner() {
                     bsp_switches: streamer.switches_completed,
                     last_stream_ms: streamer.last_stream_ms,
                     last_stream_mbps: streamer.last_stream_mbps,
+                    audio_bank_kb: audio_info.bank_kb,
+                    audio_stream_buf_kb: audio_info.stream_buf_kb,
                 };
                 let mut mtxt = halo_prof::StackBuf::<1024>::new();
                 let _ = mem_rep.write_report(&mut mtxt);
@@ -1392,10 +1422,16 @@ unsafe fn psp_main_inner() {
                     }
                 }
             }
-            if profiler.recorded_count() == 60
+            if (!voice_stress && profiler.recorded_count() == 60)
+                || (voice_stress && profiler.recorded_count() == 900)
                 || (!profiler.is_written() && profiler.recorded_count() >= overlay::MAX_CAPTURE_FRAMES)
             {
-                profiler.write_csv(b"ms0:/PSP/GAME/HALO/perf/a10_route.csv\0");
+                let out_path: &[u8] = if voice_stress {
+                    b"ms0:/PSP/GAME/HALO/perf/voice_stress.csv\0"
+                } else {
+                    b"ms0:/PSP/GAME/HALO/perf/a10_route.csv\0"
+                };
+                profiler.write_csv(out_path);
             }
         }
 

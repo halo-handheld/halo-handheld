@@ -235,6 +235,8 @@ pub struct Psp3000MemoryReport {
     pub bsp_switches: u32,
     pub last_stream_ms: f32,
     pub last_stream_mbps: f32,
+    pub audio_bank_kb: u32,
+    pub audio_stream_buf_kb: u32,
 }
 
 impl Psp3000MemoryReport {
@@ -248,6 +250,7 @@ impl Psp3000MemoryReport {
             && self.kernel_total_free_kb >= 6_144
             && vram_used <= self.vram_total_kb
             && self.reload_drift_bytes == 0
+            && (self.audio_bank_kb + self.audio_stream_buf_kb) <= 5_120
     }
 
     pub fn write_report<W: Write>(&self, w: &mut W) -> core::fmt::Result {
@@ -277,6 +280,9 @@ impl Psp3000MemoryReport {
         )?;
         writeln!(w, "STREAMING: switches={} last_load_ms={:.2} last_read_mbps={:.2}",
             self.bsp_switches, self.last_stream_ms, self.last_stream_mbps
+        )?;
+        writeln!(w, "AUDIO_RAM_5MB: bank={}KB stream_bufs={}KB total={}KB / 5120KB",
+            self.audio_bank_kb, self.audio_stream_buf_kb, self.audio_bank_kb + self.audio_stream_buf_kb
         )
     }
 }
@@ -382,6 +388,8 @@ mod tests {
             bsp_switches: 1,
             last_stream_ms: 42.5,
             last_stream_mbps: 115.0,
+            audio_bank_kb: 440,
+            audio_stream_buf_kb: 64,
         };
         assert!(r.is_nominal());
         let mut buf = StackBuf::<1024>::new();
