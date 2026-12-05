@@ -439,22 +439,22 @@ pub fn far_tile_far_vertices<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<
 }
 
 impl ViewConfig {
-    /// The Pillar of Autumn (`a10`): interior ship corridors (Step 2.1, PLAN.md "View distance").
+    /// The Pillar of Autumn (`a10`): interior ship corridors (full room & corridor visibility).
     pub const PILLAR_OF_AUTUMN: Self = Self {
-        fog_start: 16.0,
-        far_plane: 28.0,
-        far_switch_out: 50.0,
-        far_switch_in: 45.0,
+        fog_start: 60.0,
+        far_plane: 120.0,
+        far_switch_out: 80.0,
+        far_switch_in: 70.0,
         sky_color_abgr: 0xFF18_1412,
         distant_terrain: 0,
     };
 
-    /// Halo (`a30`): open ring valley hills (PLAN.md "View distance").
+    /// Halo (`a30`): open ring valley hills & Forerunner structures (no premature building clipping!).
     pub const HALO_OUTDOOR: Self = Self {
-        fog_start: 70.0,
-        far_plane: 140.0,
-        far_switch_out: 85.0,
-        far_switch_in: 75.0,
+        fog_start: 165.0,
+        far_plane: 340.0,
+        far_switch_out: 140.0,
+        far_switch_in: 120.0,
         sky_color_abgr: 0xFFE0_BA88,
         distant_terrain: 1,
     };

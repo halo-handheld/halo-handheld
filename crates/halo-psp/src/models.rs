@@ -14,7 +14,7 @@ use psp::sys::{
 };
 use psp::vram_alloc::SimpleVramAllocator;
 
-pub const MAX_SHARED_TEXTURES: usize = 64;
+pub const MAX_SHARED_TEXTURES: usize = 128;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -586,9 +586,17 @@ impl SharedAssets {
             }
         }
 
-        // 1. Enemies (culled by far plane + behind-camera check, Step 3.8)
+        // 1. Enemies (culled by distance + frustum, Step 3.8)
+        let ppos_e = world.player().pos;
+        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 24.0 * 24.0 } else { 48.0 * 48.0 };
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || b.health <= 0.0 {
+                continue;
+            }
+            let edx = b.pos[0] - ppos_e[0];
+            let edy = b.pos[1] - ppos_e[1];
+            let edz = b.pos[2] - ppos_e[2];
+            if edx * edx + edy * edy + edz * edz > max_bip_d2 {
                 continue;
             }
             // Step 3.8: 6-plane frustum + far-plane AABB cull on each character

@@ -22,7 +22,7 @@ use psp::sys::{
 };
 
 const PROP_PACK_CAP: usize = 1536 * 1024;
-const MAX_VISIBLE_PROPS: usize = 44;
+const MAX_VISIBLE_PROPS: usize = 30;
 
 struct PropPackSlot {
     buf_ptr: *mut u8,

@@ -236,22 +236,24 @@ impl Frustum {
     }
 }
 
-fn find_camera_cluster(clusters: &[PackCluster], cam: [f32; 3]) -> Option<u32> {
-    let mut best_inside: Option<(u32, f32)> = None;
+/// Collect ALL BSP clusters whose padded AABB contains `cam` (unioning PVS across overlapping
+/// doorway/corridor/hillside clusters so rooms & buildings NEVER pop out transparently!).
+fn find_camera_clusters(clusters: &[PackCluster], cam: [f32; 3]) -> ([u32; 8], usize) {
+    let mut out = [0u32; 8];
+    let mut cnt = 0usize;
     let mut best_near: Option<(u32, f32)> = None;
+    let pad = 0.45f32;
     for (i, c) in clusters.iter().enumerate() {
-        if cam[0] >= c.aabb_min[0]
-            && cam[0] <= c.aabb_max[0]
-            && cam[1] >= c.aabb_min[1]
-            && cam[1] <= c.aabb_max[1]
-            && cam[2] >= c.aabb_min[2]
-            && cam[2] <= c.aabb_max[2]
+        if cam[0] >= c.aabb_min[0] - pad
+            && cam[0] <= c.aabb_max[0] + pad
+            && cam[1] >= c.aabb_min[1] - pad
+            && cam[1] <= c.aabb_max[1] + pad
+            && cam[2] >= c.aabb_min[2] - pad
+            && cam[2] <= c.aabb_max[2] + pad
         {
-            let vol = (c.aabb_max[0] - c.aabb_min[0])
-                * (c.aabb_max[1] - c.aabb_min[1])
-                * (c.aabb_max[2] - c.aabb_min[2]);
-            if best_inside.map_or(true, |(_, bv)| vol < bv) {
-                best_inside = Some((i as u32, vol));
+            if cnt < out.len() {
+                out[cnt] = i as u32;
+                cnt += 1;
             }
         }
         let dx = cam[0] - c.center[0];
@@ -262,7 +264,13 @@ fn find_camera_cluster(clusters: &[PackCluster], cam: [f32; 3]) -> Option<u32> {
             best_near = Some((i as u32, d2));
         }
     }
-    best_inside.or(best_near).map(|(i, _)| i)
+    if cnt == 0 {
+        if let Some((ni, _)) = best_near {
+            out[0] = ni;
+            cnt = 1;
+        }
+    }
+    (out, cnt)
 }
 
 unsafe fn apply_surface_preset(preset: SurfacePreset) {
@@ -270,7 +278,9 @@ unsafe fn apply_surface_preset(preset: SurfacePreset) {
         SurfacePreset::Opaque => {
             sys::sceGuDisable(GuState::AlphaTest);
             sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuDepthMask(0);
+            sys::sceGuEnable(GuState::CullFace);
         }
         SurfacePreset::AlphaTest => {
             sys::sceGuEnable(GuState::AlphaTest);
@@ -1177,14 +1187,18 @@ unsafe fn psp_main_inner() {
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
-        let far_plane = view_cfg.far_plane / METERS_PER_WU;
-        let fog_start = view_cfg.fog_start / METERS_PER_WU;
+        // Enforce generous world clip planes so buildings, corridors & valleys NEVER cut out transparently!
+        // (World uses near=0.22 for 2.75x sharper 16-bit Z-buffer precision; FP weapon clears depth & uses near=0.01.)
+        let min_far = if view_cfg.distant_terrain != 0 { 88.0f32 } else { 26.0f32 };
+        let min_fog = if view_cfg.distant_terrain != 0 { 48.0f32 } else { 15.0f32 };
+        let far_plane = (view_cfg.far_plane / METERS_PER_WU).max(min_far);
+        let fog_start = (view_cfg.fog_start / METERS_PER_WU).max(min_fog);
         let fov_deg = if player.scoped { 38.0f32 } else { 65.0f32 };
         let half_tan_y = if player.scoped { 0.3443f32 } else { 0.63707f32 };
 
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
-        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.08, far_plane);
+        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.22, far_plane);
 
         let (syaw, cyaw) = sim_sin_cos(player.yaw);
         let (spitch, cpitch) = sim_sin_cos(player.pitch);
@@ -1215,7 +1229,7 @@ unsafe fn psp_main_inner() {
             right[2] * fwd[0] - right[0] * fwd[2],
             right[0] * fwd[1] - right[1] * fwd[0],
         ];
-        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, 0.08, far_plane);
+        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, 0.22, far_plane);
 
         let mut triangles_drawn: u32 = 0;
         let mut far_tile_triangles: u32 = 0;
@@ -1276,42 +1290,70 @@ unsafe fn psp_main_inner() {
             if let Some(hdr) = parse_header(bytes) {
                 let textures = pack_textures(bytes, hdr).unwrap_or(&[]);
                 if let Some(clusters) = pack_clusters(bytes, hdr) {
-                    let cam_cl = find_camera_cluster(clusters, cam_pos);
+                    let (cam_cls, cam_cl_cnt) = find_camera_clusters(clusters, cam_pos);
                     let vis_table = if hdr.visibility_offset != 0 {
                         bytes.get(hdr.visibility_offset as usize..).unwrap_or(&[])
                     } else {
                         &[]
                     };
 
-                    let mut vis_clusters = [0usize; 256];
+                    let mut vis_pairs = [(0usize, 0.0f32); 256];
                     let mut vis_count = 0usize;
                     for (ci, cl) in clusters.iter().enumerate() {
                         if cl.vertex_count == 0 {
                             continue;
                         }
-                        if let Some(from) = cam_cl {
-                            if !vis_table.is_empty()
-                                && !cluster_visible(vis_table, hdr.cluster_count, from, ci as u32)
-                            {
-                                continue;
-                            }
-                        }
                         if !frustum.intersects_aabb(cl.aabb_min, cl.aabb_max) {
                             continue;
                         }
-                        if active_mission_id == 0 {
-                            let nx = cam_pos[0].clamp(cl.aabb_min[0], cl.aabb_max[0]) - cam_pos[0];
-                            let ny = cam_pos[1].clamp(cl.aabb_min[1], cl.aabb_max[1]) - cam_pos[1];
-                            let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
-                            if nx * nx + ny * ny + nz * nz > 26.0 * 26.0 {
+                        let nx = cam_pos[0].clamp(cl.aabb_min[0], cl.aabb_max[0]) - cam_pos[0];
+                        let ny = cam_pos[1].clamp(cl.aabb_min[1], cl.aabb_max[1]) - cam_pos[1];
+                        let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
+                        let dist_sq = nx * nx + ny * ny + nz * nz;
+                        // Union PVS across all overlapping camera clusters + never PVS-cull touching doorway (< 2.5 wu)!
+                        if cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
+                            let mut any_vis = false;
+                            for k in 0..cam_cl_cnt {
+                                if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
+                                    any_vis = true;
+                                    break;
+                                }
+                            }
+                            if !any_vis {
                                 continue;
                             }
                         }
-                        if vis_count < vis_clusters.len() {
-                            vis_clusters[vis_count] = ci;
+                        if vis_count < vis_pairs.len() {
+                            vis_pairs[vis_count] = (ci, dist_sq);
                             vis_count += 1;
                         }
                     }
+                    // Sort visible clusters front-to-back so nearest rooms, walls & cliffs ALWAYS draw 100% solid!
+                    for i in 1..vis_count {
+                        let key = vis_pairs[i];
+                        let mut j = i;
+                        while j > 0 && vis_pairs[j - 1].1 > key.1 {
+                            vis_pairs[j] = vis_pairs[j - 1];
+                            j -= 1;
+                        }
+                        vis_pairs[j] = key;
+                    }
+                    let bsp_tri_budget: u32 = if view_cfg.distant_terrain != 0 { 4_600 } else { 6_800 };
+                    let mut vis_clusters = [0usize; 256];
+                    let mut keep_vis = 0usize;
+                    let mut acc_bsp_tris = 0u32;
+                    for i in 0..vis_count {
+                        let ci = vis_pairs[i].0;
+                        let cl_tris = clusters[ci].vertex_count / 3;
+                        // Always draw the player's current/nearest cluster even if large; cap distant background rooms!
+                        if keep_vis > 0 && acc_bsp_tris + cl_tris > bsp_tri_budget {
+                            continue;
+                        }
+                        acc_bsp_tris += cl_tris;
+                        vis_clusters[keep_vis] = ci;
+                        keep_vis += 1;
+                    }
+                    vis_count = keep_vis;
 
                     sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
                     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
@@ -1451,12 +1493,13 @@ unsafe fn psp_main_inner() {
 
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let sw_out = view_cfg.far_switch_out / METERS_PER_WU;
-                        let sw_in = view_cfg.far_switch_in / METERS_PER_WU;
+                        let sw_out = 52.0f32;
+                        let sw_in = 45.0f32;
+                        let mut near_tile_tris = 0u32;
                         apply_surface_preset(SurfacePreset::Opaque);
 
-                        let mut far_list = [0usize; 256];
-                        let mut far_list_len = 0usize;
+                        let mut ft_order = [(0usize, 0.0f32); 256];
+                        let mut ft_cnt = 0usize;
                         for (ti, tile) in far_tiles.iter().enumerate().take(256) {
                             if !frustum.intersects_aabb(tile.aabb_min, tile.aabb_max) {
                                 continue;
@@ -1468,14 +1511,32 @@ unsafe fn psp_main_inner() {
                             let dy = ny - cam_pos[1];
                             let dz = nz - cam_pos[2];
                             let depth = psp_math::sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            ft_order[ft_cnt] = (ti, depth);
+                            ft_cnt += 1;
+                        }
+                        for i in 1..ft_cnt {
+                            let key = ft_order[i];
+                            let mut j = i;
+                            while j > 0 && ft_order[j - 1].1 > key.1 {
+                                ft_order[j] = ft_order[j - 1];
+                                j -= 1;
+                            }
+                            ft_order[j] = key;
+                        }
+                        let mut far_list = [0usize; 256];
+                        let mut far_list_len = 0usize;
+                        for &(ti, depth) in &ft_order[..ft_cnt] {
+                            let tile = &far_tiles[ti];
                             if tile_is_far[ti] {
                                 if depth < sw_in { tile_is_far[ti] = false; }
                             } else if depth >= sw_out {
                                 tile_is_far[ti] = true;
                             }
 
-                            if tile_is_far[ti] && tile.far_vertex_count > 0 {
-                                if far_list_len < far_list.len() {
+                            let force_far = near_tile_tris > 2_800;
+                            if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 {
+                                // Skip steep vertical cliff-spanning heightmap tiles (their real cliffs live in solid BSP!)
+                                if tile.aabb_max[2] - tile.aabb_min[2] <= 10.0 && far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
                                     far_list_len += 1;
                                 }
@@ -1516,13 +1577,16 @@ unsafe fn psp_main_inner() {
                                             ptr::null_mut(),
                                             verts.as_ptr() as *const c_void,
                                         );
-                                        triangles_drawn += (verts.len() / 3) as u32;
+                                        let nt = (verts.len() / 3) as u32;
+                                        near_tile_tris += nt;
+                                        triangles_drawn += nt;
                                     }
                                 }
                             }
                         }
 
                         if far_list_len > 0 {
+                            sys::sceGuDisable(GuState::CullFace);
                             let sheet_idx = fhdr.far_sheet_tex_index as usize;
                             if sheet_idx < textures.len() && sheet_idx < MAX_CACHED_TEXTURES && !tex_pixel_ptrs[sheet_idx].is_null() {
                                 let tx = &textures[sheet_idx];
@@ -1534,6 +1598,7 @@ unsafe fn psp_main_inner() {
                                 texture_changes += 1;
                             } else {
                                 sys::sceGuDisable(GuState::Texture2D);
+                                sys::sceGuColor(0xFF2E_442C);
                             }
                             for &ti in &far_list[..far_list_len] {
                                 let tile = &far_tiles[ti];
@@ -1556,6 +1621,8 @@ unsafe fn psp_main_inner() {
                                     triangles_drawn += ftris;
                                 }
                             }
+                            sys::sceGuColor(0xFFFF_FFFF);
+                            sys::sceGuEnable(GuState::CullFace);
                         }
                     }
 
@@ -1578,7 +1645,7 @@ unsafe fn psp_main_inner() {
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Animated Doors, Cryo Tubes, Trees, Pickups) ---
             {
                 let fp_reserve = if player_in_veh.is_some() || player.scoped { 0u32 } else { 3_620u32 };
-                let prop_budget = 14_850u32.saturating_sub(triangles_drawn + fp_reserve).min(3_200);
+                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(2_600);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
                     &frustum.planes,

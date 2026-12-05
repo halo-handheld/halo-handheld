@@ -29,12 +29,14 @@ pub struct BuiltFarTile {
 /// Returns true if a surface belongs to outdoor terrain eligible for 32 m x 32 m distant terrain tiles.
 pub fn is_outdoor_terrain_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
+    // Keep vertical cliffs & rock walls as crisp 3D BSP geometry (never flatten vertical cliffs into a 2D heightmap!)
+    if s.contains("cliff") || s.contains("wall") || s.contains("metal") || s.contains("forerunner") {
+        return false;
+    }
     s.contains("beach")
         || s.contains("sand")
         || s.contains("grass")
         || s.contains("ground")
-        || s.contains("cliff")
-        || s.contains("rock")
         || s.contains("dirt")
 }
 
@@ -165,6 +167,12 @@ pub fn build_far_terrain(
                 } else {
                     avg_c
                 };
+                // Modulate lightmap radiance with Halo outdoor olive-grass albedo so far hills match near grass!
+                let rgb = [
+                    ((rgb[0] as f32 * 0.36).min(255.0)) as u8,
+                    ((rgb[1] as f32 * 0.44).min(255.0)) as u8,
+                    ((rgb[2] as f32 * 0.26).min(255.0)) as u8,
+                ];
                 let dst = (py * FAR_TILE_TEX_DIM + px) * 4;
                 tile_rgba[dst..dst + 3].copy_from_slice(&rgb);
                 tile_rgba[dst + 3] = 255;
@@ -228,8 +236,9 @@ pub fn build_far_terrain(
                 let uv01 = grid_uv[iy + 1][ix];
                 let uv11 = grid_uv[iy + 1][ix + 1];
                 let c = [[255, 255, 255]; 3];
-                far_tris.push(Triangle { p: [p00, p10, p11], uv: [uv00, uv10, uv11], lm_uv: [[0.0; 2]; 3], color: c, texture_index: 0, preset: 0 });
-                far_tris.push(Triangle { p: [p00, p11, p01], uv: [uv00, uv11, uv01], lm_uv: [[0.0; 2]; 3], color: c, texture_index: 0, preset: 0 });
+                // PSP GE uses FrontFaceDirection::Clockwise -> emit CW winding when viewed from +Z above!
+                far_tris.push(Triangle { p: [p00, p11, p10], uv: [uv00, uv11, uv10], lm_uv: [[0.0; 2]; 3], color: c, texture_index: 0, preset: 0 });
+                far_tris.push(Triangle { p: [p00, p01, p11], uv: [uv00, uv01, uv11], lm_uv: [[0.0; 2]; 3], color: c, texture_index: 0, preset: 0 });
             }
         }
 
