@@ -124,12 +124,40 @@ const SKY_SEGS: usize = 16;
 const SKY_VERTS_COUNT: usize = SKY_SEGS * 15;
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
+const SPACE_STAR_COUNT: usize = 128;
+static mut SPACE_STARS: [ColorVert; SPACE_STAR_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SPACE_STAR_COUNT];
+
+fn init_space_stars() {
+    let mut rng: u32 = 0x1170_C0DE;
+    let mut next_f = || -> f32 {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((rng >> 8) as f32) * (1.0 / 16777216.0)
+    };
+    let palette: [u32; 4] = [0xFFFF_FFFF, 0xFFFF_E8D0, 0xFFD8_ECFF, 0xFFC0_D0E0];
+    for i in 0..SPACE_STAR_COUNT {
+        let theta = next_f() * core::f32::consts::TAU;
+        let z = next_f() * 2.0 - 1.0;
+        let r_xy = psp_math::sqrtf_approx((1.0 - z * z).max(0.0));
+        let (st, ct) = sim_sin_cos(theta);
+        let dist = 120.0f32;
+        unsafe {
+            SPACE_STARS[i] = ColorVert {
+                color: palette[i & 3],
+                x: r_xy * ct * dist,
+                y: r_xy * st * dist,
+                z: z * dist,
+            };
+        }
+    }
+}
+
 fn init_sky_dome(horizon_abgr: u32) {
     // 4-ring sky dome with a solid fog-matched horizon mist band (nadir -> +8 deg)
     // so 100%-fogged cliffs, hills, trees & buildings dissolve seamlessly into the sky!
     // Gentle Halo CE sky gradient: solid fog mist up to +20 deg (covering canyon cliff tops!)
     // then smoothly deepening toward Halo sky blue at zenith so tall fogged cliffs never silhouette!
     let mid_abgr: u32 = 0xFFD4_A46C;
+    init_space_stars();
     let zenith_abgr: u32 = 0xFFC4_8648;
     let r = 22.0f32;
     let r_mid = 17.0f32;
@@ -1002,10 +1030,12 @@ unsafe fn psp_main_inner() {
                 // Phase 10E: Step real compiled retail HaloScript bytecode VM (`scripts.hpak`)!
                 let sc_bytes = script_loader::loaded_script_bytes();
                 if !sc_bytes.is_empty() {
-                    let max_bsps = pack_format::campaign::mission_by_id(active_mission_id).bsp_count as u16;
+                    let max_bsps = 16u16; // Allow both gameplay BSPs and retail cutscene BSPs (e.g. a10 bsp7 a10_space & bsp8 x10hangar)
                     // For automated non-cutscene perf benchmarks, auto-skip intro on tick 2 so gameplay perf is measured;
                     // interactive players and `test_cutscene.flag` watch the full cutscene (Start skips anytime!).
-                    let auto_skip_perf = automated_run && !test_cutscene_flag && world.hs_vm.ticks_executed >= 2;
+                    let auto_skip_perf = automated_run && !test_cutscene_flag;
+                    let was_in_cinematic = world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control;
+                    let do_skip = start_pressed || (auto_skip_perf && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
                     let hs_acts = world.step_hs_vm(
                         sc_bytes,
                         encs,
@@ -1013,7 +1043,7 @@ unsafe fn psp_main_inner() {
                         spawns,
                         fps,
                         max_bsps,
-                        start_pressed || (auto_skip_perf && (world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control)),
+                        do_skip,
                     );
                     if auto_skip_perf {
                         world.hs_vm.fade_alpha = 0.0;
@@ -1022,9 +1052,12 @@ unsafe fn psp_main_inner() {
                         world.hs_vm.input_enabled = true;
                     }
                     if let Some(sw_bsp) = hs_acts.switch_bsp {
-                        if sw_bsp != streamer.active_bsp && script_res.switch_to_bsp.is_none() {
+                        if !auto_skip_perf && sw_bsp != streamer.active_bsp && script_res.switch_to_bsp.is_none() {
                             script_res.switch_to_bsp = Some(sw_bsp);
                         }
+                    } else if (do_skip && was_in_cinematic) && streamer.active_bsp != 0 && world.hs_vm.ticks_executed < 5_000 {
+                        // Skipping an opening cutscene (e.g. a10 x10 in BSP 7/8/1) immediately returns to BSP 0!
+                        script_res.switch_to_bsp = Some(0);
                     }
                 }
             }
@@ -1254,17 +1287,43 @@ unsafe fn psp_main_inner() {
             init_sky_dome(sky_abgr);
             last_sky_dome_abgr = sky_abgr;
         }
-        sys::sceGuClearColor(sky_abgr);
+        let hs_cam_active = !menu.is_open() && world.hs_vm.loaded && world.hs_vm.camera_control;
+        // 100% data-driven outer-space cutscene detection: interior mission switched to a huge >160 wu space BSP (e.g. a10_space)
+        let bsp_max_span = if hs_cam_active && !is_outdoor && !active_pack.is_empty() {
+            if let Some(hdr) = parse_header(active_pack) {
+                if let Some(cls) = pack_clusters(active_pack, hdr) {
+                    let mut mn = [f32::MAX; 2];
+                    let mut mx = [f32::MIN; 2];
+                    for c in cls {
+                        if c.aabb_min[0] < mn[0] { mn[0] = c.aabb_min[0]; }
+                        if c.aabb_min[1] < mn[1] { mn[1] = c.aabb_min[1]; }
+                        if c.aabb_max[0] > mx[0] { mx[0] = c.aabb_max[0]; }
+                        if c.aabb_max[1] > mx[1] { mx[1] = c.aabb_max[1]; }
+                    }
+                    (mx[0] - mn[0]).max(mx[1] - mn[1])
+                } else { 0.0 }
+            } else { 0.0 }
+        } else {
+            0.0
+        };
+        let in_space_cutscene = hs_cam_active && !is_outdoor && bsp_max_span > 160.0;
+        let clear_abgr = if in_space_cutscene { 0xFF0A_0503 } else { sky_abgr };
+        sys::sceGuClearColor(clear_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
-        let (fog_start, fog_end, far_plane) = if is_outdoor {
-            (18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
+        let (near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
+            (1.0f32, 1800.0f32, 2400.0f32, 2500.0f32)
+        } else if hs_cam_active && is_outdoor {
+            (0.22f32, 28.0f32, 92.0f32, 115.0f32)
+        } else if hs_cam_active {
+            (0.22f32, 24.0f32, 78.0f32, 95.0f32)
+        } else if is_outdoor {
+            (0.22f32, 18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
         } else {
-            (8.5f32 * zoom_mul, 22.0f32 * zoom_mul, 25.0f32 * zoom_mul)
+            (0.22f32, 8.5f32 * zoom_mul, 22.0f32 * zoom_mul, 25.0f32 * zoom_mul)
         };
-        let hs_cam_active = !menu.is_open() && world.hs_vm.loaded && world.hs_vm.camera_control;
         let fov_deg = if hs_cam_active {
             world.hs_vm.cam_fov.clamp(38.0, 88.0)
         } else if player.scoped {
@@ -1282,12 +1341,17 @@ unsafe fn psp_main_inner() {
 
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
-        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.22, far_plane);
+        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
 
-        let (cam_yaw, cam_pitch) = if hs_cam_active {
-            (world.hs_vm.cam_orient[0], world.hs_vm.cam_orient[1].clamp(-1.35, 1.35))
+        let (cam_yaw, cam_pitch, cam_roll) = if hs_cam_active {
+            // Retail Halo CE cutscene_camera_points use +pitch = look down (right-handed Ry), so negate for +Z up!
+            (
+                world.hs_vm.cam_orient[0],
+                (-world.hs_vm.cam_orient[1]).clamp(-1.35, 1.35),
+                world.hs_vm.cam_orient[2],
+            )
         } else {
-            (player.yaw, player.pitch)
+            (player.yaw, player.pitch, 0.0f32)
         };
         let (syaw, cyaw) = sim_sin_cos(cam_yaw);
         let (spitch, cpitch) = sim_sin_cos(cam_pitch);
@@ -1314,25 +1378,37 @@ unsafe fn psp_main_inner() {
         } else {
             player.eye_pos()
         };
-        let right = [syaw, -cyaw, 0.0];
-        let cam_up = [
-            right[1] * fwd[2] - right[2] * fwd[1],
-            right[2] * fwd[0] - right[0] * fwd[2],
-            right[0] * fwd[1] - right[1] * fwd[0],
+        let base_right = [syaw, -cyaw, 0.0];
+        let base_up = [
+            base_right[1] * fwd[2] - base_right[2] * fwd[1],
+            base_right[2] * fwd[0] - base_right[0] * fwd[2],
+            base_right[0] * fwd[1] - base_right[1] * fwd[0],
         ];
-        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, 0.22, far_plane);
+        let (right, cam_up) = if cam_roll.abs() > 1e-4 {
+            let (sr, cr) = sim_sin_cos(cam_roll);
+            (
+                [
+                    base_right[0] * cr + base_up[0] * sr,
+                    base_right[1] * cr + base_up[1] * sr,
+                    base_right[2] * cr + base_up[2] * sr,
+                ],
+                [
+                    base_up[0] * cr - base_right[0] * sr,
+                    base_up[1] * cr - base_right[1] * sr,
+                    base_up[2] * cr - base_right[2] * sr,
+                ],
+            )
+        } else {
+            (base_right, base_up)
+        };
+        let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, near_plane, far_plane);
 
         let mut triangles_drawn: u32 = 0;
         let mut far_tile_triangles: u32 = 0;
         let mut texture_changes: u32 = 0;
         let mut drawn_enemies_frame: u32 = 0;
 
-        let space_cutscene = hs_cam_active && ui_assets::is_loaded() && {
-            let dx = cam_pos[0] - world.spawn_pos[0];
-            let dy = cam_pos[1] - world.spawn_pos[1];
-            !is_outdoor && (dx * dx + dy * dy > 45.0 * 45.0)
-        };
-        if frontend_3d || space_cutscene {
+        if frontend_3d {
             let (rt, rtx) = ui_assets::render_ui_ringworld(frame_idx, menu.screen);
             triangles_drawn += rt;
             texture_changes += rtx;
@@ -1379,8 +1455,27 @@ unsafe fn psp_main_inner() {
                 sys::sceGuEnable(GuState::CullFace);
             }
 
-            sys::sceGuEnable(GuState::Fog);
-            sys::sceGuFog(fog_start, fog_end, sky_abgr);
+            if in_space_cutscene {
+                sys::sceGuDisable(GuState::Fog);
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::DepthTest);
+                sys::sceGuDepthMask(1);
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                sys::sceGumTranslate(&eye);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Points,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    SPACE_STAR_COUNT as i32,
+                    ptr::null_mut(),
+                    &raw const SPACE_STARS as *const c_void,
+                );
+                sys::sceGuEnable(GuState::DepthTest);
+                sys::sceGuDepthMask(0);
+            } else {
+                sys::sceGuEnable(GuState::Fog);
+                sys::sceGuFog(fog_start, fog_end, sky_abgr);
+            }
 
             let bytes = active_pack;
             if let Some(hdr) = parse_header(bytes) {
@@ -1407,7 +1502,7 @@ unsafe fn psp_main_inner() {
                         let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
                         let dist_sq = nx * nx + ny * ny + nz * nz;
                         // Union PVS across all overlapping camera clusters + never PVS-cull touching doorway (< 2.5 wu)!
-                        if cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
+                        if !in_space_cutscene && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
                             let mut any_vis = false;
                             for k in 0..cam_cl_cnt {
                                 if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
@@ -1434,7 +1529,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 10_000 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -1741,7 +1836,7 @@ unsafe fn psp_main_inner() {
 
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Animated Doors, Cryo Tubes, Trees, Pickups) ---
             {
-                let fp_reserve = if player_in_veh.is_some() || player.scoped { 0u32 } else { 3_620u32 };
+                let fp_reserve = if player_in_veh.is_some() || player.scoped || hs_cam_active || world.hs_vm.cinematic_active { 0u32 } else { 3_620u32 };
                 let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(4_200);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
@@ -1903,7 +1998,7 @@ unsafe fn psp_main_inner() {
         next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
         #[cfg(feature = "profiler")]
-        if record_video && !vid_readback_ptr.is_null() && frame_idx < 72 && (frame_idx & 1) == 0 {
+        if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < 600 && (frame_idx % 20) == 0) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
             // Force GPU -> RAM readback via sceGuCopyImage so PPSSPP Vulkan & PSP both deliver live pixels!
             let src_fb = if (frame_idx & 1) == 0 {
                 fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
@@ -1929,7 +2024,7 @@ unsafe fn psp_main_inner() {
             sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
 
             let mut ppm_path = [0u8; 64];
-            let vid_idx = (frame_idx / 2) as usize;
+            let vid_idx = if test_cutscene_flag { (frame_idx / 20) as usize } else { (frame_idx / 2) as usize };
             let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
             ppm_path[..base.len()].copy_from_slice(base);
             ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;

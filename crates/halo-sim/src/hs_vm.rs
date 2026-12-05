@@ -290,6 +290,10 @@ pub struct HsVm {
     pub active_sound_ticks: u16,
     pub recording_ticks: u16,
 
+    // Script-created / destroyed object_names bitsets (up to 512 named objects, zero-alloc)
+    pub script_created_names: [u64; 8],
+    pub script_destroyed_names: [u64; 8],
+
     // Diagnostics
     pub rng_state: u32,
     pub ticks_executed: u32,
@@ -349,6 +353,8 @@ impl HsVm {
         active_conv_ticks: 0,
         active_sound_ticks: 0,
         recording_ticks: 0,
+        script_created_names: [0u64; 8],
+        script_destroyed_names: [0u64; 8],
         rng_state: 0x117_0343,
         ticks_executed: 0,
         steps_last_tick: 0,
@@ -468,6 +474,36 @@ impl HsVm {
     }
 
     /// Skip the currently running skippable intro/mid-mission cutscene (Start button parity, ref §1.4).
+    #[inline]
+    pub fn mark_object_created(&mut self, name_idx: u16) {
+        let i = name_idx as usize;
+        if i < 512 {
+            self.script_created_names[i >> 6] |= 1u64 << (i & 63);
+            self.script_destroyed_names[i >> 6] &= !(1u64 << (i & 63));
+        }
+    }
+
+    #[inline]
+    pub fn mark_object_destroyed(&mut self, name_idx: u16) {
+        let i = name_idx as usize;
+        if i < 512 {
+            self.script_created_names[i >> 6] &= !(1u64 << (i & 63));
+            self.script_destroyed_names[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline]
+    pub fn is_object_created(&self, name_idx: u16) -> bool {
+        let i = name_idx as usize;
+        i < 512 && (self.script_created_names[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    pub fn is_object_destroyed(&self, name_idx: u16) -> bool {
+        let i = name_idx as usize;
+        i < 512 && (self.script_destroyed_names[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
     pub fn skip_cinematic(&mut self, spawn_pos: [f32; 3], spawn_facing: f32) -> Option<(Option<[f32; 3]>, Option<f32>)> {
         if !self.cinematic_active && !self.camera_control && !self.letterbox && !self.skip_active {
             return None;
@@ -497,6 +533,7 @@ impl HsVm {
         self.fade_ticks = 0;
         self.fade_total = 0;
         self.title_ticks = 0;
+        self.script_created_names = [0u64; 8];
         if self.player_suspended {
             self.player_suspended = false;
             restore_pos = Some(spawn_pos);
@@ -1144,6 +1181,28 @@ impl HsVm {
                     // Fallback for object-based look checks: true when player looks up/down
                     HsVal::bool((self.action_test_bits & (ACT_LOOK_UP | ACT_LOOK_DOWN)) != 0)
                 }
+            }
+            hs_op::OBJECT_CREATE | hs_op::OBJECT_CREATE_ANEW => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let nidx = (n.data & 0xFFFF) as u16;
+                    if nidx < 512 {
+                        self.mark_object_created(nidx);
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECT_DESTROY => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let nidx = (n.data & 0xFFFF) as u16;
+                    if nidx < 512 {
+                        self.mark_object_destroyed(nidx);
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECT_DESTROY_ALL => {
+                self.script_created_names = [0u64; 8];
+                HsVal::VOID
             }
             hs_op::UNIT_SUSPENDED => {
                 let obj = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();

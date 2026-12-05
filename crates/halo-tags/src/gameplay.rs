@@ -385,7 +385,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                     if tag.data_va >= map.magic_delta {
                         let to = (tag.data_va - map.magic_delta) as usize;
                         if let Some(r) = r_f32(&map.data, to + 0x04) {
-                            if r > 0.05 && r < 200.0 {
+                            if r > 0.05 && r < 2000.0 {
                                 bounding_radius = r;
                             }
                         }
@@ -483,6 +483,61 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 device_flags,
                 machine_flags,
             });
+        }
+    }
+
+    // Also extract script-spawned cinematic centerpiece vehicles (e.g. `glory_halo`, `x20_halo`,
+    // `scenery_bomber`, `x10_pelican_1/2`) from `scnr.vehicles` (`0x240`, palette `0x24C`, stride `120`)
+    // as `not_placed_auto` Scenery so retail HaloScript `(object_create_anew ...)` spawns them!
+    {
+        let vpal = read_palette(0x24C, false);
+        if let (Some(vcnt), Some(vva)) = (r_u32(&map.data, so + 0x240), r_u32(&map.data, so + 0x244)) {
+            if vcnt > 0 && vva >= map.magic_delta {
+                let vbase = (vva - map.magic_delta) as usize;
+                for i in 0..(vcnt as usize) {
+                    let po = vbase + i * 120;
+                    if po + 32 > map.data.len() {
+                        break;
+                    }
+                    let type_idx = r_i16(&map.data, po).unwrap_or(-1);
+                    let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
+                    let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
+                    if type_idx < 0 || (type_idx as usize) >= vpal.len() || name_idx < 0 || (not_placed_flags & 1) == 0 {
+                        continue;
+                    }
+                    let pi = &vpal[type_idx as usize];
+                    let low = pi.tag_path.to_ascii_lowercase();
+                    if !(low.contains("halo") || low.contains("fighterbomber") || low.contains("pelican") || low.contains("scorpion")) {
+                        continue;
+                    }
+                    let pos = [
+                        r_f32(&map.data, po + 8).unwrap_or(0.0),
+                        r_f32(&map.data, po + 12).unwrap_or(0.0),
+                        r_f32(&map.data, po + 16).unwrap_or(0.0),
+                    ];
+                    let rot = [
+                        r_f32(&map.data, po + 20).unwrap_or(0.0),
+                        r_f32(&map.data, po + 24).unwrap_or(0.0),
+                        r_f32(&map.data, po + 28).unwrap_or(0.0),
+                    ];
+                    out.push(ExtractedPlacedObject {
+                        kind: PlacedObjectKind::Scenery,
+                        tag_path: pi.tag_path.clone(),
+                        model_path: pi.model_path.clone(),
+                        antr_path: pi.antr_path.clone(),
+                        name_index: name_idx,
+                        pos,
+                        rot,
+                        bounding_radius: pi.bounding_radius.max(8.0),
+                        not_placed_auto: true,
+                        position_transition_secs: 1.5,
+                        door_open_secs: 2.0,
+                        machine_type: 0,
+                        device_flags: 0,
+                        machine_flags: 0,
+                    });
+                }
+            }
         }
     }
 

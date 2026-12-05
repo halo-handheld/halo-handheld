@@ -127,6 +127,7 @@ pub struct BspStreamer {
     pub active_slot: u8,
     pub active_bsp: u16,
     pub slot_lens: [usize; 2],
+    pub slot_bsps: [u16; 2],
     pub switches_completed: u32,
     pub last_stream_ms: f32,
     pub last_stream_mbps: f32,
@@ -179,6 +180,7 @@ impl BspStreamer {
             active_slot: 0,
             active_bsp: 0,
             slot_lens: [initial_len, 0],
+            slot_bsps: [0, u16::MAX],
             switches_completed: 0,
             last_stream_ms: 0.0,
             last_stream_mbps: 0.0,
@@ -212,6 +214,19 @@ impl BspStreamer {
         if target_bsp == self.active_bsp {
             return None;
         }
+        let sh = &*(&raw const STREAM);
+        let inactive = (self.active_slot ^ 1) as usize;
+        if self.slot_bsps[inactive] == target_bsp
+            && self.slot_lens[inactive] > 0
+            && sh.state.load(Ordering::Acquire) != STATE_LOADING
+        {
+            self.active_slot = inactive as u8;
+            self.active_bsp = target_bsp;
+            self.switches_completed += 1;
+            self.last_stream_ms = 0.0;
+            self.last_stream_mbps = 0.0;
+            return Some(self.slot_lens[inactive]);
+        }
         self.request_prefetch(target_bsp);
         let sh = &*(&raw const STREAM);
         if blocking {
@@ -236,6 +251,7 @@ impl BspStreamer {
             self.active_slot = new_slot;
             self.active_bsp = target_bsp;
             self.slot_lens[new_slot as usize] = new_len;
+            self.slot_bsps[new_slot as usize] = target_bsp;
             self.switches_completed += 1;
             self.last_stream_ms = load_ms;
             self.last_stream_mbps = mbps;
@@ -274,5 +290,6 @@ impl BspStreamer {
         self.active_slot = 0;
         self.active_bsp = active_bsp;
         self.slot_lens = [bsp_len, 0];
+        self.slot_bsps = [active_bsp, u16::MAX];
     }
 }

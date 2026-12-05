@@ -21,7 +21,7 @@ use psp::sys::{
     TextureFilter, TexturePixelFormat, VertexType,
 };
 
-const PROP_PACK_CAP: usize = 1536 * 1024;
+const PROP_PACK_CAP: usize = 2048 * 1024;
 const MAX_VISIBLE_PROPS: usize = 64;
 
 struct PropPackSlot {
@@ -223,13 +223,22 @@ pub unsafe fn draw_world_props(
         }
     };
 
-    // 1. Static Scenery placements (rocks, crashed escape pod, pine trees, UNSC crates/consoles)
+    // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Pelicans, displays)
+    let in_cinematic = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
     for pl in placements {
-        if pl.kind != PROP_KIND_SCENERY
+        let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
+        let is_script_mach = not_auto && pl.kind == pack_format::prop_pack::PROP_KIND_MACHINE;
+        if (pl.kind != PROP_KIND_SCENERY && !is_script_mach)
             || pl.model_index == u16::MAX
-            || (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0
             || (pl.bsp_mask & bsp_bit) == 0
         {
+            continue;
+        }
+        if not_auto {
+            if pl.name_index < 0 || !world.hs_vm.is_object_created(pl.name_index as u16) {
+                continue;
+            }
+        } else if pl.name_index >= 0 && world.hs_vm.is_object_destroyed(pl.name_index as u16) {
             continue;
         }
         let (wc, br) = world_bound(pl.pos, pl.rot, pl.model_index, pl.radius);
@@ -237,16 +246,25 @@ pub unsafe fn draw_world_props(
         let dy = wc[1] - cam_pos[1];
         let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        let lim = if pl.radius >= 1.2 { max_dist_large + br } else { max_dist_small + br };
+        let lim = if (not_auto && in_cinematic) || pl.radius >= 15.0 {
+            2500.0 + br
+        } else if pl.radius >= 1.2 {
+            max_dist_large + br
+        } else {
+            max_dist_small + br
+        };
         if d2 > lim * lim {
             continue;
         }
-        // Never frustum-cull objects right beside/around the player (prevents ship/rock near-plane pop!)
+        // Never frustum-cull objects right beside/around the player (or huge cutscene hero props!)
         let close_guard = br + 3.5;
-        if d2 > close_guard * close_guard && !sphere_in_frustum(frustum_planes, wc, br) {
+        if !(not_auto && in_cinematic && pl.radius >= 8.0)
+            && d2 > close_guard * close_guard
+            && !sphere_in_frustum(frustum_planes, wc, br)
+        {
             continue;
         }
-        let prio = if d2 <= 14.0 * 14.0 { 0u8 } else { 1u8 };
+        let prio = if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 { 0u8 } else { 1u8 };
         push_inst(DrawInst {
             model_idx: pl.model_index,
             priority: prio,
