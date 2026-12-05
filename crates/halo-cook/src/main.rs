@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, prop_pack::{cook_props_pack, dump_gameplay_report}, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -18,6 +18,8 @@ fn main() {
     let mut shared_only = false;
     let mut hud_only = false;
     let mut fp_only = false;
+    let mut props_only = false;
+    let mut dump_gameplay = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -37,6 +39,8 @@ fn main() {
             "--shared-only" => shared_only = true,
             "--hud" => hud_only = true,
             "--fp" => fp_only = true,
+            "--props" => props_only = true,
+            "--dump-gameplay" => dump_gameplay = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -70,6 +74,38 @@ fn main() {
         .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
 
     // Phase 10C: Cook unified Master Chief FP hands + weapon skeletal pack (`fp_weapons.hpak`)
+    if dump_gameplay {
+        dump_gameplay_report(&map);
+        return;
+    }
+
+    if props_only {
+        let out_dir = out_dir.unwrap_or_else(|| "out".to_string());
+        fs::create_dir_all(&out_dir).expect("create out dir");
+        match cook_props_pack(&map) {
+            Ok((bytes, st)) => {
+                let p = Path::new(&out_dir).join("props.hpak");
+                fs::write(&p, &bytes).expect("write props.hpak");
+                println!(
+                    "Cooked props pack -> {} ({:.1} KB) | models={} textures={} placements={} (machines={} pickups={} names={})",
+                    p.display(),
+                    st.pack_bytes as f64 / 1024.0,
+                    st.model_count,
+                    st.tex_count,
+                    st.placement_count,
+                    st.machine_count,
+                    st.pickup_count,
+                    st.name_count,
+                );
+            }
+            Err(e) => {
+                eprintln!("Props pack cook failed: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
     if fp_only {
         if let Some(dir) = out_dir {
             fs::create_dir_all(&dir).unwrap();

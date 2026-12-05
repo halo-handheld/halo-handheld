@@ -4,6 +4,7 @@ pub mod anim;
 pub mod audio;
 pub mod bitmap;
 pub mod font;
+pub mod gameplay;
 pub mod model;
 pub mod script;
 pub mod sha256;

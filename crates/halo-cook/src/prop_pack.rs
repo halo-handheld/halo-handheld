@@ -1,0 +1,725 @@
+//! Cooks `packs/<map>/props.hpak` (Phase 10D) + `--dump-gameplay` retail tag dump.
+//!
+//! 100% data-driven across all 10 campaign maps: extracts placed `scenery`, `machines`
+//! (doors, Cryo Tub, Look Lights, Shield Station, Beam Emitters, Torpedo Bridge), `weapons`,
+//! `equipment` (Health Packs, Overshield, Frag Grenades, Ammo), `object_names`,
+//! `player_starting_profiles`, and exact rev2 `PackGameplayGlobals`.
+
+use halo_tags::{
+    gameplay::{
+        extract_gameplay_globals, extract_object_names, extract_placed_objects,
+        extract_starting_profiles, PlacedObjectKind,
+    },
+    bitmap::DecodedBitmap,
+    model::ExtractedModel,
+    HaloMap, ShaderSurfaceKind,
+};
+use pack_format::prop_pack::{
+    fnv1a_lower, PackGameplayGlobals, PackObjectName, PackPropModel, PackPropPart,
+    PackPropPlacement, PackPropTex, PackPropVert, PackStartingProfile, PackWeaponGlobals,
+    PropPackHeader, EQIP_SUB_AR_AMMO, EQIP_SUB_FRAG_GRENADE, EQIP_SUB_HEALTH_PACK,
+    EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
+    MACH_SUB_DECOR, MACH_SUB_DOOR_AUTO, MACH_SUB_DOOR_SCRIPTED, MACH_SUB_LOOK_LIGHT,
+    MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
+    PROP_BLEND_OPAQUE, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
+    PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
+    PROP_KIND_WEAPON, PROP_MODEL_DOUBLE_LEAF, PROP_MODEL_LIFT_DOOR, PROP_PACK_MAGIC,
+    PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
+    WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
+};
+
+pub struct CookedPropStats {
+    pub pack_bytes: usize,
+    pub model_count: usize,
+    pub tex_count: usize,
+    pub placement_count: usize,
+    pub machine_count: usize,
+    pub pickup_count: usize,
+    pub name_count: usize,
+}
+
+fn align16(buf: &mut Vec<u8>) {
+    while buf.len() % 16 != 0 {
+        buf.push(0);
+    }
+}
+
+fn write_raw<T: Copy>(buf: &mut Vec<u8>, val: &T) {
+    let bytes = unsafe {
+        core::slice::from_raw_parts((val as *const T) as *const u8, core::mem::size_of::<T>())
+    };
+    buf.extend_from_slice(bytes);
+}
+
+fn resample_rgba(bm: &DecodedBitmap, tw: u32, th: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    let sw = bm.width.max(1);
+    let sh = bm.height.max(1);
+    for y in 0..th {
+        let sy = ((y as u64 * sh as u64) / th as u64).min((sh - 1) as u64) as usize;
+        for x in 0..tw {
+            let sx = ((x as u64 * sw as u64) / tw as u64).min((sw - 1) as u64) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = (y * tw + x) as usize * 4;
+            if si + 4 <= bm.rgba.len() {
+                out[di..di + 4].copy_from_slice(&bm.rgba[si..si + 4]);
+            }
+        }
+    }
+    out
+}
+
+fn rgba_to_psm5650(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 2);
+    for px in rgba.chunks_exact(4) {
+        let r = (px[0] as u16) >> 3;
+        let g = (px[1] as u16) >> 2;
+        let b = (px[2] as u16) >> 3;
+        let v = r | (g << 5) | (b << 11);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn rgba_to_psm4444(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 2);
+    for px in rgba.chunks_exact(4) {
+        let v = ((px[0] as u16) >> 4)
+            | (((px[1] as u16) >> 4) << 4)
+            | (((px[2] as u16) >> 4) << 8)
+            | (((px[3] as u16) >> 4) << 12);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn classify_weapon_path(path: &str) -> u8 {
+    let low = path.to_ascii_lowercase();
+    if low.contains("pistol") && !low.contains("plasma") {
+        WEAP_SUB_PISTOL
+    } else if low.contains("plasma rifle") {
+        WEAP_SUB_PLASMA_RIFLE
+    } else if low.contains("plasma pistol") {
+        WEAP_SUB_PLASMA_PISTOL
+    } else if low.contains("sniper") {
+        WEAP_SUB_SNIPER
+    } else {
+        WEAP_SUB_AR
+    }
+}
+
+fn classify_equipment_path(path: &str) -> u8 {
+    let low = path.to_ascii_lowercase();
+    if low.contains("health") {
+        EQIP_SUB_HEALTH_PACK
+    } else if low.contains("over") || low.contains("shield") {
+        EQIP_SUB_OVERSHIELD
+    } else if low.contains("grenade") {
+        EQIP_SUB_FRAG_GRENADE
+    } else if low.contains("pistol") {
+        EQIP_SUB_PISTOL_AMMO
+    } else {
+        EQIP_SUB_AR_AMMO
+    }
+}
+
+fn classify_machine_path(path: &str, mtype: u16) -> (u8, u16) {
+    let low = path.to_ascii_lowercase();
+    if low.contains("cryotube") {
+        (MACH_SUB_CRYOTUBE, 0)
+    } else if low.contains("cryo vis") {
+        (MACH_SUB_LOOK_LIGHT, 0)
+    } else if low.contains("shield charge") {
+        (MACH_SUB_SHIELD_PAD, 0)
+    } else if low.contains("beam emitter") || low.contains("torpedo_bridge") {
+        (MACH_SUB_BRIDGE_OR_BEAM, 0)
+    } else if low.contains("door") {
+        if low.contains("closed") || low.contains("burnt") {
+            (MACH_SUB_DOOR_SCRIPTED, PROP_FLAG_SOLID_DOOR | PROP_FLAG_LOCKED_CLOSED)
+        } else if low.contains("half") || low.contains("bashed") {
+            (MACH_SUB_DOOR_SCRIPTED, PROP_FLAG_STARTS_OPEN)
+        } else if low.contains("blast") || low.contains("airlock") || low.contains("jeff") {
+            (MACH_SUB_DOOR_AUTO, PROP_FLAG_SOLID_DOOR)
+        } else {
+            (MACH_SUB_DOOR_AUTO, PROP_FLAG_SOLID_DOOR)
+        }
+    } else if mtype == 0 {
+        (MACH_SUB_DOOR_AUTO, PROP_FLAG_SOLID_DOOR)
+    } else {
+        (MACH_SUB_DECOR, 0)
+    }
+}
+
+fn should_skip_model_path(model_path: &str) -> bool {
+    let low = model_path.to_ascii_lowercase();
+    low.contains("single_marker")
+        || low.contains("door_blast_collision")
+        || low.contains("emitter") && !low.contains("beam emitter")
+        || low.contains("cortana effects")
+        || low.contains("burning_flame")
+        || low.contains("point light")
+        || low.contains("space_battle")
+        || low.contains("halo_closeup")
+        || low.contains("lifepod_atmosphere_entry")
+}
+
+/// Print exact retail rev2 gameplay tag dump (`halo-cook <map> --dump-gameplay`).
+pub fn dump_gameplay_report(map: &HaloMap) {
+    let g = extract_gameplay_globals(map);
+    let profiles = extract_starting_profiles(map);
+    let objs = extract_placed_objects(map);
+    let names = extract_object_names(map);
+
+    let sc = objs.iter().filter(|o| o.kind == PlacedObjectKind::Scenery).count();
+    let mc = objs.iter().filter(|o| o.kind == PlacedObjectKind::Machine).count();
+    let wc = objs.iter().filter(|o| o.kind == PlacedObjectKind::Weapon).count();
+    let ec = objs.iter().filter(|o| o.kind == PlacedObjectKind::Equipment).count();
+
+    println!("=== Halo CE Rev2 Tag Gameplay Dump ({}) ===", map.header.name);
+    println!(
+        "  Movement (matg):  run_fwd={:.2} run_back={:.2} run_side={:.2} crouch={:.2} wu/s",
+        g.run_forward, g.run_backward, g.run_sideways, g.crouch_speed
+    );
+    println!(
+        "  Cyborg (bipd/coll): health={:.1} shield={:.1} stun={:.1}s recharge={:.1}s eye=({:.2}/{:.2}wu) r={:.2}wu",
+        g.max_health, g.max_shield, g.shield_stun_secs, g.shield_recharge_secs,
+        g.standing_eye_h, g.crouch_eye_h, g.collision_radius
+    );
+    println!(
+        "  Difficulty [E/N/H/L]: dmg={:?} hp={:?} sh={:?}",
+        g.diff_enemy_damage, g.diff_enemy_vitality, g.diff_enemy_shield
+    );
+    println!(
+        "  Combat (jpt!):    melee={:.1} frag={:.1} (r={:.2}wu)",
+        g.melee_damage, g.frag_damage, g.frag_radius
+    );
+    for w in &g.weapons {
+        println!(
+            "  Weapon {:14}: dmg={:4.1} rps={:4.1} mag={:3} reserve={:3} reload={}t",
+            w.name, w.damage, w.rps, w.mag_max, w.reserve_max, w.reload_ticks
+        );
+    }
+    println!("  Starting Profiles ({}):", profiles.len());
+    for (i, pr) in profiles.iter().enumerate() {
+        println!(
+            "    [{}] '{}' hp={:.1} sh={:.1} w1={} ({}/{}) w2={} ({}/{}) frag={} plasma={}",
+            i,
+            pr.name,
+            pr.health_mod,
+            pr.shield_mod,
+            pr.primary_weapon.as_deref().unwrap_or("<unarmed>"),
+            pr.primary_loaded,
+            pr.primary_total,
+            pr.secondary_weapon.as_deref().unwrap_or("<none>"),
+            pr.secondary_loaded,
+            pr.secondary_total,
+            pr.frag_grenades,
+            pr.plasma_grenades
+        );
+    }
+    println!(
+        "  Placed Objects:   scenery={} machines={} weapons={} equipment={} object_names={}",
+        sc, mc, wc, ec, names.len()
+    );
+}
+
+fn build_pack_gameplay(map: &HaloMap) -> (PackGameplayGlobals, PackStartingProfile) {
+    let g = extract_gameplay_globals(map);
+    let mut weapons = [PackWeaponGlobals::default(); 4];
+    for i in 0..4 {
+        weapons[i] = PackWeaponGlobals {
+            damage: g.weapons[i].damage,
+            rps: g.weapons[i].rps,
+            mag_max: g.weapons[i].mag_max,
+            reserve_max: g.weapons[i].reserve_max,
+            reload_ticks: g.weapons[i].reload_ticks,
+            _pad: 0,
+        };
+    }
+    let pg = PackGameplayGlobals {
+        run_forward: g.run_forward,
+        run_backward: g.run_backward,
+        run_sideways: g.run_sideways,
+        crouch_speed: g.crouch_speed,
+        max_health: g.max_health,
+        max_shield: g.max_shield,
+        shield_stun_ticks: (g.shield_stun_secs * 30.0).round() as u16,
+        shield_recharge_ticks: (g.shield_recharge_secs * 30.0).round() as u16,
+        standing_eye_h: g.standing_eye_h,
+        crouch_eye_h: g.crouch_eye_h,
+        collision_radius: g.collision_radius,
+        melee_damage: g.melee_damage,
+        frag_damage: g.frag_damage,
+        frag_radius: g.frag_radius,
+        diff_enemy_damage: g.diff_enemy_damage,
+        diff_enemy_vitality: g.diff_enemy_vitality,
+        diff_enemy_shield: g.diff_enemy_shield,
+        weapons,
+    };
+
+    let profiles = extract_starting_profiles(map);
+    let sp = if let Some(pr) = profiles.first() {
+        let p_w = pr.primary_weapon.as_deref().map(classify_weapon_path).unwrap_or(0xFF);
+        let s_w = pr.secondary_weapon.as_deref().map(classify_weapon_path).unwrap_or(0xFF);
+        PackStartingProfile {
+            primary_weapon: p_w,
+            secondary_weapon: s_w,
+            frag_grenades: pr.frag_grenades,
+            plasma_grenades: pr.plasma_grenades,
+            primary_mag: pr.primary_loaded.max(0) as u16,
+            primary_reserve: pr.primary_total.max(0) as u16,
+            secondary_mag: pr.secondary_loaded.max(0) as u16,
+            secondary_reserve: pr.secondary_total.max(0) as u16,
+            health_mod: if pr.health_mod > 0.0 { pr.health_mod } else { 1.0 },
+            shield_mod: if pr.shield_mod > 0.0 { pr.shield_mod } else { 1.0 },
+        }
+    } else {
+        PackStartingProfile::default()
+    };
+
+    (pg, sp)
+}
+
+pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), String> {
+    let (gameplay, starting_profile) = build_pack_gameplay(map);
+    let raw_names = extract_object_names(map);
+    let placed = extract_placed_objects(map);
+
+    // Pre-compute gameplay BSP AABBs so each placement gets an accurate `bsp_mask`!
+    let mut bsp_bounds: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    if let Ok(bsps) = map.extract_bsps() {
+        for bsp in bsps.iter().take(16) {
+            bsp_bounds.push((bsp.bounds_min, bsp.bounds_max));
+        }
+    }
+
+    let mut out = vec![0u8; core::mem::size_of::<PropPackHeader>()];
+    align16(&mut out);
+
+    // Deduplicated textures (`64x64` compact 16-bit for crisp look + tiny PSP RAM)
+    let mut textures: Vec<PackPropTex> = Vec::new();
+    let mut tex_keys: Vec<String> = Vec::new();
+
+    fn add_tex(
+        out: &mut Vec<u8>,
+        textures: &mut Vec<PackPropTex>,
+        tex_keys: &mut Vec<String>,
+        key: &str,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        fmt: u16,
+    ) -> u16 {
+        if let Some(pos) = tex_keys.iter().position(|k| k == key) {
+            return pos as u16;
+        }
+        let raw = if fmt == PROP_TEX_RGB565 {
+            rgba_to_psm5650(rgba)
+        } else {
+            rgba_to_psm4444(rgba)
+        };
+        align16(out);
+        let off = out.len() as u32;
+        out.extend_from_slice(&raw);
+        let idx = textures.len() as u16;
+        textures.push(PackPropTex {
+            width: w as u16,
+            height: h as u16,
+            fmt,
+            _pad: 0,
+            data_off: off,
+            data_len: raw.len() as u32,
+        });
+        tex_keys.push(key.to_string());
+        idx
+    }
+
+    // Fallback grey metallic texture (32x32)
+    let fallback_tex = {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 136;
+            px[1] = 144;
+            px[2] = 152;
+            px[3] = 255;
+        }
+        add_tex(&mut out, &mut textures, &mut tex_keys, "__prop_fallback", &rgba, 32, 32, PROP_TEX_RGB565)
+    };
+
+    // Deduplicated prop models
+    let mut models: Vec<PackPropModel> = Vec::new();
+    let mut model_keys: Vec<String> = Vec::new();
+
+    let cook_model = |model_path: &str, is_door: bool, out: &mut Vec<u8>, textures: &mut Vec<PackPropTex>, tex_keys: &mut Vec<String>, models: &mut Vec<PackPropModel>, model_keys: &mut Vec<String>| -> Option<u16> {
+        if should_skip_model_path(model_path) {
+            return None;
+        }
+        let key = model_path.to_ascii_lowercase();
+        if let Some(pos) = model_keys.iter().position(|k| k == &key) {
+            return Some(pos as u16);
+        }
+        let mode: ExtractedModel = map.extract_model(model_path)?;
+        if mode.triangles.is_empty() {
+            return None;
+        }
+
+        // Compute tight bounding box + radius
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for tri in &mode.triangles {
+            for v in &tri.verts {
+                for a in 0..3 {
+                    bmin[a] = bmin[a].min(v.pos[a]);
+                    bmax[a] = bmax[a].max(v.pos[a]);
+                }
+            }
+        }
+        let center = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let scale = [
+            (0.5 * (bmax[0] - bmin[0])).max(0.01),
+            (0.5 * (bmax[1] - bmin[1])).max(0.01),
+            (0.5 * (bmax[2] - bmin[2])).max(0.01),
+        ];
+        let radius = (scale[0] * scale[0] + scale[1] * scale[1] + scale[2] * scale[2]).sqrt();
+
+        // Keep 100% of Bungie's lowest artist-authored LOD triangles intact (NEVER skip individual triangles -> zero Swiss-cheese holes!)
+        let step = 1usize;
+
+        // Cook shader textures for this model
+        let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
+        for sh in &mode.shaders {
+            let slow = sh.path.to_ascii_lowercase();
+            let blend = if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
+                PROP_BLEND_ALPHA_TEST
+            } else {
+                match sh.surface_kind {
+                    ShaderSurfaceKind::AlphaTest => PROP_BLEND_ALPHA_TEST,
+                    ShaderSurfaceKind::AlphaBlend => PROP_BLEND_ALPHA_BLEND,
+                    ShaderSurfaceKind::Additive => PROP_BLEND_ADDITIVE,
+                    ShaderSurfaceKind::Opaque => PROP_BLEND_OPAQUE,
+                }
+            };
+            let fmt = if blend == PROP_BLEND_OPAQUE { PROP_TEX_RGB565 } else { PROP_TEX_RGBA4444 };
+            let tidx = if let Some(bm) = &sh.bitmap {
+                let mut rgba = resample_rgba(bm, 64, 64);
+                // Brighten dark indoor metallic props & keep pine foliage crisp
+                if blend == PROP_BLEND_OPAQUE {
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
+                        px[1] = ((px[1] as f32 * 1.18 + 10.0).min(255.0)) as u8;
+                        px[2] = ((px[2] as f32 * 1.20 + 10.0).min(255.0)) as u8;
+                        px[3] = 255;
+                    }
+                } else if blend == PROP_BLEND_ADDITIVE {
+                    for px in rgba.chunks_exact_mut(4) {
+                        let luma = px[0].max(px[1]).max(px[2]);
+                        px[3] = luma;
+                    }
+                }
+                let tkey = format!("p_{}_{}", blend, sh.path.to_ascii_lowercase());
+                add_tex(out, textures, tex_keys, &tkey, &rgba, 64, 64, fmt)
+            } else {
+                fallback_tex
+            };
+            shader_tex.push((tidx, blend));
+        }
+
+        // For animated doors, detect split-leaf panels vs frame using node index + centroid along the wider horizontal axis!
+        let mut door_flags = 0u16;
+        let mut door_slide_axis = [0.0f32, 1.0, 0.0];
+        let mut door_slide_dist = 0.0f32;
+        let slide_axis_idx: usize = if scale[0] > scale[1] { 0 } else { 1 };
+        if is_door {
+            if key.contains("blast") || key.contains("jeff") {
+                door_flags = PROP_MODEL_LIFT_DOOR;
+                door_slide_axis = [0.0, 0.0, 1.0];
+                door_slide_dist = (scale[2] * 1.75).clamp(0.6, 2.2);
+            } else {
+                door_flags = PROP_MODEL_DOUBLE_LEAF;
+                door_slide_axis = if slide_axis_idx == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                door_slide_dist = (scale[slide_axis_idx] * 0.92).clamp(0.45, 1.4);
+            }
+        }
+
+        // Group triangles by `(tex_index, blend, leaf_side)`
+        struct TmpTri {
+            verts: [halo_tags::model::ModelVertex; 3],
+            tex: u16,
+            blend: u8,
+            leaf: i8,
+        }
+        let mut kept: Vec<TmpTri> = Vec::with_capacity(mode.triangles.len() / step + 1);
+        for (ti, tri) in mode.triangles.iter().enumerate() {
+            if step > 1 && (ti % step) != 0 {
+                continue;
+            }
+            let (tex, blend) = shader_tex.get(tri.shader_index).copied().unwrap_or((fallback_tex, PROP_BLEND_OPAQUE));
+            let leaf: i8 = if is_door {
+                if (door_flags & PROP_MODEL_LIFT_DOOR) != 0 {
+                    1 // entire blast door rises cleanly upward
+                } else {
+                    // Split into left (-1) & right (+1) leaves by triangle centroid along the door width axis
+                    let c = (tri.verts[0].pos[slide_axis_idx]
+                        + tri.verts[1].pos[slide_axis_idx]
+                        + tri.verts[2].pos[slide_axis_idx])
+                        / 3.0;
+                    if c < center[slide_axis_idx] { -1 } else { 1 }
+                }
+            } else {
+                0
+            };
+            kept.push(TmpTri { verts: tri.verts, tex, blend, leaf });
+        }
+
+        let mut groups: Vec<(u16, u8, i8)> = Vec::new();
+        for t in &kept {
+            let k = (t.tex, t.blend, t.leaf);
+            if !groups.contains(&k) {
+                groups.push(k);
+            }
+        }
+        groups.sort_by_key(|&(_, blend, leaf)| (blend, leaf));
+
+        let mut parts: Vec<PackPropPart> = Vec::with_capacity(groups.len());
+        for (tex, blend, leaf) in groups {
+            let mut verts: Vec<PackPropVert> = Vec::new();
+            for t in kept.iter().filter(|t| t.tex == tex && t.blend == blend && t.leaf == leaf) {
+                let e1 = [
+                    t.verts[1].pos[0] - t.verts[0].pos[0],
+                    t.verts[1].pos[1] - t.verts[0].pos[1],
+                    t.verts[1].pos[2] - t.verts[0].pos[2],
+                ];
+                let e2 = [
+                    t.verts[2].pos[0] - t.verts[0].pos[0],
+                    t.verts[2].pos[1] - t.verts[0].pos[1],
+                    t.verts[2].pos[2] - t.verts[0].pos[2],
+                ];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85;
+                let shade = if blend == PROP_BLEND_ADDITIVE {
+                    255u32
+                } else {
+                    (192.0 + ndotl.clamp(-0.5, 1.0) * 63.0).clamp(140.0, 255.0) as u32
+                };
+                let sh5 = ((shade as u16) >> 3).min(31);
+                let sh6 = ((shade as u16) >> 2).min(63);
+                let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+
+                for v in &t.verts {
+                    let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    let qu = (v.uv[0].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                    verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
+                }
+            }
+            if verts.len() < 3 {
+                continue;
+            }
+            align16(out);
+            let voff = out.len() as u32;
+            for pv in &verts {
+                write_raw(out, pv);
+            }
+            parts.push(PackPropPart {
+                tex_index: tex,
+                blend,
+                leaf_side: leaf,
+                vert_off: voff,
+                vert_count: verts.len() as u32,
+            });
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        align16(out);
+        let part_off = out.len() as u32;
+        for pt in &parts {
+            write_raw(out, pt);
+        }
+        let midx = models.len() as u16;
+        models.push(PackPropModel {
+            center,
+            scale,
+            radius,
+            door_slide_axis,
+            door_slide_dist,
+            part_off,
+            part_count: parts.len() as u16,
+            flags: door_flags,
+        });
+        model_keys.push(key);
+        Some(midx)
+    };
+
+    // Cook all placed objects & build spatial `bsp_mask`
+    let mut placements: Vec<PackPropPlacement> = Vec::with_capacity(placed.len());
+    let mut machine_count = 0usize;
+    let mut pickup_count = 0usize;
+
+    for obj in &placed {
+        let (kind, subtype, extra_flags) = match obj.kind {
+            PlacedObjectKind::Scenery => (PROP_KIND_SCENERY, 0u8, 0u16),
+            PlacedObjectKind::Machine => {
+                let (st, fl) = classify_machine_path(&obj.tag_path, obj.machine_type);
+                (PROP_KIND_MACHINE, st, fl)
+            }
+            PlacedObjectKind::Weapon => (PROP_KIND_WEAPON, classify_weapon_path(&obj.tag_path), 0u16),
+            PlacedObjectKind::Equipment => (PROP_KIND_EQUIPMENT, classify_equipment_path(&obj.tag_path), 0u16),
+        };
+        let is_door = kind == PROP_KIND_MACHINE
+            && (subtype == MACH_SUB_DOOR_AUTO || subtype == MACH_SUB_DOOR_SCRIPTED);
+        let model_index = obj
+            .model_path
+            .as_deref()
+            .and_then(|mp| cook_model(mp, is_door, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys))
+            .unwrap_or(u16::MAX);
+
+        // Skip scenery objects with no renderable model and no script name
+        if kind == PROP_KIND_SCENERY && model_index == u16::MAX && obj.name_index < 0 {
+            continue;
+        }
+
+        // Compute `bsp_mask` against padded BSP AABBs
+        let mut bsp_mask: u16 = 0;
+        let pad = obj.bounding_radius.max(3.0);
+        for (bi, (bmin, bmax)) in bsp_bounds.iter().enumerate() {
+            if obj.pos[0] >= bmin[0] - pad
+                && obj.pos[0] <= bmax[0] + pad
+                && obj.pos[1] >= bmin[1] - pad
+                && obj.pos[1] <= bmax[1] + pad
+                && obj.pos[2] >= bmin[2] - pad
+                && obj.pos[2] <= bmax[2] + pad
+            {
+                bsp_mask |= 1u16 << bi;
+            }
+        }
+        if bsp_mask == 0 {
+            bsp_mask = 0xFFFF;
+        }
+
+        let mut flags = extra_flags;
+        if obj.not_placed_auto {
+            flags |= PROP_FLAG_NOT_PLACED_AUTO;
+        }
+        let rad = if model_index != u16::MAX {
+            models[model_index as usize].radius.max(obj.bounding_radius)
+        } else {
+            obj.bounding_radius
+        };
+
+        if kind == PROP_KIND_MACHINE {
+            machine_count += 1;
+        } else if kind == PROP_KIND_WEAPON || kind == PROP_KIND_EQUIPMENT {
+            pickup_count += 1;
+        }
+
+        placements.push(PackPropPlacement {
+            kind,
+            subtype,
+            model_index,
+            name_index: obj.name_index,
+            bsp_mask,
+            pos: obj.pos,
+            rot: obj.rot,
+            radius: rad,
+            transition_ticks: ((obj.position_transition_secs.max(0.4)) * 30.0).round() as u16,
+            open_hold_ticks: ((obj.door_open_secs.max(1.5)) * 30.0).round() as u16,
+            flags,
+            _pad: 0,
+        });
+    }
+
+    // Ensure dynamic pickup / enemy-drop 3P models are cooked & indexed!
+    let drop_paths: [&str; 9] = [
+        "weapons\\assault rifle\\assault rifle",
+        "weapons\\pistol\\pistol",
+        "weapons\\plasma rifle\\plasma rifle",
+        "weapons\\plasma pistol\\plasma pistol",
+        "powerups\\health pack\\healthpack",
+        "powerups\\active camoflage\\active camoflage",
+        "weapons\\frag grenade\\frag grenade",
+        "powerups\\assault rifle ammo\\assault rifle ammo",
+        "powerups\\pistol ammo\\pistol ammo",
+    ];
+    let mut pickup_model_idx = [u16::MAX; 9];
+    for (di, dp) in drop_paths.iter().enumerate() {
+        if let Some(midx) = cook_model(dp, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+            pickup_model_idx[di] = midx;
+        }
+    }
+
+    // Serialize object_names, textures, models, placements
+    let mut pack_names: Vec<PackObjectName> = Vec::with_capacity(raw_names.len());
+    for nm in &raw_names {
+        let mut buf = [0u8; 32];
+        let b = nm.as_bytes();
+        let n = b.len().min(31);
+        buf[..n].copy_from_slice(&b[..n]);
+        pack_names.push(PackObjectName { hash: fnv1a_lower(&buf), name: buf });
+    }
+
+    align16(&mut out);
+    let tex_off = out.len() as u32;
+    for td in &textures {
+        write_raw(&mut out, td);
+    }
+    align16(&mut out);
+    let models_off = out.len() as u32;
+    for m in &models {
+        write_raw(&mut out, m);
+    }
+    align16(&mut out);
+    let placements_off = out.len() as u32;
+    for pl in &placements {
+        write_raw(&mut out, pl);
+    }
+    align16(&mut out);
+    let names_off = out.len() as u32;
+    for pn in &pack_names {
+        write_raw(&mut out, pn);
+    }
+
+    let hdr = PropPackHeader {
+        magic: PROP_PACK_MAGIC,
+        version: PROP_PACK_VERSION,
+        model_count: models.len() as u32,
+        models_off,
+        tex_count: textures.len() as u32,
+        tex_off,
+        placement_count: placements.len() as u32,
+        placements_off,
+        name_count: pack_names.len() as u32,
+        names_off,
+        pickup_model_idx,
+        _pad_u16: 0,
+        gameplay,
+        starting_profile,
+    };
+    let hdr_bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&hdr as *const PropPackHeader) as *const u8,
+            core::mem::size_of::<PropPackHeader>(),
+        )
+    };
+    out[..hdr_bytes.len()].copy_from_slice(hdr_bytes);
+
+    let stats = CookedPropStats {
+        pack_bytes: out.len(),
+        model_count: models.len(),
+        tex_count: textures.len(),
+        placement_count: placements.len(),
+        machine_count,
+        pickup_count,
+        name_count: pack_names.len(),
+    };
+    Ok((out, stats))
+}

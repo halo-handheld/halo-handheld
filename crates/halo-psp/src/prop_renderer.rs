@@ -1,0 +1,460 @@
+//! PSP GE Hardware Renderer for Placed Map Objects (`scen`, `mach`, `weap`, `eqip`, Phase 10D).
+//!
+//! 100% data-driven across all 10 campaign maps: loads `packs/<map>/props.hpak` into a reusable
+//! `1,200 KB` slab in `mission_arena`, culls by active BSP + frustum + distance, sorts visible
+//! instances by `model_index` to minimize GE texture changes, animates split-leaf & lift doors
+//! using `SimMachine::open_pos`, and respects the strict `15,000` triangle PSP-3000 budget!
+
+use core::ffi::c_void;
+use core::ptr;
+use halo_prof::Arena;
+use halo_sim::World;
+use pack_format::prop_pack::{
+    parse_prop_header, prop_models, prop_parts, prop_placements, prop_texture_pixels,
+    prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
+    PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_FLAG_NOT_PLACED_AUTO, PROP_KIND_SCENERY,
+    PROP_TEX_RGB565,
+};
+use psp::sys::{
+    self, AlphaFunc, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
+    IoWhence, MatrixMode, MipmapLevel, ScePspFVector3, TextureColorComponent, TextureEffect,
+    TextureFilter, TexturePixelFormat, VertexType,
+};
+
+const PROP_PACK_CAP: usize = 1536 * 1024;
+const MAX_VISIBLE_PROPS: usize = 44;
+
+struct PropPackSlot {
+    buf_ptr: *mut u8,
+    len: usize,
+}
+
+static mut PROP_PACK: PropPackSlot = PropPackSlot {
+    buf_ptr: ptr::null_mut(),
+    len: 0,
+};
+
+/// Allocate the reusable `1,280 KB` prop pack buffer once at boot inside `mission_arena`.
+pub unsafe fn alloc_prop_slab(arena: &mut Arena) -> bool {
+    if !PROP_PACK.buf_ptr.is_null() {
+        return true;
+    }
+    if let Ok(p) = arena.alloc_aligned(PROP_PACK_CAP, 16) {
+        PROP_PACK.buf_ptr = p;
+        PROP_PACK.len = 0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Load `packs/<map>/props.hpak` into the reusable slab and populate `world` machines/pickups/gameplay.
+pub unsafe fn load_map_props(
+    world: &mut World,
+    map_dir: &str,
+    apply_unarmed_profile: bool,
+) -> (usize, usize) {
+    PROP_PACK.len = 0;
+    if PROP_PACK.buf_ptr.is_null() {
+        return (0, 0);
+    }
+    let mut path_buf = [0u8; 128];
+    let mut wi = 0usize;
+    for &b in map_dir.as_bytes() {
+        if wi + 16 < path_buf.len() {
+            path_buf[wi] = b;
+            wi += 1;
+        }
+    }
+    for &b in b"/props.hpak\0" {
+        if wi < path_buf.len() {
+            path_buf[wi] = b;
+            wi += 1;
+        }
+    }
+    let fd = sys::sceIoOpen(path_buf.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+    if fd.0 < 0 {
+        return (0, 0);
+    }
+    let sz = sys::sceIoLseek(fd, 0, IoWhence::End) as usize;
+    sys::sceIoLseek(fd, 0, IoWhence::Set);
+    if sz == 0 || sz > PROP_PACK_CAP {
+        sys::sceIoClose(fd);
+        return (0, 0);
+    }
+    let got = sys::sceIoRead(fd, PROP_PACK.buf_ptr as *mut c_void, sz as u32);
+    sys::sceIoClose(fd);
+    if got <= 0 || got as usize != sz {
+        return (0, 0);
+    }
+    let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
+    if parse_prop_header(slice).is_none() {
+        return (0, 0);
+    }
+    PROP_PACK.len = sz;
+    world.load_props_pack(slice, apply_unarmed_profile)
+}
+
+#[inline]
+unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex) {
+    let Some(px) = prop_texture_pixels(bytes, td) else {
+        return;
+    };
+    let fmt = if td.fmt == PROP_TEX_RGB565 {
+        TexturePixelFormat::Psm5650
+    } else {
+        TexturePixelFormat::Psm4444
+    };
+    sys::sceGuTexMode(fmt, 0, 0, 0);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+    sys::sceGuTexImage(
+        MipmapLevel::None,
+        td.width as i32,
+        td.height as i32,
+        td.width as i32,
+        px.as_ptr() as *const c_void,
+    );
+}
+
+#[inline]
+fn sphere_in_frustum(planes: &[[f32; 4]; 6], pos: [f32; 3], rad: f32) -> bool {
+    for p in planes {
+        if p[0] * pos[0] + p[1] * pos[1] + p[2] * pos[2] + p[3] < -rad {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct DrawInst {
+    model_idx: u16,
+    priority: u8, // 0 = door/machine/pickup (always first!), 1 = scenery
+    dist_sq: f32,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    open_pos: f32,
+}
+
+/// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
+/// Automatically enforces `tri_budget` so total frame triangles stay `<= 15,000` at 30 fps!
+pub unsafe fn draw_world_props(
+    world: &World,
+    frustum_planes: &[[f32; 4]; 6],
+    cam_pos: [f32; 3],
+    is_outdoor: bool,
+    tri_budget: u32,
+    tex_changes: &mut u32,
+) -> u32 {
+    if PROP_PACK.buf_ptr.is_null() || PROP_PACK.len == 0 || tri_budget < 60 {
+        return 0;
+    }
+    let bytes = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, PROP_PACK.len);
+    let Some(hdr) = parse_prop_header(bytes) else {
+        return 0;
+    };
+    let models = prop_models(bytes, hdr);
+    let textures = prop_textures(bytes, hdr);
+    let placements = prop_placements(bytes, hdr);
+    if models.is_empty() {
+        return 0;
+    }
+
+    let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
+    let max_dist_large = if is_outdoor { 72.0f32 } else { 36.0f32 };
+    let max_dist_small = if is_outdoor { 28.0f32 } else { 22.0f32 };
+
+    let mut list = [DrawInst {
+        model_idx: 0,
+        priority: 1,
+        dist_sq: 0.0,
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+        open_pos: 0.0,
+    }; MAX_VISIBLE_PROPS];
+    let mut cnt = 0usize;
+
+    let mut push_inst = |inst: DrawInst| {
+        if cnt < MAX_VISIBLE_PROPS {
+            list[cnt] = inst;
+            cnt += 1;
+        } else {
+            // Replace farthest item if this one is closer
+            let mut far_i = 0usize;
+            let mut far_d = list[0].dist_sq;
+            for i in 1..MAX_VISIBLE_PROPS {
+                if list[i].dist_sq > far_d {
+                    far_d = list[i].dist_sq;
+                    far_i = i;
+                }
+            }
+            if inst.dist_sq < far_d {
+                list[far_i] = inst;
+            }
+        }
+    };
+
+    // 1. Static Scenery placements
+    for pl in placements {
+        if pl.kind != PROP_KIND_SCENERY
+            || pl.model_index == u16::MAX
+            || (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0
+            || (pl.bsp_mask & bsp_bit) == 0
+        {
+            continue;
+        }
+        let dx = pl.pos[0] - cam_pos[0];
+        let dy = pl.pos[1] - cam_pos[1];
+        let dz = pl.pos[2] - cam_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let lim = if pl.radius >= 1.2 { max_dist_large } else { max_dist_small };
+        if d2 > lim * lim {
+            continue;
+        }
+        if !sphere_in_frustum(frustum_planes, pl.pos, pl.radius.max(0.8)) {
+            continue;
+        }
+        push_inst(DrawInst {
+            model_idx: pl.model_index,
+            priority: 1,
+            dist_sq: d2,
+            pos: pl.pos,
+            rot: pl.rot,
+            open_pos: 0.0,
+        });
+    }
+
+    // 2. Live Animated Machines & Doors
+    for m in &world.machines {
+        if !m.active || m.model_index == u16::MAX || (m.bsp_mask & bsp_bit) == 0 {
+            continue;
+        }
+        let dx = m.pos[0] - cam_pos[0];
+        let dy = m.pos[1] - cam_pos[1];
+        let dz = m.pos[2] - cam_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let lim = if m.radius >= 1.5 { max_dist_large } else { 32.0 };
+        if d2 > lim * lim {
+            continue;
+        }
+        if !sphere_in_frustum(frustum_planes, m.pos, m.radius.max(1.0)) {
+            continue;
+        }
+        push_inst(DrawInst {
+            model_idx: m.model_index,
+            priority: 0,
+            dist_sq: d2,
+            pos: m.pos,
+            rot: m.rot,
+            open_pos: m.open_pos,
+        });
+    }
+
+    // 3. Live Pickups (Weapons, Health Packs, Overshield, Ammo, Enemy Drops)
+    let spin = (world.tick_count as f32) * 0.04;
+    for pk in &world.pickups {
+        if !pk.active || pk.model_index == u16::MAX || (pk.bsp_mask & bsp_bit) == 0 {
+            continue;
+        }
+        let dx = pk.pos[0] - cam_pos[0];
+        let dy = pk.pos[1] - cam_pos[1];
+        let dz = pk.pos[2] - cam_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 > max_dist_small * max_dist_small {
+            continue;
+        }
+        if !sphere_in_frustum(frustum_planes, pk.pos, 0.75) {
+            continue;
+        }
+        let bob = if pk.is_dynamic_drop { 0.05 } else { 0.0 };
+        push_inst(DrawInst {
+            model_idx: pk.model_index,
+            priority: 0,
+            dist_sq: d2,
+            pos: [pk.pos[0], pk.pos[1], pk.pos[2] + bob],
+            rot: [if pk.is_dynamic_drop { pk.yaw + spin * 0.35 } else { pk.yaw }, 0.0, 0.0],
+            open_pos: 0.0,
+        });
+    }
+
+    if cnt == 0 {
+        return 0;
+    }
+
+    // 1. Sort by `(priority, dist_sq)` so nearby doors, cryo tubes, pickups & hero props ALWAYS fit in tri_budget!
+    for i in 1..cnt {
+        let key = list[i];
+        let mut j = i;
+        while j > 0
+            && (list[j - 1].priority > key.priority
+                || (list[j - 1].priority == key.priority && list[j - 1].dist_sq > key.dist_sq))
+        {
+            list[j] = list[j - 1];
+            j -= 1;
+        }
+        list[j] = key;
+    }
+    // 2. Select whole watertight models that fit inside `tri_budget` (never draw half a model!)
+    let mut keep_cnt = 0usize;
+    let mut planned_tris = 0u32;
+    for i in 0..cnt {
+        let inst = list[i];
+        let Some(model) = models.get(inst.model_idx as usize) else { continue };
+        let mut mtris = 0u32;
+        for part in prop_parts(bytes, model) {
+            mtris += (part.vert_count / 3) as u32;
+        }
+        if mtris == 0 || planned_tris + mtris > tri_budget {
+            continue;
+        }
+        planned_tris += mtris;
+        list[keep_cnt] = inst;
+        keep_cnt += 1;
+    }
+    cnt = keep_cnt;
+    if cnt == 0 {
+        return 0;
+    }
+    // 3. Re-sort selected watertight instances by `model_idx` so identical trees/doors/rocks share ONE texture bind!
+    for i in 1..cnt {
+        let key = list[i];
+        let mut j = i;
+        while j > 0 && list[j - 1].model_idx > key.model_idx {
+            list[j] = list[j - 1];
+            j -= 1;
+        }
+        list[j] = key;
+    }
+
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuTexScale(16.0, 16.0);
+
+    let mut tris_drawn = 0u32;
+    let mut last_tex: u16 = u16::MAX;
+    let mut last_blend: u8 = 0xFF;
+
+    for inst in &list[..cnt] {
+        if tris_drawn >= tri_budget {
+            break;
+        }
+        let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
+            continue;
+        };
+        let parts = prop_parts(bytes, model);
+        if parts.is_empty() {
+            continue;
+        }
+
+        for part in parts {
+            let verts = prop_verts(bytes, part);
+            let pt_tris = (verts.len() / 3) as u32;
+            if pt_tris == 0 || tris_drawn + pt_tris > tri_budget {
+                continue;
+            }
+
+            if part.tex_index != last_tex {
+                if let Some(td) = textures.get(part.tex_index as usize) {
+                    bind_prop_tex(bytes, td);
+                    *tex_changes += 1;
+                    last_tex = part.tex_index;
+                }
+            }
+
+            if part.blend != last_blend {
+                match part.blend {
+                    PROP_BLEND_ALPHA_TEST => {
+                        sys::sceGuEnable(GuState::AlphaTest);
+                        sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x60, 0xFF);
+                        sys::sceGuDisable(GuState::Blend);
+                        sys::sceGuDepthMask(0);
+                        sys::sceGuDisable(GuState::CullFace);
+                    }
+                    PROP_BLEND_ALPHA_BLEND => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(
+                            BlendOp::Add,
+                            BlendFactor::SrcAlpha,
+                            BlendFactor::OneMinusSrcAlpha,
+                            0,
+                            0,
+                        );
+                        sys::sceGuDepthMask(1);
+                        sys::sceGuDisable(GuState::CullFace);
+                    }
+                    PROP_BLEND_ADDITIVE => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(
+                            BlendOp::Add,
+                            BlendFactor::SrcAlpha,
+                            BlendFactor::Fix,
+                            0,
+                            0xFFFF_FFFF,
+                        );
+                        sys::sceGuDepthMask(1);
+                        sys::sceGuDisable(GuState::CullFace);
+                    }
+                    _ => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuDisable(GuState::Blend);
+                        sys::sceGuDepthMask(0);
+                        sys::sceGuEnable(GuState::CullFace);
+                    }
+                }
+                last_blend = part.blend;
+            }
+
+            // World transform: Translate(pos) * RotZ(yaw) * RotY(pitch) * RotX(roll) * [DoorSlide] * Translate(center) * Scale(scale)
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            let wp = ScePspFVector3 { x: inst.pos[0], y: inst.pos[1], z: inst.pos[2] };
+            sys::sceGumTranslate(&wp);
+            if inst.rot[0] != 0.0 {
+                sys::sceGumRotateZ(inst.rot[0]);
+            }
+            if inst.rot[1] != 0.0 {
+                sys::sceGumRotateY(inst.rot[1]);
+            }
+            if inst.rot[2] != 0.0 {
+                sys::sceGumRotateX(inst.rot[2]);
+            }
+            if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
+                let d = (part.leaf_side as f32) * model.door_slide_dist * inst.open_pos;
+                let slide = ScePspFVector3 {
+                    x: model.door_slide_axis[0] * d,
+                    y: model.door_slide_axis[1] * d,
+                    z: model.door_slide_axis[2] * d,
+                };
+                sys::sceGumTranslate(&slide);
+            }
+            let ctr = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
+            let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
+            sys::sceGumTranslate(&ctr);
+            sys::sceGumScale(&scl);
+
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT
+                    | VertexType::COLOR_5650
+                    | VertexType::VERTEX_16BIT
+                    | VertexType::TRANSFORM_3D,
+                verts.len() as i32,
+                ptr::null_mut(),
+                verts.as_ptr() as *const c_void,
+            );
+            tris_drawn += pt_tris;
+        }
+    }
+
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuDisable(GuState::AlphaTest);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    tris_drawn
+}

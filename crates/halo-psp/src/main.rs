@@ -9,6 +9,7 @@
 
 mod hud;
 mod fp_renderer;
+mod prop_renderer;
 mod hud_assets;
 mod memory;
 mod models;
@@ -774,6 +775,9 @@ unsafe fn psp_main_inner() {
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
     let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
+    let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
+    let _unarmed_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/unarmed_start.flag\0");
+    let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _unarmed_flag);
     let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
@@ -1112,15 +1116,15 @@ unsafe fn psp_main_inner() {
                 }
                 tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
 
-                if !audio_bank_ptr.is_null() {
-                    let mut abuf_dir = [0u8; 64];
-                    let mut wi = 0usize;
-                    for part in ["ms0:/PSP/GAME/HALO/packs/", m.code] {
-                        for &b in part.as_bytes() {
-                            if wi < abuf_dir.len() { abuf_dir[wi] = b; wi += 1; }
-                        }
+                let mut abuf_dir = [0u8; 64];
+                let mut wi = 0usize;
+                for part in ["ms0:/PSP/GAME/HALO/packs/", m.code] {
+                    for &b in part.as_bytes() {
+                        if wi < abuf_dir.len() { abuf_dir[wi] = b; wi += 1; }
                     }
-                    let adir = core::str::from_utf8(&abuf_dir[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10");
+                }
+                let adir = core::str::from_utf8(&abuf_dir[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10");
+                if !audio_bank_ptr.is_null() {
                     let abuf = core::slice::from_raw_parts_mut(audio_bank_ptr, audio_bank_cap);
                     audio_info = audio::reload_mission_audio(abuf, adir);
                 }
@@ -1139,6 +1143,7 @@ unsafe fn psp_main_inner() {
                         let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
                         loaded_encounters = spawn_mission_entities(world, active_mission_id, sh_bytes, false);
                     }
+                    let _ = prop_renderer::load_map_props(world, adir, false);
                 }
                 last_vcount = sys::sceDisplayGetVcount();
                 next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
@@ -1293,6 +1298,14 @@ unsafe fn psp_main_inner() {
                         }
                         if !frustum.intersects_aabb(cl.aabb_min, cl.aabb_max) {
                             continue;
+                        }
+                        if active_mission_id == 0 {
+                            let nx = cam_pos[0].clamp(cl.aabb_min[0], cl.aabb_max[0]) - cam_pos[0];
+                            let ny = cam_pos[1].clamp(cl.aabb_min[1], cl.aabb_max[1]) - cam_pos[1];
+                            let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
+                            if nx * nx + ny * ny + nz * nz > 26.0 * 26.0 {
+                                continue;
+                            }
                         }
                         if vis_count < vis_clusters.len() {
                             vis_clusters[vis_count] = ci;
@@ -1561,6 +1574,21 @@ unsafe fn psp_main_inner() {
             );
             triangles_drawn += obj_tris;
             drawn_enemies_frame = drawn_enemies;
+
+            // --- 2c. Phase 10D: Placed Map Objects (Scenery, Animated Doors, Cryo Tubes, Trees, Pickups) ---
+            {
+                let fp_reserve = if player_in_veh.is_some() || player.scoped { 0u32 } else { 3_620u32 };
+                let prop_budget = 14_850u32.saturating_sub(triangles_drawn + fp_reserve).min(3_200);
+                let p_tris = prop_renderer::draw_world_props(
+                    world,
+                    &frustum.planes,
+                    cam_pos,
+                    active_mission_id != 0,
+                    prop_budget,
+                    &mut texture_changes,
+                );
+                triangles_drawn += p_tris;
+            }
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);

@@ -516,6 +516,34 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
+    // Phase 10D: Authentic Halo CE top-left pickup notification & Hold-LEFT weapon swap prompt
+    if world.pickup_hud.flash_ticks > 0 {
+        let fmsg = match world.pickup_hud.flash_kind {
+            1 => "Picked up Health Pack",
+            2 => "Overshield Active",
+            3 => "Picked up Ammo",
+            4 => "Picked up Frag Grenade",
+            5 => match world.pickup_hud.flash_weapon_sub {
+                1 => "Picked up Pistol",
+                2 => "Picked up Plasma Rifle",
+                3 => "Picked up Plasma Pistol",
+                _ => "Picked up Assault Rifle",
+            },
+            _ => "",
+        };
+        if !fmsg.is_empty() {
+            draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, fmsg);
+        }
+    } else if world.pickup_hud.prompt_active && p.health > 0.0 {
+        let pmsg = match world.pickup_hud.prompt_weapon_sub {
+            1 => "Hold [LEFT] to pick up Pistol",
+            2 => "Hold [LEFT] to pick up Plasma Rifle",
+            3 => "Hold [LEFT] to pick up Plasma Pistol",
+            _ => "Hold [LEFT] to pick up Assault Rifle",
+        };
+        draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pmsg);
+    }
+
     if p.health <= 0.0 {
         let txt = "Reverting to Checkpoint...";
         let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;

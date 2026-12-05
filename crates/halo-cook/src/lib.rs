@@ -6,6 +6,7 @@ pub mod far_terrain;
 pub mod shared_pack;
 pub mod texture;
 pub mod fp_pack;
+pub mod prop_pack;
 pub mod hud_pack;
 pub mod ui_pack;
 

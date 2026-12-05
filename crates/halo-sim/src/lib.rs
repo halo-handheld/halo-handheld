@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod collision;
 pub mod controls;
 pub mod fp_weapon;
+pub mod props;
 pub mod script;
 pub mod vehicle;
 
@@ -381,6 +382,13 @@ pub struct World {
     pub vehicles: [Vehicle; MAX_VEHICLES],
     pub audio_queue: audio::AudioQueue,
     pub fp_weapon: fp_weapon::FpWeaponController,
+    pub gameplay: pack_format::prop_pack::PackGameplayGlobals,
+    pub starting_profile: pack_format::prop_pack::PackStartingProfile,
+    pub machines: [props::SimMachine; props::MAX_MACHINES],
+    pub pickups: [props::SimPickup; props::MAX_PICKUPS],
+    pub pickup_hud: props::PickupHudState,
+    pub pickup_model_idx: [u16; 9],
+    pub enemy_kills_count: u16,
 }
 
 impl World {
@@ -417,6 +425,13 @@ impl World {
             vehicles: [Vehicle::EMPTY; MAX_VEHICLES],
             audio_queue: audio::AudioQueue::new(),
             fp_weapon: fp_weapon::FpWeaponController::new(WeaponKind::AssaultRifle),
+            gameplay: pack_format::prop_pack::PackGameplayGlobals::default(),
+            starting_profile: pack_format::prop_pack::PackStartingProfile::default(),
+            machines: [props::SimMachine::EMPTY; props::MAX_MACHINES],
+            pickups: [props::SimPickup::EMPTY; props::MAX_PICKUPS],
+            pickup_hud: props::PickupHudState::EMPTY,
+            pickup_model_idx: [u16::MAX; 9],
+            enemy_kills_count: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -667,9 +682,14 @@ impl World {
             }
             return;
         }
+        let b_team = b.team;
         let died = prev_hp > 0.0 && b.health <= 0.0;
         if died {
-            if !self.audio_queue.dialog_combat_played && b.team == TEAM_COVENANT {
+            let ak = self.ai[target_idx].actor_kind;
+            if b_team == TEAM_COVENANT {
+                self.spawn_enemy_weapon_drop(pos, ak);
+            }
+            if !self.audio_queue.dialog_combat_played && b_team == TEAM_COVENANT {
                 self.audio_queue.dialog_combat_played = true;
                 self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
             }
@@ -763,7 +783,7 @@ impl World {
             let (sy, cy) = sim_sin_cos(b.yaw);
             let fwd = [cy, sy];
             let right = [sy, -cy];
-            let max_speed = if b.crouching { PLAYER_CROUCH_SPEED } else { PLAYER_WALK_SPEED };
+            let max_speed = if b.crouching { self.gameplay.crouch_speed } else { self.gameplay.run_forward };
 
             let mut wish_x = fwd[0] * cv.move_forward + right[0] * cv.move_right;
             let mut wish_y = fwd[1] * cv.move_forward + right[1] * cv.move_right;
@@ -1059,7 +1079,11 @@ impl World {
                     self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
                 }
             } else if b.max_shield > 0.0 && b.shield < b.max_shield && b.health > 0.0 {
-                b.shield = (b.shield + 25.0 * DT).min(b.max_shield);
+                let rate = b.max_shield / ((self.gameplay.shield_recharge_ticks as f32).max(30.0) * DT);
+                b.shield = (b.shield + rate * DT).min(b.max_shield);
+            } else if b.is_player && b.shield > b.max_shield && b.health > 0.0 {
+                // Authentic Halo CE Overshield decay back toward 1.0x shield
+                b.shield = (b.shield - 2.4 * DT).max(b.max_shield);
             }
             if b.is_player && b.health > 0.0 && b.shield < 18.0 {
                 if self.audio_queue.shield_low_timer == 0 {
@@ -1288,6 +1312,10 @@ impl World {
                 pt.active = false;
             }
         }
+        // Phase 10D: Step animated doors/machines, dynamic door collision, and pickups/weapon swap!
+        self.step_machines();
+        self.resolve_door_collisions();
+        self.step_pickups(cv.use_action);
         {
             let p = &self.bipeds[self.player_index];
             let cur_w = p.weapons[p.active_weapon as usize].kind;
@@ -1838,5 +1866,563 @@ mod phase10c_fp_weapon_tests {
 
         w.fp_weapon.set_unarmed(true, WeaponKind::AssaultRifle);
         assert_eq!(w.fp_weapon.state, FpAnimState::Unarmed);
+    }
+}
+
+impl World {
+    /// Phase 10D: Load retail `props.hpak` gameplay globals, starting profile, machines/doors, and pickups.
+    pub fn load_props_pack(&mut self, bytes: &[u8], apply_unarmed_profile: bool) -> (usize, usize) {
+        use pack_format::prop_pack::*;
+        let Some(hdr) = parse_prop_header(bytes) else {
+            return (0, 0);
+        };
+        self.gameplay = hdr.gameplay;
+        self.starting_profile = hdr.starting_profile;
+        self.pickup_model_idx = hdr.pickup_model_idx;
+        self.machines = [props::SimMachine::EMPTY; props::MAX_MACHINES];
+        self.pickups = [props::SimPickup::EMPTY; props::MAX_PICKUPS];
+        self.pickup_hud = props::PickupHudState::EMPTY;
+
+        {
+            let pi = self.player_index;
+            let p = &mut self.bipeds[pi];
+            let mh = self.gameplay.max_health.max(10.0) * hdr.starting_profile.health_mod.max(0.5);
+            let ms = self.gameplay.max_shield.max(10.0) * hdr.starting_profile.shield_mod.max(0.5);
+            p.max_health = mh;
+            p.health = mh;
+            p.max_shield = ms;
+            p.shield = ms;
+
+            if hdr.starting_profile.primary_weapon != 0xFF {
+                let wk1 = weapon_kind_from_sub(hdr.starting_profile.primary_weapon);
+                p.weapons[0] = WeaponSlot {
+                    kind: wk1,
+                    mag_ammo: hdr.starting_profile.primary_mag,
+                    reserve_ammo: hdr.starting_profile.primary_reserve,
+                };
+                if hdr.starting_profile.secondary_weapon != 0xFF {
+                    let wk2 = weapon_kind_from_sub(hdr.starting_profile.secondary_weapon);
+                    p.weapons[1] = WeaponSlot {
+                        kind: wk2,
+                        mag_ammo: hdr.starting_profile.secondary_mag,
+                        reserve_ammo: hdr.starting_profile.secondary_reserve,
+                    };
+                }
+                p.active_weapon = 0;
+                if hdr.starting_profile.frag_grenades > 0 {
+                    p.grenades = hdr.starting_profile.frag_grenades;
+                }
+                self.fp_weapon = fp_weapon::FpWeaponController::new(wk1);
+            } else if apply_unarmed_profile {
+                p.grenades = hdr.starting_profile.frag_grenades;
+                self.fp_weapon.set_unarmed(true, WeaponKind::AssaultRifle);
+            }
+        }
+
+        let placements = prop_placements(bytes, hdr);
+        let mut m_cnt = 0usize;
+        let mut p_cnt = 0usize;
+
+        for (idx, pl) in placements.iter().enumerate() {
+            if (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0 {
+                continue;
+            }
+            if pl.kind == PROP_KIND_MACHINE && m_cnt < props::MAX_MACHINES {
+                let starts_open = (pl.flags & PROP_FLAG_STARTS_OPEN) != 0;
+                self.machines[m_cnt] = props::SimMachine {
+                    active: true,
+                    placement_idx: idx as u16,
+                    model_index: pl.model_index,
+                    name_index: pl.name_index,
+                    bsp_mask: pl.bsp_mask,
+                    subtype: pl.subtype,
+                    flags: pl.flags,
+                    pos: pl.pos,
+                    rot: pl.rot,
+                    radius: pl.radius.max(0.5),
+                    open_pos: if starts_open { 1.0 } else { 0.0 },
+                    target_pos: if starts_open { 1.0 } else { 0.0 },
+                    power: if (pl.flags & PROP_FLAG_LOCKED_CLOSED) != 0 { 0.0 } else { 1.0 },
+                    transition_ticks: pl.transition_ticks.max(12),
+                    open_hold_ticks: pl.open_hold_ticks.max(45),
+                    hold_timer: 0,
+                };
+                m_cnt += 1;
+            } else if (pl.kind == PROP_KIND_WEAPON || pl.kind == PROP_KIND_EQUIPMENT)
+                && p_cnt < props::MAX_PICKUPS
+            {
+                let is_weapon = pl.kind == PROP_KIND_WEAPON;
+                let (loaded, reserve) = if is_weapon {
+                    let wi = (pl.subtype as usize).min(3);
+                    let wg = self.gameplay.weapons[wi];
+                    (wg.mag_max, wg.mag_max.saturating_mul(2).min(wg.reserve_max))
+                } else {
+                    match pl.subtype {
+                        EQIP_SUB_AR_AMMO => (0, 60),
+                        EQIP_SUB_PISTOL_AMMO => (0, 24),
+                        EQIP_SUB_FRAG_GRENADE => (0, 1),
+                        _ => (0, 0),
+                    }
+                };
+                self.pickups[p_cnt] = props::SimPickup {
+                    active: true,
+                    is_weapon,
+                    subtype: pl.subtype,
+                    model_index: pl.model_index,
+                    bsp_mask: pl.bsp_mask,
+                    pos: pl.pos,
+                    yaw: pl.rot[0],
+                    ammo_loaded: loaded,
+                    ammo_reserve: reserve,
+                    is_dynamic_drop: false,
+                };
+                p_cnt += 1;
+            }
+        }
+        (m_cnt, p_cnt)
+    }
+
+    /// HaloScript / engine binding: `device_set_position`.
+    pub fn device_set_position(&mut self, name_index: i16, target: f32) {
+        let t = target.clamp(0.0, 1.0);
+        for m in &mut self.machines {
+            if m.active && m.name_index == name_index {
+                m.target_pos = t;
+                if t > 0.5 {
+                    m.flags &= !pack_format::prop_pack::PROP_FLAG_LOCKED_CLOSED;
+                    m.power = 1.0;
+                }
+            }
+        }
+    }
+
+    /// HaloScript / engine binding: `device_get_position`.
+    pub fn device_get_position(&self, name_index: i16) -> f32 {
+        for m in &self.machines {
+            if m.active && m.name_index == name_index {
+                return m.open_pos;
+            }
+        }
+        0.0
+    }
+
+    /// HaloScript / engine binding: `device_set_power`.
+    pub fn device_set_power(&mut self, name_index: i16, power: f32) {
+        let pw = power.clamp(0.0, 1.0);
+        for m in &mut self.machines {
+            if m.active && m.name_index == name_index {
+                m.power = pw;
+                if pw > 0.01 {
+                    m.flags &= !pack_format::prop_pack::PROP_FLAG_LOCKED_CLOSED;
+                }
+            }
+        }
+    }
+
+    fn step_machines(&mut self) {
+        use pack_format::prop_pack::MACH_SUB_DOOR_AUTO;
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let ppos = self.bipeds[self.player_index].pos;
+        let player_alive = self.bipeds[self.player_index].health > 0.0;
+
+        for m in &mut self.machines {
+            if !m.active || (m.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            if m.subtype == MACH_SUB_DOOR_AUTO && !m.is_locked() {
+                let trig_r = (m.radius + 1.85).clamp(2.2, 4.2);
+                let mut near = false;
+                if player_alive {
+                    let dx = ppos[0] - m.pos[0];
+                    let dy = ppos[1] - m.pos[1];
+                    let dz = ppos[2] - m.pos[2];
+                    if dx * dx + dy * dy <= trig_r * trig_r && dz.abs() < 2.2 {
+                        near = true;
+                    }
+                }
+                if near {
+                    m.target_pos = 1.0;
+                    m.hold_timer = m.open_hold_ticks;
+                } else if m.hold_timer > 0 {
+                    m.hold_timer -= 1;
+                } else if !m.starts_open() {
+                    m.target_pos = 0.0;
+                }
+            }
+            let rate = 1.0 / (m.transition_ticks as f32).max(12.0);
+            if m.open_pos < m.target_pos {
+                m.open_pos = (m.open_pos + rate).min(m.target_pos);
+            } else if m.open_pos > m.target_pos {
+                m.open_pos = (m.open_pos - rate).max(m.target_pos);
+            }
+        }
+    }
+
+    fn resolve_door_collisions(&mut self) {
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let pi = self.player_index;
+        if !self.bipeds[pi].active || self.bipeds[pi].health <= 0.0 {
+            return;
+        }
+        let mut px = self.bipeds[pi].pos[0];
+        let mut py = self.bipeds[pi].pos[1];
+        let pz = self.bipeds[pi].pos[2];
+        let pr = self.gameplay.collision_radius.max(0.22);
+
+        for m in &self.machines {
+            if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let dz = pz - m.pos[2];
+            if dz < -0.8 || dz > 2.4 {
+                continue;
+            }
+            let dx = px - m.pos[0];
+            let dy = py - m.pos[1];
+            let block_r = (m.radius * 0.55).clamp(0.45, 1.15) + pr;
+            let d2 = dx * dx + dy * dy;
+            if d2 < block_r * block_r {
+                let d = sqrtf_approx(d2);
+                if d > 1e-4 {
+                    let push = block_r - d;
+                    px += (dx / d) * push;
+                    py += (dy / d) * push;
+                } else {
+                    px += block_r;
+                }
+            }
+        }
+        self.bipeds[pi].pos[0] = px;
+        self.bipeds[pi].pos[1] = py;
+    }
+
+    pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8) {
+        use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let (wsub, midx) = if actor_kind == ai::ACTOR_ELITE {
+            (WEAP_SUB_PLASMA_RIFLE, self.pickup_model_idx[2])
+        } else {
+            (WEAP_SUB_PLASMA_PISTOL, self.pickup_model_idx[3])
+        };
+        if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active) {
+            *slot = props::SimPickup {
+                active: true,
+                is_weapon: true,
+                subtype: wsub,
+                model_index: midx,
+                bsp_mask: bsp_bit,
+                pos: [pos[0], pos[1], pos[2] + 0.10],
+                yaw: (self.enemy_kills_count as f32) * 1.1,
+                ammo_loaded: 65,
+                ammo_reserve: 0,
+                is_dynamic_drop: true,
+            };
+        }
+        self.enemy_kills_count = self.enemy_kills_count.wrapping_add(1);
+        if (self.enemy_kills_count % 3) == 0 {
+            if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active) {
+                *slot = props::SimPickup {
+                    active: true,
+                    is_weapon: false,
+                    subtype: EQIP_SUB_FRAG_GRENADE,
+                    model_index: self.pickup_model_idx[6],
+                    bsp_mask: bsp_bit,
+                    pos: [pos[0] + 0.28, pos[1] - 0.15, pos[2] + 0.08],
+                    yaw: 0.0,
+                    ammo_loaded: 0,
+                    ammo_reserve: 1,
+                    is_dynamic_drop: true,
+                };
+            }
+        }
+    }
+
+    fn step_pickups(&mut self, use_action: bool) {
+        use pack_format::prop_pack::*;
+        if self.pickup_hud.flash_ticks > 0 {
+            self.pickup_hud.flash_ticks -= 1;
+            if self.pickup_hud.flash_ticks == 0 {
+                self.pickup_hud.flash_kind = 0;
+            }
+        }
+        self.pickup_hud.prompt_active = false;
+
+        let pi = self.player_index;
+        if !self.bipeds[pi].active || self.bipeds[pi].health <= 0.0 {
+            return;
+        }
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let ppos = self.bipeds[pi].pos;
+        let mut best_swap: Option<(usize, u8, f32)> = None;
+
+        for idx in 0..props::MAX_PICKUPS {
+            let pk = self.pickups[idx];
+            if !pk.active || (pk.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let dx = pk.pos[0] - ppos[0];
+            let dy = pk.pos[1] - ppos[1];
+            let dz = pk.pos[2] - ppos[2];
+            let d2 = dx * dx + dy * dy;
+            if d2 > 1.25 * 1.25 || dz.abs() > 1.5 {
+                continue;
+            }
+
+            if !pk.is_weapon {
+                if d2 > 0.95 * 0.95 {
+                    continue;
+                }
+                match pk.subtype {
+                    EQIP_SUB_HEALTH_PACK => {
+                        if self.bipeds[pi].health < self.bipeds[pi].max_health - 0.1 {
+                            self.bipeds[pi].health = self.bipeds[pi].max_health;
+                            self.pickups[idx].active = false;
+                            self.pickup_hud.flash_kind = 1;
+                            self.pickup_hud.flash_ticks = 60;
+                            self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
+                        }
+                    }
+                    EQIP_SUB_OVERSHIELD => {
+                        let os = self.bipeds[pi].max_shield * 3.0;
+                        if self.bipeds[pi].shield < os - 1.0 {
+                            self.bipeds[pi].shield = os;
+                            self.pickups[idx].active = false;
+                            self.pickup_hud.flash_kind = 2;
+                            self.pickup_hud.flash_ticks = 75;
+                            self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.95);
+                        }
+                    }
+                    EQIP_SUB_FRAG_GRENADE => {
+                        if self.bipeds[pi].grenades < 4 {
+                            self.bipeds[pi].grenades = (self.bipeds[pi].grenades + 1).min(4);
+                            self.pickups[idx].active = false;
+                            self.pickup_hud.flash_kind = 4;
+                            self.pickup_hud.flash_ticks = 45;
+                            self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
+                        }
+                    }
+                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO => {
+                        let want_k = if pk.subtype == EQIP_SUB_AR_AMMO {
+                            WeaponKind::AssaultRifle
+                        } else {
+                            WeaponKind::Pistol
+                        };
+                        let max_res = self.gameplay.weapons[want_k as usize].reserve_max;
+                        for w in &mut self.bipeds[pi].weapons {
+                            if w.kind == want_k && w.reserve_ammo < max_res {
+                                let add = pk.ammo_reserve.max(24);
+                                w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(max_res);
+                                self.pickups[idx].active = false;
+                                self.pickup_hud.flash_kind = 3;
+                                self.pickup_hud.flash_ticks = 45;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let wk = weapon_kind_from_sub(pk.subtype);
+                let mut carried = false;
+                for w in &mut self.bipeds[pi].weapons {
+                    if w.kind == wk {
+                        carried = true;
+                        let max_res = self.gameplay.weapons[wk as usize].reserve_max;
+                        let avail = pk.ammo_loaded.saturating_add(pk.ammo_reserve);
+                        if d2 <= 0.95 * 0.95 && max_res > 0 && w.reserve_ammo < max_res && avail > 0 {
+                            let take = (max_res - w.reserve_ammo).min(avail);
+                            w.reserve_ammo += take;
+                            let rem = avail - take;
+                            if rem == 0 {
+                                self.pickups[idx].active = false;
+                            } else {
+                                self.pickups[idx].ammo_loaded = rem.min(pk.ammo_loaded);
+                                self.pickups[idx].ammo_reserve = rem.saturating_sub(self.pickups[idx].ammo_loaded);
+                            }
+                            self.pickup_hud.flash_kind = 3;
+                            self.pickup_hud.flash_ticks = 45;
+                        }
+                        break;
+                    }
+                }
+                if !carried && pk.subtype <= WEAP_SUB_PLASMA_PISTOL {
+                    if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
+                        best_swap = Some((idx, pk.subtype, d2));
+                    }
+                }
+            }
+        }
+
+        if let Some((swap_idx, wsub, _)) = best_swap {
+            self.pickup_hud.prompt_active = true;
+            self.pickup_hud.prompt_weapon_sub = wsub;
+            self.pickup_hud.prompt_pickup_idx = swap_idx as u16;
+            if use_action || self.fp_weapon.state == fp_weapon::FpAnimState::Unarmed {
+                let aw = self.bipeds[pi].active_weapon as usize;
+                let old_slot = self.bipeds[pi].weapons[aw];
+                let new_pk = self.pickups[swap_idx];
+                let new_k = weapon_kind_from_sub(new_pk.subtype);
+                self.bipeds[pi].weapons[aw] = WeaponSlot {
+                    kind: new_k,
+                    mag_ammo: new_pk.ammo_loaded,
+                    reserve_ammo: new_pk.ammo_reserve,
+                };
+                self.bipeds[pi].reload_timer = 0;
+                self.bipeds[pi].scoped = false;
+                if self.fp_weapon.state == fp_weapon::FpAnimState::Unarmed {
+                    self.pickups[swap_idx].active = false;
+                    self.fp_weapon.set_unarmed(false, new_k);
+                } else {
+                    let old_sub = old_slot.kind as u8;
+                    self.pickups[swap_idx] = props::SimPickup {
+                        active: true,
+                        is_weapon: true,
+                        subtype: old_sub,
+                        model_index: self.pickup_model_idx[(old_sub as usize).min(3)],
+                        bsp_mask: bsp_bit,
+                        pos: [ppos[0], ppos[1], ppos[2] + 0.12],
+                        yaw: self.bipeds[pi].yaw,
+                        ammo_loaded: old_slot.mag_ammo,
+                        ammo_reserve: old_slot.reserve_ammo,
+                        is_dynamic_drop: true,
+                    };
+                    self.fp_weapon.on_weapon_swap(old_slot.kind, new_k);
+                }
+                self.pickup_hud.prompt_active = false;
+                self.pickup_hud.flash_kind = 5;
+                self.pickup_hud.flash_weapon_sub = new_pk.subtype;
+                self.pickup_hud.flash_ticks = 60;
+            }
+        }
+    }
+}
+
+#[inline]
+fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
+    match sub {
+        1 => WeaponKind::Pistol,
+        2 => WeaponKind::PlasmaRifle,
+        3 => WeaponKind::PlasmaPistol,
+        _ => WeaponKind::AssaultRifle,
+    }
+}
+
+#[cfg(test)]
+mod phase10d_props_tests {
+    use super::*;
+    use pack_format::prop_pack::*;
+
+    #[test]
+    fn phase_10d_doors_health_pack_overshield_and_weapon_swap() {
+        let mut w = World::new([0.0, 0.0, 0.1], 0.0);
+        let floor = [
+            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, -10.0, 0.0], v2: [10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], _p0: 0.0, _p1: 0.0, _p2: 0.0, d: 0.0 },
+            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, 10.0, 0.0], v2: [-10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], _p0: 0.0, _p1: 0.0, _p2: 0.0, d: 0.0 },
+        ];
+        w.machines[0] = props::SimMachine {
+            active: true,
+            placement_idx: 0,
+            model_index: 0,
+            name_index: 10,
+            bsp_mask: 0xFFFF,
+            subtype: MACH_SUB_DOOR_AUTO,
+            flags: PROP_FLAG_SOLID_DOOR,
+            pos: [1.5, 0.0, 0.0],
+            rot: [0.0; 3],
+            radius: 0.9,
+            open_pos: 0.0,
+            target_pos: 0.0,
+            power: 1.0,
+            transition_ticks: 20,
+            open_hold_ticks: 30,
+            hold_timer: 0,
+        };
+        w.machines[1] = props::SimMachine {
+            active: true,
+            placement_idx: 1,
+            model_index: 0,
+            name_index: 11,
+            bsp_mask: 0xFFFF,
+            subtype: MACH_SUB_DOOR_SCRIPTED,
+            flags: PROP_FLAG_SOLID_DOOR | PROP_FLAG_LOCKED_CLOSED,
+            pos: [-2.0, 0.0, 0.0],
+            rot: [0.0; 3],
+            radius: 1.0,
+            open_pos: 0.0,
+            target_pos: 0.0,
+            power: 0.0,
+            transition_ticks: 20,
+            open_hold_ticks: 30,
+            hold_timer: 0,
+        };
+        let idle = InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] };
+        for _ in 0..25 {
+            w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        }
+        assert!(w.device_get_position(10) > 0.95, "auto-door must slide open when Chief approaches");
+        assert!(w.device_get_position(11) < 0.01, "locked door must remain closed until scripted");
+        w.device_set_position(11, 1.0);
+        for _ in 0..25 {
+            w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        }
+        assert!(w.device_get_position(11) > 0.95, "device_set_position must open scripted door");
+
+        w.bipeds[0].shield = 0.0;
+        w.bipeds[0].health = 25.0;
+        for _ in 0..30 {
+            w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        }
+        assert!((w.bipeds[0].health - 25.0).abs() < 0.01, "health must NOT auto-regenerate");
+        w.pickups[0] = props::SimPickup {
+            active: true,
+            is_weapon: false,
+            subtype: EQIP_SUB_HEALTH_PACK,
+            model_index: 1,
+            bsp_mask: 0xFFFF,
+            pos: [0.1, 0.0, 0.1],
+            yaw: 0.0,
+            ammo_loaded: 0,
+            ammo_reserve: 0,
+            is_dynamic_drop: false,
+        };
+        w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        assert!((w.bipeds[0].health - w.bipeds[0].max_health).abs() < 0.01, "Health Pack must restore 100% health");
+        assert!(!w.pickups[0].active, "Health Pack must be consumed");
+
+        w.pickups[1] = props::SimPickup {
+            active: true,
+            is_weapon: false,
+            subtype: EQIP_SUB_OVERSHIELD,
+            model_index: 2,
+            bsp_mask: 0xFFFF,
+            pos: [0.1, 0.0, 0.1],
+            yaw: 0.0,
+            ammo_loaded: 0,
+            ammo_reserve: 0,
+            is_dynamic_drop: false,
+        };
+        w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        assert!(w.bipeds[0].shield > w.bipeds[0].max_shield * 2.5, "Overshield must boost shield to ~3x");
+
+        w.pickups[2] = props::SimPickup {
+            active: true,
+            is_weapon: true,
+            subtype: WEAP_SUB_PLASMA_RIFLE,
+            model_index: 3,
+            bsp_mask: 0xFFFF,
+            pos: [0.3, 0.0, 0.1],
+            yaw: 0.0,
+            ammo_loaded: 88,
+            ammo_reserve: 0,
+            is_dynamic_drop: false,
+        };
+        w.tick_pad(idle, CollisionWorld::from_flat(&floor));
+        assert!(w.pickup_hud.prompt_active, "Standing near uncarried Plasma Rifle must show pickup prompt");
+        let hold_left = InputTick { buttons: controls::btn::LEFT, lx: 128, ly: 128, _pad: [0; 2] };
+        for _ in 0..15 {
+            w.tick_pad(hold_left, CollisionWorld::from_flat(&floor));
+        }
+        assert_eq!(w.bipeds[0].weapons[0].kind, WeaponKind::PlasmaRifle, "Hold-Use must swap into Plasma Rifle");
+        assert!(w.pickups[2].active && w.pickups[2].subtype == WEAP_SUB_AR, "Swapped-out AR must drop onto floor");
     }
 }
