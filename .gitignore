@@ -1,0 +1,5 @@
+/target
+# Game data never goes in the repo (PLAN.md "Ground rules").
+/data
+*.map
+*.iso

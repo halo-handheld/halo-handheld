@@ -1,0 +1,5 @@
+# One pinned nightly for the whole workspace (PLAN.md "Rust setup").
+# rust-psp 0aeb0b54 needs nightly-2026-08-26 or later.
+[toolchain]
+channel = "nightly-2026-12-01"
+components = ["rust-src"]

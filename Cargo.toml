@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/halo-psp"]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+# Pinned rust-psp commit (PLAN.md "Rust setup"). cargo-psp is installed from the same rev:
+#   cargo install --locked --git https://github.com/overdrivenpotato/rust-psp \
+#     --rev 0aeb0b54fff77497959fc62ac4e433d382dd11d9 cargo-psp
+psp = { git = "https://github.com/overdrivenpotato/rust-psp", rev = "0aeb0b54fff77497959fc62ac4e433d382dd11d9" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1 # keep symbols for the on-device profiler
+
+# When the halo-menu crate exists, add:
+# [profile.release.package.halo-menu]
+# opt-level = "s"
