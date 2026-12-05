@@ -1,5 +1,8 @@
 //! Xbox Halo CE (version 5) `.map` file reader and `sbsp` level section extractor (Steps 1.1–1.2).
+pub mod bitmap;
 pub mod sha256;
+
+use bitmap::{decode_xbox_bitmap, DecodedBitmap};
 
 use std::collections::HashSet;
 use std::fs;
@@ -43,6 +46,7 @@ impl TagEntry {
 pub struct BspVertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
+    pub lm_uv: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +79,8 @@ pub struct BspSection {
     pub portal_count: usize,
     /// Raw PVS visibility bytes from `sbsp.cluster_data` (padded row bytes per cluster).
     pub cluster_pvs: Vec<u8>,
+    /// Decoded Xbox lightmap bitmap pages (indexed by `BspMaterial::lightmap_index`).
+    pub lightmap_bitmaps: Vec<DecodedBitmap>,
 }
 
 pub struct HaloMap {
@@ -255,6 +261,33 @@ impl HaloMap {
             let bsp_delta = bsp_va_base.wrapping_sub(bsp_start as u32);
             let sbsp_off = sbsp_va.wrapping_sub(bsp_delta) as usize;
 
+            let bm_tid = read_u32(&self.data, sbsp_off + 12)?;
+            let mut lightmap_bitmaps = Vec::new();
+            if let Some(bm_tag) = self.tags.iter().find(|t| t.id == bm_tid) {
+                let bitm_off = bm_tag.data_va.wrapping_sub(self.magic_delta) as usize;
+                let bd_cnt = read_u32(&self.data, bitm_off + 0x60).unwrap_or(0) as usize;
+                let bd_va = read_u32(&self.data, bitm_off + 0x64).unwrap_or(0);
+                if bd_cnt > 0 && bd_va != 0 {
+                    let bd_off = bd_va.wrapping_sub(self.magic_delta) as usize;
+                    for bi_bm in 0..bd_cnt {
+                        let e = bd_off + bi_bm * 48;
+                        let w = read_u16(&self.data, e + 4).unwrap_or(0) as u32;
+                        let h = read_u16(&self.data, e + 6).unwrap_or(0) as u32;
+                        let fmt = read_u16(&self.data, e + 12).unwrap_or(0);
+                        let flags = read_u16(&self.data, e + 14).unwrap_or(0);
+                        let poff = read_u32(&self.data, e + 24).unwrap_or(0) as usize;
+                        let psize = read_u32(&self.data, e + 28).unwrap_or(0) as usize;
+                        let swizzled = (flags & 0x08) != 0;
+                        let decoded = self
+                            .data
+                            .get(poff..poff.saturating_add(psize))
+                            .and_then(|raw| decode_xbox_bitmap(raw, w, h, fmt, swizzled))
+                            .unwrap_or(DecodedBitmap { width: 0, height: 0, rgba: Vec::new() });
+                        lightmap_bitmaps.push(decoded);
+                    }
+                }
+            }
+
             let min_x = read_f32(&self.data, sbsp_off + 0x0C8)?;
             let max_x = read_f32(&self.data, sbsp_off + 0x0CC)?;
             let min_y = read_f32(&self.data, sbsp_off + 0x0D0)?;
@@ -306,12 +339,15 @@ impl HaloMap {
                     let surface_start = read_u32(&self.data, moff + 0x14)?;
                     let surface_count = read_u32(&self.data, moff + 0x18)?;
                     let vert_count = read_u32(&self.data, moff + 0xB4)? as usize;
+                    let lm_vert_count = read_u32(&self.data, moff + 0xC8)? as usize;
                     let cv_size = read_u32(&self.data, moff + 0xEC)? as usize;
                     let cv_ptr = read_u32(&self.data, moff + 0xF8)?;
 
                     let mut vertices = Vec::with_capacity(vert_count);
                     if vert_count > 0 && cv_ptr != 0 && cv_size >= vert_count * 32 {
                         let cv_off = cv_ptr.wrapping_sub(bsp_delta) as usize;
+                        let has_lm = lm_vert_count == vert_count && cv_size >= vert_count * 40;
+                        let lv_base = cv_off + vert_count * 32;
                         for vi in 0..vert_count {
                             let vo = cv_off + vi * 32;
                             let pos = [
@@ -323,6 +359,14 @@ impl HaloMap {
                                 read_f32(&self.data, vo + 24)?,
                                 read_f32(&self.data, vo + 28)?,
                             ];
+                            let lm_uv = if has_lm {
+                                let lo = lv_base + vi * 8;
+                                let lu = read_i16(&self.data, lo + 4)? as f32 / 32767.0;
+                                let lv = read_i16(&self.data, lo + 6)? as f32 / 32767.0;
+                                [lu, lv]
+                            } else {
+                                [0.5, 0.5]
+                            };
                             for k in 0..3 {
                                 if pos[k] < actual_min[k] {
                                     actual_min[k] = pos[k];
@@ -331,7 +375,7 @@ impl HaloMap {
                                     actual_max[k] = pos[k];
                                 }
                             }
-                            vertices.push(BspVertex { pos, uv });
+                            vertices.push(BspVertex { pos, uv, lm_uv });
                         }
                     }
 
@@ -430,6 +474,7 @@ impl HaloMap {
                 clusters,
                 portal_count,
                 cluster_pvs,
+                lightmap_bitmaps,
             });
         }
 

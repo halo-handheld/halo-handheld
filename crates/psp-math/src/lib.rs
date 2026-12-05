@@ -173,7 +173,6 @@ impl Mat4 {
 
     #[cfg(not(target_os = "psp"))]
     #[inline]
-    #[inline(never)]
     pub fn mul_vfpu(&self, rhs: &Self) -> Self {
         self.mul_scalar(rhs)
     }
@@ -206,7 +205,6 @@ impl Mat4 {
 
     #[cfg(not(target_os = "psp"))]
     #[inline]
-    #[inline(never)]
     pub fn transform_vec4_vfpu(&self, v: Vec4) -> Vec4 {
         self.transform_vec4_scalar(v)
     }

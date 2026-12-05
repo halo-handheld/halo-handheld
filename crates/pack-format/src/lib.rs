@@ -201,3 +201,82 @@ mod tests {
         assert_eq!(*parsed, hdr);
     }
 }
+
+/// Per-mission / per-section view distance & fog config (Step 1.7, PLAN.md "View distance").
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ViewConfig {
+    pub fog_start: f32,
+    pub far_plane: f32,
+    pub far_switch_out: f32,
+    pub far_switch_in: f32,
+    pub sky_color_abgr: u32,
+    pub distant_terrain: u32, // 1 = enabled, 0 = disabled
+}
+
+impl ViewConfig {
+    pub const SILENT_CARTOGRAPHER_OUTDOOR: Self = Self {
+        fog_start: 70.0,
+        far_plane: 140.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFFD8_B48C,
+        distant_terrain: 1,
+    };
+
+    pub const INTERIOR_OVERRIDE: Self = Self {
+        fog_start: 35.0,
+        far_plane: 60.0,
+        far_switch_out: 50.0,
+        far_switch_in: 45.0,
+        sky_color_abgr: 0xFF20_1814,
+        distant_terrain: 0,
+    };
+
+    /// Apply scope zoom factor (PLAN.md: multiply fog_start and far_plane by 1.5).
+    pub fn zoomed(self, factor: f32) -> Self {
+        Self {
+            fog_start: self.fog_start * factor,
+            far_plane: self.far_plane * factor,
+            far_switch_out: (self.far_switch_out * factor).min(self.far_plane * factor),
+            far_switch_in: (self.far_switch_in * factor).min(self.far_plane * factor),
+            ..self
+        }
+    }
+}
+
+/// Deterministic camera path keyframe (Step 1.4, 20 bytes per frame).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct CameraKeyframe {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+#[cfg(test)]
+mod view_and_cam_tests {
+    use super::*;
+
+    #[test]
+    fn view_config_zoom_scales_fog_and_far() {
+        let base = ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR;
+        let z = base.zoomed(1.5);
+        assert!((z.fog_start - 105.0).abs() < 1e-4);
+        assert!((z.far_plane - 210.0).abs() < 1e-4);
+        assert_eq!(ViewConfig::INTERIOR_OVERRIDE.far_plane, 60.0);
+    }
+
+    #[test]
+    fn camera_keyframe_round_trip() {
+        let kf = CameraKeyframe {
+            pos: [12.5, -34.25, 18.0],
+            yaw: 1.75,
+            pitch: -0.2,
+        };
+        let bytes = bytemuck::bytes_of(&kf);
+        assert_eq!(bytes.len(), 20);
+        let parsed: &CameraKeyframe = bytemuck::from_bytes(bytes);
+        assert_eq!(*parsed, kf);
+    }
+}

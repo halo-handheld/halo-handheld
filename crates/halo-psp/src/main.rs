@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample};
 use psp_math::{Mat4, Vec3, Vec4};
 use memory::BootMemory;
-use pack_format::{cluster_vertices, cluster_visible, pack_clusters, parse_header, PackCluster};
+use pack_format::{cluster_vertices, cluster_visible, pack_clusters, parse_header, PackCluster, ViewConfig};
 use psp::sys::{
     self, ClearBuffer, CtrlButtons, CtrlMode, DepthFunc, DisplayPixelFormat, FrontFaceDirection,
     GuCallbackId, GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode, IoOpenFlags,
@@ -98,6 +98,80 @@ fn try_load_pack(dst: &mut [u8]) -> Option<usize> {
         }
     }
     None
+}
+
+
+/// 6-plane camera frustum built directly from eye/fwd/right/up/fov/aspect/near/far (Step 1.6).
+struct Frustum {
+    /// Each plane `(nx, ny, nz, d)` has inward-pointing normal; point is inside if `dot(n, p) + d >= 0`.
+    planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    fn from_camera(
+        eye: [f32; 3],
+        fwd: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        half_tan_y: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let make_plane = |n: [f32; 3], pt: [f32; 3]| [n[0], n[1], n[2], -dot(n, pt)];
+        let half_tan_x = half_tan_y * aspect;
+
+        let near_pt = [eye[0] + fwd[0] * near, eye[1] + fwd[1] * near, eye[2] + fwd[2] * near];
+        let far_pt = [eye[0] + fwd[0] * far, eye[1] + fwd[1] * far, eye[2] + fwd[2] * far];
+        let neg_fwd = [-fwd[0], -fwd[1], -fwd[2]];
+
+        // Side & vertical plane inward normals
+        let left_n = [
+            fwd[0] * half_tan_x + right[0],
+            fwd[1] * half_tan_x + right[1],
+            fwd[2] * half_tan_x + right[2],
+        ];
+        let right_n = [
+            fwd[0] * half_tan_x - right[0],
+            fwd[1] * half_tan_x - right[1],
+            fwd[2] * half_tan_x - right[2],
+        ];
+        let bottom_n = [
+            fwd[0] * half_tan_y + up[0],
+            fwd[1] * half_tan_y + up[1],
+            fwd[2] * half_tan_y + up[2],
+        ];
+        let top_n = [
+            fwd[0] * half_tan_y - up[0],
+            fwd[1] * half_tan_y - up[1],
+            fwd[2] * half_tan_y - up[2],
+        ];
+
+        Self {
+            planes: [
+                make_plane(fwd, near_pt),
+                make_plane(neg_fwd, far_pt),
+                make_plane(left_n, eye),
+                make_plane(right_n, eye),
+                make_plane(bottom_n, eye),
+                make_plane(top_n, eye),
+            ],
+        }
+    }
+
+    /// Returns true if the AABB intersects or is inside all 6 frustum planes.
+    fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { max[0] } else { min[0] };
+            let py = if p[1] >= 0.0 { max[1] } else { min[1] };
+            let pz = if p[2] >= 0.0 { max[2] } else { min[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn find_camera_cluster(clusters: &[PackCluster], cam: [f32; 3]) -> Option<u32> {
@@ -219,7 +293,7 @@ unsafe fn psp_main_inner() {
     sys::sceGuDisplay(true);
 
     // Fly camera overlooking The Silent Cartographer beach (Z-up Halo world units)
-    let mut cam_pos = [32.0f32, -48.0f32, 24.0f32];
+    let mut cam_pos = [14.0f32, -26.0f32, 12.0f32];
     let mut cam_yaw = 2.2f32;
     let mut cam_pitch = -0.25f32;
     let mut fog_enabled = true;
@@ -295,24 +369,43 @@ unsafe fn psp_main_inner() {
         let dl = dlists[(frame_idx & 1) as usize];
         sys::sceGuStart(GuContextType::Direct, dl);
 
-        // Sky blue clear matching Silent Cartographer afternoon sky
-        let sky_abgr: u32 = if show_pack { 0xFFD8_B48C } else { 0xFF33_2211 };
+        let view_cfg = ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR;
+        let sky_abgr: u32 = if show_pack { view_cfg.sky_color_abgr } else { 0xFF33_2211 };
         sys::sceGuClearColor(sky_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
-        // Far plane = 140 m (~46 Halo world units; use 140 wu for wide island overview in bring-up)
-        let far_plane = 140.0f32;
-        sys::sceGumPerspective(65.0, 480.0 / 272.0, 0.25, far_plane);
+        // Halo CE Blam! engine: 1 world unit = 10 feet = 3.048 meters.
+        const METERS_PER_WU: f32 = 3.048;
+        let far_plane = view_cfg.far_plane / METERS_PER_WU;
+        let fog_start = view_cfg.fog_start / METERS_PER_WU;
+        sys::sceGumPerspective(65.0, 480.0 / 272.0, 0.1, far_plane);
+
+        // Build 6-plane camera frustum (tan(32.5 deg) = 0.63707)
+        let cam_up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+        let frustum = Frustum::from_camera(
+            cam_pos,
+            fwd,
+            right,
+            cam_up,
+            0.63707,
+            480.0 / 272.0,
+            0.1,
+            far_plane,
+        );
 
         let mut triangles_drawn: u32 = 0;
 
         if show_pack {
             if fog_enabled {
                 sys::sceGuEnable(GuState::Fog);
-                sys::sceGuFog(55.0, far_plane, sky_abgr);
+                sys::sceGuFog(fog_start, far_plane, sky_abgr);
             } else {
                 sys::sceGuDisable(GuState::Fog);
             }
@@ -350,14 +443,8 @@ unsafe fn psp_main_inner() {
                                 continue;
                             }
                         }
-                        // Coarse sphere/far-plane reject
-                        let dx = cl.center[0] - cam_pos[0];
-                        let dy = cl.center[1] - cam_pos[1];
-                        let dz = cl.center[2] - cam_pos[2];
-                        let rad = cl.scale[0].max(cl.scale[1]).max(cl.scale[2]) * 1.75;
-                        let dist_sq = dx * dx + dy * dy + dz * dz;
-                        let max_d = far_plane + rad;
-                        if dist_sq > max_d * max_d {
+                        // 6-plane view frustum + far-plane AABB cull (Step 1.6-1.7)
+                        if !frustum.intersects_aabb(cl.aabb_min, cl.aabb_max) {
                             continue;
                         }
 
