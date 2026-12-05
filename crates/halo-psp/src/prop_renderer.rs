@@ -21,7 +21,7 @@ use psp::sys::{
     TextureFilter, TexturePixelFormat, VertexType,
 };
 
-const PROP_PACK_CAP: usize = 2048 * 1024;
+const PROP_PACK_CAP: usize = 3072 * 1024;
 const MAX_VISIBLE_PROPS: usize = 64;
 
 struct PropPackSlot {
@@ -40,6 +40,16 @@ pub unsafe fn loaded_prop_bytes() -> &'static [u8] {
         &[]
     } else {
         core::slice::from_raw_parts(PROP_PACK.buf_ptr, PROP_PACK.len)
+    }
+}
+
+/// Return the loaded `PackObjectName` table for zero-alloc HaloScript `*_containing` matching.
+pub unsafe fn loaded_object_names() -> &'static [pack_format::prop_pack::PackObjectName] {
+    let bytes = loaded_prop_bytes();
+    if let Some(hdr) = parse_prop_header(bytes) {
+        pack_format::prop_pack::prop_names(bytes, hdr)
+    } else {
+        &[]
     }
 }
 
@@ -145,6 +155,7 @@ struct DrawInst {
     pos: [f32; 3],
     rot: [f32; 3],
     open_pos: f32,
+    scale: f32,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -173,8 +184,9 @@ pub unsafe fn draw_world_props(
     }
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
-    let max_dist_large = if is_outdoor { 56.0f32 } else { 26.0f32 };
-    let max_dist_small = if is_outdoor { 28.0f32 } else { 22.0f32 };
+    let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
+    let max_dist_large = if in_cin { 220.0f32 } else if is_outdoor { 56.0f32 } else { 26.0f32 };
+    let max_dist_small = if in_cin { 160.0f32 } else if is_outdoor { 28.0f32 } else { 22.0f32 };
 
     let mut list = [DrawInst {
         model_idx: 0,
@@ -183,6 +195,7 @@ pub unsafe fn draw_world_props(
         pos: [0.0; 3],
         rot: [0.0; 3],
         open_pos: 0.0,
+        scale: 1.0,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -223,15 +236,12 @@ pub unsafe fn draw_world_props(
         }
     };
 
-    // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Pelicans, displays)
+    // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Keyes, Cortana, Marines, Pelicans)
     let in_cinematic = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
     for pl in placements {
         let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
         let is_script_mach = not_auto && pl.kind == pack_format::prop_pack::PROP_KIND_MACHINE;
-        if (pl.kind != PROP_KIND_SCENERY && !is_script_mach)
-            || pl.model_index == u16::MAX
-            || (pl.bsp_mask & bsp_bit) == 0
-        {
+        if (pl.kind != PROP_KIND_SCENERY && !is_script_mach) || pl.model_index == u16::MAX {
             continue;
         }
         if not_auto {
@@ -241,7 +251,25 @@ pub unsafe fn draw_world_props(
         } else if pl.name_index >= 0 && world.hs_vm.is_object_destroyed(pl.name_index as u16) {
             continue;
         }
-        let (wc, br) = world_bound(pl.pos, pl.rot, pl.model_index, pl.radius);
+        let ov = if pl.name_index >= 0 {
+            world.hs_vm.get_obj_override(pl.name_index as u16)
+        } else {
+            None
+        };
+        let has_tp = ov.map_or(false, |o| o.has_pos);
+        // Teleported cutscene characters (e.g. keyes_x10 -> keyes_deck) bypass static bsp_mask!
+        if !has_tp && (pl.bsp_mask & bsp_bit) == 0 {
+            continue;
+        }
+        let pos = if let Some(o) = ov { if o.has_pos { o.pos } else { pl.pos } } else { pl.pos };
+        let mut rot = pl.rot;
+        if let Some(o) = ov {
+            if o.has_yaw {
+                rot[0] = o.yaw;
+            }
+        }
+        let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
+        let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
         let dx = wc[0] - cam_pos[0];
         let dy = wc[1] - cam_pos[1];
         let dz = wc[2] - cam_pos[2];
@@ -256,7 +284,6 @@ pub unsafe fn draw_world_props(
         if d2 > lim * lim {
             continue;
         }
-        // Never frustum-cull objects right beside/around the player (or huge cutscene hero props!)
         let close_guard = br + 3.5;
         if !(not_auto && in_cinematic && pl.radius >= 8.0)
             && d2 > close_guard * close_guard
@@ -269,9 +296,10 @@ pub unsafe fn draw_world_props(
             model_idx: pl.model_index,
             priority: prio,
             dist_sq: d2,
-            pos: pl.pos,
-            rot: pl.rot,
+            pos,
+            rot,
             open_pos: 0.0,
+            scale: obj_scale,
         });
     }
 
@@ -300,6 +328,7 @@ pub unsafe fn draw_world_props(
             pos: m.pos,
             rot: m.rot,
             open_pos: m.open_pos,
+            scale: 1.0,
         });
     }
 
@@ -327,6 +356,7 @@ pub unsafe fn draw_world_props(
             pos: [pk.pos[0], pk.pos[1], pk.pos[2] + bob],
             rot: [if pk.is_dynamic_drop { pk.yaw + spin * 0.35 } else { pk.yaw }, 0.0, 0.0],
             open_pos: 0.0,
+            scale: 1.0,
         });
     }
 
@@ -491,6 +521,10 @@ pub unsafe fn draw_world_props(
                     z: model.door_slide_axis[2] * d,
                 };
                 sys::sceGumTranslate(&slide);
+            }
+            if (inst.scale - 1.0).abs() > 0.005 {
+                let os = ScePspFVector3 { x: inst.scale, y: inst.scale, z: inst.scale };
+                sys::sceGumScale(&os);
             }
             let ctr = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
             let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };

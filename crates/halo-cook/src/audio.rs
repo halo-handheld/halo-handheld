@@ -9,7 +9,8 @@ use pack_format::adpcm::{
 };
 use pack_format::{
     SoundClass,
-    PackSoundEntry, SoundBankHeader, SoundId, StreamHeader, AUDIO_BUDGET_KB,
+    PackSoundEntry, ScriptAudioEntry, ScriptAudioHeader, SoundBankHeader, SoundId, StreamHeader,
+    AUDIO_BUDGET_KB, SCRIPT_AUDIO_MAGIC, SCRIPT_AUDIO_VERSION,
     DEFAULT_STREAM_LENGTH_LIMIT_MS, SOUND_BANK_MAGIC, SOUND_BANK_VERSION, SOUND_FLAG_LOOPING,
     SOUND_FLAG_STREAM, STREAM_MAGIC, STREAM_TOTAL_BUF_KB, STREAM_VERSION,
 };
@@ -544,4 +545,181 @@ pub fn cook_ui_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
             has_subtitles: false,
         },
     })
+}
+
+
+/// Cook `packs/<map>/script_audio.hpak`: indexed IMA-ADPCM sub-streams for EVERY
+/// `sound_impulse_start` (dialogue/SFX) and `sound_looping_start` (cutscene/mission music)
+/// referenced by retail `scnr` HaloScript! Streams from Memory Stick with only 4 KB RAM.
+pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String> {
+    use std::collections::HashMap;
+    use pack_format::prop_pack::fnv1a_lower;
+
+    let sp = halo_tags::script::extract_full_script_pack(map)?;
+    let sdata = &sp.string_data;
+    let read_str = |off: u32| -> &str {
+        let o = off as usize;
+        if o >= sdata.len() {
+            return "";
+        }
+        let end = sdata[o..].iter().position(|&b| b == 0).map(|i| o + i).unwrap_or(sdata.len());
+        core::str::from_utf8(&sdata[o..end]).unwrap_or("")
+    };
+
+    // Collect unique `(path_lower, is_loop)` pairs referenced by HaloScript
+    let mut wanted: Vec<(String, bool)> = Vec::new();
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    for node in &sp.nodes {
+        if !node.valid || (node.flags & 1) != 0 {
+            continue;
+        }
+        let child = (node.data & 0xFFFF) as usize;
+        if child >= sp.nodes.len() {
+            continue;
+        }
+        let fn_node = &sp.nodes[child];
+        let fn_name = read_str(fn_node.str_off);
+        let is_loop = if fn_name == "sound_impulse_start" {
+            false
+        } else if fn_name == "sound_looping_start" {
+            true
+        } else {
+            continue;
+        };
+        let arg0 = fn_node.next_node as usize;
+        if arg0 >= sp.nodes.len() {
+            continue;
+        }
+        let snd_path = read_str(sp.nodes[arg0].str_off).trim();
+        if snd_path.is_empty() || snd_path.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let h = fnv1a_lower(snd_path.as_bytes());
+        if !seen.contains_key(&h) && wanted.len() < 256 {
+            seen.insert(h, wanted.len());
+            wanted.push((snd_path.to_string(), is_loop));
+        }
+    }
+
+    // Helper: resolve an `lsnd` tag path to its underlying `snd!` tag path (track[0] + 0x4C/0x5C/0x6C)
+    let resolve_lsnd_snd = |lsnd_path: &str| -> Option<String> {
+        // First check if a `snd!` tag has the exact same path (very common for sinomatixx!)
+        if let Some(t) = map.tags.iter().find(|t| t.class == *b"!dns" && t.path.eq_ignore_ascii_case(lsnd_path)) {
+            return Some(t.path.clone());
+        }
+        let ltag = map.tags.iter().find(|t| t.class == *b"dnsl" && t.path.eq_ignore_ascii_case(lsnd_path))?;
+        if ltag.data_va < map.magic_delta {
+            return None;
+        }
+        let lo = (ltag.data_va - map.magic_delta) as usize;
+        if lo + 0x44 > map.data.len() {
+            return None;
+        }
+        let tcnt = u32::from_le_bytes(map.data[lo + 0x3C..lo + 0x40].try_into().ok()?) as usize;
+        let tva = u32::from_le_bytes(map.data[lo + 0x40..lo + 0x44].try_into().ok()?);
+        if tcnt == 0 || tva < map.magic_delta {
+            return None;
+        }
+        let tb = (tva - map.magic_delta) as usize;
+        // Scan track[0] tag references (+0x4C start, +0x5C loop, +0x6C end, or any snd! ID in 160-byte track)
+        for off in [0x5Cusize, 0x4C, 0x3C, 0x2C, 0x6C] {
+            if tb + off + 4 <= map.data.len() {
+                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
+                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
+                    return Some(st.path.clone());
+                }
+            }
+        }
+        // Fallback scan every 4 bytes of track[0]
+        for off in (0..160usize).step_by(4) {
+            if tb + off + 4 <= map.data.len() {
+                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
+                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
+                    return Some(st.path.clone());
+                }
+            }
+        }
+        None
+    };
+
+    let mut entries: Vec<ScriptAudioEntry> = Vec::new();
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+
+    for (path, is_loop) in &wanted {
+        let snd_opt = if *is_loop {
+            resolve_lsnd_snd(path).and_then(|sp| extract_sound_by_name(map, &sp, true))
+        } else {
+            extract_sound_by_name(map, path, false)
+        };
+        let Some(snd) = snd_opt else {
+            continue;
+        };
+        if snd.adpcm_data.is_empty() {
+            continue;
+        }
+        // Normalize to 22,050 Hz mono 4-bit IMA-ADPCM (11 KB/s, clean on PSP & tiny on Memory Stick!)
+        let (mut adpcm, channels, _snr) = normalize_sound(&snd, false);
+        let blk_sz = if channels == 2 { XBOX_ADPCM_STEREO_BLOCK_BYTES } else { XBOX_ADPCM_MONO_BLOCK_BYTES };
+        // Cap long looping tracks at 90s (~1 MB) and dialogue at 30s so pack stays compact
+        let max_blocks = if *is_loop { (90 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES } else { (30 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES };
+        if adpcm.len() > max_blocks * blk_sz {
+            adpcm.truncate(max_blocks * blk_sz);
+        }
+        let blocks = adpcm.len() / blk_sz;
+        if blocks == 0 {
+            continue;
+        }
+        let duration_ms = ((blocks * XBOX_ADPCM_BLOCK_SAMPLES) as u64 * 1000 / 22_050) as u32;
+        let duration_ticks = ((duration_ms as u64 * 30 + 500) / 1000).clamp(15, 6000) as u16;
+        let sh = StreamHeader {
+            magic: STREAM_MAGIC,
+            version: STREAM_VERSION,
+            sound_id: if *is_loop { SoundId::MusicLoop as u16 } else { SoundId::DialogIntro as u16 },
+            channels,
+            is_looping: if *is_loop { 1 } else { 0 },
+            sample_rate: 22_050,
+            data_bytes: adpcm.len() as u32,
+            duration_ms,
+        };
+        let mut sub = Vec::with_capacity(core::mem::size_of::<StreamHeader>() + adpcm.len());
+        sub.extend_from_slice(bytes_of(&sh));
+        sub.extend_from_slice(&adpcm);
+        // 4-byte align sub-stream
+        while (sub.len() & 3) != 0 {
+            sub.push(0);
+        }
+        entries.push(ScriptAudioEntry {
+            name_hash: fnv1a_lower(path.as_bytes()),
+            sub_offset: 0,
+            sub_bytes: sub.len() as u32,
+            channels,
+            is_loop: if *is_loop { 1 } else { 0 },
+            duration_ticks,
+        });
+        payloads.push(sub);
+    }
+
+    let hdr_sz = core::mem::size_of::<ScriptAudioHeader>();
+    let tbl_sz = entries.len() * core::mem::size_of::<ScriptAudioEntry>();
+    let mut cur_off = (hdr_sz + tbl_sz) as u32;
+    for (e, sub) in entries.iter_mut().zip(payloads.iter()) {
+        e.sub_offset = cur_off;
+        cur_off += sub.len() as u32;
+    }
+
+    let hdr = ScriptAudioHeader {
+        magic: SCRIPT_AUDIO_MAGIC,
+        version: SCRIPT_AUDIO_VERSION,
+        entry_count: entries.len() as u32,
+        entries_off: hdr_sz as u32,
+    };
+    let mut out = Vec::with_capacity(cur_off as usize);
+    out.extend_from_slice(bytes_of(&hdr));
+    for e in &entries {
+        out.extend_from_slice(bytes_of(e));
+    }
+    for sub in &payloads {
+        out.extend_from_slice(sub);
+    }
+    Ok((out, entries.len()))
 }

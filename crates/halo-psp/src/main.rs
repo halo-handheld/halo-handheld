@@ -529,24 +529,15 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
             if ai_stress_mode {
                 let _ = world.spawn_a10_large_fight();
             } else if !m.is_outdoor {
+                // Spawn only peaceful Cryo Bay crew (`cryo_tech`) on mission start; HaloScript `ai_place` spawns Covenant later!
                 for enc in encs {
-                    if enc.bsp_index == 0
-                        && (enc.name_hash == 0x2084_6812 || enc.name_hash == 0x5639_e700)
-                    {
+                    if enc.name_str() == "cryo_tech" {
                         let _ = world.spawn_encounter(enc, squads, spawns, fps);
                     }
                 }
-                if world.bipeds.iter().filter(|b| b.active).count() <= 1 {
-                    for enc in encs.iter().filter(|e| e.bsp_index == 0 && e.total_actors > 0).take(2) {
-                        let _ = world.spawn_encounter(enc, squads, spawns, fps);
-                    }
-                }
-                let cov_cnt = world.bipeds.iter().filter(|b| b.active && b.team == 1).count();
-                if cov_cnt == 0 {
-                    let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, 0.8, 0.0], core::f32::consts::PI, 0, 0);
-                    let _ = world.spawn_ai_actor(3, 1, 3, [-47.2, 2.2, 0.0], core::f32::consts::PI, 0, 0);
-                    let _ = world.spawn_ai_actor(3, 1, 3, [-47.2, -0.8, 0.0], core::f32::consts::PI, 0, 0);
-                }
+                // When retail HaloScript (`scripts.hpak`) is loaded, let `ai_place` spawn Cryo Techs peacefully
+                // and Covenant encounters when triggered (don't drop Elites inside Cryo Bay at frame 0!).
+                let _ = &world.hs_vm;
             } else {
                 for enc in encs {
                     if enc.bsp_index == 0 && enc.total_actors > 0 && enc.total_actors <= 12 {
@@ -744,21 +735,25 @@ unsafe fn psp_main_inner() {
                 } else if map_tag == "A10" {
                     // Spawn authentic a10a Cryo Bay + hallway encounters (Marines + Covenant with real sightlines,
                     // without spawning a point-blank Elite 1.8 m from the Cryo Tube on tick 0!)
+                    let bench_combat = !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
                     for e in encs {
                         let nm = e.name_str();
                         if nm == "cryo_tech"
-                            || nm == "containment_1"
-                            || nm == "containment_1_anti"
-                            || nm == "first_contact"
-                            || nm == "first_contact_anti"
+                            || (bench_combat
+                                && (nm == "containment_1"
+                                    || nm == "containment_1_anti"
+                                    || nm == "first_contact"
+                                    || nm == "first_contact_anti"))
                         {
                             let _ = world.spawn_encounter(e, squads, spawns, fps);
                         }
                     }
-                    // Place 1 allied Marine beside the Cryo Bay rail & 2 Covenant guards by the exit doorway (~6.5 wu away)
-                    let _ = world.spawn_ai_actor(0, 0, 0, [-53.0, 1.6, 0.05], 0.0, 0, 0);
-                    let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, -0.9, 0.05], core::f32::consts::PI, 0, 0);
-                    let _ = world.spawn_ai_actor(3, 1, 3, [-48.6, 1.1, 0.05], core::f32::consts::PI, 0, 0);
+                    if bench_combat {
+                        // Combat perf benchmark actors only for automated stress/perf runs
+                        let _ = world.spawn_ai_actor(0, 0, 0, [-53.0, 1.6, 0.05], 0.0, 0, 0);
+                        let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, -0.9, 0.05], core::f32::consts::PI, 0, 0);
+                        let _ = world.spawn_ai_actor(3, 1, 3, [-48.6, 1.1, 0.05], core::f32::consts::PI, 0, 0);
+                    }
                 } else if map_tag == "A30" {
                     // Spawn Halo landing zone encounters + Phase 6 Warthog, Banshee, Pelican & Marine Gunner!
                     for e in encs {
@@ -951,7 +946,11 @@ unsafe fn psp_main_inner() {
 
 
         // Phase 9: Update halo-menu (Main Menu, Mission Select, Pause, Controls & Settings)
-        let menu_act = menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, world.script_vm.cutscene.active);
+        let in_any_cutscene = world.hs_vm.cinematic_active
+            || world.hs_vm.camera_control
+            || world.hs_vm.letterbox
+            || world.script_vm.cutscene.active;
+        let menu_act = menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, in_any_cutscene);
         let mut pending_mission_load: Option<(u8, u16, bool)> = None;
         match menu_act {
             MenuAction::ExitGame => {
@@ -1014,34 +1013,47 @@ unsafe fn psp_main_inner() {
             if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
                 let (encs, squads, spawns, fps) = shared_encounters(sh_bytes, sh_hdr)
                     .unwrap_or((&[], &[], &[], &[]));
-                if let Some((triggers, cameras, switches, rules)) = shared_scripts(sh_bytes, sh_hdr) {
-                    script_res = world.step_scripts(
-                        start_pressed,
-                        triggers,
-                        cameras,
-                        switches,
-                        rules,
-                        encs,
-                        squads,
-                        spawns,
-                        fps,
-                    );
+                let hs_in_cutscene_pre = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
+                // Only run legacy Phase 5/9 BSP-doorway script helper when NOT inside a retail HaloScript cutscene!
+                if !hs_in_cutscene_pre {
+                    if let Some((triggers, cameras, switches, rules)) = shared_scripts(sh_bytes, sh_hdr) {
+                        // When retail HaloScript (`hs_vm`) is loaded, let `(ai_place ...)` own encounter spawning
+                        // so legacy fallback rules never spawn premature Covenant inside Cryo Bay!
+                        let leg_rules = if world.hs_vm.loaded { &[][..] } else { rules };
+                        script_res = world.step_scripts(
+                            start_pressed,
+                            triggers,
+                            cameras,
+                            switches,
+                            leg_rules,
+                            encs,
+                            squads,
+                            spawns,
+                            fps,
+                        );
+                    }
                 }
                 // Phase 10E: Step real compiled retail HaloScript bytecode VM (`scripts.hpak`)!
                 let sc_bytes = script_loader::loaded_script_bytes();
                 if !sc_bytes.is_empty() {
                     let max_bsps = 16u16; // Allow both gameplay BSPs and retail cutscene BSPs (e.g. a10 bsp7 a10_space & bsp8 x10hangar)
-                    // For automated non-cutscene perf benchmarks, auto-skip intro on tick 2 so gameplay perf is measured;
-                    // interactive players and `test_cutscene.flag` watch the full cutscene (Start skips anytime!).
                     let auto_skip_perf = automated_run && !test_cutscene_flag;
                     let was_in_cinematic = world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control;
                     let do_skip = start_pressed || (auto_skip_perf && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
-                    let hs_acts = world.step_hs_vm(
+                    if do_skip && was_in_cinematic {
+                        audio::stop_script_music();
+                        audio::stop_script_dialog();
+                    }
+                    let obj_names = prop_renderer::loaded_object_names();
+                    let sa_entries = audio::script_audio_entries();
+                    let hs_acts = world.step_hs_vm_with_assets(
                         sc_bytes,
                         encs,
                         squads,
                         spawns,
                         fps,
+                        obj_names,
+                        sa_entries,
                         max_bsps,
                         do_skip,
                     );
@@ -1050,6 +1062,17 @@ unsafe fn psp_main_inner() {
                         world.hs_vm.letterbox = false;
                         world.hs_vm.show_hud = true;
                         world.hs_vm.input_enabled = true;
+                    } else {
+                        // Stream real retail Xbox cutscene & tutorial dialogue + music from `script_audio.hpak`!
+                        if hs_acts.music_stop {
+                            audio::stop_script_music();
+                        }
+                        if let Some(mh) = hs_acts.play_music_hash {
+                            audio::play_script_sound(mh, true, frame_idx);
+                        }
+                        for di in 0..hs_acts.play_dialog_count {
+                            audio::play_script_sound(hs_acts.play_dialog_hashes[di], false, frame_idx);
+                        }
                     }
                     if let Some(sw_bsp) = hs_acts.switch_bsp {
                         if !auto_skip_perf && sw_bsp != streamer.active_bsp && script_res.switch_to_bsp.is_none() {
@@ -1120,27 +1143,44 @@ unsafe fn psp_main_inner() {
         } else {
             &[]
         };
-        let ai_view = AiViewParams::from_player(world);
-        let ai_stats = world.step_ai(col_world, nav_nodes, firing_positions, ai_view, true);
+        let cutscene_freezes_game = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
+        let ai_stats = if cutscene_freezes_game {
+            halo_sim::ai::AiStepStats::default()
+        } else {
+            let ai_view = AiViewParams::from_player(world);
+            world.step_ai(col_world, nav_nodes, firing_positions, ai_view, true)
+        };
         let t_ai_end = sys::sceKernelGetSystemTimeLow();
         let cpu_ai_ms = us_to_ms(elapsed_us(t_ai_start, t_ai_end));
 
         let t_sim_only_start = sys::sceKernelGetSystemTimeLow();
-        world.tick_pad(pad_tick, col_world);
+        if !cutscene_freezes_game {
+            world.tick_pad(pad_tick, col_world);
+        }
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
         let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_only_start, t_sim_end));
         {
-            let pl = world.player();
-            let (sy, cy) = halo_sim::sim_sin_cos(pl.yaw);
+            let (pl_yaw, pl_eye) = {
+                let pl = world.player();
+                (pl.yaw, pl.eye_pos())
+            };
+            let (sy, cy) = halo_sim::sim_sin_cos(pl_yaw);
             // Halo Z-up: forward = (cy, sy, 0), right = (sy, -cy, 0)
             let listener_right = [sy, -cy, 0.0];
-            audio::submit_tick_events(
-                world.audio_queue.slice(),
-                pl.eye_pos(),
-                listener_right,
-                world.tick_count,
-                voice_stress,
-            );
+            if !cutscene_freezes_game {
+                if world.hs_vm.loaded && !audio::script_audio_entries().is_empty() {
+                    world.audio_queue.music_playing = true;
+                    world.audio_queue.dialog_intro_played = true;
+                    world.audio_queue.dialog_combat_played = true;
+                }
+                audio::submit_tick_events(
+                    world.audio_queue.slice(),
+                    pl_eye,
+                    listener_right,
+                    world.tick_count,
+                    voice_stress,
+                );
+            }
         }
         if script_res.trigger_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
             let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
@@ -1313,12 +1353,13 @@ unsafe fn psp_main_inner() {
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
+        let disable_cutscene_fog = in_space_cutscene || (hs_cam_active && !is_outdoor);
         let (near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
-            (1.0f32, 1800.0f32, 2400.0f32, 2500.0f32)
+            (1.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if hs_cam_active && is_outdoor {
-            (0.22f32, 28.0f32, 92.0f32, 115.0f32)
+            (0.25f32, 120.0f32, 260.0f32, 340.0f32)
         } else if hs_cam_active {
-            (0.22f32, 24.0f32, 78.0f32, 95.0f32)
+            (0.22f32, 180.0f32, 260.0f32, 280.0f32)
         } else if is_outdoor {
             (0.22f32, 18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
         } else {
@@ -1472,6 +1513,8 @@ unsafe fn psp_main_inner() {
                 );
                 sys::sceGuEnable(GuState::DepthTest);
                 sys::sceGuDepthMask(0);
+            } else if disable_cutscene_fog {
+                sys::sceGuDisable(GuState::Fog);
             } else {
                 sys::sceGuEnable(GuState::Fog);
                 sys::sceGuFog(fog_start, fog_end, sky_abgr);
@@ -1502,7 +1545,7 @@ unsafe fn psp_main_inner() {
                         let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
                         let dist_sq = nx * nx + ny * ny + nz * nz;
                         // Union PVS across all overlapping camera clusters + never PVS-cull touching doorway (< 2.5 wu)!
-                        if !in_space_cutscene && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
+                        if !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
                             let mut any_vis = false;
                             for k in 0..cam_cl_cnt {
                                 if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
@@ -1529,7 +1572,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 10_000 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 10_000 } else if hs_cam_active { 9_500 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -1823,21 +1866,26 @@ unsafe fn psp_main_inner() {
             }
 
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
-            let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
-                world,
-                &frustum.planes,
-                right,
-                cam_up,
-                sky_abgr,
-                &mut texture_changes,
-            );
-            triangles_drawn += obj_tris;
-            drawn_enemies_frame = drawn_enemies;
+            // Hide gameplay Cryo Bay / valley combat entities during HaloScript cutscenes!
+            if !(hs_cam_active || world.hs_vm.cinematic_active) {
+                let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
+                    world,
+                    &frustum.planes,
+                    right,
+                    cam_up,
+                    sky_abgr,
+                    &mut texture_changes,
+                );
+                triangles_drawn += obj_tris;
+                drawn_enemies_frame = drawn_enemies;
+            }
 
-            // --- 2c. Phase 10D: Placed Map Objects (Scenery, Animated Doors, Cryo Tubes, Trees, Pickups) ---
+            // --- 2c. Phase 10D: Placed Map Objects (Scenery, Cutscene Characters, Doors, Cryo Tubes, Trees, Pickups) ---
             {
-                let fp_reserve = if player_in_veh.is_some() || player.scoped || hs_cam_active || world.hs_vm.cinematic_active { 0u32 } else { 3_620u32 };
-                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(4_200);
+                let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
+                let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
+                let cap = if in_cin { 6_500u32 } else { 4_200u32 };
+                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
                     &frustum.planes,

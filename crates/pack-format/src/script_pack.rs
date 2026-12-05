@@ -245,6 +245,13 @@ pub mod hs_op {
     pub const ACTIVATE_TEAM_NAV_POINT_OBJECT: u16 = 196;
     pub const DEACTIVATE_TEAM_NAV_POINT_FLAG: u16 = 197;
     pub const DEACTIVATE_TEAM_NAV_POINT_OBJECT: u16 = 198;
+    pub const OBJECT_CREATE_CONTAINING: u16 = 200;
+    pub const OBJECT_CREATE_ANEW_CONTAINING: u16 = 201;
+    pub const OBJECT_DESTROY_CONTAINING: u16 = 202;
+    pub const OBJECT_SET_SCALE: u16 = 203;
+    pub const PLAYER0_JOYSTICK_SET_IS_NORMAL: u16 = 204;
+    pub const UNIT_OPEN: u16 = 205;
+    pub const UNIT_CLOSE: u16 = 206;
 
     /// Map a retail HaloScript built-in function name to its canonical `u16` opcode at cook time.
     pub fn from_name(name: &str) -> u16 {
@@ -289,6 +296,13 @@ pub mod hs_op {
             "object_create_anew" => OBJECT_CREATE_ANEW,
             "object_destroy" => OBJECT_DESTROY,
             "object_destroy_all" => OBJECT_DESTROY_ALL,
+            "object_create_containing" => OBJECT_CREATE_CONTAINING,
+            "object_create_anew_containing" => OBJECT_CREATE_ANEW_CONTAINING,
+            "object_destroy_containing" => OBJECT_DESTROY_CONTAINING,
+            "object_set_scale" => OBJECT_SET_SCALE,
+            "player0_joystick_set_is_normal" => PLAYER0_JOYSTICK_SET_IS_NORMAL,
+            "unit_open" => UNIT_OPEN,
+            "unit_close" => UNIT_CLOSE,
             "objects_can_see_object" => OBJECTS_CAN_SEE_OBJECT,
             "objects_can_see_flag" => OBJECTS_CAN_SEE_FLAG,
             "objects_predict" => OBJECTS_PREDICT,

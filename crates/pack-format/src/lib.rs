@@ -1363,6 +1363,54 @@ pub struct StreamHeader {
     pub duration_ms: u32,
 }
 
+pub const SCRIPT_AUDIO_MAGIC: [u8; 4] = *b"HSAU";
+pub const SCRIPT_AUDIO_VERSION: u32 = 1;
+
+/// Header at offset 0 of `packs/<map>/script_audio.hpak` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ScriptAudioHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub entry_count: u32,
+    pub entries_off: u32,
+}
+
+/// One indexed retail HaloScript dialogue/music sub-stream in `script_audio.hpak` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ScriptAudioEntry {
+    /// FNV-1a lowercase hash of the retail sound/looping_sound tag path.
+    pub name_hash: u32,
+    /// Byte offset inside `script_audio.hpak` pointing to an embedded `StreamHeader` + IMA-ADPCM payload.
+    pub sub_offset: u32,
+    /// Total byte length of embedded `StreamHeader` + IMA-ADPCM payload.
+    pub sub_bytes: u32,
+    pub channels: u8,
+    pub is_loop: u8,
+    /// Exact playback duration in 30 Hz ticks (for `sound_impulse_time` & pacing).
+    pub duration_ticks: u16,
+}
+
+pub fn parse_script_audio_header(bytes: &[u8]) -> Option<(&ScriptAudioHeader, &[ScriptAudioEntry])> {
+    let hdr_sz = core::mem::size_of::<ScriptAudioHeader>();
+    if bytes.len() < hdr_sz {
+        return None;
+    }
+    let hdr: &ScriptAudioHeader = bytemuck::try_from_bytes(&bytes[..hdr_sz]).ok()?;
+    if hdr.magic != SCRIPT_AUDIO_MAGIC || hdr.version != SCRIPT_AUDIO_VERSION {
+        return None;
+    }
+    let ent_sz = core::mem::size_of::<ScriptAudioEntry>();
+    let start = hdr.entries_off as usize;
+    let end = start.checked_add((hdr.entry_count as usize).checked_mul(ent_sz)?)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let entries: &[ScriptAudioEntry] = bytemuck::try_cast_slice(&bytes[start..end]).ok()?;
+    Some((hdr, entries))
+}
+
 pub fn parse_sound_bank(bytes: &[u8]) -> Option<(&SoundBankHeader, &[PackSoundEntry])> {
     let hdr_sz = core::mem::size_of::<SoundBankHeader>();
     if bytes.len() < hdr_sz {

@@ -760,9 +760,21 @@ impl World {
             b.wake();
 
             let look_scale = if b.scoped { 0.030 } else { 0.068 };
-            b.yaw += cv.look_yaw * look_scale;
-            b.pitch = (b.pitch + cv.look_pitch * look_scale * 0.85).clamp(-1.38, 1.38);
+            let dyaw = cv.look_yaw * look_scale;
+            let dpitch = cv.look_pitch * look_scale * 0.85;
+            b.yaw += dyaw;
+            b.pitch = (b.pitch + dpitch).clamp(-1.38, 1.38);
             b.crouching = cv.crouch;
+            self.hs_vm.record_player_input(
+                dyaw,
+                dpitch,
+                cv.fire,
+                cv.throw_grenade,
+                cv.use_action || cv.reload,
+                cv.jump,
+                cv.melee,
+            );
+            let b = &mut self.bipeds[pi];
 
             let mut swapped_weapons: Option<(WeaponKind, WeaponKind)> = None;
             if cv.change_weapon {
@@ -790,8 +802,11 @@ impl World {
             let right = [sy, -cy];
             let max_speed = if b.crouching { self.gameplay.crouch_speed } else { self.gameplay.run_forward };
 
-            let mut wish_x = fwd[0] * cv.move_forward + right[0] * cv.move_right;
-            let mut wish_y = fwd[1] * cv.move_forward + right[1] * cv.move_right;
+            let walk_allowed = !self.hs_vm.loaded || self.hs_vm.input_enabled;
+            let mf = if walk_allowed { cv.move_forward } else { 0.0 };
+            let mr = if walk_allowed { cv.move_right } else { 0.0 };
+            let mut wish_x = fwd[0] * mf + right[0] * mr;
+            let mut wish_y = fwd[1] * mf + right[1] * mr;
             let wish_len = sqrtf_approx(wish_x * wish_x + wish_y * wish_y);
             if wish_len > 1.0 {
                 wish_x /= wish_len;
@@ -804,7 +819,7 @@ impl World {
             b.vel[0] += (target_vx - b.vel[0]) * accel;
             b.vel[1] += (target_vy - b.vel[1]) * accel;
 
-            if cv.jump && b.on_ground {
+            if walk_allowed && cv.jump && b.on_ground {
                 b.vel[2] = PLAYER_JUMP_VEL;
                 b.on_ground = false;
             }
@@ -2243,6 +2258,8 @@ impl World {
             spawn_facing: self.spawn_facing,
             machines: &self.machines,
             bipeds: &self.bipeds,
+            object_names: &[],
+            script_audio: &[],
         };
         self.hs_vm.load_pack(bytes, &view)
     }
@@ -2256,6 +2273,31 @@ impl World {
         squads: &[pack_format::PackSquad],
         spawns: &[pack_format::PackSpawnPoint],
         fps: &[pack_format::PackFiringPos],
+        max_bsp_count: u16,
+        skip_cutscene_pressed: bool,
+    ) -> hs_vm::HsStepActions {
+        self.step_hs_vm_with_assets(
+            script_bytes,
+            encounters,
+            squads,
+            spawns,
+            fps,
+            &[],
+            &[],
+            max_bsp_count,
+            skip_cutscene_pressed,
+        )
+    }
+
+    pub fn step_hs_vm_with_assets(
+        &mut self,
+        script_bytes: &[u8],
+        encounters: &[pack_format::PackEncounter],
+        squads: &[pack_format::PackSquad],
+        spawns: &[pack_format::PackSpawnPoint],
+        fps: &[pack_format::PackFiringPos],
+        object_names: &[pack_format::prop_pack::PackObjectName],
+        script_audio: &[pack_format::ScriptAudioEntry],
         max_bsp_count: u16,
         skip_cutscene_pressed: bool,
     ) -> hs_vm::HsStepActions {
@@ -2301,6 +2343,8 @@ impl World {
             spawn_facing: self.spawn_facing,
             machines: &self.machines,
             bipeds: &self.bipeds,
+            object_names,
+            script_audio,
         };
         let mut acts = self.hs_vm.step(script_bytes, &view);
 
@@ -2889,12 +2933,49 @@ mod phase10d_props_tests {
             w.step_hs_vm(&bytes, &[], &[], &[], &[], 7, true);
             assert!(!w.hs_vm.cinematic_active && !w.hs_vm.camera_control, "Start skip must exit x10 cutscene");
 
-            // Step 240 ticks with player looking up & down -> verifies Cryo Bay tutorial & zero deadlocks/panics!
-            for t in 0..240 {
-                if t == 40 { w.hs_vm.record_player_input(0.0, 0.1, false, false, false, false, false); }
-                if t == 80 { w.hs_vm.record_player_input(0.0, -0.1, false, false, false, false, false); }
-                w.step_hs_vm(&bytes, &[], &[], &[], &[], 7, false);
+            let prop_bytes = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/props.hpak").unwrap_or_default();
+            let obj_names = pack_format::prop_pack::parse_prop_header(&prop_bytes)
+                .map(|h| pack_format::prop_pack::prop_names(&prop_bytes, h))
+                .unwrap_or(&[]);
+            let sa_bytes = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/script_audio.hpak").unwrap_or_default();
+            let sa_entries = pack_format::parse_script_audio_header(&sa_bytes).map(|(_, e)| e).unwrap_or(&[]);
+
+            // Step 900 ticks through Cryo Bay tutorial: verify Welcome Back Sir voice + Look Left/Right/Up/Down + Action exit!
+            let h_welcome = pack_format::prop_pack::fnv1a_lower(b"sound\\dialog\\a10\\a10_010_cryotech");
+            let h_casket = pack_format::prop_pack::fnv1a_lower(b"sound\\dialog\\a10\\a10_011_cryoassist");
+            let h_look_vo = pack_format::prop_pack::fnv1a_lower(b"sound\\dialog\\a10\\a10_040_cryotech");
+            let mut saw_casket = false;
+            let mut saw_welcome = false;
+            let mut saw_look_vo = false;
+            let mut saw_look_prompt = false;
+            let mut saw_action_prompt = false;
+            let mut last_help = std::string::String::new();
+            for t in 0..1400 {
+                if t == 570 { w.hs_vm.record_player_input(0.1, 0.0, false, false, false, false, false); }
+                if t == 590 { w.hs_vm.record_player_input(-0.1, 0.0, false, false, false, false, false); }
+                if t == 610 { w.hs_vm.record_player_input(0.0, 0.1, false, false, false, false, false); }
+                if t == 630 { w.hs_vm.record_player_input(0.0, -0.1, false, false, false, false, false); }
+                if t == 1150 || t == 1250 || t == 1350 { w.hs_vm.record_player_input(0.0, 0.0, false, false, true, false, false); }
+                let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, sa_entries, 16, false);
+                for di in 0..acts.play_dialog_count {
+                    let dh = acts.play_dialog_hashes[di];
+                    if dh == h_casket { saw_casket = true; std::println!("t={} DIALOG: a10_011_cryoassist (Unsealing casket)", t); }
+                    if dh == h_welcome { saw_welcome = true; std::println!("t={} DIALOG: a10_010_cryotech (Welcome back, sir!)", t); }
+                    if dh == h_look_vo { saw_look_vo = true; std::println!("t={} DIALOG: a10_040_cryotech (Look targeting)", t); }
+                }
+                let ht = w.hs_vm.help_str();
+                if w.hs_vm.show_help_text && !ht.is_empty() && ht != last_help.as_str() {
+                    std::println!("t={} HELP: {}", t, ht);
+                    if ht.contains("look") { saw_look_prompt = true; }
+                    if ht.contains("cryo-tube") { saw_action_prompt = true; }
+                    last_help = std::string::String::from(ht);
+                }
             }
+            std::println!("a10 tutorial summary: casket={} welcome={} look_vo={} look_prompt={} action_prompt={} title='{}' obj='{}'",
+                saw_casket, saw_welcome, saw_look_vo, saw_look_prompt, saw_action_prompt, w.hs_vm.title_str(), w.hs_vm.objective_str());
+            assert!(saw_casket, "a10 tutorial must play a10_011_cryoassist");
+            assert!(saw_welcome, "a10 tutorial must play iconic 'Welcome back, sir!' (a10_010_cryotech)");
+            assert!(saw_look_vo && saw_look_prompt, "a10 tutorial must run visual look up/down/left/right prompt");
             assert!(w.hs_vm.ticks_executed >= 250);
         }
 

@@ -110,10 +110,24 @@ fn main() {
 
     if scripts_only {
         if let Some(dir) = out_dir {
+            fs::create_dir_all(&dir).unwrap();
             let out_file = Path::new(&dir).join("scripts.hpak");
             if let Err(e) = cook_scripts_pack(&map, &out_file) {
                 eprintln!("Scripts pack cook failed: {}", e);
                 process::exit(1);
+            }
+            match halo_cook::audio::cook_script_audio_pack(&map) {
+                Ok((sa_bytes, sa_cnt)) => {
+                    let sa_path = Path::new(&dir).join("script_audio.hpak");
+                    fs::write(&sa_path, &sa_bytes).unwrap();
+                    println!(
+                        "Cooked script audio pack -> {} ({:.1} KB) | clips={}",
+                        sa_path.display(),
+                        sa_bytes.len() as f64 / 1024.0,
+                        sa_cnt
+                    );
+                }
+                Err(e) => eprintln!("Warning: script audio cook skipped: {}", e),
             }
         }
         return;

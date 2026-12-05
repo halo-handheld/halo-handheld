@@ -22,7 +22,8 @@ use pack_format::adpcm::{
     XBOX_ADPCM_STEREO_BLOCK_BYTES,
 };
 use pack_format::{
-    parse_sound_bank, parse_stream_header, PackSoundEntry, SoundClass, SoundId, StreamHeader,
+    parse_script_audio_header, parse_sound_bank, parse_stream_header, PackSoundEntry,
+    ScriptAudioEntry, SoundClass, SoundId, StreamHeader,
     SOUND_FLAG_LOOPING, SOUND_FLAG_STREAM, STREAM_RING_BUF_BYTES,
 };
 use psp::sys::{
@@ -77,6 +78,17 @@ static VBLANK_START_US: AtomicU32 = AtomicU32::new(0);
 struct UiBankBuf([u8; 24 * 1024]);
 static mut UI_BANK_BUF: UiBankBuf = UiBankBuf([0; 24 * 1024]);
 static mut UI_BANK_LEN: usize = 0;
+
+const MAX_SCRIPT_AUDIO_ENTRIES: usize = 256;
+static mut SCRIPT_AUDIO_ENTRIES: [ScriptAudioEntry; MAX_SCRIPT_AUDIO_ENTRIES] = [ScriptAudioEntry {
+    name_hash: 0,
+    sub_offset: 0,
+    sub_bytes: 0,
+    channels: 1,
+    is_loop: 0,
+    duration_ticks: 60,
+}; MAX_SCRIPT_AUDIO_ENTRIES];
+static mut SCRIPT_AUDIO_COUNT: usize = 0;
 static mut UI_ENTRIES: [PackSoundEntry; 4] = [PackSoundEntry {
     sound_id: 0, class: 3, channels: 1, sample_rate: 22050, flags: 0,
     min_dist: 0.0, max_dist: 0.0, data_offset: 0, data_bytes: 0, duration_ms: 0,
@@ -166,10 +178,14 @@ struct StreamChannel {
     sound_id: u16,
     fd: SceUid,
     data_start: i64,
+    data_end: i64,
+    cur_pos: i64,
     ring: StreamRingBuffer<STREAM_RING_BUF_BYTES>,
     pending_open: bool,
     pending_path: [u8; 96],
     pending_path_len: usize,
+    pending_sub_off: u32,
+    pending_sub_len: u32,
     pending_voice_idx: u8,
     pending_gain_l: i32,
     pending_gain_r: i32,
@@ -185,10 +201,14 @@ impl StreamChannel {
             sound_id: 0,
             fd: SceUid(-1),
             data_start: 20,
+            data_end: 0,
+            cur_pos: 20,
             ring: StreamRingBuffer::new(),
             pending_open: false,
             pending_path: [0u8; 96],
             pending_path_len: 0,
+            pending_sub_off: 0,
+            pending_sub_len: 0,
             pending_voice_idx: 0,
             pending_gain_l: 0,
             pending_gain_r: 0,
@@ -293,6 +313,7 @@ pub fn init_mission_audio(
         (&mut (*AUDIO.get()).map_prefix)[..plen].copy_from_slice(&bank_path[..plen]);
         (*AUDIO.get()).map_prefix_len = plen;
     }
+    load_script_audio_index(map_dir);
     let suffix = b"/sounds.hbnk\0";
     bank_path[plen..plen + suffix.len()].copy_from_slice(suffix);
 
@@ -429,6 +450,7 @@ pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo
             plen += 1;
         }
     }
+    load_script_audio_index(map_dir);
     let suffix = b"/sounds.hbnk\0";
     bank_path[plen..plen + suffix.len()].copy_from_slice(suffix);
 
@@ -587,6 +609,8 @@ pub fn submit_tick_events(
                 let copy_suf = total.saturating_sub(plen);
                 st.pending_path[plen..plen + copy_suf].copy_from_slice(&suf[..copy_suf]);
                 st.pending_path_len = total;
+                st.pending_sub_off = 0;
+                st.pending_sub_len = 0;
                 st.pending_voice_idx = vi as u8;
                 st.pending_gain_l = lq;
                 st.pending_gain_r = rq;
@@ -778,6 +802,8 @@ pub fn set_title_music_active(active: bool, tick: u32) {
                 let st = &mut a.streams[0];
                 st.pending_path[..path.len()].copy_from_slice(path);
                 st.pending_path_len = path.len();
+                st.pending_sub_off = 0;
+                st.pending_sub_len = 0;
                 st.pending_voice_idx = vi as u8;
                 st.pending_gain_l = lq;
                 st.pending_gain_r = rq;
@@ -790,6 +816,146 @@ pub fn set_title_music_active(active: bool, tick: u32) {
             a.streams[0].active = false;
             a.streams[0].pending_open = false;
         }
+    }
+    spin_unlock();
+}
+
+
+fn load_script_audio_index(map_dir: &str) {
+    unsafe {
+        SCRIPT_AUDIO_COUNT = 0;
+        let mut path = [0u8; 96];
+        let mut plen = 0usize;
+        for &b in map_dir.as_bytes() {
+            if plen + 20 < path.len() {
+                path[plen] = b;
+                plen += 1;
+            }
+        }
+        let suf = b"/script_audio.hpak\0";
+        path[plen..plen + suf.len()].copy_from_slice(suf);
+        let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        if fd.0 < 0 {
+            return;
+        }
+        let mut hdr_buf = [0u8; 16 + MAX_SCRIPT_AUDIO_ENTRIES * 16];
+        let n = sys::sceIoRead(fd, hdr_buf.as_mut_ptr() as *mut c_void, hdr_buf.len() as u32);
+        sys::sceIoClose(fd);
+        if n <= 16 {
+            return;
+        }
+        if let Some((_hdr, entries)) = parse_script_audio_header(&hdr_buf[..n as usize]) {
+            let cnt = entries.len().min(MAX_SCRIPT_AUDIO_ENTRIES);
+            for i in 0..cnt {
+                SCRIPT_AUDIO_ENTRIES[i] = entries[i];
+            }
+            SCRIPT_AUDIO_COUNT = cnt;
+        }
+    }
+}
+
+/// Return the loaded mission's `script_audio.hpak` entry table (for `sound_impulse_time` pacing).
+pub fn script_audio_entries() -> &'static [ScriptAudioEntry] {
+    unsafe { &SCRIPT_AUDIO_ENTRIES[..SCRIPT_AUDIO_COUNT] }
+}
+
+/// Stream a real retail HaloScript dialogue clip (`is_music = false`) or cutscene/mission music (`is_music = true`)
+/// directly from `packs/<map>/script_audio.hpak` via the existing dual-buffered ADPCM stream reader!
+pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
+    let found = unsafe {
+        let mut res = None;
+        for i in 0..SCRIPT_AUDIO_COUNT {
+            if SCRIPT_AUDIO_ENTRIES[i].name_hash == hash {
+                res = Some(SCRIPT_AUDIO_ENTRIES[i]);
+                break;
+            }
+        }
+        res
+    };
+    let Some(entry) = found else {
+        return;
+    };
+    let s_slot: usize = if is_music { 0 } else { 1 };
+    let sid = if is_music { SoundId::MusicLoop } else { SoundId::DialogIntro };
+    let class = if is_music { SoundClass::Music } else { SoundClass::Dialogue };
+    let vol = if is_music { 0.72f32 } else { 0.96f32 };
+
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        // Stop any existing stream voice on this stream slot
+        for oi in 0..MAX_VOICES {
+            if a.allocator.slots[oi].active && a.allocator.slots[oi].is_stream {
+                let oi_slot = if matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop) { 0 } else { 1 };
+                if oi_slot == s_slot {
+                    a.allocator.release(oi);
+                    push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
+                }
+            }
+        }
+        if let Some(vi) = a.allocator.allocate(sid, class, true, vol, 0.0, tick) {
+            let (lq, rq) = gain_pan_to_q15(vol, 0.0);
+            let suf = b"/script_audio.hpak\0";
+            let plen = a.map_prefix_len;
+            let prefix_copy = a.map_prefix;
+            let st = &mut a.streams[s_slot];
+            let total = (plen + suf.len()).min(st.pending_path.len());
+            st.pending_path[..plen].copy_from_slice(&prefix_copy[..plen]);
+            let copy_suf = total.saturating_sub(plen);
+            st.pending_path[plen..plen + copy_suf].copy_from_slice(&suf[..copy_suf]);
+            st.pending_path_len = total;
+            st.pending_sub_off = entry.sub_offset;
+            st.pending_sub_len = entry.sub_bytes;
+            st.pending_voice_idx = vi as u8;
+            st.pending_gain_l = lq;
+            st.pending_gain_r = rq;
+            st.sound_id = sid as u16;
+            st.looping = entry.is_loop != 0;
+            st.channels = entry.channels;
+            st.pending_open = true;
+        }
+    }
+    spin_unlock();
+}
+
+/// Stop the active cutscene/mission music stream (slot 0).
+pub fn stop_script_music() {
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        for oi in 0..MAX_VOICES {
+            if a.allocator.slots[oi].active
+                && a.allocator.slots[oi].is_stream
+                && matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
+            {
+                a.allocator.release(oi);
+                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
+            }
+        }
+        a.streams[0].active = false;
+        a.streams[0].eof = true;
+        a.streams[0].pending_open = false;
+    }
+    spin_unlock();
+}
+
+/// Stop the active cutscene/mission dialogue stream (slot 1).
+pub fn stop_script_dialog() {
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        for oi in 0..MAX_VOICES {
+            if a.allocator.slots[oi].active
+                && a.allocator.slots[oi].is_stream
+                && !matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
+            {
+                a.allocator.release(oi);
+                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
+            }
+        }
+        a.streams[1].active = false;
+        a.streams[1].eof = true;
+        a.streams[1].pending_open = false;
     }
     spin_unlock();
 }
@@ -822,6 +988,8 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
         for slot in 0..2 {
             let mut open_path = [0u8; 96];
             let mut open_len = 0usize;
+            let mut open_sub_off = 0u32;
+            let mut open_sub_len = 0u32;
             let mut open_vi = 0usize;
             let mut open_gl = 0i32;
             let mut open_gr = 0i32;
@@ -834,6 +1002,8 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                 if st.pending_open {
                     open_len = st.pending_path_len;
                     open_path[..open_len].copy_from_slice(&st.pending_path[..open_len]);
+                    open_sub_off = st.pending_sub_off;
+                    open_sub_len = st.pending_sub_len;
                     open_vi = st.pending_voice_idx as usize;
                     open_gl = st.pending_gain_l;
                     open_gr = st.pending_gain_r;
@@ -855,6 +1025,9 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
             if open_len > 0 {
                 let fd = unsafe { sys::sceIoOpen(open_path.as_ptr(), IoOpenFlags::RD_ONLY, 0o777) };
                 if fd.0 >= 0 {
+                    if open_sub_off > 0 {
+                        unsafe { sys::sceIoLseek(fd, open_sub_off as i64, IoWhence::Set); }
+                    }
                     let mut hdr_bytes = [0u8; core::mem::size_of::<StreamHeader>()];
                     let n = unsafe {
                         sys::sceIoRead(fd, hdr_bytes.as_mut_ptr() as *mut c_void, hdr_bytes.len() as u32)
@@ -863,17 +1036,44 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                         if let Some(sh) = parse_stream_header(&hdr_bytes) {
                             let ch = sh.channels;
                             let looping = sh.is_looping != 0;
+                            let d_start = open_sub_off as i64 + hdr_bytes.len() as i64;
+                            let d_end = if open_sub_len > 0 {
+                                open_sub_off as i64 + open_sub_len as i64
+                            } else {
+                                0i64
+                            };
+                            let mut cur = d_start;
+                            let mut hit_eof = false;
                             let mut prefilled = 0usize;
                             while prefilled < 24 * 1024 {
+                                let req = if d_end > 0 {
+                                    let rem = (d_end - cur).max(0) as usize;
+                                    if rem == 0 {
+                                        if looping {
+                                            unsafe { sys::sceIoLseek(fd, d_start, IoWhence::Set); }
+                                            cur = d_start;
+                                            continue;
+                                        }
+                                        hit_eof = true;
+                                        break;
+                                    }
+                                    read_tmp.len().min(rem)
+                                } else {
+                                    read_tmp.len()
+                                };
                                 let r = unsafe {
-                                    sys::sceIoRead(fd, read_tmp.as_mut_ptr() as *mut c_void, read_tmp.len() as u32)
+                                    sys::sceIoRead(fd, read_tmp.as_mut_ptr() as *mut c_void, req as u32)
                                 };
                                 if r <= 0 {
                                     if looping {
-                                        unsafe { sys::sceIoLseek(fd, hdr_bytes.len() as i64, IoWhence::Set); }
+                                        unsafe { sys::sceIoLseek(fd, d_start, IoWhence::Set); }
+                                        cur = d_start;
+                                    } else {
+                                        hit_eof = true;
                                     }
                                     break;
                                 }
+                                cur += r as i64;
                                 spin_lock();
                                 unsafe { (*AUDIO.get()).streams[slot].ring.push(&read_tmp[..r as usize]); }
                                 spin_unlock();
@@ -886,8 +1086,10 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                 st.fd = fd;
                                 st.channels = ch;
                                 st.looping = looping;
-                                st.data_start = hdr_bytes.len() as i64;
-                                st.eof = false;
+                                st.data_start = d_start;
+                                st.data_end = d_end;
+                                st.cur_pos = cur;
+                                st.eof = hit_eof;
                                 st.active = true;
                                 push_cmd_locked(VoiceCmd {
                                     slot: open_vi as u8,
@@ -913,27 +1115,42 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                 }
             }
 
-            let (fd, free_sp, looping, data_start, active, eof) = {
+            let (fd, free_sp, looping, data_start, data_end, mut cur_pos, active, eof) = {
                 spin_lock();
                 let res = unsafe {
                     let st = &(*AUDIO.get()).streams[slot];
-                    (st.fd, st.ring.free_space(), st.looping, st.data_start, st.active, st.eof)
+                    (st.fd, st.ring.free_space(), st.looping, st.data_start, st.data_end, st.cur_pos, st.active, st.eof)
                 };
                 spin_unlock();
                 res
             };
 
             if active && !eof && fd.0 >= 0 && free_sp >= read_tmp.len() {
-                let r = unsafe {
-                    sys::sceIoRead(fd, read_tmp.as_mut_ptr() as *mut c_void, read_tmp.len() as u32)
+                let req = if data_end > 0 {
+                    ((data_end - cur_pos).max(0) as usize).min(read_tmp.len())
+                } else {
+                    read_tmp.len()
+                };
+                let r = if req > 0 {
+                    unsafe { sys::sceIoRead(fd, read_tmp.as_mut_ptr() as *mut c_void, req as u32) }
+                } else {
+                    0
                 };
                 if r > 0 {
+                    cur_pos += r as i64;
                     spin_lock();
-                    unsafe { (*AUDIO.get()).streams[slot].ring.push(&read_tmp[..r as usize]); }
+                    unsafe {
+                        let st = &mut (*AUDIO.get()).streams[slot];
+                        st.cur_pos = cur_pos;
+                        st.ring.push(&read_tmp[..r as usize]);
+                    }
                     spin_unlock();
                     did_work = true;
                 } else if looping {
                     unsafe { sys::sceIoLseek(fd, data_start, IoWhence::Set); }
+                    spin_lock();
+                    unsafe { (*AUDIO.get()).streams[slot].cur_pos = data_start; }
+                    spin_unlock();
                     did_work = true;
                 } else {
                     spin_lock();

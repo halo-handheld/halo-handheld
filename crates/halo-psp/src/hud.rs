@@ -218,19 +218,22 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             0.09
         };
         let fill_x1 = sx0 + (((sx1 - sx0) as f32) * uf_shield + 0.5) as i16;
-        draw_sprite_subuv(
-            HudSpriteId::ShieldFill,
-            0.0,
-            0.0,
-            uf_shield,
-            1.0,
-            sx0,
-            sy0,
-            fill_x1,
-            sy1,
-            shield_fill_col,
-        );
-        draw_sprite(HudSpriteId::ShieldOutline, sx0, sy0, sx1, sy1, shield_out_col);
+        let show_sh = !world.hs_vm.loaded || world.hs_vm.hud_show_shield;
+        if show_sh {
+            draw_sprite_subuv(
+                HudSpriteId::ShieldFill,
+                0.0,
+                0.0,
+                uf_shield,
+                1.0,
+                sx0,
+                sy0,
+                fill_x1,
+                sy1,
+                shield_fill_col,
+            );
+            draw_sprite(HudSpriteId::ShieldOutline, sx0, sy0, sx1, sy1, shield_out_col);
+        }
 
         // 8 slanted health segments tucked neatly under the curved shield bar (`x: 371..443, y: 23..34`)
         let hx0 = 371i16;
@@ -253,30 +256,36 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         } else {
             HALO_RED_ALERT
         };
-        draw_sprite(HudSpriteId::HealthFill, hx0, hy0, hx1, hy1, HALO_CYAN_DIM);
-        let uf_hp = 0.16 + 0.84 * (lit_segs as f32 / 8.0);
-        let h_fill_x1 = hx0 + (((hx1 - hx0) as f32) * uf_hp + 0.5) as i16;
-        draw_sprite_subuv(
-            HudSpriteId::HealthFill,
-            0.0,
-            0.0,
-            uf_hp,
-            1.0,
-            hx0,
-            hy0,
-            h_fill_x1,
-            hy1,
-            health_col,
-        );
+        let show_hp = !world.hs_vm.loaded || world.hs_vm.hud_show_health;
+        if show_hp {
+            draw_sprite(HudSpriteId::HealthFill, hx0, hy0, hx1, hy1, HALO_CYAN_DIM);
+            let uf_hp = 0.16 + 0.84 * (lit_segs as f32 / 8.0);
+            let h_fill_x1 = hx0 + (((hx1 - hx0) as f32) * uf_hp + 0.5) as i16;
+            draw_sprite_subuv(
+                HudSpriteId::HealthFill,
+                0.0,
+                0.0,
+                uf_hp,
+                1.0,
+                hx0,
+                hy0,
+                h_fill_x1,
+                hy1,
+                health_col,
+            );
+        }
 
         // -----------------------------------------------------------------
         // 3. Bottom-Left: Exact Pixel-Center-Locked Circular Motion Tracker
         //    `RadarDish` (64x64) has geometric center at exact pixel `(31, 34)`
         //    with FOV cone radius `24px` -> disc, rim, pulse, cone & blips all share `(38, 234)`!
         // -----------------------------------------------------------------
+        let (sy_yaw, cy_yaw) = sim_sin_cos(p.yaw);
+        let show_radar = !world.hs_vm.loaded || world.hs_vm.hud_show_radar;
         let rcx = 38i16;
         let rcy = 234i16;
         let r_rad = 24i16;
+        if show_radar {
         // Exact 48x48 pure circular glass disc matching FOV cone top edge
         draw_sprite(
             HudSpriteId::RadarDiscBg,
@@ -313,7 +322,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         draw_sprite(HudSpriteId::RadarSweeper, rcx - sr, rcy - sr, rcx + sr, rcy + sr, sweep_col);
 
         // Velocity-gated Motion Tracker blips (OpenCE §6.6)
-        let (sy_yaw, cy_yaw) = sim_sin_cos(p.yaw);
         let radar_range_wu = 15.0f32 / 3.048;
         let inv_range = (r_rad as f32 - 4.0) / radar_range_wu;
 
@@ -349,6 +357,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_sprite(HudSpriteId::RadarBlip, bx - 5, by - 5, bx + 5, by + 5, HALO_ALLY_YELLOW);
         }
 
+        }
+
         // -----------------------------------------------------------------
         // 4. Center: Proportionally Scaled Bungie Weapon-Accurate Reticle
         // -----------------------------------------------------------------
@@ -373,7 +383,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
             }
         };
-        draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
+        if !world.hs_vm.loaded || world.hs_vm.hud_show_crosshair {
+            draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
+        }
 
         // -----------------------------------------------------------------
         // 5. Directional Crimson Hit Indicator Arc

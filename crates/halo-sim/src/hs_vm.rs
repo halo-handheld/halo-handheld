@@ -133,6 +133,32 @@ impl HsThread {
     }
 }
 
+pub const MAX_HS_OVERRIDES: usize = 48;
+
+/// Dynamic per-object transform override set by HaloScript (`object_teleport`, `object_set_facing`, `object_set_scale`).
+#[derive(Clone, Copy, Debug)]
+pub struct HsObjOverride {
+    pub name_idx: u16,
+    pub has_pos: bool,
+    pub has_yaw: bool,
+    pub has_scale: bool,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub scale: f32,
+}
+
+impl HsObjOverride {
+    pub const EMPTY: Self = Self {
+        name_idx: u16::MAX,
+        has_pos: false,
+        has_yaw: false,
+        has_scale: false,
+        pos: [0.0; 3],
+        yaw: 0.0,
+        scale: 1.0,
+    };
+}
+
 /// Action events emitted by one 30 Hz tick of `HsVm` for `World` to apply cleanly.
 #[derive(Clone, Copy, Debug)]
 pub struct HsStepActions {
@@ -149,6 +175,9 @@ pub struct HsStepActions {
     pub set_player_facing: Option<f32>,
     pub effect_pos: Option<[f32; 3]>,
     pub sound_impulse_triggered: bool,
+    pub play_dialog_hashes: [u32; 4],
+    pub play_dialog_count: usize,
+    pub play_music_hash: Option<u32>,
     pub music_start: bool,
     pub music_stop: bool,
     pub give_pistol_unloaded: bool,
@@ -171,6 +200,9 @@ impl Default for HsStepActions {
             set_player_facing: None,
             effect_pos: None,
             sound_impulse_triggered: false,
+            play_dialog_hashes: [0; 4],
+            play_dialog_count: 0,
+            play_music_hash: None,
             music_start: false,
             music_stop: false,
             give_pistol_unloaded: false,
@@ -199,10 +231,22 @@ pub struct HsWorldView<'a> {
     pub spawn_facing: f32,
     pub machines: &'a [crate::props::SimMachine],
     pub bipeds: &'a [crate::Biped],
+    pub object_names: &'a [pack_format::prop_pack::PackObjectName],
+    pub script_audio: &'a [pack_format::ScriptAudioEntry],
 }
 
 /// Oriented 3D trigger volume test matching Halo CE's `scenario_trigger_volume`.
 #[inline]
+fn hs_str<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader, str_off: u32) -> &'a str {
+    let sdata = script_strings(bytes, hdr);
+    let o = str_off as usize;
+    if o >= sdata.len() {
+        return "";
+    }
+    let end = sdata[o..].iter().position(|&b| b == 0).map(|i| o + i).unwrap_or(sdata.len());
+    core::str::from_utf8(&sdata[o..end]).unwrap_or("")
+}
+
 pub fn hs_volume_contains(vol: &PackTriggerVolume, p: [f32; 3]) -> bool {
     let dx = p[0] - vol.pos[0];
     let dy = p[1] - vol.pos[1];
@@ -293,6 +337,8 @@ pub struct HsVm {
     // Script-created / destroyed object_names bitsets (up to 512 named objects, zero-alloc)
     pub script_created_names: [u64; 8],
     pub script_destroyed_names: [u64; 8],
+    pub obj_overrides: [HsObjOverride; MAX_HS_OVERRIDES],
+    pub last_sound_hash: u32,
 
     // Diagnostics
     pub rng_state: u32,
@@ -355,6 +401,8 @@ impl HsVm {
         recording_ticks: 0,
         script_created_names: [0u64; 8],
         script_destroyed_names: [0u64; 8],
+        obj_overrides: [HsObjOverride::EMPTY; MAX_HS_OVERRIDES],
+        last_sound_hash: 0,
         rng_state: 0x117_0343,
         ticks_executed: 0,
         steps_last_tick: 0,
@@ -499,6 +547,76 @@ impl HsVm {
     }
 
     #[inline]
+    pub fn set_obj_teleport(&mut self, name_idx: u16, pos: [f32; 3], yaw: f32) {
+        self.mark_object_created(name_idx);
+        let mut slot = None;
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                slot = Some(i);
+                break;
+            }
+            if slot.is_none() && self.obj_overrides[i].name_idx == u16::MAX {
+                slot = Some(i);
+            }
+        }
+        if let Some(i) = slot {
+            let o = &mut self.obj_overrides[i];
+            o.name_idx = name_idx;
+            o.pos = pos;
+            o.yaw = yaw;
+            o.has_pos = true;
+            o.has_yaw = true;
+        }
+    }
+
+    pub fn set_obj_facing(&mut self, name_idx: u16, yaw: f32) {
+        let mut slot = None;
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                slot = Some(i);
+                break;
+            }
+            if slot.is_none() && self.obj_overrides[i].name_idx == u16::MAX {
+                slot = Some(i);
+            }
+        }
+        if let Some(i) = slot {
+            let o = &mut self.obj_overrides[i];
+            o.name_idx = name_idx;
+            o.yaw = yaw;
+            o.has_yaw = true;
+        }
+    }
+
+    pub fn set_obj_scale(&mut self, name_idx: u16, scale: f32) {
+        let mut slot = None;
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                slot = Some(i);
+                break;
+            }
+            if slot.is_none() && self.obj_overrides[i].name_idx == u16::MAX {
+                slot = Some(i);
+            }
+        }
+        if let Some(i) = slot {
+            let o = &mut self.obj_overrides[i];
+            o.name_idx = name_idx;
+            o.scale = scale.clamp(0.05, 10.0);
+            o.has_scale = true;
+        }
+    }
+
+    #[inline]
+    pub fn get_obj_override(&self, name_idx: u16) -> Option<&HsObjOverride> {
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                return Some(&self.obj_overrides[i]);
+            }
+        }
+        None
+    }
+
     pub fn is_object_destroyed(&self, name_idx: u16) -> bool {
         let i = name_idx as usize;
         i < 512 && (self.script_destroyed_names[i >> 6] & (1u64 << (i & 63))) != 0
@@ -534,6 +652,9 @@ impl HsVm {
         self.fade_total = 0;
         self.title_ticks = 0;
         self.script_created_names = [0u64; 8];
+        self.obj_overrides = [HsObjOverride::EMPTY; MAX_HS_OVERRIDES];
+        self.active_sound_ticks = 0;
+        self.last_sound_hash = 0;
         if self.player_suspended {
             self.player_suspended = false;
             restore_pos = Some(spawn_pos);
@@ -1140,26 +1261,47 @@ impl HsVm {
                 }
             }
             hs_op::OBJECT_TELEPORT => {
-                let obj = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let flags = script_flags(bytes, hdr);
-                if obj == 0 && flag_idx >= 0 && (flag_idx as usize) < flags.len() && !self.player_suspended {
-                    // Only teleport player for flags near the active BSP (skip out-of-world space cutscene flags)
-                    let fp = flags[flag_idx as usize].pos;
-                    let dx = fp[0] - view.player_pos[0];
-                    let dy = fp[1] - view.player_pos[1];
-                    if dx * dx + dy * dy < 90.0 * 90.0 {
-                        acts.teleport_player = Some(fp);
+                if flag_idx >= 0 && (flag_idx as usize) < flags.len() {
+                    let fl = &flags[flag_idx as usize];
+                    let is_named_prim = nodes.get(a0 as usize).map_or(false, |n| (n.flags & HS_FLAG_PRIMITIVE) != 0);
+                    if is_named_prim {
+                        let nidx = (nodes[a0 as usize].data & 0xFFFF) as u16;
+                        if nidx < 512 {
+                            self.set_obj_teleport(nidx, fl.pos, fl.facing_yaw);
+                        }
+                    } else {
+                        let obj = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                        if obj == 0 && !self.player_suspended {
+                            let fp = fl.pos;
+                            let dx = fp[0] - view.player_pos[0];
+                            let dy = fp[1] - view.player_pos[1];
+                            if dx * dx + dy * dy < 90.0 * 90.0 {
+                                acts.teleport_player = Some(fp);
+                            }
+                        }
                     }
                 }
                 HsVal::VOID
             }
             hs_op::OBJECT_SET_FACING => {
-                let obj = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let flags = script_flags(bytes, hdr);
-                if obj == 0 && flag_idx >= 0 && (flag_idx as usize) < flags.len() {
-                    acts.set_player_facing = Some(flags[flag_idx as usize].facing_yaw);
+                if flag_idx >= 0 && (flag_idx as usize) < flags.len() {
+                    let fl = &flags[flag_idx as usize];
+                    let is_named_prim = nodes.get(a0 as usize).map_or(false, |n| (n.flags & HS_FLAG_PRIMITIVE) != 0);
+                    if is_named_prim {
+                        let nidx = (nodes[a0 as usize].data & 0xFFFF) as u16;
+                        if nidx < 512 {
+                            self.set_obj_facing(nidx, fl.facing_yaw);
+                        }
+                    } else {
+                        let obj = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                        if obj == 0 {
+                            acts.set_player_facing = Some(fl.facing_yaw);
+                        }
+                    }
                 }
                 HsVal::VOID
             }
@@ -1202,6 +1344,62 @@ impl HsVm {
             }
             hs_op::OBJECT_DESTROY_ALL => {
                 self.script_created_names = [0u64; 8];
+                self.obj_overrides = [HsObjOverride::EMPTY; MAX_HS_OVERRIDES];
+                HsVal::VOID
+            }
+            hs_op::OBJECT_CREATE_CONTAINING | hs_op::OBJECT_CREATE_ANEW_CONTAINING | hs_op::OBJECT_DESTROY_CONTAINING => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let needle = hs_str(bytes, hdr, n.str_off).as_bytes();
+                    if !needle.is_empty() {
+                        let destroy = n.opcode == hs_op::OBJECT_DESTROY_CONTAINING;
+                        for (ni, on) in view.object_names.iter().enumerate() {
+                            if ni >= 512 { break; }
+                            let hay_len = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
+                            let hay = &on.name[..hay_len];
+                            if hay.len() >= needle.len() {
+                                let mut matched = false;
+                                for s in 0..=(hay.len() - needle.len()) {
+                                    let mut ok = true;
+                                    for k in 0..needle.len() {
+                                        let a = hay[s + k].to_ascii_lowercase();
+                                        let b = needle[k].to_ascii_lowercase();
+                                        if a != b { ok = false; break; }
+                                    }
+                                    if ok { matched = true; break; }
+                                }
+                                if matched {
+                                    if destroy {
+                                        self.mark_object_destroyed(ni as u16);
+                                    } else {
+                                        self.mark_object_created(ni as u16);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECT_SET_SCALE => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let nidx = (n.data & 0xFFFF) as u16;
+                    let sc = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32();
+                    if nidx < 512 && sc > 0.01 {
+                        self.set_obj_scale(nidx, sc);
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::PLAYER0_JOYSTICK_SET_IS_NORMAL => HsVal::bool(true),
+            hs_op::UNIT_OPEN | hs_op::UNIT_CLOSE => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let nidx = (n.data & 0xFFFF) as i16;
+                    if acts.device_pos_count < acts.device_pos_cmds.len() {
+                        let tgt = if n.opcode == hs_op::UNIT_OPEN { 1.0 } else { 0.0 };
+                        acts.device_pos_cmds[acts.device_pos_count] = (nidx, tgt, false);
+                        acts.device_pos_count += 1;
+                    }
+                }
                 HsVal::VOID
             }
             hs_op::UNIT_SUSPENDED => {
@@ -1351,7 +1549,7 @@ impl HsVm {
                 self.active_conv_ticks = 0;
                 HsVal::VOID
             }
-            hs_op::AI_COMMAND_LIST_STATUS => HsVal::int(1),
+            hs_op::AI_COMMAND_LIST_STATUS => HsVal::int(2),
             hs_op::VEHICLE_TEST_SEAT_LIST => HsVal::bool(view.player_in_vehicle),
 
             // --- Camera, Cutscenes, Fade & Chapter Titles (ref §1.4 & §6.5) ---
@@ -1529,16 +1727,58 @@ impl HsVm {
 
             // --- Audio, Effects & Retail HUD Messages (`hmt `) ---
             hs_op::SOUND_IMPULSE_START => {
-                self.active_sound_ticks = 45;
+                let mut dur: u16 = 60;
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let sp = hs_str(bytes, hdr, n.str_off);
+                    if !sp.is_empty() && !sp.eq_ignore_ascii_case("none") {
+                        let h = pack_format::prop_pack::fnv1a_lower(sp.as_bytes());
+                        if acts.play_dialog_count < acts.play_dialog_hashes.len() {
+                            acts.play_dialog_hashes[acts.play_dialog_count] = h;
+                            acts.play_dialog_count += 1;
+                        }
+                        self.last_sound_hash = h;
+                        for e in view.script_audio {
+                            if e.name_hash == h {
+                                dur = e.duration_ticks.max(15);
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.active_sound_ticks = dur;
                 acts.sound_impulse_triggered = true;
                 HsVal::VOID
             }
-            hs_op::SOUND_IMPULSE_TIME => HsVal::int(self.active_sound_ticks as i32),
+            hs_op::SOUND_IMPULSE_TIME => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let sp = hs_str(bytes, hdr, n.str_off);
+                    if !sp.is_empty() {
+                        let h = pack_format::prop_pack::fnv1a_lower(sp.as_bytes());
+                        if h == self.last_sound_hash {
+                            return HsVal::int(self.active_sound_ticks as i32);
+                        }
+                        for e in view.script_audio {
+                            if e.name_hash == h {
+                                return HsVal::int(e.duration_ticks as i32);
+                            }
+                        }
+                    }
+                }
+                HsVal::int(self.active_sound_ticks as i32)
+            }
             hs_op::SOUND_IMPULSE_STOP => {
                 self.active_sound_ticks = 0;
+                self.last_sound_hash = 0;
                 HsVal::VOID
             }
             hs_op::SOUND_LOOPING_START => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let sp = hs_str(bytes, hdr, n.str_off);
+                    if !sp.is_empty() && !sp.eq_ignore_ascii_case("none") {
+                        let h = pack_format::prop_pack::fnv1a_lower(sp.as_bytes());
+                        acts.play_music_hash = Some(h);
+                    }
+                }
                 acts.music_start = true;
                 HsVal::VOID
             }

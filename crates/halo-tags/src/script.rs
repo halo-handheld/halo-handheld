@@ -646,29 +646,80 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         let hb = ht.data_va.wrapping_sub(map.magic_delta) as usize;
         let td_sz = r_u32(&map.data, hb).unwrap_or(0) as usize;
         let td_va = r_u32(&map.data, hb + 12).unwrap_or(0);
+        let elem_cnt = r_u32(&map.data, hb + 20).unwrap_or(0) as usize;
+        let elem_va = r_u32(&map.data, hb + 24).unwrap_or(0);
         let msg_cnt = r_u32(&map.data, hb + 32).unwrap_or(0) as usize;
         let msg_va = r_u32(&map.data, hb + 36).unwrap_or(0);
         if td_sz >= 2 && td_va >= map.magic_delta && msg_cnt > 0 && msg_va >= map.magic_delta {
             let td_off = (td_va - map.magic_delta) as usize;
             let m_off = (msg_va - map.magic_delta) as usize;
             let td_slice = map.data.get(td_off..(td_off + td_sz).min(map.data.len())).unwrap_or(&[]);
+            let elems_slice = if elem_cnt > 0 && elem_va >= map.magic_delta {
+                let eo = (elem_va - map.magic_delta) as usize;
+                map.data.get(eo..(eo + elem_cnt * 2).min(map.data.len())).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let icon_label = |id: u8| -> &'static str {
+                match id {
+                    0 => "[Cross]",
+                    1 => "[Circle]",
+                    2 | 18 => "[Square]",
+                    3 | 23 => "[Triangle]",
+                    4 => "[D-Right]",
+                    5 | 12 | 21 => "[D-Up]",
+                    6 | 19 => "[L]",
+                    7 | 20 => "[R]",
+                    8 => "[D-Pad]",
+                    9 => "[Start]",
+                    10 => "[Select]",
+                    11 | 22 => "[D-Down]",
+                    13 | 16 | 30 => "[Stick]",
+                    14 | 17 | 31 => "[Face Btns]",
+                    _ => "[Btn]",
+                }
+            };
             for mi in 0..msg_cnt {
                 let mo = m_off + mi * 64;
                 if mo + 64 > map.data.len() { break; }
                 let mname = read_cstr32(&map.data, mo);
-                let char_idx = r_u16(&map.data, mo + 32).unwrap_or(0) as usize;
-                let byte_start = char_idx * 2;
-                let text = if byte_start < td_slice.len() {
-                    let units: Vec<u16> = td_slice[byte_start..]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|&u| u != 0)
-                        .collect();
-                    sanitize_hud_text(&String::from_utf16_lossy(&units))
+                let mut char_idx = r_u16(&map.data, mo + 32).unwrap_or(0) as usize;
+                let start_elem = r_u16(&map.data, mo + 34).unwrap_or(0) as usize;
+                let panel_cnt = map.data.get(mo + 36).copied().unwrap_or(0) as usize;
+                let mut full = String::new();
+                if panel_cnt > 0 && (start_elem + panel_cnt) * 2 <= elems_slice.len() {
+                    for ei in 0..panel_cnt {
+                        let etype = elems_slice[(start_elem + ei) * 2];
+                        let edata = elems_slice[(start_elem + ei) * 2 + 1];
+                        if etype == 0 {
+                            let len_chars = edata as usize;
+                            let bs = char_idx * 2;
+                            let be = ((char_idx + len_chars) * 2).min(td_slice.len());
+                            if bs < be {
+                                let units: Vec<u16> = td_slice[bs..be]
+                                    .chunks_exact(2)
+                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .take_while(|&u| u != 0)
+                                    .collect();
+                                full.push_str(&String::from_utf16_lossy(&units));
+                            }
+                            char_idx += len_chars;
+                        } else {
+                            full.push_str(icon_label(edata));
+                        }
+                    }
                 } else {
-                    String::new()
-                };
-                hud_messages.push(ExtractedHudMessage { name: mname, text });
+                    let byte_start = char_idx * 2;
+                    if byte_start < td_slice.len() {
+                        let units: Vec<u16> = td_slice[byte_start..]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|&u| u != 0)
+                            .collect();
+                        full.push_str(&String::from_utf16_lossy(&units));
+                    }
+                }
+                hud_messages.push(ExtractedHudMessage { name: mname, text: sanitize_hud_text(&full) });
             }
         }
     }
