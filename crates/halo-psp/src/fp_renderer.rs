@@ -12,10 +12,10 @@ use halo_prof::Arena;
 use halo_sim::fp_weapon::FpAnimState;
 use halo_sim::World;
 use pack_format::fp_pack::{
-    fp_clip_poses, fp_clips, fp_nodes, fp_part_verts, fp_parts, fp_texture_pixels, fp_textures,
-    fp_weapon_by_id, parse_fp_header, FpPackHeader, FpTexDesc, FP_BLEND_ADDITIVE, FP_BLEND_ALPHA,
-    FP_FMT_RGB565, FP_MAX_NODES, FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS,
-    FP_SPECIAL_NONE,
+    fp_clip_base_poses, fp_clip_frame_i16, fp_clips, fp_nodes, fp_part_verts, fp_parts,
+    fp_texture_pixels, fp_textures, fp_weapon_by_id, parse_fp_header, FpPackHeader, FpTexDesc,
+    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_FMT_RGB565, FP_MAX_NODES, FP_POS_DEQUANT,
+    FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_NONE,
 };
 use psp::sys::{
     self, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags, IoWhence,
@@ -261,9 +261,9 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
         .or_else(|| clips.iter().find(|c| c.kind == 0))
         .unwrap_or(&clips[0]);
 
-    let poses = fp_clip_poses(bytes, clip, ncnt);
+    let base_poses = fp_clip_base_poses(bytes, clip, ncnt);
     let fcnt = clip.frame_count as usize;
-    if fcnt == 0 || poses.len() < fcnt * ncnt {
+    if fcnt == 0 || base_poses.len() < ncnt {
         return None;
     }
 
@@ -286,7 +286,15 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
         (i0, i1, kf - i0 as f32)
     };
 
+    let f0_dyn = fp_clip_frame_i16(bytes, clip, f0);
+    let f1_dyn = fp_clip_frame_i16(bytes, clip, f1);
+    let has_dyn = !f0_dyn.is_empty() && f0_dyn.len() == f1_dyn.len();
+    let mut r_cur = 0usize;
+    let mut p_cur = (clip.rot_mask.count_ones() as usize) * 4;
+    const INV_Q15: f32 = 1.0 / 32767.0;
+
     // Evaluate unified 41..44-node forward kinematics in Halo FP camera space -> PSP GE bone matrices!
+    // Static channels (~78% of bones) skip nlerp/lerp & frame-stream reads completely for PSP D-cache speed!
     let mut anim_g = [RigidPose::IDENTITY; FP_MAX_NODES];
     let mut ge_bones = [ScePspFMatrix4 {
         x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
@@ -296,29 +304,59 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
     }; FP_MAX_NODES];
 
     for n in 0..ncnt {
-        let p0 = &poses[f0 * ncnt + n];
-        let p1 = &poses[f1 * ncnt + n];
+        let bp = &base_poses[n];
+        let bit = 1u64 << n;
         // Bungie `antr` stores conjugate local quaternions (-x, -y, -z, w)
-        let q0 = q_conj([
-            p0.rot[0] as f32 / 32767.0,
-            p0.rot[1] as f32 / 32767.0,
-            p0.rot[2] as f32 / 32767.0,
-            p0.rot[3] as f32 / 32767.0,
-        ]);
-        let q1 = q_conj([
-            p1.rot[0] as f32 / 32767.0,
-            p1.rot[1] as f32 / 32767.0,
-            p1.rot[2] as f32 / 32767.0,
-            p1.rot[3] as f32 / 32767.0,
-        ]);
-        let local = RigidPose {
-            rot: q_nlerp(q0, q1, frac),
-            pos: [
-                p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
-                p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
-                p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
-            ],
+        let rot = if has_dyn && (clip.rot_mask & bit) != 0 && r_cur + 4 <= f0_dyn.len() {
+            let q0 = q_conj([
+                f0_dyn[r_cur] as f32 * INV_Q15,
+                f0_dyn[r_cur + 1] as f32 * INV_Q15,
+                f0_dyn[r_cur + 2] as f32 * INV_Q15,
+                f0_dyn[r_cur + 3] as f32 * INV_Q15,
+            ]);
+            let q1 = q_conj([
+                f1_dyn[r_cur] as f32 * INV_Q15,
+                f1_dyn[r_cur + 1] as f32 * INV_Q15,
+                f1_dyn[r_cur + 2] as f32 * INV_Q15,
+                f1_dyn[r_cur + 3] as f32 * INV_Q15,
+            ]);
+            r_cur += 4;
+            q_nlerp(q0, q1, frac)
+        } else {
+            q_conj([
+                bp.rot[0] as f32 * INV_Q15,
+                bp.rot[1] as f32 * INV_Q15,
+                bp.rot[2] as f32 * INV_Q15,
+                bp.rot[3] as f32 * INV_Q15,
+            ])
         };
+
+        let pos = if has_dyn && (clip.pos_mask & bit) != 0 && p_cur + 3 <= f0_dyn.len() {
+            let p0 = [
+                f0_dyn[p_cur] as f32 * FP_POS_DEQUANT,
+                f0_dyn[p_cur + 1] as f32 * FP_POS_DEQUANT,
+                f0_dyn[p_cur + 2] as f32 * FP_POS_DEQUANT,
+            ];
+            let p1 = [
+                f1_dyn[p_cur] as f32 * FP_POS_DEQUANT,
+                f1_dyn[p_cur + 1] as f32 * FP_POS_DEQUANT,
+                f1_dyn[p_cur + 2] as f32 * FP_POS_DEQUANT,
+            ];
+            p_cur += 3;
+            [
+                p0[0] + (p1[0] - p0[0]) * frac,
+                p0[1] + (p1[1] - p0[1]) * frac,
+                p0[2] + (p1[2] - p0[2]) * frac,
+            ]
+        } else {
+            [
+                bp.pos[0] as f32 * FP_POS_DEQUANT,
+                bp.pos[1] as f32 * FP_POS_DEQUANT,
+                bp.pos[2] as f32 * FP_POS_DEQUANT,
+            ]
+        };
+
+        let local = RigidPose { rot, pos };
         let par = nodes[n].parent;
         anim_g[n] = if par >= 0 && (par as usize) < n {
             pose_mul(anim_g[par as usize], local)

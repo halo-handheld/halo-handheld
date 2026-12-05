@@ -6,11 +6,15 @@
 //! pre-computed `Inv(GlobalBind)` transforms, `<= 8`-bone PSP GE hardware-skinned subparts,
 //! real Bungie `antr` animation clips, and `numbers_plate[0..9]` textures for the live 3D MA5B display.
 
-use crate::{PackBonePose, PackSkinnedVertex};
+use crate::PackSkinnedVertex;
 use core::mem::size_of;
 
 pub const FP_PACK_MAGIC: [u8; 4] = *b"HFPP";
-pub const FP_PACK_VERSION: u32 = 1;
+pub const FP_PACK_VERSION: u32 = 2;
+
+/// Fixed-point position quantization for FP bone poses (`±2.0 wu` range, `0.000061 wu` precision).
+pub const FP_POS_QUANT: f32 = 16384.0;
+pub const FP_POS_DEQUANT: f32 = 1.0 / 16384.0;
 
 pub const FP_FMT_RGB565: u16 = 0;
 pub const FP_FMT_RGBA4444: u16 = 1;
@@ -67,6 +71,16 @@ pub struct FpPart {
     pub vert_count: u32,
 }
 
+/// Compact 14-byte quantized bone pose (`[i16; 4]` unit quat + `[i16; 3]` fixed-point `1/16384 wu` pos).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FpQuantPose {
+    pub rot: [i16; 4],
+    pub pos: [i16; 3],
+}
+
+/// Bungie-style sparse channel FP animation clip: stores 1 static `base_pose` (`node_count * 14 B`)
+/// plus ONLY the animated rotation/position channels per frame (`~80%` PSP RAM reduction & faster CPU cache!).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FpAnimClip {
@@ -77,7 +91,17 @@ pub struct FpAnimClip {
     pub frame_count: u16,
     /// Original retail Halo CE 30 Hz frame count (e.g., 87 for AR reload, 35 for Pistol ready).
     pub orig_frames: u16,
-    pub pose_off: u32,
+    /// Bitmask (`bit n`) of nodes whose rotation varies across frames (`<= 48` nodes).
+    pub rot_mask: u64,
+    /// Bitmask (`bit n`) of nodes whose translation varies across frames (`<= 48` nodes).
+    pub pos_mask: u64,
+    /// Offset to `node_count` `FpQuantPose` base/static poses.
+    pub base_pose_off: u32,
+    /// Offset to sparse per-frame `i16` stream (`[rot_i16x4 for rot_mask bits]`, then `[pos_i16x3 for pos_mask bits]`).
+    pub frame_data_off: u32,
+    /// Number of `i16` elements per frame (`rot_mask.count_ones()*4 + pos_mask.count_ones()*3`).
+    pub frame_stride_i16: u16,
+    pub _pad2: u16,
 }
 
 #[repr(C)]
@@ -192,7 +216,18 @@ pub fn fp_clips<'a>(bytes: &'a [u8], w: &FpWeaponEntry) -> &'a [FpAnimClip] {
     unsafe { slice_at(bytes, w.clips_off, w.clip_count as usize) }
 }
 
-pub fn fp_clip_poses<'a>(bytes: &'a [u8], clip: &FpAnimClip, node_count: usize) -> &'a [PackBonePose] {
-    let total = (clip.frame_count as usize).saturating_mul(node_count);
-    unsafe { slice_at(bytes, clip.pose_off, total) }
+pub fn fp_clip_base_poses<'a>(bytes: &'a [u8], clip: &FpAnimClip, node_count: usize) -> &'a [FpQuantPose] {
+    unsafe { slice_at(bytes, clip.base_pose_off, node_count) }
+}
+
+pub fn fp_clip_frame_i16<'a>(bytes: &'a [u8], clip: &FpAnimClip, frame: usize) -> &'a [i16] {
+    let stride = clip.frame_stride_i16 as usize;
+    if stride == 0 || frame >= clip.frame_count as usize {
+        return &[];
+    }
+    let byte_off = (clip.frame_data_off as usize).saturating_add(frame.saturating_mul(stride).saturating_mul(2));
+    if byte_off > u32::MAX as usize {
+        return &[];
+    }
+    unsafe { slice_at(bytes, byte_off as u32, stride) }
 }

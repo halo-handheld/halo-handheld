@@ -16,12 +16,12 @@ use halo_tags::{
     HaloMap, ShaderSurfaceKind,
 };
 use pack_format::fp_pack::{
-    FpAnimClip, FpNode, FpPackHeader, FpPart, FpTexDesc, FpWeaponEntry, FP_BLEND_ADDITIVE,
+    FpAnimClip, FpNode, FpPackHeader, FpPart, FpQuantPose, FpTexDesc, FpWeaponEntry, FP_POS_QUANT, FP_BLEND_ADDITIVE,
     FP_BLEND_ALPHA, FP_BLEND_OPAQUE, FP_FMT_RGB565, FP_FMT_RGBA4444, FP_PACK_MAGIC,
     FP_PACK_VERSION, FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN,
     FP_SPECIAL_NONE,
 };
-use pack_format::{PackBonePose, PackSkinnedVertex};
+use pack_format::PackSkinnedVertex;
 
 pub struct CookedFpStats {
     pub pack_bytes: usize,
@@ -659,20 +659,77 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         let extracted_clips = extract_fp_weapon_anims(map, wpath, antr_nodes.len());
         let mut clips_vec: Vec<FpAnimClip> = Vec::with_capacity(extracted_clips.len());
         for ec in &extracted_clips {
+            let ncnt_c = fp_nodes_vec.len();
+            let fcnt_c = ec.frame_count;
+            let qpos = |p: [f32; 3]| -> [i16; 3] {
+                [
+                    (p[0] * FP_POS_QUANT).round().clamp(-32767.0, 32767.0) as i16,
+                    (p[1] * FP_POS_QUANT).round().clamp(-32767.0, 32767.0) as i16,
+                    (p[2] * FP_POS_QUANT).round().clamp(-32767.0, 32767.0) as i16,
+                ]
+            };
+            // Frame 0 serves as the static base pose for all unchanged channels!
+            let mut base_poses: Vec<FpQuantPose> = Vec::with_capacity(ncnt_c);
+            for n in 0..ncnt_c {
+                let p0 = &ec.poses[n];
+                base_poses.push(FpQuantPose { rot: p0.rot, pos: qpos(p0.pos) });
+            }
+            // Detect which node channels actually vary across frames (typically ~20% of channels!)
+            let mut rot_mask: u64 = 0;
+            let mut pos_mask: u64 = 0;
+            for f in 1..fcnt_c {
+                for n in 0..ncnt_c.min(64) {
+                    let pf = &ec.poses[f * ncnt_c + n];
+                    if pf.rot != base_poses[n].rot {
+                        rot_mask |= 1u64 << n;
+                    }
+                    let qp = qpos(pf.pos);
+                    if qp != base_poses[n].pos {
+                        pos_mask |= 1u64 << n;
+                    }
+                }
+            }
+            let frame_stride_i16 = (rot_mask.count_ones() * 4 + pos_mask.count_ones() * 3) as u16;
             align16(&mut out);
-            let pose_off = out.len() as u32;
-            for p in &ec.poses {
-                let bp = PackBonePose { rot: p.rot, pos: p.pos };
-                write_raw(&mut out, &bp);
+            let base_pose_off = out.len() as u32;
+            for bp in &base_poses {
+                write_raw(&mut out, bp);
+            }
+            align16(&mut out);
+            let frame_data_off = out.len() as u32;
+            if frame_stride_i16 > 0 {
+                for f in 0..fcnt_c {
+                    for n in 0..ncnt_c.min(64) {
+                        if (rot_mask & (1u64 << n)) != 0 {
+                            let r = ec.poses[f * ncnt_c + n].rot;
+                            for c in r {
+                                out.extend_from_slice(&c.to_le_bytes());
+                            }
+                        }
+                    }
+                    for n in 0..ncnt_c.min(64) {
+                        if (pos_mask & (1u64 << n)) != 0 {
+                            let qp = qpos(ec.poses[f * ncnt_c + n].pos);
+                            for c in qp {
+                                out.extend_from_slice(&c.to_le_bytes());
+                            }
+                        }
+                    }
+                }
             }
             clips_vec.push(FpAnimClip {
                 kind: ec.clip_kind,
                 looping: if ec.looping { 1 } else { 0 },
                 fps: ec.fps,
                 _pad: 0,
-                frame_count: ec.frame_count as u16,
+                frame_count: fcnt_c as u16,
                 orig_frames: ec.orig_frames,
-                pose_off,
+                rot_mask,
+                pos_mask,
+                base_pose_off,
+                frame_data_off,
+                frame_stride_i16,
+                _pad2: 0,
             });
         }
         align16(&mut out);
