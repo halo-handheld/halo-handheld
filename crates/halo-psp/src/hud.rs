@@ -63,6 +63,16 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let w = p.weapons[p.active_weapon as usize];
     let health_int = p.health as i32;
     let shield_int = p.shield as i32;
+    if world.hs_vm.loaded && !world.hs_vm.show_hud {
+        draw_cinematic_overlay(world);
+        return HudDrawnState {
+            mag_ammo: w.mag_ammo,
+            reserve_ammo: w.reserve_ammo,
+            grenades: p.grenades,
+            health_int,
+            shield_int,
+        };
+    }
     let in_veh = world.biped_vehicle(world.player_index);
 
     if begin_hud_atlas() {
@@ -569,6 +579,23 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
+    // Phase 10E: Retail `hmt ` HUD help prompt (Cryo Bay tutorial / Halo objectives)
+    if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
+        let ht = world.hs_vm.help_str();
+        if !ht.is_empty() {
+            let col = if world.hs_vm.help_flash && ((world.tick_count / 10) & 1) == 0 {
+                0xF0FF_F4A0
+            } else {
+                HALO_CYAN_BRIGHT
+            };
+            draw_text_hud_compact(14, 54, col, ht);
+        }
+    }
+
+    if world.hs_vm.loaded && (world.hs_vm.letterbox || world.hs_vm.fade_alpha > 0.01 || world.hs_vm.title_ticks > 0) {
+        draw_cinematic_overlay(world);
+    }
+
     HudDrawnState {
         mag_ammo: w.mag_ammo,
         reserve_ammo: w.reserve_ammo,
@@ -576,6 +603,66 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         health_int,
         shield_int,
     }
+}
+
+/// Phase 10E: Authentic Halo CE cutscene overlay (letterbox bars, fade_in/fade_out tint, chapter title, Start skip hint).
+pub unsafe fn draw_cinematic_overlay(world: &World) {
+    let hs = &world.hs_vm;
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::AlphaTest);
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDepthMask(1);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(
+        BlendOp::Add,
+        BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha,
+        0,
+        0,
+    );
+
+    // 1. Full-screen fade_in / fade_out tint (black or white flash-in like a10 Cryo / a30 Bumblebee crash!)
+    if hs.fade_alpha > 0.01 {
+        let a = ((hs.fade_alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24;
+        let abgr = a
+            | ((hs.fade_rgb[2] as u32) << 16)
+            | ((hs.fade_rgb[1] as u32) << 8)
+            | (hs.fade_rgb[0] as u32);
+        crate::font::draw_rect(0, 0, 480, 272, abgr);
+    }
+
+    // 2. Classic 2.35:1 cinema letterbox bars (34 px top & bottom)
+    if hs.letterbox {
+        crate::font::draw_rect(0, 0, 480, 34, 0xFF00_0000);
+        crate::font::draw_rect(0, 238, 480, 272, 0xFF00_0000);
+        if hs.skip_active {
+            draw_text_hud_compact(364, 249, 0xD0CC_E6FF, "START: SKIP");
+        }
+    }
+
+    // 3. Retail Bungie chapter title card (e.g. "Flawless Cowboy", "Reveille", "Total Carnage")
+    if hs.title_ticks > 0 {
+        let title = hs.title_str();
+        if !title.is_empty() {
+            let alpha_f = if hs.title_ticks < 20 {
+                (hs.title_ticks as f32) / 20.0
+            } else if hs.title_total > hs.title_ticks && (hs.title_total - hs.title_ticks) < 20 {
+                ((hs.title_total - hs.title_ticks) as f32) / 20.0
+            } else {
+                1.0
+            };
+            let a = ((alpha_f.clamp(0.0, 1.0) * 245.0) as u32) << 24;
+            let ty = if hs.letterbox { 214 } else { 204 };
+            draw_text_hud_compact(24, ty, a | 0x00FF_EC98, title);
+        }
+    }
+
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::CullFace);
 }
 
 fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {

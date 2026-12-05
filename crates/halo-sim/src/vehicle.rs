@@ -469,8 +469,8 @@ impl World {
             let f_orig = [v.pos[0] + cy3 * 0.75, v.pos[1] + sy3 * 0.75, v.pos[2] + 0.8];
             let r_orig = [v.pos[0] - cy3 * 0.75, v.pos[1] - sy3 * 0.75, v.pos[2] + 0.8];
             if let (Some(fh), Some(rh)) = (
-                raycast_world(f_orig, [0.0, 0.0, -1.0], 2.0, col),
-                raycast_world(r_orig, [0.0, 0.0, -1.0], 2.0, col),
+                raycast_world(f_orig, [0.0, 0.0, -1.0], 2.0, col.without_props()),
+                raycast_world(r_orig, [0.0, 0.0, -1.0], 2.0, col.without_props()),
             ) {
                 let target_pitch = ((fh.point[2] - rh.point[2]) / 1.5).clamp(-0.45, 0.45);
                 v.pitch += (target_pitch - v.pitch) * 0.25;

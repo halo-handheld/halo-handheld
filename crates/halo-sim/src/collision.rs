@@ -296,6 +296,12 @@ impl<'a> CollisionWorld<'a> {
         self.bsp_mask = bsp_mask;
         self
     }
+
+    #[inline]
+    pub fn without_props(mut self) -> Self {
+        self.prop_bytes = &[];
+        self
+    }
 }
 
 /// Grid-accelerated biped capsule collision: only tests cells overlapped by `[pos.x±r, pos.y±r]`.
@@ -828,9 +834,11 @@ fn is_static_solid_prop(pl: &pack_format::prop_pack::PackPropPlacement, m: &pack
     match pl.kind {
         PROP_KIND_SCENERY => true,
         PROP_KIND_MACHINE => match pl.subtype {
-            MACH_SUB_CRYOTUBE | MACH_SUB_SHIELD_PAD | MACH_SUB_BRIDGE_OR_BEAM => true,
+            MACH_SUB_CRYOTUBE | MACH_SUB_SHIELD_PAD => true,
+            // Walkable light bridge is flat (scale.z <= 20), whereas vertical beam emitters (177 wu tall) are non-solid!
+            MACH_SUB_BRIDGE_OR_BEAM => m.scale[2] <= 20.0,
             MACH_SUB_DECOR => m.radius >= 0.40,
-            _ => false, // doors are handled dynamically by resolve_door_collisions
+            _ => false,
         },
         _ => false,
     }
@@ -893,7 +901,17 @@ pub fn resolve_prop_collisions(
     let z_offsets = [radius, (prop_h - radius).max(radius)];
 
     for pl in placements {
-        if (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+        if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        // Fast 2D reject before model lookup (pl.radius covers the placement hull)
+        let quick_r = pl.radius + radius + 2.5;
+        let dx0 = pos[0] - pl.pos[0];
+        if dx0.abs() > quick_r {
+            continue;
+        }
+        let dy0 = pos[1] - pl.pos[1];
+        if dy0.abs() > quick_r {
             continue;
         }
         let Some(m) = models.get(pl.model_index as usize) else {
@@ -902,13 +920,9 @@ pub fn resolve_prop_collisions(
         if !is_static_solid_prop(pl, m) {
             continue;
         }
-        // Ultra-fast broadphase reject (zero trig!)
-        let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
-        let broad_r = m.radius + center_mag + radius + height + 0.5;
-        let dx0 = pos[0] - pl.pos[0];
-        let dy0 = pos[1] - pl.pos[1];
-        let dz0 = pos[2] - pl.pos[2];
-        if dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > broad_r * broad_r {
+        let broad_r = m.radius + m.center[0].abs() + m.center[1].abs() + radius + 1.0;
+        let dz0 = pos[2] - (pl.pos[2] + m.center[2]);
+        if dx0 * dx0 + dy0 * dy0 > broad_r * broad_r || dz0.abs() > m.scale[2] + height + 1.0 {
             continue;
         }
 
@@ -1072,8 +1086,22 @@ pub fn raycast_props(
     let models = prop_models(prop_bytes, hdr);
     let placements = prop_placements(prop_bytes, hdr);
 
+    let end_p = [
+        origin[0] + dir[0] * (*best_t),
+        origin[1] + dir[1] * (*best_t),
+        origin[2] + dir[2] * (*best_t),
+    ];
+    let rx_lo = origin[0].min(end_p[0]);
+    let rx_hi = origin[0].max(end_p[0]);
+    let ry_lo = origin[1].min(end_p[1]);
+    let ry_hi = origin[1].max(end_p[1]);
+
     for pl in placements {
-        if (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+        if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let qr = pl.radius + 2.5;
+        if pl.pos[0] + qr < rx_lo || pl.pos[0] - qr > rx_hi || pl.pos[1] + qr < ry_lo || pl.pos[1] - qr > ry_hi {
             continue;
         }
         let Some(m) = models.get(pl.model_index as usize) else {
@@ -1082,7 +1110,6 @@ pub fn raycast_props(
         if !is_static_solid_prop(pl, m) {
             continue;
         }
-        // Broadphase ray-sphere reject around placement origin
         let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
         let broad_r = m.radius + center_mag + 0.5;
         let oc = [pl.pos[0] - origin[0], pl.pos[1] - origin[1], pl.pos[2] - origin[2]];

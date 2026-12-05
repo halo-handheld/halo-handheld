@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, prop_pack::{cook_props_pack, dump_gameplay_report}, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -19,6 +19,7 @@ fn main() {
     let mut hud_only = false;
     let mut fp_only = false;
     let mut props_only = false;
+    let mut scripts_only = false;
     let mut dump_gameplay = false;
     let mut opts = CookOptions::default();
 
@@ -40,6 +41,7 @@ fn main() {
             "--hud" => hud_only = true,
             "--fp" => fp_only = true,
             "--props" => props_only = true,
+            "--scripts" => scripts_only = true,
             "--dump-gameplay" => dump_gameplay = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
@@ -100,6 +102,17 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("Props pack cook failed: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if scripts_only {
+        if let Some(dir) = out_dir {
+            let out_file = Path::new(&dir).join("scripts.hpak");
+            if let Err(e) = cook_scripts_pack(&map, &out_file) {
+                eprintln!("Scripts pack cook failed: {}", e);
                 process::exit(1);
             }
         }

@@ -10,6 +10,7 @@
 mod hud;
 mod fp_renderer;
 mod prop_renderer;
+mod script_loader;
 mod hud_assets;
 mod memory;
 mod models;
@@ -806,8 +807,10 @@ unsafe fn psp_main_inner() {
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
     let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
+    let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
     let _unarmed_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/unarmed_start.flag\0");
     let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _unarmed_flag);
+    let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
     let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
@@ -815,9 +818,10 @@ unsafe fn psp_main_inner() {
     let test_menu_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_menu.flag\0");
     let show_debug_overlay = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_overlay.flag\0");
     let test_bsp_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0");
+    let test_cutscene_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0");
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0");
-    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || prefer_a30;
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30;
     let start_screen = if test_menu_flag || !automated_run {
         MenuScreen::MainMenu
     } else {
@@ -994,6 +998,34 @@ unsafe fn psp_main_inner() {
                         spawns,
                         fps,
                     );
+                }
+                // Phase 10E: Step real compiled retail HaloScript bytecode VM (`scripts.hpak`)!
+                let sc_bytes = script_loader::loaded_script_bytes();
+                if !sc_bytes.is_empty() {
+                    let max_bsps = pack_format::campaign::mission_by_id(active_mission_id).bsp_count as u16;
+                    // For automated non-cutscene perf benchmarks, auto-skip intro on tick 2 so gameplay perf is measured;
+                    // interactive players and `test_cutscene.flag` watch the full cutscene (Start skips anytime!).
+                    let auto_skip_perf = automated_run && !test_cutscene_flag && world.hs_vm.ticks_executed >= 2;
+                    let hs_acts = world.step_hs_vm(
+                        sc_bytes,
+                        encs,
+                        squads,
+                        spawns,
+                        fps,
+                        max_bsps,
+                        start_pressed || (auto_skip_perf && (world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control)),
+                    );
+                    if auto_skip_perf {
+                        world.hs_vm.fade_alpha = 0.0;
+                        world.hs_vm.letterbox = false;
+                        world.hs_vm.show_hud = true;
+                        world.hs_vm.input_enabled = true;
+                    }
+                    if let Some(sw_bsp) = hs_acts.switch_bsp {
+                        if sw_bsp != streamer.active_bsp && script_res.switch_to_bsp.is_none() {
+                            script_res.switch_to_bsp = Some(sw_bsp);
+                        }
+                    }
                 }
             }
         }
@@ -1177,6 +1209,7 @@ unsafe fn psp_main_inner() {
                         loaded_encounters = spawn_mission_entities(world, active_mission_id, sh_bytes, false);
                     }
                     let _ = prop_renderer::load_map_props(world, adir, false);
+                let _ = script_loader::load_map_scripts(world, adir);
                 }
                 last_vcount = sys::sceDisplayGetVcount();
                 next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
@@ -1231,18 +1264,38 @@ unsafe fn psp_main_inner() {
         } else {
             (8.5f32 * zoom_mul, 22.0f32 * zoom_mul, 25.0f32 * zoom_mul)
         };
-        let fov_deg = if player.scoped { 38.0f32 } else { 65.0f32 };
-        let half_tan_y = if player.scoped { 0.3443f32 } else { 0.63707f32 };
+        let hs_cam_active = !menu.is_open() && world.hs_vm.loaded && world.hs_vm.camera_control;
+        let fov_deg = if hs_cam_active {
+            world.hs_vm.cam_fov.clamp(38.0, 88.0)
+        } else if player.scoped {
+            38.0f32
+        } else {
+            65.0f32
+        };
+        let half_tan_y = if hs_cam_active {
+            0.7002f32
+        } else if player.scoped {
+            0.3443f32
+        } else {
+            0.63707f32
+        };
 
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
         sys::sceGumPerspective(fov_deg, 480.0 / 272.0, 0.22, far_plane);
 
-        let (syaw, cyaw) = sim_sin_cos(player.yaw);
-        let (spitch, cpitch) = sim_sin_cos(player.pitch);
+        let (cam_yaw, cam_pitch) = if hs_cam_active {
+            (world.hs_vm.cam_orient[0], world.hs_vm.cam_orient[1].clamp(-1.35, 1.35))
+        } else {
+            (player.yaw, player.pitch)
+        };
+        let (syaw, cyaw) = sim_sin_cos(cam_yaw);
+        let (spitch, cpitch) = sim_sin_cos(cam_pitch);
         let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
         let player_in_veh = world.biped_vehicle(world.player_index);
-        let cam_pos = if let Some((vi, _seat)) = player_in_veh {
+        let cam_pos = if hs_cam_active {
+            world.hs_vm.cam_pos
+        } else if let Some((vi, _seat)) = player_in_veh {
             let v = &world.vehicles[vi];
             let (chase_dist, chase_up) = if v.model_id() == 7 { (4.5f32, 1.3f32) } else { (3.6f32, 1.35f32) };
             let pivot = [v.pos[0], v.pos[1], v.pos[2] + chase_up];
@@ -1274,7 +1327,12 @@ unsafe fn psp_main_inner() {
         let mut texture_changes: u32 = 0;
         let mut drawn_enemies_frame: u32 = 0;
 
-        if frontend_3d {
+        let space_cutscene = hs_cam_active && ui_assets::is_loaded() && {
+            let dx = cam_pos[0] - world.spawn_pos[0];
+            let dy = cam_pos[1] - world.spawn_pos[1];
+            !is_outdoor && (dx * dx + dy * dy > 45.0 * 45.0)
+        };
+        if frontend_3d || space_cutscene {
             let (rt, rtx) = ui_assets::render_ui_ringworld(frame_idx, menu.screen);
             triangles_drawn += rt;
             texture_changes += rtx;
@@ -1699,7 +1757,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if player_in_veh.is_some() {
+            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;
@@ -1742,7 +1800,9 @@ unsafe fn psp_main_inner() {
                 shield_int: world.player().shield as i32,
             }
         } else {
-            let nav_target = if !shared_ptr.is_null() {
+            let nav_target = if world.hs_vm.loaded && world.hs_vm.nav_active {
+                Some(world.hs_vm.nav_pos)
+            } else if !shared_ptr.is_null() {
                 let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
                 parse_shared_header(sh_bytes)
                     .and_then(|sh_hdr| shared_scripts(sh_bytes, sh_hdr))
@@ -1775,7 +1835,7 @@ unsafe fn psp_main_inner() {
                 &menu,
                 &controls_cfg,
                 world.script_vm.mission_ticks,
-                world.script_vm.current_objective_text(),
+                if !world.hs_vm.objective_str().is_empty() { world.hs_vm.objective_str() } else { world.script_vm.current_objective_text() },
             );
         }
         let sim_w = player.weapons[player.active_weapon as usize];

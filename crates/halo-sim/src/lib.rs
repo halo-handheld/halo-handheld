@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod collision;
 pub mod controls;
 pub mod fp_weapon;
+pub mod hs_vm;
 pub mod props;
 pub mod script;
 pub mod vehicle;
@@ -162,6 +163,7 @@ pub struct Biped {
     pub patrol_to_b: bool,
     pub patrol_a: [f32; 3],
     pub patrol_b: [f32; 3],
+    pub encounter_idx: i16,
 }
 
 impl Biped {
@@ -204,6 +206,7 @@ impl Biped {
         patrol_to_b: true,
         patrol_a: [0.0; 3],
         patrol_b: [0.0; 3],
+        encounter_idx: -1,
     };
 
     pub fn wake(&mut self) {
@@ -389,6 +392,7 @@ pub struct World {
     pub pickup_hud: props::PickupHudState,
     pub pickup_model_idx: [u16; 9],
     pub enemy_kills_count: u16,
+    pub hs_vm: hs_vm::HsVm,
 }
 
 impl World {
@@ -432,6 +436,7 @@ impl World {
             pickup_hud: props::PickupHudState::EMPTY,
             pickup_model_idx: [u16::MAX; 9],
             enemy_kills_count: 0,
+            hs_vm: hs_vm::HsVm::EMPTY,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -1018,6 +1023,7 @@ impl World {
                 }
             }
         }
+        let ppos_snap = self.bipeds[self.player_index].pos;
         for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
             if (seated_mask & (1u64 << bi_idx)) != 0 {
                 continue;
@@ -1127,7 +1133,15 @@ impl World {
             let h = if b.crouching { PLAYER_HEIGHT_CROUCH } else { PLAYER_HEIGHT_STAND };
             if !collision_tris.is_empty() {
                 let passes = if b.is_player { 2 } else { 1 };
-                let res = resolve_biped_collision_world(next_pos, b.vel, PLAYER_RADIUS, h, passes, col);
+                // Full prop mesh collision for player & nearby active AI; distant idle AI use BSP only (keeps PSP cpu_sim_ms < 4ms!)
+                let b_col = if b.is_player {
+                    col
+                } else {
+                    let pdx = b.pos[0] - ppos_snap[0];
+                    let pdy = b.pos[1] - ppos_snap[1];
+                    if pdx * pdx + pdy * pdy <= 18.0 * 18.0 { col } else { col.without_props() }
+                };
+                let res = resolve_biped_collision_world(next_pos, b.vel, PLAYER_RADIUS, h, passes, b_col);
                 b.pos = res.pos;
                 b.vel = res.vel;
                 b.on_ground = res.on_ground;
@@ -2200,6 +2214,191 @@ impl World {
         }
     }
 
+
+    /// Phase 10E: Load compiled retail HaloScript bytecode (`packs/<map>/scripts.hpak`) into `hs_vm`.
+    pub fn load_script_pack(&mut self, bytes: &[u8]) -> bool {
+        let in_veh = self.biped_vehicle(self.player_index).is_some();
+        let p = &self.bipeds[self.player_index];
+        let mut living_enemies = 0i32;
+        for (i, b) in self.bipeds.iter().enumerate() {
+            if i != self.player_index && b.active && b.health > 0.0 && b.team != p.team {
+                living_enemies += 1;
+            }
+        }
+        let view = hs_vm::HsWorldView {
+            player_pos: p.pos,
+            player_yaw: p.yaw,
+            player_pitch: p.pitch,
+            player_health: p.health,
+            player_max_health: p.max_health,
+            player_shield: p.shield,
+            player_max_shield: p.max_shield,
+            player_grenades: p.grenades,
+            player_in_vehicle: in_veh,
+            current_bsp: self.script_vm.current_bsp,
+            difficulty: self.difficulty as u8,
+            game_ticks: self.tick_count,
+            total_living_enemies: living_enemies,
+            spawn_pos: self.spawn_pos,
+            spawn_facing: self.spawn_facing,
+            machines: &self.machines,
+            bipeds: &self.bipeds,
+        };
+        self.hs_vm.load_pack(bytes, &view)
+    }
+
+    /// Phase 10E: Advance the retail HaloScript bytecode VM by one 30 Hz tick and apply all
+    /// emitted world actions (`ai_place`, `device_*`, `switch_bsp`, `effect_new`, cutscenes, saves).
+    pub fn step_hs_vm(
+        &mut self,
+        script_bytes: &[u8],
+        encounters: &[pack_format::PackEncounter],
+        squads: &[pack_format::PackSquad],
+        spawns: &[pack_format::PackSpawnPoint],
+        fps: &[pack_format::PackFiringPos],
+        max_bsp_count: u16,
+        skip_cutscene_pressed: bool,
+    ) -> hs_vm::HsStepActions {
+        if !self.hs_vm.loaded || script_bytes.is_empty() {
+            return hs_vm::HsStepActions::default();
+        }
+        if skip_cutscene_pressed {
+            if let Some((rpos, ryaw)) = self.hs_vm.skip_cinematic(self.spawn_pos, self.spawn_facing) {
+                let pi = self.player_index;
+                if let Some(p) = rpos {
+                    self.bipeds[pi].pos = p;
+                    self.bipeds[pi].vel = [0.0; 3];
+                }
+                if let Some(y) = ryaw {
+                    self.bipeds[pi].yaw = y;
+                    self.bipeds[pi].pitch = 0.0;
+                }
+            }
+        }
+        let in_veh = self.biped_vehicle(self.player_index).is_some();
+        let p = &self.bipeds[self.player_index];
+        let mut living_enemies = 0i32;
+        for (i, b) in self.bipeds.iter().enumerate() {
+            if i != self.player_index && b.active && b.health > 0.0 && b.team != p.team {
+                living_enemies += 1;
+            }
+        }
+        let view = hs_vm::HsWorldView {
+            player_pos: p.pos,
+            player_yaw: p.yaw,
+            player_pitch: p.pitch,
+            player_health: p.health,
+            player_max_health: p.max_health,
+            player_shield: p.shield,
+            player_max_shield: p.max_shield,
+            player_grenades: p.grenades,
+            player_in_vehicle: in_veh,
+            current_bsp: self.script_vm.current_bsp,
+            difficulty: self.difficulty as u8,
+            game_ticks: self.tick_count,
+            total_living_enemies: living_enemies,
+            spawn_pos: self.spawn_pos,
+            spawn_facing: self.spawn_facing,
+            machines: &self.machines,
+            bipeds: &self.bipeds,
+        };
+        let mut acts = self.hs_vm.step(script_bytes, &view);
+
+        // Apply device/door commands directly to Phase 10D SimMachines
+        for i in 0..acts.device_pos_count {
+            let (nidx, pos, imm) = acts.device_pos_cmds[i];
+            if imm {
+                let t = pos.clamp(0.0, 1.0);
+                for m in &mut self.machines {
+                    if m.active && m.name_index == nidx {
+                        m.open_pos = t;
+                        m.target_pos = t;
+                    }
+                }
+            } else {
+                self.device_set_position(nidx, pos);
+            }
+        }
+        for i in 0..acts.device_pow_count {
+            let (nidx, pw) = acts.device_pow_cmds[i];
+            self.device_set_power(nidx, pw);
+        }
+
+        // Apply AI encounter placements from real cooked `shared.hpak` encounters
+        for i in 0..acts.ai_place_count {
+            let eidx = acts.ai_places[i];
+            if eidx >= 0 && (eidx as usize) < encounters.len() {
+                let mask_bit = if (eidx as usize) < 64 { 1u64 << (eidx as usize) } else { 0 };
+                if mask_bit == 0 || (self.script_vm.spawned_encounters_mask & mask_bit) == 0 {
+                    let spawned = self.spawn_encounter(&encounters[eidx as usize], squads, spawns, fps);
+                    if spawned > 0 {
+                        self.script_vm.spawned_encounters_mask |= mask_bit;
+                        // Stamp encounter_idx onto freshly spawned bipeds without an encounter tag
+                        for b in self.bipeds.iter_mut() {
+                            if b.active && !b.is_player && b.encounter_idx < 0 {
+                                b.encounter_idx = eidx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply player teleport & facing
+        let pi = self.player_index;
+        if let Some(tp) = acts.teleport_player {
+            self.bipeds[pi].pos = tp;
+            self.bipeds[pi].vel = [0.0; 3];
+        }
+        if let Some(fy) = acts.set_player_facing {
+            self.bipeds[pi].yaw = fy;
+        }
+        if acts.grant_full_shields {
+            self.bipeds[pi].max_shield = self.gameplay.max_shield.max(75.0);
+            self.bipeds[pi].shield = self.bipeds[pi].max_shield;
+        }
+        if acts.give_pistol_unloaded {
+            // Retail a10 Captain Keyes bridge handoff: equip unloaded M6D Pistol!
+            let p = &mut self.bipeds[pi];
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 0, reserve_ammo: 0 };
+            p.active_weapon = 0;
+        }
+
+        // Apply scripted hull-breach / explosion effects
+        if let Some(ep) = acts.effect_pos {
+            self.audio_queue.push_3d(pack_format::SoundId::FragExplode, ep, 0.95);
+            for k in 0..6 {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(ep, [ca * 2.2, sa * 2.2, 1.8], 0xFF30_90FF, 0.18, 16);
+            }
+        }
+
+        // Filter out non-playable cutscene-only BSP indices (e.g. a10's space BSP 7)
+        if let Some(target_bsp) = acts.switch_bsp {
+            if target_bsp >= max_bsp_count {
+                acts.switch_bsp = None;
+            }
+        }
+        if acts.trigger_save {
+            self.script_vm.trigger_game_save();
+        }
+        if acts.mission_won {
+            self.script_vm.mission_won = true;
+            self.script_vm.banner_kind = script::BANNER_MISSION_COMPLETE;
+            self.script_vm.banner_ticks = 120;
+            self.script_vm.mission_complete_countdown = 90;
+        }
+
+        // Keep halo-menu Start-button cutscene skip synced with live HaloScript cinematic state
+        self.script_vm.cutscene.active = self.hs_vm.cinematic_active || self.hs_vm.camera_control || self.hs_vm.letterbox;
+        if self.hs_vm.camera_control {
+            self.script_vm.cutscene.camera_pos = self.hs_vm.cam_pos;
+            self.script_vm.cutscene.camera_orient = self.hs_vm.cam_orient;
+        }
+        acts
+    }
+
     pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8) {
         use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
@@ -2666,5 +2865,64 @@ mod phase10d_props_tests {
         assert!(w.player().pos[0] < 7.35, "Dropship hull must push player out! x={}", w.player().pos[0]);
         let vhit = w.raycast_all([0.0, 0.0, 1.5], [1.0, 0.0, 0.0], 20.0, CollisionWorld::EMPTY).expect("bullet must hit dropship");
         assert!((vhit.t - 7.5).abs() < 0.2, "expected dropship hull hit ~7.5, got {}", vhit.t);
+    }
+
+    #[test]
+    fn phase10e_real_retail_a10_and_a30_haloscript_bytecode_vm() {
+        extern crate std;
+        // Exercise the REAL cooked retail Halo CE Xbox bytecode packs if staged on disk!
+        let a10_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/scripts.hpak";
+        if let Ok(bytes) = std::fs::read(a10_path) {
+            let mut w = World::new([-55.43, 0.80, 0.0], 0.01);
+            assert!(w.load_script_pack(&bytes), "a10/scripts.hpak must load cleanly");
+            assert!(w.hs_vm.thread_count >= 100, "a10 must spawn all startup/dormant/continuous threads");
+            assert!(w.hs_vm.global_count >= 80);
+
+            // Step 10 ticks -> mission_a10 enters x10 intro cutscene (cinematic_start + camera_control)
+            for _ in 0..10 {
+                w.step_hs_vm(&bytes, &[], &[], &[], &[], 7, false);
+            }
+            assert!(w.hs_vm.cinematic_active && w.hs_vm.letterbox && w.hs_vm.camera_control,
+                "a10 mission_a10 startup must launch real x10 letterboxed intro cutscene!");
+
+            // Press Start to skip intro cutscene -> restores Cryo Bay spawn & wakes tutorial_setup/mission_bsp!
+            w.step_hs_vm(&bytes, &[], &[], &[], &[], 7, true);
+            assert!(!w.hs_vm.cinematic_active && !w.hs_vm.camera_control, "Start skip must exit x10 cutscene");
+
+            // Step 240 ticks with player looking up & down -> verifies Cryo Bay tutorial & zero deadlocks/panics!
+            for t in 0..240 {
+                if t == 40 { w.hs_vm.record_player_input(0.0, 0.1, false, false, false, false, false); }
+                if t == 80 { w.hs_vm.record_player_input(0.0, -0.1, false, false, false, false, false); }
+                w.step_hs_vm(&bytes, &[], &[], &[], &[], 7, false);
+            }
+            assert!(w.hs_vm.ticks_executed >= 250);
+        }
+
+        let a30_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a30/scripts.hpak";
+        if let Ok(bytes) = std::fs::read(a30_path) {
+            let mut w = World::new([31.65, -103.46, 58.71], 1.65);
+            assert!(w.load_script_pack(&bytes), "a30/scripts.hpak must load cleanly");
+            assert!(w.hs_vm.thread_count >= 100);
+
+            // Step 120 ticks -> cutscene_intro plays camera_set intro_1/intro_2 + sets "Flawless Cowboy" title!
+            for _ in 0..120 {
+                w.step_hs_vm(&bytes, &[], &[], &[], &[], 2, false);
+            }
+            assert!(w.hs_vm.cinematic_active && w.hs_vm.camera_control, "a30 must run cutscene_intro");
+            assert_eq!(w.hs_vm.title_str(), "Flawless Cowboy", "a30 intro must set retail chapter title");
+
+            // Press Start to skip intro -> fades in from white -> walks out of lz_lifeboat -> mission_lz wakes!
+            w.step_hs_vm(&bytes, &[], &[], &[], &[], 2, true);
+            for _ in 0..220 {
+                w.step_hs_vm(&bytes, &[], &[], &[], &[], 2, false);
+            }
+            // Move player cleanly out of the crashed Bumblebee escape pod into valley
+            w.bipeds[0].pos = [31.0, -96.0, 58.5];
+            for _ in 0..40 {
+                w.step_hs_vm(&bytes, &[], &[], &[], &[], 2, false);
+            }
+            assert!(!w.hs_vm.cinematic_active && w.hs_vm.input_enabled && w.hs_vm.show_hud,
+                "a30 must transition cleanly from intro cutscene to live valley gameplay");
+        }
     }
 }

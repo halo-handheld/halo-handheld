@@ -204,27 +204,27 @@ pub fn extract_scenario_scripts(
         }
     }
 
-    // 2. Cutscene camera points at scnr + 0x4F0 (64 bytes each)
+    // 2. Cutscene camera points at scnr + 0x4F0 (104 bytes each in retail Xbox v5)
     let cp_cnt = r_u32(&map.data, sb + 0x4F0).unwrap_or(0) as usize;
     let cp_va = r_u32(&map.data, sb + 0x4F4).unwrap_or(0);
     let mut camera_points = Vec::with_capacity(cp_cnt);
     if cp_cnt > 0 && cp_va >= map.magic_delta {
         let cp_base = (cp_va - map.magic_delta) as usize;
         for i in 0..cp_cnt {
-            let o = cp_base + i * 64;
-            if o + 64 > map.data.len() {
+            let o = cp_base + i * 104;
+            if o + 104 > map.data.len() {
                 break;
             }
             let name = read_cstr32(&map.data, o + 4);
             let pos = [
-                r_f32(&map.data, o + 36).unwrap_or(0.0),
                 r_f32(&map.data, o + 40).unwrap_or(0.0),
                 r_f32(&map.data, o + 44).unwrap_or(0.0),
+                r_f32(&map.data, o + 48).unwrap_or(0.0),
             ];
             let orient = [
-                r_f32(&map.data, o + 48).unwrap_or(0.0),
                 r_f32(&map.data, o + 52).unwrap_or(0.0),
                 r_f32(&map.data, o + 56).unwrap_or(0.0),
+                r_f32(&map.data, o + 60).unwrap_or(0.0),
             ];
             camera_points.push(ExtractedCameraPoint { name, pos, orient });
         }
@@ -303,5 +303,385 @@ pub fn extract_scenario_scripts(
         global_count,
         total_call_sites,
         unknown_count,
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 10E: Full retail HaloScript bytecode, cutscene & HUD message extractor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ExtractedHsNode {
+    pub raw_opcode: u16,
+    pub val_type: u8,
+    pub flags: u8,
+    pub next_node: u16,
+    pub str_off: u32,
+    pub data: u32,
+    pub valid: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedHsScript {
+    pub name: String,
+    pub script_type: u8,
+    pub return_type: u8,
+    pub root_node: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedHsGlobal {
+    pub name: String,
+    pub val_type: u8,
+    pub init_node: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedCamPointFull {
+    pub name: String,
+    pub pos: [f32; 3],
+    pub orient: [f32; 3],
+    pub fov_deg: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedCutsceneFlag {
+    pub name: String,
+    pub pos: [f32; 3],
+    pub facing_yaw: f32,
+    pub facing_pitch: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedCutsceneTitle {
+    pub name: String,
+    pub display_text: String,
+    pub fade_in_ticks: u16,
+    pub up_ticks: u16,
+    pub fade_out_ticks: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedHudMessage {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedScriptPack {
+    pub nodes: Vec<ExtractedHsNode>,
+    pub string_data: Vec<u8>,
+    pub scripts: Vec<ExtractedHsScript>,
+    pub globals: Vec<ExtractedHsGlobal>,
+    pub trigger_volumes: Vec<ExtractedTriggerVolume>,
+    pub cam_points: Vec<ExtractedCamPointFull>,
+    pub flags: Vec<ExtractedCutsceneFlag>,
+    pub titles: Vec<ExtractedCutsceneTitle>,
+    pub hud_messages: Vec<ExtractedHudMessage>,
+}
+
+fn r_i16(buf: &[u8], off: usize) -> Option<i16> {
+    Some(i16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+}
+
+/// Sanitize a Halo CE `hmt ` / `ustr` string to clean PSP ASCII with PSP control labels.
+fn sanitize_hud_text(raw: &str) -> String {
+    let mut s = raw
+        .replace("|n", " - ")
+        .replace("\r\n", " ")
+        .replace('\n', " ")
+        .replace("%action", "[LEFT]")
+        .replace("%rotate-weapons", "[UP]")
+        .replace("%use-equipment", "[DOWN]")
+        .replace("%crouch", "[SELECT]")
+        .replace("%jump", "[CROSS]")
+        .replace("%fire-weapon", "[R]")
+        .replace("%throw-grenade", "[L]")
+        .replace("%move", "Face Buttons")
+        .replace("%look", "Analog Stick")
+        .replace("%left-stick", "Face Buttons");
+    // Strip Xbox button icon escape placeholders or extra whitespace
+    while s.contains("  ") {
+        s = s.replace("  ", " ");
+    }
+    s.trim().chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect()
+}
+
+fn read_ustr_entries(map: &HaloMap, tag_substr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in &map.tags {
+        if t.class_str() == "ustr" && t.path.contains(tag_substr) {
+            let tb = t.data_va.wrapping_sub(map.magic_delta) as usize;
+            let cnt = r_u32(&map.data, tb).unwrap_or(0) as usize;
+            let va = r_u32(&map.data, tb + 4).unwrap_or(0);
+            if cnt == 0 || va < map.magic_delta {
+                continue;
+            }
+            let off = (va - map.magic_delta) as usize;
+            for j in 0..cnt {
+                let sz = r_u32(&map.data, off + j * 20).unwrap_or(0) as usize;
+                let sva = r_u32(&map.data, off + j * 20 + 12).unwrap_or(0);
+                if sz >= 2 && sva >= map.magic_delta {
+                    let so = (sva - map.magic_delta) as usize;
+                    if so + sz <= map.data.len() {
+                        let units: Vec<u16> = map.data[so..so + sz]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|&u| u != 0)
+                            .collect();
+                        out.push(sanitize_hud_text(&String::from_utf16_lossy(&units)));
+                    } else {
+                        out.push(String::new());
+                    }
+                } else {
+                    out.push(String::new());
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Extract the full compiled HaloScript bytecode AST, tables, cutscenes & `hmt ` messages from `scnr`.
+pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, String> {
+    let scnr = map
+        .tags
+        .iter()
+        .find(|t| t.id == map.scenario_tag_id || t.class_str() == "scnr")
+        .ok_or_else(|| "scenario tag not found".to_string())?;
+    let sb = scnr.data_va.wrapping_sub(map.magic_delta) as usize;
+
+    // 1. Trigger volumes (scnr + 0x360, 96 bytes)
+    let tv_cnt = r_u32(&map.data, sb + 0x360).unwrap_or(0) as usize;
+    let tv_va = r_u32(&map.data, sb + 0x364).unwrap_or(0);
+    let mut trigger_volumes = Vec::with_capacity(tv_cnt);
+    if tv_cnt > 0 && tv_va >= map.magic_delta {
+        let base = (tv_va - map.magic_delta) as usize;
+        for i in 0..tv_cnt {
+            let o = base + i * 96;
+            if o + 96 > map.data.len() { break; }
+            trigger_volumes.push(ExtractedTriggerVolume {
+                name: read_cstr32(&map.data, o + 4),
+                forward: [r_f32(&map.data, o + 40).unwrap_or(1.0), r_f32(&map.data, o + 44).unwrap_or(0.0), r_f32(&map.data, o + 48).unwrap_or(0.0)],
+                up: [r_f32(&map.data, o + 52).unwrap_or(0.0), r_f32(&map.data, o + 56).unwrap_or(0.0), r_f32(&map.data, o + 60).unwrap_or(1.0)],
+                pos: [r_f32(&map.data, o + 64).unwrap_or(0.0), r_f32(&map.data, o + 68).unwrap_or(0.0), r_f32(&map.data, o + 72).unwrap_or(0.0)],
+                extents: [r_f32(&map.data, o + 76).unwrap_or(1.0), r_f32(&map.data, o + 80).unwrap_or(1.0), r_f32(&map.data, o + 84).unwrap_or(1.0)],
+            });
+        }
+    }
+
+    // 2. Cutscene flags (scnr + 0x4E4, 92 bytes)
+    let cf_cnt = r_u32(&map.data, sb + 0x4E4).unwrap_or(0) as usize;
+    let cf_va = r_u32(&map.data, sb + 0x4E8).unwrap_or(0);
+    let mut flags = Vec::with_capacity(cf_cnt);
+    if cf_cnt > 0 && cf_va >= map.magic_delta {
+        let base = (cf_va - map.magic_delta) as usize;
+        for i in 0..cf_cnt {
+            let o = base + i * 92;
+            if o + 92 > map.data.len() { break; }
+            flags.push(ExtractedCutsceneFlag {
+                name: read_cstr32(&map.data, o + 4),
+                pos: [r_f32(&map.data, o + 36).unwrap_or(0.0), r_f32(&map.data, o + 40).unwrap_or(0.0), r_f32(&map.data, o + 44).unwrap_or(0.0)],
+                facing_yaw: r_f32(&map.data, o + 48).unwrap_or(0.0),
+                facing_pitch: r_f32(&map.data, o + 52).unwrap_or(0.0),
+            });
+        }
+    }
+
+    // 3. Cutscene camera points (scnr + 0x4F0, 104 bytes)
+    let cp_cnt = r_u32(&map.data, sb + 0x4F0).unwrap_or(0) as usize;
+    let cp_va = r_u32(&map.data, sb + 0x4F4).unwrap_or(0);
+    let mut cam_points = Vec::with_capacity(cp_cnt);
+    if cp_cnt > 0 && cp_va >= map.magic_delta {
+        let base = (cp_va - map.magic_delta) as usize;
+        for i in 0..cp_cnt {
+            let o = base + i * 104;
+            if o + 104 > map.data.len() { break; }
+            let fov_rad = r_f32(&map.data, o + 64).unwrap_or(1.22173);
+            let fov_deg = if fov_rad > 0.1 && fov_rad < 3.0 {
+                fov_rad * (180.0 / core::f32::consts::PI)
+            } else {
+                70.0
+            };
+            cam_points.push(ExtractedCamPointFull {
+                name: read_cstr32(&map.data, o + 4),
+                pos: [r_f32(&map.data, o + 40).unwrap_or(0.0), r_f32(&map.data, o + 44).unwrap_or(0.0), r_f32(&map.data, o + 48).unwrap_or(0.0)],
+                orient: [r_f32(&map.data, o + 52).unwrap_or(0.0), r_f32(&map.data, o + 56).unwrap_or(0.0), r_f32(&map.data, o + 60).unwrap_or(0.0)],
+                fov_deg,
+            });
+        }
+    }
+
+    // 4. Cutscene titles (scnr + 0x4FC, 96 bytes) + retail chapter title ustr lookup
+    let help_ustrs = read_ustr_entries(map, "player_help_text");
+    let ct_cnt = r_u32(&map.data, sb + 0x4FC).unwrap_or(0) as usize;
+    let ct_va = r_u32(&map.data, sb + 0x500).unwrap_or(0);
+    let mut titles = Vec::with_capacity(ct_cnt);
+    if ct_cnt > 0 && ct_va >= map.magic_delta {
+        let base = (ct_va - map.magic_delta) as usize;
+        for i in 0..ct_cnt {
+            let o = base + i * 96;
+            if o + 96 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, o + 4);
+            let str_idx = r_i16(&map.data, o + 48).unwrap_or(-1);
+            let display_text = if str_idx >= 0 && (str_idx as usize) < help_ustrs.len() && !help_ustrs[str_idx as usize].is_empty() {
+                help_ustrs[str_idx as usize].clone()
+            } else {
+                name.to_uppercase()
+            };
+            let fi = r_f32(&map.data, o + 68).unwrap_or(30.0).clamp(1.0, 300.0) as u16;
+            let up = r_f32(&map.data, o + 72).unwrap_or(120.0).clamp(15.0, 600.0) as u16;
+            let fo = r_f32(&map.data, o + 76).unwrap_or(30.0).clamp(1.0, 300.0) as u16;
+            titles.push(ExtractedCutsceneTitle {
+                name,
+                display_text,
+                fade_in_ticks: fi,
+                up_ticks: up,
+                fade_out_ticks: fo,
+            });
+        }
+    }
+
+    // 5. Scripts (scnr + 0x49C, 92 bytes)
+    let scr_cnt = r_u32(&map.data, sb + 0x49C).unwrap_or(0) as usize;
+    let scr_va = r_u32(&map.data, sb + 0x4A0).unwrap_or(0);
+    let mut scripts = Vec::with_capacity(scr_cnt);
+    if scr_cnt > 0 && scr_va >= map.magic_delta {
+        let base = (scr_va - map.magic_delta) as usize;
+        for i in 0..scr_cnt {
+            let o = base + i * 92;
+            if o + 92 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, o);
+            let st = r_i16(&map.data, o + 32).unwrap_or(0).clamp(0, 4) as u8;
+            let rt = r_i16(&map.data, o + 34).unwrap_or(4).clamp(0, 255) as u8;
+            let root_datum = r_u32(&map.data, o + 36).unwrap_or(u32::MAX);
+            let root_node = if root_datum == u32::MAX { 0xFFFF } else { (root_datum & 0xFFFF) as u16 };
+            scripts.push(ExtractedHsScript {
+                name,
+                script_type: st,
+                return_type: rt,
+                root_node,
+            });
+        }
+    }
+
+    // 6. Globals (scnr + 0x4A8, 92 bytes; init_expr datum at +0x28 = +40)
+    let glb_cnt = r_u32(&map.data, sb + 0x4A8).unwrap_or(0) as usize;
+    let glb_va = r_u32(&map.data, sb + 0x4AC).unwrap_or(0);
+    let mut globals = Vec::with_capacity(glb_cnt);
+    if glb_cnt > 0 && glb_va >= map.magic_delta {
+        let base = (glb_va - map.magic_delta) as usize;
+        for i in 0..glb_cnt {
+            let o = base + i * 92;
+            if o + 92 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, o);
+            let vt = r_i16(&map.data, o + 32).unwrap_or(5).clamp(0, 255) as u8;
+            let init_datum = r_u32(&map.data, o + 40).unwrap_or(u32::MAX);
+            let init_node = if init_datum == u32::MAX { 0xFFFF } else { (init_datum & 0xFFFF) as u16 };
+            globals.push(ExtractedHsGlobal {
+                name,
+                val_type: vt,
+                init_node,
+            });
+        }
+    }
+
+    // 7. Syntax nodes (+0x474) and string_data (+0x488)
+    let syn_size = r_u32(&map.data, sb + 0x474).unwrap_or(0) as usize;
+    let syn_va = r_u32(&map.data, sb + 0x480).unwrap_or(0);
+    let str_size = r_u32(&map.data, sb + 0x488).unwrap_or(0) as usize;
+    let str_va = r_u32(&map.data, sb + 0x494).unwrap_or(0);
+
+    let string_data = if str_size > 0 && str_va >= map.magic_delta {
+        let so = (str_va - map.magic_delta) as usize;
+        let end = (so + str_size).min(map.data.len());
+        map.data[so..end].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let mut nodes = Vec::new();
+    if syn_size > 56 && syn_va >= map.magic_delta {
+        let syn_off = (syn_va - map.magic_delta) as usize;
+        let max_cnt = r_u16(&map.data, syn_off + 32).unwrap_or(0) as usize;
+        let elem_sz = r_u16(&map.data, syn_off + 34).unwrap_or(20).max(20) as usize;
+        let cur_cnt = r_u16(&map.data, syn_off + 46).unwrap_or(0) as usize;
+        let cap = ((syn_size - 56) / elem_sz).min(max_cnt);
+        let limit = if cur_cnt > 0 && cur_cnt <= cap { cur_cnt } else { cap };
+        let nodes_base = syn_off + 56;
+        nodes.reserve(limit);
+        for ni in 0..limit {
+            let no = nodes_base + ni * elem_sz;
+            if no + 20 > map.data.len() { break; }
+            let nid = r_u16(&map.data, no).unwrap_or(0);
+            let op = r_u16(&map.data, no + 2).unwrap_or(0);
+            let vt = r_u16(&map.data, no + 4).unwrap_or(0).min(255) as u8;
+            let fl = r_u16(&map.data, no + 6).unwrap_or(0).min(255) as u8;
+            let nxt_datum = r_u32(&map.data, no + 8).unwrap_or(u32::MAX);
+            let next_node = if nxt_datum == u32::MAX { 0xFFFF } else { (nxt_datum & 0xFFFF) as u16 };
+            let soff = r_u32(&map.data, no + 12).unwrap_or(0);
+            let val = r_u32(&map.data, no + 16).unwrap_or(0);
+            nodes.push(ExtractedHsNode {
+                raw_opcode: op,
+                val_type: vt,
+                flags: fl,
+                next_node,
+                str_off: soff,
+                data: val,
+                valid: nid != 0,
+            });
+        }
+    }
+
+    // 8. Retail HUD messages (`hmt ` tag for this level, e.g. `levels\a10\hud messages`)
+    let mut hud_messages = Vec::new();
+    let hmt_tag = map
+        .tags
+        .iter()
+        .find(|t| t.class_str() == "hmt " && t.path.starts_with("levels\\"))
+        .or_else(|| map.tags.iter().find(|t| t.class_str() == "hmt "));
+    if let Some(ht) = hmt_tag {
+        let hb = ht.data_va.wrapping_sub(map.magic_delta) as usize;
+        let td_sz = r_u32(&map.data, hb).unwrap_or(0) as usize;
+        let td_va = r_u32(&map.data, hb + 12).unwrap_or(0);
+        let msg_cnt = r_u32(&map.data, hb + 32).unwrap_or(0) as usize;
+        let msg_va = r_u32(&map.data, hb + 36).unwrap_or(0);
+        if td_sz >= 2 && td_va >= map.magic_delta && msg_cnt > 0 && msg_va >= map.magic_delta {
+            let td_off = (td_va - map.magic_delta) as usize;
+            let m_off = (msg_va - map.magic_delta) as usize;
+            let td_slice = map.data.get(td_off..(td_off + td_sz).min(map.data.len())).unwrap_or(&[]);
+            for mi in 0..msg_cnt {
+                let mo = m_off + mi * 64;
+                if mo + 64 > map.data.len() { break; }
+                let mname = read_cstr32(&map.data, mo);
+                let char_idx = r_u16(&map.data, mo + 32).unwrap_or(0) as usize;
+                let byte_start = char_idx * 2;
+                let text = if byte_start < td_slice.len() {
+                    let units: Vec<u16> = td_slice[byte_start..]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&u| u != 0)
+                        .collect();
+                    sanitize_hud_text(&String::from_utf16_lossy(&units))
+                } else {
+                    String::new()
+                };
+                hud_messages.push(ExtractedHudMessage { name: mname, text });
+            }
+        }
+    }
+
+    Ok(ExtractedScriptPack {
+        nodes,
+        string_data,
+        scripts,
+        globals,
+        trigger_volumes,
+        cam_points,
+        flags,
+        titles,
+        hud_messages,
     })
 }
