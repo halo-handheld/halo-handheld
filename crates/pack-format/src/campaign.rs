@@ -210,3 +210,88 @@ pub fn mission_by_code(code: &str) -> Option<&'static MissionDef> {
     }
     None
 }
+
+/// Authentic Halo: Combat Evolved campaign difficulty levels (`globals.difficulty`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Difficulty {
+    Easy = 0,
+    Normal = 1,
+    Heroic = 2,
+    Legendary = 3,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 4] = [
+        Difficulty::Easy,
+        Difficulty::Normal,
+        Difficulty::Heroic,
+        Difficulty::Legendary,
+    ];
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Difficulty::Easy,
+            2 => Difficulty::Heroic,
+            3 => Difficulty::Legendary,
+            _ => Difficulty::Normal,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "EASY",
+            Difficulty::Normal => "NORMAL",
+            Difficulty::Heroic => "HEROIC",
+            Difficulty::Legendary => "LEGENDARY",
+        }
+    }
+
+    /// Authentic Xbox Halo CE difficulty flavor lines (`ui\shell\main_menu\difficulty_select`).
+    pub const fn description_line1(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "Your foes cower and fall before",
+            Difficulty::Normal => "Hordes of aliens vie to destroy",
+            Difficulty::Heroic => "Your enemies are as numerous as",
+            Difficulty::Legendary => "You face opponents who have",
+        }
+    }
+
+    pub const fn description_line2(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "your unstoppable onslaught, yet",
+            Difficulty::Normal => "you, but nerves of steel and a",
+            Difficulty::Heroic => "they are ferocious; their attacks",
+            Difficulty::Legendary => "never known defeat, who laugh in",
+        }
+    }
+
+    pub const fn description_line3(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "victory leaves you wanting more.",
+            Difficulty::Normal => "quick trigger give you a chance.",
+            Difficulty::Heroic => "are devastating. Watch your back.",
+            Difficulty::Legendary => "alien tongues at your survival.",
+        }
+    }
+
+    /// Enemy damage multiplier relative to Normal (`globals.difficulty` rev2 parity).
+    pub const fn enemy_damage_scale(self) -> f32 {
+        match self {
+            Difficulty::Easy => 0.70,
+            Difficulty::Normal => 1.00,
+            Difficulty::Heroic => 1.45,
+            Difficulty::Legendary => 2.15,
+        }
+    }
+
+    /// Enemy vitality (body + shield) scale relative to Normal (`globals.difficulty`).
+    pub const fn enemy_vitality_scale(self) -> f32 {
+        match self {
+            Difficulty::Easy => 0.75,
+            Difficulty::Normal => 1.00,
+            Difficulty::Heroic => 1.35,
+            Difficulty::Legendary => 1.85,
+        }
+    }
+}

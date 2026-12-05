@@ -3,6 +3,7 @@
 
 pub mod adpcm;
 pub mod campaign;
+pub mod ui_pack;
 
 use bytemuck::{Pod, Zeroable};
 

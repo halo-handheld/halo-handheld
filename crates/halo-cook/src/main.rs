@@ -1,4 +1,4 @@
-use halo_cook::{audio::cook_mission_audio, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -64,6 +64,57 @@ fn main() {
     opts.view_config = pack_format::campaign::mission_by_code(&map.header.name)
         .map(|m| m.default_view)
         .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
+
+    // Phase 10A: Dedicated authentic UI pack cooking for `ui.map`
+    if map.header.name.eq_ignore_ascii_case("ui") {
+        if let Some(dir) = out_dir {
+            fs::create_dir_all(&dir).unwrap();
+            let (ui_bytes, ui_stats) = cook_ui_pack(&map).unwrap_or_else(|e| {
+                eprintln!("UI pack cook failed: {}", e);
+                process::exit(1);
+            });
+            let ui_path = Path::new(&dir).join("ui.hpak");
+            fs::write(&ui_path, &ui_bytes).unwrap();
+            println!(
+                "Cooked UI pack -> {} ({:.1} KB) | fonts={} sprites={} scene_tex={} meshes={} tris={} cams={}",
+                ui_path.display(),
+                ui_stats.pack_bytes as f64 / 1024.0,
+                ui_stats.font_count,
+                ui_stats.sprite_count,
+                ui_stats.scene_tex_count,
+                ui_stats.mesh_parts,
+                ui_stats.total_tris,
+                ui_stats.camera_count,
+            );
+            let cooked_audio = cook_ui_audio(&map).unwrap_or_else(|e| {
+                eprintln!("UI audio cook failed: {}", e);
+                process::exit(1);
+            });
+            let bank_path = Path::new(&dir).join("sounds.hbnk");
+            fs::write(&bank_path, &cooked_audio.bank_bytes).unwrap();
+            for st in &cooked_audio.streams {
+                fs::write(Path::new(&dir).join(&st.filename), &st.bytes).unwrap();
+            }
+            println!(
+                "Cooked UI audio -> {} ({:.1} KB bank) | sfx={} streams={} ({:.1} KB) | theme_snr={:.1} dB",
+                bank_path.display(),
+                cooked_audio.stats.bank_bytes as f64 / 1024.0,
+                cooked_audio.stats.resident_count,
+                cooked_audio.stats.stream_count,
+                cooked_audio.stats.stream_disk_bytes as f64 / 1024.0,
+                cooked_audio.stats.music_snr_db,
+            );
+            for st in &cooked_audio.streams {
+                println!(
+                    "    stream {:20} dur={:.2}s ({:.1} KB)",
+                    st.filename,
+                    st.duration_ms as f64 / 1000.0,
+                    st.bytes.len() as f64 / 1024.0,
+                );
+            }
+        }
+        return;
+    }
 
     let bsps = map.extract_bsps().unwrap_or_else(|e| {
         eprintln!("Failed to extract BSPs: {}", e);

@@ -1,9 +1,13 @@
-//! Always-compiled 8x8 MSX GE sprite font & 2D solid rectangle helper (Phase 9 HUD & Menus).
+//! Authentic Bungie Halo CE UI Font Renderer (`ui\large_ui` & `ui\small_ui` cooked from `ui.map`)
+//! with automatic fallback to built-in 8x8 MSX sprite font + 2D solid rectangle helper.
+
+use crate::ui_assets;
 use core::ffi::c_void;
 use core::ptr;
+use pack_format::ui_pack::{UI_FONT_CHAR_COUNT, UI_FONT_FIRST_CHAR};
 use psp::sys::{
-    self, BlendFactor, BlendOp, GuPrimitive, GuState, MipmapLevel, TextureColorComponent,
-    TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
+    self, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, MipmapLevel,
+    TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
 };
 
 static MSX_FONT: &[u8; 2048] = include_bytes!("msxfont.bin");
@@ -75,7 +79,177 @@ pub unsafe fn draw_rect(x0: i16, y0: i16, x1: i16, y1: i16, color_abgr: u32) {
     );
 }
 
+pub fn measure_text(text: &str, large: bool) -> i16 {
+    if let Some((_desc, glyphs, _pixels)) = ui_assets::font_desc(large) {
+        let mut w = 0i16;
+        for &b in text.as_bytes() {
+            let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+            if idx < UI_FONT_CHAR_COUNT {
+                w += glyphs[idx].advance as i16;
+            } else {
+                w += 6;
+            }
+        }
+        return w;
+    }
+    (text.len() as i16) * 8
+}
+
+pub unsafe fn draw_text_styled(x: i16, y: i16, color_abgr: u32, text: &str, large: bool) {
+    let Some((desc, glyphs, pixels)) = ui_assets::font_desc(large) else {
+        draw_text_msx(x, y, color_abgr, text);
+        return;
+    };
+    let len = text.len().min(64);
+    if len == 0 {
+        return;
+    }
+    let bytes = &text.as_bytes()[..len];
+    let mut quad_count = 0usize;
+    for &b in bytes {
+        let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+        if idx < UI_FONT_CHAR_COUNT && glyphs[idx].w > 0 && glyphs[idx].h > 0 {
+            quad_count += 1;
+        }
+    }
+    if quad_count == 0 {
+        return;
+    }
+
+    let total_verts = quad_count * 4;
+    let verts = sys::sceGuGetMemory((total_verts * core::mem::size_of::<SpriteVert>()) as i32)
+        as *mut SpriteVert;
+    if verts.is_null() {
+        return;
+    }
+
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(
+        BlendOp::Add,
+        BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha,
+        0,
+        0,
+    );
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+    sys::sceGuTexImage(
+        MipmapLevel::None,
+        desc.atlas_width as i32,
+        desc.atlas_height as i32,
+        desc.atlas_width as i32,
+        pixels.as_ptr() as *const c_void,
+    );
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+
+    let alpha_top = color_abgr >> 24;
+    let shadow_col = ((alpha_top * 3 / 4) << 24) | 0x0008_0400;
+    let baseline = y + desc.ascent;
+    let mut vi = 0usize;
+
+    let mut cx = x;
+    for &b in bytes {
+        let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+        if idx < UI_FONT_CHAR_COUNT {
+            let g = glyphs[idx];
+            if g.w > 0 && g.h > 0 {
+                let gx = cx + g.ox as i16 + 1;
+                let gy = baseline - g.oy as i16 + 1;
+                verts.add(vi).write(SpriteVert {
+                    u: g.u as i16,
+                    v: g.v as i16,
+                    color: shadow_col,
+                    x: gx,
+                    y: gy,
+                    z: 0,
+                    _pad: 0,
+                });
+                verts.add(vi + 1).write(SpriteVert {
+                    u: (g.u + g.w as u16) as i16,
+                    v: (g.v + g.h as u16) as i16,
+                    color: shadow_col,
+                    x: gx + g.w as i16,
+                    y: gy + g.h as i16,
+                    z: 0,
+                    _pad: 0,
+                });
+                vi += 2;
+            }
+            cx += g.advance as i16;
+        } else {
+            cx += 6;
+        }
+    }
+
+    cx = x;
+    for &b in bytes {
+        let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+        if idx < UI_FONT_CHAR_COUNT {
+            let g = glyphs[idx];
+            if g.w > 0 && g.h > 0 {
+                let gx = cx + g.ox as i16;
+                let gy = baseline - g.oy as i16;
+                verts.add(vi).write(SpriteVert {
+                    u: g.u as i16,
+                    v: g.v as i16,
+                    color: color_abgr,
+                    x: gx,
+                    y: gy,
+                    z: 0,
+                    _pad: 0,
+                });
+                verts.add(vi + 1).write(SpriteVert {
+                    u: (g.u + g.w as u16) as i16,
+                    v: (g.v + g.h as u16) as i16,
+                    color: color_abgr,
+                    x: gx + g.w as i16,
+                    y: gy + g.h as i16,
+                    z: 0,
+                    _pad: 0,
+                });
+                vi += 2;
+            }
+            cx += g.advance as i16;
+        } else {
+            cx += 6;
+        }
+    }
+
+    sys::sceGuDrawArray(
+        GuPrimitive::Sprites,
+        VertexType::TEXTURE_16BIT
+            | VertexType::COLOR_8888
+            | VertexType::VERTEX_16BIT
+            | VertexType::TRANSFORM_2D,
+        vi as i32,
+        ptr::null(),
+        verts as *const c_void,
+    );
+
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
+}
+
+pub unsafe fn draw_text_large(x: i16, y: i16, color_abgr: u32, text: &str) {
+    draw_text_styled(x, y, color_abgr, text, true);
+}
+
+pub unsafe fn draw_text_small(x: i16, y: i16, color_abgr: u32, text: &str) {
+    draw_text_styled(x, y, color_abgr, text, false);
+}
+
 pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
+    draw_text_styled(x, y, color_abgr, text, false);
+}
+
+pub unsafe fn draw_text_msx(x: i16, y: i16, color_abgr: u32, text: &str) {
     let len = text.len().min(60);
     if len == 0 {
         return;
@@ -85,7 +259,6 @@ pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
     if verts.is_null() {
         return;
     }
-
     sys::sceGuDisable(GuState::DepthTest);
     sys::sceGuDisable(GuState::CullFace);
     sys::sceGuDisable(GuState::Fog);
@@ -108,7 +281,6 @@ pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
     );
     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
     sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
-
     let mut cx = x;
     for (i, &ch) in text.as_bytes()[..len].iter().enumerate() {
         let u0 = ((ch as i16) % 16) * 8;
@@ -133,7 +305,6 @@ pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
         });
         cx += 8;
     }
-
     sys::sceGuDrawArray(
         GuPrimitive::Sprites,
         VertexType::TEXTURE_16BIT
@@ -144,7 +315,6 @@ pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
         ptr::null(),
         verts as *const c_void,
     );
-
     sys::sceGuDisable(GuState::Blend);
     sys::sceGuDisable(GuState::Texture2D);
     sys::sceGuEnable(GuState::DepthTest);

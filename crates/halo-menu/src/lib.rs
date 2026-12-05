@@ -1,25 +1,34 @@
-//! Phase 9 `halo-menu` crate (`#![no_std]`, zero `alloc`, compiled with `opt-level = "s"`).
+//! Phase 9 & 10A `halo-menu` crate (`#![no_std]`, zero `alloc`, compiled with `opt-level = "s"`).
 //!
-//! Covers Steps 9.1 & 9.4–9.9:
-//! - Main Menu, Extensible 10-Mission Select (auto-detects installed `packs/<code>/bsp0.hpak`),
-//!   Pause Menu (Start pauses in play, skips cutscenes during cutscenes), and Controls & Settings
-//!   screen (presets, aim assist Off/Original/PSP, sensitivity 1..10, invert Y, crouch hold/toggle,
-//!   interactive button remap with swap notification & Start/system-button protection).
+//! Covers Main Menu, Extensible 10-Mission Select (auto-detects installed `packs/<code>/bsp0.hpak`),
+//! Authentic Difficulty Select (`Easy / Normal / Heroic / Legendary` with Bungie shields),
+//! Pause Menu (Start pauses in play, skips cutscenes during cutscenes), Controls & Settings
+//! screen, and authentic Bungie UI navigation SFX hints (`Cursor / Forward / Back / Error`).
 
 #![no_std]
 
 use halo_sim::controls::{
     action_name, btn, Action, AimAssistMode, Binding, ControlPreset, ControlsConfig, RemapError,
 };
-use pack_format::campaign::{CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT};
+use pack_format::campaign::{Difficulty, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuScreen {
     None,
     MainMenu,
     MissionSelect,
+    DifficultySelect,
     PauseMenu,
     ControlsMenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSfx {
+    None,
+    Cursor,
+    Forward,
+    Back,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +36,7 @@ pub enum MenuAction {
     Stay,
     ResumeGame,
     SkipCutscene,
-    StartMission(u8),
+    StartMission(u8, Difficulty),
     SaveCheckpoint,
     LoadCheckpoint,
     SaveControls,
@@ -56,37 +65,65 @@ pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 2;
 pub struct MenuState {
     pub screen: MenuScreen,
     pub return_screen: MenuScreen,
+    pub difficulty_return_screen: MenuScreen,
     pub cursor: usize,
     /// Bitmask of missions (`1 << id`) whose cooked packs exist on `ms0:`.
     pub installed_missions_mask: u16,
     pub active_mission_id: u8,
+    pub pending_mission_id: u8,
+    pub selected_difficulty: Difficulty,
     pub has_checkpoint: bool,
     pub awaiting_remap: Option<Action>,
+    pub last_sfx: MenuSfx,
     pub status_buf: [u8; 48],
     pub status_len: usize,
     pub status_ticks: u16,
     prev_buttons: u32,
+    nav_hold_dir: u32,
+    nav_hold_ticks: u16,
 }
 
 impl MenuState {
-    pub const fn new(start_screen: MenuScreen, installed_missions_mask: u16, has_checkpoint: bool) -> Self {
+    pub const fn new(
+        start_screen: MenuScreen,
+        installed_missions_mask: u16,
+        has_checkpoint: bool,
+    ) -> Self {
         Self {
             screen: start_screen,
             return_screen: MenuScreen::MainMenu,
+            difficulty_return_screen: MenuScreen::MainMenu,
             cursor: 0,
             installed_missions_mask,
             active_mission_id: 0,
+            pending_mission_id: 0,
+            selected_difficulty: Difficulty::Normal,
             has_checkpoint,
             awaiting_remap: None,
+            last_sfx: MenuSfx::None,
             status_buf: [0; 48],
             status_len: 0,
             status_ticks: 0,
             prev_buttons: 0,
+            nav_hold_dir: 0,
+            nav_hold_ticks: 0,
         }
     }
 
     pub fn is_open(&self) -> bool {
         self.screen != MenuScreen::None
+    }
+
+    /// True when showing the Frontend Title Shell (Main Menu, Mission Select, Difficulty Select,
+    /// or Controls opened from Main Menu) where the 3D Halo Ringworld & title theme are active.
+    pub fn is_frontend(&self) -> bool {
+        match self.screen {
+            MenuScreen::MainMenu | MenuScreen::DifficultySelect => true,
+            MenuScreen::MissionSelect | MenuScreen::ControlsMenu => {
+                self.return_screen != MenuScreen::PauseMenu
+            }
+            MenuScreen::None | MenuScreen::PauseMenu => false,
+        }
     }
 
     pub fn status_str(&self) -> &str {
@@ -147,20 +184,66 @@ impl MenuState {
             MenuScreen::None => 0,
             MenuScreen::MainMenu => 5,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
+            MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => 6,
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
         }
     }
 
-    /// Step menu state machine for one 30 Hz tick using raw PSP pad buttons.
+    /// Step menu state machine for one 30 Hz tick using raw PSP pad buttons (neutral analog stick).
     pub fn update(
         &mut self,
         buttons: u32,
         controls: &mut ControlsConfig,
         in_cutscene: bool,
     ) -> MenuAction {
-        let pressed = buttons & !self.prev_buttons;
-        self.prev_buttons = buttons;
+        self.update_with_stick(buttons, 128, 128, controls, in_cutscene)
+    }
+
+    /// Step menu state machine for one 30 Hz tick using BOTH D-pad buttons AND PSP analog stick
+    /// (`lx`, `ly` in `0..=255`, center `128`) so Arrow keys, Analog Stick, and D-pad all work cleanly.
+    pub fn update_with_stick(
+        &mut self,
+        buttons: u32,
+        lx: u8,
+        ly: u8,
+        controls: &mut ControlsConfig,
+        in_cutscene: bool,
+    ) -> MenuAction {
+        // Combine D-pad with PSP analog stick (deadzone < 72 / > 184) when a menu is open
+        let mut eff_buttons = buttons;
+        if self.screen != MenuScreen::None && self.awaiting_remap.is_none() {
+            if ly < 72 {
+                eff_buttons |= btn::UP;
+            } else if ly > 184 {
+                eff_buttons |= btn::DOWN;
+            }
+            if lx < 72 {
+                eff_buttons |= btn::LEFT;
+            } else if lx > 184 {
+                eff_buttons |= btn::RIGHT;
+            }
+        }
+        let mut pressed = eff_buttons & !self.prev_buttons;
+        self.prev_buttons = eff_buttons;
+
+        // Smooth held-direction auto-repeat (initial 12 ticks = 0.4s, then every 4 ticks)
+        let nav_mask = eff_buttons & (btn::UP | btn::DOWN | btn::LEFT | btn::RIGHT);
+        if self.screen != MenuScreen::None && self.awaiting_remap.is_none() && nav_mask != 0 {
+            if nav_mask == self.nav_hold_dir {
+                self.nav_hold_ticks = self.nav_hold_ticks.saturating_add(1);
+                if self.nav_hold_ticks >= 12 && (self.nav_hold_ticks - 12) % 4 == 0 {
+                    pressed |= nav_mask;
+                }
+            } else {
+                self.nav_hold_dir = nav_mask;
+                self.nav_hold_ticks = 0;
+            }
+        } else {
+            self.nav_hold_dir = 0;
+            self.nav_hold_ticks = 0;
+        }
+        self.last_sfx = MenuSfx::None;
 
         if self.status_ticks > 0 {
             self.status_ticks -= 1;
@@ -174,6 +257,7 @@ impl MenuState {
                 }
                 self.screen = MenuScreen::PauseMenu;
                 self.cursor = 0;
+                self.last_sfx = MenuSfx::Forward;
                 return MenuAction::Stay;
             }
             return MenuAction::Stay;
@@ -182,7 +266,6 @@ impl MenuState {
         // Interactive remap capture mode (Step 9.4)
         if let Some(target_action) = self.awaiting_remap {
             if pressed != 0 {
-                // Pick the newly pressed button mask
                 let new_bind = Binding {
                     primary: pressed,
                     secondary: 0,
@@ -190,11 +273,26 @@ impl MenuState {
                 };
                 self.awaiting_remap = None;
                 match controls.table.remap(target_action, new_bind) {
-                    Ok(Some(swapped)) => self.set_swap_status(target_action, swapped),
-                    Ok(None) => self.set_status("BINDING UPDATED"),
-                    Err(RemapError::StartProtected) => self.set_status("START IS PROTECTED"),
-                    Err(RemapError::SystemButtonForbidden) => self.set_status("SYSTEM BUTTON FORBIDDEN"),
-                    Err(RemapError::RequiredActionCannotUnbind) => self.set_status("ACTION REQUIRED"),
+                    Ok(Some(swapped)) => {
+                        self.set_swap_status(target_action, swapped);
+                        self.last_sfx = MenuSfx::Forward;
+                    }
+                    Ok(None) => {
+                        self.set_status("BINDING UPDATED");
+                        self.last_sfx = MenuSfx::Forward;
+                    }
+                    Err(RemapError::StartProtected) => {
+                        self.set_status("START IS PROTECTED");
+                        self.last_sfx = MenuSfx::Error;
+                    }
+                    Err(RemapError::SystemButtonForbidden) => {
+                        self.set_status("SYSTEM BUTTON FORBIDDEN");
+                        self.last_sfx = MenuSfx::Error;
+                    }
+                    Err(RemapError::RequiredActionCannotUnbind) => {
+                        self.set_status("ACTION REQUIRED");
+                        self.last_sfx = MenuSfx::Error;
+                    }
                 }
             }
             return MenuAction::Stay;
@@ -203,8 +301,10 @@ impl MenuState {
         let rows = self.row_count().max(1);
         if (pressed & btn::UP) != 0 {
             self.cursor = if self.cursor == 0 { rows - 1 } else { self.cursor - 1 };
+            self.last_sfx = MenuSfx::Cursor;
         } else if (pressed & btn::DOWN) != 0 {
             self.cursor = (self.cursor + 1) % rows;
+            self.last_sfx = MenuSfx::Cursor;
         }
 
         let confirm = (pressed & (btn::CROSS | btn::START)) != 0;
@@ -217,28 +317,38 @@ impl MenuState {
                 if confirm {
                     match self.cursor {
                         0 => {
-                            self.screen = MenuScreen::None;
-                            return MenuAction::StartMission(0);
+                            self.pending_mission_id = 0;
+                            self.difficulty_return_screen = MenuScreen::MainMenu;
+                            self.screen = MenuScreen::DifficultySelect;
+                            self.cursor = self.selected_difficulty as usize;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         1 => {
                             self.return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::MissionSelect;
                             self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         2 => {
                             self.return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::ControlsMenu;
                             self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         3 => {
                             if self.has_checkpoint {
                                 self.screen = MenuScreen::None;
+                                self.last_sfx = MenuSfx::Forward;
                                 return MenuAction::LoadCheckpoint;
                             } else {
                                 self.set_status("NO CHECKPOINT SAVED");
+                                self.last_sfx = MenuSfx::Error;
                             }
                         }
-                        _ => return MenuAction::ExitGame,
+                        _ => {
+                            self.last_sfx = MenuSfx::Back;
+                            return MenuAction::ExitGame;
+                        }
                     }
                 }
             }
@@ -246,58 +356,90 @@ impl MenuState {
                 if back {
                     self.screen = self.return_screen;
                     self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     let cnt = self.installed_count();
                     if self.cursor < cnt {
                         if let Some(mid) = self.mission_id_at_row(self.cursor) {
-                            self.active_mission_id = mid;
-                            self.screen = MenuScreen::None;
-                            return MenuAction::StartMission(mid);
+                            self.pending_mission_id = mid;
+                            self.difficulty_return_screen = MenuScreen::MissionSelect;
+                            self.screen = MenuScreen::DifficultySelect;
+                            self.cursor = self.selected_difficulty as usize;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                     } else {
                         self.screen = self.return_screen;
                         self.cursor = 0;
+                        self.last_sfx = MenuSfx::Back;
+                    }
+                }
+            }
+            MenuScreen::DifficultySelect => {
+                if back {
+                    self.screen = self.difficulty_return_screen;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
+                } else if confirm {
+                    if self.cursor < 4 {
+                        let diff = Difficulty::from_u8(self.cursor as u8);
+                        self.selected_difficulty = diff;
+                        self.active_mission_id = self.pending_mission_id;
+                        self.screen = MenuScreen::None;
+                        self.last_sfx = MenuSfx::Forward;
+                        return MenuAction::StartMission(self.pending_mission_id, diff);
+                    } else {
+                        self.screen = self.difficulty_return_screen;
+                        self.cursor = 0;
+                        self.last_sfx = MenuSfx::Back;
                     }
                 }
             }
             MenuScreen::PauseMenu => {
                 if back || (pressed & btn::START) != 0 {
                     self.screen = MenuScreen::None;
+                    self.last_sfx = MenuSfx::Back;
                     return MenuAction::ResumeGame;
                 }
                 if confirm {
                     match self.cursor {
                         0 => {
                             self.screen = MenuScreen::None;
+                            self.last_sfx = MenuSfx::Forward;
                             return MenuAction::ResumeGame;
                         }
                         1 => {
                             self.has_checkpoint = true;
                             self.set_status("CHECKPOINT SAVED");
                             self.screen = MenuScreen::None;
+                            self.last_sfx = MenuSfx::Forward;
                             return MenuAction::SaveCheckpoint;
                         }
                         2 => {
                             if self.has_checkpoint {
                                 self.screen = MenuScreen::None;
+                                self.last_sfx = MenuSfx::Forward;
                                 return MenuAction::LoadCheckpoint;
                             } else {
                                 self.set_status("NO CHECKPOINT SAVED");
+                                self.last_sfx = MenuSfx::Error;
                             }
                         }
                         3 => {
                             self.return_screen = MenuScreen::PauseMenu;
                             self.screen = MenuScreen::ControlsMenu;
                             self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         4 => {
                             self.return_screen = MenuScreen::PauseMenu;
                             self.screen = MenuScreen::MissionSelect;
                             self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         _ => {
                             self.screen = MenuScreen::MainMenu;
                             self.cursor = 0;
+                            self.last_sfx = MenuSfx::Back;
                         }
                     }
                 }
@@ -306,11 +448,11 @@ impl MenuState {
                 if back {
                     self.screen = self.return_screen;
                     self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
                     return MenuAction::SaveControls;
                 }
                 match self.cursor {
                     0 => {
-                        // Preset cycle (Step 9.6)
                         if left || right || confirm {
                             let next = match (controls.preset, left) {
                                 (ControlPreset::StickAims, false) => ControlPreset::StickMoves,
@@ -322,56 +464,58 @@ impl MenuState {
                             };
                             controls.apply_preset(next);
                             self.set_status("PRESET UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
                         }
                     }
                     1 => {
-                        // Aim Assist (Step 9.5: Off / Original / PSP)
                         if left || right || confirm {
                             let cur = controls.aim_assist as u8;
                             let next = if left { (cur + 2) % 3 } else { (cur + 1) % 3 };
                             controls.aim_assist = AimAssistMode::from_u8(next);
+                            self.last_sfx = MenuSfx::Cursor;
                         }
                     }
                     2 => {
-                        // Look Sensitivity 1..=10 (Step 9.7)
                         if left && controls.sensitivity > 1 {
                             controls.sensitivity -= 1;
+                            self.last_sfx = MenuSfx::Cursor;
                         } else if (right || confirm) && controls.sensitivity < 10 {
                             controls.sensitivity += 1;
+                            self.last_sfx = MenuSfx::Cursor;
                         }
                     }
                     3 => {
-                        // Invert Look Y (Step 9.8)
                         if left || right || confirm {
                             controls.invert_y = !controls.invert_y;
+                            self.last_sfx = MenuSfx::Cursor;
                         }
                     }
                     4 => {
-                        // Crouch Hold / Toggle (Step 9.4)
                         if left || right || confirm {
                             controls.table.crouch_toggle = !controls.table.crouch_toggle;
+                            self.last_sfx = MenuSfx::Cursor;
                         }
                     }
                     5..=14 => {
-                        // 10 Remappable Actions (Step 9.4)
                         if confirm {
                             self.awaiting_remap = Some(REMAPPABLE_ACTIONS[self.cursor - 5]);
                             self.set_status("PRESS NEW BUTTON...");
+                            self.last_sfx = MenuSfx::Forward;
                         }
                     }
                     15 => {
-                        // Reset to chosen preset
                         if confirm {
                             controls.apply_preset(controls.preset);
                             self.set_status("RESET TO PRESET");
+                            self.last_sfx = MenuSfx::Forward;
                         }
                     }
                     _ => {
-                        // Save & Back
                         if confirm {
                             self.screen = self.return_screen;
                             self.cursor = 0;
                             self.set_status("CONTROLS SAVED");
+                            self.last_sfx = MenuSfx::Forward;
                             return MenuAction::SaveControls;
                         }
                     }
@@ -394,18 +538,25 @@ mod phase9_menu_tests {
     }
 
     #[test]
-    fn step_9_1_all_screens_navigate_and_start_pauses_or_skips_cutscene() {
+    fn step_9_1_and_10a_all_screens_difficulty_select_and_start_pauses_or_skips() {
         let mut cfg = ControlsConfig::default_config();
         let mut m = MenuState::new(MenuScreen::MainMenu, 0b11, false); // a10 & a30 installed
+        assert!(m.is_frontend());
 
-        // Open Mission Select -> pick Halo (a30)
+        // Open Mission Select -> pick Halo (a30) -> Difficulty Select -> pick Heroic!
         tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.screen, MenuScreen::MainMenu);
         tap(&mut m, &mut cfg, btn::CROSS, false);
         assert_eq!(m.screen, MenuScreen::MissionSelect);
         tap(&mut m, &mut cfg, btn::DOWN, false);
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.screen, MenuScreen::DifficultySelect);
+        assert_eq!(m.cursor, Difficulty::Normal as usize);
+        tap(&mut m, &mut cfg, btn::DOWN, false); // Heroic
         let act = tap(&mut m, &mut cfg, btn::CROSS, false);
-        assert_eq!(act, MenuAction::StartMission(1));
+        assert_eq!(act, MenuAction::StartMission(1, Difficulty::Heroic));
         assert_eq!(m.screen, MenuScreen::None);
+        assert!(!m.is_frontend());
 
         // Start skips cutscene when in cutscene
         assert_eq!(tap(&mut m, &mut cfg, btn::START, true), MenuAction::SkipCutscene);
@@ -414,6 +565,7 @@ mod phase9_menu_tests {
         // Start opens PauseMenu in normal gameplay
         assert_eq!(tap(&mut m, &mut cfg, btn::START, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::PauseMenu);
+        assert!(!m.is_frontend());
 
         // Open ControlsMenu from PauseMenu and go back -> saves controls!
         tap(&mut m, &mut cfg, btn::DOWN, false);
@@ -430,40 +582,33 @@ mod phase9_menu_tests {
         let mut cfg = ControlsConfig::default_config();
         let mut m = MenuState::new(MenuScreen::ControlsMenu, 0b11, false);
 
-        // Row 0: Preset -> StickMoves
         tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(cfg.preset, ControlPreset::StickMoves);
         tap(&mut m, &mut cfg, btn::LEFT, false);
         assert_eq!(cfg.preset, ControlPreset::StickAims);
 
-        // Row 1: Aim Assist -> Off
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(cfg.aim_assist, AimAssistMode::Off);
 
-        // Row 2: Sensitivity -> 6
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(cfg.sensitivity, 6);
 
-        // Row 3: Invert Y -> true
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::CROSS, false);
         assert!(cfg.invert_y);
 
-        // Row 4: Crouch Toggle -> true
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::CROSS, false);
         assert!(cfg.table.crouch_toggle);
 
-        // Row 8: Jump (cursor 5+3=8) -> try binding START (must fail!)
         for _ in 0..4 { tap(&mut m, &mut cfg, btn::DOWN, false); }
         tap(&mut m, &mut cfg, btn::CROSS, false);
         assert_eq!(m.awaiting_remap, Some(Action::Jump));
         tap(&mut m, &mut cfg, btn::START, false);
         assert_eq!(m.status_str(), "START IS PROTECTED");
 
-        // Now bind Jump to CIRCLE (valid swap or bind!)
         tap(&mut m, &mut cfg, btn::CROSS, false);
         tap(&mut m, &mut cfg, btn::CIRCLE, false);
         assert_eq!(cfg.table.bindings[Action::Jump as usize].primary, btn::CIRCLE);

@@ -73,11 +73,22 @@ static MIX_BUFFERS_DONE: AtomicU32 = AtomicU32::new(0);
 static FINISHED_MASK_ATOM: AtomicU32 = AtomicU32::new(0);
 static VBLANK_SEMA_RAW: AtomicU32 = AtomicU32::new(0);
 static VBLANK_START_US: AtomicU32 = AtomicU32::new(0);
+#[repr(align(16))]
+struct UiBankBuf([u8; 24 * 1024]);
+static mut UI_BANK_BUF: UiBankBuf = UiBankBuf([0; 24 * 1024]);
+static mut UI_BANK_LEN: usize = 0;
+static mut UI_ENTRIES: [PackSoundEntry; 4] = [PackSoundEntry {
+    sound_id: 0, class: 3, channels: 1, sample_rate: 22050, flags: 0,
+    min_dist: 0.0, max_dist: 0.0, data_offset: 0, data_bytes: 0, duration_ms: 0,
+}; 4];
+static mut UI_PRESENT: [bool; 4] = [false; 4];
+static UI_THEME_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct VoiceCmd {
     slot: u8,
     stop: bool,
+    use_ui_bank: bool,
     is_stream: bool,
     is_looping: bool,
     channels: u8,
@@ -93,6 +104,7 @@ impl VoiceCmd {
     const EMPTY: Self = Self {
         slot: 0,
         stop: false,
+        use_ui_bank: false,
         is_stream: false,
         is_looping: false,
         channels: 1,
@@ -108,6 +120,7 @@ impl VoiceCmd {
 #[derive(Clone, Copy)]
 struct MixerVoice {
     active: bool,
+    use_ui_bank: bool,
     is_stream: bool,
     is_looping: bool,
     channels: u8,
@@ -127,6 +140,7 @@ struct MixerVoice {
 impl MixerVoice {
     const EMPTY: Self = Self {
         active: false,
+        use_ui_bank: false,
         is_stream: false,
         is_looping: false,
         channels: 1,
@@ -590,6 +604,7 @@ pub fn submit_tick_events(
                 push_cmd_locked(VoiceCmd {
                     slot: vi as u8,
                     stop: false,
+                    use_ui_bank: false,
                     is_stream: false,
                     is_looping,
                     channels: entry.channels,
@@ -633,6 +648,7 @@ pub fn submit_tick_events(
                             push_cmd_locked(VoiceCmd {
                                 slot: i as u8,
                                 stop: false,
+                                use_ui_bank: false,
                                 is_stream: false,
                                 is_looping: true,
                                 channels: entry.channels,
@@ -654,6 +670,130 @@ pub fn submit_tick_events(
 
 /// Signal the audio mixer that the main thread has submitted its GE display list and is
 /// entering the VBlank idle window (prevents mixer/main-thread CPU overlap on single-core PSP).
+/// Load `packs/ui/sounds.hbnk` (~11 KB) into a static buffer once at boot for authentic Bungie UI SFX.
+pub fn init_ui_audio() -> bool {
+    unsafe {
+        if UI_BANK_LEN > 0 {
+            return true;
+        }
+        let fd = sys::sceIoOpen(
+            b"ms0:/PSP/GAME/HALO/packs/ui/sounds.hbnk\0".as_ptr(),
+            IoOpenFlags::RD_ONLY,
+            0o777,
+        );
+        if fd.0 < 0 {
+            return false;
+        }
+        let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
+        sys::sceIoLseek(fd, 0, IoWhence::Set);
+        if fsize <= 0 || (fsize as usize) > 24 * 1024 {
+            sys::sceIoClose(fd);
+            return false;
+        }
+        let sz = fsize as usize;
+        let dst = (&raw mut UI_BANK_BUF.0) as *mut u8;
+        let n = sys::sceIoRead(fd, dst as *mut c_void, sz as u32);
+        sys::sceIoClose(fd);
+        if n as usize != sz {
+            return false;
+        }
+        let slice = core::slice::from_raw_parts(dst as *const u8, sz);
+        let Some((_hdr, entries)) = parse_sound_bank(slice) else {
+            return false;
+        };
+        for e in entries {
+            let sid = e.sound_id as usize;
+            if sid < 4 && (e.flags & SOUND_FLAG_STREAM) == 0 {
+                UI_ENTRIES[sid] = *e;
+                UI_PRESENT[sid] = true;
+            }
+        }
+        UI_BANK_LEN = sz;
+        true
+    }
+}
+
+/// Play one of the 4 Bungie `ui.map` UI SFX (`0=cursor, 1=forward, 2=back, 3=flag_failure`).
+pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
+    let idx = sfx_id as usize;
+    if idx >= 4 {
+        return;
+    }
+    unsafe {
+        if UI_BANK_LEN == 0 || !UI_PRESENT[idx] {
+            return;
+        }
+        let entry = UI_ENTRIES[idx];
+        let off = entry.data_offset as usize;
+        let end = off.saturating_add(entry.data_bytes as usize).min(UI_BANK_LEN);
+        if end <= off {
+            return;
+        }
+        spin_lock();
+        let a = &mut *AUDIO.get();
+        if let Some(vi) = a.allocator.allocate(SoundId::ShieldHit, SoundClass::UiShield, false, 0.85, 0.0, tick) {
+            let (lq, rq) = gain_pan_to_q15(0.85, 0.0);
+            push_cmd_locked(VoiceCmd {
+                slot: vi as u8,
+                stop: false,
+                use_ui_bank: true,
+                is_stream: false,
+                is_looping: false,
+                channels: entry.channels,
+                stream_slot: 0,
+                sound_id: entry.sound_id,
+                data_off: off,
+                data_end: end,
+                left_q15: lq,
+                right_q15: rq,
+            });
+        }
+        spin_unlock();
+    }
+}
+
+/// Start or stop the iconic `ui.map` Gregorian Chant -> Halo Theme (`packs/ui/music.hstr`) on stream slot 0.
+pub fn set_title_music_active(active: bool, tick: u32) {
+    let prev = UI_THEME_ACTIVE.swap(active, Ordering::AcqRel);
+    if prev == active {
+        return;
+    }
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        // Stop any existing music voice on stream slot 0
+        for oi in 0..MAX_VOICES {
+            if a.allocator.slots[oi].active
+                && a.allocator.slots[oi].is_stream
+                && matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
+            {
+                a.allocator.release(oi);
+                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
+            }
+        }
+        if active {
+            if let Some(vi) = a.allocator.allocate(SoundId::MusicLoop, SoundClass::Music, true, 0.82, 0.0, tick) {
+                let (lq, rq) = gain_pan_to_q15(0.82, 0.0);
+                let path = b"ms0:/PSP/GAME/HALO/packs/ui/music.hstr\0";
+                let st = &mut a.streams[0];
+                st.pending_path[..path.len()].copy_from_slice(path);
+                st.pending_path_len = path.len();
+                st.pending_voice_idx = vi as u8;
+                st.pending_gain_l = lq;
+                st.pending_gain_r = rq;
+                st.sound_id = SoundId::MusicLoop as u16;
+                st.looping = true;
+                st.channels = 2;
+                st.pending_open = true;
+            }
+        } else {
+            a.streams[0].active = false;
+            a.streams[0].pending_open = false;
+        }
+    }
+    spin_unlock();
+}
+
 pub fn signal_vblank_window() {
     let now = unsafe { sys::sceKernelGetSystemTimeLow() };
     VBLANK_START_US.store(now, Ordering::Release);
@@ -752,6 +892,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                 push_cmd_locked(VoiceCmd {
                                     slot: open_vi as u8,
                                     stop: false,
+                                    use_ui_bank: false,
                                     is_stream: true,
                                     is_looping: looping,
                                     channels: ch,
@@ -947,6 +1088,7 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
             } else {
                 voices[vi] = MixerVoice {
                     active: true,
+                    use_ui_bank: c.use_ui_bank,
                     is_stream: c.is_stream,
                     is_looping: c.is_looping,
                     channels: c.channels,
@@ -971,7 +1113,8 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
         // 3. Decode & mix all active voices (LOCK-FREE, ZERO bounds checks!)
         let mut active_cnt = 0u32;
         let mut finished_mask = 0u32;
-        if !bank_ptr.is_null() {
+        let ui_bank_ptr = unsafe { if UI_BANK_LEN > 0 { (&raw const UI_BANK_BUF.0) as *const u8 } else { core::ptr::null() } };
+        if !bank_ptr.is_null() || !ui_bank_ptr.is_null() {
             unsafe {
                 let acc_ptr = mix_acc.as_mut_ptr();
                 for vi in 0..MAX_VOICES {
@@ -980,6 +1123,8 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                         continue;
                     }
                     active_cnt += 1;
+                    let src_bank = if v.use_ui_bank { ui_bank_ptr } else { bank_ptr };
+                    if !v.is_stream && src_bank.is_null() { v.active = false; continue; }
                     let lq = v.left_q15;
                     let rq = v.right_q15;
                     let is_stereo = v.channels == 2;
@@ -996,14 +1141,14 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                     break;
                                 }
                             }
-                            let blk = &*(bank_ptr.add(v.cursor_byte) as *const [u8; XBOX_ADPCM_MONO_BLOCK_BYTES]);
+                            let blk = &*(src_bank.add(v.cursor_byte) as *const [u8; XBOX_ADPCM_MONO_BLOCK_BYTES]);
                             v.cursor_byte += XBOX_ADPCM_MONO_BLOCK_BYTES;
                             decode_mix_mono_block_q15(blk, &mut mix_acc[i * 2..], lq, rq);
                             i += XBOX_ADPCM_BLOCK_SAMPLES;
                             continue;
                         }
                         if v.pcm_pos >= v.pcm_len {
-                            if !refill_voice_block(v, bank_ptr) {
+                            if !refill_voice_block(v, src_bank) {
                                 if !v.active {
                                     finished_mask |= 1u32 << vi;
                                 }

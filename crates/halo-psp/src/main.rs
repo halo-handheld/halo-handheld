@@ -13,6 +13,7 @@ mod models;
 mod audio;
 mod font;
 mod menu_ui;
+mod ui_assets;
 mod stream;
 #[cfg(feature = "profiler")]
 mod overlay;
@@ -20,7 +21,7 @@ mod overlay;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
-use halo_menu::{MenuAction, MenuScreen, MenuState};
+use halo_menu::{MenuAction, MenuScreen, MenuSfx, MenuState};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample, Psp3000MemoryReport};
 use halo_sim::checkpoint::{load_checkpoint, save_checkpoint, CHECKPOINT_MAX_BYTES};
 use halo_sim::controls::{ControlsConfig, CONTROLS_BIN_SIZE};
@@ -768,6 +769,8 @@ unsafe fn psp_main_inner() {
         }
         core::str::from_utf8(&audio_dir_buf[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10")
     };
+    let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
+    let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
 
@@ -876,7 +879,7 @@ unsafe fn psp_main_inner() {
 
 
         // Phase 9: Update halo-menu (Main Menu, Mission Select, Pause, Controls & Settings)
-        let menu_act = menu.update(pad_tick.buttons, &mut controls_cfg, world.script_vm.cutscene.active);
+        let menu_act = menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, world.script_vm.cutscene.active);
         let mut pending_mission_load: Option<(u8, u16, bool)> = None;
         match menu_act {
             MenuAction::ExitGame => {
@@ -911,11 +914,20 @@ unsafe fn psp_main_inner() {
                     }
                 }
             }
-            MenuAction::StartMission(mid) => {
+            MenuAction::StartMission(mid, diff) => {
+                world.difficulty = diff;
                 pending_mission_load = Some((mid, 0, false));
             }
             _ => {}
         }
+        match menu.last_sfx {
+            MenuSfx::Cursor => audio::play_ui_sfx(0, frame_idx),
+            MenuSfx::Forward => audio::play_ui_sfx(1, frame_idx),
+            MenuSfx::Back => audio::play_ui_sfx(2, frame_idx),
+            MenuSfx::Error => audio::play_ui_sfx(3, frame_idx),
+            MenuSfx::None => {}
+        }
+        audio::set_title_music_active(menu.is_frontend(), frame_idx);
 
         // Phase 5 & 9: Timed HaloScript VM, trigger volumes, cutscene skip, and BSP prefetch/switch
         let t_script_start = sys::sceKernelGetSystemTimeLow();
@@ -1114,6 +1126,7 @@ unsafe fn psp_main_inner() {
                     apply_controls_to_world(world, &controls_cfg);
                 } else {
                     *world = World::new(sp, sf);
+                    world.difficulty = menu.selected_difficulty;
                     world.script_vm.mission_id = active_mission_id;
                     world.script_vm.current_bsp = target_bsp;
                     apply_controls_to_world(world, &controls_cfg);
@@ -1148,7 +1161,8 @@ unsafe fn psp_main_inner() {
         } else {
             base_view_cfg
         };
-        let sky_abgr = view_cfg.sky_color_abgr;
+        let frontend_3d = menu.is_frontend() && ui_assets::is_loaded();
+        let sky_abgr = if frontend_3d { 0xFF12_0602 } else { view_cfg.sky_color_abgr };
         sys::sceGuClearColor(sky_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
@@ -1198,7 +1212,11 @@ unsafe fn psp_main_inner() {
         let mut texture_changes: u32 = 0;
         let mut drawn_enemies_frame: u32 = 0;
 
-        if !active_pack.is_empty() {
+        if frontend_3d {
+            let (rt, rtx) = ui_assets::render_ui_ringworld(frame_idx, menu.screen);
+            triangles_drawn += rt;
+            texture_changes += rtx;
+        } else if !active_pack.is_empty() {
             // NOTE: rust-psp's `sceGumLookAt` has an upstream bug where `gum_look_at` shadows
             // its `&mut` output parameter and leaves the View matrix as Identity!
             // Build the exact right-handed look-at ScePspFMatrix4 directly and load via `sceGumLoadMatrix`.

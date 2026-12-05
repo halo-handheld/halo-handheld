@@ -166,12 +166,12 @@ impl HaloMap {
             let pbase = pva.wrapping_sub(self.magic_delta) as usize;
             for pi in 0..pc {
                 let po = pbase + pi * 104;
-                let sh_idx = r_i16(&self.data, po + 2).unwrap_or(0).max(0) as usize;
+                let sh_idx = r_i16(&self.data, po + 4).unwrap_or(0).max(0) as usize;
                 let idx_cnt = r_u32(&self.data, po + 0x48).unwrap_or(0) as usize;
                 let idx_va = r_u32(&self.data, po + 0x4C).unwrap_or(0);
                 let vcnt = r_u32(&self.data, po + 0x58).unwrap_or(0) as usize;
                 let vdesc_va = r_u32(&self.data, po + 0x64).unwrap_or(0);
-                if idx_cnt < 3 || vcnt == 0 || idx_va < self.magic_delta || vdesc_va < self.magic_delta {
+                if idx_cnt == 0 || vcnt == 0 || idx_va < self.magic_delta || vdesc_va < self.magic_delta {
                     continue;
                 }
                 let vbuf_va = r_u32(&self.data, vdesc_va.wrapping_sub(self.magic_delta) as usize + 4).unwrap_or(0);
@@ -206,8 +206,9 @@ impl HaloMap {
                 }
 
                 // Unpack triangle strip (skipping 0xFFFF restarts & degenerate triangles, preserving winding)
-                let mut inds = Vec::with_capacity(idx_cnt);
-                for k in 0..idx_cnt {
+                let strip_len = idx_cnt + 2;
+                let mut inds = Vec::with_capacity(strip_len);
+                for k in 0..strip_len {
                     inds.push(r_u16(&self.data, ioff + k * 2).unwrap_or(0xFFFF));
                 }
                 for k in 0..inds.len().saturating_sub(2) {

@@ -318,6 +318,7 @@ impl Decal {
 
 pub struct World {
     pub tick_count: u32,
+    pub difficulty: pack_format::campaign::Difficulty,
     pub sleeping_enabled: bool,
     pub psp_aim_assist_override: bool,
     pub aim_assist_mode: controls::AimAssistMode,
@@ -350,6 +351,7 @@ impl World {
     pub fn new(spawn_pos: [f32; 3], spawn_facing: f32) -> Self {
         let mut w = Self {
             tick_count: 0,
+            difficulty: pack_format::campaign::Difficulty::Normal,
             sleeping_enabled: true,
             psp_aim_assist_override: true,
             aim_assist_mode: controls::AimAssistMode::Psp,
@@ -1167,7 +1169,10 @@ impl World {
                     }
 
                     if let Some((bi, ht)) = hit_b {
-                        let dmg = if p.kind == ProjectileKind::PlasmaBolt { 8.5 } else { 6.5 };
+                        let mut dmg = if p.kind == ProjectileKind::PlasmaBolt { 8.5 } else { 6.5 };
+                        if owner_team == TEAM_COVENANT && bi == self.player_index {
+                            dmg *= self.difficulty.enemy_damage_scale();
+                        }
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
                         self.bipeds[bi].apply_damage(dmg);

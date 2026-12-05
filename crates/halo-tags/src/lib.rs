@@ -3,6 +3,7 @@ pub mod ai;
 pub mod anim;
 pub mod audio;
 pub mod bitmap;
+pub mod font;
 pub mod model;
 pub mod script;
 pub mod sha256;
@@ -317,6 +318,122 @@ impl HaloMap {
                 (ShaderSurfaceKind::Opaque, tid)
             }
         }
+    }
+
+    pub fn decode_bitmap_sub(&self, bitm_tag_id: u32, sub_index: usize) -> Option<DecodedBitmap> {
+        let bm_tag = self.tags.iter().find(|t| t.id == bitm_tag_id)?;
+        let bitm_off = bm_tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let bd_cnt = read_u32(&self.data, bitm_off + 0x60).ok()? as usize;
+        let bd_va = read_u32(&self.data, bitm_off + 0x64).ok()?;
+        if sub_index >= bd_cnt || bd_va == 0 {
+            return None;
+        }
+        let e = bd_va.wrapping_sub(self.magic_delta) as usize + sub_index * 48;
+        let w = read_u16(&self.data, e + 4).ok()? as u32;
+        let h = read_u16(&self.data, e + 6).ok()? as u32;
+        let fmt = read_u16(&self.data, e + 12).ok()?;
+        let flags = read_u16(&self.data, e + 14).ok()?;
+        let poff = read_u32(&self.data, e + 24).ok()? as usize;
+        let psize = read_u32(&self.data, e + 28).ok()? as usize;
+        let swizzled = (flags & 0x08) != 0;
+        let raw = self.data.get(poff..poff.saturating_add(psize))?;
+        decode_xbox_bitmap(raw, w, h, fmt, swizzled)
+    }
+
+    pub fn decode_bitmap_by_path(&self, exact_path: &str, sub_index: usize) -> Option<DecodedBitmap> {
+        let tag = self
+            .tags
+            .iter()
+            .find(|t| t.class == *b"mtib" && t.path.eq_ignore_ascii_case(exact_path))?;
+        self.decode_bitmap_sub(tag.id, sub_index)
+    }
+
+    /// Extract placed scenery entries `(palette_tag_path, pos, ypr)` from `scnr`.
+    pub fn extract_scenery_placements(&self) -> Vec<(String, [f32; 3], [f32; 3])> {
+        let Some(scnr) = self.tags.iter().find(|t| t.id == self.scenario_tag_id) else {
+            return Vec::new();
+        };
+        let scnr_off = scnr.data_va.wrapping_sub(self.magic_delta) as usize;
+        let sc_cnt = read_u32(&self.data, scnr_off + 0x210).unwrap_or(0) as usize;
+        let sc_va = read_u32(&self.data, scnr_off + 0x214).unwrap_or(0);
+        let sp_cnt = read_u32(&self.data, scnr_off + 0x21C).unwrap_or(0) as usize;
+        let sp_va = read_u32(&self.data, scnr_off + 0x220).unwrap_or(0);
+        if sc_cnt == 0 || sc_va < self.magic_delta || sp_cnt == 0 || sp_va < self.magic_delta {
+            return Vec::new();
+        }
+        let sp_off = (sp_va - self.magic_delta) as usize;
+        let mut pal = Vec::with_capacity(sp_cnt);
+        for i in 0..sp_cnt {
+            let tid = read_u32(&self.data, sp_off + i * 48 + 12).unwrap_or(0);
+            let name = self
+                .tags
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.path.clone())
+                .unwrap_or_default();
+            pal.push(name);
+        }
+        let sc_off = (sc_va - self.magic_delta) as usize;
+        let mut out = Vec::with_capacity(sc_cnt);
+        for i in 0..sc_cnt {
+            let eo = sc_off + i * 72;
+            if eo + 32 > self.data.len() {
+                break;
+            }
+            let typ = read_u16(&self.data, eo).unwrap_or(0xFFFF) as i16;
+            if typ < 0 || (typ as usize) >= pal.len() {
+                continue;
+            }
+            let pos = [
+                read_f32(&self.data, eo + 8).unwrap_or(0.0),
+                read_f32(&self.data, eo + 12).unwrap_or(0.0),
+                read_f32(&self.data, eo + 16).unwrap_or(0.0),
+            ];
+            let ypr = [
+                read_f32(&self.data, eo + 20).unwrap_or(0.0),
+                read_f32(&self.data, eo + 24).unwrap_or(0.0),
+                read_f32(&self.data, eo + 28).unwrap_or(0.0),
+            ];
+            out.push((pal[typ as usize].clone(), pos, ypr));
+        }
+        out
+    }
+
+    /// Extract `scnr.cutscene_camera_points` `(name, pos, ypr, fov)` (`+0x4F0`, 104 bytes each).
+    pub fn extract_cutscene_cameras(&self) -> Vec<(String, [f32; 3], [f32; 3], f32)> {
+        let Some(scnr) = self.tags.iter().find(|t| t.id == self.scenario_tag_id) else {
+            return Vec::new();
+        };
+        let scnr_off = scnr.data_va.wrapping_sub(self.magic_delta) as usize;
+        let cnt = read_u32(&self.data, scnr_off + 0x4F0).unwrap_or(0) as usize;
+        let va = read_u32(&self.data, scnr_off + 0x4F4).unwrap_or(0);
+        if cnt == 0 || va < self.magic_delta {
+            return Vec::new();
+        }
+        let base = (va - self.magic_delta) as usize;
+        let mut out = Vec::with_capacity(cnt);
+        for i in 0..cnt {
+            let eo = base + i * 104;
+            if eo + 68 > self.data.len() {
+                break;
+            }
+            let nb = &self.data[eo + 4..eo + 36];
+            let end = nb.iter().position(|&b| b == 0).unwrap_or(32);
+            let name = String::from_utf8_lossy(&nb[..end]).to_string();
+            let pos = [
+                read_f32(&self.data, eo + 40).unwrap_or(0.0),
+                read_f32(&self.data, eo + 44).unwrap_or(0.0),
+                read_f32(&self.data, eo + 48).unwrap_or(0.0),
+            ];
+            let ypr = [
+                read_f32(&self.data, eo + 52).unwrap_or(0.0),
+                read_f32(&self.data, eo + 56).unwrap_or(0.0),
+                read_f32(&self.data, eo + 60).unwrap_or(0.0),
+            ];
+            let fov = read_f32(&self.data, eo + 64).unwrap_or(1.222);
+            out.push((name, pos, ypr, fov));
+        }
+        out
     }
 
     pub fn decode_first_bitmap(&self, bitm_tag_id: u32) -> Option<DecodedBitmap> {

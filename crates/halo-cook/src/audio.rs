@@ -1,13 +1,14 @@
 //! Phase 7 Audio Cooker: Xbox `snd!` -> `sounds.hbnk` + `*.hstr` streams (Steps 7.1, 7.8, 7.9, 7.11).
 
 use bytemuck::bytes_of;
-use halo_tags::audio::{extract_sound_by_name, has_dialogue_subtitles, ExtractedSound};
+use halo_tags::audio::{extract_sound_by_name, extract_sound_chain_by_perm_name, has_dialogue_subtitles, ExtractedSound};
 use halo_tags::HaloMap;
 use pack_format::adpcm::{
     decode_mono_block, decode_stereo_block, encode_mono_block, encode_stereo_block,
     XBOX_ADPCM_BLOCK_SAMPLES, XBOX_ADPCM_MONO_BLOCK_BYTES, XBOX_ADPCM_STEREO_BLOCK_BYTES,
 };
 use pack_format::{
+    SoundClass,
     PackSoundEntry, SoundBankHeader, SoundId, StreamHeader, AUDIO_BUDGET_KB,
     DEFAULT_STREAM_LENGTH_LIMIT_MS, SOUND_BANK_MAGIC, SOUND_BANK_VERSION, SOUND_FLAG_LOOPING,
     SOUND_FLAG_STREAM, STREAM_MAGIC, STREAM_TOTAL_BUF_KB, STREAM_VERSION,
@@ -391,5 +392,156 @@ pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
         bank_bytes,
         streams,
         stats,
+    })
+}
+
+/// Cook `packs/ui/sounds.hbnk` (4 Bungie UI SFX) + `packs/ui/music.hstr`
+/// (chained Gregorian Chant `monks1b_title` + iconic Halo Theme `halo_orig_title`) from `ui.map`.
+pub fn cook_ui_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
+    let mut entries: Vec<PackSoundEntry> = Vec::new();
+    let mut resident_payload: Vec<u8> = Vec::new();
+    let mut streams: Vec<CookedStreamFile> = Vec::new();
+    let mut music_snr_db = 99.0f32;
+
+    let ui_sfx: [(u16, &str); 4] = [
+        (0, "sound\\sfx\\ui\\cursor"),
+        (1, "sound\\sfx\\ui\\forward"),
+        (2, "sound\\sfx\\ui\\back"),
+        (3, "sound\\sfx\\ui\\flag_failure"),
+    ];
+    for (sid, query) in ui_sfx {
+        let Some(snd) = extract_sound_by_name(map, query, false) else {
+            continue;
+        };
+        let want_st = snd.channels == 2;
+        let (adpcm, channels, _snr) = normalize_sound(&snd, want_st);
+        let blk_sz = if channels == 2 { 72 } else { 36 };
+        let blocks = adpcm.len() / blk_sz;
+        let duration_ms = ((blocks * XBOX_ADPCM_BLOCK_SAMPLES) as u64 * 1000 / 22_050) as u32;
+        while resident_payload.len() % 4 != 0 {
+            resident_payload.push(0);
+        }
+        let rel_off = resident_payload.len() as u32;
+        resident_payload.extend_from_slice(&adpcm);
+        entries.push(PackSoundEntry {
+            sound_id: sid,
+            class: SoundClass::UiShield as u8,
+            channels,
+            sample_rate: 22_050,
+            flags: 0,
+            min_dist: 0.0,
+            max_dist: 0.0,
+            data_offset: rel_off,
+            data_bytes: adpcm.len() as u32,
+            duration_ms,
+        });
+    }
+
+    let mut combined_44k = Vec::new();
+    let mut sr_44k = 44_100u32;
+    let mut ch_in = 2u8;
+    if let Some(intro) = extract_sound_by_name(map, "sound\\music\\title1\\in", true) {
+        sr_44k = intro.sample_rate;
+        ch_in = intro.channels;
+        combined_44k.extend_from_slice(&intro.adpcm_data);
+    }
+    if let Some(main_loop) = extract_sound_chain_by_perm_name(map, "sound\\music\\title1\\loops", "halo_orig_title") {
+        combined_44k.extend_from_slice(&main_loop.adpcm_data);
+    }
+    if !combined_44k.is_empty() {
+        let fake = ExtractedSound {
+            tag_name: "sound\\music\\title1".to_string(),
+            halo_class: 0,
+            sample_rate: sr_44k,
+            channels: ch_in,
+            compression: 1,
+            min_dist: 0.0,
+            max_dist: 0.0,
+            adpcm_data: combined_44k,
+            permutation_count: 1,
+        };
+        let (adpcm, channels, snr) = normalize_sound(&fake, true);
+        music_snr_db = snr;
+        let blk_sz = if channels == 2 { 72 } else { 36 };
+        let blocks = adpcm.len() / blk_sz;
+        let duration_ms = ((blocks * XBOX_ADPCM_BLOCK_SAMPLES) as u64 * 1000 / 22_050) as u32;
+        let sh = StreamHeader {
+            magic: STREAM_MAGIC,
+            version: STREAM_VERSION,
+            sound_id: SoundId::MusicLoop as u16,
+            channels,
+            is_looping: 1,
+            sample_rate: 22_050,
+            data_bytes: adpcm.len() as u32,
+            duration_ms,
+        };
+        let mut sbuf = Vec::with_capacity(core::mem::size_of::<StreamHeader>() + adpcm.len());
+        sbuf.extend_from_slice(bytes_of(&sh));
+        sbuf.extend_from_slice(&adpcm);
+        streams.push(CookedStreamFile {
+            filename: "music.hstr".to_string(),
+            sound_id: SoundId::MusicLoop,
+            duration_ms,
+            bytes: sbuf,
+        });
+        entries.push(PackSoundEntry {
+            sound_id: SoundId::MusicLoop as u16,
+            class: SoundClass::Music as u8,
+            channels,
+            sample_rate: 22_050,
+            flags: SOUND_FLAG_STREAM | SOUND_FLAG_LOOPING,
+            min_dist: 0.0,
+            max_dist: 0.0,
+            data_offset: 0,
+            data_bytes: adpcm.len() as u32,
+            duration_ms,
+        });
+    }
+
+    let hdr_sz = core::mem::size_of::<SoundBankHeader>();
+    let tbl_sz = entries.len() * core::mem::size_of::<PackSoundEntry>();
+    let data_base = (hdr_sz + tbl_sz) as u32;
+    for e in &mut entries {
+        if (e.flags & SOUND_FLAG_STREAM) == 0 {
+            e.data_offset += data_base;
+        }
+    }
+    let total_bank_bytes = (data_base as usize) + resident_payload.len();
+    let hdr = SoundBankHeader {
+        magic: SOUND_BANK_MAGIC,
+        version: SOUND_BANK_VERSION,
+        entry_count: entries.len() as u16,
+        stream_count: streams.len() as u16,
+        stream_buf_budget_kb: STREAM_TOTAL_BUF_KB as u16,
+        length_limit_ms: DEFAULT_STREAM_LENGTH_LIMIT_MS,
+        total_bytes: total_bank_bytes as u32,
+        _pad: 0,
+    };
+    let mut bank_bytes = Vec::with_capacity(total_bank_bytes);
+    bank_bytes.extend_from_slice(bytes_of(&hdr));
+    for e in &entries {
+        bank_bytes.extend_from_slice(bytes_of(e));
+    }
+    bank_bytes.extend_from_slice(&resident_payload);
+
+    let stream_disk_bytes: usize = streams.iter().map(|s| s.bytes.len()).sum();
+    let resident_count = entries.iter().filter(|e| (e.flags & SOUND_FLAG_STREAM) == 0).count();
+    let stream_count = streams.len();
+    let bank_kb = ((bank_bytes.len() + 1023) / 1024) as u32;
+    Ok(CookedAudioMission {
+        bank_bytes,
+        streams,
+        stats: CookedAudioStats {
+            entry_count: entries.len(),
+            bank_bytes: total_bank_bytes,
+            stream_buf_kb: STREAM_TOTAL_BUF_KB,
+            total_audio_ram_kb: bank_kb + STREAM_TOTAL_BUF_KB,
+            resident_count,
+            stream_count,
+            stream_disk_bytes,
+            music_snr_db,
+            length_limit_ms: DEFAULT_STREAM_LENGTH_LIMIT_MS,
+            has_subtitles: false,
+        },
     })
 }

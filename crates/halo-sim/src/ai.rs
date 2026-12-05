@@ -370,6 +370,13 @@ impl World {
                 b.grenades = 1;
             }
         }
+        if team == TEAM_COVENANT {
+            let vscale = self.difficulty.enemy_vitality_scale();
+            b.health *= vscale;
+            b.max_health *= vscale;
+            b.shield *= vscale;
+            b.max_shield *= vscale;
+        }
         b.anim_phase = (idx as f32) * 0.7;
 
         let mut ai = AiState::EMPTY;

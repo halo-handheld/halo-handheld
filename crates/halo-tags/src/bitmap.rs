@@ -133,6 +133,43 @@ pub fn decode_xbox_bitmap(
             }
             Some(DecodedBitmap { width, height, rgba })
         }
+        // AY8 (2): 8-bit intensity & alpha equal
+        2 => {
+            if raw.len() < w * h {
+                return None;
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    let s = if swizzled { xbox_swizzle_offset(x, y, width, height) } else { (y * width + x) as usize };
+                    let v = raw[s];
+                    let dst = ((y * width + x) * 4) as usize;
+                    rgba[dst] = v;
+                    rgba[dst + 1] = v;
+                    rgba[dst + 2] = v;
+                    rgba[dst + 3] = v;
+                }
+            }
+            Some(DecodedBitmap { width, height, rgba })
+        }
+        // A8Y8 (3): 16-bit (Y8 low, A8 high)
+        3 => {
+            if raw.len() < w * h * 2 {
+                return None;
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    let s = if swizzled { xbox_swizzle_offset(x, y, width, height) } else { (y * width + x) as usize };
+                    let yv = raw[s * 2];
+                    let av = raw[s * 2 + 1];
+                    let dst = ((y * width + x) * 4) as usize;
+                    rgba[dst] = yv;
+                    rgba[dst + 1] = yv;
+                    rgba[dst + 2] = yv;
+                    rgba[dst + 3] = av;
+                }
+            }
+            Some(DecodedBitmap { width, height, rgba })
+        }
         // R5G6B5 (6)
         6 => {
             if raw.len() < w * h * 2 {

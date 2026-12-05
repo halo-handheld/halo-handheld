@@ -1,13 +1,30 @@
-//! Phase 9 Menu UI Renderer (Main Menu, Extensible Mission Select, Pause Menu, Controls Screen).
-//! Drawn cleanly with PSP GE 2D solid sprites + MSX pixel font (zero extra textures, 2 vblanks/frame).
+//! Authentic Halo: Combat Evolved Menu UI Renderer (Phase 10A).
+//!
+//! Renders over the live rotating 3D Halo Ringworld (`ui_assets::render_ui_ringworld`) using
+//! authentic Bungie `ui.map` bitmaps (`halo_logo`, `difficulty_options[0..4]`, `sp_levels[0..10]`,
+//! `list_item_bkd`) and Bungie `ui\large_ui` / `ui\small_ui` anti-aliased fonts.
 
-use crate::font::{draw_rect, draw_text};
+use crate::font::{draw_rect, draw_text_large, draw_text_small, measure_text};
+use crate::ui_assets::{self, draw_ui_sprite};
 use core::fmt::Write;
 use halo_menu::{MenuScreen, MenuState, CONTROLS_ROW_COUNT, REMAPPABLE_ACTIONS};
 use halo_prof::StackBuf;
 use halo_sim::controls::{action_name, button_name, ControlsConfig};
-use pack_format::campaign::{mission_by_id, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT};
+use pack_format::campaign::{
+    mission_by_id, Difficulty, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT,
+};
+use pack_format::ui_pack::UiSpriteId;
 use psp::sys::{self, BlendFactor, BlendOp, GuState};
+
+// Classic Halo CE ice-blue / cyan UI palette (PSP ABGR = 0xAABBGGRR)
+const COL_HALO_PANEL_BG: u32 = 0xA83C_1A06; // deep translucent cobalt glass
+const COL_HALO_BORDER: u32 = 0xD8FF_C860;   // bright Halo sky-blue trim
+const COL_HALO_INNER: u32 = 0x50FF_B040;    // subtle inner highlight line
+const COL_HALO_HEADER: u32 = 0xFFFF_E490;   // pale ice-cyan header text
+const COL_HALO_SEL_TEXT: u32 = 0xFFFF_FFFF; // pure white active item
+const COL_HALO_TEXT: u32 = 0xFFE8_C088;     // Halo light-blue normal item
+const COL_HALO_MUTED: u32 = 0xFFD0_9860;    // muted blue-grey subtitle/footer
+const COL_HALO_GOLD: u32 = 0xFF60_E8FF;     // status / highlight amber-gold
 
 unsafe fn begin_2d() {
     sys::sceGuDisable(GuState::DepthTest);
@@ -30,12 +47,41 @@ unsafe fn end_2d() {
     sys::sceGuEnable(GuState::CullFace);
 }
 
-unsafe fn draw_panel(x0: i16, y0: i16, x1: i16, y1: i16) {
-    draw_rect(x0, y0, x1, y1, 0xC830_1406); // Halo CE deep translucent blue-glass
-    draw_rect(x0, y0, x1, y0 + 2, 0xE0FF_D050);
-    draw_rect(x0, y1 - 2, x1, y1, 0xE0FF_D050);
-    draw_rect(x0, y0, x0 + 2, y1, 0xA0FF_C040);
-    draw_rect(x1 - 2, y0, x1, y1, 0xA0FF_C040);
+/// Draw an authentic Halo CE translucent cobalt-blue glass panel with crisp cyan framing.
+unsafe fn draw_halo_panel(x0: i16, y0: i16, x1: i16, y1: i16) {
+    begin_2d();
+    draw_rect(x0, y0, x1, y1, COL_HALO_PANEL_BG);
+    // Top & bottom glowing ice-blue bars
+    draw_rect(x0, y0, x1, y0 + 2, COL_HALO_BORDER);
+    draw_rect(x0, y1 - 2, x1, y1, COL_HALO_BORDER);
+    // Left & right thin rails
+    draw_rect(x0, y0 + 2, x0 + 1, y1 - 2, COL_HALO_INNER);
+    draw_rect(x1 - 1, y0 + 2, x1, y1 - 2, COL_HALO_INNER);
+    // Subtle top interior sheen
+    draw_rect(x0 + 2, y0 + 2, x1 - 2, y0 + 5, 0x38FF_D880);
+    end_2d();
+}
+
+/// Draw the Bungie `list_item_bkd` glowing highlight bar for the active cursor row.
+unsafe fn draw_selection_bar(x0: i16, y0: i16, x1: i16, y1: i16) {
+    if !draw_ui_sprite(UiSpriteId::ListItemBkd, x0, y0, x1, y1, 0xE8FF_E090) {
+        begin_2d();
+        draw_rect(x0, y0, x1, y1, 0x98FF_B840);
+        end_2d();
+    } else {
+        // Subtle crisp left accent tick like Xbox Halo CE
+        begin_2d();
+        draw_rect(x0, y0 + 1, x0 + 3, y1 - 1, 0xFFFF_F0A0);
+        end_2d();
+    }
+}
+
+/// Draw centered Bungie title bar header at top of sub-menus.
+unsafe fn draw_screen_header(title: &str) {
+    draw_halo_panel(20, 12, 460, 38);
+    let tw = measure_text(title, true);
+    let tx = (480 - tw) / 2;
+    draw_text_large(tx.max(28), 16, COL_HALO_HEADER, title);
 }
 
 /// Render the active `halo-menu` screen cleanly at 480x272.
@@ -49,172 +95,319 @@ pub unsafe fn draw_menu(
         return;
     }
 
-    begin_2d();
-    // Dim full screen (darker on Main Menu, translucent on Pause)
-    let dim = if menu.screen == MenuScreen::MainMenu { 0xD824_0E04 } else { 0x9810_0804 };
-    draw_rect(0, 0, 480, 272, dim);
+    // Only dim on PauseMenu (or if 3D Ringworld failed to load). Frontend lets Ringworld shine!
+    if !menu.is_frontend() {
+        begin_2d();
+        draw_rect(0, 0, 480, 272, 0x9018_0A02);
+        end_2d();
+    } else if !ui_assets::is_loaded() {
+        begin_2d();
+        draw_rect(0, 0, 480, 272, 0xE020_0C02);
+        end_2d();
+    }
 
     match menu.screen {
         MenuScreen::MainMenu => {
-            draw_panel(48, 22, 432, 64);
-            draw_panel(80, 78, 400, 228);
-            // Selection bar
-            let sy = 96 + (menu.cursor as i16) * 24;
-            draw_rect(90, sy - 4, 390, sy + 14, 0x90FF_B030);
-            end_2d();
+            // Iconic Bungie HALO: COMBAT EVOLVED Logo centered at top (auto-cropped `halo_logo`)
+            if !draw_ui_sprite(UiSpriteId::HaloLogo, 92, 10, 388, 94, 0xFFFF_FFFF) {
+                draw_halo_panel(48, 16, 432, 62);
+                draw_text_large(118, 28, COL_HALO_HEADER, "HALO: COMBAT EVOLVED");
+            }
 
-            draw_text(104, 32, 0xFFFF_E890, "HALO: COMBAT EVOLVED  [PSP]");
-            draw_text(132, 48, 0xFFA0_D8FF, "PSP-3000 NATIVE RUST PORT");
+            // Authentic lower-left translucent blue menu list (leaves right half open to admire Ringworld!)
+            draw_halo_panel(20, 106, 276, 238);
+            let sy = 116 + (menu.cursor as i16) * 23;
+            draw_selection_bar(26, sy - 2, 270, sy + 19);
 
             let items = [
-                "PLAY CAMPAIGN",
+                "CAMPAIGN",
                 "MISSION SELECT",
                 "CONTROLS & SETTINGS",
-                if menu.has_checkpoint { "LOAD CHECKPOINT" } else { "LOAD CHECKPOINT (NONE)" },
+                if menu.has_checkpoint {
+                    "LOAD CHECKPOINT"
+                } else {
+                    "LOAD CHECKPOINT (NONE)"
+                },
                 "EXIT",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 96 + (i as i16) * 24;
-                let col = if i == menu.cursor { 0xFFFF_FFFF } else { 0xFFD0_C090 };
-                let prefix = if i == menu.cursor { "> " } else { "  " };
-                let mut line = StackBuf::<40>::new();
-                let _ = write!(line, "{}{}", prefix, label);
-                draw_text(108, y, col, line.as_str());
+                let y = 117 + (i as i16) * 23;
+                let col = if i == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_large(36, y, col, label);
             }
-            draw_text(92, 244, 0xFFA0_C0D0, "[D-PAD] MOVE   [X] SELECT");
-        }
-        MenuScreen::MissionSelect => {
-            draw_panel(36, 18, 444, 52);
-            draw_panel(36, 60, 444, 236);
-            let sy = 76 + (menu.cursor as i16) * 26;
-            if sy + 16 < 234 {
-                draw_rect(44, sy - 4, 436, sy + 18, 0x90FF_B030);
-            }
-            end_2d();
 
-            draw_text(132, 30, 0xFFFF_E890, "CAMPAIGN MISSION SELECT");
+            // Subtle bottom-right status / footer bar over space
+            let st = menu.status_str();
+            if !st.is_empty() {
+                draw_text_small(26, 250, COL_HALO_GOLD, st);
+            } else {
+                draw_text_small(26, 250, COL_HALO_MUTED, "[D-PAD] NAVIGATE   [X] SELECT");
+            }
+            draw_text_small(352, 250, COL_HALO_MUTED, "PSP-3000 EDITION");
+        }
+
+        MenuScreen::MissionSelect => {
+            draw_screen_header("SELECT CAMPAIGN MISSION");
+
+            // Left panel: installed campaign mission list
+            draw_halo_panel(16, 46, 254, 238);
+            let sy = 56 + (menu.cursor as i16) * 22;
+            if sy + 18 < 236 {
+                draw_selection_bar(22, sy - 2, 248, sy + 18);
+            }
+
             let mut row = 0usize;
+            let mut highlighted_mid: Option<u8> = None;
             for i in 0..CAMPAIGN_MISSION_COUNT {
                 if (menu.installed_missions_mask & (1u16 << i)) == 0 {
                     continue;
                 }
                 let m = &CAMPAIGN_MISSIONS[i];
-                let y = 76 + (row as i16) * 26;
-                if y + 14 < 234 {
-                    let col = if row == menu.cursor { 0xFFFF_FFFF } else { 0xFFD0_C090 };
-                    let mut line = StackBuf::<48>::new();
-                    let _ = write!(
-                        line,
-                        "{}{}. {} [{}]",
-                        if row == menu.cursor { "> " } else { "  " },
-                        row + 1,
-                        m.title,
-                        m.code
-                    );
-                    draw_text(50, y, col, line.as_str());
-                    draw_text(66, y + 10, 0xFF90_B8C8, m.subtitle);
+                let y = 57 + (row as i16) * 22;
+                if row == menu.cursor {
+                    highlighted_mid = Some(m.id);
+                }
+                if y + 16 < 236 {
+                    let col = if row == menu.cursor {
+                        COL_HALO_SEL_TEXT
+                    } else {
+                        COL_HALO_TEXT
+                    };
+                    let mut line = StackBuf::<36>::new();
+                    let _ = write!(line, "{}. {}", row + 1, m.title);
+                    draw_text_small(28, y + 2, col, line.as_str());
                 }
                 row += 1;
             }
-            // BACK row
-            let by = 76 + (row as i16) * 26;
-            if by + 10 < 234 {
-                let col = if row == menu.cursor { 0xFFFF_FFFF } else { 0xFFD0_C090 };
-                draw_text(50, by, col, if row == menu.cursor { "> BACK" } else { "  BACK" });
+            let by = 57 + (row as i16) * 22;
+            if by + 14 < 236 {
+                let col = if row == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_small(28, by + 2, col, "BACK");
             }
-            draw_text(54, 246, 0xFFA0_C0D0, "[X] LAUNCH MISSION   [O] BACK");
-        }
-        MenuScreen::PauseMenu => {
-            draw_panel(64, 18, 416, 66);
-            draw_panel(88, 76, 392, 238);
-            let sy = 90 + (menu.cursor as i16) * 23;
-            draw_rect(96, sy - 3, 384, sy + 13, 0x90FF_B030);
-            end_2d();
 
+            // Right panel: Authentic Bungie `sp_levels` campaign preview art + mission briefing!
+            draw_halo_panel(262, 46, 464, 238);
+            let preview_id = highlighted_mid.unwrap_or(menu.active_mission_id);
+            let pm = mission_by_id(preview_id);
+            begin_2d();
+            draw_rect(273, 55, 453, 149, 0xC0FF_D060);
+            end_2d();
+            let _ = draw_ui_sprite(
+                UiSpriteId::mission_thumb(preview_id),
+                275,
+                57,
+                451,
+                147,
+                0xFFFF_FFFF,
+            );
+
+            draw_text_small(272, 156, COL_HALO_HEADER, pm.title);
+            let mut info = StackBuf::<40>::new();
+            let _ = write!(info, "MAP: {}  |  {} SECTIONS", pm.code, pm.bsp_count);
+            draw_text_small(272, 176, COL_HALO_TEXT, info.as_str());
+            if pm.has_vehicles {
+                draw_text_small(272, 196, COL_HALO_GOLD, "VEHICLES & OUTDOOR");
+            } else {
+                draw_text_small(272, 196, COL_HALO_GOLD, "SHIPBOARD COMBAT");
+            }
+            draw_text_small(272, 214, COL_HALO_MUTED, pm.objectives[0]);
+
+            draw_text_small(
+                24,
+                250,
+                COL_HALO_MUTED,
+                "[X] CHOOSE DIFFICULTY   [O] BACK",
+            );
+        }
+
+        MenuScreen::DifficultySelect => {
+            let pm = mission_by_id(menu.pending_mission_id);
+            draw_screen_header("CHOOSE DIFFICULTY");
+
+            // Left panel: 4 classic Halo difficulties + BACK
+            draw_halo_panel(24, 48, 208, 236);
+            let sy = 64 + (menu.cursor as i16) * 32;
+            draw_selection_bar(30, sy - 4, 202, sy + 20);
+
+            for (i, diff) in Difficulty::ALL.iter().enumerate() {
+                let y = 64 + (i as i16) * 32;
+                let col = if i == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_large(44, y, col, diff.name());
+            }
+            let back_col = if menu.cursor == 4 {
+                COL_HALO_SEL_TEXT
+            } else {
+                COL_HALO_TEXT
+            };
+            draw_text_large(44, 64 + 4 * 32, back_col, "BACK");
+
+            // Right panel: Iconic Bungie Difficulty Shield Emblem + authentic 3-line description!
+            draw_halo_panel(220, 48, 456, 236);
+            let shown_diff = if menu.cursor < 4 {
+                Difficulty::from_u8(menu.cursor as u8)
+            } else {
+                menu.selected_difficulty
+            };
+            draw_text_small(230, 54, COL_HALO_GOLD, pm.title);
+            let _ = draw_ui_sprite(
+                UiSpriteId::difficulty(shown_diff as u8),
+                284,
+                68,
+                392,
+                174,
+                0xFFFF_FFFF,
+            );
+            draw_text_small(230, 178, COL_HALO_HEADER, shown_diff.description_line1());
+            draw_text_small(230, 194, COL_HALO_TEXT, shown_diff.description_line2());
+            draw_text_small(230, 210, COL_HALO_TEXT, shown_diff.description_line3());
+
+            draw_text_small(26, 250, COL_HALO_MUTED, "[X] LAUNCH MISSION   [O] BACK");
+        }
+
+        MenuScreen::PauseMenu => {
+            draw_screen_header("PAUSED");
+
+            draw_halo_panel(86, 46, 394, 238);
             let m = mission_by_id(menu.active_mission_id);
-            let secs = mission_ticks / 30;
-            let mut hdr = StackBuf::<48>::new();
-            let _ = write!(hdr, "PAUSED - {}  {:02}:{:02}", m.title, secs / 60, secs % 60);
-            draw_text(74, 28, 0xFFFF_E890, hdr.as_str());
-            let mut obj_l = StackBuf::<48>::new();
-            let _ = write!(obj_l, "OBJ: {}", objective);
-            draw_text(74, 46, 0xFF80_E8FF, obj_l.as_str());
+            let mut mline = StackBuf::<48>::new();
+            let _ = write!(
+                mline,
+                "{} ({}) - {}s",
+                m.title,
+                menu.selected_difficulty.name(),
+                mission_ticks / 30
+            );
+            draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
+            draw_text_small(98, 70, COL_HALO_MUTED, objective);
+
+            let sy = 94 + (menu.cursor as i16) * 23;
+            draw_selection_bar(94, sy - 2, 386, sy + 18);
 
             let items = [
                 "RESUME GAME",
                 "SAVE CHECKPOINT",
-                if menu.has_checkpoint { "LOAD CHECKPOINT" } else { "LOAD CHECKPOINT (NONE)" },
+                if menu.has_checkpoint {
+                    "REVERT TO LAST CHECKPOINT"
+                } else {
+                    "REVERT TO CHECKPOINT (NONE)"
+                },
                 "CONTROLS & SETTINGS",
-                "MISSION SELECT",
-                "MAIN MENU",
+                "CHANGE MISSION",
+                "QUIT TO MAIN MENU",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 90 + (i as i16) * 23;
-                let col = if i == menu.cursor { 0xFFFF_FFFF } else { 0xFFD0_C090 };
-                let mut line = StackBuf::<40>::new();
-                let _ = write!(line, "{}{}", if i == menu.cursor { "> " } else { "  " }, label);
-                draw_text(108, y, col, line.as_str());
-            }
-            draw_text(86, 248, 0xFFA0_C0D0, "[START/O] RESUME   [X] SELECT");
-        }
-        MenuScreen::ControlsMenu => {
-            draw_panel(24, 12, 456, 40);
-            draw_panel(24, 46, 456, 236);
-            // Scrolling 10-row viewport across CONTROLS_ROW_COUNT (17 rows)
-            let visible_rows = 10usize;
-            let scroll = if menu.cursor >= visible_rows {
-                (menu.cursor + 1 - visible_rows).min(CONTROLS_ROW_COUNT.saturating_sub(visible_rows))
-            } else {
-                0
-            };
-            let rel = menu.cursor.saturating_sub(scroll);
-            let sy = 56 + (rel as i16) * 17;
-            draw_rect(32, sy - 2, 448, sy + 12, 0x90FF_B030);
-            end_2d();
-
-            draw_text(120, 22, 0xFFFF_E890, "CONTROLS & SETTINGS");
-
-            for vi in 0..visible_rows {
-                let row = scroll + vi;
-                if row >= CONTROLS_ROW_COUNT {
-                    break;
-                }
-                let y = 56 + (vi as i16) * 17;
-                let col = if row == menu.cursor { 0xFFFF_FFFF } else { 0xFFD0_C090 };
-                let mut line = StackBuf::<52>::new();
-                let pre = if row == menu.cursor { "> " } else { "  " };
-                match row {
-                    0 => { let _ = write!(line, "{}PRESET:      {}", pre, controls.preset.label()); }
-                    1 => { let _ = write!(line, "{}AIM ASSIST:  {}", pre, controls.aim_assist.label()); }
-                    2 => { let _ = write!(line, "{}SENSITIVITY: {}/10", pre, controls.sensitivity); }
-                    3 => { let _ = write!(line, "{}INVERT Y:    {}", pre, if controls.invert_y { "ON" } else { "OFF" }); }
-                    4 => { let _ = write!(line, "{}CROUCH MODE: {}", pre, if controls.table.crouch_toggle { "TOGGLE" } else { "HOLD" }); }
-                    5..=14 => {
-                        let act = REMAPPABLE_ACTIONS[row - 5];
-                        let b = controls.table.bindings[act as usize];
-                        let bmask = b.primary | b.secondary;
-                        let val = if menu.awaiting_remap == Some(act) {
-                            "[PRESS BUTTON]"
-                        } else {
-                            button_name(bmask)
-                        };
-                        let _ = write!(line, "{}{:12} {}", pre, action_name(act), val);
-                    }
-                    15 => { let _ = write!(line, "{}RESET TO PRESET", pre); }
-                    _ => { let _ = write!(line, "{}SAVE & BACK", pre); }
-                }
-                draw_text(38, y, col, line.as_str());
+                let y = 95 + (i as i16) * 23;
+                let col = if i == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_large(106, y, col, label);
             }
 
             let st = menu.status_str();
             if !st.is_empty() {
-                draw_text(36, 246, 0xFF60_FFE0, st);
+                draw_text_small(90, 250, COL_HALO_GOLD, st);
             } else {
-                draw_text(36, 246, 0xFFA0_C0D0, "[L/R] CHANGE   [X] REMAP   [O] SAVE & BACK");
+                draw_text_small(90, 250, COL_HALO_MUTED, "[START / O] RESUME   [X] SELECT");
             }
         }
-        MenuScreen::None => {
-            end_2d();
+
+        MenuScreen::ControlsMenu => {
+            draw_screen_header("CONTROLS & SETTINGS");
+            draw_halo_panel(18, 44, 462, 240);
+
+            // Scrollable window of 10 rows using crisp Bungie `small_ui`
+            let vis = 10usize;
+            let start = if menu.cursor >= vis {
+                (menu.cursor + 1).saturating_sub(vis)
+            } else {
+                0
+            };
+            let end = (start + vis).min(CONTROLS_ROW_COUNT);
+            let sy = 52 + ((menu.cursor - start) as i16) * 18;
+            draw_selection_bar(24, sy - 1, 456, sy + 15);
+
+            for r in start..end {
+                let y = 52 + ((r - start) as i16) * 18;
+                let col = if r == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                let mut line = StackBuf::<56>::new();
+                match r {
+                    0 => {
+                        let _ = write!(line, "PRESET: < {} >", match controls.preset { halo_sim::controls::ControlPreset::StickAims => "STICK AIMS", halo_sim::controls::ControlPreset::StickMoves => "STICK MOVES", halo_sim::controls::ControlPreset::Southpaw => "SOUTHPAW" });
+                    }
+                    1 => {
+                        let _ = write!(line, "AIM ASSIST: < {} >", match controls.aim_assist { halo_sim::controls::AimAssistMode::Off => "OFF", halo_sim::controls::AimAssistMode::Original => "ORIGINAL", halo_sim::controls::AimAssistMode::Psp => "PSP" });
+                    }
+                    2 => {
+                        let _ = write!(line, "LOOK SENSITIVITY: < {} / 10 >", controls.sensitivity);
+                    }
+                    3 => {
+                        let _ = write!(
+                            line,
+                            "INVERT LOOK Y: < {} >",
+                            if controls.invert_y { "ON" } else { "OFF" }
+                        );
+                    }
+                    4 => {
+                        let _ = write!(
+                            line,
+                            "CROUCH MODE: < {} >",
+                            if controls.table.crouch_toggle {
+                                "TOGGLE"
+                            } else {
+                                "HOLD"
+                            }
+                        );
+                    }
+                    5..=14 => {
+                        let act = REMAPPABLE_ACTIONS[r - 5];
+                        let bmask = controls.table.bindings[act as usize].primary;
+                        if menu.awaiting_remap == Some(act) {
+                            let _ = write!(line, "{}: [ PRESS ANY BUTTON ]", action_name(act));
+                        } else {
+                            let _ = write!(line, "{}: [ {} ]", action_name(act), button_name(bmask));
+                        }
+                    }
+                    15 => {
+                        let _ = write!(line, "RESET TO PRESET");
+                    }
+                    _ => {
+                        let _ = write!(line, "SAVE & BACK");
+                    }
+                }
+                draw_text_small(34, y, col, line.as_str());
+            }
+
+            let st = menu.status_str();
+            if !st.is_empty() {
+                draw_text_small(24, 250, COL_HALO_GOLD, st);
+            } else {
+                draw_text_small(
+                    24,
+                    250,
+                    COL_HALO_MUTED,
+                    "[L/R] CHANGE   [X] REMAP   [O] SAVE & BACK",
+                );
+            }
         }
+
+        MenuScreen::None => {}
     }
 }
