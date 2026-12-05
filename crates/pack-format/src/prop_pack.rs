@@ -56,6 +56,7 @@ pub const PROP_FLAG_LOCKED_CLOSED: u16 = 1 << 3;
 
 pub const PROP_MODEL_DOUBLE_LEAF: u16 = 1 << 0;
 pub const PROP_MODEL_LIFT_DOOR: u16 = 1 << 1;
+pub const PROP_MODEL_BIPED: u16 = 1 << 2;
 
 /// Exact retail rev2 weapon parameters extracted from `.weap` + `.jpt!`.
 #[repr(C)]

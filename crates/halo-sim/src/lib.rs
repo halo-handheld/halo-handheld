@@ -2259,6 +2259,7 @@ impl World {
             machines: &self.machines,
             bipeds: &self.bipeds,
             object_names: &[],
+            prop_placements: &[],
             script_audio: &[],
         };
         self.hs_vm.load_pack(bytes, &view)
@@ -2284,6 +2285,7 @@ impl World {
             fps,
             &[],
             &[],
+            &[],
             max_bsp_count,
             skip_cutscene_pressed,
         )
@@ -2297,6 +2299,7 @@ impl World {
         spawns: &[pack_format::PackSpawnPoint],
         fps: &[pack_format::PackFiringPos],
         object_names: &[pack_format::prop_pack::PackObjectName],
+        prop_placements: &[pack_format::prop_pack::PackPropPlacement],
         script_audio: &[pack_format::ScriptAudioEntry],
         max_bsp_count: u16,
         skip_cutscene_pressed: bool,
@@ -2344,6 +2347,7 @@ impl World {
             machines: &self.machines,
             bipeds: &self.bipeds,
             object_names,
+            prop_placements,
             script_audio,
         };
         let mut acts = self.hs_vm.step(script_bytes, &view);
@@ -2912,6 +2916,51 @@ mod phase10d_props_tests {
     }
 
     #[test]
+    fn phase10e_a10_strict_cutscene_before_tutorial_sequencing() {
+        extern crate std;
+        let Ok(bytes) = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/scripts.hpak") else {
+            return;
+        };
+        let prop_bytes = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/props.hpak").unwrap_or_default();
+        let (obj_names, prop_pls) = pack_format::prop_pack::parse_prop_header(&prop_bytes)
+            .map(|h| (pack_format::prop_pack::prop_names(&prop_bytes, h), pack_format::prop_pack::prop_placements(&prop_bytes, h)))
+            .unwrap_or((&[], &[]));
+        let sa_bytes = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/script_audio.hpak").unwrap_or_default();
+        let sa_entries = pack_format::parse_script_audio_header(&sa_bytes).map(|(_, e)| e).unwrap_or(&[]);
+
+        let mut w = World::new([-55.43, 0.80, 0.0], 0.01);
+        assert!(w.load_script_pack(&bytes));
+        let mut saw_bsp7 = false;
+        let mut saw_bsp1 = false;
+        let mut saw_bsp8 = false;
+        let mut saw_bsp0_end = false;
+        let mut saw_custom_anim = false;
+        let mut saw_recording = false;
+        for t in 0..7000 {
+            let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, prop_pls, sa_entries, 16, false);
+            if let Some(b) = acts.switch_bsp {
+                w.script_vm.current_bsp = b;
+                if b == 7 { saw_bsp7 = true; }
+                if b == 1 { saw_bsp1 = true; }
+                if b == 8 { saw_bsp8 = true; }
+                if b == 0 && saw_bsp8 { saw_bsp0_end = true; }
+            }
+            if w.hs_vm.cinematic_active {
+                // Tutorial help text & gameplay AI placement must NEVER fire while x10 cutscene is running!
+                assert!(!w.hs_vm.show_help_text, "Cryo tutorial help leaked during x10 at tick {}", t);
+                assert_eq!(acts.ai_place_count, 0, "Gameplay AI spawned during x10 at tick {}", t);
+            }
+            for o in &w.hs_vm.obj_overrides {
+                if o.anim_mode == hs_vm::HS_ANIM_CUSTOM { saw_custom_anim = true; }
+                if o.anim_mode == hs_vm::HS_ANIM_RECORDING { saw_recording = true; }
+            }
+        }
+        assert!(saw_bsp7 && saw_bsp1 && saw_bsp8 && saw_bsp0_end, "x10 must sequence Space -> Bridge -> Hangar -> Cryo");
+        assert!(saw_custom_anim && saw_recording, "x10 must trigger cutscene character animations & recordings");
+        assert!(w.hs_vm.help_str().contains("look"), "Cryo tutorial must begin cleanly AFTER x10 finishes");
+    }
+
+    #[test]
     fn phase10e_real_retail_a10_and_a30_haloscript_bytecode_vm() {
         extern crate std;
         // Exercise the REAL cooked retail Halo CE Xbox bytecode packs if staged on disk!
@@ -2956,7 +3005,7 @@ mod phase10d_props_tests {
                 if t == 610 { w.hs_vm.record_player_input(0.0, 0.1, false, false, false, false, false); }
                 if t == 630 { w.hs_vm.record_player_input(0.0, -0.1, false, false, false, false, false); }
                 if t == 1150 || t == 1250 || t == 1350 { w.hs_vm.record_player_input(0.0, 0.0, false, false, true, false, false); }
-                let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, sa_entries, 16, false);
+                let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, &[], sa_entries, 16, false);
                 for di in 0..acts.play_dialog_count {
                     let dh = acts.play_dialog_hashes[di];
                     if dh == h_casket { saw_casket = true; std::println!("t={} DIALOG: a10_011_cryoassist (Unsealing casket)", t); }

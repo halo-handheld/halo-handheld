@@ -13,7 +13,7 @@ use pack_format::prop_pack::{
     parse_prop_header, prop_models, prop_parts, prop_placements, prop_texture_pixels,
     prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
     PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_FLAG_NOT_PLACED_AUTO, PROP_KIND_SCENERY,
-    PROP_TEX_RGB565,
+    PROP_MODEL_BIPED, PROP_TEX_RGB565,
 };
 use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
@@ -48,6 +48,16 @@ pub unsafe fn loaded_object_names() -> &'static [pack_format::prop_pack::PackObj
     let bytes = loaded_prop_bytes();
     if let Some(hdr) = parse_prop_header(bytes) {
         pack_format::prop_pack::prop_names(bytes, hdr)
+    } else {
+        &[]
+    }
+}
+
+/// Return loaded `PackPropPlacement` slice for zero-alloc `objects_can_see_object` checks (Cryo Bay lights!).
+pub unsafe fn loaded_prop_placements() -> &'static [pack_format::prop_pack::PackPropPlacement] {
+    let bytes = loaded_prop_bytes();
+    if let Some(hdr) = parse_prop_header(bytes) {
+        prop_placements(bytes, hdr)
     } else {
         &[]
     }
@@ -156,6 +166,9 @@ struct DrawInst {
     rot: [f32; 3],
     open_pos: f32,
     scale: f32,
+    anim_mode: u8,
+    anim_tick: u16,
+    name_idx: i16,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -196,6 +209,9 @@ pub unsafe fn draw_world_props(
         rot: [0.0; 3],
         open_pos: 0.0,
         scale: 1.0,
+        anim_mode: 0,
+        anim_tick: 0,
+        name_idx: -1,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -269,6 +285,22 @@ pub unsafe fn draw_world_props(
             }
         }
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
+        let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
+        let anim_tick = ov.map_or(0u16, |o| o.anim_tick);
+        let mut pos = pos;
+        if anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING {
+            let secs = (anim_tick as f32) * (1.0 / 30.0);
+            let (sy, cy) = halo_sim::sim_sin_cos(rot[0]);
+            if pl.radius >= 5.0 {
+                let d = (secs * 18.0).min(240.0);
+                pos[0] += cy * d;
+                pos[1] += sy * d;
+            } else {
+                let d = halo_sim::sim_sin_cos(secs * 0.9).0 * 0.65;
+                pos[0] += cy * d;
+                pos[1] += sy * d;
+            }
+        }
         let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
         let dx = wc[0] - cam_pos[0];
         let dy = wc[1] - cam_pos[1];
@@ -300,6 +332,9 @@ pub unsafe fn draw_world_props(
             rot,
             open_pos: 0.0,
             scale: obj_scale,
+            anim_mode,
+            anim_tick,
+            name_idx: pl.name_index,
         });
     }
 
@@ -329,6 +364,9 @@ pub unsafe fn draw_world_props(
             rot: m.rot,
             open_pos: m.open_pos,
             scale: 1.0,
+            anim_mode: 0,
+            anim_tick: 0,
+            name_idx: m.name_index,
         });
     }
 
@@ -357,6 +395,9 @@ pub unsafe fn draw_world_props(
             rot: [if pk.is_dynamic_drop { pk.yaw + spin * 0.35 } else { pk.yaw }, 0.0, 0.0],
             open_pos: 0.0,
             scale: 1.0,
+            anim_mode: 0,
+            anim_tick: 0,
+            name_idx: -1,
         });
     }
 
@@ -513,7 +554,63 @@ pub unsafe fn draw_world_props(
             if inst.rot[2] != 0.0 {
                 sys::sceGumRotateX(inst.rot[2]);
             }
-            if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
+            if (model.flags & PROP_MODEL_BIPED) != 0 && part.leaf_side >= 10 {
+                let phase = ((world.hs_vm.ticks_executed.wrapping_add(inst.anim_tick as u32) as f32)
+                    + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
+                let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
+                let is_walking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING;
+                let h = (model.scale[2] * 2.0).max(0.5);
+                let z_min = model.center[2] - model.scale[2];
+                let (pivot, rx, ry, rz) = match part.leaf_side {
+                    12 => {
+                        let (s1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 4.2 } else { 1.1 });
+                        let (s2, _) = halo_sim::sim_sin_cos(phase * 1.7 + 0.8);
+                        ([model.center[0], model.center[1], z_min + h * 0.84], 0.0, s1 * if is_talking { 0.16 } else { 0.05 }, s2 * 0.24)
+                    }
+                    11 => {
+                        let (s1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.4 } else { 1.4 });
+                        ([model.center[0], model.center[1], z_min + h * 0.54], 0.0, s1 * if is_talking { 0.07 } else { 0.025 }, s1 * 0.05)
+                    }
+                    13 => {
+                        let (sw, _) = halo_sim::sim_sin_cos(phase * if is_walking { 5.5 } else if is_talking { 3.6 } else { 1.3 });
+                        let pitch = if is_walking { sw * 0.42 } else if is_talking { -0.22 + sw * 0.28 } else { sw * 0.06 };
+                        ([model.center[0], model.center[1] + model.scale[1] * 0.45, z_min + h * 0.78], sw * 0.08, pitch, 0.0)
+                    }
+                    14 => {
+                        let (sw, _) = halo_sim::sim_sin_cos(phase * if is_walking { 5.5 } else if is_talking { 3.1 } else { 1.3 } + 1.4);
+                        let pitch = if is_walking { -sw * 0.42 } else if is_talking { -0.28 + sw * 0.34 } else { sw * 0.06 };
+                        ([model.center[0], model.center[1] - model.scale[1] * 0.45, z_min + h * 0.78], -sw * 0.08, pitch, 0.0)
+                    }
+                    15 => {
+                        let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
+                        let pitch = if is_walking { -sw * 0.48 } else { 0.0 };
+                        ([model.center[0], model.center[1] + model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
+                    }
+                    16 => {
+                        let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
+                        let pitch = if is_walking { sw * 0.48 } else { 0.0 };
+                        ([model.center[0], model.center[1] - model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
+                    }
+                    _ => {
+                        let (s1, _) = halo_sim::sim_sin_cos(phase * 11.0);
+                        let bob = if is_walking { s1.abs() * 0.03 } else { 0.0 };
+                        if bob > 0.001 {
+                            let bv = ScePspFVector3 { x: 0.0, y: 0.0, z: bob };
+                            sys::sceGumTranslate(&bv);
+                        }
+                        ([0.0; 3], 0.0, 0.0, 0.0)
+                    }
+                };
+                if rx.abs() > 1e-4 || ry.abs() > 1e-4 || rz.abs() > 1e-4 {
+                    let pv = ScePspFVector3 { x: pivot[0], y: pivot[1], z: pivot[2] };
+                    let npv = ScePspFVector3 { x: -pivot[0], y: -pivot[1], z: -pivot[2] };
+                    sys::sceGumTranslate(&pv);
+                    if rz != 0.0 { sys::sceGumRotateZ(rz); }
+                    if ry != 0.0 { sys::sceGumRotateY(ry); }
+                    if rx != 0.0 { sys::sceGumRotateX(rx); }
+                    sys::sceGumTranslate(&npv);
+                }
+            } else if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
                 let d = (part.leaf_side as f32) * model.door_slide_dist * inst.open_pos;
                 let slide = ScePspFVector3 {
                     x: model.door_slide_axis[0] * d,
@@ -542,6 +639,75 @@ pub unsafe fn draw_world_props(
                 verts.as_ptr() as *const c_void,
             );
             tris_drawn += pt_tris;
+        }
+    }
+
+    // Draw glowing Cryo Bay look-calibration beacons (`looking_panel_*`, model_index == u16::MAX lens flares)
+    if !in_cinematic && world.hs_vm.loaded {
+        let mut drew_beacon = false;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct BVert { color: u32, x: f32, y: f32, z: f32 }
+        static mut BEACON_VERTS: [BVert; 12] = [BVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; 12];
+        let pulse = ((world.tick_count / 6) & 1) == 0;
+        for pl in placements {
+            if pl.model_index != u16::MAX || pl.name_index < 0 || pl.name_index > 9 || (pl.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let nidx = pl.name_index as u16;
+            if !world.hs_vm.is_object_created(nidx) {
+                continue;
+            }
+            let dx = pl.pos[0] - cam_pos[0];
+            let dy = pl.pos[1] - cam_pos[1];
+            let dz = pl.pos[2] - cam_pos[2];
+            if dx * dx + dy * dy + dz * dz > 16.0 * 16.0 {
+                continue;
+            }
+            if !drew_beacon {
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuDepthMask(1);
+                drew_beacon = true;
+            }
+            let col = if nidx >= 5 {
+                0xFF40_FF60u32
+            } else if pulse {
+                0xFF60_F8FFu32
+            } else {
+                0xFFFF_E840u32
+            };
+            let r = 0.14f32;
+            let p0 = pl.pos;
+            BEACON_VERTS = [
+                BVert { color: col, x: p0[0] - r, y: p0[1], z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1], z: p0[2] + r },
+                BVert { color: col, x: p0[0] + r, y: p0[1], z: p0[2] },
+                BVert { color: col, x: p0[0] - r, y: p0[1], z: p0[2] },
+                BVert { color: col, x: p0[0] + r, y: p0[1], z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1], z: p0[2] - r },
+                BVert { color: col, x: p0[0], y: p0[1] - r, z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1], z: p0[2] + r },
+                BVert { color: col, x: p0[0], y: p0[1] + r, z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1] - r, z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1] + r, z: p0[2] },
+                BVert { color: col, x: p0[0], y: p0[1], z: p0[2] - r },
+            ];
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                12,
+                ptr::null_mut(),
+                &raw const BEACON_VERTS as *const c_void,
+            );
+            tris_drawn += 4;
+        }
+        if drew_beacon {
+            sys::sceGuEnable(GuState::Texture2D);
         }
     }
 

@@ -23,7 +23,7 @@ use pack_format::prop_pack::{
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
     PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
-    PROP_KIND_WEAPON, PROP_MODEL_DOUBLE_LEAF, PROP_MODEL_LIFT_DOOR, PROP_PACK_MAGIC,
+    PROP_KIND_WEAPON, PROP_MODEL_BIPED, PROP_MODEL_DOUBLE_LEAF, PROP_MODEL_LIFT_DOOR, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
     WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
 };
@@ -433,7 +433,29 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut door_slide_axis = [0.0f32, 1.0, 0.0];
         let mut door_slide_dist = 0.0f32;
         let slide_axis_idx: usize = if scale[0] > scale[1] { 0 } else { 1 };
-        if is_door {
+        let is_biped = key.contains("characters\\") && !mode.nodes.is_empty();
+        let mut node_limb: Vec<i8> = Vec::new();
+        if is_biped {
+            door_flags |= PROP_MODEL_BIPED;
+            node_limb.resize(mode.nodes.len(), 11);
+            for (ni, _nd) in mode.nodes.iter().enumerate() {
+                let mut cur = ni as i16;
+                let mut grp: i8 = 11;
+                let mut guard = 0;
+                while cur >= 0 && (cur as usize) < mode.nodes.len() && guard < 16 {
+                    let nl = mode.nodes[cur as usize].name.to_ascii_lowercase();
+                    if nl.contains("head") || nl.contains("neck") { grp = 12; break; }
+                    if nl.contains("l upperarm") || nl.contains("l forearm") || nl.contains("l hand") || nl.contains("l clavicle") { grp = 13; break; }
+                    if nl.contains("r upperarm") || nl.contains("r forearm") || nl.contains("r hand") || nl.contains("r clavicle") { grp = 14; break; }
+                    if nl.contains("l thigh") || nl.contains("l calf") || nl.contains("l foot") { grp = 15; break; }
+                    if nl.contains("r thigh") || nl.contains("r calf") || nl.contains("r foot") { grp = 16; break; }
+                    if nl.contains("pelvis") { grp = 10; break; }
+                    cur = mode.nodes[cur as usize].parent;
+                    guard += 1;
+                }
+                node_limb[ni] = grp;
+            }
+        } else if is_door {
             if key.contains("blast") || key.contains("jeff") {
                 door_flags = PROP_MODEL_LIFT_DOOR;
                 door_slide_axis = [0.0, 0.0, 1.0];
@@ -458,7 +480,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 continue;
             }
             let (tex, blend) = shader_tex.get(tri.shader_index).copied().unwrap_or((fallback_tex, PROP_BLEND_OPAQUE));
-            let leaf: i8 = if is_door {
+            let leaf: i8 = if is_biped {
+                let n0 = tri.verts[0].node0 as usize;
+                node_limb.get(n0).copied().unwrap_or(11)
+            } else if is_door {
                 if (door_flags & PROP_MODEL_LIFT_DOOR) != 0 {
                     1 // entire blast door rises cleanly upward
                 } else {

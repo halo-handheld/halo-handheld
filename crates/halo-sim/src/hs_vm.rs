@@ -136,12 +136,19 @@ impl HsThread {
 pub const MAX_HS_OVERRIDES: usize = 48;
 
 /// Dynamic per-object transform override set by HaloScript (`object_teleport`, `object_set_facing`, `object_set_scale`).
+pub const HS_ANIM_IDLE: u8 = 0;
+pub const HS_ANIM_CUSTOM: u8 = 1;
+pub const HS_ANIM_RECORDING: u8 = 2;
+
 #[derive(Clone, Copy, Debug)]
 pub struct HsObjOverride {
     pub name_idx: u16,
     pub has_pos: bool,
     pub has_yaw: bool,
     pub has_scale: bool,
+    /// `0=idle`, `1=custom_animation` (talking/gesturing), `2=recording_play` (walking/flying)
+    pub anim_mode: u8,
+    pub anim_tick: u16,
     pub pos: [f32; 3],
     pub yaw: f32,
     pub scale: f32,
@@ -153,6 +160,8 @@ impl HsObjOverride {
         has_pos: false,
         has_yaw: false,
         has_scale: false,
+        anim_mode: HS_ANIM_IDLE,
+        anim_tick: 0,
         pos: [0.0; 3],
         yaw: 0.0,
         scale: 1.0,
@@ -232,6 +241,7 @@ pub struct HsWorldView<'a> {
     pub machines: &'a [crate::props::SimMachine],
     pub bipeds: &'a [crate::Biped],
     pub object_names: &'a [pack_format::prop_pack::PackObjectName],
+    pub prop_placements: &'a [pack_format::prop_pack::PackPropPlacement],
     pub script_audio: &'a [pack_format::ScriptAudioEntry],
 }
 
@@ -607,6 +617,25 @@ impl HsVm {
         }
     }
 
+    pub fn set_obj_anim(&mut self, name_idx: u16, mode: u8) {
+        let mut slot = None;
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                slot = Some(i);
+                break;
+            }
+            if slot.is_none() && self.obj_overrides[i].name_idx == u16::MAX {
+                slot = Some(i);
+            }
+        }
+        if let Some(i) = slot {
+            let o = &mut self.obj_overrides[i];
+            o.name_idx = name_idx;
+            o.anim_mode = mode;
+            o.anim_tick = 0;
+        }
+    }
+
     #[inline]
     pub fn get_obj_override(&self, name_idx: u16) -> Option<&HsObjOverride> {
         for i in 0..MAX_HS_OVERRIDES {
@@ -709,7 +738,20 @@ impl HsVm {
         let mut total_steps = 0u32;
         let mut active_cnt = 0u16;
 
+        // Advance cutscene character/vehicle animation clocks every 30 Hz tick
+        for o in &mut self.obj_overrides {
+            if o.name_idx != u16::MAX {
+                o.anim_tick = o.anim_tick.wrapping_add(1);
+            }
+        }
+        let in_cutscene = self.cinematic_active || self.camera_control;
+
         for ti in 0..tc {
+            // Never let background gameplay continuous threads (intercom, rumble, Cryo light watchers)
+            // fire out-of-sequence while a full cutscene is actively playing!
+            if in_cutscene && self.threads[ti].script_type == HS_SCRIPT_CONTINUOUS {
+                continue;
+            }
             // Handle sleep_until polling & timeout
             let su_node = self.threads[ti].sleep_until_node;
             if su_node != HS_NODE_NONE {
@@ -1306,11 +1348,26 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::OBJECTS_CAN_SEE_OBJECT | hs_op::OBJECTS_CAN_SEE_FLAG => {
-                // Used by a10 Cryo Bay look-test lights & Keyes bridge trigger!
-                let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
-                let flags = script_flags(bytes, hdr);
-                if flag_idx >= 0 && (flag_idx as usize) < flags.len() {
-                    let fp = flags[flag_idx as usize].pos;
+                // Used by a10 Cryo Bay flashing look-test lights (`looking_panel_*`) & Keyes bridge trigger!
+                let mut target_pos: Option<[f32; 3]> = None;
+                if n.opcode == hs_op::OBJECTS_CAN_SEE_FLAG {
+                    let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                    let flags = script_flags(bytes, hdr);
+                    if flag_idx >= 0 && (flag_idx as usize) < flags.len() {
+                        target_pos = Some(flags[flag_idx as usize].pos);
+                    }
+                } else if let Some(tn) = nodes.get(a1 as usize) {
+                    if (tn.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let nidx = (tn.data & 0xFFFF) as i16;
+                        for pl in view.prop_placements {
+                            if pl.name_index == nidx {
+                                target_pos = Some(pl.pos);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(fp) = target_pos {
                     let dx = fp[0] - view.player_pos[0];
                     let dy = fp[1] - view.player_pos[1];
                     let dz = fp[2] - (view.player_pos[2] + 0.62);
@@ -1318,10 +1375,9 @@ impl HsVm {
                     let (sy, cy) = crate::sim_sin_cos(view.player_yaw);
                     let (sp, cp) = crate::sim_sin_cos(view.player_pitch);
                     let dot = (dx * cy * cp + dy * sy * cp + dz * sp) / dist;
-                    HsVal::bool(dot > 0.78 && dist < 18.0)
+                    HsVal::bool(dot > 0.88 && dist < 18.0)
                 } else {
-                    // Fallback for object-based look checks: true when player looks up/down
-                    HsVal::bool((self.action_test_bits & (ACT_LOOK_UP | ACT_LOOK_DOWN)) != 0)
+                    HsVal::bool((self.action_test_bits & (ACT_LOOK_UP | ACT_LOOK_DOWN | ACT_LOOK_LEFT | ACT_LOOK_RIGHT)) != 0)
                 }
             }
             hs_op::OBJECT_CREATE | hs_op::OBJECT_CREATE_ANEW => {
@@ -1691,10 +1747,31 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::RECORDING_PLAY | hs_op::RECORDING_PLAY_AND_DELETE | hs_op::RECORDING_PLAY_AND_HOVER => {
+                if let Some(tn) = nodes.get(a0 as usize) {
+                    let nidx = (tn.data & 0xFFFF) as u16;
+                    if nidx < 512 {
+                        self.set_obj_anim(nidx, HS_ANIM_RECORDING);
+                    }
+                }
                 self.recording_ticks = 30;
                 HsVal::VOID
             }
+            hs_op::CUSTOM_ANIMATION => {
+                if let Some(tn) = nodes.get(a0 as usize) {
+                    let nidx = (tn.data & 0xFFFF) as u16;
+                    if nidx < 512 {
+                        self.set_obj_anim(nidx, HS_ANIM_CUSTOM);
+                    }
+                }
+                HsVal::VOID
+            }
             hs_op::RECORDING_KILL => {
+                if let Some(tn) = nodes.get(a0 as usize) {
+                    let nidx = (tn.data & 0xFFFF) as u16;
+                    if nidx < 512 {
+                        self.set_obj_anim(nidx, HS_ANIM_IDLE);
+                    }
+                }
                 self.recording_ticks = 0;
                 HsVal::VOID
             }

@@ -554,9 +554,7 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
             }
         }
     }
-    if !m.is_outdoor && world.bipeds.iter().filter(|b| b.active).count() <= 1 {
-        let _ = world.spawn_a10_large_fight();
-    }
+    // Never inject legacy test combat into a10 Cryo Bay; retail HaloScript `(ai_place ...)` controls all encounters!
     loaded_encounters
 }
 
@@ -900,6 +898,7 @@ unsafe fn psp_main_inner() {
     sys::sceGuDepthBuffer(zbp.as_mut_ptr_from_zero() as *mut c_void, BUF_WIDTH as i32);
     sys::sceGuOffset(2048 - (SCREEN_WIDTH / 2), 2048 - (SCREEN_HEIGHT / 2));
     sys::sceGuViewport(2048, 2048, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
+    sys::sceGuEnable(GuState::ClipPlanes);
     sys::sceGuDepthRange(65535, 0);
     sys::sceGuScissor(0, 0, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
     sys::sceGuEnable(GuState::ScissorTest);
@@ -1004,7 +1003,7 @@ unsafe fn psp_main_inner() {
         let t_script_start = sys::sceKernelGetSystemTimeLow();
         let start_pressed = matches!(menu_act, MenuAction::SkipCutscene);
         let mut bsp_switched_this_frame = false;
-        let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if menu.is_open() && pending_mission_load.is_none() {
+        let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if menu.is_open() || pending_mission_load.is_some() {
             (0.0f32, 0.0f32, 0.0f32, halo_sim::ai::AiStepStats::default())
         } else {
         let mut script_res = halo_sim::script::ScriptStepResult::default();
@@ -1045,6 +1044,7 @@ unsafe fn psp_main_inner() {
                         audio::stop_script_dialog();
                     }
                     let obj_names = prop_renderer::loaded_object_names();
+                    let prop_pls = prop_renderer::loaded_prop_placements();
                     let sa_entries = audio::script_audio_entries();
                     let hs_acts = world.step_hs_vm_with_assets(
                         sc_bytes,
@@ -1053,6 +1053,7 @@ unsafe fn psp_main_inner() {
                         spawns,
                         fps,
                         obj_names,
+                        prop_pls,
                         sa_entries,
                         max_bsps,
                         do_skip,
@@ -1281,8 +1282,10 @@ unsafe fn psp_main_inner() {
                         let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
                         loaded_encounters = spawn_mission_entities(world, active_mission_id, sh_bytes, false);
                     }
-                    let _ = prop_renderer::load_map_props(world, adir, false);
-                let _ = script_loader::load_map_scripts(world, adir);
+                    audio::stop_script_music();
+                    audio::stop_script_dialog();
+                    let _ = prop_renderer::load_map_props(world, adir, !automated_run);
+                    let _ = script_loader::load_map_scripts(world, adir);
                 }
                 last_vcount = sys::sceDisplayGetVcount();
                 next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
@@ -1355,11 +1358,11 @@ unsafe fn psp_main_inner() {
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
         let disable_cutscene_fog = in_space_cutscene || (hs_cam_active && !is_outdoor);
         let (near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
-            (1.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
+            (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if hs_cam_active && is_outdoor {
-            (0.25f32, 120.0f32, 260.0f32, 340.0f32)
+            (0.75f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
-            (0.22f32, 180.0f32, 260.0f32, 280.0f32)
+            (0.40f32, 220.0f32, 300.0f32, 320.0f32)
         } else if is_outdoor {
             (0.22f32, 18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
         } else {
@@ -1572,7 +1575,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 10_000 } else if hs_cam_active { 9_500 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 11_000 } else if hs_cam_active { 13_500 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -1767,7 +1770,7 @@ unsafe fn psp_main_inner() {
                                 tile_is_far[ti] = true;
                             }
 
-                            let force_far = near_tile_tris > 2_800;
+                            let force_far = !hs_cam_active && near_tile_tris > 2_800;
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 {
                                 // Skip steep vertical cliff-spanning heightmap tiles (their real cliffs live in solid BSP!)
                                 if tile.aabb_max[2] - tile.aabb_min[2] <= 10.0 && far_list_len < far_list.len() {
