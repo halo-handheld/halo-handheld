@@ -5,11 +5,11 @@ pub mod far_terrain;
 pub mod shared_pack;
 pub mod texture;
 
-use halo_tags::{bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
+use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
 use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
 use pack_format::{
     quantize_pos, rgb_to_psp5650, set_cluster_visible, PackBatch, PackCluster, PackFarHeader,
-    PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackTexture, PackVertex,
+    PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackNavNode, PackPathfindingHeader, PackTexture, PackVertex,
     SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION,
 };
 use std::collections::BTreeMap;
@@ -67,6 +67,8 @@ pub struct CookStats {
     pub far_tile_count: usize,
     pub far_terrain_bytes: usize,
     pub collision_tris: usize,
+    pub nav_nodes: usize,
+    pub pathfinding_bytes: usize,
     pub pack_bytes: usize,
 }
 
@@ -206,6 +208,14 @@ fn align16(buf: &mut Vec<u8>) {
 }
 
 pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookStats), String> {
+    cook_bsp_with_pathfinding(bsp, opts, None)
+}
+
+pub fn cook_bsp_with_pathfinding(
+    bsp: &BspSection,
+    opts: &CookOptions,
+    pathfinding: Option<&SbspPathfinding>,
+) -> Result<(Vec<u8>, CookStats), String> {
     // Step 1.10: cook unique shader textures to 64/128 px swizzled CLUT8
     let mut cooked_textures = Vec::new();
     let mut shader_to_pack_tex: Vec<u16> = vec![u16::MAX; bsp.shader_textures.len()];
@@ -792,6 +802,54 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
     buf.extend_from_slice(bytemuck::cast_slice(&grid_cells));
     buf.extend_from_slice(bytemuck::cast_slice(&grid_tris));
 
+    // Step 4.2: Append walkable pathfinding graph & raw pathfinding_surfaces bytes.
+    let mut pathfinding_offset: u32 = 0;
+    let mut nav_nodes_count = 0usize;
+    let mut pathfinding_bytes = 0usize;
+    if let Some(pf) = pathfinding {
+        if pf.total_surfaces > 0 {
+            align16(&mut buf);
+            let start_pf = buf.len();
+            pathfinding_offset = start_pf as u32;
+            buf.resize(buf.len() + std::mem::size_of::<PackPathfindingHeader>(), 0);
+
+            align16(&mut buf);
+            let nodes_offset = buf.len() as u32;
+            let p_nodes: Vec<PackNavNode> = pf
+                .nodes
+                .iter()
+                .map(|n| PackNavNode {
+                    centroid: n.centroid,
+                    surface_index: n.surface_index,
+                    pf_flags: n.pf_flags,
+                    neighbor_count: n.neighbor_count,
+                    neighbors: n.neighbors,
+                })
+                .collect();
+            buf.extend_from_slice(bytemuck::cast_slice(&p_nodes));
+
+            align16(&mut buf);
+            let raw_pf_offset = buf.len() as u32;
+            buf.extend_from_slice(&pf.raw_pf_surfaces);
+
+            let ph = PackPathfindingHeader {
+                total_surfaces: pf.total_surfaces,
+                node_count: p_nodes.len() as u32,
+                nodes_offset,
+                raw_pf_checksum: pf.raw_pf_checksum,
+                raw_pf_offset,
+                raw_pf_len: pf.raw_pf_surfaces.len() as u32,
+                _pad: [0; 2],
+            };
+            let ph_bytes = bytemuck::bytes_of(&ph);
+            buf[pathfinding_offset as usize..pathfinding_offset as usize + ph_bytes.len()]
+                .copy_from_slice(ph_bytes);
+
+            nav_nodes_count = p_nodes.len();
+            pathfinding_bytes = buf.len() - start_pf;
+        }
+    }
+
     let hdr = PackHeader {
         magic: PACK_MAGIC,
         version: PACK_VERSION,
@@ -802,7 +860,7 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
         visibility_offset,
         collision_offset,
         far_tiles_offset,
-        pathfinding_offset: 0,
+        pathfinding_offset,
     };
     buf[..std::mem::size_of::<PackHeader>()].copy_from_slice(bytemuck::bytes_of(&hdr));
     let cl_bytes = bytemuck::cast_slice(&pack_clusters);
@@ -833,6 +891,8 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             far_tile_count,
             far_terrain_bytes,
             collision_tris: collision_tris.len(),
+            nav_nodes: nav_nodes_count,
+            pathfinding_bytes,
             pack_bytes: buf.len(),
         },
     ))

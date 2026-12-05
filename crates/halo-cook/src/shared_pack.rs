@@ -5,12 +5,14 @@
 use crate::map_shader_preset;
 use crate::texture::{cook_texture_clut4, cook_texture_clut8};
 use halo_tags::{
+    ai::{fnv1a_32, ScenarioEncounters},
     model::{ExtractedModel, ModelTriangle},
     HaloMap,
 };
 use pack_format::{
-    quantize_pos, rgb_to_psp5650, ModelId, PackBoneNode, PackModel, PackModelPart,
-    PackModelTexture, PackVertex, SharedPackHeader, SHARED_MAGIC, SHARED_VERSION,
+    quantize_pos, rgb_to_psp5650, ModelId, PackBoneNode, PackEncounter, PackEncountersHeader,
+    PackFiringPos, PackModel, PackModelPart, PackModelTexture, PackSpawnPoint, PackSquad,
+    PackVertex, SharedPackHeader, SHARED_MAGIC, SHARED_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -64,6 +66,9 @@ pub struct SharedCookStats {
     pub texture_vram_bytes: usize,
     pub pack_bytes: usize,
     pub model_summary: Vec<(String, usize, usize)>, // (name, parts, tris)
+    pub encounter_count: usize,
+    pub squad_count: usize,
+    pub firing_pos_count: usize,
 }
 
 fn align16(buf: &mut Vec<u8>) {
@@ -82,7 +87,7 @@ struct CookedSharedTex {
 }
 
 /// Cook the mission's shared models (`shared.hpak`) from `map`.
-pub fn cook_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
+pub fn cook_shared_pack(map: &HaloMap, encounters: Option<&ScenarioEncounters>) -> (Vec<u8>, SharedCookStats) {
     let specs: &[(ModelId, &str, bool)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true),
         (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true),
@@ -321,6 +326,100 @@ pub fn cook_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
         model_summary.push((m.path.clone(), parts.len(), filtered_tris.len()));
     }
 
+    // Step 4.1: Append scenario encounters, squads, spawn points, and firing positions.
+    let mut encounters_offset: u32 = 0;
+    let mut enc_count = 0usize;
+    let mut sq_count = 0usize;
+    let mut fp_count = 0usize;
+    if let Some(sc_enc) = encounters {
+        if !sc_enc.encounters.is_empty() {
+            let mut p_encs: Vec<PackEncounter> = Vec::with_capacity(sc_enc.encounters.len());
+            let mut p_squads: Vec<PackSquad> = Vec::new();
+            let mut p_spawns: Vec<PackSpawnPoint> = Vec::new();
+            let mut p_fps: Vec<PackFiringPos> = Vec::new();
+
+            for e in &sc_enc.encounters {
+                let mut name_buf = [0u8; 32];
+                let nb = e.name.as_bytes();
+                let copy_len = nb.len().min(31);
+                name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
+                let squad_offset = p_squads.len() as u16;
+                for s in &e.squads {
+                    let start_offset = p_spawns.len() as u16;
+                    for sp in &s.starts {
+                        p_spawns.push(PackSpawnPoint { pos: sp.pos, yaw: sp.yaw });
+                    }
+                    p_squads.push(PackSquad {
+                        actor_kind: s.actor_kind,
+                        team: s.team,
+                        weapon_kind: s.weapon_kind,
+                        normal_count: s.normal_count,
+                        start_offset,
+                        start_count: s.starts.len().min(u16::MAX as usize) as u16,
+                        actor_palette_idx: s.actor_palette_idx,
+                        _pad: [0; 3],
+                    });
+                }
+                let fp_offset = p_fps.len() as u16;
+                for fp in &e.firing_positions {
+                    p_fps.push(PackFiringPos {
+                        pos: fp.pos,
+                        group_index: fp.group_index,
+                        cluster_index: fp.cluster_index,
+                    });
+                }
+                p_encs.push(PackEncounter {
+                    name: name_buf,
+                    name_hash: fnv1a_32(e.name.as_bytes()),
+                    bsp_index: e.bsp_index,
+                    squad_offset,
+                    squad_count: e.squads.len().min(u16::MAX as usize) as u16,
+                    firing_pos_offset: fp_offset,
+                    firing_pos_count: e.firing_positions.len().min(u16::MAX as usize) as u16,
+                    total_actors: e.total_actors,
+                });
+            }
+
+            align16(&mut buf);
+            encounters_offset = buf.len() as u32;
+            buf.resize(buf.len() + std::mem::size_of::<PackEncountersHeader>(), 0);
+
+            align16(&mut buf);
+            let encs_off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&p_encs));
+
+            align16(&mut buf);
+            let squads_off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&p_squads));
+
+            align16(&mut buf);
+            let spawns_off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&p_spawns));
+
+            align16(&mut buf);
+            let fps_off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&p_fps));
+
+            let eh = PackEncountersHeader {
+                encounter_count: p_encs.len() as u32,
+                encounters_offset: encs_off,
+                squad_count: p_squads.len() as u32,
+                squads_offset: squads_off,
+                spawn_count: p_spawns.len() as u32,
+                spawns_offset: spawns_off,
+                firing_pos_count: p_fps.len() as u32,
+                firing_pos_offset: fps_off,
+            };
+            let eh_bytes = bytemuck::bytes_of(&eh);
+            buf[encounters_offset as usize..encounters_offset as usize + eh_bytes.len()]
+                .copy_from_slice(eh_bytes);
+
+            enc_count = p_encs.len();
+            sq_count = p_squads.len();
+            fp_count = p_fps.len();
+        }
+    }
+
     let hdr = SharedPackHeader {
         magic: SHARED_MAGIC,
         version: SHARED_VERSION,
@@ -328,7 +427,8 @@ pub fn cook_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
         models_offset,
         texture_count: pack_textures.len() as u32,
         textures_offset,
-        _pad: [0; 2],
+        encounters_offset,
+        _pad: 0,
     };
     buf[..std::mem::size_of::<SharedPackHeader>()].copy_from_slice(bytemuck::bytes_of(&hdr));
     if !pack_models.is_empty() {
@@ -346,6 +446,9 @@ pub fn cook_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
         texture_vram_bytes,
         pack_bytes: buf.len(),
         model_summary,
+        encounter_count: enc_count,
+        squad_count: sq_count,
+        firing_pos_count: fp_count,
     };
     (buf, stats)
 }

@@ -1,6 +1,6 @@
-use halo_cook::{cook_bsp, shared_pack::cook_shared_pack, CookOptions};
+use halo_cook::{cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, CookOptions};
 use pack_format::ViewConfig;
-use halo_tags::HaloMap;
+use halo_tags::{ai::{extract_encounters, extract_pathfinding}, HaloMap};
 use std::{env, fs, path::Path, process};
 
 fn main() {
@@ -82,6 +82,28 @@ fn main() {
         );
     }
 
+    let encounters = extract_encounters(&map, &bsps).unwrap_or_else(|e| {
+        eprintln!("Warning: encounter extraction failed: {}", e);
+        halo_tags::ai::ScenarioEncounters { encounters: Vec::new() }
+    });
+    if !encounters.encounters.is_empty() {
+        let largest = encounters.encounters.iter().max_by_key(|e| e.total_actors);
+        println!(
+            "Encounter Report ({} encounters; largest: {} with {} actors):",
+            encounters.encounters.len(),
+            largest.map(|e| e.name.as_str()).unwrap_or("-"),
+            largest.map(|e| e.total_actors).unwrap_or(0),
+        );
+        for (ei, e) in encounters.encounters.iter().enumerate() {
+            if e.total_actors > 0 || !e.firing_positions.is_empty() {
+                println!(
+                    "    enc[{:2}] {:22} bsp={:2} actors={:2} squads={:2} firing_pos={:3}",
+                    ei, e.name, e.bsp_index, e.total_actors, e.squads.len(), e.firing_positions.len()
+                );
+            }
+        }
+    }
+
     if let Some(dir) = out_dir {
         fs::create_dir_all(&dir).unwrap();
         let targets: Vec<usize> = match bsp_index {
@@ -98,7 +120,8 @@ fn main() {
         };
         for bi in targets {
             let bsp = &bsps[bi];
-            let (pack, stats) = cook_bsp(bsp, &opts).unwrap_or_else(|e| {
+            let pf = extract_pathfinding(&map, bi).ok();
+            let (pack, stats) = cook_bsp_with_pathfinding(bsp, &opts, pf.as_ref()).unwrap_or_else(|e| {
                 eprintln!("Cook failed for BSP {}: {}", bi, e);
                 process::exit(1);
             });
@@ -106,7 +129,7 @@ fn main() {
             fs::write(&out_path, &pack).unwrap();
             let mb = stats.pack_bytes as f64 / (1024.0 * 1024.0);
             println!(
-                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} far_tiles={} ({} KB) | tris={} -> {} (+{:.2}%) | col_tris={} | textures={} ({} KB VRAM, mean_err={:.2}/255)",
+                "Cooked {} -> {} ({:.2} MB / 9.00 MB slot) | clusters={} far_tiles={} ({} KB) | tris={} -> {} (+{:.2}%) | col_tris={} | nav_nodes={} ({} KB) | textures={} ({} KB VRAM, mean_err={:.2}/255)",
                 stats.bsp_name,
                 out_path.display(),
                 mb,
@@ -117,6 +140,8 @@ fn main() {
                 stats.output_triangles,
                 stats.added_triangle_pct,
                 stats.collision_tris,
+                stats.nav_nodes,
+                stats.pathfinding_bytes / 1024,
                 stats.texture_count,
                 stats.texture_vram_bytes / 1024,
                 stats.mean_palette_err,
@@ -127,16 +152,19 @@ fn main() {
             }
         }
         // Step 3.1: Also cook mission shared pack (FP weapons, grenades, characters)
-        let (sh_buf, sh_stats) = cook_shared_pack(&map);
+        let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters));
         let sh_path = Path::new(&dir).join("shared.hpak");
         fs::write(&sh_path, &sh_buf).unwrap();
         println!(
-            "Cooked shared pack -> {} ({:.1} KB / 10 MB row) | models={} textures={} ({} KB VRAM)",
+            "Cooked shared pack -> {} ({:.1} KB / 10 MB row) | models={} textures={} ({} KB VRAM) | encounters={} squads={} firing_pos={}",
             sh_path.display(),
             sh_stats.pack_bytes as f64 / 1024.0,
             sh_stats.model_count,
             sh_stats.texture_count,
             sh_stats.texture_vram_bytes / 1024,
+            sh_stats.encounter_count,
+            sh_stats.squad_count,
+            sh_stats.firing_pos_count,
         );
         for (name, parts, tris) in &sh_stats.model_summary {
             println!("    model {:38} parts={:2} (<=8 bones) tris={}", name, parts, tris);

@@ -2,7 +2,7 @@
 //! real Xbox FP weapon models, projectile models, 20 animated Covenant enemies, blob shadows, and particles.
 use core::ffi::c_void;
 use core::ptr;
-use halo_sim::{sim_sin_cos, Biped, WeaponKind, World};
+use halo_sim::{sim_sin_cos, Biped, ProjectileKind, WeaponKind, World};
 use pack_format::{
     model_part_vertices, model_parts, parse_shared_header, shared_models, shared_textures, ModelId,
     PackModel, PackModelTexture, SurfacePreset,
@@ -278,22 +278,75 @@ impl SharedAssets {
             }
         }
 
-        // 2. Step 3.2: Projectiles in flight (real cooked Frag Grenade model!)
+        // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + glowing Plasma Bolts / Bullets)
+        let mut bolt_cnt = 0usize;
         for p in &world.projectiles {
             if !p.active {
                 continue;
             }
-            if let Some(gm) = gren_m {
+            if p.kind == ProjectileKind::FragGrenade {
+                if let Some(gm) = gren_m {
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadIdentity();
+                    let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
+                    sys::sceGumTranslate(&pos);
+                    let spin = (p.fuse_ticks as f32) * 0.25;
+                    sys::sceGumRotateZ(spin);
+                    sys::sceGumRotateX(spin * 0.7);
+                    tris += self.draw_model(gm, &mut bound_tex, tex_changes);
+                } else {
+                    unmodeled_projectiles += 1;
+                }
+            } else {
+                bolt_cnt += 1;
+            }
+        }
+        if bolt_cnt > 0 {
+            let verts = sys::sceGuGetMemory((bolt_cnt * 6 * core::mem::size_of::<SimpleVert>()) as i32)
+                as *mut SimpleVert;
+            if !verts.is_null() {
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
-                sys::sceGumTranslate(&pos);
-                let spin = (p.fuse_ticks as f32) * 0.25;
-                sys::sceGumRotateZ(spin);
-                sys::sceGumRotateX(spin * 0.7);
-                tris += self.draw_model(gm, &mut bound_tex, tex_changes);
-            } else {
-                unmodeled_projectiles += 1;
+                let mut wi = 0usize;
+                for p in &world.projectiles {
+                    if !p.active || p.kind == ProjectileKind::FragGrenade {
+                        continue;
+                    }
+                    let c = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_E040 } else { 0xFF60_D0FF };
+                    let tail = [
+                        p.pos[0] - p.vel[0] * 0.035,
+                        p.pos[1] - p.vel[1] * 0.035,
+                        p.pos[2] - p.vel[2] * 0.035,
+                    ];
+                    let w = if p.kind == ProjectileKind::PlasmaBolt { 0.065 } else { 0.03 };
+                    let v0 = SimpleVert { color: c, x: p.pos[0], y: p.pos[1], z: p.pos[2] - w };
+                    let v1 = SimpleVert { color: c, x: p.pos[0], y: p.pos[1], z: p.pos[2] + w };
+                    let v2 = SimpleVert { color: c, x: tail[0], y: tail[1], z: tail[2] + w * 0.5 };
+                    let v3 = SimpleVert { color: c, x: tail[0], y: tail[1], z: tail[2] - w * 0.5 };
+                    verts.add(wi).write(v0);
+                    verts.add(wi + 1).write(v1);
+                    verts.add(wi + 2).write(v2);
+                    verts.add(wi + 3).write(v0);
+                    verts.add(wi + 4).write(v2);
+                    verts.add(wi + 5).write(v3);
+                    wi += 6;
+                }
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    wi as i32,
+                    ptr::null_mut(),
+                    verts as *const c_void,
+                );
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::CullFace);
+                tris += (wi / 3) as u32;
             }
         }
 

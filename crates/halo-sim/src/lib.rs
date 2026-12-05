@@ -2,10 +2,12 @@
 //! Builds identically for both PC (host tests & parity runs) and `mipsel-sony-psp`.
 #![no_std]
 
+pub mod ai;
 pub mod collision;
 pub mod controls;
 
-use collision::{raycast, resolve_biped_collision_world, CollisionWorld};
+use ai::{AiState, SoundEvent, MAX_SOUND_EVENTS, TEAM_COVENANT, TEAM_HUMAN};
+use collision::{raycast_world, resolve_biped_collision_world, CollisionWorld};
 use controls::{BindingTable, ControlValues};
 use pack_format::{InputTick, PackCollisionTri};
 use psp_math::sqrtf_approx;
@@ -93,9 +95,13 @@ pub struct Biped {
     pub pitch: f32,
     pub on_ground: bool,
     pub crouching: bool,
+    pub team: u8,
     pub health: f32,
+    pub max_health: f32,
     pub shield: f32,
+    pub max_shield: f32,
     pub shield_delay_ticks: u16,
+    pub hit_flash_ticks: u8,
     pub grenades: u8,
     pub active_weapon: u8, // 0 or 1
     pub weapons: [WeaponSlot; 2],
@@ -126,9 +132,13 @@ impl Biped {
         pitch: 0.0,
         on_ground: false,
         crouching: false,
+        team: TEAM_COVENANT,
         health: 75.0,
+        max_health: 75.0,
         shield: 75.0,
+        max_shield: 75.0,
         shield_delay_ticks: 0,
+        hit_flash_ticks: 0,
         grenades: 4,
         active_weapon: 0,
         weapons: [
@@ -167,6 +177,7 @@ impl Biped {
     pub fn apply_damage(&mut self, amount: f32) {
         self.wake();
         self.shield_delay_ticks = 120; // 4s shield recharge delay
+        self.hit_flash_ticks = 6;
         let mut rem = amount;
         if self.shield > 0.0 {
             let absorbed = rem.min(self.shield);
@@ -183,6 +194,7 @@ impl Biped {
 pub enum ProjectileKind {
     FragGrenade = 0,
     Bullet = 1,
+    PlasmaBolt = 2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,7 +223,7 @@ impl Projectile {
 /// Fast `no_std` sin/cos for simulation yaw/pitch.
 
 /// Fast `no_std` atan2 approximation for patrol facing.
-fn lib_atan2(y: f32, x: f32) -> f32 {
+pub(crate) fn lib_atan2(y: f32, x: f32) -> f32 {
     if x == 0.0 {
         return if y > 0.0 { core::f32::consts::FRAC_PI_2 } else if y < 0.0 { -core::f32::consts::FRAC_PI_2 } else { 0.0 };
     }
@@ -303,6 +315,10 @@ pub struct World {
     pub next_decal_id: u32,
     pub last_shot_hit: bool,
     pub aim_assist_active: bool,
+    pub ai: [AiState; MAX_BIPEDS],
+    pub sounds: [SoundEvent; MAX_SOUND_EVENTS],
+    pub sound_cursor: usize,
+    pub rng_state: u32,
 }
 
 impl World {
@@ -322,11 +338,16 @@ impl World {
             next_decal_id: 1,
             last_shot_hit: false,
             aim_assist_active: false,
+            ai: [AiState::EMPTY; MAX_BIPEDS],
+            sounds: [SoundEvent::EMPTY; MAX_SOUND_EVENTS],
+            sound_cursor: 0,
+            rng_state: 0x1357_9BDF,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
         player.sleeping = false;
         player.is_player = true;
+        player.team = TEAM_HUMAN;
         player.pos = spawn_pos;
         player.yaw = spawn_facing;
         w.bipeds[0] = player;
@@ -478,6 +499,11 @@ impl World {
             mix(&mut h, &[b.grenades, b.active_weapon, b.on_ground as u8, b.crouching as u8]);
             mix(&mut h, &b.weapons[0].mag_ammo.to_le_bytes());
             mix(&mut h, &b.weapons[1].mag_ammo.to_le_bytes());
+            if self.ai[i].enabled {
+                mix(&mut h, &[self.ai[i].behavior as u8, self.ai[i].tier as u8]);
+                mix(&mut h, &self.ai[i].target_idx.to_le_bytes());
+                mix(&mut h, &self.ai[i].chosen_fp.to_le_bytes());
+            }
         }
         for (i, p) in self.projectiles.iter().enumerate() {
             if !p.active {
@@ -622,7 +648,8 @@ impl World {
                 self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
                 self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
 
-                let world_hit = raycast(eye, aim_dir, spec.range_wu, collision_tris);
+                let world_hit = raycast_world(eye, aim_dir, spec.range_wu, col);
+                self.emit_sound(eye, 10.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
                 // Check intersection against non-player bipeds (sphere approx radius 0.35 wu)
@@ -694,11 +721,14 @@ impl World {
             if self.sleeping_enabled && b.sleeping {
                 continue;
             }
-            // Shield recharge
+            if b.hit_flash_ticks > 0 {
+                b.hit_flash_ticks -= 1;
+            }
+            // Shield recharge (respects per-archetype max_shield)
             if b.shield_delay_ticks > 0 {
                 b.shield_delay_ticks -= 1;
-            } else if b.shield < 75.0 && b.health > 0.0 {
-                b.shield = (b.shield + 25.0 * DT).min(75.0);
+            } else if b.max_shield > 0.0 && b.shield < b.max_shield && b.health > 0.0 {
+                b.shield = (b.shield + 25.0 * DT).min(b.max_shield);
             }
 
             let prev_pos = b.pos;
@@ -751,7 +781,7 @@ impl World {
             if self.sleeping_enabled
                 && !b.is_player
                 && b.on_ground
-                && b.shield >= 75.0
+                && b.shield >= b.max_shield
                 && b.shield_delay_ticks == 0
                 && b.pos == prev_pos
                 && b.vel == [0.0; 3]
@@ -760,61 +790,127 @@ impl World {
             }
         }
 
-        // 3. Integrate active projectiles (grenades bounce off collision geometry & detonate)
+        // 3. Integrate active projectiles (grenades bounce & detonate; plasma bolts & bullets fly straight)
         for i in 0..MAX_PROJECTILES {
             if !self.projectiles[i].active {
                 continue;
             }
             let mut p = self.projectiles[i];
-            p.vel[2] += GRAVITY * DT;
-            let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
-            let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
-            if step_len > 1e-5 && !collision_tris.is_empty() {
-                let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                if let Some(hit) = raycast(p.pos, dir, step_len + 0.05, collision_tris) {
-                    // Reflect velocity with restitution 0.45
-                    let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
-                    p.pos = [
-                        hit.point[0] + hit.normal[0] * 0.04,
-                        hit.point[1] + hit.normal[1] * 0.04,
-                        hit.point[2] + hit.normal[2] * 0.04,
-                    ];
-                    p.vel[0] = (p.vel[0] - 1.45 * vn * hit.normal[0]) * 0.7;
-                    p.vel[1] = (p.vel[1] - 1.45 * vn * hit.normal[1]) * 0.7;
-                    p.vel[2] = (p.vel[2] - 1.45 * vn * hit.normal[2]) * 0.7;
+            let owner_idx = p.owner_biped as usize;
+            let owner_team = if owner_idx < MAX_BIPEDS && self.bipeds[owner_idx].active {
+                self.bipeds[owner_idx].team
+            } else {
+                TEAM_HUMAN
+            };
+
+            if p.kind == ProjectileKind::FragGrenade {
+                p.vel[2] += GRAVITY * DT;
+                let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
+                let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+                if step_len > 1e-5 && !collision_tris.is_empty() {
+                    let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                    if let Some(hit) = raycast_world(p.pos, dir, step_len + 0.05, col) {
+                        let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
+                        p.pos = [
+                            hit.point[0] + hit.normal[0] * 0.04,
+                            hit.point[1] + hit.normal[1] * 0.04,
+                            hit.point[2] + hit.normal[2] * 0.04,
+                        ];
+                        p.vel[0] = (p.vel[0] - 1.45 * vn * hit.normal[0]) * 0.7;
+                        p.vel[1] = (p.vel[1] - 1.45 * vn * hit.normal[1]) * 0.7;
+                        p.vel[2] = (p.vel[2] - 1.45 * vn * hit.normal[2]) * 0.7;
+                    } else {
+                        p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                    }
                 } else {
                     p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                 }
-            } else {
-                p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
-            }
 
-            if p.fuse_ticks > 0 {
-                p.fuse_ticks -= 1;
-                self.projectiles[i] = p;
+                if p.fuse_ticks > 0 {
+                    p.fuse_ticks -= 1;
+                    self.projectiles[i] = p;
+                } else {
+                    // Detonate: splash damage within 2.5 wu (~7.6 m)
+                    let blast_r = 2.5f32;
+                    for b in self.bipeds.iter_mut() {
+                        if !b.active || b.health <= 0.0 {
+                            continue;
+                        }
+                        let dx = b.pos[0] - p.pos[0];
+                        let dy = b.pos[1] - p.pos[1];
+                        let dz = (b.pos[2] + 0.35) - p.pos[2];
+                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        if d < blast_r {
+                            let dmg = 120.0 * (1.0 - d / blast_r);
+                            b.apply_damage(dmg);
+                        }
+                    }
+                    self.emit_sound(p.pos, 16.0, owner_team);
+                    for k in 0..8 {
+                        let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+                        let (sa, ca) = sim_sin_cos(ang);
+                        self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.28, 16);
+                    }
+                    self.projectiles[i].active = false;
+                }
             } else {
-                // Detonate: splash damage within 2.5 wu (~7.6 m)
-                let blast_r = 2.5f32;
-                for b in self.bipeds.iter_mut() {
-                    if !b.active || b.health <= 0.0 {
-                        continue;
+                // PlasmaBolt or Bullet: straight trajectory with world & biped impact detection
+                let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
+                let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+                let mut hit_something = false;
+                if step_len > 1e-5 {
+                    let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                    let world_hit = if !collision_tris.is_empty() {
+                        raycast_world(p.pos, dir, step_len + 0.04, col)
+                    } else {
+                        None
+                    };
+                    let max_bt = world_hit.map_or(step_len + 0.04, |h| h.t);
+
+                    // Check opposing bipeds along segment
+                    let mut hit_b: Option<(usize, f32)> = None;
+                    for (bi, tb) in self.bipeds.iter().enumerate() {
+                        if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                            continue;
+                        }
+                        let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
+                        let oc = [tc[0] - p.pos[0], tc[1] - p.pos[1], tc[2] - p.pos[2]];
+                        let proj = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
+                        if proj < -0.25 || proj > max_bt + 0.25 {
+                            continue;
+                        }
+                        let clamped = proj.clamp(0.0, max_bt);
+                        let dx = p.pos[0] + dir[0] * clamped - tc[0];
+                        let dy = p.pos[1] + dir[1] * clamped - tc[1];
+                        let dz = p.pos[2] + dir[2] * clamped - tc[2];
+                        if dx * dx + dy * dy + dz * dz <= 0.36 * 0.36
+                            && hit_b.map_or(true, |(_, bt)| clamped < bt)
+                        {
+                            hit_b = Some((bi, clamped));
+                        }
                     }
-                    let dx = b.pos[0] - p.pos[0];
-                    let dy = b.pos[1] - p.pos[1];
-                    let dz = (b.pos[2] + 0.35) - p.pos[2];
-                    let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                    if d < blast_r {
-                        let dmg = 120.0 * (1.0 - d / blast_r);
-                        b.apply_damage(dmg);
+
+                    if let Some((bi, ht)) = hit_b {
+                        let dmg = if p.kind == ProjectileKind::PlasmaBolt { 8.5 } else { 6.5 };
+                        self.bipeds[bi].apply_damage(dmg);
+                        let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
+                        let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
+                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.16, 7);
+                        hit_something = true;
+                    } else if let Some(wh) = world_hit {
+                        let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
+                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.10, 6);
+                        hit_something = true;
+                    } else {
+                        p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                     }
                 }
-                // Grenade detonation particle burst (8 sprites)
-                for k in 0..8 {
-                    let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
-                    let (sa, ca) = sim_sin_cos(ang);
-                    self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.28, 16);
+                if hit_something || p.fuse_ticks == 0 {
+                    self.projectiles[i].active = false;
+                } else {
+                    p.fuse_ticks -= 1;
+                    self.projectiles[i] = p;
                 }
-                self.projectiles[i].active = false;
             }
         }
 
@@ -949,5 +1045,186 @@ mod tests {
         assert!(w_psp.last_shot_hit);
         assert!((w_psp.bipeds[t_psp].shield - (75.0 - WEAPON_AR.damage)).abs() < 1e-3);
         assert_eq!(w_psp.player().weapons[0].mag_ammo, 59);
+    }
+}
+
+#[cfg(test)]
+mod phase4_ai_tests {
+    use super::*;
+    use crate::ai::{AiBehavior, AiTier, AiViewParams, MAX_30HZ_AI};
+    use crate::collision::{make_collision_tri, CollisionWorld};
+    use pack_format::{PackFiringPos, PackNavNode};
+
+    #[test]
+    fn step_4_3_perception_sight_los_and_hearing() {
+        // Wall between x=0 and x=4 at x=2
+        let wall = [
+            make_collision_tri([2.0, -5.0, -1.0], [2.0, 5.0, -1.0], [2.0, 5.0, 4.0]),
+            make_collision_tri([2.0, -5.0, -1.0], [2.0, 5.0, 4.0], [2.0, -5.0, 4.0]),
+        ];
+        let col = CollisionWorld::from_flat(&wall);
+
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // Elite at x=4 facing player (yaw=PI) — wall blocks sight!
+        let ei = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [4.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let view = AiViewParams::from_player(&w);
+        w.step_ai(col, &[], &[], view, false);
+        assert!(!w.ai[ei].seen_target, "wall must block AI line of sight");
+        assert!(!w.ai[ei].heard_target);
+
+        // Player fires -> sound crosses wall -> AI hears it!
+        w.emit_sound([0.0, 0.0, 0.6], 10.0, TEAM_HUMAN);
+        w.step_ai(col, &[], &[], view, false);
+        assert!(!w.ai[ei].seen_target);
+        assert!(w.ai[ei].heard_target, "AI must hear gunfire through wall");
+        assert!(w.ai[ei].alert_ticks > 0);
+
+        // Without wall -> AI sees player directly!
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.ai[ei].seen_target, "AI must see player with clear LOS");
+        assert_eq!(w.ai[ei].behavior, AiBehavior::Attack);
+    }
+
+    #[test]
+    fn step_4_4_pathfinding_moves_ai_along_walkable_nodes_to_firing_pos() {
+        // 3 connected walkable nodes from x=0 -> x=3 -> x=6
+        let nodes = [
+            PackNavNode { centroid: [0.0, 0.0, 0.0], surface_index: 0, pf_flags: 64, neighbor_count: 1, neighbors: [1, u16::MAX, u16::MAX, u16::MAX] },
+            PackNavNode { centroid: [3.0, 0.0, 0.0], surface_index: 1, pf_flags: 64, neighbor_count: 2, neighbors: [0, 2, u16::MAX, u16::MAX] },
+            PackNavNode { centroid: [6.0, 0.0, 0.0], surface_index: 2, pf_flags: 64, neighbor_count: 1, neighbors: [1, u16::MAX, u16::MAX, u16::MAX] },
+        ];
+        let fps = [PackFiringPos { pos: [6.0, 0.0, 0.0], group_index: 0, cluster_index: 0 }];
+        let mut w = World::new([15.0, 0.0, 0.0], core::f32::consts::PI);
+        let ei = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [0.0, 0.0, 0.0], 0.0, 0, 1).unwrap();
+        w.ai[ei].alert_ticks = 200; // alerted, target out of sight -> MoveToFiringPos
+
+        let start_x = w.bipeds[ei].pos[0];
+        let view = AiViewParams::from_player(&w);
+        for _ in 0..30 {
+            w.step_ai(CollisionWorld::EMPTY, &nodes, &fps, view, false);
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert_eq!(w.ai[ei].chosen_fp, 0);
+        assert!(w.bipeds[ei].pos[0] > start_x + 0.8, "AI should move along nav nodes toward firing position");
+    }
+
+    #[test]
+    fn step_4_5_and_4_6_combat_shoot_cover_flee_and_grenades() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let elite = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [4.5, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let grunt = w.spawn_ai_actor(3, TEAM_COVENANT, 3, [5.0, 1.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let marine = w.spawn_ai_actor(0, TEAM_HUMAN, 0, [0.8, -1.0, 0.0], 0.0, 0, 0).unwrap();
+        w.ai[elite].grenade_cd = 0;
+
+        let mut shots = 0usize;
+        let mut grenades = 0usize;
+        for _ in 0..120 {
+            let view = AiViewParams::from_player(&w);
+            let st = w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+            shots += st.shots_fired;
+            grenades += st.grenades_thrown;
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert!(shots > 0, "Combat AI must fire weapons");
+        assert!(grenades > 0, "Elite AI must throw grenades at mid-range");
+        assert!(w.ai[marine].target_idx == elite as i16 || w.ai[marine].target_idx == grunt as i16 || w.ai[marine].alert_ticks > 0);
+
+        // Low shield triggers Elite TakeCover
+        w.bipeds[elite].health = 75.0;
+        w.bipeds[elite].shield = 5.0;
+        let view = AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[elite].behavior, AiBehavior::TakeCover);
+
+        // Low health triggers Grunt Flee
+        w.bipeds[grunt].health = 10.0;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[grunt].behavior, AiBehavior::Flee);
+    }
+
+    #[test]
+    fn step_4_7_scheduler_900_ticks_strict_invariants() {
+        // 36 AI spread across <15m (20 actors), 15..40m (8 actors), and >40m (8 actors)
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        for i in 0..20usize {
+            let x = 1.5 + (i % 5) as f32 * 0.5;
+            let y = -2.0 + (i / 5) as f32 * 0.8;
+            w.spawn_ai_actor(2, TEAM_COVENANT, 2, [x, y, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        }
+        for i in 0..8usize {
+            // 25..35 m = 8.2..11.5 wu (behind player so NOT in view -> 10 Hz tier)
+            let x = -8.5 - (i as f32) * 0.35;
+            w.spawn_ai_actor(3, TEAM_COVENANT, 3, [x, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        }
+        for i in 0..8usize {
+            // 50..70 m = 16.4..23.0 wu (beyond 40 m -> 2 Hz tier)
+            let x = -18.0 - (i as f32) * 0.8;
+            w.spawn_ai_actor(3, TEAM_COVENANT, 3, [x, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        }
+
+        // Track consecutive ticks since last update for stable 10 Hz (period 3) and 2 Hz (period 15) actors
+        let mut last_tick_updated: [Option<u32>; MAX_BIPEDS] = [None; MAX_BIPEDS];
+        let mut prev_tier: [Option<AiTier>; MAX_BIPEDS] = [None; MAX_BIPEDS];
+        let mut violations_30hz = 0usize;
+        let mut violations_rate = 0usize;
+
+        for t in 0..900u32 {
+            w.tick_count = t;
+            let view = AiViewParams::from_player(&w);
+            let st = w.step_ai(CollisionWorld::EMPTY, &[], &[], view, true);
+            if st.group_30hz_size > MAX_30HZ_AI {
+                violations_30hz += 1;
+            }
+            for i in 1..MAX_BIPEDS {
+                if !w.bipeds[i].active || !w.ai[i].enabled {
+                    continue;
+                }
+                let tier = w.ai[i].tier;
+                let ran = match tier {
+                    AiTier::Hz30 => true,
+                    AiTier::Hz10 => (t % 3) as u8 == w.ai[i].phase_10hz,
+                    AiTier::Hz2 => (t % 15) as u8 == w.ai[i].phase_2hz,
+                };
+                if prev_tier[i] == Some(tier) && ran {
+                    if let Some(lt) = last_tick_updated[i] {
+                        let delta = t - lt;
+                        match tier {
+                            AiTier::Hz10 if delta != 3 => violations_rate += 1,
+                            AiTier::Hz2 if delta != 15 => violations_rate += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                if prev_tier[i] != Some(tier) {
+                    last_tick_updated[i] = if ran { Some(t) } else { None };
+                    prev_tier[i] = Some(tier);
+                } else if ran {
+                    last_tick_updated[i] = Some(t);
+                }
+            }
+        }
+        assert_eq!(violations_30hz, 0, "30 Hz group exceeded 16 AI on some tick");
+        assert_eq!(violations_rate, 0, "10 Hz or 2 Hz actor broke its update cadence");
+    }
+
+    #[test]
+    fn step_4_9_large_fight_scene_is_bit_deterministic() {
+        let run = || {
+            let mut w = World::new([-55.43, 0.80, 0.0], 0.0);
+            let n = w.spawn_a10_large_fight();
+            assert!(n >= 17, "large fight must spawn >= 17 AI");
+            let mut hashes = [0u64; 6];
+            for t in 0..180usize {
+                let view = AiViewParams::from_player(&w);
+                let st = w.step_ai(CollisionWorld::EMPTY, &[], &[], view, true);
+                assert!(st.group_30hz_size <= MAX_30HZ_AI);
+                w.tick_controls(ControlValues::default(), &[]);
+                if (t + 1) % 30 == 0 {
+                    hashes[t / 30] = w.world_state_hash();
+                }
+            }
+            hashes
+        };
+        assert_eq!(run(), run(), "large-fight scene must be bit-for-bit deterministic");
     }
 }

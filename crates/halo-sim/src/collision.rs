@@ -411,3 +411,270 @@ mod tests {
         assert!(res.pos[0] <= 2.0 - 0.23, "passed through wall: x={}", res.pos[0]);
     }
 }
+
+/// Grid-accelerated raycast using 2D DDA across the collision spatial grid.
+/// Returns the closest hit along `[0, max_t]`, matching `raycast()` on the full triangle list.
+pub fn raycast_world(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+    world: CollisionWorld<'_>,
+) -> Option<RayHit> {
+    let Some(hdr) = world.header else {
+        return raycast(origin, dir, max_t, world.tris);
+    };
+    let dim = hdr.grid_dim as i32;
+    if dim <= 0 || world.cells.len() < (dim * dim) as usize {
+        return raycast(origin, dir, max_t, world.tris);
+    }
+
+    let end_p = [
+        origin[0] + dir[0] * max_t,
+        origin[1] + dir[1] * max_t,
+        origin[2] + dir[2] * max_t,
+    ];
+    let rx_min = origin[0].min(end_p[0]);
+    let rx_max = origin[0].max(end_p[0]);
+    let ry_min = origin[1].min(end_p[1]);
+    let ry_max = origin[1].max(end_p[1]);
+    let rz_min = origin[2].min(end_p[2]);
+    let rz_max = origin[2].max(end_p[2]);
+
+    let gx0 = (((rx_min - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+    let gx1 = (((rx_max - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+    let gy0 = (((ry_min - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+    let gy1 = (((ry_max - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+
+    let mut best_t = max_t;
+    let mut best_hit: Option<RayHit> = None;
+
+    // For short rays spanning <= 9 cells, direct loop over overlapped cells is branch-minimal.
+    // For longer rays, step along X/Y grid cells using 2D DDA.
+    let span = (gx1 - gx0 + 1) * (gy1 - gy0 + 1);
+    if span <= 16 {
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                let cell = world.cells[(gy * dim + gx) as usize];
+                let s = cell.start as usize;
+                let e = (s + cell.count as usize).min(world.tris.len());
+                test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], &mut best_t, &mut best_hit);
+            }
+        }
+        return best_hit;
+    }
+
+    // 2D DDA from start cell to end cell (capped at 2*dim steps)
+    let mut cx = (((origin[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+    let mut cy = (((origin[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+    let cell_w = 1.0 / hdr.grid_inv_cell[0].max(1e-6);
+    let cell_h = 1.0 / hdr.grid_inv_cell[1].max(1e-6);
+    let step_x: i32 = if dir[0] > 1e-6 { 1 } else if dir[0] < -1e-6 { -1 } else { 0 };
+    let step_y: i32 = if dir[1] > 1e-6 { 1 } else if dir[1] < -1e-6 { -1 } else { 0 };
+    let t_delta_x = if step_x != 0 { (cell_w / dir[0]).abs() } else { 1e30 };
+    let t_delta_y = if step_y != 0 { (cell_h / dir[1]).abs() } else { 1e30 };
+    let mut t_max_x = if step_x > 0 {
+        (hdr.grid_min[0] + ((cx + 1) as f32) * cell_w - origin[0]) / dir[0]
+    } else if step_x < 0 {
+        (hdr.grid_min[0] + (cx as f32) * cell_w - origin[0]) / dir[0]
+    } else {
+        1e30
+    };
+    let mut t_max_y = if step_y > 0 {
+        (hdr.grid_min[1] + ((cy + 1) as f32) * cell_h - origin[1]) / dir[1]
+    } else if step_y < 0 {
+        (hdr.grid_min[1] + (cy as f32) * cell_h - origin[1]) / dir[1]
+    } else {
+        1e30
+    };
+
+    for _ in 0..(dim * 2 + 2) {
+        let cell = world.cells[(cy * dim + cx) as usize];
+        let s = cell.start as usize;
+        let e = (s + cell.count as usize).min(world.tris.len());
+        test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], &mut best_t, &mut best_hit);
+        let next_t = t_max_x.min(t_max_y);
+        if next_t > best_t || next_t > max_t {
+            break;
+        }
+        if t_max_x < t_max_y {
+            cx += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            cy += step_y;
+            t_max_y += t_delta_y;
+        }
+        if cx < 0 || cx >= dim || cy < 0 || cy >= dim {
+            break;
+        }
+    }
+    best_hit
+}
+
+#[inline]
+fn test_tri_slice(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    rx_min: f32,
+    rx_max: f32,
+    ry_min: f32,
+    ry_max: f32,
+    rz_min: f32,
+    rz_max: f32,
+    tris: &[PackCollisionTri],
+    best_t: &mut f32,
+    best_hit: &mut Option<RayHit>,
+) {
+    for tri in tris {
+        if (tri.v0[0] > rx_max && tri.v1[0] > rx_max && tri.v2[0] > rx_max)
+            || (tri.v0[0] < rx_min && tri.v1[0] < rx_min && tri.v2[0] < rx_min)
+            || (tri.v0[1] > ry_max && tri.v1[1] > ry_max && tri.v2[1] > ry_max)
+            || (tri.v0[1] < ry_min && tri.v1[1] < ry_min && tri.v2[1] < ry_min)
+            || (tri.v0[2] > rz_max && tri.v1[2] > rz_max && tri.v2[2] > rz_max)
+            || (tri.v0[2] < rz_min && tri.v1[2] < rz_min && tri.v2[2] < rz_min)
+        {
+            continue;
+        }
+        let e1 = sub(tri.v1, tri.v0);
+        let e2 = sub(tri.v2, tri.v0);
+        let p = cross(dir, e2);
+        let det = dot(e1, p);
+        if det.abs() < 1e-6 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = sub(origin, tri.v0);
+        let u = dot(tvec, p) * inv_det;
+        if u < 0.0 || u > 1.0 {
+            continue;
+        }
+        let q = cross(tvec, e1);
+        let v = dot(dir, q) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = dot(e2, q) * inv_det;
+        if t > 1e-4 && t < *best_t {
+            *best_t = t;
+            *best_hit = Some(RayHit {
+                t,
+                point: [
+                    origin[0] + dir[0] * t,
+                    origin[1] + dir[1] * t,
+                    origin[2] + dir[2] * t,
+                ],
+                normal: tri.normal,
+            });
+        }
+    }
+}
+
+/// Fast early-out line-of-sight occlusion test using 2D DDA across spatial grid cells.
+/// Returns `true` as soon as ANY triangle blocks `[0, max_t]`.
+pub fn raycast_blocked_world(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+    world: CollisionWorld<'_>,
+) -> bool {
+    let Some(hdr) = world.header else {
+        return raycast(origin, dir, max_t, world.tris).is_some();
+    };
+    let dim = hdr.grid_dim as i32;
+    if dim <= 0 || world.cells.len() < (dim * dim) as usize {
+        return raycast(origin, dir, max_t, world.tris).is_some();
+    }
+
+    let end_p = [
+        origin[0] + dir[0] * max_t,
+        origin[1] + dir[1] * max_t,
+        origin[2] + dir[2] * max_t,
+    ];
+    let rx_min = origin[0].min(end_p[0]);
+    let rx_max = origin[0].max(end_p[0]);
+    let ry_min = origin[1].min(end_p[1]);
+    let ry_max = origin[1].max(end_p[1]);
+    let rz_min = origin[2].min(end_p[2]);
+    let rz_max = origin[2].max(end_p[2]);
+
+    let mut cx = (((origin[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+    let mut cy = (((origin[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+    let end_x = (((end_p[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+    let end_y = (((end_p[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+
+    let cell_w = 1.0 / hdr.grid_inv_cell[0].max(1e-6);
+    let cell_h = 1.0 / hdr.grid_inv_cell[1].max(1e-6);
+    let step_x: i32 = if dir[0] > 1e-6 { 1 } else if dir[0] < -1e-6 { -1 } else { 0 };
+    let step_y: i32 = if dir[1] > 1e-6 { 1 } else if dir[1] < -1e-6 { -1 } else { 0 };
+    let t_delta_x = if step_x != 0 { (cell_w / dir[0]).abs() } else { 1e30 };
+    let t_delta_y = if step_y != 0 { (cell_h / dir[1]).abs() } else { 1e30 };
+    let mut t_max_x = if step_x > 0 {
+        (hdr.grid_min[0] + ((cx + 1) as f32) * cell_w - origin[0]) / dir[0]
+    } else if step_x < 0 {
+        (hdr.grid_min[0] + (cx as f32) * cell_w - origin[0]) / dir[0]
+    } else {
+        1e30
+    };
+    let mut t_max_y = if step_y > 0 {
+        (hdr.grid_min[1] + ((cy + 1) as f32) * cell_h - origin[1]) / dir[1]
+    } else if step_y < 0 {
+        (hdr.grid_min[1] + (cy as f32) * cell_h - origin[1]) / dir[1]
+    } else {
+        1e30
+    };
+
+    for _ in 0..(dim * 2 + 2) {
+        let cell = world.cells[(cy * dim + cx) as usize];
+        let s = cell.start as usize;
+        let e = (s + cell.count as usize).min(world.tris.len());
+        for tri in &world.tris[s..e] {
+            if (tri.v0[0] > rx_max && tri.v1[0] > rx_max && tri.v2[0] > rx_max)
+                || (tri.v0[0] < rx_min && tri.v1[0] < rx_min && tri.v2[0] < rx_min)
+                || (tri.v0[1] > ry_max && tri.v1[1] > ry_max && tri.v2[1] > ry_max)
+                || (tri.v0[1] < ry_min && tri.v1[1] < ry_min && tri.v2[1] < ry_min)
+                || (tri.v0[2] > rz_max && tri.v1[2] > rz_max && tri.v2[2] > rz_max)
+                || (tri.v0[2] < rz_min && tri.v1[2] < rz_min && tri.v2[2] < rz_min)
+            {
+                continue;
+            }
+            let e1 = sub(tri.v1, tri.v0);
+            let e2 = sub(tri.v2, tri.v0);
+            let p = cross(dir, e2);
+            let det = dot(e1, p);
+            if det.abs() < 1e-6 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = sub(origin, tri.v0);
+            let u = dot(tvec, p) * inv_det;
+            if u < 0.0 || u > 1.0 {
+                continue;
+            }
+            let q = cross(tvec, e1);
+            let v = dot(dir, q) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = dot(e2, q) * inv_det;
+            if t > 1e-4 && t < max_t {
+                return true;
+            }
+        }
+        if cx == end_x && cy == end_y {
+            break;
+        }
+        if t_max_x.min(t_max_y) > max_t {
+            break;
+        }
+        if t_max_x < t_max_y {
+            cx += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            cy += step_y;
+            t_max_y += t_delta_y;
+        }
+        if cx < 0 || cx >= dim || cy < 0 || cy >= dim {
+            break;
+        }
+    }
+    false
+}

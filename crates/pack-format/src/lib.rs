@@ -566,7 +566,9 @@ pub struct SharedPackHeader {
     pub models_offset: u32,
     pub texture_count: u32,
     pub textures_offset: u32,
-    pub _pad: [u32; 2],
+    /// Byte offset to `PackEncountersHeader` inside `shared.hpak` (0 if none, Step 4.1).
+    pub encounters_offset: u32,
+    pub _pad: u32,
 }
 
 /// Texture format inside `PackTexture::mip_count` / `PackModelTexture`: 8 = PsmT8 (256 colors), 4 = PsmT4 (16 colors).
@@ -684,5 +686,181 @@ mod shared_pack_tests {
         assert_eq!(core::mem::size_of::<PackModel>(), 64);
         assert_eq!(core::mem::size_of::<PackModelPart>(), 32);
         assert_eq!(core::mem::size_of::<PackBoneNode>(), 32);
+    }
+}
+
+// ================= Phase 4: Encounters & Pathfinding (Steps 4.1 & 4.2) =================
+
+/// Header at `SharedPackHeader::encounters_offset` (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackEncountersHeader {
+    pub encounter_count: u32,
+    pub encounters_offset: u32,
+    pub squad_count: u32,
+    pub squads_offset: u32,
+    pub spawn_count: u32,
+    pub spawns_offset: u32,
+    pub firing_pos_count: u32,
+    pub firing_pos_offset: u32,
+}
+
+/// One scenario encounter packed into `shared.hpak` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackEncounter {
+    pub name: [u8; 32],
+    pub name_hash: u32,
+    pub bsp_index: i16,
+    pub squad_offset: u16,
+    pub squad_count: u16,
+    pub firing_pos_offset: u16,
+    pub firing_pos_count: u16,
+    pub total_actors: u16,
+}
+
+impl PackEncounter {
+    pub fn name_str(&self) -> &str {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+/// One squad inside a `PackEncounter` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackSquad {
+    /// 0=Marine, 1=Crewman, 2=Elite, 3=Grunt, 4=Jackal
+    pub actor_kind: u8,
+    /// 0=Human, 1=Covenant
+    pub team: u8,
+    /// 0=AssaultRifle, 1=Pistol, 2=PlasmaRifle, 3=PlasmaPistol, 4=Needler
+    pub weapon_kind: u8,
+    pub normal_count: u8,
+    pub start_offset: u16,
+    pub start_count: u16,
+    pub actor_palette_idx: i16,
+    pub _pad: [u16; 3],
+}
+
+/// One squad starting location (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackSpawnPoint {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+}
+
+/// One encounter firing position (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackFiringPos {
+    pub pos: [f32; 3],
+    pub group_index: i16,
+    pub cluster_index: i16,
+}
+
+pub fn shared_encounters<'a>(
+    bytes: &'a [u8],
+    hdr: &SharedPackHeader,
+) -> Option<(&'a [PackEncounter], &'a [PackSquad], &'a [PackSpawnPoint], &'a [PackFiringPos])> {
+    if hdr.encounters_offset == 0 {
+        return None;
+    }
+    let off = hdr.encounters_offset as usize;
+    let eh_sz = core::mem::size_of::<PackEncountersHeader>();
+    if off.checked_add(eh_sz)? > bytes.len() {
+        return None;
+    }
+    let eh: &PackEncountersHeader = bytemuck::try_from_bytes(&bytes[off..off + eh_sz]).ok()?;
+
+    let e_start = eh.encounters_offset as usize;
+    let e_end = e_start.checked_add((eh.encounter_count as usize).checked_mul(core::mem::size_of::<PackEncounter>())?)?;
+    let s_start = eh.squads_offset as usize;
+    let s_end = s_start.checked_add((eh.squad_count as usize).checked_mul(core::mem::size_of::<PackSquad>())?)?;
+    let p_start = eh.spawns_offset as usize;
+    let p_end = p_start.checked_add((eh.spawn_count as usize).checked_mul(core::mem::size_of::<PackSpawnPoint>())?)?;
+    let f_start = eh.firing_pos_offset as usize;
+    let f_end = f_start.checked_add((eh.firing_pos_count as usize).checked_mul(core::mem::size_of::<PackFiringPos>())?)?;
+    if e_end > bytes.len() || s_end > bytes.len() || p_end > bytes.len() || f_end > bytes.len() {
+        return None;
+    }
+
+    let encs = bytemuck::try_cast_slice(&bytes[e_start..e_end]).ok()?;
+    let squads = bytemuck::try_cast_slice(&bytes[s_start..s_end]).ok()?;
+    let spawns = bytemuck::try_cast_slice(&bytes[p_start..p_end]).ok()?;
+    let fps = bytemuck::try_cast_slice(&bytes[f_start..f_end]).ok()?;
+    Some((encs, squads, spawns, fps))
+}
+
+/// Header at `PackHeader::pathfinding_offset` inside a level section pack (32 bytes, Step 4.2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackPathfindingHeader {
+    /// Total collision BSP surfaces in the source `sbsp` (`== raw_pf_len`).
+    pub total_surfaces: u32,
+    /// Number of walkable pathfinding surfaces (`pf_flags & 0x40 != 0`).
+    pub node_count: u32,
+    /// Offset from start of pack to `PackNavNode` array.
+    pub nodes_offset: u32,
+    /// FNV-1a 32-bit checksum of the source `pathfinding_surfaces` byte slice.
+    pub raw_pf_checksum: u32,
+    /// Offset from start of pack to raw `pathfinding_surfaces` bytes (1 byte/surface).
+    pub raw_pf_offset: u32,
+    pub raw_pf_len: u32,
+    pub _pad: [u32; 2],
+}
+
+/// One walkable surface navigation node (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackNavNode {
+    pub centroid: [f32; 3],
+    pub surface_index: u16,
+    pub pf_flags: u8,
+    pub neighbor_count: u8,
+    pub neighbors: [u16; 4],
+}
+
+pub fn pack_pathfinding<'a>(
+    bytes: &'a [u8],
+    hdr: &PackHeader,
+) -> Option<(&'a PackPathfindingHeader, &'a [PackNavNode], &'a [u8])> {
+    if hdr.pathfinding_offset == 0 {
+        return None;
+    }
+    let off = hdr.pathfinding_offset as usize;
+    let ph_sz = core::mem::size_of::<PackPathfindingHeader>();
+    if off.checked_add(ph_sz)? > bytes.len() {
+        return None;
+    }
+    let ph: &PackPathfindingHeader = bytemuck::try_from_bytes(&bytes[off..off + ph_sz]).ok()?;
+    let n_start = ph.nodes_offset as usize;
+    let n_end = n_start.checked_add((ph.node_count as usize).checked_mul(core::mem::size_of::<PackNavNode>())?)?;
+    let r_start = ph.raw_pf_offset as usize;
+    let r_end = r_start.checked_add(ph.raw_pf_len as usize)?;
+    if n_end > bytes.len() || r_end > bytes.len() {
+        return None;
+    }
+    let nodes = bytemuck::try_cast_slice(&bytes[n_start..n_end]).ok()?;
+    let raw = &bytes[r_start..r_end];
+    Some((ph, nodes, raw))
+}
+
+#[cfg(test)]
+mod phase4_format_tests {
+    use super::*;
+
+    #[test]
+    fn phase4_structs_are_aligned() {
+        assert_eq!(core::mem::size_of::<PackHeader>(), 40);
+        assert_eq!(core::mem::size_of::<SharedPackHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackEncountersHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackEncounter>(), 48);
+        assert_eq!(core::mem::size_of::<PackSquad>(), 16);
+        assert_eq!(core::mem::size_of::<PackSpawnPoint>(), 16);
+        assert_eq!(core::mem::size_of::<PackFiringPos>(), 16);
+        assert_eq!(core::mem::size_of::<PackPathfindingHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackNavNode>(), 24);
     }
 }

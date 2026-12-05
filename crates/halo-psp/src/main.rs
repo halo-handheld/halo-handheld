@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use halo_prof::{elapsed_us, us_to_ms, FrameSample};
 use halo_sim::{collision::CollisionWorld, sim_sin_cos, WeaponKind, World};
 use memory::BootMemory;
+use halo_sim::ai::AiViewParams;
+use pack_format::{pack_pathfinding, parse_shared_header, shared_encounters};
 use pack_format::{
     batch_vertices, cluster_batches, cluster_vertices, cluster_visible, far_tile_far_vertices,
     far_tile_near_batches, pack_clusters, pack_collision, pack_far_tiles, pack_textures,
@@ -369,11 +371,8 @@ unsafe fn psp_main_inner() {
     // Initialize World in mission arena (no stack blowup!)
     world_ptr.write(World::new(spawn_pos, spawn_facing));
     let world: &mut World = &mut *world_ptr;
-    if map_tag == "A10" {
-        world.spawn_pillar_of_autumn_20_enemies();
-    }
 
-    // Step 3.1: Load mission shared.hpak (FP weapons, Frag Grenade, Elite, Grunt, Marine) into mission arena
+    // Step 3.1 & 4.1: Load mission shared.hpak (models + cooked encounters/squads/firing positions)
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(2 * 1024 * 1024) {
@@ -391,18 +390,76 @@ unsafe fn psp_main_inner() {
         }
     }
 
-    // Optional Step 2.1 deterministic input file (`a10_route.inp`, up to 1000 ticks = 8 KB)
+    // Optional deterministic input files:
+    // - `ai_stress.inp`: triggers Step 4.9 Large-Fight Scene (20 combat AI, >=17 within 15 m)
+    // - `a10_route.inp` / `fight.inp`: triggers real cooked encounter fight in `a10a`
     let mut input_file_ptr: *const InputTick = ptr::null();
     let mut input_file_len: usize = 0;
+    let mut ai_stress_mode = false;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1000 * core::mem::size_of::<InputTick>()) {
         let slice = core::slice::from_raw_parts_mut(buf_ptr, 1000 * core::mem::size_of::<InputTick>());
-        if let Some((n, _)) = try_load_file(
-            &[b"ms0:/PSP/GAME/HALO/a10_route.inp\0", b"a10_route.inp\0"],
+        if let Some((n, idx)) = try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/ai_stress.inp\0",
+                b"ai_stress.inp\0",
+                b"ms0:/PSP/GAME/HALO/a10_route.inp\0",
+                b"a10_route.inp\0",
+            ],
             slice,
         ) {
             input_file_len = n / core::mem::size_of::<InputTick>();
             input_file_ptr = buf_ptr as *const InputTick;
+            ai_stress_mode = idx <= 1;
         }
+    }
+
+    // Step 4.1 & 4.9: Spawn cooked encounters (or large-fight stress scene)
+    let mut loaded_encounters = 0usize;
+    let mut loaded_nav_nodes = 0usize;
+    if let Some(plen) = pack_len {
+        let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+        if let Some(hdr) = parse_header(bytes) {
+            if let Some((ph, _nodes, _raw)) = pack_pathfinding(bytes, hdr) {
+                loaded_nav_nodes = ph.node_count as usize;
+            }
+        }
+    }
+    if !shared_ptr.is_null() {
+        let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
+        if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
+            if let Some((encs, squads, spawns, fps)) = shared_encounters(sh_bytes, sh_hdr) {
+                loaded_encounters = encs.len();
+                if ai_stress_mode {
+                    let _ = world.spawn_a10_large_fight();
+                } else if map_tag == "A10" {
+                    // Spawn real a10a Cryo Bay & First-Fight encounters (Marines + Covenant)!
+                    for e in encs {
+                        let nm = e.name_str();
+                        if nm == "cryo_search"
+                            || nm == "containment_1"
+                            || nm == "containment_1_anti"
+                            || nm == "first_contact"
+                            || nm == "first_contact_anti"
+                        {
+                            let _ = world.spawn_encounter(e, squads, spawns, fps);
+                        }
+                    }
+                    // Also place 2 allied Marines right beside Cryo Bay exit for immediate squad feel
+                    let _ = world.spawn_ai_actor(0, 0, 0, [-53.8, 1.5, 0.05], 0.0, 0, 0);
+                } else if map_tag == "A30" {
+                    // Spawn Halo landing zone encounters (`the_last_stand` + `first_marine`)!
+                    for e in encs {
+                        let nm = e.name_str();
+                        if nm == "the_last_stand" || nm == "first_marine" {
+                            let _ = world.spawn_encounter(e, squads, spawns, fps);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if map_tag == "A10" && world.bipeds.iter().filter(|b| b.active).count() <= 1 {
+        let _ = world.spawn_a10_large_fight();
     }
 
     sys::sceCtrlSetSamplingCycle(0);
@@ -517,10 +574,36 @@ unsafe fn psp_main_inner() {
             CollisionWorld::EMPTY
         };
 
-        world.tick_pad(pad_tick, col_world);
+        // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
+        let t_ai_start = sys::sceKernelGetSystemTimeLow();
+        let nav_nodes = if let Some(plen) = pack_len {
+            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+            parse_header(bytes)
+                .and_then(|h| pack_pathfinding(bytes, h))
+                .map(|(_ph, nodes, _raw)| nodes)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let firing_positions = if !shared_ptr.is_null() {
+            let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
+            parse_shared_header(sh_bytes)
+                .and_then(|h| shared_encounters(sh_bytes, h))
+                .map(|(_e, _s, _p, fps)| fps)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let ai_view = AiViewParams::from_player(world);
+        let ai_stats = world.step_ai(col_world, nav_nodes, firing_positions, ai_view, true);
+        let t_ai_end = sys::sceKernelGetSystemTimeLow();
+        let cpu_ai_ms = us_to_ms(elapsed_us(t_ai_start, t_ai_end));
 
+        let t_sim_only_start = sys::sceKernelGetSystemTimeLow();
+        world.tick_pad(pad_tick, col_world);
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
-        let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_start, t_sim_end));
+        let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_only_start, t_sim_end));
+        let _ = t_sim_start;
 
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
         let t_list_start = sys::sceKernelGetSystemTimeLow();
@@ -947,8 +1030,8 @@ unsafe fn psp_main_inner() {
             let mut l2 = halo_prof::StackBuf::<64>::new();
             let _ = write!(
                 l2,
-                "SIM:{:.2}ms LIST:{:.2}ms TRIS:{} TX:{}",
-                cpu_sim_ms, cpu_list_ms, triangles_drawn, texture_changes
+                "SIM:{:.2} AI:{:.2} L:{:.2} T:{} TX:{}",
+                cpu_sim_ms, cpu_ai_ms, cpu_list_ms, triangles_drawn, texture_changes
             );
             overlay::Profiler::draw_text(4, 14, 0xFFFF_FFFF, l2.as_str());
 
@@ -986,7 +1069,7 @@ unsafe fn psp_main_inner() {
                 frame: frame_idx,
                 vblanks,
                 cpu_sim_ms,
-                cpu_ai_ms: 0.0,
+                cpu_ai_ms,
                 cpu_script_ms: 0.0,
                 cpu_list_ms,
                 ge_ms: last_ge_ms,
@@ -1003,18 +1086,23 @@ unsafe fn psp_main_inner() {
                 let mut info = halo_prof::StackBuf::<256>::new();
                 let _ = writeln!(
                     info,
-                    "map={} tick={} full_40mb={} vfpu_ok={} world_bytes={} col_tris={} vram_tex_kb={} triangles={} enemies={} tex_changes={} pos=({:.2},{:.2},{:.2}) gnd={} ammo={}/{} hud_mismatches={} hash=0x{:016x} arena_hw_kb={}",
+                    "map={} tick={} full_40mb={} vfpu_ok={} world_bytes={} col_tris={} nav_nodes={} encs={} ai_30hz={}/{} vram_tex_kb={} triangles={} enemies={} tex_changes={} pos=({:.2},{:.2},{:.2}) hp={:.0}/{:.0} gnd={} ammo={}/{} hud_mismatches={} hash=0x{:016x} arena_hw_kb={}",
                     map_tag,
                     world.tick_count,
                     boot_mem.full_40mb,
                     vfpu_ok,
                     world_size_bytes,
                     col_tri_count,
+                    loaded_nav_nodes,
+                    loaded_encounters,
+                    ai_stats.group_30hz_size,
+                    ai_stats.active_ai,
                     tex_vram_used_bytes / 1024,
                     triangles_drawn,
                     drawn_enemies_frame,
                     texture_changes,
                     player.pos[0], player.pos[1], player.pos[2],
+                    player.health, player.shield,
                     player.on_ground,
                     sim_w.mag_ammo, sim_w.reserve_ammo,
                     hud_mismatches,

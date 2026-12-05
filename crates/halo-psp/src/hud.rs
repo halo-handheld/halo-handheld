@@ -64,6 +64,15 @@ pub unsafe fn draw_hud(world: &World) -> HudDrawnState {
         0,
     );
 
+    // Hit flash border when player takes damage (Phase 4 combat feedback)
+    if p.hit_flash_ticks > 0 {
+        let fc = if p.shield > 0.0 { 0x48FF_A030 } else { 0x6020_20FF };
+        draw_rect(0, 0, 480, 10, fc);
+        draw_rect(0, 262, 480, 272, fc);
+        draw_rect(0, 10, 10, 262, fc);
+        draw_rect(470, 10, 480, 262, fc);
+    }
+
     // 1. Crosshair at screen center (240, 136): cyan default, red on aim-assist lock / hit
     let cx = 240i16;
     let cy = 136i16;
