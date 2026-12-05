@@ -276,6 +276,7 @@ pub fn resolve_biped_collision_world(
     mut vel: [f32; 3],
     radius: f32,
     height: f32,
+    passes: usize,
     world: CollisionWorld<'_>,
 ) -> SlideResult {
     let Some(hdr) = world.header else {
@@ -290,7 +291,7 @@ pub fn resolve_biped_collision_world(
     let r2 = radius * radius;
     let z_offsets = [radius, (height - radius).max(radius)];
 
-    for _pass in 0..2 {
+    for _pass in 0..passes.max(1) {
         let gx0 = (((pos[0] - radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
         let gx1 = (((pos[0] + radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
         let gy0 = (((pos[1] - radius - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);

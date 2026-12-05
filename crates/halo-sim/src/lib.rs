@@ -16,6 +16,8 @@ pub const DT: f32 = 1.0 / TICK_HZ;
 // Fixed object pool capacities (total World size stays well under 4 MB budget — Step 2.2)
 pub const MAX_BIPEDS: usize = 64;
 pub const MAX_PROJECTILES: usize = 128;
+pub const MAX_PARTICLES: usize = 256; // PLAN.md particle budget
+pub const MAX_DECALS: usize = 32;     // PLAN.md bullet-hole decal budget (Step 3.11)
 
 // Halo CE biped dimensions in Halo world units (1 wu = 3.048 m)
 pub const PLAYER_RADIUS: f32 = 0.24;
@@ -102,6 +104,15 @@ pub struct Biped {
     pub melee_cooldown: u8,
     pub scoped: bool,
     pub flashlight: bool,
+    /// ModelId for rendering (`3 = Elite`, `4 = Grunt`, `5 = Marine`).
+    pub model_id: u8,
+    /// Animation cycle timer (radians) for idle/walk/fire blending (Steps 3.5-3.6).
+    pub anim_phase: f32,
+    /// Fixed waypoint patrol path (Step 3.7): walks between `patrol_a` and `patrol_b` when `has_patrol`.
+    pub has_patrol: bool,
+    pub patrol_to_b: bool,
+    pub patrol_a: [f32; 3],
+    pub patrol_b: [f32; 3],
 }
 
 impl Biped {
@@ -129,6 +140,12 @@ impl Biped {
         melee_cooldown: 0,
         scoped: false,
         flashlight: false,
+        model_id: 3,
+        anim_phase: 0.0,
+        has_patrol: false,
+        patrol_to_b: true,
+        patrol_a: [0.0; 3],
+        patrol_b: [0.0; 3],
     };
 
     pub fn wake(&mut self) {
@@ -192,6 +209,23 @@ impl Projectile {
 }
 
 /// Fast `no_std` sin/cos for simulation yaw/pitch.
+
+/// Fast `no_std` atan2 approximation for patrol facing.
+fn lib_atan2(y: f32, x: f32) -> f32 {
+    if x == 0.0 {
+        return if y > 0.0 { core::f32::consts::FRAC_PI_2 } else if y < 0.0 { -core::f32::consts::FRAC_PI_2 } else { 0.0 };
+    }
+    let abs_y = y.abs() + 1e-10;
+    let angle = if x >= 0.0 {
+        let r = (x - abs_y) / (x + abs_y);
+        0.7853982 - 0.7853982 * r
+    } else {
+        let r = (x + abs_y) / (abs_y - x);
+        2.3561945 - 0.7853982 * r
+    };
+    if y < 0.0 { -angle } else { angle }
+}
+
 pub fn sim_sin_cos(mut x: f32) -> (f32, f32) {
     const PI: f32 = core::f32::consts::PI;
     const TWO_PI: f32 = core::f32::consts::TAU;
@@ -214,6 +248,46 @@ pub fn sim_sin_cos(mut x: f32) -> (f32, f32) {
     (s, co)
 }
 
+
+#[derive(Clone, Copy, Debug)]
+pub struct Particle {
+    pub active: bool,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub color_abgr: u32,
+    pub size: f32,
+    pub ttl_ticks: u8,
+}
+
+impl Particle {
+    pub const EMPTY: Self = Self {
+        active: false,
+        pos: [0.0; 3],
+        vel: [0.0; 3],
+        color_abgr: 0xFFFF_FFFF,
+        size: 0.12,
+        ttl_ticks: 0,
+    };
+}
+
+
+#[derive(Clone, Copy, Debug)]
+pub struct Decal {
+    pub active: bool,
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+impl Decal {
+    pub const EMPTY: Self = Self {
+        active: false,
+        id: 0,
+        pos: [0.0; 3],
+        normal: [0.0, 0.0, 1.0],
+    };
+}
+
 pub struct World {
     pub tick_count: u32,
     pub sleeping_enabled: bool,
@@ -222,6 +296,11 @@ pub struct World {
     pub player_index: usize,
     pub bipeds: [Biped; MAX_BIPEDS],
     pub projectiles: [Projectile; MAX_PROJECTILES],
+    pub particles: [Particle; MAX_PARTICLES],
+    pub particle_cursor: usize,
+    pub decals: [Decal; MAX_DECALS],
+    pub decal_cursor: usize,
+    pub next_decal_id: u32,
     pub last_shot_hit: bool,
     pub aim_assist_active: bool,
 }
@@ -236,6 +315,11 @@ impl World {
             player_index: 0,
             bipeds: [Biped::EMPTY; MAX_BIPEDS],
             projectiles: [Projectile::EMPTY; MAX_PROJECTILES],
+            particles: [Particle::EMPTY; MAX_PARTICLES],
+            particle_cursor: 0,
+            decals: [Decal::EMPTY; MAX_DECALS],
+            decal_cursor: 0,
+            next_decal_id: 1,
             last_shot_hit: false,
             aim_assist_active: false,
         };
@@ -287,6 +371,77 @@ impl World {
             }
         }
         Err(PoolFull)
+    }
+
+
+
+    /// Add a bullet-hole decal into the 32-slot ring buffer (Step 3.11: evicts oldest when full).
+    pub fn add_decal(&mut self, pos: [f32; 3], normal: [f32; 3]) -> u32 {
+        let idx = self.decal_cursor % MAX_DECALS;
+        self.decal_cursor = self.decal_cursor.wrapping_add(1);
+        let id = self.next_decal_id;
+        self.next_decal_id = self.next_decal_id.wrapping_add(1);
+        self.decals[idx] = Decal { active: true, id, pos, normal };
+        id
+    }
+
+    pub fn active_decal_count(&self) -> usize {
+        self.decals.iter().filter(|d| d.active).count()
+    }
+
+    /// Spawn a particle into the fixed 256-slot ring buffer (Step 3.10, never exceeds 256).
+    pub fn spawn_particle(&mut self, pos: [f32; 3], vel: [f32; 3], color_abgr: u32, size: f32, ttl_ticks: u8) {
+        let idx = self.particle_cursor % MAX_PARTICLES;
+        self.particle_cursor = self.particle_cursor.wrapping_add(1);
+        self.particles[idx] = Particle {
+            active: true,
+            pos,
+            vel,
+            color_abgr,
+            size,
+            ttl_ticks,
+        };
+    }
+
+    /// Spawn a patrolling Covenant character (Step 3.4 & 3.7).
+    pub fn spawn_enemy(
+        &mut self,
+        model_id: u8,
+        pos: [f32; 3],
+        facing: f32,
+        patrol_b: Option<[f32; 3]>,
+    ) -> Result<usize, PoolFull> {
+        let idx = self.spawn_biped(pos, facing)?;
+        let b = &mut self.bipeds[idx];
+        b.model_id = model_id;
+        b.anim_phase = (idx as f32) * 0.7;
+        if let Some(pb) = patrol_b {
+            b.has_patrol = true;
+            b.patrol_a = pos;
+            b.patrol_b = pb;
+            b.patrol_to_b = true;
+        }
+        Ok(idx)
+    }
+
+    /// Phase 3 Step 3.4/3.12: Place 20 animated Covenant enemies (10 Elites + 10 Grunts)
+    /// across Cryo Bay & connecting corridors of *The Pillar of Autumn* (`a10a`).
+    pub fn spawn_pillar_of_autumn_20_enemies(&mut self) {
+        // Coordinates inside `a10a` Cryo Bay & adjacent hallway (`x in [-53..-48], y in [-4..4], z = 0.0`)
+        for i in 0..20usize {
+            let row = (i / 5) as f32;
+            let col = (i % 5) as f32;
+            let x = -52.8 + row * 1.15;
+            let y = -2.4 + col * 1.20;
+            let pos = [x, y, 0.05];
+            let pb = if (i % 2) == 0 {
+                Some([x + 0.85, y + 0.55, 0.05])
+            } else {
+                None
+            };
+            let model_id = if (i % 2) == 0 { 3 } else { 4 }; // 3=Elite, 4=Grunt
+            let _ = self.spawn_enemy(model_id, pos, core::f32::consts::PI, pb);
+        }
     }
 
     pub fn player(&self) -> &Biped {
@@ -467,9 +622,8 @@ impl World {
                 self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
                 self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
 
-                let world_hit_t = raycast(eye, aim_dir, spec.range_wu, collision_tris)
-                    .map(|h| h.t)
-                    .unwrap_or(spec.range_wu);
+                let world_hit = raycast(eye, aim_dir, spec.range_wu, collision_tris);
+                let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
                 // Check intersection against non-player bipeds (sphere approx radius 0.35 wu)
                 let mut hit_biped: Option<(usize, f32)> = None;
@@ -488,9 +642,16 @@ impl World {
                         hit_biped = Some((ti, proj));
                     }
                 }
-                if let Some((ti, _)) = hit_biped {
+                // Muzzle flash particle
+                let mpos = [eye[0] + aim_dir[0] * 0.55, eye[1] + aim_dir[1] * 0.55, eye[2] + aim_dir[2] * 0.55 - 0.1];
+                self.spawn_particle(mpos, [0.0, 0.0, 0.2], 0xE040_D0FF, 0.12, 3);
+                if let Some((ti, hit_t)) = hit_biped {
                     self.bipeds[ti].apply_damage(spec.damage);
                     self.last_shot_hit = true;
+                    let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
+                    self.spawn_particle(hp, [0.0, 0.0, 0.8], 0xFF80_FF40, 0.14, 8);
+                } else if let Some(wh) = world_hit {
+                    self.add_decal(wh.point, wh.normal);
                 }
             }
 
@@ -541,6 +702,27 @@ impl World {
             }
 
             let prev_pos = b.pos;
+            // Step 3.5-3.7: Patrol waypoint walking & animation phase update for non-player bipeds
+            if !b.is_player && b.health > 0.0 {
+                if b.has_patrol {
+                    let target = if b.patrol_to_b { b.patrol_b } else { b.patrol_a };
+                    let dx = target[0] - b.pos[0];
+                    let dy = target[1] - b.pos[1];
+                    let dist = sqrtf_approx(dx * dx + dy * dy);
+                    if dist < 0.25 {
+                        b.patrol_to_b = !b.patrol_to_b;
+                    } else if dist > 1e-4 {
+                        let spd = 1.05f32;
+                        b.vel[0] = (dx / dist) * spd;
+                        b.vel[1] = (dy / dist) * spd;
+                        // Face movement direction (approx atan2 via unit vector)
+                        b.yaw = lib_atan2(dy, dx);
+                    }
+                    b.anim_phase += 0.22;
+                } else if !self.sleeping_enabled {
+                    b.anim_phase += 0.08;
+                }
+            }
             if !b.on_ground {
                 b.vel[2] += GRAVITY * DT;
             }
@@ -551,7 +733,8 @@ impl World {
             ];
             let h = if b.crouching { PLAYER_HEIGHT_CROUCH } else { PLAYER_HEIGHT_STAND };
             if !collision_tris.is_empty() {
-                let res = resolve_biped_collision_world(next_pos, b.vel, PLAYER_RADIUS, h, col);
+                let passes = if b.is_player { 2 } else { 1 };
+                let res = resolve_biped_collision_world(next_pos, b.vel, PLAYER_RADIUS, h, passes, col);
                 b.pos = res.pos;
                 b.vel = res.vel;
                 b.on_ground = res.on_ground;
@@ -625,10 +808,28 @@ impl World {
                         b.apply_damage(dmg);
                     }
                 }
+                // Grenade detonation particle burst (8 sprites)
+                for k in 0..8 {
+                    let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+                    let (sa, ca) = sim_sin_cos(ang);
+                    self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.28, 16);
+                }
                 self.projectiles[i].active = false;
             }
         }
 
+        // Step 3.10: Update active particles
+        for pt in self.particles.iter_mut() {
+            if !pt.active { continue; }
+            pt.pos[0] += pt.vel[0] * DT;
+            pt.pos[1] += pt.vel[1] * DT;
+            pt.pos[2] += pt.vel[2] * DT;
+            if pt.ttl_ticks > 0 {
+                pt.ttl_ticks -= 1;
+            } else {
+                pt.active = false;
+            }
+        }
         self.tick_count = self.tick_count.wrapping_add(1);
     }
 }
@@ -679,6 +880,42 @@ mod tests {
             }
         }
         assert_eq!(w_on.tick_count, 900);
+    }
+
+
+
+    #[test]
+    fn step_3_11_decal_ring_buffer_caps_at_32_and_evicts_first() {
+        let mut w = World::new([0.0; 3], 0.0);
+        for i in 0..33u32 {
+            w.add_decal([i as f32, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        }
+        assert_eq!(w.active_decal_count(), 32);
+        // Decal id 1 was overwritten by decal id 33
+        assert!(!w.decals.iter().any(|d| d.active && d.id == 1));
+        assert!(w.decals.iter().any(|d| d.active && d.id == 33));
+    }
+
+    #[test]
+    fn step_3_7_patrol_biped_reaches_waypoint_without_passing_wall() {
+        let geom = [
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+            // Wall at x = 3.0
+            make_collision_tri([3.0, -10.0, 0.0], [3.0, -10.0, 4.0], [3.0, 10.0, 4.0]),
+            make_collision_tri([3.0, -10.0, 0.0], [3.0, 10.0, 4.0], [3.0, 10.0, 0.0]),
+        ];
+        let mut w = World::new([-5.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_enemy(3, [0.0, 0.0, 0.0], 0.0, Some([2.0, 0.0, 0.0])).unwrap();
+        let mut reached = false;
+        for _ in 0..120 {
+            w.tick_controls(ControlValues::default(), &geom);
+            if (w.bipeds[ei].pos[0] - 2.0).abs() < 0.3 {
+                reached = true;
+            }
+            assert!(w.bipeds[ei].pos[0] <= 3.0 - 0.2, "enemy passed wall!");
+        }
+        assert!(reached, "patrol enemy never reached waypoint");
     }
 
     #[test]

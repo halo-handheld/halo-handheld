@@ -255,3 +255,119 @@ mod tests {
         );
     }
 }
+
+/// Quantize RGBA8888 to a 16-color (4-bit) CLUT palette for PSP `PsmT4` character textures (Step 3.1).
+pub fn quantize_rgba_to_clut4(rgba: &[u8]) -> ([u32; 16], Vec<u8>) {
+    let n_px = rgba.len() / 4;
+    if n_px == 0 {
+        return ([0xFFFF_FFFF; 16], Vec::new());
+    }
+    let mut pixels: Vec<[u8; 4]> = rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    let mut boxes: Vec<(usize, usize)> = vec![(0, pixels.len())];
+    while boxes.len() < 16 {
+        let mut best_bi = None;
+        let mut best_range = 0u32;
+        let mut best_ch = 0usize;
+        for (bi, &(lo, hi)) in boxes.iter().enumerate() {
+            if hi - lo <= 1 { continue; }
+            let mut mn = [255u8; 4];
+            let mut mx = [0u8; 4];
+            for p in &pixels[lo..hi] {
+                for c in 0..4 {
+                    if p[c] < mn[c] { mn[c] = p[c]; }
+                    if p[c] > mx[c] { mx[c] = p[c]; }
+                }
+            }
+            for c in 0..4 {
+                let r = (mx[c] - mn[c]) as u32;
+                if r > best_range {
+                    best_range = r;
+                    best_bi = Some(bi);
+                    best_ch = c;
+                }
+            }
+        }
+        let Some(bi) = best_bi else { break };
+        if best_range == 0 { break; }
+        let (lo, hi) = boxes[bi];
+        let mid = (lo + hi) / 2;
+        pixels[lo..hi].select_nth_unstable_by_key(mid - lo, |p| p[best_ch]);
+        boxes[bi] = (lo, mid);
+        boxes.push((mid, hi));
+    }
+
+    let mut pal_rgba = [[0u8; 4]; 16];
+    let mut pal_abgr = [0xFF00_0000u32; 16];
+    let used = boxes.len().min(16);
+    for (i, &(lo, hi)) in boxes.iter().take(used).enumerate() {
+        let mut sum = [0u64; 4];
+        let cnt = (hi - lo).max(1) as u64;
+        for p in &pixels[lo..hi] {
+            for c in 0..4 { sum[c] += p[c] as u64; }
+        }
+        let (r, g, b, a) = ((sum[0]/cnt) as u8, (sum[1]/cnt) as u8, (sum[2]/cnt) as u8, (sum[3]/cnt) as u8);
+        pal_rgba[i] = [r, g, b, a];
+        pal_abgr[i] = ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
+    }
+
+    // Pack two 4-bit indices per byte (low nibble = even pixel x, high nibble = odd pixel x — PSP PsmT4 order!)
+    let mut packed = vec![0u8; (n_px + 1) / 2];
+    for (px_i, chunk) in rgba.chunks_exact(4).enumerate() {
+        let (r, g, b, a) = (chunk[0] as i32, chunk[1] as i32, chunk[2] as i32, chunk[3] as i32);
+        let mut best_i = 0u8;
+        let mut best_d = i32::MAX;
+        for (i, pal) in pal_rgba.iter().take(used).enumerate() {
+            let d = (r - pal[0] as i32).pow(2)
+                + (g - pal[1] as i32).pow(2)
+                + (b - pal[2] as i32).pow(2)
+                + (a - pal[3] as i32).pow(2);
+            if d < best_d {
+                best_d = d;
+                best_i = i as u8;
+            }
+        }
+        if (px_i & 1) == 0 {
+            packed[px_i / 2] |= best_i & 0x0F;
+        } else {
+            packed[px_i / 2] |= (best_i & 0x0F) << 4;
+        }
+    }
+    (pal_abgr, packed)
+}
+
+#[derive(Clone, Debug)]
+pub struct CookedTexture4 {
+    pub width: u16,
+    pub height: u16,
+    pub palette_abgr: [u32; 16],
+    pub swizzled_pixels: Vec<u8>,
+}
+
+/// Cook an RGBA8888 character texture into a 64x64 4-bit swizzled PSP `PsmT4` texture (2 KB pixels + 64 B CLUT!).
+pub fn cook_texture_clut4(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u16, dst_h: u16) -> CookedTexture4 {
+    let resized = resize_rgba(rgba, src_w, src_h, dst_w as u32, dst_h as u32);
+    let (palette_abgr, packed_linear) = quantize_rgba_to_clut4(&resized);
+    let row_bytes = (dst_w as usize) / 2;
+    let swizzled_pixels = swizzle_psp_bytes(&packed_linear, row_bytes, dst_h as usize);
+    CookedTexture4 {
+        width: dst_w,
+        height: dst_h,
+        palette_abgr,
+        swizzled_pixels,
+    }
+}
+
+#[cfg(test)]
+mod clut4_tests {
+    use super::*;
+
+    #[test]
+    fn character_clut4_texture_is_64px_and_2kb() {
+        let rgba = vec![128u8; 64 * 64 * 4];
+        let t4 = cook_texture_clut4(&rgba, 64, 64, 64, 64);
+        assert_eq!(t4.width, 64);
+        assert_eq!(t4.height, 64);
+        assert_eq!(t4.swizzled_pixels.len(), 2048);
+        assert_eq!(t4.palette_abgr.len(), 16);
+    }
+}

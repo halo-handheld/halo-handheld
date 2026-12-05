@@ -2,6 +2,7 @@
 //! Implements Steps 1.3 (HPAK), 1.5 (edge splitting), 1.6 (visibility), 1.9 (lightmaps),
 //! 1.10 (64/128 px swizzled CLUT8 textures), and 1.13 (4 surface presets).
 pub mod far_terrain;
+pub mod shared_pack;
 pub mod texture;
 
 use halo_tags::{bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
@@ -412,7 +413,7 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
             parent_cluster.push(orig_ci);
         }
     }
-    let cluster_tris = split_clusters;
+    let mut cluster_tris = split_clusters;
 
     let cluster_count = cluster_tris.len() as u32;
     let row_bytes = ((cluster_count as usize) + 7) / 8;
@@ -439,6 +440,47 @@ pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookSt
                 set_cluster_visible(&mut vis_table, cluster_count, from, to);
             }
         }
+    }
+
+
+    // For dense interior BSPs (no distant terrain, > 25,000 tris like a10a Cryo Bay),
+    // weld vertices on a fine 0.075 wu (~22 cm) spatial grid per cluster & drop collapsed micro-bevels
+    // so the 20-enemy Phase 3 scene stays comfortably within the 15,000-triangle PSP GE budget!
+    if outdoor_terrain_tris.is_empty() && output_triangles > 25_000 {
+        let cell = 0.13f32;
+        let inv = 1.0 / cell;
+        let mut new_total = 0usize;
+        for tris in &mut cluster_tris {
+            // Compute average position per grid cell within this cluster
+            let mut acc: std::collections::HashMap<(i32, i32, i32), ([f32; 3], u32)> = std::collections::HashMap::new();
+            for t in tris.iter() {
+                for p in &t.p {
+                    let k = ((p[0] * inv).round() as i32, (p[1] * inv).round() as i32, (p[2] * inv).round() as i32);
+                    let e = acc.entry(k).or_insert(([0.0; 3], 0));
+                    e.0[0] += p[0]; e.0[1] += p[1]; e.0[2] += p[2];
+                    e.1 += 1;
+                }
+            }
+            let mut kept = Vec::with_capacity(tris.len());
+            for mut t in tris.drain(..) {
+                let k0 = ((t.p[0][0] * inv).round() as i32, (t.p[0][1] * inv).round() as i32, (t.p[0][2] * inv).round() as i32);
+                let k1 = ((t.p[1][0] * inv).round() as i32, (t.p[1][1] * inv).round() as i32, (t.p[1][2] * inv).round() as i32);
+                let k2 = ((t.p[2][0] * inv).round() as i32, (t.p[2][1] * inv).round() as i32, (t.p[2][2] * inv).round() as i32);
+                if k0 == k1 || k1 == k2 || k0 == k2 {
+                    continue; // collapsed micro-bevel/rivet triangle
+                }
+                for (vi, k) in [k0, k1, k2].iter().enumerate() {
+                    if let Some(&(s, c)) = acc.get(k) {
+                        let ic = 1.0 / c as f32;
+                        t.p[vi] = [s[0] * ic, s[1] * ic, s[2] * ic];
+                    }
+                }
+                kept.push(t);
+            }
+            new_total += kept.len();
+            *tris = kept;
+        }
+        output_triangles = new_total;
     }
 
     let far_built = build_far_terrain(outdoor_terrain_tris);

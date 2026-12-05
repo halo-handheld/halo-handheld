@@ -1,5 +1,6 @@
 //! Xbox Halo CE (version 5) `.map` file reader and `sbsp` level section extractor (Steps 1.1–1.2).
 pub mod bitmap;
+pub mod model;
 pub mod sha256;
 
 use bitmap::{decode_xbox_bitmap, DecodedBitmap};

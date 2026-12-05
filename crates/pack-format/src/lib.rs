@@ -432,8 +432,8 @@ pub fn far_tile_far_vertices<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<
 impl ViewConfig {
     /// The Pillar of Autumn (`a10`): interior ship corridors (Step 2.1, PLAN.md "View distance").
     pub const PILLAR_OF_AUTUMN: Self = Self {
-        fog_start: 24.0,
-        far_plane: 40.0,
+        fog_start: 16.0,
+        far_plane: 28.0,
         far_switch_out: 50.0,
         far_switch_in: 45.0,
         sky_color_abgr: 0xFF18_1412,
@@ -461,7 +461,7 @@ pub struct InputTick {
     pub _pad: [u8; 2],
 }
 
-pub const COLLISION_GRID_DIM: usize = 16;
+pub const COLLISION_GRID_DIM: usize = 32;
 pub const COLLISION_GRID_CELLS: usize = COLLISION_GRID_DIM * COLLISION_GRID_DIM;
 
 /// One spatial grid cell pointing into the sorted `PackCollisionTri` array (8 bytes).
@@ -538,5 +538,151 @@ mod phase2_format_tests {
         let t = InputTick { buttons: 0x1020, lx: 200, ly: 64, _pad: [0, 0] };
         let back: &InputTick = bytemuck::from_bytes(bytemuck::bytes_of(&t));
         assert_eq!(*back, t);
+    }
+}
+
+pub const SHARED_MAGIC: [u8; 4] = *b"SHPK";
+pub const SHARED_VERSION: u32 = 1;
+
+/// Model slot IDs inside `shared.hpak` (Steps 2.7, 3.1, 3.2).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelId {
+    AssaultRifleFp = 0,
+    PistolFp = 1,
+    FragGrenade = 2,
+    Elite = 3,
+    Grunt = 4,
+    Marine = 5,
+}
+
+/// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct SharedPackHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub model_count: u32,
+    pub models_offset: u32,
+    pub texture_count: u32,
+    pub textures_offset: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Texture format inside `PackTexture::mip_count` / `PackModelTexture`: 8 = PsmT8 (256 colors), 4 = PsmT4 (16 colors).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackModelTexture {
+    pub width: u16,
+    pub height: u16,
+    pub palette_offset: u32,
+    pub pixels_offset: u32,
+    pub pixel_bytes: u32,
+    /// Bits per pixel: 8 (weapon 128px CLUT8) or 4 (character 64px CLUT4).
+    pub bpp: u8,
+    pub preset: u8,
+    pub _pad: [u8; 14],
+}
+
+/// One cooked 3D model inside `shared.hpak` (64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackModel {
+    pub model_id: u32,
+    pub part_count: u32,
+    pub parts_offset: u32,
+    pub node_count: u32,
+    pub nodes_offset: u32,
+    pub total_triangles: u32,
+    pub center: [f32; 3],
+    pub scale: [f32; 3],
+    pub uv_scale: [f32; 2],
+    pub _pad: [u32; 2],
+}
+
+/// One draw part of a cooked model (Step 3.3: at most 8 bones per part! 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackModelPart {
+    pub texture_index: u16,
+    pub preset: u8,
+    pub bone_count: u8, // strictly <= 8 (Step 3.3)
+    pub bones: [u8; 8],
+    pub vertices_offset: u32,
+    pub vertex_count: u32,
+    pub _pad: [u32; 3],
+}
+
+/// Rest-pose skeleton bone node (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PackBoneNode {
+    pub parent: i16,
+    pub _pad: u16,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // xyzw quaternion
+}
+
+pub fn parse_shared_header(bytes: &[u8]) -> Option<&SharedPackHeader> {
+    if bytes.len() < core::mem::size_of::<SharedPackHeader>() {
+        return None;
+    }
+    let h: &SharedPackHeader = bytemuck::try_from_bytes(&bytes[..core::mem::size_of::<SharedPackHeader>()]).ok()?;
+    if h.magic != SHARED_MAGIC || h.version != SHARED_VERSION {
+        return None;
+    }
+    Some(h)
+}
+
+pub fn shared_models<'a>(bytes: &'a [u8], hdr: &SharedPackHeader) -> Option<&'a [PackModel]> {
+    let start = hdr.models_offset as usize;
+    let len = (hdr.model_count as usize).checked_mul(core::mem::size_of::<PackModel>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn shared_textures<'a>(bytes: &'a [u8], hdr: &SharedPackHeader) -> Option<&'a [PackModelTexture]> {
+    if hdr.texture_count == 0 || hdr.textures_offset == 0 {
+        return Some(&[]);
+    }
+    let start = hdr.textures_offset as usize;
+    let len = (hdr.texture_count as usize).checked_mul(core::mem::size_of::<PackModelTexture>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn model_parts<'a>(bytes: &'a [u8], m: &PackModel) -> Option<&'a [PackModelPart]> {
+    let start = m.parts_offset as usize;
+    let len = (m.part_count as usize).checked_mul(core::mem::size_of::<PackModelPart>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+pub fn model_part_vertices<'a>(bytes: &'a [u8], part: &PackModelPart) -> Option<&'a [PackVertex]> {
+    let start = part.vertices_offset as usize;
+    let len = (part.vertex_count as usize).checked_mul(core::mem::size_of::<PackVertex>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
+#[cfg(test)]
+mod shared_pack_tests {
+    use super::*;
+
+    #[test]
+    fn shared_pack_structs_are_aligned() {
+        assert_eq!(core::mem::size_of::<SharedPackHeader>(), 32);
+        assert_eq!(core::mem::size_of::<PackModelTexture>(), 32);
+        assert_eq!(core::mem::size_of::<PackModel>(), 64);
+        assert_eq!(core::mem::size_of::<PackModelPart>(), 32);
+        assert_eq!(core::mem::size_of::<PackBoneNode>(), 32);
     }
 }

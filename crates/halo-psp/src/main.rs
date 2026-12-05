@@ -9,6 +9,7 @@
 
 mod hud;
 mod memory;
+mod models;
 #[cfg(feature = "profiler")]
 mod overlay;
 
@@ -368,6 +369,27 @@ unsafe fn psp_main_inner() {
     // Initialize World in mission arena (no stack blowup!)
     world_ptr.write(World::new(spawn_pos, spawn_facing));
     let world: &mut World = &mut *world_ptr;
+    if map_tag == "A10" {
+        world.spawn_pillar_of_autumn_20_enemies();
+    }
+
+    // Step 3.1: Load mission shared.hpak (FP weapons, Frag Grenade, Elite, Grunt, Marine) into mission arena
+    let mut shared_ptr: *const u8 = ptr::null();
+    let mut shared_len: usize = 0;
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(2 * 1024 * 1024) {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, 2 * 1024 * 1024);
+        if let Some((n, _)) = try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0",
+                b"shared.hpak\0",
+            ],
+            slice,
+        ) {
+            shared_ptr = buf_ptr as *const u8;
+            shared_len = n;
+        }
+    }
 
     // Optional Step 2.1 deterministic input file (`a10_route.inp`, up to 1000 ticks = 8 KB)
     let mut input_file_ptr: *const InputTick = ptr::null();
@@ -424,6 +446,10 @@ unsafe fn psp_main_inner() {
             }
         }
     }
+
+    let shared_vram_rem = VRAM_CACHE_BUDGET_BYTES.saturating_sub(tex_vram_used_bytes);
+    let shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, shared_vram_rem);
+    tex_vram_used_bytes += shared_assets.vram_used_bytes;
 
     init_sky_dome(base_view_cfg.sky_color_abgr);
 
@@ -536,6 +562,7 @@ unsafe fn psp_main_inner() {
         let mut triangles_drawn: u32 = 0;
         let mut far_tile_triangles: u32 = 0;
         let mut texture_changes: u32 = 0;
+        let mut drawn_enemies_frame: u32 = 0;
 
         if let Some(plen) = pack_len {
             sys::sceGumMatrixMode(MatrixMode::View);
@@ -846,35 +873,44 @@ unsafe fn psp_main_inner() {
                 }
             }
 
-            // --- 3. Step 2.7: First-Person Weapon Viewmodel (drawn over world, fixed to camera) ---
-            sys::sceGuDisable(GuState::Fog);
-            sys::sceGuDisable(GuState::Texture2D);
-            sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            sys::sceGumMatrixMode(MatrixMode::View);
-            sys::sceGumLoadIdentity();
-            sys::sceGumMatrixMode(MatrixMode::Model);
-            sys::sceGumLoadIdentity();
-            let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
-            let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
-            let w_scale = match player.weapons[player.active_weapon as usize].kind {
-                WeaponKind::AssaultRifle => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
-                WeaponKind::Pistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
-            };
-            let w_pos = ScePspFVector3 {
-                x: 0.22,
-                y: -0.20 + reload_dip,
-                z: -0.15 + recoil,
-            };
-            sys::sceGumTranslate(&w_pos);
-            sys::sceGumScale(&w_scale);
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                FP_WEAPON_VERTS.len() as i32,
-                ptr::null_mut(),
-                FP_WEAPON_VERTS.as_ptr() as *const c_void,
+            // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
+            let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
+                world,
+                &frustum.planes,
+                &mut texture_changes,
             );
-            triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
+            triangles_drawn += obj_tris;
+            drawn_enemies_frame = drawn_enemies;
+
+            // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
+            sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
+            if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
+                triangles_drawn += w_tris;
+            } else {
+                sys::sceGuDisable(GuState::Fog);
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGumMatrixMode(MatrixMode::View);
+                sys::sceGumLoadIdentity();
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
+                let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
+                let w_scale = match player.weapons[player.active_weapon as usize].kind {
+                    WeaponKind::AssaultRifle => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
+                    WeaponKind::Pistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
+                };
+                let w_pos = ScePspFVector3 { x: 0.22, y: -0.20 + reload_dip, z: -0.15 + recoil };
+                sys::sceGumTranslate(&w_pos);
+                sys::sceGumScale(&w_scale);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    FP_WEAPON_VERTS.len() as i32,
+                    ptr::null_mut(),
+                    FP_WEAPON_VERTS.as_ptr() as *const c_void,
+                );
+                triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
+            }
         }
 
         // --- 4. Step 2.10: Minimal GE Sprite HUD + Debug Sync Check ---
@@ -967,7 +1003,7 @@ unsafe fn psp_main_inner() {
                 let mut info = halo_prof::StackBuf::<256>::new();
                 let _ = writeln!(
                     info,
-                    "map={} tick={} full_40mb={} vfpu_ok={} world_bytes={} col_tris={} vram_tex_kb={} triangles={} tex_changes={} pos=({:.2},{:.2},{:.2}) gnd={} ammo={}/{} hud_mismatches={} hash=0x{:016x} arena_hw_kb={}",
+                    "map={} tick={} full_40mb={} vfpu_ok={} world_bytes={} col_tris={} vram_tex_kb={} triangles={} enemies={} tex_changes={} pos=({:.2},{:.2},{:.2}) gnd={} ammo={}/{} hud_mismatches={} hash=0x{:016x} arena_hw_kb={}",
                     map_tag,
                     world.tick_count,
                     boot_mem.full_40mb,
@@ -976,6 +1012,7 @@ unsafe fn psp_main_inner() {
                     col_tri_count,
                     tex_vram_used_bytes / 1024,
                     triangles_drawn,
+                    drawn_enemies_frame,
                     texture_changes,
                     player.pos[0], player.pos[1], player.pos[2],
                     player.on_ground,

@@ -1,4 +1,4 @@
-use halo_cook::{cook_bsp, CookOptions};
+use halo_cook::{cook_bsp, shared_pack::cook_shared_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::HaloMap;
 use std::{env, fs, path::Path, process};
@@ -125,6 +125,21 @@ fn main() {
                 eprintln!("WARNING: pack exceeds 9 MB level section slot!");
                 process::exit(1);
             }
+        }
+        // Step 3.1: Also cook mission shared pack (FP weapons, grenades, characters)
+        let (sh_buf, sh_stats) = cook_shared_pack(&map);
+        let sh_path = Path::new(&dir).join("shared.hpak");
+        fs::write(&sh_path, &sh_buf).unwrap();
+        println!(
+            "Cooked shared pack -> {} ({:.1} KB / 10 MB row) | models={} textures={} ({} KB VRAM)",
+            sh_path.display(),
+            sh_stats.pack_bytes as f64 / 1024.0,
+            sh_stats.model_count,
+            sh_stats.texture_count,
+            sh_stats.texture_vram_bytes / 1024,
+        );
+        for (name, parts, tris) in &sh_stats.model_summary {
+            println!("    model {:38} parts={:2} (<=8 bones) tris={}", name, parts, tris);
         }
     }
 }
