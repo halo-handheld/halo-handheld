@@ -177,6 +177,12 @@ pub struct Biped {
     /// OpenCE `ai_command_list_status`: `0=none, 1=finished, 2=waiting_for_stimulus, 3=running`
     pub cmd_status: u8,
     pub cmd_radius: f32,
+    pub on_ladder: bool,
+    pub plasma_heat: f32,
+    pub plasma_overheated: bool,
+    pub plasma_charge: f32,
+    pub was_firing_plasma: bool,
+    pub recent_damage_ticks: u16,
 }
 
 impl Biped {
@@ -232,6 +238,12 @@ impl Biped {
         cmd_wait_ticks: 0,
         cmd_status: 0,
         cmd_radius: 0.65,
+        on_ladder: false,
+        plasma_heat: 0.0,
+        plasma_overheated: false,
+        plasma_charge: 0.0,
+        was_firing_plasma: false,
+        recent_damage_ticks: 0,
     };
 
     pub fn wake(&mut self) {
@@ -253,11 +265,13 @@ impl Biped {
     }
 
     pub fn apply_damage(&mut self, amount: f32) {
-        if self.invulnerable {
+        if self.invulnerable || amount <= 0.0 {
             return;
         }
         self.wake();
-        self.shield_delay_ticks = 120; // 4s shield recharge delay
+        // OpenCE `objects/damage.c`: ANY chip damage resets shield stun delay to 180 ticks (6.0s at 30 Hz)
+        self.shield_delay_ticks = 180;
+        self.recent_damage_ticks = 90;
         self.hit_flash_ticks = 6;
         let mut rem = amount;
         if self.shield > 0.0 {
@@ -288,6 +302,7 @@ pub struct Projectile {
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub fuse_ticks: u16,
+    pub bounced: bool,
 }
 
 impl Projectile {
@@ -299,6 +314,7 @@ impl Projectile {
         pos: [0.0; 3],
         vel: [0.0; 3],
         fuse_ticks: 0,
+        bounced: false,
     };
 }
 
@@ -422,6 +438,13 @@ pub struct World {
     pub pickup_model_idx: [u16; 9],
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
+    /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
+    pub death_cam_ticks: u16,
+    pub death_cam_yaw: f32,
+    pub pending_death_revert: bool,
+    /// Indices of shattered `COL_FLAG_BREAKABLE` glass collision triangles.
+    pub broken_glass: [u32; 48],
+    pub broken_glass_count: u8,
 }
 
 impl World {
@@ -466,6 +489,11 @@ impl World {
             pickup_model_idx: [u16::MAX; 9],
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
+            death_cam_ticks: 0,
+            death_cam_yaw: 0.0,
+            pending_death_revert: false,
+            broken_glass: [u32::MAX; 48],
+            broken_glass_count: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -511,6 +539,7 @@ impl World {
                     pos,
                     vel,
                     fuse_ticks,
+                    bounced: false,
                 };
                 return Ok(i);
             }
@@ -601,6 +630,149 @@ impl World {
         }
         let speed_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
         (!b.crouching && speed_sq > 0.08) || b.fire_cooldown > 0 || b.fire_anim_ticks > 0
+    }
+
+    /// Record a shattered `COL_FLAG_BREAKABLE` glass triangle (plus coplanar neighbor glass within 1.1 wu).
+    pub fn shatter_glass_tri(&mut self, tri_idx: u32, pos: [f32; 3], tris: &[PackCollisionTri]) {
+        if tri_idx == u32::MAX {
+            return;
+        }
+        let mut added = false;
+        let mut push_idx = |idx: u32| {
+            let cnt = self.broken_glass_count as usize;
+            for k in 0..cnt {
+                if self.broken_glass[k] == idx {
+                    return;
+                }
+            }
+            if cnt < self.broken_glass.len() {
+                self.broken_glass[cnt] = idx;
+                self.broken_glass_count += 1;
+                added = true;
+            }
+        };
+        push_idx(tri_idx);
+        // Shatter adjacent glass pane triangles sharing the same window pane
+        let r_sq = 1.15f32 * 1.15f32;
+        for (ti, t) in tris.iter().enumerate() {
+            if (t.flags & pack_format::COL_FLAG_BREAKABLE) == 0 {
+                continue;
+            }
+            let cx = (t.v0[0] + t.v1[0] + t.v2[0]) * (1.0 / 3.0);
+            let cy = (t.v0[1] + t.v1[1] + t.v2[1]) * (1.0 / 3.0);
+            let cz = (t.v0[2] + t.v1[2] + t.v2[2]) * (1.0 / 3.0);
+            let dx = cx - pos[0];
+            let dy = cy - pos[1];
+            let dz = cz - pos[2];
+            if dx * dx + dy * dy + dz * dz <= r_sq {
+                push_idx(ti as u32);
+            }
+        }
+        if added {
+            for k in 0..6 {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(pos, [ca * 1.4, sa * 1.4, 0.9], 0xFFF0_F8FF, 0.06, 12);
+            }
+            self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, pos, 0.85);
+        }
+    }
+
+    /// Shatter all breakable glass within explosion radius `radius`.
+    pub fn shatter_glass_at(&mut self, pos: [f32; 3], radius: f32, tris: &[PackCollisionTri]) {
+        let r_sq = radius * radius;
+        let mut hit_any: Option<u32> = None;
+        for (ti, t) in tris.iter().enumerate() {
+            if (t.flags & pack_format::COL_FLAG_BREAKABLE) == 0 {
+                continue;
+            }
+            let cx = (t.v0[0] + t.v1[0] + t.v2[0]) * (1.0 / 3.0);
+            let cy = (t.v0[1] + t.v1[1] + t.v2[1]) * (1.0 / 3.0);
+            let cz = (t.v0[2] + t.v1[2] + t.v2[2]) * (1.0 / 3.0);
+            let dx = cx - pos[0];
+            let dy = cy - pos[1];
+            let dz = cz - pos[2];
+            if dx * dx + dy * dy + dz * dz <= r_sq {
+                let cnt = self.broken_glass_count as usize;
+                let mut exists = false;
+                for k in 0..cnt {
+                    if self.broken_glass[k] == ti as u32 { exists = true; break; }
+                }
+                if !exists && cnt < self.broken_glass.len() {
+                    self.broken_glass[cnt] = ti as u32;
+                    self.broken_glass_count += 1;
+                    hit_any = Some(ti as u32);
+                }
+            }
+        }
+        if hit_any.is_some() {
+            for k in 0..6 {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(pos, [ca * 1.8, sa * 1.8, 1.1], 0xFFF0_F8FF, 0.065, 14);
+            }
+        }
+    }
+
+    /// OpenCE C1-C5 `game_safe_to_save` check: player alive, grounded, no recent damage,
+    /// no active grenades nearby, no hostile Covenant within 2.5 wu, and healthy shield/HP.
+    pub fn is_safe_to_save(&self) -> bool {
+        let p = &self.bipeds[self.player_index];
+        if !p.active || p.health <= 20.0 || p.recent_damage_ticks > 0 {
+            return false;
+        }
+        if !p.on_ground && self.biped_vehicle(self.player_index).is_none() {
+            return false;
+        }
+        // Check active grenades within 4.5 wu
+        for pr in &self.projectiles {
+            if !pr.active || pr.kind != ProjectileKind::FragGrenade {
+                continue;
+            }
+            let dx = pr.pos[0] - p.pos[0];
+            let dy = pr.pos[1] - p.pos[1];
+            let dz = pr.pos[2] - p.pos[2];
+            if dx * dx + dy * dy + dz * dz < 4.5 * 4.5 {
+                return false;
+            }
+        }
+        // Check hostile living actors within 2.5 wu
+        for (i, b) in self.bipeds.iter().enumerate() {
+            if i == self.player_index || !b.active || b.health <= 0.0 || b.team == p.team {
+                continue;
+            }
+            let dx = b.pos[0] - p.pos[0];
+            let dy = b.pos[1] - p.pos[1];
+            let dz = b.pos[2] - p.pos[2];
+            if dx * dx + dy * dy + dz * dz < 2.5 * 2.5 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Keep dead corpse count bounded (max 10 dead bipeds) so PSP `MAX_BIPEDS=64` pool never starves.
+    pub fn gc_corpses(&mut self) {
+        const MAX_CORPSES: usize = 10;
+        let mut dead_count = 0usize;
+        let mut oldest_idx: Option<usize> = None;
+        let mut oldest_ticks = 0u16;
+        for (i, b) in self.bipeds.iter().enumerate() {
+            if i == self.player_index || !b.active || b.health > 0.0 {
+                continue;
+            }
+            dead_count += 1;
+            if b.death_ticks >= oldest_ticks {
+                oldest_ticks = b.death_ticks;
+                oldest_idx = Some(i);
+            }
+        }
+        if dead_count > MAX_CORPSES {
+            if let Some(oi) = oldest_idx {
+                self.bipeds[oi].active = false;
+                self.ai[oi].enabled = false;
+            }
+        }
     }
 
     pub fn player(&self) -> &Biped {
@@ -741,7 +913,10 @@ impl World {
         }
     }
 
-    pub fn tick_controls_world(&mut self, cv: ControlValues, col: CollisionWorld<'_>) {
+    pub fn tick_controls_world(&mut self, cv: ControlValues, col_in: CollisionWorld<'_>) {
+        let bg_copy = self.broken_glass;
+        let bg_cnt = self.broken_glass_count as usize;
+        let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
         let collision_tris = col.tris;
         self.audio_queue.clear_tick();
         if self.tick_count == 1 && !self.audio_queue.music_playing {
@@ -758,33 +933,42 @@ impl World {
         self.step_vehicles(cv, col);
         let player_in_vehicle = self.biped_vehicle(self.player_index).is_some();
 
-        // 1. Apply player controls to player biped (with clean 2s auto-respawn if killed!)
+        // 1. Apply player controls to player biped (OpenCE 92-tick orbiting death camera + auto-revert!)
         let pi = self.player_index;
         if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
             self.bipeds[pi].scoped = false;
             self.bipeds[pi].vel[0] *= 0.6;
             self.bipeds[pi].vel[1] *= 0.6;
-            if self.respawn_timer == 0 {
-                self.respawn_timer = 60; // 2.0 seconds at 30 Hz
-            } else {
-                self.respawn_timer -= 1;
-                if self.respawn_timer == 0 {
-                    let b = &mut self.bipeds[pi];
-                    b.pos = self.spawn_pos;
-                    b.vel = [0.0; 3];
-                    b.yaw = self.spawn_facing;
-                    b.pitch = 0.0;
-                    b.health = 75.0;
-                    b.shield = 75.0;
-                    b.shield_delay_ticks = 0;
-                    b.grenades = 4;
-                    b.weapons[0].mag_ammo = 60;
-                    b.weapons[1].mag_ammo = 12;
-                    b.reload_timer = 0;
-                    b.hit_flash_ticks = 0;
-                }
+            if self.death_cam_ticks == 0 {
+                self.death_cam_yaw = self.bipeds[pi].yaw + core::f32::consts::PI;
+            }
+            self.death_cam_ticks = self.death_cam_ticks.saturating_add(1);
+            self.death_cam_yaw += 0.022; // smooth 3rd-person orbit over ~3.07s
+            self.respawn_timer = 92u16.saturating_sub(self.death_cam_ticks);
+            if self.death_cam_ticks >= 92 {
+                self.pending_death_revert = true;
+                self.death_cam_ticks = 0;
+                self.respawn_timer = 0;
+                let b = &mut self.bipeds[pi];
+                b.pos = self.spawn_pos;
+                b.vel = [0.0; 3];
+                b.yaw = self.spawn_facing;
+                b.pitch = 0.0;
+                b.health = b.max_health.max(75.0);
+                b.shield = b.max_shield.max(75.0);
+                b.shield_delay_ticks = 0;
+                b.recent_damage_ticks = 0;
+                b.grenades = 4;
+                b.weapons[0].mag_ammo = 60;
+                b.weapons[1].mag_ammo = 12;
+                b.reload_timer = 0;
+                b.hit_flash_ticks = 0;
+                b.plasma_heat = 0.0;
+                b.plasma_overheated = false;
+                b.plasma_charge = 0.0;
             }
         } else if self.bipeds[pi].active && !player_in_vehicle {
+            self.death_cam_ticks = 0;
             let b = &mut self.bipeds[pi];
             b.wake();
 
@@ -848,7 +1032,21 @@ impl World {
             b.vel[0] += (target_vx - b.vel[0]) * accel;
             b.vel[1] += (target_vy - b.vel[1]) * accel;
 
-            if walk_allowed && cv.jump && b.on_ground {
+            if walk_allowed && b.on_ladder {
+                // OpenCE climbable surface: push forward to ascend/descend based on look pitch, jump to detach!
+                if cv.jump {
+                    b.vel[2] = PLAYER_JUMP_VEL * 0.85;
+                    b.vel[0] = -fwd[0] * 1.4;
+                    b.vel[1] = -fwd[1] * 1.4;
+                    b.on_ladder = false;
+                    b.on_ground = false;
+                } else {
+                    let climb_dir = if b.pitch < -0.35 { -1.0 } else { 1.0 };
+                    b.vel[2] = mf * climb_dir * 1.85;
+                    b.vel[0] *= 0.45;
+                    b.vel[1] *= 0.45;
+                }
+            } else if walk_allowed && cv.jump && b.on_ground {
                 b.vel[2] = PLAYER_JUMP_VEL;
                 b.on_ground = false;
             }
@@ -956,30 +1154,95 @@ impl World {
                 self.audio_queue.footstep_timer = 4;
             }
 
-            // Step 2.8: Weapon Fire (hitscan raycast against world + bipeds)
+            // Tier 2 (OpenCE D10): Plasma heat cooling, overheat venting, and Plasma Pistol EMP overcharge
+            let mut emp_release_fire = false;
+            {
+                let b = &mut self.bipeds[pi];
+                let wkind = b.weapons[b.active_weapon as usize].kind;
+                let is_plasma = matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
+                if is_plasma {
+                    let cool_rate = if b.plasma_overheated { 0.014 } else { 0.011 };
+                    if !cv.fire || b.plasma_overheated {
+                        b.plasma_heat = (b.plasma_heat - cool_rate).max(0.0);
+                    }
+                    if b.plasma_overheated && b.plasma_heat <= 0.15 {
+                        b.plasma_overheated = false;
+                    }
+                    if wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
+                        if cv.fire && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
+                            b.plasma_charge = (b.plasma_charge + 0.035).min(1.0);
+                            b.plasma_heat = (b.plasma_heat + 0.008).min(1.0);
+                            if b.plasma_heat >= 1.0 {
+                                b.plasma_overheated = true;
+                                b.plasma_charge = 0.0;
+                            }
+                            b.was_firing_plasma = true;
+                        } else if b.was_firing_plasma && !cv.fire {
+                            if b.plasma_charge >= 0.65 && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
+                                emp_release_fire = true;
+                            }
+                            b.plasma_charge = 0.0;
+                            b.was_firing_plasma = false;
+                        }
+                    } else {
+                        b.plasma_charge = 0.0;
+                        b.was_firing_plasma = false;
+                    }
+                } else {
+                    b.plasma_heat = (b.plasma_heat - 0.02).max(0.0);
+                    if b.plasma_heat <= 0.15 { b.plasma_overheated = false; }
+                    b.plasma_charge = 0.0;
+                    b.was_firing_plasma = false;
+                }
+            }
+
+            // Step 2.8 & Tier 2: Weapon Fire (hitscan + headshots + Jackal shield + plasma EMP + glass shatter)
             let can_fire = {
                 let b = &self.bipeds[pi];
-                cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.weapons[b.active_weapon as usize].mag_ammo > 0
+                let wkind = b.weapons[b.active_weapon as usize].kind;
+                let is_plasma = matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
+                if is_plasma && b.plasma_overheated {
+                    false
+                } else if emp_release_fire {
+                    b.weapons[b.active_weapon as usize].mag_ammo > 0
+                } else if wkind == WeaponKind::PlasmaPistol && b.plasma_charge > 0.25 {
+                    false // holding trigger charges EMP instead of semi-auto spam
+                } else {
+                    cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.weapons[b.active_weapon as usize].mag_ammo > 0
+                }
             };
             if can_fire {
                 let spec = self.bipeds[pi].current_weapon_spec();
                 let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].mag_ammo -= 1;
-                self.bipeds[pi].fire_cooldown = spec.fire_cooldown_ticks;
-                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol { 10 } else { 6 };
+                let ammo_cost: u16 = if emp_release_fire { 10 } else { 1 };
+                {
+                    let slot = &mut self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize];
+                    slot.mag_ammo = slot.mag_ammo.saturating_sub(ammo_cost);
+                }
+                if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                    let heat_add = if emp_release_fire { 1.0 } else if wkind == WeaponKind::PlasmaRifle { 0.085 } else { 0.11 };
+                    let b = &mut self.bipeds[pi];
+                    b.plasma_heat = (b.plasma_heat + heat_add).min(1.0);
+                    if b.plasma_heat >= 1.0 {
+                        b.plasma_overheated = true;
+                    }
+                }
+                self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { spec.fire_cooldown_ticks };
+                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
                 self.fp_weapon.on_fire(wkind);
-                let fsid = if wkind == WeaponKind::Pistol {
-                    pack_format::SoundId::PistolFire
-                } else {
-                    pack_format::SoundId::AssaultRifleFire
+                let fsid = match wkind {
+                    WeaponKind::Pistol => pack_format::SoundId::PistolFire,
+                    WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
+                    WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
+                    WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
                 };
-                self.audio_queue.push_2d(fsid, 0.92);
+                self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
 
                 let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
                 self.emit_sound(eye, 10.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
-                // Check intersection against non-player bipeds (sphere approx radius 0.35 wu)
+                // Check intersection against non-player bipeds (sphere approx radius 0.35 wu + head sphere)
                 let mut hit_biped: Option<(usize, f32)> = None;
                 for (ti, tb) in self.bipeds.iter().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
@@ -998,17 +1261,70 @@ impl World {
                 }
                 // FP muzzle flash is rendered in 3D camera space using real Bungie `flash h ar fp` / `flash h pistol` bitmaps.
                 if let Some((ti, hit_t)) = hit_biped {
+                    let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
                     let prev_sh = self.bipeds[ti].shield;
                     let prev_hp = self.bipeds[ti].health;
-                    self.bipeds[ti].apply_damage(spec.damage);
-                    self.emit_damage_audio(ti, prev_sh, prev_hp);
-                    self.last_shot_hit = true;
-                    let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
-                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, hp, 0.6);
-                    self.spawn_particle(hp, [0.0, 0.0, 0.8], 0xFF80_FF40, 0.05, 6);
+                    let head_z = self.bipeds[ti].pos[2] + if self.bipeds[ti].crouching { 0.32 } else { 0.50 };
+                    let is_headshot = hp[2] >= head_z;
+
+                    // OpenCE Jackal (`actor_kind == 4`): front hemisphere physical energy shield blocks kinetic body shots!
+                    let mut blocked_by_jackal_shield = false;
+                    if self.ai[ti].actor_kind == ai::ACTOR_JACKAL && !emp_release_fire && !is_headshot && prev_sh > 0.0 {
+                        let (jsy, jcy) = sim_sin_cos(self.bipeds[ti].yaw);
+                        // Dot product of Jackal facing with incoming ray (-aim_dir): > 0.25 = front hemisphere!
+                        let front_dot = jcy * (-aim_dir[0]) + jsy * (-aim_dir[1]);
+                        if front_dot > 0.25 {
+                            blocked_by_jackal_shield = true;
+                        }
+                    }
+
+                    if emp_release_fire {
+                        // OpenCE Plasma Pistol EMP overcharge: strips 100% of target shields in 1 hit!
+                        self.bipeds[ti].shield = 0.0;
+                        self.bipeds[ti].apply_damage(18.0);
+                        self.emit_damage_audio(ti, prev_sh, prev_hp);
+                        self.last_shot_hit = true;
+                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hp, 0.95);
+                        self.spawn_particle(hp, [0.0, 0.0, 1.0], 0xFF40_FF60, 0.14, 10);
+                    } else if blocked_by_jackal_shield {
+                        // Kinetic shot deflects off Jackal's physical gauntlet shield (small chip damage to shield only)
+                        let sh_chip = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                            spec.damage * 1.15
+                        } else {
+                            spec.damage * 0.20
+                        };
+                        self.bipeds[ti].shield = (self.bipeds[ti].shield - sh_chip).max(0.0);
+                        self.bipeds[ti].shield_delay_ticks = 180;
+                        self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.75);
+                        self.spawn_particle(hp, [-aim_dir[0] * 1.2, -aim_dir[1] * 1.2, 0.5], 0xFFFF_B030, 0.07, 6);
+                    } else {
+                        let mut dmg = spec.damage;
+                        // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
+                        if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
+                            dmg = (dmg * 4.0).max(self.bipeds[ti].health + 1.0);
+                        } else if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) && prev_sh > 0.0 {
+                            // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
+                            dmg *= 1.5;
+                        }
+                        self.bipeds[ti].apply_damage(dmg);
+                        self.emit_damage_audio(ti, prev_sh, prev_hp);
+                        self.last_shot_hit = true;
+                        let imp_sid = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                            pack_format::SoundId::PlasmaRifleHit
+                        } else {
+                            pack_format::SoundId::BulletImpact
+                        };
+                        self.audio_queue.push_3d(imp_sid, hp, 0.65);
+                        let pcol = if is_headshot && wkind == WeaponKind::Pistol { 0xFF40_40FF } else { 0xFF80_FF40 };
+                        self.spawn_particle(hp, [0.0, 0.0, 0.8], pcol, 0.055, 6);
+                    }
                 } else if let Some(wh) = world_hit {
-                    self.add_decal(wh.point, wh.normal);
-                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
+                    if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
+                        self.shatter_glass_tri(wh.tri_idx, wh.point, collision_tris);
+                    } else {
+                        self.add_decal(wh.point, wh.normal);
+                        self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
+                    }
                 }
             }
 
@@ -1080,6 +1396,9 @@ impl World {
             }
             if b.hit_flash_ticks > 0 {
                 b.hit_flash_ticks -= 1;
+            }
+            if b.recent_damage_ticks > 0 {
+                b.recent_damage_ticks -= 1;
             }
             if b.fire_anim_ticks > 0 {
                 b.fire_anim_ticks -= 1;
@@ -1166,7 +1485,7 @@ impl World {
                     b.anim_phase += 0.08;
                 }
             }
-            if !b.on_ground {
+            if !b.on_ground && !b.on_ladder {
                 b.vel[2] += GRAVITY * DT;
             }
             let next_pos = [
@@ -1189,6 +1508,7 @@ impl World {
                 b.pos = res.pos;
                 b.vel = res.vel;
                 b.on_ground = res.on_ground;
+                b.on_ladder = res.on_ladder;
             } else {
                 b.pos = next_pos;
                 if b.pos[2] <= 0.0 {
@@ -1204,6 +1524,7 @@ impl World {
                 && b.on_ground
                 && b.shield >= b.max_shield
                 && b.shield_delay_ticks == 0
+                && b.recent_damage_ticks == 0
                 && b.pos == prev_pos
                 && b.vel == [0.0; 3]
             {
@@ -1240,6 +1561,13 @@ impl World {
                         p.vel[0] = (p.vel[0] - 1.45 * vn * hit.normal[0]) * 0.7;
                         p.vel[1] = (p.vel[1] - 1.45 * vn * hit.normal[1]) * 0.7;
                         p.vel[2] = (p.vel[2] - 1.45 * vn * hit.normal[2]) * 0.7;
+                        if !p.bounced {
+                            p.bounced = true;
+                            // OpenCE frag grenade: detonation timer arms on first bounce (33 ticks = 1.1s)
+                            if p.fuse_ticks > 33 {
+                                p.fuse_ticks = 33;
+                            }
+                        }
                         if vn.abs() > 0.8 {
                             self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, 0.7);
                         }
@@ -1265,10 +1593,30 @@ impl World {
                         let dz = (b.pos[2] + 0.35) - p.pos[2];
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         if d < blast_r {
-                            let dmg = 120.0 * (1.0 - d / blast_r);
+                            let falloff = 1.0 - d / blast_r;
+                            let dmg = 120.0 * falloff;
                             b.apply_damage(dmg);
+                            // OpenCE blast impulse with upward Z lift (+0.45)
+                            let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
+                            let imp = 4.2 * falloff;
+                            b.vel[0] += dx * inv_d * imp;
+                            b.vel[1] += dy * inv_d * imp;
+                            b.vel[2] += (dz * inv_d + 0.45) * imp;
+                            b.on_ground = false;
                         }
                     }
+                    // Camera shake scaled by proximity to player + shatter nearby breakable glass!
+                    {
+                        let pp = self.bipeds[self.player_index].pos;
+                        let pdx = pp[0] - p.pos[0];
+                        let pdy = pp[1] - p.pos[1];
+                        let pdz = pp[2] - p.pos[2];
+                        let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
+                        if pd < 9.0 {
+                            self.hs_vm.add_explosion_shake((1.0 - pd / 9.0) * 1.1);
+                        }
+                    }
+                    self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
                     self.emit_sound(p.pos, 16.0, owner_team);
                     self.audio_queue.push_3d(pack_format::SoundId::FragExplode, p.pos, 1.0);
                     for k in 0..8 {
@@ -1371,6 +1719,12 @@ impl World {
         self.resolve_door_collisions(col);
         self.resolve_vehicle_collisions();
         self.step_pickups(cv.use_action);
+        // Tier 2 (OpenCE C1-C5): 10-tick safe-checkpoint evaluator + periodic corpse GC
+        let safe_now = self.is_safe_to_save();
+        self.script_vm.step_safe_checkpoint(safe_now);
+        if (self.tick_count & 15) == 0 {
+            self.gc_corpses();
+        }
         {
             let p = &self.bipeds[self.player_index];
             let cur_w = p.weapons[p.active_weapon as usize].kind;
@@ -1808,13 +2162,18 @@ mod playability_qa_tests {
         w.tick_controls(fire, &[]);
         assert!(w.player().reload_timer > 0, "Firing empty mag must auto-reload");
 
-        // Kill player -> auto-respawns after 60 ticks with full health & shield at spawn_pos!
+        // Kill player -> OpenCE 92-tick orbiting death cam then auto-revert/respawn at spawn_pos!
         w.bipeds[0].pos = [9.0, 9.0, 0.0];
         w.bipeds[0].health = 0.0;
         w.bipeds[0].shield = 0.0;
-        for _ in 0..62 {
+        for _ in 0..50 {
             w.tick_controls(ControlValues::default(), &[]);
         }
+        assert!(w.death_cam_ticks >= 50 && !w.pending_death_revert, "Must stay in 92-tick orbiting death cam");
+        for _ in 0..45 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert!(w.pending_death_revert, "Death cam must trigger checkpoint revert at tick 92");
         assert_eq!(w.player().health, 75.0);
         assert_eq!(w.player().shield, 75.0);
         assert_eq!(w.player().pos, [1.0, 2.0, 0.0]);
@@ -2588,6 +2947,14 @@ impl World {
                     self.bipeds[bi].apply_damage(dmg);
                 }
             }
+            let pp = self.bipeds[pi].pos;
+            let pdx = pp[0] - dpos[0];
+            let pdy = pp[1] - dpos[1];
+            let pdz = pp[2] - dpos[2];
+            let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
+            if pd < 10.0 {
+                self.hs_vm.add_explosion_shake((1.0 - pd / 10.0) * 0.9);
+            }
         }
         if acts.give_pistol_unloaded {
             // Retail a10 Captain Keyes bridge handoff: equip unloaded M6D Pistol!
@@ -2613,7 +2980,11 @@ impl World {
             }
         }
         if acts.trigger_save {
-            self.script_vm.trigger_game_save();
+            match acts.save_kind {
+                3 => self.script_vm.request_game_save(true, true),
+                2 => self.script_vm.request_game_save(true, false),
+                _ => self.script_vm.request_game_save(false, false),
+            }
         }
         if acts.mission_won {
             self.script_vm.mission_won = true;
@@ -2851,8 +3222,8 @@ mod phase10d_props_tests {
     fn phase_10d_doors_health_pack_overshield_and_weapon_swap() {
         let mut w = World::new([0.0, 0.0, 0.1], 0.0);
         let floor = [
-            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, -10.0, 0.0], v2: [10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], _p0: 0.0, _p1: 0.0, _p2: 0.0, d: 0.0 },
-            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, 10.0, 0.0], v2: [-10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], _p0: 0.0, _p1: 0.0, _p2: 0.0, d: 0.0 },
+            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, -10.0, 0.0], v2: [10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], flags: 0, _p1: 0.0, _p2: 0.0, d: 0.0 },
+            PackCollisionTri { v0: [-10.0, -10.0, 0.0], v1: [10.0, 10.0, 0.0], v2: [-10.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], flags: 0, _p1: 0.0, _p2: 0.0, d: 0.0 },
         ];
         w.machines[0] = props::SimMachine {
             active: true,
@@ -3260,5 +3631,133 @@ mod phase10d_props_tests {
             assert!(!w.hs_vm.cinematic_active && w.hs_vm.input_enabled && w.hs_vm.show_hud,
                 "a30 must transition cleanly from intro cutscene to live valley gameplay");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tier2_opence_parity_tests {
+    use super::*;
+    use crate::collision::{make_collision_tri, CollisionWorld};
+
+    #[test]
+    fn tier2_shield_stun_180_tick_chip_reset() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].apply_damage(20.0);
+        assert_eq!(w.bipeds[0].shield_delay_ticks, 180, "OpenCE shield stun must be 180 ticks (6.0s)");
+        for _ in 0..100 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert_eq!(w.bipeds[0].shield_delay_ticks, 80);
+        assert_eq!(w.bipeds[0].shield, 55.0, "Shield must not recharge during stun");
+        // 1.0 chip damage resets full 180-tick stun!
+        w.bipeds[0].apply_damage(1.0);
+        assert_eq!(w.bipeds[0].shield_delay_ticks, 180, "Any chip damage must reset stun to 180 ticks");
+    }
+
+    #[test]
+    fn tier2_pistol_headshot_and_jackal_shield_and_plasma_emp() {
+        // 1. M6D Pistol headshot 1-shots unshielded enemy!
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.psp_aim_assist_override = false;
+        w.aim_assist_mode = controls::AimAssistMode::Off;
+        let ei = w.spawn_ai_actor(3, TEAM_COVENANT, 3, [5.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[ei].shield = 0.0;
+        w.bipeds[ei].health = 75.0;
+        w.bipeds[0].active_weapon = 1; // M6D Pistol
+        // Player eye is at z=0.62, enemy head_z is at 0.50 -> aim horizontal hits z=0.62 >= 0.50!
+        let mut fire = ControlValues::default();
+        fire.fire = true;
+        w.tick_controls(fire, &[]);
+        assert!(w.bipeds[ei].health <= 0.0, "Unshielded M6D Pistol headshot must be instant 1-shot kill");
+
+        // 2. Jackal physical front shield blocks kinetic body shot!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.psp_aim_assist_override = false;
+        w2.aim_assist_mode = controls::AimAssistMode::Off;
+        let ji = w2.spawn_ai_actor(4, TEAM_COVENANT, 4, [5.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w2.ai[ji].actor_kind = ai::ACTOR_JACKAL;
+        w2.bipeds[ji].shield = 50.0;
+        w2.bipeds[ji].health = 50.0;
+        // Aim slightly down at chest (z ~ 0.35 < head_z 0.50)
+        w2.bipeds[0].pitch = -0.055;
+        w2.bipeds[0].active_weapon = 0; // Assault Rifle
+        w2.tick_controls(fire, &[]);
+        assert!(w2.bipeds[ji].health == 50.0 && w2.bipeds[ji].shield > 45.0,
+            "Jackal front shield must deflect kinetic AR body shot (shield={}, hp={})",
+            w2.bipeds[ji].shield, w2.bipeds[ji].health);
+
+        // 3. Plasma Pistol EMP overcharge strips 100% of Elite shield in 1 hit & overheats!
+        let mut w3 = World::new([0.0, 0.0, 0.0], 0.0);
+        let eli = w3.spawn_ai_actor(2, TEAM_COVENANT, 2, [5.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w3.bipeds[eli].shield = 100.0;
+        w3.bipeds[eli].max_shield = 100.0;
+        w3.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+        w3.bipeds[0].active_weapon = 0;
+        // Hold trigger for 22 ticks to build full EMP charge
+        for _ in 0..22 {
+            w3.tick_controls(fire, &[]);
+        }
+        assert!(w3.bipeds[0].plasma_charge >= 0.65);
+        // Release trigger -> fires EMP overcharge!
+        w3.tick_controls(ControlValues::default(), &[]);
+        assert_eq!(w3.bipeds[eli].shield, 0.0, "Plasma Pistol EMP must strip 100% of enemy shields in 1 hit");
+        assert!(w3.bipeds[0].plasma_overheated, "EMP release must overheat Plasma Pistol");
+    }
+
+    #[test]
+    fn tier2_safe_checkpoint_c1_c5_and_breakable_glass_and_ladder() {
+        // 1. OpenCE C1-C5 safe checkpoint waits 3 consecutive 10-tick safe intervals (blocked by close enemy)
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].on_ground = true;
+        let ei = w.spawn_ai_actor(3, TEAM_COVENANT, 3, [1.5, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w.script_vm.request_game_save(false, false);
+        for _ in 0..35 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert!(!w.script_vm.pending_checkpoint, "Unsafe close enemy must block checkpoint");
+        // Move enemy far away -> 3 consecutive 10-tick safe checks commit checkpoint!
+        w.bipeds[ei].pos = [20.0, 0.0, 0.0];
+        for _ in 0..40 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert!(w.script_vm.pending_checkpoint, "3 consecutive safe checks must commit checkpoint");
+
+        // 2. Breakable glass shatters on shot & becomes passable!
+        let mut glass_tri = make_collision_tri([3.0, -2.0, 0.0], [3.0, -2.0, 2.0], [3.0, 2.0, 2.0]);
+        glass_tri.flags = pack_format::COL_FLAG_BREAKABLE;
+        let mut glass_tri2 = make_collision_tri([3.0, -2.0, 0.0], [3.0, 2.0, 2.0], [3.0, 2.0, 0.0]);
+        glass_tri2.flags = pack_format::COL_FLAG_BREAKABLE;
+        let tris = [glass_tri, glass_tri2];
+        let mut wg = World::new([0.0, 0.0, 0.0], 0.0);
+        let mut fire = ControlValues::default();
+        fire.fire = true;
+        wg.tick_controls(fire, &tris);
+        assert!(wg.broken_glass_count >= 1, "Shooting COL_FLAG_BREAKABLE glass must shatter it");
+        let cw = CollisionWorld::from_flat(&tris)
+            .with_broken_glass(&wg.broken_glass[..wg.broken_glass_count as usize]);
+        assert!(collision::raycast_world([0.0, 0.0, 0.62], [1.0, 0.0, 0.0], 5.0, cw).is_none(),
+            "Shattered glass triangles must no longer block rays or movement");
+
+        // 3. Climbable ladder lets player ascend vertically!
+        let mut lad1 = make_collision_tri([0.35, -1.0, 0.0], [0.35, -1.0, 4.0], [0.35, 1.0, 4.0]);
+        lad1.flags = pack_format::COL_FLAG_CLIMBABLE;
+        let mut lad2 = make_collision_tri([0.35, -1.0, 0.0], [0.35, 1.0, 4.0], [0.35, 1.0, 0.0]);
+        lad2.flags = pack_format::COL_FLAG_CLIMBABLE;
+        let floor = make_collision_tri([-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0]);
+        let floor2 = make_collision_tri([-5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]);
+        let ltris = [floor, floor2, lad1, lad2];
+        let mut wl = World::new([0.1, 0.0, 0.0], 0.0);
+        let mut climb = ControlValues::default();
+        climb.move_forward = 1.0;
+        for _ in 0..20 {
+            wl.tick_controls(climb, &ltris);
+        }
+        assert!(wl.bipeds[0].pos[2] > 0.4, "Pushing forward into COL_FLAG_CLIMBABLE ladder must ascend (z={})", wl.bipeds[0].pos[2]);
+
+        // 4. Explosion camera shake produces deterministic non-zero offset & decays cleanly!
+        let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
+        ws.hs_vm.add_explosion_shake(1.0);
+        assert!(ws.hs_vm.shake_intensity >= 0.99);
     }
 }

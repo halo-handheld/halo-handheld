@@ -291,6 +291,8 @@ pub struct HsStepActions {
     pub dev_auto_cmds: [(i16, bool); 8],
     pub dev_auto_count: usize,
     pub switch_bsp: Option<u16>,
+    /// `0=none, 1=game_save (240t timeout), 2=game_save_no_timeout, 3=game_save_totally_unsafe`
+    pub save_kind: u8,
     pub trigger_save: bool,
     pub trigger_revert: bool,
     pub mission_won: bool,
@@ -327,6 +329,7 @@ impl Default for HsStepActions {
             dev_auto_cmds: [(-1, true); 8],
             dev_auto_count: 0,
             switch_bsp: None,
+            save_kind: 0,
             trigger_save: false,
             trigger_revert: false,
             mission_won: false,
@@ -433,6 +436,13 @@ pub struct HsVm {
     pub player_in_cryotube: bool,
     pub cryotube_name_idx: i16,
     pub screen_effect_active: bool,
+    // Tier 2 OpenCE `player_effect_*` camera shake (`effects/player_effects.c`, 80 calls in a10!)
+    pub shake_max_trans: [f32; 3],
+    pub shake_max_rot: [f32; 3],
+    pub shake_intensity: f32,
+    pub shake_decay: f32,
+    pub shake_offset: [f32; 3],
+    pub shake_rot: [f32; 3],
     pub device_groups: [f32; 32],
     pub device_group_count: u8,
 
@@ -522,6 +532,12 @@ impl HsVm {
         player_in_cryotube: false,
         cryotube_name_idx: -1,
         screen_effect_active: false,
+        shake_max_trans: [0.06, 0.06, 0.06],
+        shake_max_rot: [0.02, 0.02, 0.03],
+        shake_intensity: 0.0,
+        shake_decay: 0.04,
+        shake_offset: [0.0; 3],
+        shake_rot: [0.0; 3],
         device_groups: [0.0; 32],
         device_group_count: 0,
         cam_start_pos: [0.0; 3],
@@ -859,6 +875,17 @@ impl HsVm {
         i < 512 && (self.script_destroyed_names[i >> 6] & (1u64 << (i & 63))) != 0
     }
 
+    #[inline]
+    pub fn add_explosion_shake(&mut self, intensity: f32) {
+        let clamped = intensity.clamp(0.0, 1.5);
+        if clamped > self.shake_intensity {
+            self.shake_intensity = clamped;
+            self.shake_decay = 0.045;
+            self.shake_max_trans = [0.08, 0.08, 0.08];
+            self.shake_max_rot = [0.025, 0.025, 0.035];
+        }
+    }
+
     pub fn skip_cinematic(&mut self, spawn_pos: [f32; 3], spawn_facing: f32) -> Option<(Option<[f32; 3]>, Option<f32>)> {
         if !self.cinematic_active && !self.camera_control && !self.letterbox && !self.skip_active {
             return None;
@@ -975,6 +1002,25 @@ impl HsVm {
         }
         if self.active_sound_ticks > 0 { self.active_sound_ticks -= 1; }
         if self.recording_ticks > 0 { self.recording_ticks -= 1; }
+        if self.shake_intensity > 0.001 {
+            let inten = self.shake_intensity;
+            let mt = self.shake_max_trans;
+            let mr = self.shake_max_rot;
+            let r0 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r1 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r2 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r3 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r4 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r5 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            self.shake_offset = [r0 * mt[0], r1 * mt[1], r2 * mt[2]];
+            self.shake_rot = [r3 * mr[0], r4 * mr[1], r5 * mr[2]];
+            if self.shake_decay > 0.0 {
+                self.shake_intensity = (self.shake_intensity - self.shake_decay).max(0.0);
+            }
+        } else {
+            self.shake_offset = [0.0; 3];
+            self.shake_rot = [0.0; 3];
+        }
 
         // 2. Step each thread in data-array order
         let tc = self.thread_count as usize;
@@ -2665,8 +2711,19 @@ impl HsVm {
             }
             hs_op::GAME_IS_COOPERATIVE => HsVal::bool(false),
             hs_op::GAME_SAFE_TO_SAVE | hs_op::GAME_ALL_QUIET | hs_op::GAME_SAFE_TO_SPEAK => HsVal::bool(true),
-            hs_op::GAME_SAVE | hs_op::GAME_SAVE_NO_TIMEOUT | hs_op::GAME_SAVE_TOTALLY_UNSAFE => {
+            hs_op::GAME_SAVE => {
                 acts.trigger_save = true;
+                acts.save_kind = 1;
+                HsVal::VOID
+            }
+            hs_op::GAME_SAVE_NO_TIMEOUT => {
+                acts.trigger_save = true;
+                acts.save_kind = 2;
+                HsVal::VOID
+            }
+            hs_op::GAME_SAVE_TOTALLY_UNSAFE => {
+                acts.trigger_save = true;
+                acts.save_kind = 3;
                 HsVal::VOID
             }
             hs_op::GAME_SAVING => HsVal::bool(false),
@@ -2717,6 +2774,36 @@ impl HsVm {
             hs_op::CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION => HsVal::VOID,
             hs_op::CINEMATIC_SCREEN_EFFECT_STOP => {
                 self.screen_effect_active = false;
+                HsVal::VOID
+            }
+            hs_op::PLAYER_EFFECT_SET_MAX_TRANSLATION => {
+                let x = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs().min(0.25);
+                let y = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs().min(0.25);
+                let z = self.eval_pure(a2, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs().min(0.25);
+                self.shake_max_trans = [x, y, z];
+                HsVal::VOID
+            }
+            hs_op::PLAYER_EFFECT_SET_MAX_ROTATION => {
+                // HaloScript passes degrees -> convert to radians, clamped conservatively
+                let deg2rad = core::f32::consts::PI / 180.0;
+                let y = (self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs() * deg2rad).min(0.12);
+                let p = (self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs() * deg2rad).min(0.12);
+                let r = (self.eval_pure(a2, bytes, hdr, nodes, view, acts, depth + 1).as_f32().abs() * deg2rad).min(0.16);
+                self.shake_max_rot = [y, p, r];
+                HsVal::VOID
+            }
+            hs_op::PLAYER_EFFECT_SET_MAX_RUMBLE => HsVal::VOID,
+            hs_op::PLAYER_EFFECT_START => {
+                let intensity = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_f32().clamp(0.0, 1.5);
+                let attack = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32().max(0.0);
+                self.shake_intensity = intensity;
+                // Auto-decay if no explicit stop arrives within ~4s unless sustained
+                self.shake_decay = if attack > 0.05 { 0.012 } else { 0.025 };
+                HsVal::VOID
+            }
+            hs_op::PLAYER_EFFECT_STOP => {
+                let decay_secs = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_f32().max(0.05);
+                self.shake_decay = (self.shake_intensity / (decay_secs * 30.0)).max(0.01);
                 HsVal::VOID
             }
 

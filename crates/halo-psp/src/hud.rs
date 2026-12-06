@@ -188,6 +188,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         visor_tint,
                     );
                 }
+                // Tier 2 (OpenCE D10): Live plasma heat / overheat gauge beneath battery bar
+                if p.plasma_heat > 0.01 {
+                    let hfrac = p.plasma_heat.clamp(0.0, 1.0);
+                    let hx1 = bx0 + (((bx1 - bx0) as f32) * hfrac + 0.5) as i16;
+                    let hcol = if p.plasma_overheated {
+                        if ((world.tick_count >> 2) & 1) == 0 { 0xFF20_20FF } else { 0xFF40_A0FF }
+                    } else if hfrac > 0.7 {
+                        0xFF20_70FF
+                    } else {
+                        0xFF30_D0FF
+                    };
+                    draw_rect(bx0, by1 + 2, bx1, by1 + 5, 0x8010_1820);
+                    draw_rect(bx0, by1 + 2, hx1, by1 + 5, hcol);
+                }
             }
         }
 

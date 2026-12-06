@@ -1075,6 +1075,9 @@ unsafe fn psp_main_inner() {
                             audio::play_script_sound(hs_acts.play_dialog_hashes[di], false, frame_idx);
                         }
                     }
+                    if hs_acts.trigger_revert {
+                        world.pending_death_revert = true;
+                    }
                     if let Some(sw_bsp) = hs_acts.switch_bsp {
                         if !auto_skip_perf && sw_bsp != streamer.active_bsp && script_res.switch_to_bsp.is_none() {
                             script_res.switch_to_bsp = Some(sw_bsp);
@@ -1116,6 +1119,8 @@ unsafe fn psp_main_inner() {
         let active_pack = streamer.active_bytes();
         let prop_col_bytes = prop_renderer::loaded_prop_bytes();
         let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
+        let bg_snap = world.broken_glass;
+        let bg_cnt = world.broken_glass_count as usize;
         let col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
@@ -1123,7 +1128,8 @@ unsafe fn psp_main_inner() {
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
             CollisionWorld::EMPTY
-        }.with_props(prop_col_bytes, cur_bsp_mask);
+        }.with_props(prop_col_bytes, cur_bsp_mask)
+         .with_broken_glass(&bg_snap[..bg_cnt]);
 
         // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
         let t_ai_start = sys::sceKernelGetSystemTimeLow();
@@ -1187,10 +1193,26 @@ unsafe fn psp_main_inner() {
                 );
             }
         }
-        if script_res.trigger_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
+        if (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
+            world.script_vm.pending_checkpoint = false;
             let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
             if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
                 menu.has_checkpoint = true;
+            }
+        }
+        if world.pending_death_revert {
+            world.pending_death_revert = false;
+            if menu.has_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
+                let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                if let Some(n) = read_checkpoint_bin(cbuf) {
+                    let mut tmp_map = active_mission_id;
+                    let mut tmp_bsp = streamer.active_bsp;
+                    if n >= 10 && &cbuf[0..4] == b"HCHK" {
+                        tmp_map = cbuf[6];
+                        tmp_bsp = u16::from_le_bytes([cbuf[8], cbuf[9]]);
+                    }
+                    pending_mission_load = Some((tmp_map, tmp_bsp, true));
+                }
             }
         }
         if script_res.advance_next_mission && !automated_run {
@@ -1305,7 +1327,8 @@ unsafe fn psp_main_inner() {
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
             CollisionWorld::EMPTY
-        }.with_props(prop_col_bytes, cur_bsp_mask);
+        }.with_props(prop_col_bytes, cur_bsp_mask)
+         .with_broken_glass(&world.broken_glass[..world.broken_glass_count as usize]);
         let _ = t_sim_start;
 
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
@@ -1393,22 +1416,49 @@ unsafe fn psp_main_inner() {
         sys::sceGumLoadIdentity();
         sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
 
+        let in_death_cam = !hs_cam_active && world.death_cam_ticks > 0;
+        let sh_off = world.hs_vm.shake_offset;
+        let sh_rot = world.hs_vm.shake_rot;
         let (cam_yaw, cam_pitch, cam_roll) = if hs_cam_active {
             // Retail Halo CE cutscene_camera_points use +pitch = look down (right-handed Ry), so negate for +Z up!
             (
-                world.hs_vm.cam_orient[0],
-                (-world.hs_vm.cam_orient[1]).clamp(-1.35, 1.35),
-                world.hs_vm.cam_orient[2],
+                world.hs_vm.cam_orient[0] + sh_rot[0],
+                (-world.hs_vm.cam_orient[1] + sh_rot[1]).clamp(-1.35, 1.35),
+                world.hs_vm.cam_orient[2] + sh_rot[2],
             )
+        } else if in_death_cam {
+            // OpenCE 92-tick orbiting 3rd-person death camera looking down at fallen Chief
+            (world.death_cam_yaw + core::f32::consts::PI, -0.38f32, 0.0f32)
         } else {
-            (player.yaw, player.pitch, 0.0f32)
+            (
+                player.yaw + sh_rot[0],
+                (player.pitch + sh_rot[1]).clamp(-1.38, 1.38),
+                sh_rot[2],
+            )
         };
         let (syaw, cyaw) = sim_sin_cos(cam_yaw);
         let (spitch, cpitch) = sim_sin_cos(cam_pitch);
         let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
         let player_in_veh = world.biped_vehicle(world.player_index);
         let cam_pos = if hs_cam_active {
-            world.hs_vm.cam_pos
+            [
+                world.hs_vm.cam_pos[0] + sh_off[0],
+                world.hs_vm.cam_pos[1] + sh_off[1],
+                world.hs_vm.cam_pos[2] + sh_off[2],
+            ]
+        } else if in_death_cam {
+            let (dsy, dcy) = sim_sin_cos(world.death_cam_yaw);
+            let pivot = [player.pos[0], player.pos[1], player.pos[2] + 0.45];
+            let orbit_dir = [dcy, dsy, 0.42f32];
+            let olen = psp_math::sqrtf_approx(orbit_dir[0] * orbit_dir[0] + orbit_dir[1] * orbit_dir[1] + orbit_dir[2] * orbit_dir[2]).max(1e-4);
+            let udir = [orbit_dir[0] / olen, orbit_dir[1] / olen, orbit_dir[2] / olen];
+            let dist = if !col_world.tris.is_empty() {
+                raycast_world(pivot, udir, 2.2, col_world)
+                    .map_or(2.2, |h| (h.t - 0.25).max(0.65))
+            } else {
+                2.2
+            };
+            [pivot[0] + udir[0] * dist, pivot[1] + udir[1] * dist, pivot[2] + udir[2] * dist]
         } else if let Some((vi, _seat)) = player_in_veh {
             let v = &world.vehicles[vi];
             let (chase_dist, chase_up) = if v.model_id() == 7 { (4.5f32, 1.3f32) } else { (3.6f32, 1.35f32) };
@@ -1421,12 +1471,13 @@ unsafe fn psp_main_inner() {
                 chase_dist
             };
             [
-                pivot[0] + back_dir[0] * actual_d,
-                pivot[1] + back_dir[1] * actual_d,
-                pivot[2] + back_dir[2] * actual_d,
+                pivot[0] + back_dir[0] * actual_d + sh_off[0],
+                pivot[1] + back_dir[1] * actual_d + sh_off[1],
+                pivot[2] + back_dir[2] * actual_d + sh_off[2],
             ]
         } else {
-            player.eye_pos()
+            let ep = player.eye_pos();
+            [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
         };
         let base_right = [syaw, -cyaw, 0.0];
         let base_up = [
@@ -1932,7 +1983,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active {
+            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;

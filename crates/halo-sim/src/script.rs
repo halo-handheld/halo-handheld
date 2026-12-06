@@ -123,6 +123,12 @@ pub struct ScriptVm {
     pub banner_kind: u8,
     pub banner_ticks: u16,
     pub pending_checkpoint: bool,
+    /// OpenCE C1-C5 safe-checkpoint evaluator (`main/main.c:main_save_map_private`).
+    pub save_pending: bool,
+    pub save_no_timeout: bool,
+    pub save_timeout_ticks: u16,
+    pub safe_check_ticks: u8,
+    pub safe_streak: u8,
     pub saw_enemies: bool,
     pub mission_complete_countdown: u16,
     pub ready_for_next_mission: bool,
@@ -156,6 +162,11 @@ impl ScriptVm {
         banner_kind: BANNER_NONE,
         banner_ticks: 0,
         pending_checkpoint: false,
+        save_pending: false,
+        save_no_timeout: false,
+        save_timeout_ticks: 0,
+        safe_check_ticks: 0,
+        safe_streak: 0,
         saw_enemies: false,
         mission_complete_countdown: 0,
         ready_for_next_mission: false,
@@ -202,6 +213,53 @@ impl ScriptVm {
     }
 
     /// Ported HaloScript `game_save` / `game_save_no_timeout` (Step 9.3).
+    /// OpenCE C1-C5: request a safe checkpoint (240-tick timeout unless `no_timeout` is set).
+    pub fn request_game_save(&mut self, no_timeout: bool, unsafe_immediate: bool) {
+        if unsafe_immediate {
+            self.trigger_game_save();
+            return;
+        }
+        self.save_pending = true;
+        self.save_no_timeout = no_timeout;
+        self.save_timeout_ticks = 240; // 8.0s OpenCE default timeout
+        self.safe_check_ticks = 10;
+        self.safe_streak = 0;
+    }
+
+    /// Step OpenCE C1-C5 10-tick safe-interval checkpoint check (`>= 3` consecutive safe checks).
+    /// Returns `true` on the tick a safe checkpoint commits.
+    pub fn step_safe_checkpoint(&mut self, is_safe_now: bool) -> bool {
+        if !self.save_pending {
+            return false;
+        }
+        if !self.save_no_timeout {
+            if self.save_timeout_ticks > 0 {
+                self.save_timeout_ticks -= 1;
+            } else {
+                self.save_pending = false;
+                self.safe_streak = 0;
+                return false;
+            }
+        }
+        if self.safe_check_ticks > 0 {
+            self.safe_check_ticks -= 1;
+            return false;
+        }
+        self.safe_check_ticks = 10; // OpenCE 10-tick check cadence
+        if is_safe_now {
+            self.safe_streak = self.safe_streak.saturating_add(1);
+            if self.safe_streak >= 3 {
+                self.save_pending = false;
+                self.safe_streak = 0;
+                self.trigger_game_save();
+                return true;
+            }
+        } else {
+            self.safe_streak = 0;
+        }
+        false
+    }
+
     pub fn trigger_game_save(&mut self) {
         self.pending_checkpoint = true;
         self.banner_kind = BANNER_CHECKPOINT;

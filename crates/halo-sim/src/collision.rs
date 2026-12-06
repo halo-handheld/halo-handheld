@@ -1,5 +1,5 @@
 //! Step 2.3: `no_std` 32-bit raycast and sphere/capsule-triangle collision queries.
-use pack_format::{PackCollisionCell, PackCollisionHeader, PackCollisionTri};
+use pack_format::{COL_FLAG_BREAKABLE, COL_FLAG_CLIMBABLE, PackCollisionCell, PackCollisionHeader, PackCollisionTri};
 use psp_math::sqrtf_approx;
 
 #[derive(Clone, Copy, Debug)]
@@ -7,6 +7,8 @@ pub struct RayHit {
     pub t: f32,
     pub point: [f32; 3],
     pub normal: [f32; 3],
+    pub flags: u32,
+    pub tri_idx: u32,
 }
 
 #[inline]
@@ -47,9 +49,11 @@ pub fn raycast(
 ) -> Option<RayHit> {
     let mut best_t = max_t;
     let mut best_normal = [0.0f32; 3];
+    let mut best_flags = 0u32;
+    let mut best_idx = 0u32;
     let mut hit = false;
 
-    for tri in tris {
+    for (ti, tri) in tris.iter().enumerate() {
         let e1 = sub(tri.v1, tri.v0);
         let e2 = sub(tri.v2, tri.v0);
         let pvec = cross(dir, e2);
@@ -72,6 +76,8 @@ pub fn raycast(
         if t > 1e-4 && t < best_t {
             best_t = t;
             best_normal = tri.normal;
+            best_flags = tri.flags;
+            best_idx = ti as u32;
             hit = true;
         }
     }
@@ -81,6 +87,8 @@ pub fn raycast(
             t: best_t,
             point: add(origin, scale(dir, best_t)),
             normal: best_normal,
+            flags: best_flags,
+            tri_idx: best_idx,
         })
     } else {
         None
@@ -141,6 +149,7 @@ pub struct SlideResult {
     pub pos: [f32; 3],
     pub vel: [f32; 3],
     pub on_ground: bool,
+    pub on_ladder: bool,
 }
 
 /// Resolve a biped capsule (two stacked spheres: lower feet sphere at `pos.z + r`, upper torso at `pos.z + h - r`)
@@ -153,6 +162,7 @@ pub fn resolve_biped_collision(
     tris: &[PackCollisionTri],
 ) -> SlideResult {
     let mut on_ground = false;
+    let mut on_ladder = false;
     let r2 = radius * radius;
     let z_offsets = [radius, (height - radius).max(radius)];
 
@@ -209,6 +219,8 @@ pub fn resolve_biped_collision(
                     }
                     if n[2] >= 0.65 {
                         on_ground = true;
+                    } else if (tri.flags & COL_FLAG_CLIMBABLE) != 0 {
+                        on_ladder = true;
                     }
                 }
             }
@@ -229,7 +241,7 @@ pub fn resolve_biped_collision(
         }
     }
 
-    SlideResult { pos, vel, on_ground }
+    SlideResult { pos, vel, on_ground, on_ladder }
 }
 
 pub fn make_collision_tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> PackCollisionTri {
@@ -239,7 +251,7 @@ pub fn make_collision_tri(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> PackColli
     let d = -dot(normal, v0);
     PackCollisionTri {
         v0,
-        _p0: 0.0,
+        flags: 0,
         v1,
         _p1: 0.0,
         v2,
@@ -259,6 +271,7 @@ pub struct CollisionWorld<'a> {
     pub tris: &'a [PackCollisionTri],
     pub prop_bytes: &'a [u8],
     pub bsp_mask: u16,
+    pub broken_glass: &'a [u32],
 }
 
 impl<'a> CollisionWorld<'a> {
@@ -268,6 +281,7 @@ impl<'a> CollisionWorld<'a> {
         tris: &[],
         prop_bytes: &[],
         bsp_mask: 0xFFFF,
+        broken_glass: &[],
     };
 
     pub fn from_flat(tris: &'a [PackCollisionTri]) -> Self {
@@ -277,6 +291,7 @@ impl<'a> CollisionWorld<'a> {
             tris,
             prop_bytes: &[],
             bsp_mask: 0xFFFF,
+            broken_glass: &[],
         }
     }
 
@@ -287,7 +302,14 @@ impl<'a> CollisionWorld<'a> {
             tris,
             prop_bytes: &[],
             bsp_mask: 0xFFFF,
+            broken_glass: &[],
         }
+    }
+
+    #[inline]
+    pub fn with_broken_glass(mut self, broken_glass: &'a [u32]) -> Self {
+        self.broken_glass = broken_glass;
+        self
     }
 
     #[inline]
@@ -346,6 +368,7 @@ pub fn resolve_biped_collision_world(
     }
 
     let mut on_ground = false;
+    let mut on_ladder = false;
     let r2 = radius * radius;
     let z_offsets = [radius, (height - radius).max(radius)];
 
@@ -369,7 +392,9 @@ pub fn resolve_biped_collision_world(
                     let cell = world.cells[(gy * dim + gx) as usize];
                     let start = cell.start as usize;
                     let end = (start + cell.count as usize).min(world.tris.len());
-                    for tri in &world.tris[start..end] {
+                    for (rel_ti, tri) in world.tris[start..end].iter().enumerate() {
+                        let abs_ti = (start + rel_ti) as u32;
+                        if (tri.flags & COL_FLAG_BREAKABLE) != 0 && world.broken_glass.contains(&abs_ti) { continue; }
                         if (tri.v0[0] > cx_max && tri.v1[0] > cx_max && tri.v2[0] > cx_max)
                             || (tri.v0[0] < cx_min && tri.v1[0] < cx_min && tri.v2[0] < cx_min)
                             || (tri.v0[1] > cy_max && tri.v1[1] > cy_max && tri.v2[1] > cy_max)
@@ -408,6 +433,9 @@ pub fn resolve_biped_collision_world(
                             }
                             if n[2] >= 0.65 {
                                 on_ground = true;
+                            }
+                            if (tri.flags & pack_format::COL_FLAG_CLIMBABLE) != 0 {
+                                on_ladder = true;
                             }
                         }
                     }
@@ -459,7 +487,7 @@ pub fn resolve_biped_collision_world(
         }
     }
 
-    SlideResult { pos, vel, on_ground }
+    SlideResult { pos, vel, on_ground, on_ladder }
 }
 
 #[cfg(test)]
@@ -505,29 +533,6 @@ pub fn raycast_world(
     max_t: f32,
     world: CollisionWorld<'_>,
 ) -> Option<RayHit> {
-    let Some(hdr) = world.header else {
-        let mut best_t = max_t;
-        let mut best_hit = raycast(origin, dir, max_t, world.tris);
-        if let Some(h) = best_hit { best_t = h.t; }
-        if !world.prop_bytes.is_empty() {
-            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
-        }
-        if !world.prop_bytes.is_empty() {
-            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
-        }
-        return best_hit;
-    };
-    let dim = hdr.grid_dim as i32;
-    if dim <= 0 || world.cells.len() < (dim * dim) as usize {
-        let mut best_t = max_t;
-        let mut best_hit = raycast(origin, dir, max_t, world.tris);
-        if let Some(h) = best_hit { best_t = h.t; }
-        if !world.prop_bytes.is_empty() {
-            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
-        }
-        return best_hit;
-    }
-
     let end_p = [
         origin[0] + dir[0] * max_t,
         origin[1] + dir[1] * max_t,
@@ -539,6 +544,26 @@ pub fn raycast_world(
     let ry_max = origin[1].max(end_p[1]);
     let rz_min = origin[2].min(end_p[2]);
     let rz_max = origin[2].max(end_p[2]);
+
+    let Some(hdr) = world.header else {
+        let mut best_t = max_t;
+        let mut best_hit = None;
+        test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, world.tris, 0, world.broken_glass, &mut best_t, &mut best_hit);
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
+        return best_hit;
+    };
+    let dim = hdr.grid_dim as i32;
+    if dim <= 0 || world.cells.len() < (dim * dim) as usize {
+        let mut best_t = max_t;
+        let mut best_hit = None;
+        test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, world.tris, 0, world.broken_glass, &mut best_t, &mut best_hit);
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
+        return best_hit;
+    }
 
     let gx0 = (((rx_min - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
     let gx1 = (((rx_max - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
@@ -557,7 +582,7 @@ pub fn raycast_world(
                 let cell = world.cells[(gy * dim + gx) as usize];
                 let s = cell.start as usize;
                 let e = (s + cell.count as usize).min(world.tris.len());
-                test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], &mut best_t, &mut best_hit);
+                test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], s as u32, world.broken_glass, &mut best_t, &mut best_hit);
             }
         }
         return best_hit;
@@ -591,7 +616,7 @@ pub fn raycast_world(
         let cell = world.cells[(cy * dim + cx) as usize];
         let s = cell.start as usize;
         let e = (s + cell.count as usize).min(world.tris.len());
-        test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], &mut best_t, &mut best_hit);
+        test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], s as u32, world.broken_glass, &mut best_t, &mut best_hit);
         let next_t = t_max_x.min(t_max_y);
         if next_t > best_t || next_t > max_t {
             break;
@@ -624,10 +649,16 @@ fn test_tri_slice(
     rz_min: f32,
     rz_max: f32,
     tris: &[PackCollisionTri],
+    base_idx: u32,
+    broken_glass: &[u32],
     best_t: &mut f32,
     best_hit: &mut Option<RayHit>,
 ) {
-    for tri in tris {
+    for (local_i, tri) in tris.iter().enumerate() {
+        let abs_ti = base_idx + local_i as u32;
+        if (tri.flags & pack_format::COL_FLAG_BREAKABLE) != 0 && broken_glass.contains(&abs_ti) {
+            continue;
+        }
         if (tri.v0[0] > rx_max && tri.v1[0] > rx_max && tri.v2[0] > rx_max)
             || (tri.v0[0] < rx_min && tri.v1[0] < rx_min && tri.v2[0] < rx_min)
             || (tri.v0[1] > ry_max && tri.v1[1] > ry_max && tri.v2[1] > ry_max)
@@ -666,6 +697,8 @@ fn test_tri_slice(
                     origin[2] + dir[2] * t,
                 ],
                 normal: tri.normal,
+                flags: tri.flags,
+                tri_idx: abs_ti,
             });
         }
     }
@@ -1151,6 +1184,8 @@ pub fn raycast_props(
                                 t,
                                 point: [hx, hy, hz],
                                 normal: [nx / nl, ny / nl, 0.0],
+                                flags: 0,
+                                tri_idx: u32::MAX,
                             });
                         }
                     }
@@ -1253,6 +1288,8 @@ pub fn raycast_props(
                         t,
                         point: [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t],
                         normal: wn,
+                        flags: 0,
+                        tri_idx: u32::MAX,
                     });
                 }
             }
@@ -1443,5 +1480,7 @@ pub fn raycast_obb(
         t: tmin,
         point: [origin[0] + dir[0] * tmin, origin[1] + dir[1] * tmin, origin[2] + dir[2] * tmin],
         normal: wn,
+        flags: 0,
+        tri_idx: u32::MAX,
     })
 }

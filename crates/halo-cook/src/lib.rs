@@ -14,7 +14,7 @@ pub mod ui_pack;
 use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
 use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
 use pack_format::{
-    quantize_pos, rgb_to_psp5650, set_cluster_visible, PackBatch, PackCluster, PackFarHeader,
+    quantize_pos, rgb_to_psp5650, set_cluster_visible, COL_FLAG_BREAKABLE, COL_FLAG_CLIMBABLE, PackBatch, PackCluster, PackFarHeader,
     PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackNavNode, PackPathfindingHeader, PackTexture, PackVertex,
     SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION, TEX_FMT_DXT1,
 };
@@ -339,8 +339,16 @@ pub fn cook_bsp_with_pathfinding(
             if l > 1e-5 {
                 let normal = [n_raw[0] / l, n_raw[1] / l, n_raw[2] / l];
                 let d = -(normal[0] * p[0][0] + normal[1] * p[0][1] + normal[2] * p[0][2]);
+                let sh_low = mat.shader_path.to_ascii_lowercase();
+                let mut col_flags: u32 = 0;
+                if sh_low.contains("ladder") {
+                    col_flags |= COL_FLAG_CLIMBABLE;
+                }
+                if mat.shader_class == "sgla" || sh_low.contains("glass") {
+                    col_flags |= COL_FLAG_BREAKABLE;
+                }
                 col_out.push(PackCollisionTri {
-                    v0: p[0], _p0: 0.0,
+                    v0: p[0], flags: col_flags,
                     v1: p[1], _p1: 0.0,
                     v2: p[2], _p2: 0.0,
                     normal,

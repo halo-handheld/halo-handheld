@@ -496,11 +496,14 @@ pub struct PackCollisionHeader {
 }
 
 /// One precomputed collision triangle (64 bytes, 16-byte aligned for fast `no_std` ray & sphere tests).
+pub const COL_FLAG_CLIMBABLE: u32 = 1 << 0;
+pub const COL_FLAG_BREAKABLE: u32 = 1 << 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct PackCollisionTri {
     pub v0: [f32; 3],
-    pub _p0: f32,
+    pub flags: u32,
     pub v1: [f32; 3],
     pub _p1: f32,
     pub v2: [f32; 3],

@@ -284,6 +284,12 @@ pub mod hs_op {
     pub const CINEMATIC_SCREEN_EFFECT_START: u16 = 234;
     pub const CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION: u16 = 235;
     pub const CINEMATIC_SCREEN_EFFECT_STOP: u16 = 236;
+    // Tier 2 OpenCE hull-breach / explosion camera shake (80 call sites in a10!)
+    pub const PLAYER_EFFECT_SET_MAX_TRANSLATION: u16 = 237;
+    pub const PLAYER_EFFECT_SET_MAX_ROTATION: u16 = 238;
+    pub const PLAYER_EFFECT_SET_MAX_RUMBLE: u16 = 239;
+    pub const PLAYER_EFFECT_START: u16 = 240;
+    pub const PLAYER_EFFECT_STOP: u16 = 241;
 
     /// Map a retail HaloScript built-in function name to its canonical `u16` opcode at cook time.
     pub fn from_name(name: &str) -> u16 {
@@ -489,6 +495,11 @@ pub mod hs_op {
             "cinematic_screen_effect_start" => CINEMATIC_SCREEN_EFFECT_START,
             "cinematic_screen_effect_set_convolution" => CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION,
             "cinematic_screen_effect_stop" => CINEMATIC_SCREEN_EFFECT_STOP,
+            "player_effect_set_max_translation" => PLAYER_EFFECT_SET_MAX_TRANSLATION,
+            "player_effect_set_max_rotation" => PLAYER_EFFECT_SET_MAX_ROTATION,
+            "player_effect_set_max_rumble" => PLAYER_EFFECT_SET_MAX_RUMBLE,
+            "player_effect_start" => PLAYER_EFFECT_START,
+            "player_effect_stop" => PLAYER_EFFECT_STOP,
             _ => UNKNOWN,
         }
     }

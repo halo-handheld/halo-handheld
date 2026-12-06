@@ -21,6 +21,7 @@ pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
 pub const ACTOR_ELITE: u8 = 2;
 pub const ACTOR_GRUNT: u8 = 3;
+pub const ACTOR_JACKAL: u8 = 4;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
