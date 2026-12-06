@@ -218,7 +218,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             0.09
         };
         let fill_x1 = sx0 + (((sx1 - sx0) as f32) * uf_shield + 0.5) as i16;
-        let show_sh = !world.hs_vm.loaded || world.hs_vm.hud_show_shield;
+        let blink_on = (world.tick_count & 8) == 0;
+        let show_sh = (!world.hs_vm.loaded || world.hs_vm.hud_show_shield) && (!world.hs_vm.hud_blink_shield || blink_on);
         if show_sh {
             draw_sprite_subuv(
                 HudSpriteId::ShieldFill,
@@ -256,7 +257,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         } else {
             HALO_RED_ALERT
         };
-        let show_hp = !world.hs_vm.loaded || world.hs_vm.hud_show_health;
+        let show_hp = (!world.hs_vm.loaded || world.hs_vm.hud_show_health) && (!world.hs_vm.hud_blink_health || blink_on);
         if show_hp {
             draw_sprite(HudSpriteId::HealthFill, hx0, hy0, hx1, hy1, HALO_CYAN_DIM);
             let uf_hp = 0.16 + 0.84 * (lit_segs as f32 / 8.0);
@@ -281,7 +282,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         //    with FOV cone radius `24px` -> disc, rim, pulse, cone & blips all share `(38, 234)`!
         // -----------------------------------------------------------------
         let (sy_yaw, cy_yaw) = sim_sin_cos(p.yaw);
-        let show_radar = !world.hs_vm.loaded || world.hs_vm.hud_show_radar;
+        let show_radar = (!world.hs_vm.loaded || world.hs_vm.hud_show_radar) && (!world.hs_vm.hud_blink_radar || blink_on);
         let rcx = 38i16;
         let rcy = 234i16;
         let r_rad = 24i16;

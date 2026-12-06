@@ -28,6 +28,9 @@ pub struct SimMachine {
     pub transition_ticks: u16,
     pub open_hold_ticks: u16,
     pub hold_timer: u16,
+    pub power_group: i8,
+    pub pos_group: i8,
+    pub auto_operate: bool,
 }
 
 impl SimMachine {
@@ -48,6 +51,9 @@ impl SimMachine {
         transition_ticks: 45,
         open_hold_ticks: 60,
         hold_timer: 0,
+        power_group: -1,
+        pos_group: -1,
+        auto_operate: true,
     };
 
     #[inline]

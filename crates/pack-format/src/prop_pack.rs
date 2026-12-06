@@ -17,6 +17,7 @@ pub const PROP_KIND_SCENERY: u8 = 0;
 pub const PROP_KIND_MACHINE: u8 = 1;
 pub const PROP_KIND_WEAPON: u8 = 2;
 pub const PROP_KIND_EQUIPMENT: u8 = 3;
+pub const PROP_KIND_SKY: u8 = 4;
 
 // Machine subtypes
 pub const MACH_SUB_DECOR: u8 = 0;
@@ -57,6 +58,9 @@ pub const PROP_FLAG_LOCKED_CLOSED: u16 = 1 << 3;
 pub const PROP_MODEL_DOUBLE_LEAF: u16 = 1 << 0;
 pub const PROP_MODEL_LIFT_DOOR: u16 = 1 << 1;
 pub const PROP_MODEL_BIPED: u16 = 1 << 2;
+pub const PROP_MODEL_SKY: u16 = 1 << 3;
+pub const PROP_MODEL_VEHICLE: u16 = 1 << 4;
+pub const PROP_MODEL_AIRCRAFT: u16 = 1 << 5;
 
 /// Exact retail rev2 weapon parameters extracted from `.weap` + `.jpt!`.
 #[repr(C)]
@@ -239,7 +243,10 @@ pub struct PackPropPlacement {
     pub transition_ticks: u16,
     pub open_hold_ticks: u16,
     pub flags: u16,
-    pub _pad: u16,
+    /// Scenario device_group index for power (`-1` if none).
+    pub power_group: i8,
+    /// Scenario device_group index for position (`-1` if none).
+    pub pos_group: i8,
 }
 
 #[repr(C)]

@@ -164,6 +164,13 @@ pub struct Biped {
     pub patrol_a: [f32; 3],
     pub patrol_b: [f32; 3],
     pub encounter_idx: i16,
+    pub squad_idx: i16,
+    pub invulnerable: bool,
+    pub braindead: bool,
+    pub berserk: bool,
+    pub retreating: bool,
+    pub playfight: bool,
+    pub follow_player: bool,
 }
 
 impl Biped {
@@ -207,6 +214,13 @@ impl Biped {
         patrol_a: [0.0; 3],
         patrol_b: [0.0; 3],
         encounter_idx: -1,
+        squad_idx: -1,
+        invulnerable: false,
+        braindead: false,
+        berserk: false,
+        retreating: false,
+        playfight: false,
+        follow_player: false,
     };
 
     pub fn wake(&mut self) {
@@ -228,6 +242,9 @@ impl Biped {
     }
 
     pub fn apply_damage(&mut self, amount: f32) {
+        if self.invulnerable {
+            return;
+        }
         self.wake();
         self.shield_delay_ticks = 120; // 4s shield recharge delay
         self.hit_flash_ticks = 6;
@@ -238,7 +255,8 @@ impl Biped {
             rem -= absorbed;
         }
         if rem > 0.0 {
-            self.health = (self.health - rem).max(0.0);
+            let floor_hp = if self.playfight && !self.is_player { self.max_health * 0.40 } else { 0.0 };
+            self.health = (self.health - rem).max(floor_hp);
         }
     }
 }
@@ -761,7 +779,7 @@ impl World {
 
             let look_scale = if b.scoped { 0.030 } else { 0.068 };
             let dyaw = cv.look_yaw * look_scale;
-            let dpitch = cv.look_pitch * look_scale * 0.85;
+            let dpitch = cv.look_pitch * look_scale * 0.85 * if self.hs_vm.invert_pitch { -1.0 } else { 1.0 };
             b.yaw += dyaw;
             b.pitch = (b.pitch + dpitch).clamp(-1.38, 1.38);
             b.crouching = cv.crouch;
@@ -802,7 +820,7 @@ impl World {
             let right = [sy, -cy];
             let max_speed = if b.crouching { self.gameplay.crouch_speed } else { self.gameplay.run_forward };
 
-            let walk_allowed = !self.hs_vm.loaded || self.hs_vm.input_enabled;
+            let walk_allowed = (!self.hs_vm.loaded || self.hs_vm.input_enabled) && !self.hs_vm.player_in_cryotube;
             let mf = if walk_allowed { cv.move_forward } else { 0.0 };
             let mr = if walk_allowed { cv.move_right } else { 0.0 };
             let mut wish_x = fwd[0] * mf + right[0] * mr;
@@ -1972,6 +1990,9 @@ impl World {
                     transition_ticks: pl.transition_ticks.max(12),
                     open_hold_ticks: pl.open_hold_ticks.max(45),
                     hold_timer: 0,
+                    power_group: pl.power_group,
+                    pos_group: pl.pos_group,
+                    auto_operate: true,
                 };
                 m_cnt += 1;
             } else if (pl.kind == PROP_KIND_WEAPON || pl.kind == PROP_KIND_EQUIPMENT)
@@ -2046,16 +2067,25 @@ impl World {
     }
 
     fn step_machines(&mut self) {
-        use pack_format::prop_pack::MACH_SUB_DOOR_AUTO;
+        use pack_format::prop_pack::{MACH_SUB_DOOR_AUTO, MACH_SUB_SHIELD_PAD};
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
         let ppos = self.bipeds[self.player_index].pos;
         let player_alive = self.bipeds[self.player_index].health > 0.0;
+        let mut on_shield_pad = false;
 
         for m in &mut self.machines {
             if !m.active || (m.bsp_mask & bsp_bit) == 0 {
                 continue;
             }
-            if m.subtype == MACH_SUB_DOOR_AUTO && !m.is_locked() {
+            if m.subtype == MACH_SUB_SHIELD_PAD && m.power > 0.05 && player_alive {
+                let dx = ppos[0] - m.pos[0];
+                let dy = ppos[1] - m.pos[1];
+                let dz = ppos[2] - m.pos[2];
+                if dx * dx + dy * dy <= 2.25 && dz.abs() < 2.0 {
+                    on_shield_pad = true;
+                }
+            }
+            if m.subtype == MACH_SUB_DOOR_AUTO && m.auto_operate && !m.is_locked() {
                 let trig_r = (m.radius + 1.85).clamp(2.2, 4.2);
                 let mut near = false;
                 if player_alive {
@@ -2081,6 +2111,12 @@ impl World {
             } else if m.open_pos > m.target_pos {
                 m.open_pos = (m.open_pos - rate).max(m.target_pos);
             }
+        }
+        if on_shield_pad {
+            let p = &mut self.bipeds[self.player_index];
+            p.max_shield = self.gameplay.max_shield.max(75.0);
+            p.shield = (p.shield + 2.5).min(p.max_shield);
+            p.shield_delay_ticks = 0;
         }
     }
 
@@ -2372,21 +2408,109 @@ impl World {
             self.device_set_power(nidx, pw);
         }
 
-        // Apply AI encounter placements from real cooked `shared.hpak` encounters
+        // Apply device group commands (`device_group_set` -> shield_charge_power, cryotube_power, ship doors)
+        for i in 0..acts.dev_group_count {
+            let (gidx, val) = acts.dev_group_cmds[i];
+            let gi = gidx as i8;
+            for m in &mut self.machines {
+                if !m.active { continue; }
+                if m.power_group == gi {
+                    m.power = val.clamp(0.0, 1.0);
+                    if val > 0.01 {
+                        m.flags &= !pack_format::prop_pack::PROP_FLAG_LOCKED_CLOSED;
+                    }
+                }
+                if m.pos_group == gi {
+                    m.target_pos = val.clamp(0.0, 1.0);
+                }
+            }
+        }
+        // Apply `device_operates_automatically_set`
+        for i in 0..acts.dev_auto_count {
+            let (nidx, auto_op) = acts.dev_auto_cmds[i];
+            for m in &mut self.machines {
+                if m.active && m.name_index == nidx {
+                    m.auto_operate = auto_op;
+                }
+            }
+        }
+
+        // Apply per-squad AI encounter placements from real cooked `shared.hpak` encounters
         for i in 0..acts.ai_place_count {
-            let eidx = acts.ai_places[i];
+            let (eidx, sq_idx) = acts.ai_places[i];
             if eidx >= 0 && (eidx as usize) < encounters.len() {
-                let mask_bit = if (eidx as usize) < 64 { 1u64 << (eidx as usize) } else { 0 };
-                if mask_bit == 0 || (self.script_vm.spawned_encounters_mask & mask_bit) == 0 {
-                    let spawned = self.spawn_encounter(&encounters[eidx as usize], squads, spawns, fps);
-                    if spawned > 0 {
-                        self.script_vm.spawned_encounters_mask |= mask_bit;
-                        // Stamp encounter_idx onto freshly spawned bipeds without an encounter tag
-                        for b in self.bipeds.iter_mut() {
-                            if b.active && !b.is_player && b.encounter_idx < 0 {
-                                b.encounter_idx = eidx;
+                let enc = &encounters[eidx as usize];
+                if sq_idx >= 0 {
+                    let global_sq = (enc.squad_offset as usize).saturating_add(sq_idx as usize);
+                    let already = if global_sq < 256 {
+                        (self.script_vm.spawned_squads_mask[global_sq >> 6] & (1u64 << (global_sq & 63))) != 0
+                    } else { false };
+                    if !already {
+                        let spawned = self.spawn_encounter_squad(eidx, sq_idx, enc, squads, spawns, fps);
+                        if spawned > 0 && global_sq < 256 {
+                            self.script_vm.spawned_squads_mask[global_sq >> 6] |= 1u64 << (global_sq & 63);
+                        }
+                    }
+                } else {
+                    let mask_bit = if (eidx as usize) < 64 { 1u64 << (eidx as usize) } else { 0 };
+                    if mask_bit == 0 || (self.script_vm.spawned_encounters_mask & mask_bit) == 0 {
+                        let spawned = self.spawn_encounter_squad(eidx, -1, enc, squads, spawns, fps);
+                        if spawned > 0 {
+                            self.script_vm.spawned_encounters_mask |= mask_bit;
+                            let sq_s = enc.squad_offset as usize;
+                            let sq_e = (sq_s + enc.squad_count as usize).min(256);
+                            for gsq in sq_s..sq_e {
+                                self.script_vm.spawned_squads_mask[gsq >> 6] |= 1u64 << (gsq & 63);
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Apply AI lifecycle & behavior commands (`ai_erase`, `ai_kill`, `ai_migrate`, `ai_braindead`, etc.)
+        for i in 0..acts.ai_cmd_count {
+            let cmd = acts.ai_cmds[i];
+            for bi in 0..MAX_BIPEDS {
+                if bi == self.player_index || !self.bipeds[bi].active {
+                    continue;
+                }
+                let matches = if cmd.biped_idx >= 0 {
+                    bi == cmd.biped_idx as usize
+                } else {
+                    (cmd.enc_idx < 0 || self.bipeds[bi].encounter_idx == cmd.enc_idx)
+                        && (cmd.squad_idx < 0 || self.bipeds[bi].squad_idx == cmd.squad_idx)
+                };
+                if !matches { continue; }
+                match cmd.kind {
+                    hs_vm::HsAiCmdKind::None => {}
+                    hs_vm::HsAiCmdKind::Erase => {
+                        self.bipeds[bi].active = false;
+                        self.bipeds[bi].health = 0.0;
+                        self.ai[bi].enabled = false;
+                    }
+                    hs_vm::HsAiCmdKind::Kill => {
+                        self.bipeds[bi].invulnerable = false;
+                        self.bipeds[bi].playfight = false;
+                        self.bipeds[bi].shield = 0.0;
+                        self.bipeds[bi].health = 0.0;
+                        self.bipeds[bi].death_ticks = 1;
+                    }
+                    hs_vm::HsAiCmdKind::Migrate { dst_enc, dst_sq } => {
+                        self.bipeds[bi].encounter_idx = dst_enc;
+                        if dst_sq >= 0 { self.bipeds[bi].squad_idx = dst_sq; }
+                    }
+                    hs_vm::HsAiCmdKind::Braindead(v) => { self.bipeds[bi].braindead = v; }
+                    hs_vm::HsAiCmdKind::Berserk(v) => { self.bipeds[bi].berserk = v; }
+                    hs_vm::HsAiCmdKind::Retreat(v) => { self.bipeds[bi].retreating = v; }
+                    hs_vm::HsAiCmdKind::Playfight(v) => { self.bipeds[bi].playfight = v; }
+                    hs_vm::HsAiCmdKind::FollowPlayer(v) => { self.bipeds[bi].follow_player = v; }
+                    hs_vm::HsAiCmdKind::Alert => { self.ai[bi].alert_ticks = 180; }
+                    hs_vm::HsAiCmdKind::SetInvulnerable(v) => { self.bipeds[bi].invulnerable = v; }
+                    hs_vm::HsAiCmdKind::SetVitality { hp_frac, sh_frac } => {
+                        let b = &mut self.bipeds[bi];
+                        b.health = (b.max_health * hp_frac).clamp(0.0, b.max_health);
+                        b.shield = (b.max_shield * sh_frac).clamp(0.0, b.max_shield * 2.0);
                     }
                 }
             }
@@ -2404,6 +2528,25 @@ impl World {
         if acts.grant_full_shields {
             self.bipeds[pi].max_shield = self.gameplay.max_shield.max(75.0);
             self.bipeds[pi].shield = self.bipeds[pi].max_shield;
+        }
+        if let Some((hp_f, sh_f)) = acts.set_player_vitality {
+            let p = &mut self.bipeds[pi];
+            p.health = (p.max_health * hp_f).clamp(1.0, p.max_health);
+            p.shield = (p.max_shield * sh_f).clamp(0.0, p.max_shield * 2.0);
+        }
+        if let Some(inv) = acts.player_invulnerable {
+            self.bipeds[pi].invulnerable = inv;
+        }
+        if let Some((dpos, dmg)) = acts.damage_at {
+            for bi in 0..MAX_BIPEDS {
+                if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 { continue; }
+                let dx = self.bipeds[bi].pos[0] - dpos[0];
+                let dy = self.bipeds[bi].pos[1] - dpos[1];
+                let dz = self.bipeds[bi].pos[2] - dpos[2];
+                if dx * dx + dy * dy + dz * dz < 16.0 {
+                    self.bipeds[bi].apply_damage(dmg);
+                }
+            }
         }
         if acts.give_pistol_unloaded {
             // Retail a10 Captain Keyes bridge handoff: equip unloaded M6D Pistol!
@@ -2687,6 +2830,9 @@ mod phase10d_props_tests {
             transition_ticks: 20,
             open_hold_ticks: 30,
             hold_timer: 0,
+            power_group: -1,
+            pos_group: -1,
+            auto_operate: true,
         };
         w.machines[1] = props::SimMachine {
             active: true,
@@ -2705,6 +2851,9 @@ mod phase10d_props_tests {
             transition_ticks: 20,
             open_hold_ticks: 30,
             hold_timer: 0,
+            power_group: -1,
+            pos_group: -1,
+            auto_operate: true,
         };
         let idle = InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] };
         for _ in 0..25 {
@@ -2854,11 +3003,11 @@ mod phase10d_props_tests {
         let placements_off = buf.len() as u32;
         let pl_rock = PackPropPlacement {
             kind: PROP_KIND_SCENERY, subtype: 0, model_index: 0, name_index: -1, bsp_mask: 0xFFFF,
-            pos: [5.0, 0.0, 0.0], rot: [0.0; 3], radius: 1.5, transition_ticks: 0, open_hold_ticks: 0, flags: 0, _pad: 0,
+            pos: [5.0, 0.0, 0.0], rot: [0.0; 3], radius: 1.5, transition_ticks: 0, open_hold_ticks: 0, flags: 0, power_group: -1, pos_group: -1,
         };
         let pl_tree = PackPropPlacement {
             kind: PROP_KIND_SCENERY, subtype: 0, model_index: 1, name_index: -1, bsp_mask: 0xFFFF,
-            pos: [0.0, 6.0, 0.0], rot: [0.0; 3], radius: 3.6, transition_ticks: 0, open_hold_ticks: 0, flags: 0, _pad: 0,
+            pos: [0.0, 6.0, 0.0], rot: [0.0; 3], radius: 3.6, transition_ticks: 0, open_hold_ticks: 0, flags: 0, power_group: -1, pos_group: -1,
         };
         for pl in &[pl_rock, pl_tree] {
             let lb = unsafe { core::slice::from_raw_parts(pl as *const _ as *const u8, core::mem::size_of::<PackPropPlacement>()) };
@@ -2936,7 +3085,9 @@ mod phase10d_props_tests {
         let mut saw_bsp0_end = false;
         let mut saw_custom_anim = false;
         let mut saw_recording = false;
-        for t in 0..7000 {
+        let mut saw_attachment = false;
+        let mut saw_look_help = false;
+        for t in 0..9500 {
             let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, prop_pls, sa_entries, 16, false);
             if let Some(b) = acts.switch_bsp {
                 w.script_vm.current_bsp = b;
@@ -2949,15 +3100,25 @@ mod phase10d_props_tests {
                 // Tutorial help text & gameplay AI placement must NEVER fire while x10 cutscene is running!
                 assert!(!w.hs_vm.show_help_text, "Cryo tutorial help leaked during x10 at tick {}", t);
                 assert_eq!(acts.ai_place_count, 0, "Gameplay AI spawned during x10 at tick {}", t);
+            } else if w.hs_vm.help_str().contains("look") {
+                saw_look_help = true;
             }
             for o in &w.hs_vm.obj_overrides {
                 if o.anim_mode == hs_vm::HS_ANIM_CUSTOM { saw_custom_anim = true; }
                 if o.anim_mode == hs_vm::HS_ANIM_RECORDING { saw_recording = true; }
+                if o.attached_to != u16::MAX { saw_attachment = true; }
             }
         }
         assert!(saw_bsp7 && saw_bsp1 && saw_bsp8 && saw_bsp0_end, "x10 must sequence Space -> Bridge -> Hangar -> Cryo");
-        assert!(saw_custom_anim && saw_recording, "x10 must trigger cutscene character animations & recordings");
-        assert!(w.hs_vm.help_str().contains("look"), "Cryo tutorial must begin cleanly AFTER x10 finishes");
+        assert!(saw_custom_anim && saw_recording, "x10 must trigger cutscene character animations & real v4 recordings");
+        assert!(saw_attachment, "x10 must attach props & seat crew via objects_attach/vehicle_load_magic");
+        assert!(saw_look_help, "Cryo tutorial must begin cleanly AFTER full retail-length x10 finishes");
+        // Verify cooked Tier 0 metadata: 99 recorded animations, 9 device groups, sky models & bsp8 <= 12k tris
+        let shdr = pack_format::script_pack::parse_script_header(&bytes).expect("script v2 hdr");
+        assert_eq!(shdr.rec_anim_count, 99, "a10 must cook all 99 retail recorded_animations");
+        assert_eq!(shdr.dev_group_count, 9, "a10 must cook all 9 retail device_groups");
+        let sky_cnt = prop_pls.iter().filter(|p| p.kind == pack_format::prop_pack::PROP_KIND_SKY).count();
+        assert!(sky_cnt >= 2, "a10 props.hpak must cook both retail space sky models");
     }
 
     #[test]

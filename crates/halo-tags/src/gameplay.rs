@@ -116,6 +116,8 @@ pub struct ExtractedPlacedObject {
     pub machine_type: u16,
     pub device_flags: u32,
     pub machine_flags: u32,
+    pub power_group: i8,
+    pub pos_group: i8,
 }
 
 /// Extract exact rev2 gameplay constants from `globals\globals`, `cyborg.bipd`/`.coll`,
@@ -459,13 +461,15 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 r_f32(&map.data, po + 24).unwrap_or(0.0),
                 r_f32(&map.data, po + 28).unwrap_or(0.0),
             ];
-            let (device_flags, machine_flags) = if is_mach && po + 48 <= map.data.len() {
+            let (device_flags, machine_flags, power_group, pos_group) = if is_mach && po + 48 <= map.data.len() {
                 (
                     r_u32(&map.data, po + 36).unwrap_or(0),
                     r_u32(&map.data, po + 40).unwrap_or(0),
+                    r_i16(&map.data, po + 44).unwrap_or(-1).clamp(-1, 127) as i8,
+                    r_i16(&map.data, po + 46).unwrap_or(-1).clamp(-1, 127) as i8,
                 )
             } else {
-                (0, 0)
+                (0, 0, -1, -1)
             };
             out.push(ExtractedPlacedObject {
                 kind,
@@ -482,6 +486,8 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 machine_type: pi.machine_type,
                 device_flags,
                 machine_flags,
+                power_group,
+                pos_group,
             });
         }
     }
@@ -535,6 +541,8 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         machine_type: 0,
                         device_flags: 0,
                         machine_flags: 0,
+                        power_group: -1,
+                        pos_group: -1,
                     });
                 }
             }
@@ -589,11 +597,40 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         machine_type: 0,
                         device_flags: 0,
                         machine_flags: 0,
+                        power_group: -1,
+                        pos_group: -1,
                     });
                 }
             }
         }
     }
 
+    out
+}
+
+/// Extract sky model (`mode`) tag paths referenced by `scnr.skies` (`scnr + 0x030`).
+pub fn extract_scenario_skies(map: &HaloMap) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(scnr) = map.tags.iter().find(|t| t.class_str() == "scnr") else {
+        return out;
+    };
+    let so = scnr.data_va.wrapping_sub(map.magic_delta) as usize;
+    let Some(cnt) = r_u32(&map.data, so + 0x030) else { return out };
+    let Some(va) = r_u32(&map.data, so + 0x034) else { return out };
+    if cnt == 0 || va < map.magic_delta {
+        return out;
+    }
+    let base = (va - map.magic_delta) as usize;
+    for i in 0..(cnt as usize) {
+        let eo = base + i * 16;
+        let Some(sky_tid) = r_u32(&map.data, eo + 12) else { continue };
+        let Some(sky_tag) = map.tags.iter().find(|t| t.id == sky_tid) else { continue };
+        let sky_off = sky_tag.data_va.wrapping_sub(map.magic_delta) as usize;
+        // sky tag offset 0x00 is `model` tag_ref (tag_id at +0x0C)
+        let Some(mod_tid) = r_u32(&map.data, sky_off + 0x0C) else { continue };
+        if let Some(mod_tag) = map.tags.iter().find(|t| t.id == mod_tid) {
+            out.push(mod_tag.path.clone());
+        }
+    }
     out
 }

@@ -8,7 +8,7 @@
 use halo_tags::{
     gameplay::{
         extract_gameplay_globals, extract_object_names, extract_placed_objects,
-        extract_starting_profiles, PlacedObjectKind,
+        extract_scenario_skies, extract_starting_profiles, PlacedObjectKind,
     },
     bitmap::DecodedBitmap,
     model::ExtractedModel,
@@ -23,7 +23,8 @@ use pack_format::prop_pack::{
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
     PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
-    PROP_KIND_WEAPON, PROP_MODEL_BIPED, PROP_MODEL_DOUBLE_LEAF, PROP_MODEL_LIFT_DOOR, PROP_PACK_MAGIC,
+    PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_DOUBLE_LEAF,
+    PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
     WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
 };
@@ -389,6 +390,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         // Keep 100% of Bungie's lowest artist-authored LOD triangles intact (NEVER skip individual triangles -> zero Swiss-cheese holes!)
         let step = 1usize;
 
+        let is_sky_model = key.starts_with("sky\\") || key.contains("\\sky\\") || key.contains("sky_x10") || key.contains("skydusk");
+        let tex_dim: u32 = if is_sky_model { 128 } else { 64 };
         // Cook shader textures for this model
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         for sh in &mode.shaders {
@@ -405,9 +408,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             };
             let fmt = if blend == PROP_BLEND_OPAQUE { PROP_TEX_RGB565 } else { PROP_TEX_RGBA4444 };
             let tidx = if let Some(bm) = &sh.bitmap {
-                let mut rgba = resample_rgba(bm, 64, 64);
-                // Brighten dark indoor metallic props & keep pine foliage crisp
-                if blend == PROP_BLEND_OPAQUE {
+                let mut rgba = resample_rgba(bm, tex_dim, tex_dim);
+                // Brighten dark indoor metallic props; preserve authentic emissive sky colors
+                if blend == PROP_BLEND_OPAQUE && !is_sky_model {
                     for px in rgba.chunks_exact_mut(4) {
                         px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
                         px[1] = ((px[1] as f32 * 1.18 + 10.0).min(255.0)) as u8;
@@ -420,8 +423,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[3] = luma;
                     }
                 }
-                let tkey = format!("p_{}_{}", blend, sh.path.to_ascii_lowercase());
-                add_tex(out, textures, tex_keys, &tkey, &rgba, 64, 64, fmt)
+                let tkey = format!("p{}_{}_{}", tex_dim, blend, sh.path.to_ascii_lowercase());
+                add_tex(out, textures, tex_keys, &tkey, &rgba, tex_dim, tex_dim, fmt)
             } else {
                 fallback_tex
             };
@@ -430,6 +433,13 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
 
         // For animated doors, detect split-leaf panels vs frame using node index + centroid along the wider horizontal axis!
         let mut door_flags = 0u16;
+        if is_sky_model {
+            door_flags |= PROP_MODEL_SKY;
+        } else if key.contains("pelican") || key.contains("longsword") || key.contains("lifepod") || key.contains("lifeboat") || key.contains("dropship") || key.contains("banshee") || key.contains("fighter") {
+            door_flags |= PROP_MODEL_AIRCRAFT | PROP_MODEL_VEHICLE;
+        } else if key.contains("warthog") || key.contains("ghost") || key.contains("scorpion") || key.contains("chair") || key.contains("cryotube") {
+            door_flags |= PROP_MODEL_VEHICLE;
+        }
         let mut door_slide_axis = [0.0f32, 1.0, 0.0];
         let mut door_slide_dist = 0.0f32;
         let slide_axis_idx: usize = if scale[0] > scale[1] { 0 } else { 1 };
@@ -528,7 +538,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let nz = e1[0] * e2[1] - e1[1] * e2[0];
                 let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                 let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85;
-                let shade = if blend == PROP_BLEND_ADDITIVE {
+                let shade = if is_sky_model || blend == PROP_BLEND_ADDITIVE {
                     255u32
                 } else {
                     (192.0 + ndotl.clamp(-0.5, 1.0) * 63.0).clamp(140.0, 255.0) as u32
@@ -659,8 +669,31 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             transition_ticks: ((obj.position_transition_secs.max(0.4)) * 30.0).round() as u16,
             open_hold_ticks: ((obj.door_open_secs.max(1.5)) * 30.0).round() as u16,
             flags,
-            _pad: 0,
+            power_group: obj.power_group,
+            pos_group: obj.pos_group,
         });
+    }
+
+    // Cook retail scenario skybox models (`scnr.skies`, e.g. Threshold gas giant / Halo ring dome)
+    let sky_paths = extract_scenario_skies(map);
+    for (si, spath) in sky_paths.iter().enumerate() {
+        if let Some(midx) = cook_model(spath, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+            placements.push(PackPropPlacement {
+                kind: PROP_KIND_SKY,
+                subtype: si as u8,
+                model_index: midx,
+                name_index: si as i16,
+                bsp_mask: 0xFFFF,
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                radius: models[midx as usize].radius,
+                transition_ticks: 0,
+                open_hold_ticks: 0,
+                flags: 0,
+                power_group: -1,
+                pos_group: -1,
+            });
+        }
     }
 
     // Ensure dynamic pickup / enemy-drop 3P models are cooked & indexed!

@@ -402,6 +402,73 @@ impl World {
         spawns: &[PackSpawnPoint],
         fps: &[PackFiringPos],
     ) -> usize {
+        self.spawn_encounter_squad(-1, -1, enc, squads, spawns, fps)
+    }
+
+    pub fn spawn_encounter_squad(
+        &mut self,
+        enc_idx: i16,
+        squad_idx: i16,
+        enc: &PackEncounter,
+        squads: &[PackSquad],
+        spawns: &[PackSpawnPoint],
+        fps: &[PackFiringPos],
+    ) -> usize {
+        let mut spawned = 0usize;
+        let sq_start = enc.squad_offset as usize;
+        let sq_end = (sq_start + enc.squad_count as usize).min(squads.len());
+        let fp_start = enc.firing_pos_offset;
+        let fp_count = enc.firing_pos_count;
+
+        for (local_sq, sq) in squads[sq_start..sq_end].iter().enumerate() {
+            if squad_idx >= 0 && local_sq as i16 != squad_idx {
+                continue;
+            }
+            let want = sq.normal_count as usize;
+            if want == 0 {
+                continue;
+            }
+            let sp_start = sq.start_offset as usize;
+            let sp_end = (sp_start + sq.start_count as usize).min(spawns.len());
+            let sp_slice = &spawns[sp_start..sp_end];
+
+            for k in 0..want {
+                let (pos, yaw) = if !sp_slice.is_empty() {
+                    let s = &sp_slice[k % sp_slice.len()];
+                    let jitter = if k >= sp_slice.len() {
+                        let ring = (k / sp_slice.len()) as f32 * 0.45;
+                        [ring, -ring * 0.5, 0.0]
+                    } else {
+                        [0.0; 3]
+                    };
+                    ([s.pos[0] + jitter[0], s.pos[1] + jitter[1], s.pos[2] + 0.05], s.yaw)
+                } else if (fp_start as usize) < fps.len() && fp_count > 0 {
+                    let f = &fps[(fp_start as usize) + (k % fp_count as usize)];
+                    ([f.pos[0], f.pos[1], f.pos[2] + 0.05], 0.0)
+                } else {
+                    continue;
+                };
+
+                if let Ok(bi) = self.spawn_ai_actor(sq.actor_kind, sq.team, sq.weapon_kind, pos, yaw, fp_start, fp_count) {
+                    if enc_idx >= 0 {
+                        self.bipeds[bi].encounter_idx = enc_idx;
+                        self.bipeds[bi].squad_idx = local_sq as i16;
+                    }
+                    spawned += 1;
+                }
+            }
+        }
+        spawned
+    }
+
+    #[allow(dead_code)]
+    fn _unused_spawn_encounter_placeholder(
+        &mut self,
+        enc: &PackEncounter,
+        squads: &[PackSquad],
+        spawns: &[PackSpawnPoint],
+        fps: &[PackFiringPos],
+    ) -> usize {
         let mut spawned = 0usize;
         let sq_start = enc.squad_offset as usize;
         let sq_end = (sq_start + enc.squad_count as usize).min(squads.len());
@@ -502,7 +569,7 @@ impl World {
                 continue;
             }
             let b = &self.bipeds[i];
-            if !b.active || b.health <= 0.0 || !self.ai[i].enabled {
+            if !b.active || b.health <= 0.0 || b.braindead || !self.ai[i].enabled {
                 continue;
             }
             let d2 = dist_sq_3(b.pos, player_pos);
@@ -765,7 +832,11 @@ impl World {
             }
         }
 
-        let new_behavior = if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
+        let new_behavior = if self.bipeds[idx].retreating {
+            AiBehavior::Flee
+        } else if self.bipeds[idx].berserk && (best_seen.is_some() || self.ai[idx].target_idx >= 0) {
+            AiBehavior::Attack
+        } else if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
             AiBehavior::Idle
         } else if actor_kind == 3 && (my_health < 20.0 || nearby_dead_elite) {
             // Grunt flees when wounded or Elite leader falls!
@@ -794,10 +865,20 @@ impl World {
 
         let goal_pos: Option<[f32; 3]> = match new_behavior {
             AiBehavior::Idle => {
-                // Gentle patrol or stay at home
-                self.bipeds[idx].vel[0] *= 0.5;
-                self.bipeds[idx].vel[1] *= 0.5;
-                return;
+                if self.bipeds[idx].follow_player {
+                    let pp = self.bipeds[self.player_index].pos;
+                    if dist_sq_3(my_pos, pp) > 3.5 * 3.5 {
+                        Some(pp)
+                    } else {
+                        self.bipeds[idx].vel[0] *= 0.5;
+                        self.bipeds[idx].vel[1] *= 0.5;
+                        return;
+                    }
+                } else {
+                    self.bipeds[idx].vel[0] *= 0.5;
+                    self.bipeds[idx].vel[1] *= 0.5;
+                    return;
+                }
             }
             AiBehavior::Flee => {
                 // Run directly away from threat

@@ -1366,7 +1366,9 @@ unsafe fn psp_main_inner() {
         } else if is_outdoor {
             (0.22f32, 18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
         } else {
-            (0.22f32, 8.5f32 * zoom_mul, 22.0f32 * zoom_mul, 25.0f32 * zoom_mul)
+            // Retail Halo CE Pillar of Autumn has no indoor distance mist (relies on BSP portal PVS);
+            // 22..38 wu fog (far=42 wu) lets Bridge, Cafeteria & Lifeboat Bay render wall-to-wall cleanly.
+            (0.22f32, 22.0f32 * zoom_mul, 38.0f32 * zoom_mul, 42.0f32 * zoom_mul)
         };
         let fov_deg = if hs_cam_active {
             world.hs_vm.cam_fov.clamp(38.0, 88.0)
@@ -1497,6 +1499,17 @@ unsafe fn psp_main_inner() {
                 sys::sceGuEnable(GuState::DepthTest);
                 sys::sceGuDepthMask(0);
                 sys::sceGuEnable(GuState::CullFace);
+                // Overlay retail outdoor skybox model (e.g. Halo Ring curving into sky on a30!)
+                let sky_prop_bytes = prop_renderer::loaded_prop_bytes();
+                if !sky_prop_bytes.is_empty() {
+                    triangles_drawn += prop_renderer::draw_sky_prop(
+                        sky_prop_bytes,
+                        cam_pos,
+                        0,
+                        (far_plane * 0.72).clamp(24.0, 220.0),
+                        &mut texture_changes,
+                    );
+                }
             }
 
             if in_space_cutscene {
@@ -1516,6 +1529,17 @@ unsafe fn psp_main_inner() {
                 );
                 sys::sceGuEnable(GuState::DepthTest);
                 sys::sceGuDepthMask(0);
+                // Render real retail `sky\sky_x10\sky_x10` (Threshold gas giant + Basis moon + galaxy nebula!)
+                let sky_prop_bytes = prop_renderer::loaded_prop_bytes();
+                if !sky_prop_bytes.is_empty() {
+                    triangles_drawn += prop_renderer::draw_sky_prop(
+                        sky_prop_bytes,
+                        cam_pos,
+                        1,
+                        1200.0,
+                        &mut texture_changes,
+                    );
+                }
             } else if disable_cutscene_fog {
                 sys::sceGuDisable(GuState::Fog);
             } else {

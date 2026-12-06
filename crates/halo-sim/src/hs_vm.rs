@@ -133,9 +133,56 @@ impl HsThread {
     }
 }
 
-pub const MAX_HS_OVERRIDES: usize = 48;
+pub const MAX_HS_OVERRIDES: usize = 64;
 
-/// Dynamic per-object transform override set by HaloScript (`object_teleport`, `object_set_facing`, `object_set_scale`).
+// Tagged object/list IDs for HaloScript `players`, `ai_actors`, `list_get`, `list_count`
+pub const OBJ_TAG_MASK: i32 = 0x7000_0000;
+pub const OBJ_TAG_BIPED: i32 = 0x1000_0000;
+pub const OBJ_TAG_NAMED: i32 = 0x2000_0000;
+pub const OBJ_TAG_AI_LIST: i32 = 0x4000_0000;
+
+/// Decode Halo CE `HS_TYPE_AI` packed 32-bit value -> `(encounter_idx, squad_idx_or_neg1)`.
+#[inline]
+pub fn decode_hs_ai(raw: i32) -> (i16, i16) {
+    let u = raw as u32;
+    let enc = (u & 0xFFFF) as i16;
+    let sq = if (u & 0x8000_0000) != 0 {
+        ((u >> 16) & 0x7FFF) as i16
+    } else {
+        -1
+    };
+    (enc, sq)
+}
+
+#[inline]
+fn pack_ai_list(enc: i16, sq: i16) -> i32 {
+    let is_sq: i32 = if sq >= 0 { 1 } else { 0 };
+    OBJ_TAG_AI_LIST | ((enc as i32) & 0x3FF) | (is_sq << 10) | (((sq.max(0) as i32) & 0x3FF) << 11)
+}
+
+#[inline]
+fn unpack_ai_list(v: i32) -> (i16, i16) {
+    let enc = (v & 0x3FF) as i16;
+    let is_sq = (v >> 10) & 1;
+    let sq = if is_sq != 0 { ((v >> 11) & 0x3FF) as i16 } else { -1 };
+    (enc, sq)
+}
+
+#[inline]
+fn biped_matches_ai(b: &crate::Biped, enc: i16, sq: i16) -> bool {
+    if !b.active || b.is_player {
+        return false;
+    }
+    if enc >= 0 && b.encounter_idx != enc {
+        return false;
+    }
+    if sq >= 0 && b.squad_idx != sq {
+        return false;
+    }
+    true
+}
+
+/// Dynamic per-object transform override set by HaloScript (`object_teleport`, `recording_play`, `objects_attach`).
 pub const HS_ANIM_IDLE: u8 = 0;
 pub const HS_ANIM_CUSTOM: u8 = 1;
 pub const HS_ANIM_RECORDING: u8 = 2;
@@ -145,13 +192,23 @@ pub struct HsObjOverride {
     pub name_idx: u16,
     pub has_pos: bool,
     pub has_yaw: bool,
+    pub has_pitch: bool,
     pub has_scale: bool,
     /// `0=idle`, `1=custom_animation` (talking/gesturing), `2=recording_play` (walking/flying)
     pub anim_mode: u8,
     pub anim_tick: u16,
     pub pos: [f32; 3],
+    pub rec_delta: [f32; 3],
     pub yaw: f32,
+    pub pitch: f32,
     pub scale: f32,
+    pub rec_anim_idx: u16,
+    pub rec_tick: u16,
+    pub rec_total: u16,
+    pub rec_delete_on_end: bool,
+    pub attached_to: u16,
+    pub attach_offset: [f32; 3],
+    pub seated: bool,
 }
 
 impl HsObjOverride {
@@ -159,30 +216,82 @@ impl HsObjOverride {
         name_idx: u16::MAX,
         has_pos: false,
         has_yaw: false,
+        has_pitch: false,
         has_scale: false,
         anim_mode: HS_ANIM_IDLE,
         anim_tick: 0,
         pos: [0.0; 3],
+        rec_delta: [0.0; 3],
         yaw: 0.0,
+        pitch: 0.0,
         scale: 1.0,
+        rec_anim_idx: u16::MAX,
+        rec_tick: 0,
+        rec_total: 0,
+        rec_delete_on_end: false,
+        attached_to: u16::MAX,
+        attach_offset: [0.0; 3],
+        seated: false,
     };
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum HsAiCmdKind {
+    None,
+    Erase,
+    Kill,
+    Migrate { dst_enc: i16, dst_sq: i16 },
+    Braindead(bool),
+    Berserk(bool),
+    Retreat(bool),
+    Playfight(bool),
+    FollowPlayer(bool),
+    Alert,
+    SetInvulnerable(bool),
+    SetVitality { hp_frac: f32, sh_frac: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HsAiCmd {
+    /// Target encounter (`-1` if targeting a single biped).
+    pub enc_idx: i16,
+    /// Target squad (`-1` = whole encounter).
+    pub squad_idx: i16,
+    /// Target specific biped index (`-1` if encounter/squad).
+    pub biped_idx: i16,
+    pub kind: HsAiCmdKind,
+}
+
+impl HsAiCmd {
+    pub const EMPTY: Self = Self { enc_idx: -1, squad_idx: -1, biped_idx: -1, kind: HsAiCmdKind::None };
 }
 
 /// Action events emitted by one 30 Hz tick of `HsVm` for `World` to apply cleanly.
 #[derive(Clone, Copy, Debug)]
 pub struct HsStepActions {
-    pub ai_places: [i16; 8],
+    /// `(encounter_idx, squad_idx)` where `squad_idx == -1` spawns the whole encounter.
+    pub ai_places: [(i16, i16); 8],
     pub ai_place_count: usize,
+    pub ai_cmds: [HsAiCmd; 12],
+    pub ai_cmd_count: usize,
     pub device_pos_cmds: [(i16, f32, bool); 8], // (name_idx, target_pos, immediate)
     pub device_pos_count: usize,
     pub device_pow_cmds: [(i16, f32); 8],
     pub device_pow_count: usize,
+    pub dev_group_cmds: [(u8, f32); 8],
+    pub dev_group_count: usize,
+    pub dev_auto_cmds: [(i16, bool); 8],
+    pub dev_auto_count: usize,
     pub switch_bsp: Option<u16>,
     pub trigger_save: bool,
+    pub trigger_revert: bool,
     pub mission_won: bool,
     pub teleport_player: Option<[f32; 3]>,
     pub set_player_facing: Option<f32>,
+    pub set_player_vitality: Option<(f32, f32)>,
+    pub player_invulnerable: Option<bool>,
     pub effect_pos: Option<[f32; 3]>,
+    pub damage_at: Option<([f32; 3], f32)>,
     pub sound_impulse_triggered: bool,
     pub play_dialog_hashes: [u32; 4],
     pub play_dialog_count: usize,
@@ -196,18 +305,28 @@ pub struct HsStepActions {
 impl Default for HsStepActions {
     fn default() -> Self {
         Self {
-            ai_places: [-1; 8],
+            ai_places: [(-1, -1); 8],
             ai_place_count: 0,
+            ai_cmds: [HsAiCmd::EMPTY; 12],
+            ai_cmd_count: 0,
             device_pos_cmds: [(-1, 0.0, false); 8],
             device_pos_count: 0,
             device_pow_cmds: [(-1, 0.0); 8],
             device_pow_count: 0,
+            dev_group_cmds: [(0, 0.0); 8],
+            dev_group_count: 0,
+            dev_auto_cmds: [(-1, true); 8],
+            dev_auto_count: 0,
             switch_bsp: None,
             trigger_save: false,
+            trigger_revert: false,
             mission_won: false,
             teleport_player: None,
             set_player_facing: None,
+            set_player_vitality: None,
+            player_invulnerable: None,
             effect_pos: None,
+            damage_at: None,
             sound_impulse_triggered: false,
             play_dialog_hashes: [0; 4],
             play_dialog_count: 0,
@@ -297,6 +416,15 @@ pub struct HsVm {
     pub hud_show_shield: bool,
     pub hud_show_radar: bool,
     pub hud_show_crosshair: bool,
+    pub hud_blink_health: bool,
+    pub hud_blink_shield: bool,
+    pub hud_blink_radar: bool,
+    pub invert_pitch: bool,
+    pub player_in_cryotube: bool,
+    pub cryotube_name_idx: i16,
+    pub screen_effect_active: bool,
+    pub device_groups: [f32; 32],
+    pub device_group_count: u8,
 
     pub cam_start_pos: [f32; 3],
     pub cam_start_orient: [f32; 3],
@@ -375,6 +503,15 @@ impl HsVm {
         hud_show_shield: true,
         hud_show_radar: true,
         hud_show_crosshair: true,
+        hud_blink_health: false,
+        hud_blink_shield: false,
+        hud_blink_radar: false,
+        invert_pitch: false,
+        player_in_cryotube: false,
+        cryotube_name_idx: -1,
+        screen_effect_active: false,
+        device_groups: [0.0; 32],
+        device_group_count: 0,
         cam_start_pos: [0.0; 3],
         cam_start_orient: [0.0; 3],
         cam_start_fov: 70.0,
@@ -526,6 +663,11 @@ impl HsVm {
                 _ => {}
             }
         }
+        let dgs = script_device_groups(bytes, hdr);
+        self.device_group_count = dgs.len().min(32) as u8;
+        for (i, dg) in dgs.iter().take(32).enumerate() {
+            self.device_groups[i] = dg.initial_value;
+        }
         self.thread_count = tc as u16;
         self.loaded = true;
         true
@@ -573,6 +715,7 @@ impl HsVm {
             let o = &mut self.obj_overrides[i];
             o.name_idx = name_idx;
             o.pos = pos;
+            o.rec_delta = [0.0; 3];
             o.yaw = yaw;
             o.has_pos = true;
             o.has_yaw = true;
@@ -633,6 +776,57 @@ impl HsVm {
             o.name_idx = name_idx;
             o.anim_mode = mode;
             o.anim_tick = 0;
+        }
+    }
+
+    pub fn find_or_alloc_override(&mut self, name_idx: u16) -> Option<usize> {
+        let mut slot = None;
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == name_idx {
+                return Some(i);
+            }
+            if slot.is_none() && self.obj_overrides[i].name_idx == u16::MAX {
+                slot = Some(i);
+            }
+        }
+        if let Some(i) = slot {
+            self.obj_overrides[i] = HsObjOverride::EMPTY;
+            self.obj_overrides[i].name_idx = name_idx;
+        }
+        slot
+    }
+
+    pub fn start_obj_recording(&mut self, name_idx: u16, rec_idx: u16, total_ticks: u16, delete_on_end: bool) {
+        self.mark_object_created(name_idx);
+        if let Some(i) = self.find_or_alloc_override(name_idx) {
+            let o = &mut self.obj_overrides[i];
+            o.anim_mode = HS_ANIM_RECORDING;
+            o.anim_tick = 0;
+            o.rec_anim_idx = rec_idx;
+            o.rec_tick = 0;
+            o.rec_total = total_ticks.max(1);
+            o.rec_delete_on_end = delete_on_end;
+            o.rec_delta = [0.0; 3];
+        }
+    }
+
+    pub fn attach_obj(&mut self, child_idx: u16, parent_idx: u16, offset: [f32; 3], seated: bool) {
+        self.mark_object_created(child_idx);
+        if let Some(i) = self.find_or_alloc_override(child_idx) {
+            let o = &mut self.obj_overrides[i];
+            o.attached_to = parent_idx;
+            o.attach_offset = offset;
+            o.seated = seated;
+        }
+    }
+
+    pub fn detach_obj(&mut self, child_idx: u16) {
+        for i in 0..MAX_HS_OVERRIDES {
+            if self.obj_overrides[i].name_idx == child_idx {
+                self.obj_overrides[i].attached_to = u16::MAX;
+                self.obj_overrides[i].seated = false;
+                break;
+            }
         }
     }
 
@@ -738,11 +932,96 @@ impl HsVm {
         let mut total_steps = 0u32;
         let mut active_cnt = 0u16;
 
-        // Advance cutscene character/vehicle animation clocks every 30 Hz tick
+        // Advance cutscene character/vehicle animation clocks & real cooked v4 recorded_animations!
+        let rec_anims = script_rec_anims(bytes, hdr);
+        let rec_keys = script_rec_keys(bytes, hdr);
+        let obj_types = script_obj_types(bytes, hdr);
+        let mut finished_deletes = [u16::MAX; 8];
+        let mut fin_del_cnt = 0usize;
         for o in &mut self.obj_overrides {
-            if o.name_idx != u16::MAX {
-                o.anim_tick = o.anim_tick.wrapping_add(1);
+            if o.name_idx == u16::MAX {
+                continue;
             }
+            o.anim_tick = o.anim_tick.wrapping_add(1);
+            if o.anim_mode == HS_ANIM_RECORDING && (o.rec_anim_idx as usize) < rec_anims.len() {
+                let ra = &rec_anims[o.rec_anim_idx as usize];
+                let ks = ra.key_start as usize;
+                let kc = ra.key_count as usize;
+                if kc > 0 && ks + kc <= rec_keys.len() {
+                    let keys = &rec_keys[ks..ks + kc];
+                    let t = o.rec_tick;
+                    let mut idx = 0usize;
+                    while idx + 1 < kc && keys[idx + 1].tick <= t {
+                        idx += 1;
+                    }
+                    let k0 = &keys[idx];
+                    let k1 = &keys[(idx + 1).min(kc - 1)];
+                    let frac = if k1.tick > k0.tick {
+                        ((t.saturating_sub(k0.tick)) as f32 / (k1.tick - k0.tick) as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let scale_rad = core::f32::consts::PI * 0.001;
+                    let y0 = (k0.yaw_q as f32) * scale_rad;
+                    let y1 = (k1.yaw_q as f32) * scale_rad;
+                    let p0 = (k0.pitch_q as f32) * scale_rad;
+                    let p1 = (k1.pitch_q as f32) * scale_rad;
+                    let yaw = lerp_angle(y0, y1, frac);
+                    let pitch = (p0 + (p1 - p0) * frac).clamp(-1.35, 1.35);
+                    let tx = (k0.tx_q as f32) * (1.0 / 127.0);
+                    let ty = (k0.ty_q as f32) * (1.0 / 127.0);
+
+                    o.yaw = yaw;
+                    o.has_yaw = true;
+                    let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
+                    let is_vehicle = ot == 1;
+                    let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.09);
+                    if is_aircraft {
+                        o.pitch = -pitch;
+                        o.has_pitch = true;
+                    }
+                    let speed_per_tick = if is_aircraft {
+                        0.32f32 // ~9.6 wu/s Pelican/Longsword flight
+                    } else if is_vehicle {
+                        0.17f32 // ~5.1 wu/s Warthog drive
+                    } else if (k0.ctrl_flags & 0x0002) != 0 {
+                        0.042f32 // ~1.25 wu/s deliberate walk
+                    } else {
+                        0.062f32 // ~1.85 wu/s brisk walk/jog
+                    };
+                    let (sy, cy) = crate::sim_sin_cos(yaw);
+                    let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
+                    let dx = (cy * cp * tx + sy * ty) * speed_per_tick;
+                    let dy = (sy * cp * tx - cy * ty) * speed_per_tick;
+                    let dz = if is_aircraft {
+                        let lift = if (k0.ctrl_flags & 0x0001) != 0 { 0.08 } else if (k0.ctrl_flags & 0x0002) != 0 { -0.08 } else { 0.0 };
+                        sp * tx * speed_per_tick + lift
+                    } else {
+                        0.0
+                    };
+                    if o.has_pos {
+                        o.pos[0] += dx;
+                        o.pos[1] += dy;
+                        o.pos[2] += dz;
+                    } else {
+                        o.rec_delta[0] += dx;
+                        o.rec_delta[1] += dy;
+                        o.rec_delta[2] += dz;
+                    }
+                }
+                o.rec_tick = o.rec_tick.saturating_add(1);
+                if o.rec_tick >= o.rec_total {
+                    o.anim_mode = HS_ANIM_IDLE;
+                    o.rec_anim_idx = u16::MAX;
+                    if o.rec_delete_on_end && fin_del_cnt < finished_deletes.len() {
+                        finished_deletes[fin_del_cnt] = o.name_idx;
+                        fin_del_cnt += 1;
+                    }
+                }
+            }
+        }
+        for i in 0..fin_del_cnt {
+            self.mark_object_destroyed(finished_deletes[i]);
         }
         let in_cutscene = self.cinematic_active || self.camera_control;
 
@@ -1095,7 +1374,7 @@ impl HsVm {
                 HS_TYPE_BOOL => HsVal::bool((n.data & 0xFF) != 0),
                 HS_TYPE_REAL => HsVal { tag: VAL_REAL, raw: n.data },
                 HS_TYPE_SHORT => HsVal::int((n.data as i16) as i32),
-                HS_TYPE_LONG => HsVal::int(n.data as i32),
+                HS_TYPE_LONG | HS_TYPE_AI => HsVal::int(n.data as i32),
                 HS_TYPE_STRING => HsVal::str_off(n.str_off),
                 _ => HsVal::int((n.data as i16) as i32),
             };
@@ -1284,23 +1563,89 @@ impl HsVm {
             // --- Players, Lists & Trigger Volumes ---
             hs_op::PLAYERS => HsVal::obj(0), // object_list representing single-player `[player0]`
             hs_op::LIST_COUNT => {
-                let lst = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1);
-                if lst.as_i32() == 0 { HsVal::int(1) } else { HsVal::int(0) }
+                let lst = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if lst == 0 {
+                    HsVal::int(1)
+                } else if (lst & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                    let (enc, sq) = unpack_ai_list(lst);
+                    let mut c = 0i32;
+                    for b in view.bipeds {
+                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) { c += 1; }
+                    }
+                    HsVal::int(c)
+                } else if (lst & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                    HsVal::int(1)
+                } else {
+                    HsVal::int(0)
+                }
             }
             hs_op::LIST_GET => {
                 let lst = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
-                if lst == 0 && idx == 0 { HsVal::obj(0) } else { HsVal::obj(-1) }
+                if lst == 0 && idx == 0 {
+                    HsVal::obj(0)
+                } else if (lst & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST && idx >= 0 {
+                    let (enc, sq) = unpack_ai_list(lst);
+                    let mut seen = 0i32;
+                    for (bi, b) in view.bipeds.iter().enumerate() {
+                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                            if seen == idx {
+                                return HsVal::obj(OBJ_TAG_BIPED | (bi as i32));
+                            }
+                            seen += 1;
+                        }
+                    }
+                    HsVal::obj(-1)
+                } else {
+                    HsVal::obj(-1)
+                }
             }
             hs_op::VOLUME_TEST_OBJECTS | hs_op::VOLUME_TEST_OBJECTS_ALL => {
                 let vol_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let obj = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let vols = script_volumes(bytes, hdr);
-                if vol_idx >= 0 && (vol_idx as usize) < vols.len() && obj == 0 {
-                    HsVal::bool(hs_volume_contains(&vols[vol_idx as usize], view.player_pos))
+                if vol_idx >= 0 && (vol_idx as usize) < vols.len() {
+                    let vol = &vols[vol_idx as usize];
+                    if obj == 0 {
+                        HsVal::bool(hs_volume_contains(vol, view.player_pos))
+                    } else if (obj & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                        let bi = (obj & 0xFFFF) as usize;
+                        HsVal::bool(view.bipeds.get(bi).map_or(false, |b| b.active && hs_volume_contains(vol, b.pos)))
+                    } else if (obj & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                        let (enc, sq) = unpack_ai_list(obj);
+                        let need_all = n.opcode == hs_op::VOLUME_TEST_OBJECTS_ALL;
+                        let mut found = false;
+                        let mut all_ok = true;
+                        for b in view.bipeds {
+                            if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                                found = true;
+                                if hs_volume_contains(vol, b.pos) {
+                                    if !need_all { return HsVal::bool(true); }
+                                } else {
+                                    all_ok = false;
+                                }
+                            }
+                        }
+                        HsVal::bool(found && all_ok)
+                    } else {
+                        HsVal::bool(false)
+                    }
                 } else {
                     HsVal::bool(false)
                 }
+            }
+            hs_op::VOLUME_TELEPORT_PLAYERS_NOT_INSIDE => {
+                let vol_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let vols = script_volumes(bytes, hdr);
+                let flags = script_flags(bytes, hdr);
+                if vol_idx >= 0 && (vol_idx as usize) < vols.len() && flag_idx >= 0 && (flag_idx as usize) < flags.len() {
+                    if !hs_volume_contains(&vols[vol_idx as usize], view.player_pos) {
+                        acts.teleport_player = Some(flags[flag_idx as usize].pos);
+                        acts.set_player_facing = Some(flags[flag_idx as usize].facing_yaw);
+                    }
+                }
+                HsVal::VOID
             }
             hs_op::OBJECT_TELEPORT => {
                 let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
@@ -1359,10 +1704,35 @@ impl HsVm {
                 } else if let Some(tn) = nodes.get(a1 as usize) {
                     if (tn.flags & HS_FLAG_PRIMITIVE) != 0 {
                         let nidx = (tn.data & 0xFFFF) as i16;
-                        for pl in view.prop_placements {
-                            if pl.name_index == nidx {
-                                target_pos = Some(pl.pos);
-                                break;
+                        if let Some(ov) = self.get_obj_override(nidx as u16) {
+                            if ov.has_pos {
+                                target_pos = Some(ov.pos);
+                            }
+                        }
+                        if target_pos.is_none() {
+                            for pl in view.prop_placements {
+                                if pl.name_index == nidx {
+                                    target_pos = Some(pl.pos);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let tobj = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                        if (tobj & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                            let bi = (tobj & 0xFFFF) as usize;
+                            if let Some(b) = view.bipeds.get(bi) {
+                                if b.active {
+                                    target_pos = Some([b.pos[0], b.pos[1], b.pos[2] + 0.55]);
+                                }
+                            }
+                        } else if (tobj & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                            let (enc, sq) = unpack_ai_list(tobj);
+                            for b in view.bipeds {
+                                if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                                    target_pos = Some([b.pos[0], b.pos[1], b.pos[2] + 0.55]);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1486,6 +1856,158 @@ impl HsVm {
                 }
                 HsVal::VOID
             }
+            hs_op::UNIT_SET_CURRENT_VITALITY | hs_op::UNITS_SET_CURRENT_VITALITY => {
+                let target = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let hp = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32();
+                let sh = self.eval_pure(a2, bytes, hdr, nodes, view, acts, depth + 1).as_f32();
+                let hp_frac = if hp > 1.0 { (hp / 75.0).clamp(0.0, 1.0) } else { hp.clamp(0.0, 1.0) };
+                let sh_frac = if sh > 1.0 { (sh / 75.0).clamp(0.0, 2.0) } else { sh.clamp(0.0, 2.0) };
+                if target == 0 {
+                    acts.set_player_vitality = Some((hp_frac, sh_frac));
+                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                    if acts.ai_cmd_count < acts.ai_cmds.len() {
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: -1, squad_idx: -1, biped_idx: (target & 0xFFFF) as i16,
+                            kind: HsAiCmdKind::SetVitality { hp_frac, sh_frac },
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                    let (enc, sq) = unpack_ai_list(target);
+                    if acts.ai_cmd_count < acts.ai_cmds.len() {
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: enc, squad_idx: sq, biped_idx: -1,
+                            kind: HsAiCmdKind::SetVitality { hp_frac, sh_frac },
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECT_CANNOT_TAKE_DAMAGE | hs_op::OBJECT_CAN_TAKE_DAMAGE => {
+                let invuln = n.opcode == hs_op::OBJECT_CANNOT_TAKE_DAMAGE;
+                let target = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if target == 0 {
+                    acts.player_invulnerable = Some(invuln);
+                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                    if acts.ai_cmd_count < acts.ai_cmds.len() {
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: -1, squad_idx: -1, biped_idx: (target & 0xFFFF) as i16,
+                            kind: HsAiCmdKind::SetInvulnerable(invuln),
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                    let (enc, sq) = unpack_ai_list(target);
+                    if acts.ai_cmd_count < acts.ai_cmds.len() {
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: enc, squad_idx: sq, biped_idx: -1,
+                            kind: HsAiCmdKind::SetInvulnerable(invuln),
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECTS_ATTACH => {
+                if let (Some(pn), Some(cn)) = (nodes.get(a0 as usize), nodes.get(a2 as usize)) {
+                    let pidx = (pn.data & 0xFFFF) as u16;
+                    let cidx = (cn.data & 0xFFFF) as u16;
+                    let marker = nodes.get(a1 as usize).map(|mn| hs_str(bytes, hdr, mn.str_off)).unwrap_or("");
+                    if pidx < 512 && cidx < 512 {
+                        let off = if marker.contains("pipe") {
+                            [0.20, -0.06, 1.48]
+                        } else if marker.contains("left") || marker.contains("l_hand") {
+                            [0.28, 0.28, 1.15]
+                        } else if marker.contains("right") || marker.contains("r_hand") {
+                            [0.28, -0.28, 1.15]
+                        } else {
+                            [0.18, 0.0, 1.15]
+                        };
+                        self.attach_obj(cidx, pidx, off, false);
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::OBJECTS_DETACH => {
+                if let Some(cn) = nodes.get(a1 as usize) {
+                    let cidx = (cn.data & 0xFFFF) as u16;
+                    if cidx < 512 {
+                        self.detach_obj(cidx);
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::VEHICLE_LOAD_MAGIC => {
+                if let Some(vn) = nodes.get(a0 as usize) {
+                    let vidx = (vn.data & 0xFFFF) as u16;
+                    let seat = nodes.get(a1 as usize).map(|sn| hs_str(bytes, hdr, sn.str_off)).unwrap_or("");
+                    if let Some(un) = nodes.get(a2 as usize) {
+                        if (un.flags & HS_FLAG_PRIMITIVE) != 0 {
+                            let uidx = (un.data & 0xFFFF) as u16;
+                            if vidx < 512 && uidx < 512 {
+                                let off = if seat.contains("driver") || seat.contains("W-driver") {
+                                    [0.10, 0.35, 0.45]
+                                } else if seat.contains("gunner") {
+                                    [-0.95, 0.0, 0.85]
+                                } else if seat.contains("passenger") {
+                                    [0.10, -0.35, 0.45]
+                                } else {
+                                    [0.05, 0.0, 0.08]
+                                };
+                                self.attach_obj(uidx, vidx, off, true);
+                            }
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::UNIT_ENTER_VEHICLE => {
+                let unit_v = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if unit_v == 0 {
+                    self.player_in_cryotube = true;
+                    if let Some(vn) = nodes.get(a1 as usize) {
+                        self.cryotube_name_idx = (vn.data & 0xFFFF) as i16;
+                    }
+                } else if let (Some(un), Some(vn)) = (nodes.get(a0 as usize), nodes.get(a1 as usize)) {
+                    if (un.flags & HS_FLAG_PRIMITIVE) != 0 && (vn.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let uidx = (un.data & 0xFFFF) as u16;
+                        let vidx = (vn.data & 0xFFFF) as u16;
+                        if uidx < 512 && vidx < 512 {
+                            self.attach_obj(uidx, vidx, [0.0, 0.0, 0.08], true);
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::UNIT_EXIT_VEHICLE => {
+                let unit_v = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if unit_v == 0 {
+                    self.player_in_cryotube = false;
+                    self.cryotube_name_idx = -1;
+                } else if let Some(un) = nodes.get(a0 as usize) {
+                    if (un.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let uidx = (un.data & 0xFFFF) as u16;
+                        if uidx < 512 {
+                            self.detach_obj(uidx);
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::UNIT_STOP_CUSTOM_ANIMATION => {
+                if let Some(un) = nodes.get(a0 as usize) {
+                    if (un.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let uidx = (un.data & 0xFFFF) as u16;
+                        if uidx < 512 {
+                            self.set_obj_anim(uidx, HS_ANIM_IDLE);
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::UNIT_SET_SEAT | hs_op::UNIT_SET_EMOTION | hs_op::UNIT_DOESNT_DROP_ITEMS
+            | hs_op::OBJECT_BEAUTIFY | hs_op::OBJECT_PVS_ACTIVATE | hs_op::OBJECT_PVS_SET_CAMERA => HsVal::VOID,
             hs_op::PLAYER_ENABLE_INPUT => {
                 self.input_enabled = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
                 HsVal::VOID
@@ -1519,7 +2041,11 @@ impl HsVm {
             hs_op::PLAYER_ACTION_TEST_ACTION => HsVal::bool((self.action_test_bits & ACT_ACTION) != 0),
             hs_op::PLAYER_ACTION_TEST_ACCEPT => HsVal::bool((self.action_test_bits & ACT_ACCEPT) != 0),
             hs_op::PLAYER_ACTION_TEST_BACK => HsVal::bool((self.action_test_bits & ACT_BACK) != 0),
-            hs_op::PLAYER0_LOOK_PITCH_IS_INVERTED => HsVal::bool(false),
+            hs_op::PLAYER0_LOOK_INVERT_PITCH => {
+                self.invert_pitch = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                HsVal::VOID
+            }
+            hs_op::PLAYER0_LOOK_PITCH_IS_INVERTED => HsVal::bool(self.invert_pitch),
 
             // --- Doors & Devices (Phase 10D `SimMachine` integration) ---
             hs_op::DEVICE_SET_POSITION | hs_op::DEVICE_SET_POSITION_IMMEDIATE => {
@@ -1559,22 +2085,62 @@ impl HsVm {
                 }
                 HsVal::real(1.0)
             }
+            hs_op::DEVICE_GROUP_GET => {
+                let gi = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if gi >= 0 && (gi as usize) < 32 {
+                    HsVal::real(self.device_groups[gi as usize])
+                } else {
+                    HsVal::real(0.0)
+                }
+            }
+            hs_op::DEVICE_GROUP_SET => {
+                let gi = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let val = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_f32();
+                if gi >= 0 && (gi as usize) < 32 {
+                    self.device_groups[gi as usize] = val;
+                    if acts.dev_group_count < acts.dev_group_cmds.len() {
+                        acts.dev_group_cmds[acts.dev_group_count] = (gi as u8, val);
+                        acts.dev_group_count += 1;
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::DEVICE_OPERATES_AUTOMATICALLY_SET => {
+                let name_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let auto_op = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                if name_idx >= 0 && acts.dev_auto_count < acts.dev_auto_cmds.len() {
+                    acts.dev_auto_cmds[acts.dev_auto_count] = (name_idx as i16, auto_op);
+                    acts.dev_auto_count += 1;
+                }
+                HsVal::VOID
+            }
 
             // --- AI & Vehicles ---
             hs_op::AI_PLACE => {
-                let enc_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
                 if enc_idx >= 0 && acts.ai_place_count < acts.ai_places.len() {
-                    acts.ai_places[acts.ai_place_count] = enc_idx as i16;
+                    acts.ai_places[acts.ai_place_count] = (enc_idx, sq_idx);
                     acts.ai_place_count += 1;
                 }
                 HsVal::VOID
             }
+            hs_op::AI_ACTORS => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 {
+                    HsVal::obj(pack_ai_list(enc_idx, sq_idx))
+                } else {
+                    HsVal::obj(-1)
+                }
+            }
             hs_op::AI_LIVING_COUNT => {
-                let enc_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
                 if enc_idx >= 0 {
                     let mut cnt = 0i32;
                     for b in view.bipeds {
-                        if b.active && b.health > 0.0 && !b.is_player && b.encounter_idx == enc_idx as i16 {
+                        if b.health > 0.0 && biped_matches_ai(b, enc_idx, sq_idx) {
                             cnt += 1;
                         }
                     }
@@ -1584,15 +2150,93 @@ impl HsVm {
                 }
             }
             hs_op::AI_LIVING_FRACTION | hs_op::AI_STRENGTH => {
-                let enc_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
                 let mut cnt = 0i32;
                 for b in view.bipeds {
-                    if b.active && b.health > 0.0 && !b.is_player && (enc_idx < 0 || b.encounter_idx == enc_idx as i16) {
+                    if b.health > 0.0 && (enc_idx < 0 || biped_matches_ai(b, enc_idx, sq_idx)) {
                         cnt += 1;
                     }
                 }
                 HsVal::real(if cnt > 0 { (cnt as f32 / 4.0).min(1.0) } else { 0.0 })
             }
+            hs_op::AI_ERASE | hs_op::AI_KILL | hs_op::AI_FREE => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    let kind = match n.opcode {
+                        hs_op::AI_ERASE => HsAiCmdKind::Erase,
+                        hs_op::AI_KILL => HsAiCmdKind::Kill,
+                        _ => HsAiCmdKind::FollowPlayer(false),
+                    };
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd { enc_idx, squad_idx: sq_idx, biped_idx: -1, kind };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_ERASE_ALL => {
+                if acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd { enc_idx: -1, squad_idx: -1, biped_idx: -1, kind: HsAiCmdKind::Erase };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_MIGRATE => {
+                let src = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let dst = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (s_enc, s_sq) = decode_hs_ai(src);
+                let (d_enc, d_sq) = decode_hs_ai(dst);
+                if s_enc >= 0 && d_enc >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx: s_enc, squad_idx: s_sq, biped_idx: -1,
+                        kind: HsAiCmdKind::Migrate { dst_enc: d_enc, dst_sq: d_sq },
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_BRAINDEAD | hs_op::AI_BERSERK | hs_op::AI_RETREAT | hs_op::AI_PLAYFIGHT => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let flag = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    let kind = match n.opcode {
+                        hs_op::AI_BRAINDEAD => HsAiCmdKind::Braindead(flag),
+                        hs_op::AI_BERSERK => HsAiCmdKind::Berserk(flag),
+                        hs_op::AI_RETREAT => HsAiCmdKind::Retreat(flag),
+                        _ => HsAiCmdKind::Playfight(flag),
+                    };
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd { enc_idx, squad_idx: sq_idx, biped_idx: -1, kind };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_FOLLOW_TARGET_PLAYERS => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: HsAiCmdKind::FollowPlayer(true),
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_MAGICALLY_SEE_ENCOUNTER | hs_op::AI_MAGICALLY_SEE_PLAYERS
+            | hs_op::AI_LINK_ACTIVATION | hs_op::AI_DEFEND | hs_op::AI_TRY_TO_FIGHT | hs_op::AI_TRY_TO_FIGHT_PLAYER => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: HsAiCmdKind::Alert,
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_ATTACH_FREE | hs_op::AI_DETACH | hs_op::AI_COMMAND_LIST_ADVANCE => HsVal::VOID,
             hs_op::AI_CONVERSATION => {
                 self.active_conv_ticks = 45;
                 HsVal::bool(true)
@@ -1747,13 +2391,25 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::RECORDING_PLAY | hs_op::RECORDING_PLAY_AND_DELETE | hs_op::RECORDING_PLAY_AND_HOVER => {
+                let rec_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let rec_anims = script_rec_anims(bytes, hdr);
+                let total_ticks = if rec_idx >= 0 && (rec_idx as usize) < rec_anims.len() {
+                    rec_anims[rec_idx as usize].total_ticks.max(15)
+                } else {
+                    30
+                };
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if nidx < 512 {
-                        self.set_obj_anim(nidx, HS_ANIM_RECORDING);
+                        let del = n.opcode == hs_op::RECORDING_PLAY_AND_DELETE;
+                        if rec_idx >= 0 && (rec_idx as usize) < rec_anims.len() {
+                            self.start_obj_recording(nidx, rec_idx as u16, total_ticks, del);
+                        } else {
+                            self.set_obj_anim(nidx, HS_ANIM_RECORDING);
+                        }
                     }
                 }
-                self.recording_ticks = 30;
+                self.recording_ticks = total_ticks;
                 HsVal::VOID
             }
             hs_op::CUSTOM_ANIMATION => {
@@ -1769,13 +2425,29 @@ impl HsVm {
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if nidx < 512 {
-                        self.set_obj_anim(nidx, HS_ANIM_IDLE);
+                        if let Some(i) = self.find_or_alloc_override(nidx) {
+                            self.obj_overrides[i].anim_mode = HS_ANIM_IDLE;
+                            self.obj_overrides[i].rec_anim_idx = u16::MAX;
+                        }
                     }
                 }
                 self.recording_ticks = 0;
                 HsVal::VOID
             }
-            hs_op::RECORDING_TIME => HsVal::int(self.recording_ticks as i32),
+            hs_op::RECORDING_TIME => {
+                if let Some(tn) = nodes.get(a0 as usize) {
+                    let nidx = (tn.data & 0xFFFF) as u16;
+                    if let Some(ov) = self.get_obj_override(nidx) {
+                        if ov.anim_mode == HS_ANIM_RECORDING && ov.rec_total > ov.rec_tick {
+                            return HsVal::int((ov.rec_total - ov.rec_tick) as i32);
+                        }
+                        if ov.rec_anim_idx == u16::MAX {
+                            return HsVal::int(0);
+                        }
+                    }
+                }
+                HsVal::int(self.recording_ticks as i32)
+            }
             hs_op::UNIT_GET_CUSTOM_ANIMATION_TIME => HsVal::int(0),
 
             // --- BSP, Game State & Checkpoints ---
@@ -1800,7 +2472,55 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::GAME_SAVING => HsVal::bool(false),
+            hs_op::GAME_REVERT => {
+                acts.trigger_revert = true;
+                HsVal::VOID
+            }
             hs_op::GAME_REVERTED => HsVal::bool(self.skip_reverted),
+            hs_op::DAMAGE_NEW => {
+                let flag_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let flags = script_flags(bytes, hdr);
+                if flag_idx >= 0 && (flag_idx as usize) < flags.len() {
+                    acts.damage_at = Some((flags[flag_idx as usize].pos, 35.0));
+                    acts.effect_pos = Some(flags[flag_idx as usize].pos);
+                }
+                HsVal::VOID
+            }
+            hs_op::EFFECT_NEW_ON_OBJECT_MARKER => {
+                if let Some(tn) = nodes.get(a1 as usize) {
+                    if (tn.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let nidx = (tn.data & 0xFFFF) as i16;
+                        for pl in view.prop_placements {
+                            if pl.name_index == nidx {
+                                acts.effect_pos = Some(pl.pos);
+                                break;
+                            }
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::HUD_BLINK_HEALTH => {
+                self.hud_blink_health = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                HsVal::VOID
+            }
+            hs_op::HUD_BLINK_SHIELD => {
+                self.hud_blink_shield = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                HsVal::VOID
+            }
+            hs_op::HUD_BLINK_MOTION_SENSOR => {
+                self.hud_blink_radar = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                HsVal::VOID
+            }
+            hs_op::CINEMATIC_SCREEN_EFFECT_START => {
+                self.screen_effect_active = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                HsVal::VOID
+            }
+            hs_op::CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION => HsVal::VOID,
+            hs_op::CINEMATIC_SCREEN_EFFECT_STOP => {
+                self.screen_effect_active = false;
+                HsVal::VOID
+            }
 
             // --- Audio, Effects & Retail HUD Messages (`hmt `) ---
             hs_op::SOUND_IMPULSE_START => {

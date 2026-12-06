@@ -14,7 +14,7 @@
 use core::mem::size_of;
 
 pub const SCRIPT_PACK_MAGIC: [u8; 4] = *b"HSCR";
-pub const SCRIPT_PACK_VERSION: u32 = 1;
+pub const SCRIPT_PACK_VERSION: u32 = 2;
 
 pub const HS_NODE_NONE: u16 = 0xFFFF;
 
@@ -253,6 +253,38 @@ pub mod hs_op {
     pub const UNIT_OPEN: u16 = 205;
     pub const UNIT_CLOSE: u16 = 206;
 
+    // Tier 0 High-Parity Opcodes (207..245)
+    pub const OBJECTS_ATTACH: u16 = 207;
+    pub const OBJECTS_DETACH: u16 = 208;
+    pub const UNIT_ENTER_VEHICLE: u16 = 209;
+    pub const UNIT_EXIT_VEHICLE: u16 = 210;
+    pub const UNIT_SET_SEAT: u16 = 211;
+    pub const UNIT_STOP_CUSTOM_ANIMATION: u16 = 212;
+    pub const UNIT_SET_EMOTION: u16 = 213;
+    pub const UNIT_DOESNT_DROP_ITEMS: u16 = 214;
+    pub const OBJECT_CANNOT_TAKE_DAMAGE: u16 = 215;
+    pub const OBJECT_CAN_TAKE_DAMAGE: u16 = 216;
+    pub const OBJECT_BEAUTIFY: u16 = 217;
+    pub const OBJECT_PVS_ACTIVATE: u16 = 218;
+    pub const OBJECT_PVS_SET_CAMERA: u16 = 219;
+    pub const AI_LINK_ACTIVATION: u16 = 220;
+    pub const AI_MAGICALLY_SEE_ENCOUNTER: u16 = 221;
+    pub const AI_MAGICALLY_SEE_PLAYERS: u16 = 222;
+    pub const AI_PLAYFIGHT: u16 = 223;
+    pub const AI_DEFEND: u16 = 224;
+    pub const AI_FOLLOW_TARGET_PLAYERS: u16 = 225;
+    pub const AI_TRY_TO_FIGHT: u16 = 226;
+    pub const AI_TRY_TO_FIGHT_PLAYER: u16 = 227;
+    pub const AI_ATTACH_FREE: u16 = 228;
+    pub const AI_DETACH: u16 = 229;
+    pub const AI_COMMAND_LIST_ADVANCE: u16 = 230;
+    pub const HUD_BLINK_HEALTH: u16 = 231;
+    pub const HUD_BLINK_SHIELD: u16 = 232;
+    pub const HUD_BLINK_MOTION_SENSOR: u16 = 233;
+    pub const CINEMATIC_SCREEN_EFFECT_START: u16 = 234;
+    pub const CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION: u16 = 235;
+    pub const CINEMATIC_SCREEN_EFFECT_STOP: u16 = 236;
+
     /// Map a retail HaloScript built-in function name to its canonical `u16` opcode at cook time.
     pub fn from_name(name: &str) -> u16 {
         match name {
@@ -427,6 +459,36 @@ pub mod hs_op {
             "activate_team_nav_point_object" => ACTIVATE_TEAM_NAV_POINT_OBJECT,
             "deactivate_team_nav_point_flag" => DEACTIVATE_TEAM_NAV_POINT_FLAG,
             "deactivate_team_nav_point_object" => DEACTIVATE_TEAM_NAV_POINT_OBJECT,
+            "objects_attach" => OBJECTS_ATTACH,
+            "objects_detach" => OBJECTS_DETACH,
+            "unit_enter_vehicle" => UNIT_ENTER_VEHICLE,
+            "unit_exit_vehicle" => UNIT_EXIT_VEHICLE,
+            "unit_set_seat" => UNIT_SET_SEAT,
+            "unit_stop_custom_animation" => UNIT_STOP_CUSTOM_ANIMATION,
+            "unit_set_emotion" => UNIT_SET_EMOTION,
+            "unit_doesnt_drop_items" => UNIT_DOESNT_DROP_ITEMS,
+            "object_cannot_take_damage" => OBJECT_CANNOT_TAKE_DAMAGE,
+            "object_can_take_damage" => OBJECT_CAN_TAKE_DAMAGE,
+            "object_beautify" => OBJECT_BEAUTIFY,
+            "object_pvs_activate" => OBJECT_PVS_ACTIVATE,
+            "object_pvs_set_camera" => OBJECT_PVS_SET_CAMERA,
+            "ai_link_activation" => AI_LINK_ACTIVATION,
+            "ai_magically_see_encounter" => AI_MAGICALLY_SEE_ENCOUNTER,
+            "ai_magically_see_players" => AI_MAGICALLY_SEE_PLAYERS,
+            "ai_playfight" => AI_PLAYFIGHT,
+            "ai_defend" => AI_DEFEND,
+            "ai_follow_target_players" => AI_FOLLOW_TARGET_PLAYERS,
+            "ai_try_to_fight" => AI_TRY_TO_FIGHT,
+            "ai_try_to_fight_player" => AI_TRY_TO_FIGHT_PLAYER,
+            "ai_attach_free" => AI_ATTACH_FREE,
+            "ai_detach" => AI_DETACH,
+            "ai_command_list_advance" => AI_COMMAND_LIST_ADVANCE,
+            "hud_blink_health" => HUD_BLINK_HEALTH,
+            "hud_blink_shield" => HUD_BLINK_SHIELD,
+            "hud_blink_motion_sensor" => HUD_BLINK_MOTION_SENSOR,
+            "cinematic_screen_effect_start" => CINEMATIC_SCREEN_EFFECT_START,
+            "cinematic_screen_effect_set_convolution" => CINEMATIC_SCREEN_EFFECT_SET_CONVOLUTION,
+            "cinematic_screen_effect_stop" => CINEMATIC_SCREEN_EFFECT_STOP,
             _ => UNKNOWN,
         }
     }
@@ -547,7 +609,44 @@ impl Default for PackHudMessage {
     }
 }
 
-/// Header at offset 0 of `packs/<map>/scripts.hpak` (80 bytes, 4-byte aligned).
+/// Decoded Halo CE v4 recorded animation header (`scnr.recorded_animations`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackRecordedAnim {
+    pub name_hash: u32,
+    pub key_start: u32,
+    pub key_count: u16,
+    pub total_ticks: u16,
+    /// Bit 0 = has significant vertical pitch (flying aircraft/dropship), Bit 1 = vehicle control stream.
+    pub flags: u32,
+}
+
+/// Decoded recorded animation keyframe (12 bytes, 4-byte aligned).
+/// Angles use Halo CE's exact unit (`radians = q * PI / 1000.0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackRecKey {
+    pub tick: u16,
+    pub yaw_q: i16,
+    pub pitch_q: i16,
+    /// Forward throttle quantized `[-127, 127]` -> `[-1.0, 1.0]`.
+    pub tx_q: i8,
+    /// Strafe throttle quantized `[-127, 127]` -> `[-1.0, 1.0]`.
+    pub ty_q: i8,
+    /// Unit control flags from Halo CE recorded animation stream (`0x10` events).
+    pub ctrl_flags: u16,
+    pub _pad: u16,
+}
+
+/// Scenario device group (`scnr.device_groups`, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackDeviceGroup {
+    pub name_hash: u32,
+    pub initial_value: f32,
+}
+
+/// Header at offset 0 of `packs/<map>/scripts.hpak` (112 bytes, 4-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScriptPackHeader {
@@ -571,6 +670,14 @@ pub struct ScriptPackHeader {
     pub hmt_off: u32,
     pub string_bytes: u32,
     pub strings_off: u32,
+    pub rec_anim_count: u32,
+    pub rec_anims_off: u32,
+    pub rec_key_count: u32,
+    pub rec_keys_off: u32,
+    pub dev_group_count: u32,
+    pub dev_groups_off: u32,
+    pub obj_type_count: u32,
+    pub obj_types_off: u32,
 }
 
 pub fn parse_script_header(bytes: &[u8]) -> Option<&ScriptPackHeader> {
@@ -644,6 +751,24 @@ pub fn script_strings<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [u8] {
     bytes.get(s..e).unwrap_or(&[])
 }
 
+pub fn script_rec_anims<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackRecordedAnim] {
+    unsafe { slice_at(bytes, hdr.rec_anims_off, hdr.rec_anim_count as usize) }
+}
+
+pub fn script_rec_keys<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackRecKey] {
+    unsafe { slice_at(bytes, hdr.rec_keys_off, hdr.rec_key_count as usize) }
+}
+
+pub fn script_device_groups<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackDeviceGroup] {
+    unsafe { slice_at(bytes, hdr.dev_groups_off, hdr.dev_group_count as usize) }
+}
+
+pub fn script_obj_types<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [u8] {
+    let s = hdr.obj_types_off as usize;
+    let e = s.saturating_add(hdr.obj_type_count as usize);
+    bytes.get(s..e).unwrap_or(&[])
+}
+
 pub fn script_cstr<'a>(strings: &'a [u8], off: u32) -> &'a str {
     let s = off as usize;
     if s >= strings.len() {
@@ -668,7 +793,7 @@ mod tests {
         assert_eq!(size_of::<PackCutsceneFlag>(), 24);
         assert_eq!(size_of::<PackCutsceneTitle>(), 44);
         assert_eq!(size_of::<PackHudMessage>(), 68);
-        assert_eq!(size_of::<ScriptPackHeader>(), 80);
+        assert_eq!(size_of::<ScriptPackHeader>(), 112);
         assert_eq!(hs_op::from_name("sleep_until"), hs_op::SLEEP_UNTIL);
         assert_eq!(hs_op::from_name("camera_set"), hs_op::CAMERA_SET);
         assert_eq!(hs_op::from_name("volume_test_objects"), hs_op::VOLUME_TEST_OBJECTS);

@@ -13,7 +13,7 @@ use pack_format::prop_pack::{
     parse_prop_header, prop_models, prop_parts, prop_placements, prop_texture_pixels,
     prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
     PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_FLAG_NOT_PLACED_AUTO, PROP_KIND_SCENERY,
-    PROP_MODEL_BIPED, PROP_TEX_RGB565,
+    PROP_KIND_SKY, PROP_MODEL_BIPED, PROP_TEX_RGB565,
 };
 use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
@@ -169,6 +169,7 @@ struct DrawInst {
     anim_mode: u8,
     anim_tick: u16,
     name_idx: i16,
+    seated: bool,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -198,8 +199,8 @@ pub unsafe fn draw_world_props(
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
     let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    let max_dist_large = if in_cin { 220.0f32 } else if is_outdoor { 56.0f32 } else { 26.0f32 };
-    let max_dist_small = if in_cin { 160.0f32 } else if is_outdoor { 28.0f32 } else { 22.0f32 };
+    let max_dist_large = if in_cin { 220.0f32 } else if is_outdoor { 56.0f32 } else { 40.0f32 };
+    let max_dist_small = if in_cin { 160.0f32 } else if is_outdoor { 28.0f32 } else { 34.0f32 };
 
     let mut list = [DrawInst {
         model_idx: 0,
@@ -212,6 +213,7 @@ pub unsafe fn draw_world_props(
         anim_mode: 0,
         anim_tick: 0,
         name_idx: -1,
+        seated: false,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -272,35 +274,75 @@ pub unsafe fn draw_world_props(
         } else {
             None
         };
-        let has_tp = ov.map_or(false, |o| o.has_pos);
-        // Teleported cutscene characters (e.g. keyes_x10 -> keyes_deck) bypass static bsp_mask!
+        let has_tp = ov.map_or(false, |o| o.has_pos || o.attached_to != u16::MAX);
+        // Teleported or attached cutscene objects (e.g. keyes_x10, pipe_x10, chair crew) bypass static bsp_mask!
         if !has_tp && (pl.bsp_mask & bsp_bit) == 0 {
             continue;
         }
-        let pos = if let Some(o) = ov { if o.has_pos { o.pos } else { pl.pos } } else { pl.pos };
+        let mut pos = if let Some(o) = ov {
+            if o.has_pos {
+                o.pos
+            } else {
+                [pl.pos[0] + o.rec_delta[0], pl.pos[1] + o.rec_delta[1], pl.pos[2] + o.rec_delta[2]]
+            }
+        } else {
+            pl.pos
+        };
         let mut rot = pl.rot;
+        let mut seated = false;
         if let Some(o) = ov {
             if o.has_yaw {
                 rot[0] = o.yaw;
+            }
+            if o.has_pitch {
+                rot[1] = o.pitch;
+            }
+            seated = o.seated;
+            if o.attached_to != u16::MAX {
+                let pidx = o.attached_to;
+                let mut ppos: Option<[f32; 3]> = None;
+                let mut pyaw: f32 = 0.0;
+                if let Some(pov) = world.hs_vm.get_obj_override(pidx) {
+                    if pov.has_pos {
+                        ppos = Some(pov.pos);
+                        pyaw = pov.yaw;
+                    } else {
+                        for ppl in placements {
+                            if ppl.name_index == pidx as i16 {
+                                ppos = Some([
+                                    ppl.pos[0] + pov.rec_delta[0],
+                                    ppl.pos[1] + pov.rec_delta[1],
+                                    ppl.pos[2] + pov.rec_delta[2],
+                                ]);
+                                pyaw = if pov.has_yaw { pov.yaw } else { ppl.rot[0] };
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for ppl in placements {
+                        if ppl.name_index == pidx as i16 {
+                            ppos = Some(ppl.pos);
+                            pyaw = ppl.rot[0];
+                            break;
+                        }
+                    }
+                }
+                if let Some(pp) = ppos {
+                    let (sy, cy) = halo_sim::sim_sin_cos(pyaw);
+                    let ao = o.attach_offset;
+                    pos = [
+                        pp[0] + cy * ao[0] - sy * ao[1],
+                        pp[1] + sy * ao[0] + cy * ao[1],
+                        pp[2] + ao[2],
+                    ];
+                    rot[0] = pyaw;
+                }
             }
         }
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
         let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
         let anim_tick = ov.map_or(0u16, |o| o.anim_tick);
-        let mut pos = pos;
-        if anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING {
-            let secs = (anim_tick as f32) * (1.0 / 30.0);
-            let (sy, cy) = halo_sim::sim_sin_cos(rot[0]);
-            if pl.radius >= 5.0 {
-                let d = (secs * 18.0).min(240.0);
-                pos[0] += cy * d;
-                pos[1] += sy * d;
-            } else {
-                let d = halo_sim::sim_sin_cos(secs * 0.9).0 * 0.65;
-                pos[0] += cy * d;
-                pos[1] += sy * d;
-            }
-        }
         let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
         let dx = wc[0] - cam_pos[0];
         let dy = wc[1] - cam_pos[1];
@@ -335,6 +377,7 @@ pub unsafe fn draw_world_props(
             anim_mode,
             anim_tick,
             name_idx: pl.name_index,
+            seated,
         });
     }
 
@@ -367,6 +410,7 @@ pub unsafe fn draw_world_props(
             anim_mode: 0,
             anim_tick: 0,
             name_idx: m.name_index,
+            seated: false,
         });
     }
 
@@ -398,6 +442,7 @@ pub unsafe fn draw_world_props(
             anim_mode: 0,
             anim_tick: 0,
             name_idx: -1,
+            seated: false,
         });
     }
 
@@ -583,12 +628,12 @@ pub unsafe fn draw_world_props(
                     }
                     15 => {
                         let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
-                        let pitch = if is_walking { -sw * 0.48 } else { 0.0 };
+                        let pitch = if inst.seated { -1.15 } else if is_walking { -sw * 0.48 } else { 0.0 };
                         ([model.center[0], model.center[1] + model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
                     }
                     16 => {
                         let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
-                        let pitch = if is_walking { sw * 0.48 } else { 0.0 };
+                        let pitch = if inst.seated { -1.15 } else if is_walking { sw * 0.48 } else { 0.0 };
                         ([model.center[0], model.center[1] - model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
                     }
                     _ => {
@@ -720,4 +765,135 @@ pub unsafe fn draw_world_props(
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
     tris_drawn
+}
+
+/// Draw the retail Halo CE scenario skybox model (`PROP_KIND_SKY`: Threshold gas giant + Basis moon
+/// in `a10` `x10`, or the curving Halo Ring sky dome in `a30`) centered on `cam_pos` with zero depth writes.
+pub unsafe fn draw_sky_prop(
+    bytes: &[u8],
+    cam_pos: [f32; 3],
+    preferred_sky_idx: u8,
+    target_radius: f32,
+    tex_changes: &mut u32,
+) -> u32 {
+    let Some(hdr) = parse_prop_header(bytes) else {
+        return 0;
+    };
+    let models = prop_models(bytes, hdr);
+    let textures = prop_textures(bytes, hdr);
+    let placements = prop_placements(bytes, hdr);
+
+    let mut chosen_midx: Option<u16> = None;
+    for pl in placements {
+        if pl.kind == PROP_KIND_SKY && pl.model_index != u16::MAX {
+            if pl.subtype == preferred_sky_idx {
+                chosen_midx = Some(pl.model_index);
+                break;
+            }
+            if chosen_midx.is_none() {
+                chosen_midx = Some(pl.model_index);
+            }
+        }
+    }
+    let Some(midx) = chosen_midx else { return 0 };
+    let Some(model) = models.get(midx as usize) else { return 0 };
+    let parts = prop_parts(bytes, model);
+    if parts.is_empty() {
+        return 0;
+    }
+
+    let norm_scale = target_radius / model.radius.max(1.0);
+
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDepthMask(1);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuTexScale(16.0, 16.0);
+
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    let wp = ScePspFVector3 { x: cam_pos[0], y: cam_pos[1], z: cam_pos[2] };
+    sys::sceGumTranslate(&wp);
+    let ns = ScePspFVector3 { x: norm_scale, y: norm_scale, z: norm_scale };
+    sys::sceGumScale(&ns);
+    let ctr = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
+    let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
+    sys::sceGumTranslate(&ctr);
+    sys::sceGumScale(&scl);
+
+    let mut tris = 0u32;
+    let mut last_tex: u16 = u16::MAX;
+    let mut last_blend: u8 = 0xFF;
+
+    for part in parts {
+        let verts = prop_verts(bytes, part);
+        let pt_tris = (verts.len() / 3) as u32;
+        if pt_tris == 0 {
+            continue;
+        }
+        if part.tex_index != last_tex {
+            if let Some(td) = textures.get(part.tex_index as usize) {
+                bind_prop_tex(bytes, td);
+                *tex_changes += 1;
+                last_tex = part.tex_index;
+            }
+        }
+        if part.blend != last_blend {
+            match part.blend {
+                PROP_BLEND_ALPHA_TEST => {
+                    sys::sceGuEnable(GuState::AlphaTest);
+                    sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x40, 0xFF);
+                    sys::sceGuDisable(GuState::Blend);
+                }
+                PROP_BLEND_ALPHA_BLEND => {
+                    sys::sceGuDisable(GuState::AlphaTest);
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(
+                        BlendOp::Add,
+                        BlendFactor::SrcAlpha,
+                        BlendFactor::OneMinusSrcAlpha,
+                        0,
+                        0,
+                    );
+                }
+                PROP_BLEND_ADDITIVE => {
+                    sys::sceGuDisable(GuState::AlphaTest);
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(
+                        BlendOp::Add,
+                        BlendFactor::SrcAlpha,
+                        BlendFactor::Fix,
+                        0,
+                        0xFFFF_FFFF,
+                    );
+                }
+                _ => {
+                    sys::sceGuDisable(GuState::AlphaTest);
+                    sys::sceGuDisable(GuState::Blend);
+                }
+            }
+            last_blend = part.blend;
+        }
+
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::TEXTURE_16BIT
+                | VertexType::COLOR_5650
+                | VertexType::VERTEX_16BIT
+                | VertexType::TRANSFORM_3D,
+            verts.len() as i32,
+            ptr::null_mut(),
+            verts.as_ptr() as *const c_void,
+        );
+        tris += pt_tris;
+    }
+
+    sys::sceGuDisable(GuState::AlphaTest);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuDepthMask(0);
+    sys::sceGuEnable(GuState::CullFace);
+    tris
 }

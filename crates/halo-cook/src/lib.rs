@@ -484,8 +484,9 @@ pub fn cook_bsp_with_pathfinding(
     // For dense interior BSPs (no distant terrain, > 25,000 tris like a10a Cryo Bay),
     // weld vertices on a fine 0.075 wu (~22 cm) spatial grid per cluster & drop collapsed micro-bevels
     // so the 20-enemy Phase 3 scene stays comfortably within the 15,000-triangle PSP GE budget!
-    if outdoor_terrain_tris.is_empty() && output_triangles > 25_000 {
-        let cell = 0.13f32;
+    let is_dense_cutscene_room = outdoor_terrain_tris.is_empty() && orig_cluster_count <= 24 && output_triangles > 12_000;
+    if outdoor_terrain_tris.is_empty() && (output_triangles > 25_000 || is_dense_cutscene_room) {
+        let cell = if is_dense_cutscene_room && output_triangles <= 25_000 { 0.48f32 } else { 0.13f32 };
         let inv = 1.0 / cell;
         let mut new_total = 0usize;
         for tris in &mut cluster_tris {

@@ -368,6 +368,30 @@ pub struct ExtractedHudMessage {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractedRecKey {
+    pub tick: u16,
+    pub yaw_q: i16,
+    pub pitch_q: i16,
+    pub tx_q: i8,
+    pub ty_q: i8,
+    pub ctrl_flags: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedRecordedAnim {
+    pub name: String,
+    pub total_ticks: u16,
+    pub flags: u32,
+    pub keys: Vec<ExtractedRecKey>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedDeviceGroup {
+    pub name: String,
+    pub initial_value: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedScriptPack {
     pub nodes: Vec<ExtractedHsNode>,
@@ -379,6 +403,9 @@ pub struct ExtractedScriptPack {
     pub flags: Vec<ExtractedCutsceneFlag>,
     pub titles: Vec<ExtractedCutsceneTitle>,
     pub hud_messages: Vec<ExtractedHudMessage>,
+    pub recorded_anims: Vec<ExtractedRecordedAnim>,
+    pub device_groups: Vec<ExtractedDeviceGroup>,
+    pub obj_name_types: Vec<u8>,
 }
 
 fn r_i16(buf: &[u8], off: usize) -> Option<i16> {
@@ -724,6 +751,197 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         }
     }
 
+    // 9. Recorded animations (`scnr + 0x36C`, stride 64, Halo CE v4 event streams, uc=3/4)
+    let mut recorded_anims: Vec<ExtractedRecordedAnim> = Vec::new();
+    let ra_cnt = r_u32(&map.data, sb + 0x36C).unwrap_or(0) as usize;
+    let ra_va = r_u32(&map.data, sb + 0x370).unwrap_or(0);
+    if ra_cnt > 0 && ra_va >= map.magic_delta {
+        let ra_base = (ra_va - map.magic_delta) as usize;
+        for i in 0..ra_cnt {
+            let e = ra_base + i * 64;
+            if e + 64 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, e);
+            let _ver = map.data[e + 32];
+            let uc = map.data[e + 34];
+            let total_ticks = r_u16(&map.data, e + 36).unwrap_or(0);
+            let stream_size = r_u32(&map.data, e + 44).unwrap_or(0) as usize;
+            let stream_va = r_u32(&map.data, e + 56).unwrap_or(0);
+            let mut keys: Vec<ExtractedRecKey> = Vec::new();
+            let mut anim_flags: u32 = 0;
+
+            let hdr_len: usize = if uc <= 3 { 70 } else { 72 };
+            if stream_size >= hdr_len && stream_va >= map.magic_delta {
+                let soff = (stream_va - map.magic_delta) as usize;
+                if soff + stream_size <= map.data.len() {
+                    let buf = &map.data[soff..soff + stream_size];
+                    let ang_off = hdr_len - 12;
+                    let mut yaw_q = r_i16(buf, ang_off).unwrap_or(0) as i32;
+                    let mut pitch_q = r_i16(buf, ang_off + 2).unwrap_or(0) as i32;
+                    let mut tx_q: i8 = 0;
+                    let mut ty_q: i8 = 0;
+                    let mut ctrl_flags: u16 = 0;
+                    let mut max_abs_pitch = pitch_q.abs();
+
+                    keys.push(ExtractedRecKey {
+                        tick: 0,
+                        yaw_q: yaw_q.clamp(-32767, 32767) as i16,
+                        pitch_q: pitch_q.clamp(-32767, 32767) as i16,
+                        tx_q,
+                        ty_q,
+                        ctrl_flags,
+                    });
+
+                    let mut pos = hdr_len;
+                    let mut t: u32 = 0;
+                    let mut last_key_t: u32 = 0;
+                    while pos < buf.len() {
+                        let op = buf[pos];
+                        pos += 1;
+                        let kind = op & 0xFC;
+                        let dt_m = op & 0x03;
+                        let dt: u32 = match dt_m {
+                            0 => 0,
+                            1 => 1,
+                            2 => {
+                                if pos >= buf.len() { break; }
+                                let v = buf[pos] as u32;
+                                pos += 1;
+                                v
+                            }
+                            _ => {
+                                if pos + 2 > buf.len() { break; }
+                                let v = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as u32;
+                                pos += 2;
+                                v
+                            }
+                        };
+                        t = t.saturating_add(dt);
+                        let mut force_key = false;
+                        match kind {
+                            0x04 => {
+                                // End of stream
+                                break;
+                            }
+                            0x08 | 0x0C => {
+                                if pos + 1 > buf.len() { break; }
+                                pos += 1;
+                            }
+                            0x10 => {
+                                if pos + 2 > buf.len() { break; }
+                                ctrl_flags = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+                                pos += 2;
+                                force_key = true;
+                            }
+                            0x14 => {
+                                if pos + 2 > buf.len() { break; }
+                                pos += 2;
+                            }
+                            0x18 => {
+                                if pos + 8 > buf.len() { break; }
+                                let fx = f32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+                                let fy = f32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+                                pos += 8;
+                                tx_q = (fx.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                                ty_q = (fy.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                                force_key = true;
+                            }
+                            0x38 => {
+                                if pos + 2 > buf.len() { break; }
+                                let dy = buf[pos] as i8 as i32;
+                                let dp = buf[pos + 1] as i8 as i32;
+                                pos += 2;
+                                yaw_q += dy;
+                                pitch_q += dp;
+                                max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                            }
+                            0x58 => {
+                                if pos + 4 > buf.len() { break; }
+                                let dy = i16::from_le_bytes([buf[pos], buf[pos + 1]]) as i32;
+                                let dp = i16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as i32;
+                                pos += 4;
+                                yaw_q += dy;
+                                pitch_q += dp;
+                                max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                            }
+                            _ => break,
+                        }
+                        if force_key || t >= last_key_t + 6 {
+                            let cur_t = t.min(u16::MAX as u32) as u16;
+                            if let Some(last) = keys.last_mut() {
+                                if last.tick == cur_t {
+                                    last.yaw_q = yaw_q.clamp(-32767, 32767) as i16;
+                                    last.pitch_q = pitch_q.clamp(-32767, 32767) as i16;
+                                    last.tx_q = tx_q;
+                                    last.ty_q = ty_q;
+                                    last.ctrl_flags = ctrl_flags;
+                                } else {
+                                    keys.push(ExtractedRecKey {
+                                        tick: cur_t,
+                                        yaw_q: yaw_q.clamp(-32767, 32767) as i16,
+                                        pitch_q: pitch_q.clamp(-32767, 32767) as i16,
+                                        tx_q,
+                                        ty_q,
+                                        ctrl_flags,
+                                    });
+                                }
+                            }
+                            last_key_t = t;
+                        }
+                    }
+                    let end_t = total_ticks.max(t.min(u16::MAX as u32) as u16);
+                    if keys.last().map_or(true, |k| k.tick < end_t) {
+                        keys.push(ExtractedRecKey {
+                            tick: end_t,
+                            yaw_q: yaw_q.clamp(-32767, 32767) as i16,
+                            pitch_q: pitch_q.clamp(-32767, 32767) as i16,
+                            tx_q,
+                            ty_q,
+                            ctrl_flags,
+                        });
+                    }
+                    if max_abs_pitch > 35 {
+                        anim_flags |= 1; // 3D pitch flight trajectory
+                    }
+                }
+            }
+            recorded_anims.push(ExtractedRecordedAnim {
+                name,
+                total_ticks,
+                flags: anim_flags,
+                keys,
+            });
+        }
+    }
+
+    // 10. Device groups (`scnr + 0x288`, stride 52)
+    let mut device_groups: Vec<ExtractedDeviceGroup> = Vec::new();
+    let dg_cnt = r_u32(&map.data, sb + 0x288).unwrap_or(0) as usize;
+    let dg_va = r_u32(&map.data, sb + 0x28C).unwrap_or(0);
+    if dg_cnt > 0 && dg_va >= map.magic_delta {
+        let dg_base = (dg_va - map.magic_delta) as usize;
+        for i in 0..dg_cnt {
+            let e = dg_base + i * 52;
+            if e + 40 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, e);
+            let init_val = r_f32(&map.data, e + 32).unwrap_or(0.0);
+            device_groups.push(ExtractedDeviceGroup { name, initial_value: init_val });
+        }
+    }
+
+    // 11. Object name types (`scnr + 0x204`, stride 36; `obj_type` i16 at +32: 0=biped, 1=vehicle, 6=scenery, 7=machine)
+    let mut obj_name_types: Vec<u8> = Vec::new();
+    let on_cnt = r_u32(&map.data, sb + 0x204).unwrap_or(0) as usize;
+    let on_va = r_u32(&map.data, sb + 0x208).unwrap_or(0);
+    if on_cnt > 0 && on_va >= map.magic_delta {
+        let on_base = (on_va - map.magic_delta) as usize;
+        for i in 0..on_cnt {
+            let e = on_base + i * 36;
+            if e + 36 > map.data.len() { break; }
+            let ot = r_i16(&map.data, e + 32).unwrap_or(-1);
+            obj_name_types.push(if ot < 0 { 0xFF } else { ot.min(254) as u8 });
+        }
+    }
+
     Ok(ExtractedScriptPack {
         nodes,
         string_data,
@@ -734,5 +952,8 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         flags,
         titles,
         hud_messages,
+        recorded_anims,
+        device_groups,
+        obj_name_types,
     })
 }

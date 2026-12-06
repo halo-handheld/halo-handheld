@@ -217,6 +217,52 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
     buf.extend_from_slice(&ext.string_data);
     pad4(&mut buf);
 
+    let mut all_rec_keys: Vec<PackRecKey> = Vec::new();
+    let rec_anims_off = buf.len() as u32;
+    for ra in &ext.recorded_anims {
+        let key_start = all_rec_keys.len() as u32;
+        for k in &ra.keys {
+            all_rec_keys.push(PackRecKey {
+                tick: k.tick,
+                yaw_q: k.yaw_q,
+                pitch_q: k.pitch_q,
+                tx_q: k.tx_q,
+                ty_q: k.ty_q,
+                ctrl_flags: k.ctrl_flags,
+                _pad: 0,
+            });
+        }
+        let pr = PackRecordedAnim {
+            name_hash: fnv1a_32(ra.name.as_bytes()),
+            key_start,
+            key_count: ra.keys.len().min(u16::MAX as usize) as u16,
+            total_ticks: ra.total_ticks,
+            flags: ra.flags,
+        };
+        push_struct(&mut buf, &pr);
+    }
+    pad4(&mut buf);
+
+    let rec_keys_off = buf.len() as u32;
+    for rk in &all_rec_keys {
+        push_struct(&mut buf, rk);
+    }
+    pad4(&mut buf);
+
+    let dev_groups_off = buf.len() as u32;
+    for dg in &ext.device_groups {
+        let pd = PackDeviceGroup {
+            name_hash: fnv1a_32(dg.name.as_bytes()),
+            initial_value: dg.initial_value,
+        };
+        push_struct(&mut buf, &pd);
+    }
+    pad4(&mut buf);
+
+    let obj_types_off = buf.len() as u32;
+    buf.extend_from_slice(&ext.obj_name_types);
+    pad4(&mut buf);
+
     let hdr = ScriptPackHeader {
         magic: SCRIPT_PACK_MAGIC,
         version: SCRIPT_PACK_VERSION,
@@ -238,6 +284,14 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
         hmt_off,
         string_bytes: ext.string_data.len() as u32,
         strings_off,
+        rec_anim_count: ext.recorded_anims.len() as u32,
+        rec_anims_off,
+        rec_key_count: all_rec_keys.len() as u32,
+        rec_keys_off,
+        dev_group_count: ext.device_groups.len() as u32,
+        dev_groups_off,
+        obj_type_count: ext.obj_name_types.len() as u32,
+        obj_types_off,
     };
     let hb = unsafe { core::slice::from_raw_parts(&hdr as *const _ as *const u8, hdr_size) };
     buf[..hdr_size].copy_from_slice(hb);
