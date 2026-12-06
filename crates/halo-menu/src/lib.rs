@@ -249,12 +249,12 @@ impl MenuState {
             self.status_ticks -= 1;
         }
 
-        // In gameplay: Start skips active cutscene OR opens Pause Menu (Step 9.1!)
+        // In gameplay: Start (or R / PC Enter) skips active cutscene; Start opens Pause Menu (Step 9.1!)
         if self.screen == MenuScreen::None {
+            if in_cutscene && (pressed & (btn::START | btn::R)) != 0 {
+                return MenuAction::SkipCutscene;
+            }
             if (pressed & btn::START) != 0 {
-                if in_cutscene {
-                    return MenuAction::SkipCutscene;
-                }
                 self.screen = MenuScreen::PauseMenu;
                 self.cursor = 0;
                 self.last_sfx = MenuSfx::Forward;
@@ -558,8 +558,9 @@ mod phase9_menu_tests {
         assert_eq!(m.screen, MenuScreen::None);
         assert!(!m.is_frontend());
 
-        // Start skips cutscene when in cutscene
+        // Start AND R (PC Enter in PPSSPP) skip cutscene when in cutscene
         assert_eq!(tap(&mut m, &mut cfg, btn::START, true), MenuAction::SkipCutscene);
+        assert_eq!(tap(&mut m, &mut cfg, btn::R, true), MenuAction::SkipCutscene);
         assert_eq!(m.screen, MenuScreen::None);
 
         // Start opens PauseMenu in normal gameplay

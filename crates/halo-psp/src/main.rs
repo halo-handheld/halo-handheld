@@ -1038,7 +1038,7 @@ unsafe fn psp_main_inner() {
                     let max_bsps = 16u16; // Allow both gameplay BSPs and retail cutscene BSPs (e.g. a10 bsp7 a10_space & bsp8 x10hangar)
                     let auto_skip_perf = automated_run && !test_cutscene_flag;
                     let was_in_cinematic = world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control;
-                    let do_skip = start_pressed || (auto_skip_perf && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
+                    let do_skip = (start_pressed && world.hs_vm.ticks_executed >= 6) || (auto_skip_perf && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
                     if do_skip && was_in_cinematic {
                         audio::stop_script_music();
                         audio::stop_script_dialog();
