@@ -392,6 +392,37 @@ pub struct ExtractedDeviceGroup {
     pub initial_value: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractedCmdAtom {
+    pub atom_type: i16,
+    pub modifier: i16,
+    pub param1: f32,
+    pub p1: i16,
+    pub p2: i16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedCmdList {
+    pub name: String,
+    pub flags: u32,
+    pub atoms: Vec<ExtractedCmdAtom>,
+    pub points: Vec<[f32; 3]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedAiConvLine {
+    pub sound_path: String,
+    pub delay_ticks: u16,
+    pub flags: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedAiConv {
+    pub name: String,
+    pub flags: u32,
+    pub lines: Vec<ExtractedAiConvLine>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedScriptPack {
     pub nodes: Vec<ExtractedHsNode>,
@@ -406,6 +437,8 @@ pub struct ExtractedScriptPack {
     pub recorded_anims: Vec<ExtractedRecordedAnim>,
     pub device_groups: Vec<ExtractedDeviceGroup>,
     pub obj_name_types: Vec<u8>,
+    pub cmd_lists: Vec<ExtractedCmdList>,
+    pub ai_convs: Vec<ExtractedAiConv>,
 }
 
 fn r_i16(buf: &[u8], off: usize) -> Option<i16> {
@@ -942,6 +975,91 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         }
     }
 
+    // 12. Command lists (`scnr + 0x438`, stride 96: commands at +48 stride 32, points at +60 stride 20)
+    let mut cmd_lists: Vec<ExtractedCmdList> = Vec::new();
+    let cl_cnt = r_u32(&map.data, sb + 0x438).unwrap_or(0) as usize;
+    let cl_va = r_u32(&map.data, sb + 0x43C).unwrap_or(0);
+    if cl_cnt > 0 && cl_va >= map.magic_delta {
+        let cl_base = (cl_va - map.magic_delta) as usize;
+        for i in 0..cl_cnt {
+            let e = cl_base + i * 96;
+            if e + 96 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, e);
+            let flags = r_u32(&map.data, e + 32).unwrap_or(0);
+            let c_cnt = r_u32(&map.data, e + 48).unwrap_or(0) as usize;
+            let c_va = r_u32(&map.data, e + 52).unwrap_or(0);
+            let p_cnt = r_u32(&map.data, e + 60).unwrap_or(0) as usize;
+            let p_va = r_u32(&map.data, e + 64).unwrap_or(0);
+            let mut atoms = Vec::with_capacity(c_cnt);
+            if c_cnt > 0 && c_va >= map.magic_delta {
+                let cb = (c_va - map.magic_delta) as usize;
+                for ci in 0..c_cnt {
+                    let co = cb + ci * 32;
+                    if co + 32 > map.data.len() { break; }
+                    atoms.push(ExtractedCmdAtom {
+                        atom_type: r_i16(&map.data, co).unwrap_or(0),
+                        modifier: r_i16(&map.data, co + 2).unwrap_or(0),
+                        param1: r_f32(&map.data, co + 4).unwrap_or(0.0),
+                        p1: r_i16(&map.data, co + 12).unwrap_or(-1),
+                        p2: r_i16(&map.data, co + 14).unwrap_or(-1),
+                    });
+                }
+            }
+            let mut points = Vec::with_capacity(p_cnt);
+            if p_cnt > 0 && p_va >= map.magic_delta {
+                let pb = (p_va - map.magic_delta) as usize;
+                for pi in 0..p_cnt {
+                    let po = pb + pi * 20;
+                    if po + 12 > map.data.len() { break; }
+                    points.push([
+                        r_f32(&map.data, po).unwrap_or(0.0),
+                        r_f32(&map.data, po + 4).unwrap_or(0.0),
+                        r_f32(&map.data, po + 8).unwrap_or(0.0),
+                    ]);
+                }
+            }
+            cmd_lists.push(ExtractedCmdList { name, flags, atoms, points });
+        }
+    }
+
+    // 13. AI Conversations (`scnr + 0x468`, stride 116: lines at +92 stride 124, `snd!` tag ref at +28)
+    let mut ai_convs: Vec<ExtractedAiConv> = Vec::new();
+    let ac_cnt = r_u32(&map.data, sb + 0x468).unwrap_or(0) as usize;
+    let ac_va = r_u32(&map.data, sb + 0x46C).unwrap_or(0);
+    if ac_cnt > 0 && ac_va >= map.magic_delta {
+        let ac_base = (ac_va - map.magic_delta) as usize;
+        for i in 0..ac_cnt {
+            let e = ac_base + i * 116;
+            if e + 116 > map.data.len() { break; }
+            let name = read_cstr32(&map.data, e);
+            let flags = r_u32(&map.data, e + 32).unwrap_or(0);
+            let l_cnt = r_u32(&map.data, e + 92).unwrap_or(0) as usize;
+            let l_va = r_u32(&map.data, e + 96).unwrap_or(0);
+            let mut lines = Vec::with_capacity(l_cnt);
+            if l_cnt > 0 && l_va >= map.magic_delta {
+                let lb = (l_va - map.magic_delta) as usize;
+                for li in 0..l_cnt {
+                    let le = lb + li * 124;
+                    if le + 124 > map.data.len() { break; }
+                    let lflags = r_u16(&map.data, le).unwrap_or(0);
+                    let mut sound_path = String::new();
+                    if map.data.get(le + 28..le + 32) == Some(b"!dns") {
+                        let stid = r_u32(&map.data, le + 40).unwrap_or(0);
+                        if let Some(st) = map.tags.iter().find(|t| t.id == stid) {
+                            sound_path = st.path.clone();
+                        }
+                    }
+                    lines.push(ExtractedAiConvLine {
+                        sound_path,
+                        delay_ticks: 15,
+                        flags: lflags,
+                    });
+                }
+            }
+            ai_convs.push(ExtractedAiConv { name, flags, lines });
+        }
+    }
+
     Ok(ExtractedScriptPack {
         nodes,
         string_data,
@@ -955,5 +1073,7 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         recorded_anims,
         device_groups,
         obj_name_types,
+        cmd_lists,
+        ai_convs,
     })
 }

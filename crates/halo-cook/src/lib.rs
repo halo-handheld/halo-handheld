@@ -863,17 +863,123 @@ pub fn cook_bsp_with_pathfinding(
 
             align16(&mut buf);
             let nodes_offset = buf.len() as u32;
-            let p_nodes: Vec<PackNavNode> = pf
-                .nodes
-                .iter()
-                .map(|n| PackNavNode {
-                    centroid: n.centroid,
-                    surface_index: n.surface_index,
-                    pf_flags: n.pf_flags,
-                    neighbor_count: n.neighbor_count,
-                    neighbors: n.neighbors,
-                })
-                .collect();
+            // Tier 1: Coarsen dense raw triangle-centroid nav graphs (> 2,000 nodes) into walkable
+            // 1.65 wu x 1.65 wu x 1.25 wu convex-cell sectors (~500-900 sectors per BSP) so
+            // zero-alloc 96-node A* navigates 50+ meters around Pillar of Autumn corridors & stairs
+            // and eliminates the O(28k) brute-force nearest-node scan (~580 KB RAM saved per BSP)!
+            let p_nodes: Vec<PackNavNode> = if pf.nodes.len() > 2_000 {
+                use std::collections::HashMap;
+                let cell_xy = 1.65f32;
+                let cell_z = 1.25f32;
+                let mut cell_to_sec: HashMap<(i32, i32, i32), usize> = HashMap::new();
+                let mut sec_acc: Vec<([f32; 3], u32, u16, u8)> = Vec::new();
+                let mut node_to_sec: Vec<u16> = vec![u16::MAX; pf.nodes.len()];
+                for (ni, n) in pf.nodes.iter().enumerate() {
+                    let k = (
+                        (n.centroid[0] / cell_xy).floor() as i32,
+                        (n.centroid[1] / cell_xy).floor() as i32,
+                        (n.centroid[2] / cell_z).floor() as i32,
+                    );
+                    let si = if let Some(&id) = cell_to_sec.get(&k) {
+                        id
+                    } else {
+                        let id = sec_acc.len();
+                        if id >= 4096 {
+                            continue;
+                        }
+                        cell_to_sec.insert(k, id);
+                        sec_acc.push(([0.0; 3], 0, n.surface_index, n.pf_flags));
+                        id
+                    };
+                    node_to_sec[ni] = si as u16;
+                    let e = &mut sec_acc[si];
+                    e.0[0] += n.centroid[0];
+                    e.0[1] += n.centroid[1];
+                    e.0[2] += n.centroid[2];
+                    e.1 += 1;
+                    e.3 |= n.pf_flags;
+                }
+                let sec_cnt = sec_acc.len();
+                let mut sec_centers: Vec<[f32; 3]> = Vec::with_capacity(sec_cnt);
+                for (sum, cnt, _, _) in &sec_acc {
+                    let inv = 1.0 / (*cnt).max(1) as f32;
+                    sec_centers.push([sum[0] * inv, sum[1] * inv, sum[2] * inv]);
+                }
+                let mut adj: Vec<Vec<u16>> = vec![Vec::new(); sec_cnt];
+                for (ni, n) in pf.nodes.iter().enumerate() {
+                    let su = node_to_sec[ni];
+                    if su == u16::MAX { continue; }
+                    let nc = (n.neighbor_count as usize).min(4);
+                    for k in 0..nc {
+                        let nb = n.neighbors[k] as usize;
+                        if nb < node_to_sec.len() {
+                            let sv = node_to_sec[nb];
+                            if sv != u16::MAX && sv != su {
+                                if !adj[su as usize].contains(&sv) {
+                                    adj[su as usize].push(sv);
+                                }
+                                if !adj[sv as usize].contains(&su) {
+                                    adj[sv as usize].push(su);
+                                }
+                            }
+                        }
+                    }
+                }
+                for su in 0..sec_cnt {
+                    if adj[su].len() >= 4 { continue; }
+                    let cu = sec_centers[su];
+                    for sv in (su + 1)..sec_cnt {
+                        let cv = sec_centers[sv];
+                        let dx = cu[0] - cv[0];
+                        let dy = cu[1] - cv[1];
+                        let dz = (cu[2] - cv[2]).abs();
+                        if dx * dx + dy * dy <= 2.35 * 2.35 && dz <= 1.35 {
+                            if !adj[su].contains(&(sv as u16)) {
+                                adj[su].push(sv as u16);
+                            }
+                            if !adj[sv].contains(&(su as u16)) {
+                                adj[sv].push(su as u16);
+                            }
+                        }
+                    }
+                }
+                let mut out_nodes = Vec::with_capacity(sec_cnt);
+                for si in 0..sec_cnt {
+                    let c = sec_centers[si];
+                    adj[si].sort_by(|&a, &b| {
+                        let ca = sec_centers[a as usize];
+                        let cb = sec_centers[b as usize];
+                        let da = (ca[0] - c[0]).powi(2) + (ca[1] - c[1]).powi(2) + (ca[2] - c[2]).powi(2);
+                        let db = (cb[0] - c[0]).powi(2) + (cb[1] - c[1]).powi(2) + (cb[2] - c[2]).powi(2);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let mut nbrs = [u16::MAX; 4];
+                    let mut ncnt = 0u8;
+                    for &nb in adj[si].iter().take(4) {
+                        nbrs[ncnt as usize] = nb;
+                        ncnt += 1;
+                    }
+                    out_nodes.push(PackNavNode {
+                        centroid: c,
+                        surface_index: sec_acc[si].2,
+                        pf_flags: sec_acc[si].3,
+                        neighbor_count: ncnt,
+                        neighbors: nbrs,
+                    });
+                }
+                out_nodes
+            } else {
+                pf.nodes
+                    .iter()
+                    .map(|n| PackNavNode {
+                        centroid: n.centroid,
+                        surface_index: n.surface_index,
+                        pf_flags: n.pf_flags,
+                        neighbor_count: n.neighbor_count,
+                        neighbors: n.neighbors,
+                    })
+                    .collect()
+            };
             buf.extend_from_slice(bytemuck::cast_slice(&p_nodes));
 
             align16(&mut buf);

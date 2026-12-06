@@ -186,22 +186,35 @@ pub fn find_nearest_nav_node(pos: [f32; 3], nav_nodes: &[PackNavNode]) -> i16 {
     best_idx
 }
 
-/// Step 4.4: Zero-alloc bounded best-first step over `PackNavNode` graph toward `goal_pos`.
-/// Returns the next world-space waypoint `[f32; 3]` along walkable surfaces.
+/// Tier 1: Zero-alloc 96-sector stack A* pathfinder over the coarsened walkable sector graph
+/// with dynamic locked-door avoidance (routes 50+ meters around Pillar of Autumn bulkheads & stairs).
 pub fn compute_nav_waypoint(
     from_pos: [f32; 3],
     goal_pos: [f32; 3],
     nav_nodes: &[PackNavNode],
     cached_node: &mut i16,
 ) -> [f32; 3] {
+    compute_nav_waypoint_with_doors(from_pos, goal_pos, nav_nodes, &[], cached_node)
+}
+
+pub fn compute_nav_waypoint_with_doors(
+    from_pos: [f32; 3],
+    goal_pos: [f32; 3],
+    nav_nodes: &[PackNavNode],
+    machines: &[crate::props::SimMachine],
+    cached_node: &mut i16,
+) -> [f32; 3] {
     if nav_nodes.is_empty() {
         return goal_pos;
     }
-    // Validate or locate current nav node
+    let direct_d2 = dist_sq_3(from_pos, goal_pos);
+    if direct_d2 < 2.25 && (from_pos[2] - goal_pos[2]).abs() < 1.2 {
+        return goal_pos;
+    }
+
     let start = if *cached_node >= 0 && (*cached_node as usize) < nav_nodes.len() {
         let c = nav_nodes[*cached_node as usize].centroid;
-        let d2 = dist_sq_3(c, from_pos);
-        if d2 < 2.25 {
+        if dist_sq_3(c, from_pos) < 6.25 {
             *cached_node as usize
         } else {
             let n = find_nearest_nav_node(from_pos, nav_nodes);
@@ -216,56 +229,103 @@ pub fn compute_nav_waypoint(
         n as usize
     };
 
-    // Bounded greedy-BFS search (up to 16 visited nodes on stack, zero alloc)
-    let mut visited = [u16::MAX; 16];
-    let mut parent = [0u8; 16];
-    let mut visited_len = 1usize;
-    visited[0] = start as u16;
+    const MAX_ASTAR: usize = 96;
+    let mut node_id = [u16::MAX; MAX_ASTAR];
+    let mut g_cost = [f32::MAX; MAX_ASTAR];
+    let mut f_cost = [f32::MAX; MAX_ASTAR];
+    let mut parent = [0u8; MAX_ASTAR];
+    let mut closed = [false; MAX_ASTAR];
+    let mut count = 1usize;
+
+    let h0 = sqrtf_approx(dist_sq_3(nav_nodes[start].centroid, goal_pos));
+    node_id[0] = start as u16;
+    g_cost[0] = 0.0;
+    f_cost[0] = h0;
     parent[0] = 0;
 
     let mut best_slot = 0usize;
-    let mut best_goal_d2 = dist_sq_3(nav_nodes[start].centroid, goal_pos);
+    let mut best_h = h0;
 
-    let mut cursor = 0usize;
-    while cursor < visited_len && visited_len < 16 {
-        let cur_node = visited[cursor] as usize;
-        let node = &nav_nodes[cur_node];
-        let ncnt = (node.neighbor_count as usize).min(4);
+    for _iter in 0..MAX_ASTAR {
+        let mut cur_slot = usize::MAX;
+        let mut cur_f = f32::MAX;
+        for s in 0..count {
+            if !closed[s] && f_cost[s] < cur_f {
+                cur_f = f_cost[s];
+                cur_slot = s;
+            }
+        }
+        if cur_slot == usize::MAX {
+            break;
+        }
+        closed[cur_slot] = true;
+        let cur_n = node_id[cur_slot] as usize;
+        let cur_c = nav_nodes[cur_n].centroid;
+        let cur_h = sqrtf_approx(dist_sq_3(cur_c, goal_pos));
+        if cur_h < best_h {
+            best_h = cur_h;
+            best_slot = cur_slot;
+        }
+        if cur_h < 1.65 {
+            best_slot = cur_slot;
+            break;
+        }
+
+        let ncnt = (nav_nodes[cur_n].neighbor_count as usize).min(4);
         for k in 0..ncnt {
-            let nb = node.neighbors[k];
+            let nb = nav_nodes[cur_n].neighbors[k];
             if nb == u16::MAX || (nb as usize) >= nav_nodes.len() {
                 continue;
             }
-            if visited[..visited_len].contains(&nb) {
-                continue;
+            let nb_c = nav_nodes[nb as usize].centroid;
+            let mut step_cost = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
+            for m in machines {
+                if m.is_blocking() && m.is_locked() {
+                    let dx = nb_c[0] - m.pos[0];
+                    let dy = nb_c[1] - m.pos[1];
+                    let dz = (nb_c[2] - m.pos[2]).abs();
+                    if dx * dx + dy * dy < 2.25 && dz < 2.2 {
+                        step_cost += 24.0;
+                        break;
+                    }
+                }
             }
-            if visited_len >= 16 {
-                break;
+            let cand_g = g_cost[cur_slot] + step_cost;
+            let mut existing = usize::MAX;
+            for s in 0..count {
+                if node_id[s] == nb {
+                    existing = s;
+                    break;
+                }
             }
-            let slot = visited_len;
-            visited[slot] = nb;
-            parent[slot] = cursor as u8;
-            visited_len += 1;
-
-            let d2 = dist_sq_3(nav_nodes[nb as usize].centroid, goal_pos);
-            if d2 < best_goal_d2 {
-                best_goal_d2 = d2;
-                best_slot = slot;
+            if existing != usize::MAX {
+                if !closed[existing] && cand_g < g_cost[existing] {
+                    g_cost[existing] = cand_g;
+                    f_cost[existing] = cand_g + sqrtf_approx(dist_sq_3(nb_c, goal_pos));
+                    parent[existing] = cur_slot as u8;
+                }
+            } else if count < MAX_ASTAR {
+                let s = count;
+                count += 1;
+                node_id[s] = nb;
+                g_cost[s] = cand_g;
+                f_cost[s] = cand_g + sqrtf_approx(dist_sq_3(nb_c, goal_pos));
+                parent[s] = cur_slot as u8;
             }
         }
-        cursor += 1;
     }
 
     if best_slot == 0 {
         return goal_pos;
     }
-    // Backtrack from best_slot to immediate child of slot 0
     let mut step = best_slot;
     while parent[step] != 0 {
         step = parent[step] as usize;
     }
-    let next_idx = visited[step] as usize;
-    *cached_node = next_idx as i16;
+    let next_idx = node_id[step] as usize;
+    if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.36 {
+        *cached_node = next_idx as i16;
+    }
     nav_nodes[next_idx].centroid
 }
 
@@ -569,7 +629,7 @@ impl World {
                 continue;
             }
             let b = &self.bipeds[i];
-            if !b.active || b.health <= 0.0 || b.braindead || !self.ai[i].enabled {
+            if !b.active || b.health <= 0.0 || b.braindead || b.cmd_status >= 2 || !self.ai[i].enabled {
                 continue;
             }
             let d2 = dist_sq_3(b.pos, player_pos);
@@ -937,7 +997,7 @@ impl World {
         if let Some(gp) = goal_pos {
             let mut nav_node = self.ai[idx].nav_node;
             let waypoint = if new_behavior != AiBehavior::Attack && dist_sq_3(my_pos, gp) > 2.5 * 2.5 && !nav_nodes.is_empty() {
-                compute_nav_waypoint(my_pos, gp, nav_nodes, &mut nav_node)
+                compute_nav_waypoint_with_doors(my_pos, gp, nav_nodes, &self.machines, &mut nav_node)
             } else {
                 gp
             };
@@ -1144,4 +1204,180 @@ fn is_in_camera_view(pos: [f32; 3], actor_cluster: i16, view: &AiViewParams<'_>)
         }
     }
     true
+}
+
+impl World {
+    /// Tier 1: Execute authored Halo CE `scnr.command_lists` (`OpenCE/source/ai/action_obey.c` +
+    /// `ai_scenario_definitions.h` `_ai_atom_*` enum) on live AI bipeds at 30 Hz.
+    pub fn step_command_lists(
+        &mut self,
+        script_bytes: &[u8],
+        nav_nodes: &[PackNavNode],
+    ) {
+        use pack_format::script_pack::{
+            parse_script_header, script_cmd_atoms, script_cmd_lists, script_cmd_points,
+        };
+        let Some(hdr) = parse_script_header(script_bytes) else {
+            return;
+        };
+        let lists = script_cmd_lists(script_bytes, hdr);
+        let atoms = script_cmd_atoms(script_bytes, hdr);
+        let points = script_cmd_points(script_bytes, hdr);
+        if lists.is_empty() {
+            return;
+        }
+        let player_pos = self.bipeds[self.player_index].pos;
+
+        for bi in 0..MAX_BIPEDS {
+            if bi == self.player_index {
+                continue;
+            }
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                continue;
+            }
+            let cl_idx = self.bipeds[bi].cmd_list_idx;
+            if cl_idx < 0 || (cl_idx as usize) >= lists.len() || self.bipeds[bi].cmd_status < 2 {
+                continue;
+            }
+            let cl = &lists[cl_idx as usize];
+            let step = self.bipeds[bi].cmd_step as usize;
+            if step >= cl.cmd_count as usize {
+                self.bipeds[bi].cmd_status = 1; // finished
+                self.bipeds[bi].vel[0] *= 0.4;
+                self.bipeds[bi].vel[1] *= 0.4;
+                continue;
+            }
+            let a_idx = (cl.cmd_start as usize) + step;
+            let Some(atom) = atoms.get(a_idx) else {
+                self.bipeds[bi].cmd_status = 1;
+                continue;
+            };
+            let pt_at = |p_local: i16| -> Option<[f32; 3]> {
+                if p_local < 0 || (p_local as u16) >= cl.pt_count {
+                    return None;
+                }
+                points.get((cl.pt_start as usize) + (p_local as usize)).map(|p| p.pos)
+            };
+            let my_pos = self.bipeds[bi].pos;
+
+            match atom.atom_type {
+                0 => {
+                    self.bipeds[bi].cmd_status = 3;
+                    self.bipeds[bi].vel[0] *= 0.5;
+                    self.bipeds[bi].vel[1] *= 0.5;
+                    if self.bipeds[bi].cmd_wait_ticks == 0 {
+                        let ticks = ((atom.param1.max(0.1)) * 30.0) as u16;
+                        self.bipeds[bi].cmd_wait_ticks = ticks.max(1);
+                    } else {
+                        self.bipeds[bi].cmd_wait_ticks -= 1;
+                        if self.bipeds[bi].cmd_wait_ticks == 0 {
+                            self.bipeds[bi].cmd_step += 1;
+                        }
+                    }
+                }
+                1 | 2 => {
+                    self.bipeds[bi].cmd_status = 3;
+                    if let Some(goal) = pt_at(atom.p1) {
+                        let dx = goal[0] - my_pos[0];
+                        let dy = goal[1] - my_pos[1];
+                        let d2 = dx * dx + dy * dy;
+                        let tol = self.bipeds[bi].cmd_radius.max(0.55);
+                        if d2 <= tol * tol {
+                            if atom.atom_type == 2 {
+                                if let Some(fp) = pt_at(atom.p2) {
+                                    self.bipeds[bi].yaw = lib_atan2(fp[1] - my_pos[1], fp[0] - my_pos[0]);
+                                }
+                            }
+                            self.bipeds[bi].vel[0] = 0.0;
+                            self.bipeds[bi].vel[1] = 0.0;
+                            self.bipeds[bi].cmd_step += 1;
+                        } else {
+                            let mut nav_node = self.ai[bi].nav_node;
+                            let wp = compute_nav_waypoint_with_doors(
+                                my_pos,
+                                goal,
+                                nav_nodes,
+                                &self.machines,
+                                &mut nav_node,
+                            );
+                            self.ai[bi].nav_node = nav_node;
+                            let wdx = wp[0] - my_pos[0];
+                            let wdy = wp[1] - my_pos[1];
+                            let wd = sqrtf_approx(wdx * wdx + wdy * wdy + 1e-6);
+                            let spd = 1.65f32;
+                            self.bipeds[bi].vel[0] = (wdx / wd) * spd;
+                            self.bipeds[bi].vel[1] = (wdy / wd) * spd;
+                            self.bipeds[bi].yaw = lib_atan2(wdy, wdx);
+                            self.bipeds[bi].anim_clip = 1;
+                            self.bipeds[bi].anim_phase += 0.25;
+                        }
+                    } else {
+                        self.bipeds[bi].cmd_step += 1;
+                    }
+                }
+                4 | 23 | 24 | 25 => {
+                    self.bipeds[bi].cmd_status = 3;
+                    self.bipeds[bi].vel[0] *= 0.4;
+                    self.bipeds[bi].vel[1] *= 0.4;
+                    let target = if atom.atom_type == 24 {
+                        Some(player_pos)
+                    } else {
+                        pt_at(atom.p1)
+                    };
+                    if let Some(tp) = target {
+                        self.bipeds[bi].yaw = lib_atan2(tp[1] - my_pos[1], tp[0] - my_pos[0]);
+                    }
+                    if self.bipeds[bi].cmd_wait_ticks == 0 {
+                        let ticks = ((atom.param1.max(0.15)) * 30.0) as u16;
+                        self.bipeds[bi].cmd_wait_ticks = ticks.min(90).max(2);
+                    } else {
+                        self.bipeds[bi].cmd_wait_ticks -= 1;
+                        if self.bipeds[bi].cmd_wait_ticks == 0 {
+                            self.bipeds[bi].cmd_step += 1;
+                        }
+                    }
+                }
+                6 => {
+                    self.bipeds[bi].crouching = atom.modifier != 0;
+                    self.bipeds[bi].cmd_step += 1;
+                }
+                19 => {
+                    self.bipeds[bi].cmd_status = 2;
+                    self.bipeds[bi].vel[0] *= 0.4;
+                    self.bipeds[bi].vel[1] *= 0.4;
+                    let dx = player_pos[0] - my_pos[0];
+                    let dy = player_pos[1] - my_pos[1];
+                    if dx * dx + dy * dy < 64.0 {
+                        self.bipeds[bi].yaw = lib_atan2(dy, dx);
+                    }
+                }
+                20 => {
+                    let target_step = (atom.modifier.max(0) as u16).min(cl.cmd_count.saturating_sub(1));
+                    self.bipeds[bi].cmd_step = target_step;
+                    self.bipeds[bi].cmd_status = 2;
+                }
+                21 => {
+                    self.bipeds[bi].invulnerable = false;
+                    self.bipeds[bi].shield = 0.0;
+                    self.bipeds[bi].health = 0.0;
+                    self.bipeds[bi].death_ticks = 1;
+                    self.bipeds[bi].cmd_status = 1;
+                }
+                22 | 27 => {
+                    if let Some(tp) = pt_at(atom.p1) {
+                        self.bipeds[bi].pos = tp;
+                        self.bipeds[bi].vel = [0.0; 3];
+                    }
+                    self.bipeds[bi].cmd_step += 1;
+                }
+                26 => {
+                    self.bipeds[bi].cmd_radius = atom.param1.clamp(0.35, 3.0);
+                    self.bipeds[bi].cmd_step += 1;
+                }
+                _ => {
+                    self.bipeds[bi].cmd_step += 1;
+                }
+            }
+        }
+    }
 }

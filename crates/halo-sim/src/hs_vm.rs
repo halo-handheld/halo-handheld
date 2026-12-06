@@ -209,6 +209,9 @@ pub struct HsObjOverride {
     pub attached_to: u16,
     pub attach_offset: [f32; 3],
     pub seated: bool,
+    pub cut_anim_idx: u16,
+    pub cut_anim_tick: u16,
+    pub cut_anim_total: u16,
 }
 
 impl HsObjOverride {
@@ -232,6 +235,9 @@ impl HsObjOverride {
         attached_to: u16::MAX,
         attach_offset: [0.0; 3],
         seated: false,
+        cut_anim_idx: u16::MAX,
+        cut_anim_tick: 0,
+        cut_anim_total: 0,
     };
 }
 
@@ -249,6 +255,8 @@ pub enum HsAiCmdKind {
     Alert,
     SetInvulnerable(bool),
     SetVitality { hp_frac: f32, sh_frac: f32 },
+    AssignCommandList(i16),
+    AdvanceCommandList,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +306,7 @@ pub struct HsStepActions {
     pub play_music_hash: Option<u32>,
     pub music_start: bool,
     pub music_stop: bool,
+    pub music_alternate: Option<bool>,
     pub give_pistol_unloaded: bool,
     pub grant_full_shields: bool,
 }
@@ -333,6 +342,7 @@ impl Default for HsStepActions {
             play_music_hash: None,
             music_start: false,
             music_stop: false,
+            music_alternate: None,
             give_pistol_unloaded: false,
             grant_full_shields: false,
         }
@@ -468,6 +478,8 @@ pub struct HsVm {
     pub action_test_bits: u16,
 
     // Pacing timers so dialogue/conversations/recordings advance smoothly without deadlocking
+    pub active_conv_idx: i16,
+    pub active_conv_line: u16,
     pub active_conv_ticks: u16,
     pub active_sound_ticks: u16,
     pub recording_ticks: u16,
@@ -543,6 +555,8 @@ impl HsVm {
         skip_resume_sp: 0,
         skip_reverted: false,
         action_test_bits: 0,
+        active_conv_idx: -1,
+        active_conv_line: 0,
         active_conv_ticks: 0,
         active_sound_ticks: 0,
         recording_ticks: 0,
@@ -923,7 +937,42 @@ impl HsVm {
             self.fade_alpha = (self.fade_alpha - 0.05).max(0.0);
         }
         if self.title_ticks > 0 { self.title_ticks -= 1; }
-        if self.active_conv_ticks > 0 { self.active_conv_ticks -= 1; }
+        if self.active_conv_ticks > 0 {
+            self.active_conv_ticks -= 1;
+            if self.active_conv_ticks == 0 && self.active_conv_idx >= 0 {
+                let convs = script_ai_convs(bytes, hdr);
+                let clines = script_ai_conv_lines(bytes, hdr);
+                if let Some(cv) = convs.get(self.active_conv_idx as usize) {
+                    let next_l = self.active_conv_line.saturating_add(1);
+                    if next_l < cv.line_count {
+                        self.active_conv_line = next_l;
+                        let li = (cv.line_start as usize) + (next_l as usize);
+                        if let Some(ln) = clines.get(li) {
+                            let mut dur = ln.delay_ticks.max(30);
+                            if ln.sound_hash != 0 {
+                                if acts.play_dialog_count < acts.play_dialog_hashes.len() {
+                                    acts.play_dialog_hashes[acts.play_dialog_count] = ln.sound_hash;
+                                    acts.play_dialog_count += 1;
+                                }
+                                for e in view.script_audio {
+                                    if e.name_hash == ln.sound_hash {
+                                        dur = e.duration_ticks.saturating_add(ln.delay_ticks).max(20);
+                                        break;
+                                    }
+                                }
+                            }
+                            self.active_conv_ticks = dur;
+                        } else {
+                            self.active_conv_idx = -1;
+                        }
+                    } else {
+                        self.active_conv_idx = -1;
+                    }
+                } else {
+                    self.active_conv_idx = -1;
+                }
+            }
+        }
         if self.active_sound_ticks > 0 { self.active_sound_ticks -= 1; }
         if self.recording_ticks > 0 { self.recording_ticks -= 1; }
 
@@ -943,6 +992,11 @@ impl HsVm {
                 continue;
             }
             o.anim_tick = o.anim_tick.wrapping_add(1);
+            if o.anim_mode == HS_ANIM_CUSTOM && o.cut_anim_idx != u16::MAX {
+                if o.cut_anim_tick < o.cut_anim_total {
+                    o.cut_anim_tick = o.cut_anim_tick.saturating_add(1);
+                }
+            }
             if o.anim_mode == HS_ANIM_RECORDING && (o.rec_anim_idx as usize) < rec_anims.len() {
                 let ra = &rec_anims[o.rec_anim_idx as usize];
                 let ks = ra.key_start as usize;
@@ -2236,20 +2290,122 @@ impl HsVm {
                 }
                 HsVal::VOID
             }
-            hs_op::AI_ATTACH_FREE | hs_op::AI_DETACH | hs_op::AI_COMMAND_LIST_ADVANCE => HsVal::VOID,
+            hs_op::AI_COMMAND_LIST => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let cl_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && cl_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: HsAiCmdKind::AssignCommandList(cl_idx as i16),
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_COMMAND_LIST_BY_UNIT => {
+                let target = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let cl_idx = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                if cl_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    if (target & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: -1, squad_idx: -1, biped_idx: (target & 0xFFFF) as i16,
+                            kind: HsAiCmdKind::AssignCommandList(cl_idx as i16),
+                        };
+                        acts.ai_cmd_count += 1;
+                    } else if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                        let (enc, sq) = unpack_ai_list(target);
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: enc, squad_idx: sq, biped_idx: -1,
+                            kind: HsAiCmdKind::AssignCommandList(cl_idx as i16),
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_COMMAND_LIST_ADVANCE => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: HsAiCmdKind::AdvanceCommandList,
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_ATTACH_FREE | hs_op::AI_DETACH => HsVal::VOID,
             hs_op::AI_CONVERSATION => {
-                self.active_conv_ticks = 45;
+                let cidx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let convs = script_ai_convs(bytes, hdr);
+                let clines = script_ai_conv_lines(bytes, hdr);
+                if cidx >= 0 && (cidx as usize) < convs.len() {
+                    let cv = &convs[cidx as usize];
+                    self.active_conv_idx = cidx as i16;
+                    self.active_conv_line = 0;
+                    let mut dur = 45u16;
+                    if cv.line_count > 0 {
+                        if let Some(ln) = clines.get(cv.line_start as usize) {
+                            if ln.sound_hash != 0 {
+                                if acts.play_dialog_count < acts.play_dialog_hashes.len() {
+                                    acts.play_dialog_hashes[acts.play_dialog_count] = ln.sound_hash;
+                                    acts.play_dialog_count += 1;
+                                }
+                                for e in view.script_audio {
+                                    if e.name_hash == ln.sound_hash {
+                                        dur = e.duration_ticks.saturating_add(ln.delay_ticks).max(20);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.active_conv_ticks = dur;
+                } else {
+                    self.active_conv_idx = -1;
+                    self.active_conv_ticks = 45;
+                }
                 HsVal::bool(true)
             }
             hs_op::AI_CONVERSATION_STATUS => {
-                // 4 = finished in Halo CE
-                HsVal::int(if self.active_conv_ticks == 0 { 4 } else { 2 })
+                // 4 = finished in Halo CE, 2 = active/speaking
+                HsVal::int(if self.active_conv_ticks == 0 && self.active_conv_idx < 0 { 4 } else { 2 })
             }
             hs_op::AI_CONVERSATION_STOP => {
+                self.active_conv_idx = -1;
+                self.active_conv_line = 0;
                 self.active_conv_ticks = 0;
                 HsVal::VOID
             }
-            hs_op::AI_COMMAND_LIST_STATUS => HsVal::int(2),
+            hs_op::AI_COMMAND_LIST_STATUS => {
+                // OpenCE `hs.c:9087`: 0=none, 1=finished, 2=waiting for stimulus, 3=running
+                let target = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let mut found = false;
+                let mut best: u8 = 0;
+                if (target & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                    let bi = (target & 0xFFFF) as usize;
+                    if let Some(b) = view.bipeds.get(bi) {
+                        if b.active && b.health > 0.0 {
+                            found = true;
+                            best = b.cmd_status;
+                        }
+                    }
+                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                    let (enc, sq) = unpack_ai_list(target);
+                    for b in view.bipeds {
+                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                            found = true;
+                            if b.cmd_status > best {
+                                best = b.cmd_status;
+                            }
+                        }
+                    }
+                }
+                // If no live bipeds exist (e.g. actor despawned or headless script test), return 2 so scripts never deadlock
+                HsVal::int(if found && best > 0 { best as i32 } else { 2 })
+            }
             hs_op::VEHICLE_TEST_SEAT_LIST => HsVal::bool(view.player_in_vehicle),
 
             // --- Camera, Cutscenes, Fade & Chapter Titles (ref §1.4 & §6.5) ---
@@ -2416,7 +2572,39 @@ impl HsVm {
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if nidx < 512 {
-                        self.set_obj_anim(nidx, HS_ANIM_CUSTOM);
+                        let mut found_clip: Option<(u16, u16)> = None;
+                        if let (Some(n1), Some(n2)) = (nodes.get(a1 as usize), nodes.get(a2 as usize)) {
+                            let antr_s = hs_str(bytes, hdr, n1.str_off);
+                            let anim_s = hs_str(bytes, hdr, n2.str_off);
+                            if !antr_s.is_empty() && !anim_s.is_empty() {
+                                let kh = cut_anim_key_hash(
+                                    pack_format::prop_pack::fnv1a_lower(antr_s.as_bytes()),
+                                    pack_format::prop_pack::fnv1a_lower(anim_s.as_bytes()),
+                                );
+                                let clips = script_cut_anims(bytes, hdr);
+                                for (ci, cc) in clips.iter().enumerate() {
+                                    if cc.key_hash == kh {
+                                        found_clip = Some((ci as u16, cc.orig_ticks));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        self.mark_object_created(nidx);
+                        if let Some(i) = self.find_or_alloc_override(nidx) {
+                            let o = &mut self.obj_overrides[i];
+                            o.anim_mode = HS_ANIM_CUSTOM;
+                            o.anim_tick = 0;
+                            if let Some((ci, tot)) = found_clip {
+                                o.cut_anim_idx = ci;
+                                o.cut_anim_tick = 0;
+                                o.cut_anim_total = tot;
+                            } else {
+                                o.cut_anim_idx = u16::MAX;
+                                o.cut_anim_tick = 0;
+                                o.cut_anim_total = 0;
+                            }
+                        }
                     }
                 }
                 HsVal::VOID
@@ -2448,7 +2636,17 @@ impl HsVm {
                 }
                 HsVal::int(self.recording_ticks as i32)
             }
-            hs_op::UNIT_GET_CUSTOM_ANIMATION_TIME => HsVal::int(0),
+            hs_op::UNIT_GET_CUSTOM_ANIMATION_TIME => {
+                if let Some(tn) = nodes.get(a0 as usize) {
+                    let nidx = (tn.data & 0xFFFF) as u16;
+                    if let Some(ov) = self.get_obj_override(nidx) {
+                        if ov.anim_mode == HS_ANIM_CUSTOM && ov.cut_anim_idx != u16::MAX {
+                            return HsVal::int(ov.cut_anim_total.saturating_sub(ov.cut_anim_tick) as i32);
+                        }
+                    }
+                }
+                HsVal::int(0)
+            }
 
             // --- BSP, Game State & Checkpoints ---
             hs_op::SWITCH_BSP => {
@@ -2577,6 +2775,11 @@ impl HsVm {
                     }
                 }
                 acts.music_start = true;
+                HsVal::VOID
+            }
+            hs_op::SOUND_LOOPING_SET_ALTERNATE => {
+                let alt = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                acts.music_alternate = Some(alt);
                 HsVal::VOID
             }
             hs_op::SOUND_LOOPING_STOP => {

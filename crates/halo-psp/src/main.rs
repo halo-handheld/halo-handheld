@@ -1148,6 +1148,10 @@ unsafe fn psp_main_inner() {
         let ai_stats = if cutscene_freezes_game {
             halo_sim::ai::AiStepStats::default()
         } else {
+            let sc_bytes = script_loader::loaded_script_bytes();
+            if !sc_bytes.is_empty() {
+                world.step_command_lists(sc_bytes, nav_nodes);
+            }
             let ai_view = AiViewParams::from_player(world);
             world.step_ai(col_world, nav_nodes, firing_positions, ai_view, true)
         };
@@ -1915,6 +1919,7 @@ unsafe fn psp_main_inner() {
                 let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
+                    script_loader::loaded_script_bytes(),
                     &frustum.planes,
                     cam_pos,
                     active_mission_id != 0,

@@ -3,7 +3,7 @@
 //! Canonicalizes every built-in function call by name to `pack_format::script_pack::hs_op::*`
 //! at cook time so the PSP `#![no_std]` VM executes with O(1) opcode dispatch and zero string compares!
 
-use halo_tags::{ai::fnv1a_32, script::extract_full_script_pack, HaloMap};
+use halo_tags::{ai::fnv1a_32, anim::extract_cutscene_antr_clip, script::extract_full_script_pack, HaloMap};
 use pack_format::script_pack::*;
 use std::collections::HashMap;
 use std::fs;
@@ -263,6 +263,143 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
     buf.extend_from_slice(&ext.obj_name_types);
     pad4(&mut buf);
 
+    // Tier 1: Command lists (`scnr.command_lists`: 124 lists in a10)
+    let mut all_cmd_atoms: Vec<PackCmdAtom> = Vec::new();
+    let mut all_cmd_points: Vec<PackCmdPoint> = Vec::new();
+    let cmd_lists_off = buf.len() as u32;
+    for cl in &ext.cmd_lists {
+        let cmd_start = all_cmd_atoms.len().min(u16::MAX as usize) as u16;
+        for a in &cl.atoms {
+            all_cmd_atoms.push(PackCmdAtom {
+                atom_type: a.atom_type,
+                modifier: a.modifier,
+                param1: a.param1,
+                p1: a.p1,
+                p2: a.p2,
+                _pad: 0,
+            });
+        }
+        let pt_start = all_cmd_points.len().min(u16::MAX as usize) as u16;
+        for pt in &cl.points {
+            all_cmd_points.push(PackCmdPoint { pos: *pt });
+        }
+        let pcl = PackCmdList {
+            cmd_start,
+            cmd_count: cl.atoms.len().min(u16::MAX as usize) as u16,
+            pt_start,
+            pt_count: cl.points.len().min(u16::MAX as usize) as u16,
+            flags: cl.flags,
+        };
+        push_struct(&mut buf, &pcl);
+    }
+    pad4(&mut buf);
+
+    let cmd_atoms_off = buf.len() as u32;
+    for a in &all_cmd_atoms {
+        push_struct(&mut buf, a);
+    }
+    pad4(&mut buf);
+
+    let cmd_points_off = buf.len() as u32;
+    for pt in &all_cmd_points {
+        push_struct(&mut buf, pt);
+    }
+    pad4(&mut buf);
+
+    // Tier 1: AI Conversations (`scnr.ai_conversations`: 20 convs / 23 lines in a10)
+    let mut all_conv_lines: Vec<PackAiConvLine> = Vec::new();
+    let ai_convs_off = buf.len() as u32;
+    for cv in &ext.ai_convs {
+        let line_start = all_conv_lines.len().min(u16::MAX as usize) as u16;
+        for ln in &cv.lines {
+            let sh = if ln.sound_path.is_empty() {
+                0
+            } else {
+                pack_format::prop_pack::fnv1a_lower(ln.sound_path.as_bytes())
+            };
+            all_conv_lines.push(PackAiConvLine {
+                sound_hash: sh,
+                delay_ticks: ln.delay_ticks,
+                flags: ln.flags,
+            });
+        }
+        let pcv = PackAiConv {
+            line_start,
+            line_count: cv.lines.len().min(u16::MAX as usize) as u16,
+            flags: cv.flags,
+        };
+        push_struct(&mut buf, &pcv);
+    }
+    pad4(&mut buf);
+
+    let ai_conv_lines_off = buf.len() as u32;
+    for ln in &all_conv_lines {
+        push_struct(&mut buf, ln);
+    }
+    pad4(&mut buf);
+
+    // Tier 1: Real Bungie `antr` cutscene skeletal animations referenced by `(custom_animation unit antr anim interp)`
+    let mut cut_clips: Vec<PackCutAnimClip> = Vec::new();
+    let mut cut_frames: Vec<PackCutAnimFrame> = Vec::new();
+    let mut seen_cut: HashMap<u32, usize> = HashMap::new();
+    for pn in &packed_nodes {
+        if (pn.flags & HS_FLAG_VALID) == 0 || (pn.flags & HS_FLAG_PRIMITIVE) != 0 {
+            continue;
+        }
+        if pn.opcode != hs_op::CUSTOM_ANIMATION {
+            continue;
+        }
+        let head = (pn.data & 0xFFFF) as usize;
+        let Some(hn) = packed_nodes.get(head) else { continue };
+        let a0 = hn.next_node as usize;
+        let Some(n0) = packed_nodes.get(a0) else { continue };
+        let a1 = n0.next_node as usize;
+        let Some(n1) = packed_nodes.get(a1) else { continue };
+        let a2 = n1.next_node as usize;
+        let Some(n2) = packed_nodes.get(a2) else { continue };
+        let antr_path = cstr_at(&ext.string_data, n1.str_off);
+        let anim_name = cstr_at(&ext.string_data, n2.str_off);
+        if antr_path.is_empty() || anim_name.is_empty() {
+            continue;
+        }
+        let kh = cut_anim_key_hash(
+            pack_format::prop_pack::fnv1a_lower(antr_path.as_bytes()),
+            pack_format::prop_pack::fnv1a_lower(anim_name.as_bytes()),
+        );
+        if seen_cut.contains_key(&kh) {
+            continue;
+        }
+        if let Some(ca) = extract_cutscene_antr_clip(map, antr_path, anim_name) {
+            let fstart = cut_frames.len() as u32;
+            for (fi, limb_e) in ca.frames.iter().enumerate() {
+                cut_frames.push(PackCutAnimFrame {
+                    limb_euler: *limb_e,
+                    root_delta: ca.root_deltas[fi],
+                });
+            }
+            seen_cut.insert(kh, cut_clips.len());
+            cut_clips.push(PackCutAnimClip {
+                key_hash: kh,
+                frame_start: fstart,
+                frame_count: ca.frames.len().min(u16::MAX as usize) as u16,
+                orig_ticks: ca.orig_ticks,
+                flags: 0,
+            });
+        }
+    }
+
+    let cut_anims_off = buf.len() as u32;
+    for cc in &cut_clips {
+        push_struct(&mut buf, cc);
+    }
+    pad4(&mut buf);
+
+    let cut_frames_off = buf.len() as u32;
+    for cf in &cut_frames {
+        push_struct(&mut buf, cf);
+    }
+    pad4(&mut buf);
+
     let hdr = ScriptPackHeader {
         magic: SCRIPT_PACK_MAGIC,
         version: SCRIPT_PACK_VERSION,
@@ -292,6 +429,20 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
         dev_groups_off,
         obj_type_count: ext.obj_name_types.len() as u32,
         obj_types_off,
+        cmd_list_count: ext.cmd_lists.len() as u32,
+        cmd_lists_off,
+        cmd_atom_count: all_cmd_atoms.len() as u32,
+        cmd_atoms_off,
+        cmd_point_count: all_cmd_points.len() as u32,
+        cmd_points_off,
+        ai_conv_count: ext.ai_convs.len() as u32,
+        ai_convs_off,
+        ai_conv_line_count: all_conv_lines.len() as u32,
+        ai_conv_lines_off,
+        cut_anim_count: cut_clips.len() as u32,
+        cut_anims_off,
+        cut_frame_count: cut_frames.len() as u32,
+        cut_frames_off,
     };
     let hb = unsafe { core::slice::from_raw_parts(&hdr as *const _ as *const u8, hdr_size) };
     buf[..hdr_size].copy_from_slice(hb);
@@ -315,6 +466,18 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
         ext.hud_messages.len(),
         known_calls,
         unknown_calls,
+    );
+    println!(
+        "  Tier 1 extras: {} rec_anims ({} keys), {} cmd_lists ({} atoms, {} pts), {} ai_convs ({} lines), {} cutscene antr clips ({} frames)",
+        ext.recorded_anims.len(),
+        all_rec_keys.len(),
+        ext.cmd_lists.len(),
+        all_cmd_atoms.len(),
+        all_cmd_points.len(),
+        ext.ai_convs.len(),
+        all_conv_lines.len(),
+        cut_clips.len(),
+        cut_frames.len(),
     );
     Ok(buf.len())
 }

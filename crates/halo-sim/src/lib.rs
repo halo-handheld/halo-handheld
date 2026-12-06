@@ -171,6 +171,12 @@ pub struct Biped {
     pub retreating: bool,
     pub playfight: bool,
     pub follow_player: bool,
+    pub cmd_list_idx: i16,
+    pub cmd_step: u16,
+    pub cmd_wait_ticks: u16,
+    /// OpenCE `ai_command_list_status`: `0=none, 1=finished, 2=waiting_for_stimulus, 3=running`
+    pub cmd_status: u8,
+    pub cmd_radius: f32,
 }
 
 impl Biped {
@@ -221,6 +227,11 @@ impl Biped {
         retreating: false,
         playfight: false,
         follow_player: false,
+        cmd_list_idx: -1,
+        cmd_step: 0,
+        cmd_wait_ticks: 0,
+        cmd_status: 0,
+        cmd_radius: 0.65,
     };
 
     pub fn wake(&mut self) {
@@ -2096,6 +2107,21 @@ impl World {
                         near = true;
                     }
                 }
+                if !near {
+                    let ai_r2 = (trig_r * 0.9) * (trig_r * 0.9);
+                    for bi in 0..MAX_BIPEDS {
+                        if bi == self.player_index { continue; }
+                        let b = &self.bipeds[bi];
+                        if !b.active || b.health <= 0.0 { continue; }
+                        let dx = b.pos[0] - m.pos[0];
+                        let dy = b.pos[1] - m.pos[1];
+                        let dz = b.pos[2] - m.pos[2];
+                        if dx * dx + dy * dy <= ai_r2 && dz.abs() < 2.2 {
+                            near = true;
+                            break;
+                        }
+                    }
+                }
                 if near {
                     m.target_pos = 1.0;
                     m.hold_timer = m.open_hold_ticks;
@@ -2511,6 +2537,21 @@ impl World {
                         let b = &mut self.bipeds[bi];
                         b.health = (b.max_health * hp_frac).clamp(0.0, b.max_health);
                         b.shield = (b.max_shield * sh_frac).clamp(0.0, b.max_shield * 2.0);
+                    }
+                    hs_vm::HsAiCmdKind::AssignCommandList(cl_idx) => {
+                        let b = &mut self.bipeds[bi];
+                        b.cmd_list_idx = cl_idx;
+                        b.cmd_step = 0;
+                        b.cmd_wait_ticks = 0;
+                        b.cmd_status = 3; // running
+                        b.cmd_radius = 0.65;
+                    }
+                    hs_vm::HsAiCmdKind::AdvanceCommandList => {
+                        let b = &mut self.bipeds[bi];
+                        if b.cmd_status == 2 {
+                            b.cmd_step = b.cmd_step.saturating_add(1);
+                            b.cmd_status = 3;
+                        }
                     }
                 }
             }
@@ -3119,6 +3160,10 @@ mod phase10d_props_tests {
         assert_eq!(shdr.dev_group_count, 9, "a10 must cook all 9 retail device_groups");
         let sky_cnt = prop_pls.iter().filter(|p| p.kind == pack_format::prop_pack::PROP_KIND_SKY).count();
         assert!(sky_cnt >= 2, "a10 props.hpak must cook both retail space sky models");
+        // Tier 1 assertions: all 124 command_lists, 20 ai_conversations, and >= 60 compressed Bungie cutscene antr clips!
+        assert_eq!(shdr.cmd_list_count, 124, "a10 must cook all 124 retail command_lists");
+        assert_eq!(shdr.ai_conv_count, 20, "a10 must cook all 20 retail ai_conversations");
+        assert!(shdr.cut_anim_count >= 60, "a10 must decode >= 60 real Bungie cutscene antr clips (got {})", shdr.cut_anim_count);
     }
 
     #[test]

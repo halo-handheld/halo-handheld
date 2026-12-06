@@ -600,6 +600,18 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
             wanted.push((snd_path.to_string(), is_loop));
         }
     }
+    // Tier 1: Also cook every retail voice line referenced by `scnr.ai_conversations`!
+    for cv in &sp.ai_convs {
+        for ln in &cv.lines {
+            if !ln.sound_path.is_empty() && wanted.len() < 256 {
+                let h = fnv1a_lower(ln.sound_path.as_bytes());
+                if !seen.contains_key(&h) {
+                    seen.insert(h, wanted.len());
+                    wanted.push((ln.sound_path.clone(), false));
+                }
+            }
+        }
+    }
 
     // Helper: resolve an `lsnd` tag path to its underlying `snd!` tag path (track[0] + 0x4C/0x5C/0x6C)
     let resolve_lsnd_snd = |lsnd_path: &str| -> Option<String> {

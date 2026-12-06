@@ -7,7 +7,7 @@ use halo_prof::Arena;
 use halo_sim::World;
 use psp::sys::{self, IoOpenFlags, IoWhence};
 
-const SCRIPT_PACK_CAP: usize = 512 * 1024;
+const SCRIPT_PACK_CAP: usize = 768 * 1024;
 
 struct ScriptPackSlot {
     buf_ptr: *mut u8,

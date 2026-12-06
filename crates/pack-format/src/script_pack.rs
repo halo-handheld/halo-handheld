@@ -14,7 +14,7 @@
 use core::mem::size_of;
 
 pub const SCRIPT_PACK_MAGIC: [u8; 4] = *b"HSCR";
-pub const SCRIPT_PACK_VERSION: u32 = 2;
+pub const SCRIPT_PACK_VERSION: u32 = 3;
 
 pub const HS_NODE_NONE: u16 = 0xFFFF;
 
@@ -646,7 +646,86 @@ pub struct PackDeviceGroup {
     pub initial_value: f32,
 }
 
-/// Header at offset 0 of `packs/<map>/scripts.hpak` (112 bytes, 4-byte aligned).
+/// Scenario AI command list (`scnr.command_lists`, 12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackCmdList {
+    pub cmd_start: u16,
+    pub cmd_count: u16,
+    pub pt_start: u16,
+    pub pt_count: u16,
+    pub flags: u32,
+}
+
+/// One atom in an AI command list (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackCmdAtom {
+    pub atom_type: i16,
+    pub modifier: i16,
+    pub param1: f32,
+    pub p1: i16,
+    pub p2: i16,
+    pub _pad: u32,
+}
+
+/// One 3D waypoint in an AI command list (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackCmdPoint {
+    pub pos: [f32; 3],
+}
+
+/// Scenario AI conversation (`scnr.ai_conversations`, 8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackAiConv {
+    pub line_start: u16,
+    pub line_count: u16,
+    pub flags: u32,
+}
+
+/// One voice line inside an AI conversation (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackAiConvLine {
+    pub sound_hash: u32,
+    pub delay_ticks: u16,
+    pub flags: u16,
+}
+
+/// Real Bungie `antr` cutscene skeletal animation clip header (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackCutAnimClip {
+    /// Combined hash of `(antr_tag_path, anim_name)` for O(1) lookup by `custom_animation`.
+    pub key_hash: u32,
+    pub frame_start: u32,
+    /// Number of 10 Hz sampled keyframes (`PackCutAnimFrame`).
+    pub frame_count: u16,
+    /// Original 30 Hz duration in ticks (for `unit_get_custom_animation_time`).
+    pub orig_ticks: u16,
+    pub flags: u32,
+}
+
+/// One 10 Hz sampled Bungie skeletal pose for the 7 biped limb groups (24 bytes).
+/// Limb order: `[0=pelvis(10), 1=torso(11), 2=head(12), 3=L-arm(13), 4=R-arm(14), 5=L-leg(15), 6=R-leg(16)]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackCutAnimFrame {
+    /// Quantized Euler `[rx, ry, rz]` per limb (`radians = v * PI / 127.0`).
+    pub limb_euler: [[i8; 3]; 7],
+    /// Root pelvis translation delta (`wu = v * 0.01`, range `[-1.27, 1.27]` wu).
+    pub root_delta: [i8; 3],
+}
+
+/// Combine `(antr_path, anim_name)` hashes deterministically for `PackCutAnimClip::key_hash`.
+#[inline]
+pub fn cut_anim_key_hash(antr_hash: u32, anim_hash: u32) -> u32 {
+    antr_hash ^ anim_hash.rotate_left(7) ^ 0x9E37_79B9
+}
+
+/// Header at offset 0 of `packs/<map>/scripts.hpak` (168 bytes, 4-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScriptPackHeader {
@@ -678,6 +757,20 @@ pub struct ScriptPackHeader {
     pub dev_groups_off: u32,
     pub obj_type_count: u32,
     pub obj_types_off: u32,
+    pub cmd_list_count: u32,
+    pub cmd_lists_off: u32,
+    pub cmd_atom_count: u32,
+    pub cmd_atoms_off: u32,
+    pub cmd_point_count: u32,
+    pub cmd_points_off: u32,
+    pub ai_conv_count: u32,
+    pub ai_convs_off: u32,
+    pub ai_conv_line_count: u32,
+    pub ai_conv_lines_off: u32,
+    pub cut_anim_count: u32,
+    pub cut_anims_off: u32,
+    pub cut_frame_count: u32,
+    pub cut_frames_off: u32,
 }
 
 pub fn parse_script_header(bytes: &[u8]) -> Option<&ScriptPackHeader> {
@@ -769,6 +862,34 @@ pub fn script_obj_types<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [u8]
     bytes.get(s..e).unwrap_or(&[])
 }
 
+pub fn script_cmd_lists<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackCmdList] {
+    unsafe { slice_at(bytes, hdr.cmd_lists_off, hdr.cmd_list_count as usize) }
+}
+
+pub fn script_cmd_atoms<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackCmdAtom] {
+    unsafe { slice_at(bytes, hdr.cmd_atoms_off, hdr.cmd_atom_count as usize) }
+}
+
+pub fn script_cmd_points<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackCmdPoint] {
+    unsafe { slice_at(bytes, hdr.cmd_points_off, hdr.cmd_point_count as usize) }
+}
+
+pub fn script_ai_convs<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackAiConv] {
+    unsafe { slice_at(bytes, hdr.ai_convs_off, hdr.ai_conv_count as usize) }
+}
+
+pub fn script_ai_conv_lines<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackAiConvLine] {
+    unsafe { slice_at(bytes, hdr.ai_conv_lines_off, hdr.ai_conv_line_count as usize) }
+}
+
+pub fn script_cut_anims<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackCutAnimClip] {
+    unsafe { slice_at(bytes, hdr.cut_anims_off, hdr.cut_anim_count as usize) }
+}
+
+pub fn script_cut_frames<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackCutAnimFrame] {
+    unsafe { slice_at(bytes, hdr.cut_frames_off, hdr.cut_frame_count as usize) }
+}
+
 pub fn script_cstr<'a>(strings: &'a [u8], off: u32) -> &'a str {
     let s = off as usize;
     if s >= strings.len() {
@@ -793,7 +914,7 @@ mod tests {
         assert_eq!(size_of::<PackCutsceneFlag>(), 24);
         assert_eq!(size_of::<PackCutsceneTitle>(), 44);
         assert_eq!(size_of::<PackHudMessage>(), 68);
-        assert_eq!(size_of::<ScriptPackHeader>(), 112);
+        assert_eq!(size_of::<ScriptPackHeader>(), 168);
         assert_eq!(hs_op::from_name("sleep_until"), hs_op::SLEEP_UNTIL);
         assert_eq!(hs_op::from_name("camera_set"), hs_op::CAMERA_SET);
         assert_eq!(hs_op::from_name("volume_test_objects"), hs_op::VOLUME_TEST_OBJECTS);

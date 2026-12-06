@@ -391,7 +391,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let step = 1usize;
 
         let is_sky_model = key.starts_with("sky\\") || key.contains("\\sky\\") || key.contains("sky_x10") || key.contains("skydusk");
-        let tex_dim: u32 = if is_sky_model { 128 } else { 64 };
+        let is_hero_char = key.contains("characters\\") || key.contains("cortana") || key.contains("captain");
+        let tex_dim: u32 = if is_sky_model || is_hero_char { 128 } else { 64 };
         // Cook shader textures for this model
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         for sh in &mode.shaders {

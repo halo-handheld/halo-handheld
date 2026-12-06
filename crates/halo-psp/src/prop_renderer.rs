@@ -21,7 +21,7 @@ use psp::sys::{
     TextureFilter, TexturePixelFormat, VertexType,
 };
 
-const PROP_PACK_CAP: usize = 3072 * 1024;
+const PROP_PACK_CAP: usize = 4096 * 1024;
 const MAX_VISIBLE_PROPS: usize = 64;
 
 struct PropPackSlot {
@@ -170,12 +170,15 @@ struct DrawInst {
     anim_tick: u16,
     name_idx: i16,
     seated: bool,
+    cut_anim_idx: u16,
+    cut_anim_tick: u16,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
 /// Automatically enforces `tri_budget` so total frame triangles stay `<= 15,000` at 30 fps!
 pub unsafe fn draw_world_props(
     world: &World,
+    script_bytes: &[u8],
     frustum_planes: &[[f32; 4]; 6],
     cam_pos: [f32; 3],
     is_outdoor: bool,
@@ -214,6 +217,8 @@ pub unsafe fn draw_world_props(
         anim_tick: 0,
         name_idx: -1,
         seated: false,
+        cut_anim_idx: u16::MAX,
+        cut_anim_tick: 0,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -378,6 +383,8 @@ pub unsafe fn draw_world_props(
             anim_tick,
             name_idx: pl.name_index,
             seated,
+            cut_anim_idx: ov.map_or(u16::MAX, |o| o.cut_anim_idx),
+            cut_anim_tick: ov.map_or(0, |o| o.cut_anim_tick),
         });
     }
 
@@ -411,6 +418,8 @@ pub unsafe fn draw_world_props(
             anim_tick: 0,
             name_idx: m.name_index,
             seated: false,
+            cut_anim_idx: u16::MAX,
+            cut_anim_tick: 0,
         });
     }
 
@@ -443,6 +452,8 @@ pub unsafe fn draw_world_props(
             anim_tick: 0,
             name_idx: -1,
             seated: false,
+            cut_anim_idx: u16::MAX,
+            cut_anim_tick: 0,
         });
     }
 
@@ -600,12 +611,69 @@ pub unsafe fn draw_world_props(
                 sys::sceGumRotateX(inst.rot[2]);
             }
             if (model.flags & PROP_MODEL_BIPED) != 0 && part.leaf_side >= 10 {
+                let h = (model.scale[2] * 2.0).max(0.5);
+                let z_min = model.center[2] - model.scale[2];
+                // Tier 1: Real cooked Bungie `antr` cutscene skeletal animation (`PackCutAnimClip`)!
+                let mut used_real_antr = false;
+                if inst.cut_anim_idx != u16::MAX && !script_bytes.is_empty() {
+                    if let Some(shdr) = pack_format::script_pack::parse_script_header(script_bytes) {
+                        let clips = pack_format::script_pack::script_cut_anims(script_bytes, shdr);
+                        let frames = pack_format::script_pack::script_cut_frames(script_bytes, shdr);
+                        if let Some(clip) = clips.get(inst.cut_anim_idx as usize) {
+                            let fc = clip.frame_count as usize;
+                            let fs = clip.frame_start as usize;
+                            if fc > 0 && fs + fc <= frames.len() {
+                                let kf_f = if clip.orig_ticks > 1 && fc > 1 {
+                                    (inst.cut_anim_tick.min(clip.orig_ticks) as f32 / clip.orig_ticks as f32) * (fc - 1) as f32
+                                } else {
+                                    0.0
+                                };
+                                let f0 = (kf_f as usize).min(fc - 1);
+                                let f1 = (f0 + 1).min(fc - 1);
+                                let frac = (kf_f - f0 as f32).clamp(0.0, 1.0);
+                                let fr0 = &frames[fs + f0];
+                                let fr1 = &frames[fs + f1];
+                                // Apply root pelvis translation delta
+                                let rdx = ((fr0.root_delta[0] as f32) + ((fr1.root_delta[0] - fr0.root_delta[0]) as f32) * frac) * 0.01;
+                                let rdy = ((fr0.root_delta[1] as f32) + ((fr1.root_delta[1] - fr0.root_delta[1]) as f32) * frac) * 0.01;
+                                let rdz = ((fr0.root_delta[2] as f32) + ((fr1.root_delta[2] - fr0.root_delta[2]) as f32) * frac) * 0.01;
+                                if rdx.abs() > 1e-4 || rdy.abs() > 1e-4 || rdz.abs() > 1e-4 {
+                                    let rv = ScePspFVector3 { x: rdx, y: rdy, z: rdz };
+                                    sys::sceGumTranslate(&rv);
+                                }
+                                let limb_i = ((part.leaf_side - 10) as usize).min(6);
+                                let to_rad = core::f32::consts::PI * (1.0 / 127.0);
+                                let rx = ((fr0.limb_euler[limb_i][0] as f32) + ((fr1.limb_euler[limb_i][0] - fr0.limb_euler[limb_i][0]) as f32) * frac) * to_rad;
+                                let ry = ((fr0.limb_euler[limb_i][1] as f32) + ((fr1.limb_euler[limb_i][1] - fr0.limb_euler[limb_i][1]) as f32) * frac) * to_rad;
+                                let rz = ((fr0.limb_euler[limb_i][2] as f32) + ((fr1.limb_euler[limb_i][2] - fr0.limb_euler[limb_i][2]) as f32) * frac) * to_rad;
+                                let pivot = match part.leaf_side {
+                                    12 => [model.center[0], model.center[1], z_min + h * 0.84],
+                                    11 => [model.center[0], model.center[1], z_min + h * 0.54],
+                                    13 => [model.center[0], model.center[1] + model.scale[1] * 0.45, z_min + h * 0.78],
+                                    14 => [model.center[0], model.center[1] - model.scale[1] * 0.45, z_min + h * 0.78],
+                                    15 => [model.center[0], model.center[1] + model.scale[1] * 0.22, z_min + h * 0.48],
+                                    16 => [model.center[0], model.center[1] - model.scale[1] * 0.22, z_min + h * 0.48],
+                                    _ => [model.center[0], model.center[1], z_min + h * 0.50],
+                                };
+                                if rx.abs() > 1e-4 || ry.abs() > 1e-4 || rz.abs() > 1e-4 {
+                                    let pv = ScePspFVector3 { x: pivot[0], y: pivot[1], z: pivot[2] };
+                                    let npv = ScePspFVector3 { x: -pivot[0], y: -pivot[1], z: -pivot[2] };
+                                    sys::sceGumTranslate(&pv);
+                                    if rz != 0.0 { sys::sceGumRotateZ(rz); }
+                                    if ry != 0.0 { sys::sceGumRotateY(ry); }
+                                    if rx != 0.0 { sys::sceGumRotateX(rx); }
+                                    sys::sceGumTranslate(&npv);
+                                }
+                                used_real_antr = true;
+                            }
+                        }
+                    }
+                }
+                if !used_real_antr {
                 let phase = ((world.hs_vm.ticks_executed.wrapping_add(inst.anim_tick as u32) as f32)
                     + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
                 let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
                 let is_walking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING;
-                let h = (model.scale[2] * 2.0).max(0.5);
-                let z_min = model.center[2] - model.scale[2];
                 let (pivot, rx, ry, rz) = match part.leaf_side {
                     12 => {
                         let (s1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 4.2 } else { 1.1 });
@@ -654,6 +722,7 @@ pub unsafe fn draw_world_props(
                     if ry != 0.0 { sys::sceGumRotateY(ry); }
                     if rx != 0.0 { sys::sceGumRotateX(rx); }
                     sys::sceGumTranslate(&npv);
+                }
                 }
             } else if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
                 let d = (part.leaf_side as f32) * model.door_slide_dist * inst.open_pos;
