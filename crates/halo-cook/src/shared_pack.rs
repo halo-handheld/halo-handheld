@@ -3,7 +3,7 @@
 //! - Characters (Elite, Grunt, Marine): lowest LOD, 64 px swizzled 4-bit CLUT4 textures,
 //!   split into parts using at most 8 bones per draw (PSP GE hardware skinning limit).
 use crate::map_shader_preset;
-use crate::texture::{cook_texture_clut4, cook_texture_clut8};
+use crate::texture::cook_texture_clut8;
 use halo_tags::{
     ai::{fnv1a_32, ScenarioEncounters},
     anim::extract_character_anims,
@@ -114,7 +114,8 @@ pub fn cook_shared_pack(
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
     for &(id, path, is_fp_weapon) in specs {
-        if let Some(m) = map.extract_model(path) {
+        let lod = if is_fp_weapon { 4 } else { 2 };
+        if let Some(m) = map.extract_model_with_lod(path, 0, lod) {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
             }
@@ -143,15 +144,15 @@ pub fn cook_shared_pack(
                             pixel_bytes: ct.swizzled_pixels,
                         });
                     } else {
-                        // PLAN.md & Step 3.1: Characters & projectiles = 64 px, 4-bit palette!
-                        let ct4 = cook_texture_clut4(&bm.rgba, bm.width, bm.height, 64, 64);
+                        // Option A PSP-3000 High Parity: 128 px, 256-color CLUT8 for sharp characters & vehicles!
+                        let (ct, _) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, 128, 128);
                         textures.push(CookedSharedTex {
-                            width: ct4.width,
-                            height: ct4.height,
-                            bpp: 4,
+                            width: ct.width,
+                            height: ct.height,
+                            bpp: 8,
                             preset,
-                            palette_bytes: bytemuck::cast_slice(&ct4.palette_abgr).to_vec(),
-                            pixel_bytes: ct4.swizzled_pixels,
+                            palette_bytes: bytemuck::cast_slice(&ct.palette_abgr).to_vec(),
+                            pixel_bytes: ct.swizzled_pixels,
                         });
                     }
                     s_to_t[si] = tex_idx;

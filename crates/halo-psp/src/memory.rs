@@ -5,8 +5,8 @@ use halo_prof::Arena;
 use psp::sys::{self, SceSysMemBlockTypes, SceSysMemPartitionId, SceUid};
 
 pub const MB: usize = 1024 * 1024;
-pub const MISSION_ARENA_BYTES: usize = 19 * MB;
-pub const SECTION_SLOT_BYTES: usize = 9 * MB;
+pub const MISSION_ARENA_BYTES: usize = 28 * MB;
+pub const SECTION_SLOT_BYTES: usize = 8 * MB;
 pub const DISPLAY_BLOCK_BYTES: usize = 3 * MB;
 
 #[allow(dead_code)]
@@ -14,6 +14,16 @@ pub struct MemBlock {
     pub uid: SceUid,
     pub ptr: *mut u8,
     pub len: usize,
+}
+
+impl Drop for MemBlock {
+    fn drop(&mut self) {
+        if self.uid.0 >= 0 {
+            unsafe {
+                let _ = sys::sceKernelFreePartitionMemory(self.uid);
+            }
+        }
+    }
 }
 
 impl MemBlock {
@@ -71,6 +81,23 @@ impl BootMemory {
             MemBlock::alloc(b"halo_dlist\0", DISPLAY_BLOCK_BYTES),
         );
         if let (Some(m), Some(a), Some(b), Some(d)) = try_full {
+            let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
+            return Some(Self {
+                full_40mb: true,
+                mission_arena: arena,
+                _mission_block: m,
+                section_slot_a: a,
+                section_slot_b: b,
+                display_block: d,
+            });
+        }
+        // Intermediate PSP-3000 fallback (41 MB total) if kernel free block is slightly under 47 MB
+        if let (Some(m), Some(a), Some(b), Some(d)) = (
+            MemBlock::alloc(b"halo_m_22\0", 22 * MB),
+            MemBlock::alloc(b"halo_a_8\0", 8 * MB),
+            MemBlock::alloc(b"halo_b_8\0", 8 * MB),
+            MemBlock::alloc(b"halo_d_3\0", 3 * MB),
+        ) {
             let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
             return Some(Self {
                 full_40mb: true,

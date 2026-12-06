@@ -5,7 +5,7 @@
 //! `equipment` (Health Packs, Overshield, Frag Grenades, Ammo), `object_names`,
 //! `player_starting_profiles`, and exact rev2 `PackGameplayGlobals`.
 
-use pack_format::prop_pack::PackPropSkin;
+use pack_format::prop_pack::{PackPropMarker, PackPropSkin};
 use halo_tags::{
     gameplay::{
         extract_gameplay_globals, extract_object_names, extract_placed_objects,
@@ -154,15 +154,11 @@ fn classify_machine_path(path: &str, mtype: u16) -> (u8, u16) {
 
 fn should_skip_model_path(model_path: &str) -> bool {
     let low = model_path.to_ascii_lowercase();
+    // Only skip invisible collision/helper/light proxy models; keep ALL visible Bungie cutscene & world models!
     low.contains("single_marker")
         || low.contains("door_blast_collision")
-        || low.contains("emitter") && !low.contains("beam emitter")
-        || low.contains("cortana effects")
-        || low.contains("burning_flame")
+        || (low.contains("emitter") && !low.contains("beam emitter"))
         || low.contains("point light")
-        || low.contains("space_battle")
-        || low.contains("halo_closeup")
-        || low.contains("lifepod_atmosphere_entry")
 }
 
 /// Print exact retail rev2 gameplay tag dump (`halo-cook <map> --dump-gameplay`).
@@ -352,15 +348,28 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     let mut models: Vec<PackPropModel> = Vec::new();
     let mut model_keys: Vec<String> = Vec::new();
 
-    let cook_model = |model_path: &str, is_door: bool, out: &mut Vec<u8>, textures: &mut Vec<PackPropTex>, tex_keys: &mut Vec<String>, models: &mut Vec<PackPropModel>, model_keys: &mut Vec<String>| -> Option<u16> {
+    let cook_model = |model_path: &str, variant_number: i16, is_door: bool, out: &mut Vec<u8>, textures: &mut Vec<PackPropTex>, tex_keys: &mut Vec<String>, models: &mut Vec<PackPropModel>, model_keys: &mut Vec<String>| -> Option<u16> {
         if should_skip_model_path(model_path) {
             return None;
         }
         let key = model_path.to_ascii_lowercase();
-        if let Some(pos) = model_keys.iter().position(|k| k == &key) {
+        let cache_key = if variant_number > 0 {
+            format!("{}#v{}", key, variant_number)
+        } else {
+            key.clone()
+        };
+        if let Some(pos) = model_keys.iter().position(|k| k == &cache_key) {
             return Some(pos as u16);
         }
-        let mode: ExtractedModel = map.extract_model(model_path)?;
+        // High-Parity PSP-3000 LOD selection: High (`3`) for characters, vehicles, weapons & hero props; Medium (`2`) for general scenery.
+        let is_high_detail = key.contains("characters\\")
+            || key.contains("vehicles\\")
+            || key.contains("weapons\\")
+            || key.contains("cortana")
+            || key.contains("cryotube")
+            || key.contains("chair");
+        let target_lod = if is_high_detail { 3 } else { 2 };
+        let mode: ExtractedModel = map.extract_model_with_lod(model_path, variant_number, target_lod)?;
         if mode.triangles.is_empty() {
             return None;
         }
@@ -392,8 +401,13 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let step = 1usize;
 
         let is_sky_model = key.starts_with("sky\\") || key.contains("\\sky\\") || key.contains("sky_x10") || key.contains("skydusk");
-        let is_hero_char = key.contains("characters\\") || key.contains("cortana") || key.contains("captain");
-        let tex_dim: u32 = if is_sky_model || is_hero_char { 128 } else { 64 };
+        let is_hero_tex = key.contains("characters\\")
+            || key.contains("vehicles\\")
+            || key.contains("weapons\\")
+            || key.contains("cortana")
+            || key.contains("captain")
+            || key.contains("cryotube");
+        let tex_dim: u32 = if is_sky_model || is_hero_tex { 128 } else { 64 };
         // Cook shader textures for this model
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         for sh in &mode.shaders {
@@ -507,6 +521,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut hand_marker: [f32; 3] = [center[0] + scale[0] * 0.55, center[1] - scale[1] * 0.42, z_min + h_span * 0.58];
         let mut idle_quat: [[i8; 4]; 11] = [[0, 0, 0, 127]; 11];
         let mut idle_dpos: [[i16; 3]; 11] = [[0; 3]; 11];
+        let mut sit_quat: [[i8; 4]; 11] = [[0, 0, 0, 127]; 11];
+        let mut sit_dpos: [[i16; 3]; 11] = [[0; 3]; 11];
+        let mut has_sit_pose: u8 = 0;
+        let mut markers: [PackPropMarker; 8] = [PackPropMarker::default(); 8];
+        let mut marker_count: u8 = 0;
         if is_biped {
             // Tier 3: Walk exact Xbox `mode.nodes` parent hierarchy for all 11 articulated limb pivots & `r_hand` marker!
             let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
@@ -559,6 +578,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 idle_quat = iq;
                 idle_dpos = idp;
             }
+            if let Some((sq, sdp)) = halo_tags::anim::extract_biped_sit_pose(map, model_path, &mode.nodes) {
+                sit_quat = sq;
+                sit_dpos = sdp;
+                has_sit_pose = 1;
+            }
             door_flags |= PROP_MODEL_BIPED;
             node_limb.resize(mode.nodes.len(), 11);
             for (ni, _nd) in mode.nodes.iter().enumerate() {
@@ -592,6 +616,76 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 door_flags = PROP_MODEL_DOUBLE_LEAF;
                 door_slide_axis = if slide_axis_idx == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
                 door_slide_dist = (scale[slide_axis_idx] * 0.92).clamp(0.45, 1.4);
+            }
+        }
+
+        // Cook up to 8 named Xbox `mode.markers` (model-space rest positions + limb index)
+        if !mode.markers.is_empty() {
+            let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
+            let q_mul = |a: [f32; 4], b: [f32; 4]| [
+                a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+            ];
+            let q_rot = |q: [f32; 4], v: [f32; 3]| {
+                let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+                let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+                let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+                [
+                    v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+                    v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+                    v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+                ]
+            };
+            let mut m_npos = vec![[0.0f32; 3]; mode.nodes.len()];
+            let mut m_nrot = vec![[0.0f32, 0.0, 0.0, 1.0]; mode.nodes.len()];
+            for (ni, nd) in mode.nodes.iter().enumerate() {
+                let lq = q_conj(nd.rot);
+                if nd.parent >= 0 && (nd.parent as usize) < ni {
+                    let pi = nd.parent as usize;
+                    let rp = q_rot(m_nrot[pi], nd.pos);
+                    m_npos[ni] = [m_npos[pi][0] + rp[0], m_npos[pi][1] + rp[1], m_npos[pi][2] + rp[2]];
+                    m_nrot[ni] = q_mul(m_nrot[pi], lq);
+                } else {
+                    m_npos[ni] = nd.pos;
+                    m_nrot[ni] = lq;
+                }
+            }
+            // Prioritize cutscene/vehicle attachment markers first so they never get truncated by the 8-slot cap
+            let mut ordered: Vec<&halo_tags::model::ModelMarker> = mode.markers.iter().collect();
+            ordered.sort_by_key(|mk| {
+                let ml = mk.name.to_ascii_lowercase();
+                if ml.contains("hand") || ml.contains("pipe") || ml.contains("mouth") || ml.contains("driver")
+                    || ml.contains("gunner") || ml.contains("passenger") || ml.contains("rider") || ml.contains("head")
+                    || ml.contains("seat") || ml.contains("body")
+                {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+            for mk in ordered.into_iter().take(8) {
+                let ni = mk.node_index as usize;
+                let wpos = if ni < m_npos.len() {
+                    let rp = q_rot(m_nrot[ni], mk.pos);
+                    [m_npos[ni][0] + rp[0], m_npos[ni][1] + rp[1], m_npos[ni][2] + rp[2]]
+                } else {
+                    mk.pos
+                };
+                let lidx = if is_biped && ni < node_limb.len() {
+                    (node_limb[ni] - 10).clamp(0, 10) as u8
+                } else {
+                    0xFF
+                };
+                let hash = fnv1a_lower(mk.name.as_bytes());
+                markers[marker_count as usize] = PackPropMarker {
+                    name_hash: hash,
+                    limb_idx: lidx,
+                    _pad: [0; 3],
+                    pos: wpos,
+                };
+                marker_count += 1;
             }
         }
 
@@ -735,9 +829,14 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             hand_marker,
             idle_quat,
             idle_dpos,
-            _pad_idle: 0,
+            has_sit_pose,
+            marker_count,
+            sit_quat,
+            sit_dpos,
+            _pad_sit: 0,
+            markers,
         });
-        model_keys.push(key);
+        model_keys.push(cache_key);
         Some(midx)
     };
 
@@ -746,6 +845,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     let mut machine_count = 0usize;
     let mut pickup_count = 0usize;
 
+    let mut variant_cache: std::collections::HashMap<String, Vec<i16>> = std::collections::HashMap::new();
+    let mut variant_seq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for obj in &placed {
         let (kind, subtype, extra_flags) = match obj.kind {
             PlacedObjectKind::Scenery => (PROP_KIND_SCENERY, 0u8, 0u16),
@@ -761,7 +862,19 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let model_index = obj
             .model_path
             .as_deref()
-            .and_then(|mp| cook_model(mp, is_door, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys))
+            .and_then(|mp| {
+                let mut resolved_var = obj.variant_number;
+                if resolved_var <= 0 {
+                    let mlow = mp.to_ascii_lowercase();
+                    let vars = variant_cache.entry(mlow.clone()).or_insert_with(|| map.model_random_variants(mp));
+                    if !vars.is_empty() {
+                        let seq = variant_seq.entry(mlow).or_insert(0);
+                        resolved_var = vars[*seq % vars.len()];
+                        *seq += 1;
+                    }
+                }
+                cook_model(mp, resolved_var, is_door, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys)
+            })
             .unwrap_or(u16::MAX);
 
         // Skip scenery objects with no renderable model and no script name
@@ -829,7 +942,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     // Cook retail scenario skybox models (`scnr.skies`, e.g. Threshold gas giant / Halo ring dome)
     let sky_paths = extract_scenario_skies(map);
     for (si, spath) in sky_paths.iter().enumerate() {
-        if let Some(midx) = cook_model(spath, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+        if let Some(midx) = cook_model(spath, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
             placements.push(PackPropPlacement {
                 kind: PROP_KIND_SKY,
                 subtype: si as u8,
@@ -862,7 +975,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     ];
     let mut pickup_model_idx = [u16::MAX; 9];
     for (di, dp) in drop_paths.iter().enumerate() {
-        if let Some(midx) = cook_model(dp, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+        if let Some(midx) = cook_model(dp, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
             pickup_model_idx[di] = midx;
         }
     }

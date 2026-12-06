@@ -26,6 +26,14 @@ pub struct ModelNode {
 }
 
 #[derive(Clone, Debug)]
+pub struct ModelMarker {
+    pub name: String,
+    pub node_index: u8,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
 pub struct ModelShader {
     pub class: String,
     pub path: String,
@@ -38,6 +46,7 @@ pub struct ExtractedModel {
     pub path: String,
     pub uv_scale: [f32; 2],
     pub nodes: Vec<ModelNode>,
+    pub markers: Vec<ModelMarker>,
     pub shaders: Vec<ModelShader>,
     pub triangles: Vec<ModelTriangle>,
 }
@@ -56,8 +65,54 @@ fn r_f32(b: &[u8], o: usize) -> Option<f32> {
 }
 
 impl HaloMap {
-    /// Extract an Xbox `mode` tag by path substring (case-insensitive) at its lowest detail level (Step 3.1).
+    /// Return the sorted deduplicated list of randomly selectable `variant_number` values (`1..100`)
+    /// present on a `mode` tag's region permutations (OpenCE `unit_dialogue.c:422` / `objects.c:5085`).
+    pub fn model_random_variants(&self, exact_path: &str) -> Vec<i16> {
+        let Some(tag) = self.tags.iter().find(|t| {
+            t.class == *b"edom" && t.path.eq_ignore_ascii_case(exact_path)
+        }) else {
+            return Vec::new();
+        };
+        let moff = tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let regs_c = r_u32(&self.data, moff + 0xC4).unwrap_or(0) as usize;
+        let regs_va = r_u32(&self.data, moff + 0xC8).unwrap_or(0);
+        let mut out = Vec::new();
+        if regs_c > 0 && regs_va >= self.magic_delta {
+            let rbase = regs_va.wrapping_sub(self.magic_delta) as usize;
+            for ri in 0..regs_c {
+                let ro = rbase + ri * 76;
+                let pc = r_u32(&self.data, ro + 0x40).unwrap_or(0) as usize;
+                let pva = r_u32(&self.data, ro + 0x44).unwrap_or(0);
+                if pc > 0 && pva >= self.magic_delta {
+                    let pbase = pva.wrapping_sub(self.magic_delta) as usize;
+                    for pi in 0..pc {
+                        let po = pbase + pi * 88;
+                        let pflags = r_u32(&self.data, po + 0x20).unwrap_or(0);
+                        let pvar = r_i16(&self.data, po + 0x24).unwrap_or(0);
+                        if (pflags & 1) == 0 && pvar > 0 && pvar < 100 && !out.contains(&pvar) {
+                            out.push(pvar);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Extract an Xbox `mode` tag by path (case-insensitive) at lowest detail level & base permutation.
     pub fn extract_model(&self, exact_path: &str) -> Option<ExtractedModel> {
+        self.extract_model_with_lod(exact_path, 0, 0)
+    }
+
+    /// Extract an Xbox `mode` tag with exact OpenCE region-permutation selection (`variant_number`),
+    /// target LOD (`0=super_low, 1=low, 2=medium, 3=high, 4=super_high`), and full named `markers`.
+    pub fn extract_model_with_lod(
+        &self,
+        exact_path: &str,
+        variant_number: i16,
+        target_lod: usize,
+    ) -> Option<ExtractedModel> {
         let tag = self.tags.iter().find(|t| {
             t.class == *b"edom" && t.path.eq_ignore_ascii_case(exact_path)
         })?;
@@ -96,6 +151,38 @@ impl HaloMap {
             }
         }
 
+        // Named markers (+0xAC, 64 bytes each: name[32] at +0x00, instances tag_block at +0x34, stride 32)
+        let mk_c = r_u32(&self.data, moff + 0xAC).unwrap_or(0) as usize;
+        let mk_va = r_u32(&self.data, moff + 0xB0).unwrap_or(0);
+        let mut markers = Vec::with_capacity(mk_c);
+        if mk_c > 0 && mk_va >= self.magic_delta {
+            let mbase = mk_va.wrapping_sub(self.magic_delta) as usize;
+            for mi in 0..mk_c {
+                let mo = mbase + mi * 64;
+                let Some(mbytes) = self.data.get(mo..mo + 32) else { break };
+                let nul = mbytes.iter().position(|&b| b == 0).unwrap_or(32);
+                let name = String::from_utf8_lossy(&mbytes[..nul]).into_owned();
+                let ic = r_u32(&self.data, mo + 0x34).unwrap_or(0) as usize;
+                let iva = r_u32(&self.data, mo + 0x38).unwrap_or(0);
+                if ic > 0 && iva >= self.magic_delta {
+                    let ibase = iva.wrapping_sub(self.magic_delta) as usize;
+                    let node_index = self.data.get(ibase + 2).copied().unwrap_or(0);
+                    let pos = [
+                        r_f32(&self.data, ibase + 4).unwrap_or(0.0),
+                        r_f32(&self.data, ibase + 8).unwrap_or(0.0),
+                        r_f32(&self.data, ibase + 12).unwrap_or(0.0),
+                    ];
+                    let rot = [
+                        r_f32(&self.data, ibase + 16).unwrap_or(0.0),
+                        r_f32(&self.data, ibase + 20).unwrap_or(0.0),
+                        r_f32(&self.data, ibase + 24).unwrap_or(0.0),
+                        r_f32(&self.data, ibase + 28).unwrap_or(1.0),
+                    ];
+                    markers.push(ModelMarker { name, node_index, pos, rot });
+                }
+            }
+        }
+
         // Shaders (+0xDC, 32 bytes each: tagref at +0x00)
         let shad_c = r_u32(&self.data, moff + 0xDC)? as usize;
         let shad_va = r_u32(&self.data, moff + 0xE0)?;
@@ -124,12 +211,13 @@ impl HaloMap {
             }
         }
 
-        // Regions (+0xC4, 76 bytes) -> Permutation[0] (+0x40, 88 bytes) -> lowest LOD geometry index
+        // Regions (+0xC4, 76 bytes) -> OpenCE `objects.c:5066-5129` permutation matching `variant_number` -> target LOD!
         let regs_c = r_u32(&self.data, moff + 0xC4)? as usize;
         let regs_va = r_u32(&self.data, moff + 0xC8)?;
         let geom_c = r_u32(&self.data, moff + 0xD0)? as usize;
         let geom_va = r_u32(&self.data, moff + 0xD4)?;
         let mut lod_geoms = Vec::new();
+        let req_lod = target_lod.min(4);
         if regs_c > 0 && regs_va >= self.magic_delta {
             let rbase = regs_va.wrapping_sub(self.magic_delta) as usize;
             for ri in 0..regs_c {
@@ -137,14 +225,73 @@ impl HaloMap {
                 let pc = r_u32(&self.data, ro + 0x40).unwrap_or(0) as usize;
                 let pva = r_u32(&self.data, ro + 0x44).unwrap_or(0);
                 if pc > 0 && pva >= self.magic_delta {
-                    let po = pva.wrapping_sub(self.magic_delta) as usize;
-                    // 5 LODs: super_low, low, medium, high, super_high -> pick lowest valid LOD!
-                    for li in 0..5 {
-                        let g = r_i16(&self.data, po + 0x40 + li * 2).unwrap_or(-1);
-                        if g >= 0 && (g as usize) < geom_c {
-                            lod_geoms.push(g as usize);
+                    let pbase = pva.wrapping_sub(self.magic_delta) as usize;
+                    let mut chosen_pi: Option<usize> = None;
+                    let mut base_pi: usize = 0;
+                    for pi in 0..pc {
+                        let po = pbase + pi * 88;
+                        let pflags = r_u32(&self.data, po + 0x20).unwrap_or(0);
+                        let pvar = r_i16(&self.data, po + 0x24).unwrap_or(0);
+                        if (pflags & 1) == 0 && pvar == 0 {
+                            base_pi = pi;
                             break;
                         }
+                    }
+                    if variant_number > 0 {
+                        // Exact match with `cannot_be_chosen_randomly == 0` first, then any matching variant_number
+                        for pi in 0..pc {
+                            let po = pbase + pi * 88;
+                            let pflags = r_u32(&self.data, po + 0x20).unwrap_or(0);
+                            let pvar = r_i16(&self.data, po + 0x24).unwrap_or(0);
+                            if (pflags & 1) == 0 && pvar == variant_number {
+                                chosen_pi = Some(pi);
+                                break;
+                            }
+                        }
+                        if chosen_pi.is_none() {
+                            for pi in 0..pc {
+                                let po = pbase + pi * 88;
+                                let pvar = r_i16(&self.data, po + 0x24).unwrap_or(0);
+                                if pvar == variant_number {
+                                    chosen_pi = Some(pi);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let pi = chosen_pi.unwrap_or(base_pi);
+                    let po = pbase + pi * 88;
+                    let base_po = pbase + base_pi * 88;
+                    let mut pick_lod = req_lod;
+                    // Data-driven parity rule: if a named variant (e.g. `crewman` `head_charles-10`..`head_shiek-14`)
+                    // shares `__base` geometry at `req_lod` but has its distinct head mesh at `super_high (4)`, promote to 4!
+                    if chosen_pi.is_some() && pi != base_pi && pick_lod < 4 {
+                        let g_req = r_i16(&self.data, po + 0x40 + pick_lod * 2).unwrap_or(-1);
+                        let g_base = r_i16(&self.data, base_po + 0x40 + pick_lod * 2).unwrap_or(-1);
+                        let g_sh = r_i16(&self.data, po + 0x40 + 4 * 2).unwrap_or(-1);
+                        if g_req == g_base && g_sh >= 0 && g_sh != g_base && (g_sh as usize) < geom_c {
+                            pick_lod = 4;
+                        }
+                    }
+                    let mut picked: Option<usize> = None;
+                    for li in (0..=pick_lod).rev() {
+                        let g = r_i16(&self.data, po + 0x40 + li * 2).unwrap_or(-1);
+                        if g >= 0 && (g as usize) < geom_c {
+                            picked = Some(g as usize);
+                            break;
+                        }
+                    }
+                    if picked.is_none() {
+                        for li in (pick_lod + 1)..5 {
+                            let g = r_i16(&self.data, po + 0x40 + li * 2).unwrap_or(-1);
+                            if g >= 0 && (g as usize) < geom_c {
+                                picked = Some(g as usize);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(g) = picked {
+                        lod_geoms.push(g);
                     }
                 }
             }
@@ -233,6 +380,7 @@ impl HaloMap {
             path: tag.path.clone(),
             uv_scale,
             nodes,
+            markers,
             shaders,
             triangles,
         })

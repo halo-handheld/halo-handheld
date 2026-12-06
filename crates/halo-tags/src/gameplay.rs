@@ -107,6 +107,7 @@ pub struct ExtractedPlacedObject {
     pub model_path: Option<String>,
     pub antr_path: Option<String>,
     pub name_index: i16,
+    pub variant_number: i16,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
     pub bounding_radius: f32,
@@ -448,6 +449,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
             let type_idx = r_i16(&map.data, po).unwrap_or(-1);
             let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
             let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
+            let variant_number = r_i16(&map.data, po + 6).unwrap_or(0);
             if type_idx < 0 || (type_idx as usize) >= pal.len() {
                 continue;
             }
@@ -478,6 +480,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 model_path: pi.model_path.clone(),
                 antr_path: pi.antr_path.clone(),
                 name_index: name_idx,
+                variant_number,
                 pos,
                 rot,
                 bounding_radius: pi.bounding_radius,
@@ -510,6 +513,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                     let type_idx = r_i16(&map.data, po).unwrap_or(-1);
                     let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
                     let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
+                    let variant_number = r_i16(&map.data, po + 6).unwrap_or(0);
                     if type_idx < 0 || (type_idx as usize) >= vpal.len() {
                         continue;
                     }
@@ -533,6 +537,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         model_path: pi.model_path.clone(),
                         antr_path: pi.antr_path.clone(),
                         name_index: name_idx,
+                        variant_number,
                         pos,
                         rot,
                         bounding_radius: pi.bounding_radius.max(4.0),
@@ -567,6 +572,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                     let type_idx = r_i16(&map.data, po).unwrap_or(-1);
                     let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
                     let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
+                    let variant_number = r_i16(&map.data, po + 6).unwrap_or(0);
                     if type_idx < 0 || (type_idx as usize) >= bpal.len() || name_idx < 0 {
                         continue;
                     }
@@ -590,6 +596,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         model_path: pi.model_path.clone(),
                         antr_path: pi.antr_path.clone(),
                         name_index: name_idx,
+                        variant_number,
                         pos,
                         rot,
                         bounding_radius: pi.bounding_radius.max(0.8),

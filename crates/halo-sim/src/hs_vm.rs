@@ -207,6 +207,7 @@ pub struct HsObjOverride {
     pub rec_total: u16,
     pub rec_delete_on_end: bool,
     pub attached_to: u16,
+    pub attach_marker_hash: u32,
     pub attach_offset: [f32; 3],
     pub seated: bool,
     pub is_moving: bool,
@@ -234,6 +235,7 @@ impl HsObjOverride {
         rec_total: 0,
         rec_delete_on_end: false,
         attached_to: u16::MAX,
+        attach_marker_hash: 0,
         attach_offset: [0.0; 3],
         seated: false,
         is_moving: false,
@@ -459,6 +461,9 @@ pub struct HsVm {
     pub cam_fov: f32,
     pub cam_interp_ticks: u16,
     pub cam_interp_total: u16,
+    pub cam_rel_obj: i16,
+    pub cam_rel_local_pos: [f32; 3],
+    pub cam_rel_local_orient: [f32; 3],
 
     pub fade_rgb: [u8; 3],
     pub fade_alpha: f32,
@@ -553,6 +558,9 @@ impl HsVm {
         cam_fov: 70.0,
         cam_interp_ticks: 0,
         cam_interp_total: 0,
+        cam_rel_obj: -1,
+        cam_rel_local_pos: [0.0; 3],
+        cam_rel_local_orient: [0.0; 3],
         fade_rgb: [0, 0, 0],
         fade_alpha: 0.0,
         fade_start_alpha: 0.0,
@@ -846,20 +854,43 @@ impl HsVm {
         }
     }
 
-    pub fn attach_obj(&mut self, child_idx: u16, parent_idx: u16, offset: [f32; 3], seated: bool) {
+    pub fn attach_obj(&mut self, child_idx: u16, parent_idx: u16, marker_hash: u32, offset: [f32; 3], seated: bool) {
         self.mark_object_created(child_idx);
         if let Some(i) = self.find_or_alloc_override(child_idx) {
             let o = &mut self.obj_overrides[i];
             o.attached_to = parent_idx;
+            o.attach_marker_hash = marker_hash;
             o.attach_offset = offset;
             o.seated = seated;
         }
+    }
+
+    fn resolve_obj_world_pose(&self, name_idx: u16, placements: &[pack_format::prop_pack::PackPropPlacement]) -> Option<([f32; 3], f32)> {
+        if let Some(ov) = self.get_obj_override(name_idx) {
+            if ov.has_pos {
+                return Some((ov.pos, ov.yaw));
+            }
+            for pl in placements {
+                if pl.name_index == name_idx as i16 {
+                    let p = [pl.pos[0] + ov.rec_delta[0], pl.pos[1] + ov.rec_delta[1], pl.pos[2] + ov.rec_delta[2]];
+                    let y = if ov.has_yaw { ov.yaw } else { pl.rot[0] };
+                    return Some((p, y));
+                }
+            }
+        }
+        for pl in placements {
+            if pl.name_index == name_idx as i16 {
+                return Some((pl.pos, pl.rot[0]));
+            }
+        }
+        None
     }
 
     pub fn detach_obj(&mut self, child_idx: u16) {
         for i in 0..MAX_HS_OVERRIDES {
             if self.obj_overrides[i].name_idx == child_idx {
                 self.obj_overrides[i].attached_to = u16::MAX;
+                self.obj_overrides[i].attach_marker_hash = 0;
                 self.obj_overrides[i].seated = false;
                 break;
             }
@@ -946,6 +977,26 @@ impl HsVm {
         let scripts = script_entries(bytes, hdr);
 
         // 1. Advance camera interpolation, screen fade, title timer, and pacing timers
+        if self.cam_rel_obj >= 0 {
+            if let Some((op, oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
+                let (sy, cy) = crate::sim_sin_cos(oyaw);
+                let lp = self.cam_rel_local_pos;
+                self.cam_target_pos = [
+                    op[0] + cy * lp[0] - sy * lp[1],
+                    op[1] + sy * lp[0] + cy * lp[1],
+                    op[2] + lp[2],
+                ];
+                self.cam_target_orient = [
+                    self.cam_rel_local_orient[0] + oyaw,
+                    self.cam_rel_local_orient[1],
+                    self.cam_rel_local_orient[2],
+                ];
+                if self.cam_interp_ticks == 0 {
+                    self.cam_pos = self.cam_target_pos;
+                    self.cam_orient = self.cam_target_orient;
+                }
+            }
+        }
         if self.cam_interp_ticks > 0 {
             self.cam_interp_ticks -= 1;
             let tot = self.cam_interp_total.max(1) as f32;
@@ -2032,7 +2083,7 @@ impl HsVm {
                         } else {
                             [0.18, 0.0, 1.15]
                         };
-                        self.attach_obj(cidx, pidx, off, false);
+                        self.attach_obj(cidx, pidx, pack_format::prop_pack::fnv1a_lower(marker.as_bytes()), off, false);
                     }
                 }
                 HsVal::VOID
@@ -2063,7 +2114,7 @@ impl HsVm {
                                 } else {
                                     [0.05, 0.0, 0.08]
                                 };
-                                self.attach_obj(uidx, vidx, off, true);
+                                self.attach_obj(uidx, vidx, pack_format::prop_pack::fnv1a_lower(seat.as_bytes()), off, true);
                             }
                         }
                     }
@@ -2082,7 +2133,7 @@ impl HsVm {
                         let uidx = (un.data & 0xFFFF) as u16;
                         let vidx = (vn.data & 0xFFFF) as u16;
                         if uidx < 512 && vidx < 512 {
-                            self.attach_obj(uidx, vidx, [0.0, 0.0, 0.08], true);
+                            self.attach_obj(uidx, vidx, 0, [0.0, 0.0, 0.08], true);
                         }
                     }
                 }
@@ -2531,18 +2582,48 @@ impl HsVm {
             hs_op::CAMERA_SET | hs_op::CAMERA_SET_RELATIVE => {
                 let cp_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let ticks = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32().clamp(0, 600) as u16;
+                let rel_obj: i16 = if n.opcode == hs_op::CAMERA_SET_RELATIVE {
+                    nodes
+                        .get(a2 as usize)
+                        .filter(|rn| (rn.flags & HS_FLAG_PRIMITIVE) != 0)
+                        .map(|rn| (rn.data & 0xFFFF) as i16)
+                        .filter(|&i| i >= 0 && i < 512)
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                };
                 let cps = script_cam_points(bytes, hdr);
                 if cp_idx >= 0 && (cp_idx as usize) < cps.len() {
                     let cp = &cps[cp_idx as usize];
+                    self.cam_rel_obj = rel_obj;
+                    self.cam_rel_local_pos = cp.pos;
+                    self.cam_rel_local_orient = cp.orient;
+                    let (wpos, worient) = if rel_obj >= 0 {
+                        if let Some((op, oyaw)) = self.resolve_obj_world_pose(rel_obj as u16, view.prop_placements) {
+                            let (sy, cy) = crate::sim_sin_cos(oyaw);
+                            (
+                                [
+                                    op[0] + cy * cp.pos[0] - sy * cp.pos[1],
+                                    op[1] + sy * cp.pos[0] + cy * cp.pos[1],
+                                    op[2] + cp.pos[2],
+                                ],
+                                [cp.orient[0] + oyaw, cp.orient[1], cp.orient[2]],
+                            )
+                        } else {
+                            (cp.pos, cp.orient)
+                        }
+                    } else {
+                        (cp.pos, cp.orient)
+                    };
                     if ticks == 0 {
-                        self.cam_pos = cp.pos;
-                        self.cam_orient = cp.orient;
+                        self.cam_pos = wpos;
+                        self.cam_orient = worient;
                         self.cam_fov = cp.fov_deg;
-                        self.cam_start_pos = cp.pos;
-                        self.cam_start_orient = cp.orient;
+                        self.cam_start_pos = wpos;
+                        self.cam_start_orient = worient;
                         self.cam_start_fov = cp.fov_deg;
-                        self.cam_target_pos = cp.pos;
-                        self.cam_target_orient = cp.orient;
+                        self.cam_target_pos = wpos;
+                        self.cam_target_orient = worient;
                         self.cam_target_fov = cp.fov_deg;
                         self.cam_interp_ticks = 0;
                         self.cam_interp_total = 0;
@@ -2550,8 +2631,8 @@ impl HsVm {
                         self.cam_start_pos = self.cam_pos;
                         self.cam_start_orient = self.cam_orient;
                         self.cam_start_fov = self.cam_fov;
-                        self.cam_target_pos = cp.pos;
-                        self.cam_target_orient = cp.orient;
+                        self.cam_target_pos = wpos;
+                        self.cam_target_orient = worient;
                         self.cam_target_fov = cp.fov_deg;
                         self.cam_interp_ticks = ticks;
                         self.cam_interp_total = ticks;
@@ -2754,12 +2835,9 @@ impl HsVm {
             hs_op::EFFECT_NEW_ON_OBJECT_MARKER => {
                 if let Some(tn) = nodes.get(a1 as usize) {
                     if (tn.flags & HS_FLAG_PRIMITIVE) != 0 {
-                        let nidx = (tn.data & 0xFFFF) as i16;
-                        for pl in view.prop_placements {
-                            if pl.name_index == nidx {
-                                acts.effect_pos = Some(pl.pos);
-                                break;
-                            }
+                        let nidx = (tn.data & 0xFFFF) as u16;
+                        if let Some((pos, _)) = self.resolve_obj_world_pose(nidx, view.prop_placements) {
+                            acts.effect_pos = Some([pos[0], pos[1], pos[2] + 0.9]);
                         }
                     }
                 }

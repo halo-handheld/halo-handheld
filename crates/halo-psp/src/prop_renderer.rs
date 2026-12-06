@@ -23,10 +23,110 @@ use psp::sys::{
 };
 use psp_math::{Mat4, Vec3};
 
-const PROP_PACK_CAP: usize = 4096 * 1024;
-const MAX_VISIBLE_PROPS: usize = 64;
-/// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 16,384 x 20 B = 640 KB`).
-const SKIN_VERTS_PER_FRAME: usize = 16_384;
+const PROP_PACK_CAP: usize = 12 * 1024 * 1024;
+const MAX_VISIBLE_PROPS: usize = 256;
+/// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 36,864 x 20 B = 1.44 MB`).
+const SKIN_VERTS_PER_FRAME: usize = 81_920;
+const MAX_BLEND_SLOTS: usize = 64;
+const BLEND_TICKS: u8 = 6;
+
+#[derive(Clone, Copy)]
+struct BipedBlendSlot {
+    name_idx: i16,
+    last_clip_key: u32,
+    last_tick: u32,
+    blend_rem: u8,
+    prev_mats: [Mat4; 11],
+    last_mats: [Mat4; 11],
+}
+
+static mut BLEND_SLOTS: [BipedBlendSlot; MAX_BLEND_SLOTS] = [BipedBlendSlot {
+    name_idx: -1,
+    last_clip_key: 0,
+    last_tick: 0,
+    blend_rem: 0,
+    prev_mats: [Mat4::IDENTITY; 11],
+    last_mats: [Mat4::IDENTITY; 11],
+}; MAX_BLEND_SLOTS];
+
+fn blend_mat4_ortho(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
+    let it = 1.0 - t;
+    let mut c = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            c[col][row] = a.cols[col][row] * it + b.cols[col][row] * t;
+        }
+    }
+    // Re-normalize the 3 basis axes so 6-tick cross-clip blends have zero volume shrinkage
+    for col in 0..3 {
+        let lsq = c[col][0] * c[col][0] + c[col][1] * c[col][1] + c[col][2] * c[col][2];
+        if lsq > 1e-5 {
+            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            c[col][0] *= inv;
+            c[col][1] *= inv;
+            c[col][2] *= inv;
+        }
+    }
+    c[0][3] = 0.0;
+    c[1][3] = 0.0;
+    c[2][3] = 0.0;
+    c[3][3] = 1.0;
+    Mat4 { cols: c }
+}
+
+unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cur_mats: [Mat4; 11]) -> [Mat4; 11] {
+    if name_idx < 0 {
+        return cur_mats;
+    }
+    let mut slot_i: Option<usize> = None;
+    let mut oldest_i: usize = 0;
+    let mut oldest_t: u32 = u32::MAX;
+    for i in 0..MAX_BLEND_SLOTS {
+        if BLEND_SLOTS[i].name_idx == name_idx {
+            slot_i = Some(i);
+            break;
+        }
+        if BLEND_SLOTS[i].name_idx < 0 && slot_i.is_none() {
+            slot_i = Some(i);
+        }
+        if BLEND_SLOTS[i].last_tick < oldest_t {
+            oldest_t = BLEND_SLOTS[i].last_tick;
+            oldest_i = i;
+        }
+    }
+    let si = slot_i.unwrap_or(oldest_i);
+    let sl = &mut BLEND_SLOTS[si];
+    if sl.name_idx != name_idx || cur_tick.wrapping_sub(sl.last_tick) > 30 {
+        sl.name_idx = name_idx;
+        sl.last_clip_key = clip_key;
+        sl.last_tick = cur_tick;
+        sl.blend_rem = 0;
+        sl.prev_mats = cur_mats;
+        sl.last_mats = cur_mats;
+        return cur_mats;
+    }
+    if sl.last_clip_key != clip_key {
+        sl.prev_mats = sl.last_mats;
+        sl.last_clip_key = clip_key;
+        sl.blend_rem = BLEND_TICKS;
+    }
+    let out = if sl.blend_rem > 0 {
+        let t = 1.0 - (sl.blend_rem as f32 / (BLEND_TICKS as f32 + 1.0));
+        let mut blended = [Mat4::IDENTITY; 11];
+        for li in 0..11 {
+            blended[li] = blend_mat4_ortho(&sl.prev_mats[li], &cur_mats[li], t);
+        }
+        if cur_tick != sl.last_tick {
+            sl.blend_rem -= 1;
+        }
+        blended
+    } else {
+        cur_mats
+    };
+    sl.last_tick = cur_tick;
+    sl.last_mats = out;
+    out
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -399,15 +499,18 @@ fn eval_biped_hierarchy(
         }
     }
 
-    // 1. Build base natural Bungie idle pose (`base[li]`) & idle-space joint pivots (`ipiv[li]`) from cooked `.antr`!
+    // 1. Build base natural Bungie pose (`sit_quat` when seated in vehicle/chair, else `idle_quat`) from cooked `.antr`!
+    let use_real_sit = inst.seated && model.has_sit_pose != 0;
+    let src_quat = if use_real_sit { &model.sit_quat } else { &model.idle_quat };
+    let src_dpos = if use_real_sit { &model.sit_dpos } else { &model.idle_dpos };
     let mut base = [Mat4::IDENTITY; 11];
     let mut ipiv = *piv;
     for li in 0..11 {
         let mut iq = [
-            model.idle_quat[li][0] as f32 * inv127,
-            model.idle_quat[li][1] as f32 * inv127,
-            model.idle_quat[li][2] as f32 * inv127,
-            model.idle_quat[li][3] as f32 * inv127,
+            src_quat[li][0] as f32 * inv127,
+            src_quat[li][1] as f32 * inv127,
+            src_quat[li][2] as f32 * inv127,
+            src_quat[li][3] as f32 * inv127,
         ];
         let lsq = iq[0] * iq[0] + iq[1] * iq[1] + iq[2] * iq[2] + iq[3] * iq[3];
         if lsq > 1e-6 {
@@ -417,9 +520,9 @@ fn eval_biped_hierarchy(
             iq = [0.0, 0.0, 0.0, 1.0];
         }
         let idp = [
-            model.idle_dpos[li][0] as f32 * 0.001,
-            model.idle_dpos[li][1] as f32 * 0.001,
-            model.idle_dpos[li][2] as f32 * 0.001,
+            src_dpos[li][0] as f32 * 0.001,
+            src_dpos[li][1] as f32 * 0.001,
+            src_dpos[li][2] as f32 * 0.001,
         ];
         let bp = piv[li];
         ipiv[li] = [bp[0] + idp[0], bp[1] + idp[1], bp[2] + idp[2]];
@@ -439,7 +542,7 @@ fn eval_biped_hierarchy(
     let (s_bob, _) = halo_sim::sim_sin_cos(phase * 11.0);
     if is_walking {
         root_delta.z = s_bob.abs() * 0.022;
-    } else if inst.seated {
+    } else if inst.seated && !use_real_sit {
         root_delta.z = -0.14;
     }
     let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.2 } else { 1.3 });
@@ -460,14 +563,20 @@ fn eval_biped_hierarchy(
         e[10] = [0.0, (0.12 + (-cw).max(0.0) * 0.42), 0.0];
     } else if inst.seated {
         let (stype, _) = halo_sim::sim_sin_cos(phase * 4.5);
-        e[3] = [0.0, -0.32 + stype * 0.05, 0.0];
-        e[4] = [0.0, -0.52 - stype * 0.08, 0.0];
-        e[5] = [0.0, -0.32 - stype * 0.05, 0.0];
-        e[6] = [0.0, -0.52 + stype * 0.08, 0.0];
-        e[7] = [0.0, -1.22, 0.0];
-        e[8] = [0.0, 1.20, 0.0];
-        e[9] = [0.0, -1.22, 0.0];
-        e[10] = [0.0, 1.20, 0.0];
+        if use_real_sit {
+            // Subtle console/wheel motion layered on top of real Bungie `.antr` seated pose
+            e[4] = [0.0, -stype * 0.06, 0.0];
+            e[6] = [0.0, stype * 0.06, 0.0];
+        } else {
+            e[3] = [0.0, -0.32 + stype * 0.05, 0.0];
+            e[4] = [0.0, -0.52 - stype * 0.08, 0.0];
+            e[5] = [0.0, -0.32 - stype * 0.05, 0.0];
+            e[6] = [0.0, -0.52 + stype * 0.08, 0.0];
+            e[7] = [0.0, -1.22, 0.0];
+            e[8] = [0.0, 1.20, 0.0];
+            e[9] = [0.0, -1.22, 0.0];
+            e[10] = [0.0, 1.20, 0.0];
+        }
     } else if is_talking {
         let (sg, _) = halo_sim::sim_sin_cos(phase * 2.8);
         e[3] = [0.0, -0.08 + sg * 0.08, 0.0];
@@ -526,6 +635,7 @@ struct DrawInst {
     cut_anim_idx: u16,
     cut_anim_tick: u16,
     attached_to: u16,
+    attach_marker_hash: u32,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -576,6 +686,7 @@ pub unsafe fn draw_world_props(
         cut_anim_idx: u16::MAX,
         cut_anim_tick: 0,
         attached_to: u16::MAX,
+        attach_marker_hash: 0,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -753,6 +864,7 @@ pub unsafe fn draw_world_props(
             cut_anim_idx: ov.map_or(u16::MAX, |o| o.cut_anim_idx),
             cut_anim_tick: ov.map_or(0, |o| o.cut_anim_tick),
             attached_to: ov.map_or(u16::MAX, |o| o.attached_to),
+            attach_marker_hash: ov.map_or(0, |o| o.attach_marker_hash),
         });
     }
 
@@ -790,6 +902,7 @@ pub unsafe fn draw_world_props(
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
             attached_to: u16::MAX,
+            attach_marker_hash: 0,
         });
     }
 
@@ -826,6 +939,7 @@ pub unsafe fn draw_world_props(
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
             attached_to: u16::MAX,
+            attach_marker_hash: 0,
         });
     }
 
@@ -881,28 +995,35 @@ pub unsafe fn draw_world_props(
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
 
-    // Tier 3: Pre-evaluate VFPU hierarchical skeletal matrices for visible bipeds & cache live `r_hand` attachment matrices!
-    let mut biped_bones = [[Mat4::IDENTITY; 11]; 24];
+    // Option A: Pre-evaluate VFPU hierarchical skeletal matrices (with 6-tick smooth cross-clip blending)
+    // and cache parent transforms + models for exact named-marker `objects_attach` / `vehicle_load_magic`!
+    let mut biped_bones = [[Mat4::IDENTITY; 11]; 48];
     let mut inst_biped_slot = [u8::MAX; MAX_VISIBLE_PROPS];
     let mut biped_slot_cnt = 0usize;
-    let mut hand_cache = [(u16::MAX, Mat4::IDENTITY); 24];
-    let mut hand_cache_cnt = 0usize;
+    // `(name_idx, model_idx, biped_slot, m_world)`
+    let mut parent_cache = [(u16::MAX, u16::MAX, u8::MAX, Mat4::IDENTITY); 48];
+    let mut parent_cache_cnt = 0usize;
+    let cur_tick = world.hs_vm.ticks_executed;
 
     for (ii, inst) in list[..cnt].iter().enumerate() {
         let Some(model) = models.get(inst.model_idx as usize) else { continue };
+        let mut bslot = u8::MAX;
         if (model.flags & PROP_MODEL_BIPED) != 0 && biped_slot_cnt < biped_bones.len() {
-            let bones = eval_biped_hierarchy(world, script_bytes, model, inst);
+            let raw_bones = eval_biped_hierarchy(world, script_bytes, model, inst);
+            let clip_key = ((inst.cut_anim_idx as u32) << 8)
+                | (inst.anim_mode as u32)
+                | ((inst.seated as u32) << 4)
+                | ((inst.is_moving as u32) << 5);
+            let bones = apply_cross_clip_blend(inst.name_idx, clip_key, cur_tick, raw_bones);
             biped_bones[biped_slot_cnt] = bones;
-            inst_biped_slot[ii] = biped_slot_cnt as u8;
-            if inst.name_idx >= 0 && hand_cache_cnt < hand_cache.len() {
-                let m_world = Mat4::from_trs_zyx(inst.pos, inst.rot[0], inst.rot[1], inst.rot[2], [inst.scale; 3]);
-                let m_hand = m_world
-                    .mul(&bones[6])
-                    .mul(&Mat4::from_translation(Vec3::new(model.hand_marker[0], model.hand_marker[1], model.hand_marker[2])));
-                hand_cache[hand_cache_cnt] = (inst.name_idx as u16, m_hand);
-                hand_cache_cnt += 1;
-            }
+            bslot = biped_slot_cnt as u8;
+            inst_biped_slot[ii] = bslot;
             biped_slot_cnt += 1;
+        }
+        if inst.name_idx >= 0 && parent_cache_cnt < parent_cache.len() && (bslot != u8::MAX || model.marker_count > 0) {
+            let m_world = Mat4::from_trs_zyx(inst.pos, inst.rot[0], inst.rot[1], inst.rot[2], [inst.scale; 3]);
+            parent_cache[parent_cache_cnt] = (inst.name_idx as u16, inst.model_idx, bslot, m_world);
+            parent_cache_cnt += 1;
         }
     }
 
@@ -917,12 +1038,10 @@ pub unsafe fn draw_world_props(
     };
     let mut skin_cursor: usize = 0;
 
-    // Tier 3: Strict 2-pass transparency sorting (Pass 0: Opaque/Specular/AlphaTest, Pass 1: AlphaBlend/Additive)
+    // Option A: Strict 2-pass transparency sorting with ZERO mid-model cutoffs!
+    // Every instance accepted in Step 2 (`planned_tris`) draws 100% watertight across both passes.
     for pass in 0..2u8 {
         for (ii, inst) in list[..cnt].iter().enumerate() {
-            if tris_drawn >= tri_budget {
-                break;
-            }
             let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
                 continue;
             };
@@ -942,12 +1061,40 @@ pub unsafe fn draw_world_props(
                 continue;
             }
 
-            // Compute VFPU base world transform (locking attached props onto animated parent `r_hand` bone!)
+            // Compute VFPU base world transform (locking attached props onto exact Xbox named marker & animated bone!)
             let mut m_world = Mat4::from_trs_zyx(inst.pos, inst.rot[0], inst.rot[1], inst.rot[2], [inst.scale; 3]);
             if inst.attached_to != u16::MAX {
-                for &(hname, hm) in &hand_cache[..hand_cache_cnt] {
-                    if hname == inst.attached_to {
-                        m_world = hm.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
+                for &(pname, pmidx, pbslot, pmw) in &parent_cache[..parent_cache_cnt] {
+                    if pname == inst.attached_to {
+                        if let Some(pmodel) = models.get(pmidx as usize) {
+                            let mut matched = false;
+                            if inst.attach_marker_hash != 0 {
+                                let mc = (pmodel.marker_count as usize).min(8);
+                                for mk in &pmodel.markers[..mc] {
+                                    if mk.name_hash == inst.attach_marker_hash {
+                                        let m_attach = if pbslot != u8::MAX && (mk.limb_idx as usize) < 11 {
+                                            pmw.mul(&biped_bones[pbslot as usize][mk.limb_idx as usize])
+                                                .mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
+                                        } else {
+                                            pmw.mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
+                                        };
+                                        m_world = m_attach.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !matched && pbslot != u8::MAX && !inst.seated {
+                                let m_hand = pmw
+                                    .mul(&biped_bones[pbslot as usize][6])
+                                    .mul(&Mat4::from_translation(Vec3::new(
+                                        pmodel.hand_marker[0],
+                                        pmodel.hand_marker[1],
+                                        pmodel.hand_marker[2],
+                                    )));
+                                m_world = m_hand.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
+                            }
+                        }
                         break;
                     }
                 }
@@ -967,7 +1114,7 @@ pub unsafe fn draw_world_props(
                 }
                 let verts = prop_verts(bytes, part);
                 let pt_tris = (verts.len() / 3) as u32;
-                if pt_tris == 0 || (tris_drawn > 0 && tris_drawn + pt_tris > tri_budget) {
+                if pt_tris == 0 {
                     continue;
                 }
 

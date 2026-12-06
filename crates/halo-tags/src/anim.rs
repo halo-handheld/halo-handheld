@@ -1175,3 +1175,100 @@ pub fn extract_biped_idle_pose(
     let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2)?;
     Some((clip.limb_quats[0], clip.limb_dpos[0]))
 }
+
+
+/// Extract a biped's natural seated/driver/pilot `.antr` pose (`w-driver idle`, `p-rider`, `chair`, `seat`, etc.)
+/// so Bridge pilots, Warthog drivers/gunners, and seated crewmen render with authentic Bungie seated posture.
+pub fn extract_biped_sit_pose(
+    map: &HaloMap,
+    mode_path: &str,
+    mode_nodes: &[crate::model::ModelNode],
+) -> Option<([[i8; 4]; 11], [[i16; 3]; 11])> {
+    if mode_nodes.is_empty() {
+        return None;
+    }
+    let mode_tid = map
+        .tags
+        .iter()
+        .find(|t| t.class == *b"edom" && t.path.eq_ignore_ascii_case(mode_path))
+        .map(|t| t.id);
+    let mut antr_path: Option<String> = None;
+    if let Some(mtid) = mode_tid {
+        for t in &map.tags {
+            if t.class != *b"dpib" || t.data_va < map.magic_delta {
+                continue;
+            }
+            let off = (t.data_va - map.magic_delta) as usize;
+            if r_u32(&map.data, off + 0x34) == Some(mtid) {
+                if let Some(atid) = r_u32(&map.data, off + 0x44) {
+                    if let Some(atag) = map.tags.iter().find(|x| x.id == atid && x.class == *b"rtna") {
+                        antr_path = Some(atag.path.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if antr_path.is_none() {
+        if let Some(atag) = map.tags.iter().find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(mode_path)) {
+            antr_path = Some(atag.path.clone());
+        } else {
+            let low = mode_path.to_ascii_lowercase();
+            let dir_key = low.split('\\').nth(1).unwrap_or("");
+            if !dir_key.is_empty() {
+                if let Some(atag) = map.tags.iter().find(|t| {
+                    t.class == *b"rtna"
+                        && t.path.to_ascii_lowercase().starts_with("characters\\")
+                        && t.path.to_ascii_lowercase().contains(dir_key)
+                }) {
+                    antr_path = Some(atag.path.clone());
+                }
+            }
+        }
+    }
+    let antr_path = antr_path?;
+    let atag = map
+        .tags
+        .iter()
+        .find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(&antr_path))?;
+    if atag.data_va < map.magic_delta {
+        return None;
+    }
+    let aoff = (atag.data_va - map.magic_delta) as usize;
+    let anim_cnt = r_u32(&map.data, aoff + 0x74)? as usize;
+    let anim_va = r_u32(&map.data, aoff + 0x78)?;
+    if anim_cnt == 0 || anim_va < map.magic_delta {
+        return None;
+    }
+    let abase = (anim_va - map.magic_delta) as usize;
+    let mut anims: Vec<(usize, String)> = Vec::with_capacity(anim_cnt);
+    for ai in 0..anim_cnt {
+        let ao = abase + ai * 180;
+        if ao + 180 > map.data.len() { break; }
+        let raw = &map.data[ao..ao + 32];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
+        anims.push((ao, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
+    }
+    let pats = [
+        "w-driver idle",
+        "c-driver idle",
+        "p-rider",
+        "passenger idle",
+        "w-passenger idle",
+        "chair",
+        "seat",
+        "driver idle",
+    ];
+    let mut chosen_ao: Option<usize> = None;
+    'outer: for pat in pats {
+        for (ao, nm) in &anims {
+            if nm.contains(pat) && !nm.contains("enter") && !nm.contains("exit") {
+                chosen_ao = Some(*ao);
+                break 'outer;
+            }
+        }
+    }
+    let ao = chosen_ao?;
+    let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2)?;
+    Some((clip.limb_quats[0], clip.limb_dpos[0]))
+}

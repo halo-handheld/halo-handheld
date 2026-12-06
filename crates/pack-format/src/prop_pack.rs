@@ -11,7 +11,7 @@
 use core::mem::size_of;
 
 pub const PROP_PACK_MAGIC: [u8; 4] = *b"HPRP";
-pub const PROP_PACK_VERSION: u32 = 4;
+pub const PROP_PACK_VERSION: u32 = 5;
 
 pub const PROP_KIND_SCENERY: u8 = 0;
 pub const PROP_KIND_MACHINE: u8 = 1;
@@ -227,6 +227,17 @@ pub struct PackPropPart {
     pub skin_off: u32,
 }
 
+/// Named model marker cooked from Xbox `mode.markers` (`pipe_in_hand`, `mouth01`, `driver`, `gunner`, etc.).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackPropMarker {
+    pub name_hash: u32,
+    /// Articulated limb index (`0..10`) for bipeds, or `0xFF` for static/vehicle models.
+    pub limb_idx: u8,
+    pub _pad: [u8; 3],
+    pub pos: [f32; 3],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackPropModel {
@@ -248,7 +259,15 @@ pub struct PackPropModel {
     pub idle_quat: [[i8; 4]; 11],
     /// Natural Bungie idle pose joint displacement `[dx, dy, dz]` in mm per limb.
     pub idle_dpos: [[i16; 3]; 11],
-    pub _pad_idle: u16,
+    pub has_sit_pose: u8,
+    pub marker_count: u8,
+    /// Natural Bungie seated/driver pose delta quaternion per limb (`w-driver idle`, `chair`, `passenger idle`).
+    pub sit_quat: [[i8; 4]; 11],
+    /// Natural Bungie seated/driver pose joint displacement `[dx, dy, dz]` in mm per limb.
+    pub sit_dpos: [[i16; 3]; 11],
+    pub _pad_sit: u16,
+    /// Up to 8 hashed named Xbox `mode.markers` for exact `objects_attach` / `vehicle_load_magic` placement.
+    pub markers: [PackPropMarker; 8],
 }
 
 #[repr(C)]

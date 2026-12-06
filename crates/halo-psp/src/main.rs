@@ -675,7 +675,7 @@ unsafe fn psp_main_inner() {
     let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(2 * 1024 * 1024) {
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(3 * 1024 * 1024) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, 2 * 1024 * 1024);
         let sh_paths: &[&[u8]] = if map_tag == "A30" {
@@ -930,6 +930,7 @@ unsafe fn psp_main_inner() {
     let mut next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
     let mut last_ge_ms: f32 = 0.0;
     let mut ge_in_flight: bool = false;
+    let mut draw_fb_parity: bool = false;
     let mut ge_kick_us: u32 = 0;
 
     loop {
@@ -1107,6 +1108,7 @@ unsafe fn psp_main_inner() {
                 sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                 last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, GE_FINISH_US.load(Ordering::Relaxed)));
                 sys::sceGuSwapBuffers();
+            draw_fb_parity = !draw_fb_parity;
                 ge_in_flight = false;
             }
             if let Some(_new_len) = streamer.try_switch(target_bsp, true) {
@@ -1257,6 +1259,7 @@ unsafe fn psp_main_inner() {
                 sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                 last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, GE_FINISH_US.load(Ordering::Relaxed)));
                 sys::sceGuSwapBuffers();
+            draw_fb_parity = !draw_fb_parity;
                 ge_in_flight = false;
             }
             let m = mission_by_id(target_mid);
@@ -1380,6 +1383,7 @@ unsafe fn psp_main_inner() {
             last_vcount = now_vcount;
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
             sys::sceGuSwapBuffers();
+            draw_fb_parity = !draw_fb_parity;
             let _ = ge_in_flight;
             ge_in_flight = false;
             let _ = ge_in_flight;
@@ -1455,7 +1459,7 @@ unsafe fn psp_main_inner() {
             (0.75f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
             // Retail Halo CE interior close-up near plane (`0.10 wu` = 30cm) so over-the-shoulder shots never slice characters!
-            (0.10f32, 115.0f32, 120.0f32, 120.0f32)
+            (0.020f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
             // Tier 3 expanded outdoor view distance: full Halo valley, mountains, Warthogs & ring cleanly visible!
             (0.22f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
@@ -1733,7 +1737,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 11_000 } else if hs_cam_active { 9_200 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if view_cfg.distant_terrain != 0 { 9_000 } else { 11_000 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2095,8 +2099,9 @@ unsafe fn psp_main_inner() {
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let cap = if in_cin { 6_500u32 } else { 4_200u32 };
-                let prop_budget = 14_750u32.saturating_sub(triangles_drawn + fp_reserve).min(cap);
+                let frame_ceiling = if in_cin { 26_000u32 } else { 22_000u32 };
+                let cap = if in_cin { 16_000u32 } else { 12_000u32 };
+                let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
                     script_loader::loaded_script_bytes(),
@@ -2262,7 +2267,7 @@ unsafe fn psp_main_inner() {
 
             #[cfg(feature = "profiler")]
             if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < 6480 && (frame_idx % 120) == 0) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
-                let src_fb = if (frame_idx & 1) == 0 {
+                let src_fb = if !draw_fb_parity {
                     fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
                 } else {
                     fbp1.as_mut_ptr_direct_to_vram() as *mut c_void
@@ -2318,6 +2323,7 @@ unsafe fn psp_main_inner() {
             }
 
             sys::sceGuSwapBuffers();
+            draw_fb_parity = !draw_fb_parity;
             ge_in_flight = false;
         } else {
             ge_in_flight = true;
