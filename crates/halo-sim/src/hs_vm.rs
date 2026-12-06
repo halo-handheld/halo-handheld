@@ -209,6 +209,7 @@ pub struct HsObjOverride {
     pub attached_to: u16,
     pub attach_offset: [f32; 3],
     pub seated: bool,
+    pub is_moving: bool,
     pub cut_anim_idx: u16,
     pub cut_anim_tick: u16,
     pub cut_anim_total: u16,
@@ -235,6 +236,7 @@ impl HsObjOverride {
         attached_to: u16::MAX,
         attach_offset: [0.0; 3],
         seated: false,
+        is_moving: false,
         cut_anim_idx: u16::MAX,
         cut_anim_tick: 0,
         cut_anim_total: 0,
@@ -837,6 +839,10 @@ impl HsVm {
             o.rec_total = total_ticks.max(1);
             o.rec_delete_on_end = delete_on_end;
             o.rec_delta = [0.0; 3];
+            o.cut_anim_idx = u16::MAX;
+            o.cut_anim_tick = 0;
+            o.cut_anim_total = 0;
+            o.is_moving = false;
         }
     }
 
@@ -1070,6 +1076,7 @@ impl HsVm {
                     let pitch = (p0 + (p1 - p0) * frac).clamp(-1.35, 1.35);
                     let tx = (k0.tx_q as f32) * (1.0 / 127.0);
                     let ty = (k0.ty_q as f32) * (1.0 / 127.0);
+                    o.is_moving = tx.abs() > 0.08 || ty.abs() > 0.08;
 
                     o.yaw = yaw;
                     o.has_yaw = true;
@@ -1083,11 +1090,11 @@ impl HsVm {
                     let speed_per_tick = if is_aircraft {
                         0.32f32 // ~9.6 wu/s Pelican/Longsword flight
                     } else if is_vehicle {
-                        0.17f32 // ~5.1 wu/s Warthog drive
-                    } else if (k0.ctrl_flags & 0x0002) != 0 {
-                        0.042f32 // ~1.25 wu/s deliberate walk
+                        0.15f32 // ~4.5 wu/s Warthog/Scorpion drive
+                    } else if (k0.ctrl_flags & 0x0202) != 0 {
+                        0.020f32 // ~0.60 wu/s retail Halo CE biped walk (calibrated against Bungie Bridge flags!)
                     } else {
-                        0.062f32 // ~1.85 wu/s brisk walk/jog
+                        0.042f32 // ~1.26 wu/s retail Halo CE biped run/jog
                     };
                     let (sy, cy) = crate::sim_sin_cos(yaw);
                     let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
@@ -1113,6 +1120,7 @@ impl HsVm {
                 if o.rec_tick >= o.rec_total {
                     o.anim_mode = HS_ANIM_IDLE;
                     o.rec_anim_idx = u16::MAX;
+                    o.is_moving = false;
                     if o.rec_delete_on_end && fin_del_cnt < finished_deletes.len() {
                         finished_deletes[fin_del_cnt] = o.name_idx;
                         fin_del_cnt += 1;
@@ -2641,6 +2649,8 @@ impl HsVm {
                             let o = &mut self.obj_overrides[i];
                             o.anim_mode = HS_ANIM_CUSTOM;
                             o.anim_tick = 0;
+                            o.rec_anim_idx = u16::MAX;
+                            o.is_moving = false;
                             if let Some((ci, tot)) = found_clip {
                                 o.cut_anim_idx = ci;
                                 o.cut_anim_tick = 0;

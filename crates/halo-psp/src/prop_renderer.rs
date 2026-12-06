@@ -10,28 +10,48 @@ use core::ptr;
 use halo_prof::Arena;
 use halo_sim::World;
 use pack_format::prop_pack::{
-    parse_prop_header, prop_models, prop_parts, prop_placements, prop_texture_pixels,
+    parse_prop_header, prop_models, prop_part_skin, prop_parts, prop_placements, prop_texture_pixels,
     prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
-    PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_FLAG_NOT_PLACED_AUTO, PROP_KIND_SCENERY,
-    PROP_KIND_SKY, PROP_MODEL_BIPED, PROP_TEX_RGB565,
+    PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_BLEND_SPECULAR, PROP_FLAG_NOT_PLACED_AUTO,
+    PROP_KIND_SCENERY, PROP_KIND_SKY, PROP_MODEL_BIPED, PROP_TEX_RGB565,
 };
 use psp::sys::{
-    self, AlphaFunc, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
-    IoWhence, MatrixMode, MipmapLevel, ScePspFVector3, TextureColorComponent, TextureEffect,
-    TextureFilter, TexturePixelFormat, VertexType,
+    self, AlphaFunc, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
+    IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3,
+    ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat,
+    VertexType,
 };
+use psp_math::{Mat4, Vec3};
 
 const PROP_PACK_CAP: usize = 4096 * 1024;
 const MAX_VISIBLE_PROPS: usize = 64;
+/// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 16,384 x 20 B = 640 KB`).
+const SKIN_VERTS_PER_FRAME: usize = 16_384;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SkinnedPropVert {
+    u: i16,
+    v: i16,
+    color: u16,
+    _pad: u16,
+    x: f32,
+    y: f32,
+    z: f32,
+}
 
 struct PropPackSlot {
     buf_ptr: *mut u8,
     len: usize,
+    skin_ptr: *mut SkinnedPropVert,
+    skin_frame_idx: usize,
 }
 
 static mut PROP_PACK: PropPackSlot = PropPackSlot {
     buf_ptr: ptr::null_mut(),
     len: 0,
+    skin_ptr: ptr::null_mut(),
+    skin_frame_idx: 0,
 };
 
 /// Return the currently loaded `props.hpak` byte slice for zero-alloc simulation collision.
@@ -71,6 +91,10 @@ pub unsafe fn alloc_prop_slab(arena: &mut Arena) -> bool {
     if let Ok(p) = arena.alloc_aligned(PROP_PACK_CAP, 16) {
         PROP_PACK.buf_ptr = p;
         PROP_PACK.len = 0;
+        let skin_bytes = SKIN_VERTS_PER_FRAME * 2 * core::mem::size_of::<SkinnedPropVert>();
+        if let Ok(sp) = arena.alloc_aligned(skin_bytes, 16) {
+            PROP_PACK.skin_ptr = sp as *mut SkinnedPropVert;
+        }
         true
     } else {
         false
@@ -124,8 +148,114 @@ pub unsafe fn load_map_props(
     world.load_props_pack(slice, apply_unarmed_profile)
 }
 
+/// Tier 3: Live dynamic point light (muzzle flash, plasma bolt, explosion, Chief flashlight).
+#[derive(Clone, Copy, Debug)]
+pub struct DynLight {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub color: [f32; 3],
+}
+
+/// Evaluate up to 4 dynamic point lights at world position `pos`, returning an additive RGB tint (`0x00BBGGRR`, or `0` if unlit).
 #[inline]
-unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex) {
+pub fn eval_dyn_light_abgr(pos: [f32; 3], lights: &[DynLight]) -> u32 {
+    if lights.is_empty() {
+        return 0;
+    }
+    let mut r = 0.0f32;
+    let mut g = 0.0f32;
+    let mut b = 0.0f32;
+    for l in lights {
+        if l.radius <= 0.1 {
+            continue;
+        }
+        let dx = pos[0] - l.pos[0];
+        let dy = pos[1] - l.pos[1];
+        let dz = pos[2] - l.pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let r2 = l.radius * l.radius;
+        if d2 >= r2 {
+            continue;
+        }
+        let att = 1.0 - psp_math::sqrtf_approx(d2) / l.radius;
+        let w = att * att;
+        r += l.color[0] * w;
+        g += l.color[1] * w;
+        b += l.color[2] * w;
+    }
+    if r < 0.04 && g < 0.04 && b < 0.04 {
+        return 0;
+    }
+    let ri = (r.min(0.85) * 255.0) as u32;
+    let gi = (g.min(0.85) * 255.0) as u32;
+    let bi = (b.min(0.85) * 255.0) as u32;
+    (bi << 16) | (gi << 8) | ri
+}
+
+#[inline]
+fn add_abgr_clamped(a: u32, b: u32) -> u32 {
+    let r = ((a & 0xFF) + (b & 0xFF)).min(220);
+    let g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)).min(220);
+    let bl = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)).min(220);
+    (bl << 16) | (g << 8) | r
+}
+
+#[inline]
+fn mat4_to_psp(m: Mat4) -> ScePspFMatrix4 {
+    ScePspFMatrix4 {
+        x: ScePspFVector4 { x: m.cols[0][0], y: m.cols[0][1], z: m.cols[0][2], w: m.cols[0][3] },
+        y: ScePspFVector4 { x: m.cols[1][0], y: m.cols[1][1], z: m.cols[1][2], w: m.cols[1][3] },
+        z: ScePspFVector4 { x: m.cols[2][0], y: m.cols[2][1], z: m.cols[2][2], w: m.cols[2][3] },
+        w: ScePspFVector4 { x: m.cols[3][0], y: m.cols[3][1], z: m.cols[3][2], w: m.cols[3][3] },
+    }
+}
+
+/// Tier 3: Zero-alloc LRU eDRAM VRAM texture cache carved from spare `bsp_vram_slab` tail (`<= 16` x 32 KB slots).
+const MAX_PROP_VRAM_SLOTS: usize = 16;
+const PROP_VRAM_SLOT_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy)]
+struct VramSlot {
+    tex_index: u16,
+    last_used: u32,
+}
+
+struct PropVramCache {
+    base_ptr: *mut u8,
+    slot_count: usize,
+    clock: u32,
+    slots: [VramSlot; MAX_PROP_VRAM_SLOTS],
+}
+
+static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
+    base_ptr: ptr::null_mut(),
+    slot_count: 0,
+    clock: 0,
+    slots: [VramSlot { tex_index: u16::MAX, last_used: 0 }; MAX_PROP_VRAM_SLOTS],
+};
+
+/// Configure (or reset) the spare eDRAM VRAM tail available for caching hot 128x128 prop textures.
+pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
+    PROP_VRAM_CACHE.clock = 0;
+    let sp = &raw mut PROP_VRAM_CACHE.slots as *mut VramSlot;
+    for i in 0..MAX_PROP_VRAM_SLOTS {
+        (*sp.add(i)).tex_index = u16::MAX;
+        (*sp.add(i)).last_used = 0;
+    }
+    if ptr.is_null() || cap < PROP_VRAM_SLOT_BYTES {
+        PROP_VRAM_CACHE.base_ptr = ptr::null_mut();
+        PROP_VRAM_CACHE.slot_count = 0;
+        return;
+    }
+    let aligned = ((ptr as usize) + 15) & !15;
+    let waste = aligned - (ptr as usize);
+    let usable = cap.saturating_sub(waste);
+    PROP_VRAM_CACHE.base_ptr = aligned as *mut u8;
+    PROP_VRAM_CACHE.slot_count = (usable / PROP_VRAM_SLOT_BYTES).min(MAX_PROP_VRAM_SLOTS);
+}
+
+#[inline]
+unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     let Some(px) = prop_texture_pixels(bytes, td) else {
         return;
     };
@@ -134,6 +264,40 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex) {
     } else {
         TexturePixelFormat::Psm4444
     };
+    // Tier 3 LRU eDRAM cache lookup / upload for hot 64x64 and 128x128 prop textures!
+    let mut tex_ptr = px.as_ptr() as *const c_void;
+    let sc = PROP_VRAM_CACHE.slot_count;
+    if sc > 0 && px.len() <= PROP_VRAM_SLOT_BYTES && !PROP_VRAM_CACHE.base_ptr.is_null() {
+        PROP_VRAM_CACHE.clock = PROP_VRAM_CACHE.clock.wrapping_add(1);
+        let clk = PROP_VRAM_CACHE.clock;
+        let mut hit_slot: Option<usize> = None;
+        let mut lru_slot = 0usize;
+        let mut lru_clk = u32::MAX;
+        for i in 0..sc {
+            if PROP_VRAM_CACHE.slots[i].tex_index == tex_index {
+                hit_slot = Some(i);
+                break;
+            }
+            if PROP_VRAM_CACHE.slots[i].tex_index == u16::MAX {
+                lru_slot = i;
+                lru_clk = 0;
+            } else if PROP_VRAM_CACHE.slots[i].last_used < lru_clk {
+                lru_clk = PROP_VRAM_CACHE.slots[i].last_used;
+                lru_slot = i;
+            }
+        }
+        let slot_i = if let Some(hi) = hit_slot {
+            PROP_VRAM_CACHE.slots[hi].last_used = clk;
+            hi
+        } else {
+            let dst = PROP_VRAM_CACHE.base_ptr.add(lru_slot * PROP_VRAM_SLOT_BYTES);
+            ptr::copy_nonoverlapping(px.as_ptr(), dst, px.len());
+            PROP_VRAM_CACHE.slots[lru_slot] = VramSlot { tex_index, last_used: clk };
+            lru_slot
+        };
+        tex_ptr = PROP_VRAM_CACHE.base_ptr.add(slot_i * PROP_VRAM_SLOT_BYTES) as *const c_void;
+    }
+
     sys::sceGuTexMode(fmt, 0, 0, 0);
     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
     sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
@@ -143,10 +307,198 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex) {
         td.width as i32,
         td.height as i32,
         td.width as i32,
-        px.as_ptr() as *const c_void,
+        tex_ptr,
     );
 }
 
+/// Tier 3: Compute true 11-bone articulated biped skeleton via VFPU `Mat4::mul`!
+/// Order: `[0=pelvis, 1=torso, 2=head, 3=l_upperarm, 4=l_forearm, 5=r_upperarm, 6=r_forearm,
+///          7=l_thigh, 8=l_calf, 9=r_thigh, 10=r_calf]`.
+/// Uses exact Bungie `PackCutAnimFrame` deltas when in `custom_animation`, and layers natural
+/// idle/walk/seated articulation ON TOP of each biped's cooked `.antr` `idle_quat`/`idle_dpos`
+/// so no character on any mission ever reverts to horizontal bind T-pose!
+fn eval_biped_hierarchy(
+    world: &World,
+    script_bytes: &[u8],
+    model: &PackPropModel,
+    inst: &DrawInst,
+) -> [Mat4; 11] {
+    let piv = &model.limb_pivots;
+    let inv127 = 1.0f32 / 127.0;
+
+    if inst.cut_anim_idx != u16::MAX && !script_bytes.is_empty() {
+        if let Some(shdr) = pack_format::script_pack::parse_script_header(script_bytes) {
+            let clips = pack_format::script_pack::script_cut_anims(script_bytes, shdr);
+            let frames = pack_format::script_pack::script_cut_frames(script_bytes, shdr);
+            if let Some(clip) = clips.get(inst.cut_anim_idx as usize) {
+                let fc = clip.frame_count as usize;
+                let fs = clip.frame_start as usize;
+                if fc > 0 && fs + fc <= frames.len() {
+                    let kf_f = if clip.orig_ticks > 1 && fc > 1 {
+                        (inst.cut_anim_tick.min(clip.orig_ticks) as f32 / clip.orig_ticks as f32) * (fc - 1) as f32
+                    } else {
+                        0.0
+                    };
+                    let f0 = (kf_f as usize).min(fc - 1);
+                    let f1 = (f0 + 1).min(fc - 1);
+                    let frac = (kf_f - f0 as f32).clamp(0.0, 1.0);
+                    let fr0 = &frames[fs + f0];
+                    let fr1 = &frames[fs + f1];
+                    // Apply cumulative `animation->frame_info` root displacement & yaw turn (OpenCE)!
+                    let rpx = ((fr0.root_pos[0] as f32) + ((fr1.root_pos[0] - fr0.root_pos[0]) as f32) * frac) * 0.001;
+                    let rpy = ((fr0.root_pos[1] as f32) + ((fr1.root_pos[1] - fr0.root_pos[1]) as f32) * frac) * 0.001;
+                    let rpz = ((fr0.root_pos[2] as f32) + ((fr1.root_pos[2] - fr0.root_pos[2]) as f32) * frac) * 0.001;
+                    let ryaw = ((fr0.root_yaw as f32) + ((fr1.root_yaw - fr0.root_yaw) as f32) * frac) * 0.001;
+                    let m_root = Mat4::from_translation(Vec3::new(rpx, rpy, rpz))
+                        .mul(&Mat4::from_rotation_z(ryaw));
+
+                    let mut out = [Mat4::IDENTITY; 11];
+                    for li in 0..11 {
+                        let q0 = [
+                            fr0.limb_quat[li][0] as f32 * inv127,
+                            fr0.limb_quat[li][1] as f32 * inv127,
+                            fr0.limb_quat[li][2] as f32 * inv127,
+                            fr0.limb_quat[li][3] as f32 * inv127,
+                        ];
+                        let q1 = [
+                            fr1.limb_quat[li][0] as f32 * inv127,
+                            fr1.limb_quat[li][1] as f32 * inv127,
+                            fr1.limb_quat[li][2] as f32 * inv127,
+                            fr1.limb_quat[li][3] as f32 * inv127,
+                        ];
+                        let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+                        let sgn = if dot < 0.0 { -1.0 } else { 1.0 };
+                        let mut dq = [
+                            q0[0] + (q1[0] * sgn - q0[0]) * frac,
+                            q0[1] + (q1[1] * sgn - q0[1]) * frac,
+                            q0[2] + (q1[2] * sgn - q0[2]) * frac,
+                            q0[3] + (q1[3] * sgn - q0[3]) * frac,
+                        ];
+                        let lsq = dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3];
+                        if lsq > 1e-6 {
+                            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+                            dq[0] *= inv; dq[1] *= inv; dq[2] *= inv; dq[3] *= inv;
+                        } else {
+                            dq = [0.0, 0.0, 0.0, 1.0];
+                        }
+                        let dp = [
+                            ((fr0.limb_dpos[li][0] as f32) + ((fr1.limb_dpos[li][0] - fr0.limb_dpos[li][0]) as f32) * frac) * 0.001,
+                            ((fr0.limb_dpos[li][1] as f32) + ((fr1.limb_dpos[li][1] - fr0.limb_dpos[li][1]) as f32) * frac) * 0.001,
+                            ((fr0.limb_dpos[li][2] as f32) + ((fr1.limb_dpos[li][2] - fr0.limb_dpos[li][2]) as f32) * frac) * 0.001,
+                        ];
+                        let bp = piv[li];
+                        // Exact Bungie global skinning + cumulative frame_info root motion!
+                        let m_local = Mat4::from_translation(Vec3::new(bp[0] + dp[0], bp[1] + dp[1], bp[2] + dp[2]))
+                            .mul(&Mat4::from_quat(dq))
+                            .mul(&Mat4::from_translation(Vec3::new(-bp[0], -bp[1], -bp[2])));
+                        out[li] = m_root.mul(&m_local);
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 1. Build base natural Bungie idle pose (`base[li]`) & idle-space joint pivots (`ipiv[li]`) from cooked `.antr`!
+    let mut base = [Mat4::IDENTITY; 11];
+    let mut ipiv = *piv;
+    for li in 0..11 {
+        let mut iq = [
+            model.idle_quat[li][0] as f32 * inv127,
+            model.idle_quat[li][1] as f32 * inv127,
+            model.idle_quat[li][2] as f32 * inv127,
+            model.idle_quat[li][3] as f32 * inv127,
+        ];
+        let lsq = iq[0] * iq[0] + iq[1] * iq[1] + iq[2] * iq[2] + iq[3] * iq[3];
+        if lsq > 1e-6 {
+            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            iq[0] *= inv; iq[1] *= inv; iq[2] *= inv; iq[3] *= inv;
+        } else {
+            iq = [0.0, 0.0, 0.0, 1.0];
+        }
+        let idp = [
+            model.idle_dpos[li][0] as f32 * 0.001,
+            model.idle_dpos[li][1] as f32 * 0.001,
+            model.idle_dpos[li][2] as f32 * 0.001,
+        ];
+        let bp = piv[li];
+        ipiv[li] = [bp[0] + idp[0], bp[1] + idp[1], bp[2] + idp[2]];
+        base[li] = Mat4::from_translation(Vec3::new(ipiv[li][0], ipiv[li][1], ipiv[li][2]))
+            .mul(&Mat4::from_quat(iq))
+            .mul(&Mat4::from_translation(Vec3::new(-bp[0], -bp[1], -bp[2])));
+    }
+
+    // 2. Layer subtle hierarchical breathing / walking / seated articulation ON TOP of the natural Bungie idle pose!
+    let mut root_delta = Vec3::ZERO;
+    let mut e = [[0.0f32; 3]; 11];
+    let phase = ((world.hs_vm.ticks_executed.wrapping_add(inst.anim_tick as u32) as f32)
+        + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
+    let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
+    let is_walking = inst.is_moving && !inst.seated;
+
+    let (s_bob, _) = halo_sim::sim_sin_cos(phase * 11.0);
+    if is_walking {
+        root_delta.z = s_bob.abs() * 0.022;
+    } else if inst.seated {
+        root_delta.z = -0.14;
+    }
+    let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.2 } else { 1.3 });
+    e[1] = [0.0, st * if is_talking { 0.04 } else { 0.015 }, st * 0.03];
+    let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 3.4 } else { 1.0 });
+    let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.5 + 0.8);
+    e[2] = [0.0, sh1 * if is_talking { 0.09 } else { 0.03 }, sh2 * 0.14];
+
+    if is_walking {
+        let (sw, cw) = halo_sim::sim_sin_cos(phase * 5.8);
+        e[3] = [0.0, sw * 0.34, 0.0];
+        e[4] = [0.0, (-0.18 - sw.max(0.0) * 0.24), 0.0];
+        e[5] = [0.0, -sw * 0.34, 0.0];
+        e[6] = [0.0, (-0.18 - (-sw).max(0.0) * 0.24), 0.0];
+        e[7] = [0.0, -sw * 0.44, 0.0];
+        e[8] = [0.0, (0.12 + cw.max(0.0) * 0.42), 0.0];
+        e[9] = [0.0, sw * 0.44, 0.0];
+        e[10] = [0.0, (0.12 + (-cw).max(0.0) * 0.42), 0.0];
+    } else if inst.seated {
+        let (stype, _) = halo_sim::sim_sin_cos(phase * 4.5);
+        e[3] = [0.0, -0.32 + stype * 0.05, 0.0];
+        e[4] = [0.0, -0.52 - stype * 0.08, 0.0];
+        e[5] = [0.0, -0.32 - stype * 0.05, 0.0];
+        e[6] = [0.0, -0.52 + stype * 0.08, 0.0];
+        e[7] = [0.0, -1.22, 0.0];
+        e[8] = [0.0, 1.20, 0.0];
+        e[9] = [0.0, -1.22, 0.0];
+        e[10] = [0.0, 1.20, 0.0];
+    } else if is_talking {
+        let (sg, _) = halo_sim::sim_sin_cos(phase * 2.8);
+        e[3] = [0.0, -0.08 + sg * 0.08, 0.0];
+        e[4] = [0.0, -0.14 + sg * 0.10, 0.0];
+        e[5] = [0.0, -0.10 - sg * 0.09, 0.0];
+        e[6] = [0.0, -0.18 - sg * 0.12, 0.0];
+    }
+
+    let m_pelvis = Mat4::from_translation(root_delta)
+        .mul(&Mat4::from_pivot_euler(ipiv[0], e[0][0], e[0][1], e[0][2]));
+    let m_torso = m_pelvis.mul(&Mat4::from_pivot_euler(ipiv[1], e[1][0], e[1][1], e[1][2]));
+    let m_head = m_torso.mul(&Mat4::from_pivot_euler(ipiv[2], e[2][0], e[2][1], e[2][2]));
+    let m_l_uarm = m_torso.mul(&Mat4::from_pivot_euler(ipiv[3], e[3][0], e[3][1], e[3][2]));
+    let m_l_farm = m_l_uarm.mul(&Mat4::from_pivot_euler(ipiv[4], e[4][0], e[4][1], e[4][2]));
+    let m_r_uarm = m_torso.mul(&Mat4::from_pivot_euler(ipiv[5], e[5][0], e[5][1], e[5][2]));
+    let m_r_farm = m_r_uarm.mul(&Mat4::from_pivot_euler(ipiv[6], e[6][0], e[6][1], e[6][2]));
+    let m_l_thigh = m_pelvis.mul(&Mat4::from_pivot_euler(ipiv[7], e[7][0], e[7][1], e[7][2]));
+    let m_l_calf = m_l_thigh.mul(&Mat4::from_pivot_euler(ipiv[8], e[8][0], e[8][1], e[8][2]));
+    let m_r_thigh = m_pelvis.mul(&Mat4::from_pivot_euler(ipiv[9], e[9][0], e[9][1], e[9][2]));
+    let m_r_calf = m_r_thigh.mul(&Mat4::from_pivot_euler(ipiv[10], e[10][0], e[10][1], e[10][2]));
+
+    let anim = [
+        m_pelvis, m_torso, m_head, m_l_uarm, m_l_farm, m_r_uarm, m_r_farm,
+        m_l_thigh, m_l_calf, m_r_thigh, m_r_calf,
+    ];
+    let mut out = [Mat4::IDENTITY; 11];
+    for li in 0..11 {
+        out[li] = anim[li].mul(&base[li]);
+    }
+    out
+}
 #[inline]
 fn sphere_in_frustum(planes: &[[f32; 4]; 6], pos: [f32; 3], rad: f32) -> bool {
     for p in planes {
@@ -170,8 +522,10 @@ struct DrawInst {
     anim_tick: u16,
     name_idx: i16,
     seated: bool,
+    is_moving: bool,
     cut_anim_idx: u16,
     cut_anim_tick: u16,
+    attached_to: u16,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -183,6 +537,7 @@ pub unsafe fn draw_world_props(
     cam_pos: [f32; 3],
     is_outdoor: bool,
     fog_abgr: u32,
+    dyn_lights: &[DynLight],
     tri_budget: u32,
     tex_changes: &mut u32,
 ) -> u32 {
@@ -202,8 +557,8 @@ pub unsafe fn draw_world_props(
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
     let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    let max_dist_large = if in_cin { 220.0f32 } else if is_outdoor { 56.0f32 } else { 40.0f32 };
-    let max_dist_small = if in_cin { 160.0f32 } else if is_outdoor { 28.0f32 } else { 34.0f32 };
+    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 115.0f32 } else { 85.0f32 };
+    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 58.0f32 } else { 52.0f32 };
 
     let mut list = [DrawInst {
         model_idx: 0,
@@ -217,8 +572,10 @@ pub unsafe fn draw_world_props(
         anim_tick: 0,
         name_idx: -1,
         seated: false,
+        is_moving: false,
         cut_anim_idx: u16::MAX,
         cut_anim_tick: 0,
+        attached_to: u16::MAX,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -370,7 +727,16 @@ pub unsafe fn draw_world_props(
         {
             continue;
         }
-        let prio = if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 { 0u8 } else { 1u8 };
+        let is_hero_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
+            (m.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE)) != 0
+        });
+        let prio = if in_cinematic && is_hero_mdl {
+            0u8
+        } else if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 {
+            1u8
+        } else {
+            2u8
+        };
         push_inst(DrawInst {
             model_idx: pl.model_index,
             priority: prio,
@@ -383,8 +749,10 @@ pub unsafe fn draw_world_props(
             anim_tick,
             name_idx: pl.name_index,
             seated,
+            is_moving: ov.map_or(false, |o| o.is_moving),
             cut_anim_idx: ov.map_or(u16::MAX, |o| o.cut_anim_idx),
             cut_anim_tick: ov.map_or(0, |o| o.cut_anim_tick),
+            attached_to: ov.map_or(u16::MAX, |o| o.attached_to),
         });
     }
 
@@ -398,7 +766,7 @@ pub unsafe fn draw_world_props(
         let dy = wc[1] - cam_pos[1];
         let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        let lim = if m.radius >= 1.5 { max_dist_large + br } else { 32.0 + br };
+        let lim = if m.radius >= 1.5 { max_dist_large + br } else { 52.0 + br };
         if d2 > lim * lim {
             continue;
         }
@@ -418,8 +786,10 @@ pub unsafe fn draw_world_props(
             anim_tick: 0,
             name_idx: m.name_index,
             seated: false,
+            is_moving: false,
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
+            attached_to: u16::MAX,
         });
     }
 
@@ -452,8 +822,10 @@ pub unsafe fn draw_world_props(
             anim_tick: 0,
             name_idx: -1,
             seated: false,
+            is_moving: false,
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
+            attached_to: u16::MAX,
         });
     }
 
@@ -509,250 +881,295 @@ pub unsafe fn draw_world_props(
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
 
+    // Tier 3: Pre-evaluate VFPU hierarchical skeletal matrices for visible bipeds & cache live `r_hand` attachment matrices!
+    let mut biped_bones = [[Mat4::IDENTITY; 11]; 24];
+    let mut inst_biped_slot = [u8::MAX; MAX_VISIBLE_PROPS];
+    let mut biped_slot_cnt = 0usize;
+    let mut hand_cache = [(u16::MAX, Mat4::IDENTITY); 24];
+    let mut hand_cache_cnt = 0usize;
+
+    for (ii, inst) in list[..cnt].iter().enumerate() {
+        let Some(model) = models.get(inst.model_idx as usize) else { continue };
+        if (model.flags & PROP_MODEL_BIPED) != 0 && biped_slot_cnt < biped_bones.len() {
+            let bones = eval_biped_hierarchy(world, script_bytes, model, inst);
+            biped_bones[biped_slot_cnt] = bones;
+            inst_biped_slot[ii] = biped_slot_cnt as u8;
+            if inst.name_idx >= 0 && hand_cache_cnt < hand_cache.len() {
+                let m_world = Mat4::from_trs_zyx(inst.pos, inst.rot[0], inst.rot[1], inst.rot[2], [inst.scale; 3]);
+                let m_hand = m_world
+                    .mul(&bones[6])
+                    .mul(&Mat4::from_translation(Vec3::new(model.hand_marker[0], model.hand_marker[1], model.hand_marker[2])));
+                hand_cache[hand_cache_cnt] = (inst.name_idx as u16, m_hand);
+                hand_cache_cnt += 1;
+            }
+            biped_slot_cnt += 1;
+        }
+    }
+
     let mut tris_drawn = 0u32;
     let mut last_tex: u16 = u16::MAX;
     let mut last_blend: u8 = 0xFF;
+    let skin_buf_base = if !PROP_PACK.skin_ptr.is_null() {
+        PROP_PACK.skin_frame_idx ^= 1;
+        PROP_PACK.skin_ptr.add(PROP_PACK.skin_frame_idx * SKIN_VERTS_PER_FRAME)
+    } else {
+        ptr::null_mut()
+    };
+    let mut skin_cursor: usize = 0;
 
-    for inst in &list[..cnt] {
-        if tris_drawn >= tri_budget {
-            break;
-        }
-        let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
-            continue;
-        };
-        let parts = prop_parts(bytes, model);
-        if parts.is_empty() {
-            continue;
-        }
-        let mut model_tris = 0u32;
-        for part in parts {
-            model_tris += (prop_verts(bytes, part).len() / 3) as u32;
-        }
-        if model_tris == 0 || (tris_drawn > 0 && tris_drawn + model_tris > tri_budget) {
-            continue;
-        }
-
-        for part in parts {
-            let verts = prop_verts(bytes, part);
-            let pt_tris = (verts.len() / 3) as u32;
-            if pt_tris == 0 {
+    // Tier 3: Strict 2-pass transparency sorting (Pass 0: Opaque/Specular/AlphaTest, Pass 1: AlphaBlend/Additive)
+    for pass in 0..2u8 {
+        for (ii, inst) in list[..cnt].iter().enumerate() {
+            if tris_drawn >= tri_budget {
+                break;
+            }
+            let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
+                continue;
+            };
+            let parts = prop_parts(bytes, model);
+            if parts.is_empty() {
+                continue;
+            }
+            let mut has_pass_parts = false;
+            for part in parts {
+                let is_trans = part.blend == PROP_BLEND_ALPHA_BLEND || part.blend == PROP_BLEND_ADDITIVE;
+                if (pass == 0 && !is_trans) || (pass == 1 && is_trans) {
+                    has_pass_parts = true;
+                    break;
+                }
+            }
+            if !has_pass_parts {
                 continue;
             }
 
-            if part.tex_index != last_tex {
-                if let Some(td) = textures.get(part.tex_index as usize) {
-                    bind_prop_tex(bytes, td);
-                    *tex_changes += 1;
-                    last_tex = part.tex_index;
-                }
-            }
-
-            if part.blend != last_blend {
-                match part.blend {
-                    PROP_BLEND_ALPHA_TEST => {
-                        sys::sceGuEnable(GuState::AlphaTest);
-                        sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x60, 0xFF);
-                        sys::sceGuDisable(GuState::Blend);
-                        sys::sceGuDepthMask(0);
-                        sys::sceGuDisable(GuState::CullFace);
-                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
-                    }
-                    PROP_BLEND_ALPHA_BLEND => {
-                        sys::sceGuDisable(GuState::AlphaTest);
-                        sys::sceGuEnable(GuState::Blend);
-                        sys::sceGuBlendFunc(
-                            BlendOp::Add,
-                            BlendFactor::SrcAlpha,
-                            BlendFactor::OneMinusSrcAlpha,
-                            0,
-                            0,
-                        );
-                        sys::sceGuDepthMask(1);
-                        sys::sceGuDisable(GuState::CullFace);
-                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
-                    }
-                    PROP_BLEND_ADDITIVE => {
-                        sys::sceGuDisable(GuState::AlphaTest);
-                        sys::sceGuEnable(GuState::Blend);
-                        sys::sceGuBlendFunc(
-                            BlendOp::Add,
-                            BlendFactor::SrcAlpha,
-                            BlendFactor::Fix,
-                            0,
-                            0xFFFF_FFFF,
-                        );
-                        sys::sceGuDepthMask(1);
-                        sys::sceGuDisable(GuState::CullFace);
-                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
-                    }
-                    _ => {
-                        sys::sceGuDisable(GuState::AlphaTest);
-                        sys::sceGuDisable(GuState::Blend);
-                        sys::sceGuDepthMask(0);
-                        sys::sceGuEnable(GuState::CullFace);
-                        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+            // Compute VFPU base world transform (locking attached props onto animated parent `r_hand` bone!)
+            let mut m_world = Mat4::from_trs_zyx(inst.pos, inst.rot[0], inst.rot[1], inst.rot[2], [inst.scale; 3]);
+            if inst.attached_to != u16::MAX {
+                for &(hname, hm) in &hand_cache[..hand_cache_cnt] {
+                    if hname == inst.attached_to {
+                        m_world = hm.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
+                        break;
                     }
                 }
-                last_blend = part.blend;
             }
+            let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
+                .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
+            let dyn_abgr = if pass == 0 && inst.dist_sq <= 14.0 * 14.0 {
+                eval_dyn_light_abgr(inst.pos, dyn_lights)
+            } else {
+                0
+            };
 
-            // World transform: Translate(pos) * RotZ(yaw) * RotY(pitch) * RotX(roll) * [DoorSlide] * Translate(center) * Scale(scale)
-            sys::sceGumMatrixMode(MatrixMode::Model);
-            sys::sceGumLoadIdentity();
-            let wp = ScePspFVector3 { x: inst.pos[0], y: inst.pos[1], z: inst.pos[2] };
-            sys::sceGumTranslate(&wp);
-            if inst.rot[0] != 0.0 {
-                sys::sceGumRotateZ(inst.rot[0]);
-            }
-            if inst.rot[1] != 0.0 {
-                sys::sceGumRotateY(inst.rot[1]);
-            }
-            if inst.rot[2] != 0.0 {
-                sys::sceGumRotateX(inst.rot[2]);
-            }
-            if (model.flags & PROP_MODEL_BIPED) != 0 && part.leaf_side >= 10 {
-                let h = (model.scale[2] * 2.0).max(0.5);
-                let z_min = model.center[2] - model.scale[2];
-                // Tier 1: Real cooked Bungie `antr` cutscene skeletal animation (`PackCutAnimClip`)!
-                let mut used_real_antr = false;
-                if inst.cut_anim_idx != u16::MAX && !script_bytes.is_empty() {
-                    if let Some(shdr) = pack_format::script_pack::parse_script_header(script_bytes) {
-                        let clips = pack_format::script_pack::script_cut_anims(script_bytes, shdr);
-                        let frames = pack_format::script_pack::script_cut_frames(script_bytes, shdr);
-                        if let Some(clip) = clips.get(inst.cut_anim_idx as usize) {
-                            let fc = clip.frame_count as usize;
-                            let fs = clip.frame_start as usize;
-                            if fc > 0 && fs + fc <= frames.len() {
-                                let kf_f = if clip.orig_ticks > 1 && fc > 1 {
-                                    (inst.cut_anim_tick.min(clip.orig_ticks) as f32 / clip.orig_ticks as f32) * (fc - 1) as f32
-                                } else {
-                                    0.0
-                                };
-                                let f0 = (kf_f as usize).min(fc - 1);
-                                let f1 = (f0 + 1).min(fc - 1);
-                                let frac = (kf_f - f0 as f32).clamp(0.0, 1.0);
-                                let fr0 = &frames[fs + f0];
-                                let fr1 = &frames[fs + f1];
-                                // Apply root pelvis translation delta
-                                let rdx = ((fr0.root_delta[0] as f32) + ((fr1.root_delta[0] - fr0.root_delta[0]) as f32) * frac) * 0.01;
-                                let rdy = ((fr0.root_delta[1] as f32) + ((fr1.root_delta[1] - fr0.root_delta[1]) as f32) * frac) * 0.01;
-                                let rdz = ((fr0.root_delta[2] as f32) + ((fr1.root_delta[2] - fr0.root_delta[2]) as f32) * frac) * 0.01;
-                                if rdx.abs() > 1e-4 || rdy.abs() > 1e-4 || rdz.abs() > 1e-4 {
-                                    let rv = ScePspFVector3 { x: rdx, y: rdy, z: rdz };
-                                    sys::sceGumTranslate(&rv);
-                                }
-                                let limb_i = ((part.leaf_side - 10) as usize).min(6);
-                                let to_rad = core::f32::consts::PI * (1.0 / 127.0);
-                                let rx = ((fr0.limb_euler[limb_i][0] as f32) + ((fr1.limb_euler[limb_i][0] - fr0.limb_euler[limb_i][0]) as f32) * frac) * to_rad;
-                                let ry = ((fr0.limb_euler[limb_i][1] as f32) + ((fr1.limb_euler[limb_i][1] - fr0.limb_euler[limb_i][1]) as f32) * frac) * to_rad;
-                                let rz = ((fr0.limb_euler[limb_i][2] as f32) + ((fr1.limb_euler[limb_i][2] - fr0.limb_euler[limb_i][2]) as f32) * frac) * to_rad;
-                                let pivot = match part.leaf_side {
-                                    12 => [model.center[0], model.center[1], z_min + h * 0.84],
-                                    11 => [model.center[0], model.center[1], z_min + h * 0.54],
-                                    13 => [model.center[0], model.center[1] + model.scale[1] * 0.45, z_min + h * 0.78],
-                                    14 => [model.center[0], model.center[1] - model.scale[1] * 0.45, z_min + h * 0.78],
-                                    15 => [model.center[0], model.center[1] + model.scale[1] * 0.22, z_min + h * 0.48],
-                                    16 => [model.center[0], model.center[1] - model.scale[1] * 0.22, z_min + h * 0.48],
-                                    _ => [model.center[0], model.center[1], z_min + h * 0.50],
-                                };
-                                if rx.abs() > 1e-4 || ry.abs() > 1e-4 || rz.abs() > 1e-4 {
-                                    let pv = ScePspFVector3 { x: pivot[0], y: pivot[1], z: pivot[2] };
-                                    let npv = ScePspFVector3 { x: -pivot[0], y: -pivot[1], z: -pivot[2] };
-                                    sys::sceGumTranslate(&pv);
-                                    if rz != 0.0 { sys::sceGumRotateZ(rz); }
-                                    if ry != 0.0 { sys::sceGumRotateY(ry); }
-                                    if rx != 0.0 { sys::sceGumRotateX(rx); }
-                                    sys::sceGumTranslate(&npv);
-                                }
-                                used_real_antr = true;
-                            }
+            for part in parts {
+                let is_trans = part.blend == PROP_BLEND_ALPHA_BLEND || part.blend == PROP_BLEND_ADDITIVE;
+                if (pass == 0 && is_trans) || (pass == 1 && !is_trans) {
+                    continue;
+                }
+                let verts = prop_verts(bytes, part);
+                let pt_tris = (verts.len() / 3) as u32;
+                if pt_tris == 0 || (tris_drawn > 0 && tris_drawn + pt_tris > tri_budget) {
+                    continue;
+                }
+
+                if part.tex_index != last_tex {
+                    if let Some(td) = textures.get(part.tex_index as usize) {
+                        bind_prop_tex(bytes, td, part.tex_index);
+                        *tex_changes += 1;
+                        last_tex = part.tex_index;
+                    }
+                }
+
+                let eff_blend = if part.blend == PROP_BLEND_SPECULAR { 0 } else { part.blend };
+                if eff_blend != last_blend {
+                    match eff_blend {
+                        PROP_BLEND_ALPHA_TEST => {
+                            sys::sceGuEnable(GuState::AlphaTest);
+                            sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x60, 0xFF);
+                            sys::sceGuDisable(GuState::Blend);
+                            sys::sceGuDepthMask(0);
+                            sys::sceGuDisable(GuState::CullFace);
+                            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                        }
+                        PROP_BLEND_ALPHA_BLEND => {
+                            sys::sceGuDisable(GuState::AlphaTest);
+                            sys::sceGuEnable(GuState::Blend);
+                            sys::sceGuBlendFunc(
+                                BlendOp::Add,
+                                BlendFactor::SrcAlpha,
+                                BlendFactor::OneMinusSrcAlpha,
+                                0,
+                                0,
+                            );
+                            sys::sceGuDepthMask(1);
+                            sys::sceGuDisable(GuState::CullFace);
+                            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                        }
+                        PROP_BLEND_ADDITIVE => {
+                            sys::sceGuDisable(GuState::AlphaTest);
+                            sys::sceGuEnable(GuState::Blend);
+                            sys::sceGuBlendFunc(
+                                BlendOp::Add,
+                                BlendFactor::SrcAlpha,
+                                BlendFactor::Fix,
+                                0,
+                                0xFFFF_FFFF,
+                            );
+                            sys::sceGuDepthMask(1);
+                            sys::sceGuDisable(GuState::CullFace);
+                            sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                        }
+                        _ => {
+                            sys::sceGuDisable(GuState::AlphaTest);
+                            sys::sceGuDisable(GuState::Blend);
+                            sys::sceGuDepthMask(0);
+                            sys::sceGuEnable(GuState::CullFace);
+                            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                         }
                     }
+                    last_blend = eff_blend;
                 }
-                if !used_real_antr {
-                let phase = ((world.hs_vm.ticks_executed.wrapping_add(inst.anim_tick as u32) as f32)
-                    + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
-                let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
-                let is_walking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING;
-                let (pivot, rx, ry, rz) = match part.leaf_side {
-                    12 => {
-                        let (s1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 4.2 } else { 1.1 });
-                        let (s2, _) = halo_sim::sim_sin_cos(phase * 1.7 + 0.8);
-                        ([model.center[0], model.center[1], z_min + h * 0.84], 0.0, s1 * if is_talking { 0.16 } else { 0.05 }, s2 * 0.24)
-                    }
-                    11 => {
-                        let (s1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.4 } else { 1.4 });
-                        ([model.center[0], model.center[1], z_min + h * 0.54], 0.0, s1 * if is_talking { 0.07 } else { 0.025 }, s1 * 0.05)
-                    }
-                    13 => {
-                        let (sw, _) = halo_sim::sim_sin_cos(phase * if is_walking { 5.5 } else if is_talking { 3.6 } else { 1.3 });
-                        let pitch = if is_walking { sw * 0.42 } else if is_talking { -0.22 + sw * 0.28 } else { sw * 0.06 };
-                        ([model.center[0], model.center[1] + model.scale[1] * 0.45, z_min + h * 0.78], sw * 0.08, pitch, 0.0)
-                    }
-                    14 => {
-                        let (sw, _) = halo_sim::sim_sin_cos(phase * if is_walking { 5.5 } else if is_talking { 3.1 } else { 1.3 } + 1.4);
-                        let pitch = if is_walking { -sw * 0.42 } else if is_talking { -0.28 + sw * 0.34 } else { sw * 0.06 };
-                        ([model.center[0], model.center[1] - model.scale[1] * 0.45, z_min + h * 0.78], -sw * 0.08, pitch, 0.0)
-                    }
-                    15 => {
-                        let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
-                        let pitch = if inst.seated { -1.15 } else if is_walking { -sw * 0.48 } else { 0.0 };
-                        ([model.center[0], model.center[1] + model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
-                    }
-                    16 => {
-                        let (sw, _) = halo_sim::sim_sin_cos(phase * 5.5);
-                        let pitch = if inst.seated { -1.15 } else if is_walking { sw * 0.48 } else { 0.0 };
-                        ([model.center[0], model.center[1] - model.scale[1] * 0.22, z_min + h * 0.48], 0.0, pitch, 0.0)
-                    }
-                    _ => {
-                        let (s1, _) = halo_sim::sim_sin_cos(phase * 11.0);
-                        let bob = if is_walking { s1.abs() * 0.03 } else { 0.0 };
-                        if bob > 0.001 {
-                            let bv = ScePspFVector3 { x: 0.0, y: 0.0, z: bob };
-                            sys::sceGumTranslate(&bv);
-                        }
-                        ([0.0; 3], 0.0, 0.0, 0.0)
-                    }
-                };
-                if rx.abs() > 1e-4 || ry.abs() > 1e-4 || rz.abs() > 1e-4 {
-                    let pv = ScePspFVector3 { x: pivot[0], y: pivot[1], z: pivot[2] };
-                    let npv = ScePspFVector3 { x: -pivot[0], y: -pivot[1], z: -pivot[2] };
-                    sys::sceGumTranslate(&pv);
-                    if rz != 0.0 { sys::sceGumRotateZ(rz); }
-                    if ry != 0.0 { sys::sceGumRotateY(ry); }
-                    if rx != 0.0 { sys::sceGumRotateX(rx); }
-                    sys::sceGumTranslate(&npv);
-                }
-                }
-            } else if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
-                let d = (part.leaf_side as f32) * model.door_slide_dist * inst.open_pos;
-                let slide = ScePspFVector3 {
-                    x: model.door_slide_axis[0] * d,
-                    y: model.door_slide_axis[1] * d,
-                    z: model.door_slide_axis[2] * d,
-                };
-                sys::sceGumTranslate(&slide);
-            }
-            if (inst.scale - 1.0).abs() > 0.005 {
-                let os = ScePspFVector3 { x: inst.scale, y: inst.scale, z: inst.scale };
-                sys::sceGumScale(&os);
-            }
-            let ctr = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
-            let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
-            sys::sceGumTranslate(&ctr);
-            sys::sceGumScale(&scl);
 
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::TEXTURE_16BIT
-                    | VertexType::COLOR_5650
-                    | VertexType::VERTEX_16BIT
-                    | VertexType::TRANSFORM_3D,
-                verts.len() as i32,
-                ptr::null_mut(),
-                verts.as_ptr() as *const c_void,
-            );
-            tris_drawn += pt_tris;
+                // Smooth 2-bone linear blend skinning for bipeds (0 elbow/shoulder seams, 1 draw call per texture!)
+                let skin = if inst_biped_slot[ii] != u8::MAX && part.skin_off != 0 && !skin_buf_base.is_null() {
+                    prop_part_skin(bytes, part)
+                } else {
+                    &[]
+                };
+                let use_skin = !skin.is_empty() && skin.len() == verts.len() && skin_cursor + verts.len() <= SKIN_VERTS_PER_FRAME;
+                let (draw_vtype, draw_ptr) = if use_skin {
+                    let bslot = inst_biped_slot[ii] as usize;
+                    let bones = &biped_bones[bslot];
+                    let dst = skin_buf_base.add(skin_cursor);
+                    let sx = model.scale[0] * (1.0f32 / 32767.0);
+                    let sy = model.scale[1] * (1.0f32 / 32767.0);
+                    let sz = model.scale[2] * (1.0f32 / 32767.0);
+                    let cx = model.center[0];
+                    let cy = model.center[1];
+                    let cz = model.center[2];
+                    let inv255 = 1.0f32 / 255.0;
+                    for vi in 0..verts.len() {
+                        let pv = &verts[vi];
+                        let sk = &skin[vi];
+                        let px = cx + (pv.x as f32) * sx;
+                        let py = cy + (pv.y as f32) * sy;
+                        let pz = cz + (pv.z as f32) * sz;
+                        let l0 = ((sk.limbs & 0x0F) as usize).min(10);
+                        let l1 = ((sk.limbs >> 4) as usize).min(10);
+                        let m0 = &bones[l0].cols;
+                        let x0 = m0[0][0] * px + m0[1][0] * py + m0[2][0] * pz + m0[3][0];
+                        let y0 = m0[0][1] * px + m0[1][1] * py + m0[2][1] * pz + m0[3][1];
+                        let z0 = m0[0][2] * px + m0[1][2] * py + m0[2][2] * pz + m0[3][2];
+                        let (ox, oy, oz) = if l0 == l1 || sk.weight0 >= 252 {
+                            (x0, y0, z0)
+                        } else {
+                            let w0 = (sk.weight0 as f32) * inv255;
+                            let w1 = 1.0 - w0;
+                            let m1 = &bones[l1].cols;
+                            let x1 = m1[0][0] * px + m1[1][0] * py + m1[2][0] * pz + m1[3][0];
+                            let y1 = m1[0][1] * px + m1[1][1] * py + m1[2][1] * pz + m1[3][1];
+                            let z1 = m1[0][2] * px + m1[1][2] * py + m1[2][2] * pz + m1[3][2];
+                            (x0 * w0 + x1 * w1, y0 * w0 + y1 * w1, z0 * w0 + z1 * w1)
+                        };
+                        *dst.add(vi) = SkinnedPropVert {
+                            u: pv.u,
+                            v: pv.v,
+                            color: pv.color,
+                            _pad: 0,
+                            x: ox,
+                            y: oy,
+                            z: oz,
+                        };
+                    }
+                    let byte_len = verts.len() * core::mem::size_of::<SkinnedPropVert>();
+                    sys::sceKernelDcacheWritebackRange(dst as *const c_void, byte_len as u32);
+                    skin_cursor += verts.len();
+
+                    let psp_m = mat4_to_psp(m_world);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    (
+                        VertexType::TEXTURE_16BIT
+                            | VertexType::COLOR_5650
+                            | VertexType::VERTEX_32BITF
+                            | VertexType::TRANSFORM_3D,
+                        dst as *const c_void,
+                    )
+                } else {
+                    // Unskinned static prop or sliding door leaf
+                    let m_final = if inst_biped_slot[ii] != u8::MAX && part.leaf_side >= 10 && part.leaf_side <= 20 {
+                        let limb_i = ((part.leaf_side - 10) as usize).min(10);
+                        m_world.mul(&biped_bones[inst_biped_slot[ii] as usize][limb_i]).mul(&m_norm)
+                    } else if inst.open_pos > 0.001 && part.leaf_side != 0 && model.door_slide_dist > 0.0 {
+                        let d = (part.leaf_side as f32) * model.door_slide_dist * inst.open_pos;
+                        let m_slide = Mat4::from_translation(Vec3::new(
+                            model.door_slide_axis[0] * d,
+                            model.door_slide_axis[1] * d,
+                            model.door_slide_axis[2] * d,
+                        ));
+                        m_world.mul(&m_slide).mul(&m_norm)
+                    } else {
+                        m_world.mul(&m_norm)
+                    };
+                    let psp_m = mat4_to_psp(m_final);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    (
+                        VertexType::TEXTURE_16BIT
+                            | VertexType::COLOR_5650
+                            | VertexType::VERTEX_16BIT
+                            | VertexType::TRANSFORM_3D,
+                        verts.as_ptr() as *const c_void,
+                    )
+                };
+
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    draw_vtype,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    draw_ptr,
+                );
+                tris_drawn += pt_tris;
+
+                // Tier 3 Multi-Pass: Visor/Armor Specular Sheen (`PROP_BLEND_SPECULAR`) + Dynamic Point Light bath!
+                if pass == 0 && inst.dist_sq <= 14.0 * 14.0 && tris_drawn + pt_tris <= tri_budget {
+                    let spec_tint = if part.blend == PROP_BLEND_SPECULAR {
+                        0x0022_3848u32 // subtle warm metallic/visor sheen
+                    } else {
+                        0u32
+                    };
+                    let add_tint = if spec_tint != 0 && dyn_abgr != 0 {
+                        add_abgr_clamped(spec_tint, dyn_abgr)
+                    } else if spec_tint != 0 {
+                        spec_tint
+                    } else {
+                        dyn_abgr
+                    };
+                    if add_tint != 0 {
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, add_tint, 0x00FF_FFFF);
+                        sys::sceGuDepthFunc(DepthFunc::Equal);
+                        sys::sceGuDepthMask(1);
+                        let spec_vtype = if use_skin {
+                            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D
+                        } else {
+                            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D
+                        };
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            spec_vtype,
+                            verts.len() as i32,
+                            ptr::null_mut(),
+                            draw_ptr,
+                        );
+                        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                        sys::sceGuDepthMask(0);
+                        sys::sceGuDisable(GuState::Blend);
+                        last_blend = 0xFF;
+                        tris_drawn += pt_tris;
+                    }
+                }
+            }
         }
     }
 
@@ -895,67 +1312,78 @@ pub unsafe fn draw_sky_prop(
     let mut last_tex: u16 = u16::MAX;
     let mut last_blend: u8 = 0xFF;
 
-    for part in parts {
-        let verts = prop_verts(bytes, part);
-        let pt_tris = (verts.len() / 3) as u32;
-        if pt_tris == 0 {
-            continue;
-        }
-        if part.tex_index != last_tex {
-            if let Some(td) = textures.get(part.tex_index as usize) {
-                bind_prop_tex(bytes, td);
-                *tex_changes += 1;
-                last_tex = part.tex_index;
+    // Layer order: 0 = opaque space starfield, 1 = additive galaxy/nebula, 2 = alpha planets (Threshold/Basis/Halo)
+    for sky_layer in 0..3u8 {
+        for part in parts {
+            let p_layer = match part.blend {
+                PROP_BLEND_ADDITIVE => 1,
+                PROP_BLEND_ALPHA_BLEND | PROP_BLEND_ALPHA_TEST => 2,
+                _ => 0,
+            };
+            if p_layer != sky_layer {
+                continue;
             }
-        }
-        if part.blend != last_blend {
-            match part.blend {
-                PROP_BLEND_ALPHA_TEST => {
-                    sys::sceGuEnable(GuState::AlphaTest);
-                    sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x40, 0xFF);
-                    sys::sceGuDisable(GuState::Blend);
-                }
-                PROP_BLEND_ALPHA_BLEND => {
-                    sys::sceGuDisable(GuState::AlphaTest);
-                    sys::sceGuEnable(GuState::Blend);
-                    sys::sceGuBlendFunc(
-                        BlendOp::Add,
-                        BlendFactor::SrcAlpha,
-                        BlendFactor::OneMinusSrcAlpha,
-                        0,
-                        0,
-                    );
-                }
-                PROP_BLEND_ADDITIVE => {
-                    sys::sceGuDisable(GuState::AlphaTest);
-                    sys::sceGuEnable(GuState::Blend);
-                    sys::sceGuBlendFunc(
-                        BlendOp::Add,
-                        BlendFactor::SrcAlpha,
-                        BlendFactor::Fix,
-                        0,
-                        0xFFFF_FFFF,
-                    );
-                }
-                _ => {
-                    sys::sceGuDisable(GuState::AlphaTest);
-                    sys::sceGuDisable(GuState::Blend);
+            let verts = prop_verts(bytes, part);
+            let pt_tris = (verts.len() / 3) as u32;
+            if pt_tris == 0 {
+                continue;
+            }
+            if part.tex_index != last_tex {
+                if let Some(td) = textures.get(part.tex_index as usize) {
+                    bind_prop_tex(bytes, td, part.tex_index);
+                    *tex_changes += 1;
+                    last_tex = part.tex_index;
                 }
             }
-            last_blend = part.blend;
-        }
+            if part.blend != last_blend {
+                match part.blend {
+                    PROP_BLEND_ALPHA_TEST => {
+                        sys::sceGuEnable(GuState::AlphaTest);
+                        sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x40, 0xFF);
+                        sys::sceGuDisable(GuState::Blend);
+                    }
+                    PROP_BLEND_ALPHA_BLEND => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(
+                            BlendOp::Add,
+                            BlendFactor::SrcAlpha,
+                            BlendFactor::OneMinusSrcAlpha,
+                            0,
+                            0,
+                        );
+                    }
+                    PROP_BLEND_ADDITIVE => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(
+                            BlendOp::Add,
+                            BlendFactor::SrcAlpha,
+                            BlendFactor::Fix,
+                            0,
+                            0xFFFF_FFFF,
+                        );
+                    }
+                    _ => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuDisable(GuState::Blend);
+                    }
+                }
+                last_blend = part.blend;
+            }
 
-        sys::sceGumDrawArray(
-            GuPrimitive::Triangles,
-            VertexType::TEXTURE_16BIT
-                | VertexType::COLOR_5650
-                | VertexType::VERTEX_16BIT
-                | VertexType::TRANSFORM_3D,
-            verts.len() as i32,
-            ptr::null_mut(),
-            verts.as_ptr() as *const c_void,
-        );
-        tris += pt_tris;
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT
+                    | VertexType::COLOR_5650
+                    | VertexType::VERTEX_16BIT
+                    | VertexType::TRANSFORM_3D,
+                verts.len() as i32,
+                ptr::null_mut(),
+                verts.as_ptr() as *const c_void,
+            );
+            tris += pt_tris;
+        }
     }
 
     sys::sceGuDisable(GuState::AlphaTest);

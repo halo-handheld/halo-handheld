@@ -8,9 +8,11 @@ use pack_format::{
     model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
     PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
 };
+use crate::prop_renderer::{eval_dyn_light_abgr, DynLight};
 use psp::sys::{
-    self, BlendFactor, BlendOp, ClutPixelFormat, GuPrimitive, GuState, MatrixMode, MipmapLevel,
-    ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent, TextureEffect, TexturePixelFormat, VertexType,
+    self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, MatrixMode,
+    MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
+    TextureEffect, TexturePixelFormat, VertexType,
 };
 use psp::vram_alloc::SimpleVramAllocator;
 
@@ -348,6 +350,8 @@ impl SharedAssets {
         model: &PackModel,
         clip_kind: u8,
         anim_time: f32,
+        dyn_tint: u32,
+        allow_extra_pass: bool,
         bound_tex: &mut u16,
         tex_changes: &mut u32,
     ) -> u32 {
@@ -479,6 +483,28 @@ impl SharedAssets {
                         sverts.as_ptr() as *const c_void,
                     );
                     tris += (sverts.len() / 3) as u32;
+                    if allow_extra_pass && dyn_tint != 0 && part.preset < SurfacePreset::Additive as u8 {
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, dyn_tint, 0x00FF_FFFF);
+                        sys::sceGuDepthFunc(DepthFunc::Equal);
+                        sys::sceGuDepthMask(1);
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::WEIGHT_8BIT
+                                | VertexType::WEIGHTS8
+                                | VertexType::TEXTURE_16BIT
+                                | VertexType::COLOR_5650
+                                | VertexType::VERTEX_16BIT
+                                | VertexType::TRANSFORM_3D,
+                            sverts.len() as i32,
+                            ptr::null_mut(),
+                            sverts.as_ptr() as *const c_void,
+                        );
+                        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                        sys::sceGuDepthMask(0);
+                        sys::sceGuDisable(GuState::Blend);
+                        tris += (sverts.len() / 3) as u32;
+                    }
                 }
             } else if let Some(verts) = model_part_vertices(bytes, part) {
                 sys::sceGumDrawArray(
@@ -506,6 +532,7 @@ impl SharedAssets {
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         fog_abgr: u32,
+        dyn_lights: &[DynLight],
         tex_changes: &mut u32,
     ) -> (u32, u32, u32) {
         let mut tris = 0u32;
@@ -589,7 +616,7 @@ impl SharedAssets {
 
         // 1. Enemies (culled by distance + frustum, Step 3.8)
         let ppos_e = world.player().pos;
-        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 24.0 * 24.0 } else { 54.0 * 54.0 };
+        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 45.0 * 45.0 } else { 95.0 * 95.0 };
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || b.health <= 0.0 {
                 continue;
@@ -631,7 +658,23 @@ impl SharedAssets {
                 if flinch != 0.0 {
                     sys::sceGumRotateY(flinch);
                 }
-                tris += self.draw_skinned_model(m, b.anim_clip, b.anim_phase, &mut bound_tex, tex_changes);
+                let mut btint = if edx * edx + edy * edy + edz * edz <= 14.0 * 14.0 {
+                    eval_dyn_light_abgr([b.pos[0], b.pos[1], b.pos[2] + 0.45], dyn_lights)
+                } else {
+                    0
+                };
+                if btint == 0 && b.model_id != 4 && b.model_id != 5 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
+                    btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
+                }
+                tris += self.draw_skinned_model(
+                    m,
+                    b.anim_clip,
+                    b.anim_phase,
+                    btint,
+                    tris < 2_200,
+                    &mut bound_tex,
+                    tex_changes,
+                );
 
                 // Step 3.9: Round blob shadow underneath each character
                 sys::sceGuDisable(GuState::Texture2D);

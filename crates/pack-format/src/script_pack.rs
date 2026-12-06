@@ -14,7 +14,7 @@
 use core::mem::size_of;
 
 pub const SCRIPT_PACK_MAGIC: [u8; 4] = *b"HSCR";
-pub const SCRIPT_PACK_VERSION: u32 = 3;
+pub const SCRIPT_PACK_VERSION: u32 = 6;
 
 pub const HS_NODE_NONE: u16 = 0xFFFF;
 
@@ -719,15 +719,23 @@ pub struct PackCutAnimClip {
     pub flags: u32,
 }
 
-/// One 10 Hz sampled Bungie skeletal pose for the 7 biped limb groups (24 bytes).
-/// Limb order: `[0=pelvis(10), 1=torso(11), 2=head(12), 3=L-arm(13), 4=R-arm(14), 5=L-leg(15), 6=R-leg(16)]`.
+/// One 10 Hz sampled Bungie skeletal pose for all 11 articulated biped limb groups (120 bytes).
+/// Limb order: `[0=pelvis(10), 1=torso(11), 2=head(12), 3=L-upperarm(13), 4=L-forearm(14),
+///               5=R-upperarm(15), 6=R-forearm(16), 7=L-thigh(17), 8=L-calf(18), 9=R-thigh(19), 10=R-calf(20)]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackCutAnimFrame {
-    /// Quantized Euler `[rx, ry, rz]` per limb (`radians = v * PI / 127.0`).
-    pub limb_euler: [[i8; 3]; 7],
-    /// Root pelvis translation delta (`wu = v * 0.01`, range `[-1.27, 1.27]` wu).
-    pub root_delta: [i8; 3],
+    /// Exact model-space delta quaternion `[x, y, z, w]` (`[-127..127] -> [-1..1]`) per limb:
+    /// `delta_rot[l] = anim_global_rot[l] * conj(bind_global_rot[l])`.
+    pub limb_quat: [[i8; 4]; 11],
+    /// Exact model-space joint displacement `[dx, dy, dz]` in millimeters (`wu = v * 0.001`) per limb:
+    /// `delta_pos[l] = anim_global_pos[l] - bind_global_pos[l]`.
+    pub limb_dpos: [[i16; 3]; 11],
+    /// Cumulative `animation->frame_info` root displacement `[dx, dy, dz]` in mm (`wu = v * 0.001`).
+    pub root_pos: [i16; 3],
+    /// Cumulative `animation->frame_info` root yaw in milliradians (`rad = v * 0.001`).
+    pub root_yaw: i16,
+    pub _pad: u16,
 }
 
 /// Combine `(antr_path, anim_name)` hashes deterministically for `PackCutAnimClip::key_hash`.

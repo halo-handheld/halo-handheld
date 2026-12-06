@@ -235,7 +235,7 @@ pub fn cook_bsp_with_pathfinding(
             if let Some(bm) = &st.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(st.surface_kind) as u8;
-                    let dim: u16 = if is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
+                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 || is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
                     // NZ:P optimization: encode opaque 128x128 textures as PSP hardware PsmDxt1 (4 bpp, zero CLUT loads!)
                     if preset == SurfacePreset::Opaque as u8 && dim >= 128 {
                         let (dxt, mean_err) = cook_texture_psp_dxt1(&bm.rgba, bm.width, bm.height, dim, dim);
@@ -271,6 +271,18 @@ pub fn cook_bsp_with_pathfinding(
     }
 
     let mut surf_assigned = vec![false; bsp.surfaces.len()];
+    // Detect unlit space/exterior BSPs (e.g. `a10_space`) whose Xbox lightmaps are near-black
+    // because retail Halo CE illuminates the ship hull dynamically from the sky's directional sun!
+    let mut lm_sum = 0u64;
+    let mut lm_px = 0u64;
+    for bm in &bsp.lightmap_bitmaps {
+        for px in bm.rgba.chunks_exact(4).step_by(17) {
+            lm_sum += (px[0] as u64 + px[1] as u64 + px[2] as u64) / 3;
+            lm_px += 1;
+        }
+    }
+    let unlit_space_bsp = bsp.lightmap_bitmaps.is_empty() || (lm_px > 0 && (lm_sum / lm_px) < 22);
+
     let mut cluster_tris: Vec<Vec<Triangle>> = Vec::with_capacity(bsp.clusters.len().max(1));
     let mut outdoor_terrain_tris: Vec<Triangle> = Vec::new();
     let mut collision_tris: Vec<PackCollisionTri> = Vec::new();
@@ -323,7 +335,18 @@ pub fn cook_bsp_with_pathfinding(
         } else {
             fallback_albedo(&mat.shader_class, &mat.shader_path)
         };
-        let color = if opts.bake_lightmaps {
+        let color = if unlit_space_bsp {
+            let n_raw = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
+            let nl = len3(n_raw).max(1e-5);
+            let ndotl = (n_raw[0] / nl) * 0.45 + (n_raw[1] / nl) * 0.35 + (n_raw[2] / nl) * 0.82;
+            let s = (0.52 + ndotl.clamp(-0.5, 1.0) * 0.48).clamp(0.32, 1.0);
+            let c = [
+                (albedo[0] as f32 * s) as u8,
+                (albedo[1] as f32 * s) as u8,
+                (albedo[2] as f32 * s) as u8,
+            ];
+            [c, c, c]
+        } else if opts.bake_lightmaps {
             [
                 bake_vertex_lightmap(lm_bm, v0.lm_uv, albedo),
                 bake_vertex_lightmap(lm_bm, v1.lm_uv, albedo),

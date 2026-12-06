@@ -882,6 +882,11 @@ unsafe fn psp_main_inner() {
         bsp_vram_cap,
         &mut tex_pixel_ptrs,
     );
+    // Tier 3: Hand unused tail of `bsp_vram_slab` (`256..512 KB` free eDRAM) to `PropVramCache`!
+    prop_renderer::set_vram_cache_region(
+        bsp_vram_ptr.add(bsp_vram_used_bytes),
+        bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+    );
     let mut tex_vram_used_bytes: usize = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
 
     let mut last_sky_dome_abgr: u32 = 0xFFDC_B686;
@@ -923,7 +928,9 @@ unsafe fn psp_main_inner() {
     let mut hud_mismatches: u32 = 0;
     let mut last_vcount = sys::sceDisplayGetVcount();
     let mut next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
-    let mut last_ge_ms: f32;
+    let mut last_ge_ms: f32 = 0.0;
+    let mut ge_in_flight: bool = false;
+    let mut ge_kick_us: u32 = 0;
 
     loop {
         // --- 1. 30 Hz Simulation Tick (Steps 2.1 - 2.9), timed by cpu_sim_ms ---
@@ -931,6 +938,8 @@ unsafe fn psp_main_inner() {
 
         let pad_tick = if !input_file_ptr.is_null() && (frame_idx as usize) < input_file_len {
             *input_file_ptr.add(frame_idx as usize)
+        } else if test_cutscene_flag && record_video {
+            InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }
         } else {
             let mut pad = SceCtrlData::default();
             sys::sceCtrlReadBufferPositive(&mut pad, 1);
@@ -1094,11 +1103,21 @@ unsafe fn psp_main_inner() {
             streamer.request_prefetch(pf_bsp);
         }
         if let Some(target_bsp) = script_res.switch_to_bsp {
+            if ge_in_flight {
+                sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, GE_FINISH_US.load(Ordering::Relaxed)));
+                sys::sceGuSwapBuffers();
+                ge_in_flight = false;
+            }
             if let Some(_new_len) = streamer.try_switch(target_bsp, true) {
                 world.script_vm.complete_bsp_switch(target_bsp);
                 world.despawn_distant_ai(12.0);
                 let new_bytes = streamer.active_bytes();
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
+                prop_renderer::set_vram_cache_region(
+                    bsp_vram_ptr.add(bsp_vram_used_bytes),
+                    bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                );
                 tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
                 if let Some(nh) = parse_header(new_bytes) {
                     if let Some((ch, _, ctris)) = pack_collision(new_bytes, nh) {
@@ -1234,6 +1253,12 @@ unsafe fn psp_main_inner() {
 
         // Extensible Zero-Leak Live Mission / Checkpoint Loader (works for ALL 10 missions in CAMPAIGN_MISSIONS!)
         if let Some((target_mid, target_bsp, restore_chk)) = pending_mission_load {
+            if ge_in_flight {
+                sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, GE_FINISH_US.load(Ordering::Relaxed)));
+                sys::sceGuSwapBuffers();
+                ge_in_flight = false;
+            }
             let m = mission_by_id(target_mid);
             let mut bsp_file = [0u8; 16];
             let bsp_name = {
@@ -1269,6 +1294,10 @@ unsafe fn psp_main_inner() {
                     }
                 }
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
+                prop_renderer::set_vram_cache_region(
+                    bsp_vram_ptr.add(bsp_vram_used_bytes),
+                    bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                );
 
                 if !shared_buf_ptr.is_null() {
                     let sh_z = build_mission_path(m.code, "shared.hpak", &mut pbuf);
@@ -1331,6 +1360,41 @@ unsafe fn psp_main_inner() {
          .with_broken_glass(&world.broken_glass[..world.broken_glass_count as usize]);
         let _ = t_sim_start;
 
+        // Tier 3: Wait for previous frame's GE rasterization (which ran in parallel with this frame's CPU sim/AI/script!)
+        let mut vblanks: u32 = VBLANKS_PER_FRAME;
+        if ge_in_flight {
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
+            last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, ge_end_us));
+            audio::signal_vblank_window();
+            if !(test_cutscene_flag && record_video) {
+                while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
+                    sys::sceDisplayWaitVblankStart();
+                }
+            }
+            let now_vcount = sys::sceDisplayGetVcount();
+            vblanks = now_vcount.wrapping_sub(last_vcount);
+            if frame_idx > 1 && vblanks >= 3 {
+                _missed_frames += 1;
+            }
+            last_vcount = now_vcount;
+            next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
+            sys::sceGuSwapBuffers();
+            let _ = ge_in_flight;
+            ge_in_flight = false;
+            let _ = ge_in_flight;
+        }
+
+        // QA fast-capture: when both `test_cutscene.flag` and `record_video.flag` are present, only render/swap on capture ticks (`% 120 == 0`)!
+        if test_cutscene_flag && record_video && frame_idx < 6480 && (frame_idx % 120) != 0 {
+            frame_idx = frame_idx.wrapping_add(1);
+            continue;
+        }
+        if test_cutscene_flag && record_video && frame_idx >= 6480 {
+            sys::sceKernelExitGame();
+            break;
+        }
+
         // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
         let t_list_start = sys::sceKernelGetSystemTimeLow();
         let dl = dlists[(frame_idx & 1) as usize];
@@ -1377,25 +1441,27 @@ unsafe fn psp_main_inner() {
             0.0
         };
         let in_space_cutscene = hs_cam_active && !is_outdoor && bsp_max_span > 160.0;
-        let clear_abgr = if in_space_cutscene { 0xFF0A_0503 } else { sky_abgr };
+        let clear_abgr = if !is_outdoor { 0xFF08_0402 } else { sky_abgr };
         sys::sceGuClearColor(clear_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
-        let disable_cutscene_fog = in_space_cutscene || (hs_cam_active && !is_outdoor);
+        // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog — rely purely on Bungie portal/cluster PVS!
+        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || hs_cam_active;
         let (near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if hs_cam_active && is_outdoor {
             (0.75f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
-            (0.40f32, 220.0f32, 300.0f32, 320.0f32)
+            // Retail Halo CE interior close-up near plane (`0.10 wu` = 30cm) so over-the-shoulder shots never slice characters!
+            (0.10f32, 115.0f32, 120.0f32, 120.0f32)
         } else if is_outdoor {
-            (0.22f32, 18.0f32 * zoom_mul, 52.0f32 * zoom_mul, 60.0f32 * zoom_mul)
+            // Tier 3 expanded outdoor view distance: full Halo valley, mountains, Warthogs & ring cleanly visible!
+            (0.22f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
         } else {
-            // Retail Halo CE Pillar of Autumn has no indoor distance mist (relies on BSP portal PVS);
-            // 22..38 wu fog (far=42 wu) lets Bridge, Cafeteria & Lifeboat Bay render wall-to-wall cleanly.
-            (0.22f32, 22.0f32 * zoom_mul, 38.0f32 * zoom_mul, 42.0f32 * zoom_mul)
+            // Tier 3 zero indoor distance fog: wall-to-wall crisp corridors via Bungie portal/cluster PVS!
+            (0.22f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
         let fov_deg = if hs_cam_active {
             world.hs_vm.cam_fov.clamp(38.0, 88.0)
@@ -1419,26 +1485,46 @@ unsafe fn psp_main_inner() {
         let in_death_cam = !hs_cam_active && world.death_cam_ticks > 0;
         let sh_off = world.hs_vm.shake_offset;
         let sh_rot = world.hs_vm.shake_rot;
-        let (cam_yaw, cam_pitch, cam_roll) = if hs_cam_active {
-            // Retail Halo CE cutscene_camera_points use +pitch = look down (right-handed Ry), so negate for +Z up!
-            (
-                world.hs_vm.cam_orient[0] + sh_rot[0],
-                (-world.hs_vm.cam_orient[1] + sh_rot[1]).clamp(-1.35, 1.35),
-                world.hs_vm.cam_orient[2] + sh_rot[2],
-            )
-        } else if in_death_cam {
-            // OpenCE 92-tick orbiting 3rd-person death camera looking down at fallen Chief
-            (world.death_cam_yaw + core::f32::consts::PI, -0.38f32, 0.0f32)
+        // OpenCE `matrix4x3_rotation_from_angles` (`matrix_math.c:674-685`) for exact 1:1 Halo CE cutscene cameras!
+        let (fwd, right_hs, up_hs) = if hs_cam_active {
+            let cy = world.hs_vm.cam_orient[0] + sh_rot[0];
+            let cp_a = world.hs_vm.cam_orient[1] + sh_rot[1];
+            let cr_a = world.hs_vm.cam_orient[2] + sh_rot[2];
+            let (sy, cya) = sim_sin_cos(cy);
+            let (sp, cpa) = sim_sin_cos(cp_a);
+            let (sr, cra) = sim_sin_cos(cr_a);
+            let sp_cr = sp * cra;
+            let sp_sr = sp * sr;
+            let f = [cya * cpa, sy * cra - cya * sp_sr, cya * sp_cr + sy * sr];
+            let left = [-(sy * cpa), sy * sp_sr + cya * cra, cya * sr - sy * sp_cr];
+            let u = [-sp, -(cpa * sr), cpa * cra];
+            (f, [-left[0], -left[1], -left[2]], u)
         } else {
-            (
-                player.yaw + sh_rot[0],
-                (player.pitch + sh_rot[1]).clamp(-1.38, 1.38),
-                sh_rot[2],
-            )
+            let (cy, cp_a, cr_a) = if in_death_cam {
+                (world.death_cam_yaw + core::f32::consts::PI, -0.38f32, 0.0f32)
+            } else {
+                (player.yaw + sh_rot[0], (player.pitch + sh_rot[1]).clamp(-1.38, 1.38), sh_rot[2])
+            };
+            let (syaw, cyaw) = sim_sin_cos(cy);
+            let (spitch, cpitch) = sim_sin_cos(cp_a);
+            let f = [cyaw * cpitch, syaw * cpitch, spitch];
+            let br = [syaw, -cyaw, 0.0];
+            let bu = [
+                br[1] * f[2] - br[2] * f[1],
+                br[2] * f[0] - br[0] * f[2],
+                br[0] * f[1] - br[1] * f[0],
+            ];
+            if cr_a.abs() > 1e-4 {
+                let (sr, cr) = sim_sin_cos(cr_a);
+                (
+                    f,
+                    [br[0] * cr + bu[0] * sr, br[1] * cr + bu[1] * sr, br[2] * cr + bu[2] * sr],
+                    [bu[0] * cr - br[0] * sr, bu[1] * cr - br[1] * sr, bu[2] * cr - br[2] * sr],
+                )
+            } else {
+                (f, br, bu)
+            }
         };
-        let (syaw, cyaw) = sim_sin_cos(cam_yaw);
-        let (spitch, cpitch) = sim_sin_cos(cam_pitch);
-        let fwd = [cyaw * cpitch, syaw * cpitch, spitch];
         let player_in_veh = world.biped_vehicle(world.player_index);
         let cam_pos = if hs_cam_active {
             [
@@ -1479,29 +1565,7 @@ unsafe fn psp_main_inner() {
             let ep = player.eye_pos();
             [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
         };
-        let base_right = [syaw, -cyaw, 0.0];
-        let base_up = [
-            base_right[1] * fwd[2] - base_right[2] * fwd[1],
-            base_right[2] * fwd[0] - base_right[0] * fwd[2],
-            base_right[0] * fwd[1] - base_right[1] * fwd[0],
-        ];
-        let (right, cam_up) = if cam_roll.abs() > 1e-4 {
-            let (sr, cr) = sim_sin_cos(cam_roll);
-            (
-                [
-                    base_right[0] * cr + base_up[0] * sr,
-                    base_right[1] * cr + base_up[1] * sr,
-                    base_right[2] * cr + base_up[2] * sr,
-                ],
-                [
-                    base_up[0] * cr - base_right[0] * sr,
-                    base_up[1] * cr - base_right[1] * sr,
-                    base_up[2] * cr - base_right[2] * sr,
-                ],
-            )
-        } else {
-            (base_right, base_up)
-        };
+        let (right, cam_up) = (right_hs, up_hs);
         let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, near_plane, far_plane);
 
         let mut triangles_drawn: u32 = 0;
@@ -1595,11 +1659,26 @@ unsafe fn psp_main_inner() {
                         &mut texture_changes,
                     );
                 }
-            } else if disable_cutscene_fog {
-                sys::sceGuDisable(GuState::Fog);
             } else {
-                sys::sceGuEnable(GuState::Fog);
-                sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                // Draw retail scenario skybox behind windowed interior BSPs (e.g. Bridge observation windows!)
+                if view_cfg.distant_terrain == 0 {
+                    let sky_prop_bytes = prop_renderer::loaded_prop_bytes();
+                    if !sky_prop_bytes.is_empty() {
+                        triangles_drawn += prop_renderer::draw_sky_prop(
+                            sky_prop_bytes,
+                            cam_pos,
+                            1,
+                            (far_plane * 0.65).clamp(40.0, 180.0),
+                            &mut texture_changes,
+                        );
+                    }
+                }
+                if disable_cutscene_fog {
+                    sys::sceGuDisable(GuState::Fog);
+                } else {
+                    sys::sceGuEnable(GuState::Fog);
+                    sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                }
             }
 
             let bytes = active_pack;
@@ -1654,7 +1733,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 11_000 } else if hs_cam_active { 13_500 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 11_000 } else if hs_cam_active { 9_200 } else if view_cfg.distant_terrain != 0 { 4_000 } else { 5_600 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -1809,8 +1888,8 @@ unsafe fn psp_main_inner() {
 
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let sw_out = 52.0f32;
-                        let sw_in = 45.0f32;
+                        let sw_out = 95.0f32;
+                        let sw_in = 82.0f32;
                         let mut near_tile_tris = 0u32;
                         apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
 
@@ -1947,6 +2026,55 @@ unsafe fn psp_main_inner() {
                 }
             }
 
+            // Tier 3: Collect up to 4 nearest dynamic point lights (muzzle flash, flashlight, explosions, plasma bolts)
+            let mut dyn_lights = [prop_renderer::DynLight { pos: [0.0; 3], radius: 0.0, color: [0.0; 3] }; 4];
+            let mut dyn_light_cnt = 0usize;
+            if player.fire_anim_ticks > 0 {
+                let wk = player.weapons[player.active_weapon as usize].kind;
+                let (col, rad) = match wk {
+                    WeaponKind::PlasmaRifle => ([0.16, 0.56, 0.78], 6.0),
+                    WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
+                    _ => ([0.68, 0.44, 0.16], 5.5),
+                };
+                dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                    pos: [cam_pos[0] + fwd[0] * 0.65, cam_pos[1] + fwd[1] * 0.65, cam_pos[2] + fwd[2] * 0.65],
+                    radius: rad,
+                    color: col,
+                };
+                dyn_light_cnt += 1;
+            }
+            if player.flashlight && dyn_light_cnt < 4 {
+                dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                    pos: [cam_pos[0] + fwd[0] * 2.8, cam_pos[1] + fwd[1] * 2.8, cam_pos[2] + fwd[2] * 2.8],
+                    radius: 8.5,
+                    color: [0.42, 0.48, 0.54],
+                };
+                dyn_light_cnt += 1;
+            }
+            for pr in &world.projectiles {
+                if dyn_light_cnt >= 4 { break; }
+                if pr.active && pr.kind == halo_sim::ProjectileKind::PlasmaBolt {
+                    dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                        pos: pr.pos,
+                        radius: 5.0,
+                        color: [0.16, 0.54, 0.78],
+                    };
+                    dyn_light_cnt += 1;
+                }
+            }
+            for pt in &world.particles {
+                if dyn_light_cnt >= 4 { break; }
+                if pt.active && pt.size >= 0.14 {
+                    dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                        pos: pt.pos,
+                        radius: 8.0,
+                        color: [0.80, 0.46, 0.14],
+                    };
+                    dyn_light_cnt += 1;
+                }
+            }
+            let active_dyn_lights = &dyn_lights[..dyn_light_cnt];
+
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
             // Hide gameplay Cryo Bay / valley combat entities during HaloScript cutscenes!
             if !(hs_cam_active || world.hs_vm.cinematic_active) {
@@ -1956,6 +2084,7 @@ unsafe fn psp_main_inner() {
                     right,
                     cam_up,
                     sky_abgr,
+                    active_dyn_lights,
                     &mut texture_changes,
                 );
                 triangles_drawn += obj_tris;
@@ -1975,6 +2104,7 @@ unsafe fn psp_main_inner() {
                     cam_pos,
                     active_mission_id != 0,
                     sky_abgr,
+                    active_dyn_lights,
                     prop_budget,
                     &mut texture_changes,
                 );
@@ -2110,83 +2240,88 @@ unsafe fn psp_main_inner() {
             overlay::Profiler::draw_text(4, 24, 0xFFAA_FFAA, l3.as_str());
         }
 
-        let ge_start_us = sys::sceKernelGetSystemTimeLow();
+        // Tier 3: Kick GE asynchronously so CPU runs next tick's HaloScript/AI/Physics IN PARALLEL with GE rasterization!
+        ge_kick_us = sys::sceKernelGetSystemTimeLow();
         sys::sceGuFinish();
-        sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-        let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
-        last_ge_ms = us_to_ms(elapsed_us(ge_start_us, ge_end_us));
-        audio::signal_vblank_window();
-
-        while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
-            sys::sceDisplayWaitVblankStart();
-        }
-        let now_vcount = sys::sceDisplayGetVcount();
-        let vblanks = now_vcount.wrapping_sub(last_vcount);
-        if frame_idx > 0 && vblanks >= 3 {
-            _missed_frames += 1;
-        }
-        last_vcount = now_vcount;
-        next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
-
-        #[cfg(feature = "profiler")]
-        if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < 600 && (frame_idx % 20) == 0) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
-            // Force GPU -> RAM readback via sceGuCopyImage so PPSSPP Vulkan & PSP both deliver live pixels!
-            let src_fb = if (frame_idx & 1) == 0 {
-                fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
-            } else {
-                fbp1.as_mut_ptr_direct_to_vram() as *mut c_void
-            };
-            sys::sceGuStart(GuContextType::Direct, dl);
-            sys::sceGuCopyImage(
-                DisplayPixelFormat::Psm5650,
-                0,
-                0,
-                480,
-                272,
-                BUF_WIDTH as i32,
-                src_fb,
-                0,
-                0,
-                480,
-                vid_readback_ptr as *mut c_void,
-            );
-            sys::sceGuFinish();
+        let sync_now = record_video || frame_idx == 0;
+        if sync_now {
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-            sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
-
-            let mut ppm_path = [0u8; 64];
-            let vid_idx = if test_cutscene_flag { (frame_idx / 20) as usize } else { (frame_idx / 2) as usize };
-            let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
-            ppm_path[..base.len()].copy_from_slice(base);
-            ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;
-            ppm_path[29] = b'0' + ((vid_idx / 10) % 10) as u8;
-            ppm_path[30] = b'0' + (vid_idx % 10) as u8;
-            let fd = sys::sceIoOpen(
-                ppm_path.as_ptr(),
-                IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
-                0o777,
-            );
-            if fd.0 >= 0 {
-                let hdr = b"P6\n480 272\n255\n";
-                sys::sceIoWrite(fd, hdr.as_ptr() as *const c_void, hdr.len());
-                let mut row_rgb = [0u8; 480 * 3];
-                for y in 0..272usize {
-                    for x in 0..480usize {
-                        let px = *vid_readback_ptr.add(y * 480 + x);
-                        let r = ((px & 0x1F) as u8) << 3;
-                        let g = (((px >> 5) & 0x3F) as u8) << 2;
-                        let b = (((px >> 11) & 0x1F) as u8) << 3;
-                        row_rgb[x * 3] = r | (r >> 5);
-                        row_rgb[x * 3 + 1] = g | (g >> 6);
-                        row_rgb[x * 3 + 2] = b | (b >> 5);
-                    }
-                    sys::sceIoWrite(fd, row_rgb.as_ptr() as *const c_void, row_rgb.len());
-                }
-                sys::sceIoClose(fd);
+            let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
+            last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, ge_end_us));
+            audio::signal_vblank_window();
+            while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
+                sys::sceDisplayWaitVblankStart();
             }
-        }
+            let now_vcount = sys::sceDisplayGetVcount();
+            vblanks = now_vcount.wrapping_sub(last_vcount);
+            if frame_idx > 0 && vblanks >= 3 {
+                _missed_frames += 1;
+            }
+            last_vcount = now_vcount;
+            next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
-        sys::sceGuSwapBuffers();
+            #[cfg(feature = "profiler")]
+            if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < 6480 && (frame_idx % 120) == 0) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
+                let src_fb = if (frame_idx & 1) == 0 {
+                    fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
+                } else {
+                    fbp1.as_mut_ptr_direct_to_vram() as *mut c_void
+                };
+                sys::sceGuStart(GuContextType::Direct, dl);
+                sys::sceGuCopyImage(
+                    DisplayPixelFormat::Psm5650,
+                    0,
+                    0,
+                    480,
+                    272,
+                    BUF_WIDTH as i32,
+                    src_fb,
+                    0,
+                    0,
+                    480,
+                    vid_readback_ptr as *mut c_void,
+                );
+                sys::sceGuFinish();
+                sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
+
+                let mut ppm_path = [0u8; 64];
+                let vid_idx = if test_cutscene_flag { (frame_idx / 120) as usize } else { (frame_idx / 2) as usize };
+                let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
+                ppm_path[..base.len()].copy_from_slice(base);
+                ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;
+                ppm_path[29] = b'0' + ((vid_idx / 10) % 10) as u8;
+                ppm_path[30] = b'0' + (vid_idx % 10) as u8;
+                let fd = sys::sceIoOpen(
+                    ppm_path.as_ptr(),
+                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+                    0o777,
+                );
+                if fd.0 >= 0 {
+                    let hdr = b"P6\n480 272\n255\n";
+                    sys::sceIoWrite(fd, hdr.as_ptr() as *const c_void, hdr.len());
+                    let mut row_rgb = [0u8; 480 * 3];
+                    for y in 0..272usize {
+                        for x in 0..480usize {
+                            let px = *vid_readback_ptr.add(y * 480 + x);
+                            let r = ((px & 0x1F) as u8) << 3;
+                            let g = (((px >> 5) & 0x3F) as u8) << 2;
+                            let b = (((px >> 11) & 0x1F) as u8) << 3;
+                            row_rgb[x * 3] = r | (r >> 5);
+                            row_rgb[x * 3 + 1] = g | (g >> 6);
+                            row_rgb[x * 3 + 2] = b | (b >> 5);
+                        }
+                        sys::sceIoWrite(fd, row_rgb.as_ptr() as *const c_void, row_rgb.len());
+                    }
+                    sys::sceIoClose(fd);
+                }
+            }
+
+            sys::sceGuSwapBuffers();
+            ge_in_flight = false;
+        } else {
+            ge_in_flight = true;
+        }
 
         #[cfg(feature = "profiler")]
         {

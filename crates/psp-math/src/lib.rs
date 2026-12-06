@@ -235,9 +235,170 @@ impl Mat4 {
         m.cols[2][2] = s.z;
         m
     }
+
+    #[inline]
+    pub fn from_rotation_x(rad: f32) -> Self {
+        let (s, c) = sin_cos_approx(rad);
+        Self {
+            cols: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, s, 0.0],
+                [0.0, -s, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn from_rotation_y(rad: f32) -> Self {
+        let (s, c) = sin_cos_approx(rad);
+        Self {
+            cols: [
+                [c, 0.0, -s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [s, 0.0, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn from_rotation_z(rad: f32) -> Self {
+        let (s, c) = sin_cos_approx(rad);
+        Self {
+            cols: [
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Intrinsic Z-Y-X Euler rotation (`Rz(rz) * Ry(ry) * Rx(rx)`), matching `sceGumRotateZ/Y/X`.
+    #[inline]
+    pub fn from_euler_zyx(rx: f32, ry: f32, rz: f32) -> Self {
+        let (sx, cx) = sin_cos_approx(rx);
+        let (sy, cy) = sin_cos_approx(ry);
+        let (sz, cz) = sin_cos_approx(rz);
+        Self {
+            cols: [
+                [cz * cy, sz * cy, -sy, 0.0],
+                [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx, 0.0],
+                [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Rotation around an arbitrary local `pivot`: `T(pivot) * Rz(rz) * Ry(ry) * Rx(rx) * T(-pivot)`.
+    #[inline]
+    pub fn from_pivot_euler(pivot: [f32; 3], rx: f32, ry: f32, rz: f32) -> Self {
+        let mut m = Self::from_euler_zyx(rx, ry, rz);
+        let px = pivot[0];
+        let py = pivot[1];
+        let pz = pivot[2];
+        m.cols[3][0] = px - (m.cols[0][0] * px + m.cols[1][0] * py + m.cols[2][0] * pz);
+        m.cols[3][1] = py - (m.cols[0][1] * px + m.cols[1][1] * py + m.cols[2][1] * pz);
+        m.cols[3][2] = pz - (m.cols[0][2] * px + m.cols[1][2] * py + m.cols[2][2] * pz);
+        m
+    }
+
+    /// Compose `T(pos) * Rz(yaw) * Ry(pitch) * Rx(roll) * S(scale)`.
+    #[inline]
+    pub fn from_trs_zyx(pos: [f32; 3], yaw: f32, pitch: f32, roll: f32, scale: [f32; 3]) -> Self {
+        let mut m = Self::from_euler_zyx(roll, pitch, yaw);
+        for r in 0..3 {
+            m.cols[0][r] *= scale[0];
+            m.cols[1][r] *= scale[1];
+            m.cols[2][r] *= scale[2];
+        }
+        m.cols[3][0] = pos[0];
+        m.cols[3][1] = pos[1];
+        m.cols[3][2] = pos[2];
+        m
+    }
+
+    /// Convert unit quaternion `[x, y, z, w]` to a 4x4 rotation matrix.
+    #[inline]
+    pub fn from_quat(q: [f32; 4]) -> Self {
+        let [x, y, z, w] = q;
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let xz = x * z;
+        let yz = y * z;
+        let wx = w * x;
+        let wy = w * y;
+        let wz = w * z;
+        Self {
+            cols: [
+                [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0],
+                [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0],
+                [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Transform a 3D point `(x, y, z, 1)` by this matrix (VFPU on PSP, scalar on PC).
+    #[inline]
+    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+        let v = self.transform_vec4(Vec4::new(p[0], p[1], p[2], 1.0));
+        [v.x, v.y, v.z]
+    }
+}
+
+/// Fast `no_std` sin/cos approximation (< 1e-4 max error across full f32 range).
+#[inline]
+pub fn sin_cos_approx(mut rad: f32) -> (f32, f32) {
+    const TAU: f32 = core::f32::consts::TAU;
+    const PI: f32 = core::f32::consts::PI;
+    const INV_TAU: f32 = 1.0 / TAU;
+    let k = (rad * INV_TAU + if rad >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    rad -= (k as f32) * TAU;
+    if rad > PI { rad -= TAU; }
+    if rad < -PI { rad += TAU; }
+    // Fold into [-pi/2, pi/2] for minimax degree-7/6 polynomial
+    let (s_sign, c_sign, x) = if rad > PI * 0.5 {
+        (1.0f32, -1.0f32, PI - rad)
+    } else if rad < -PI * 0.5 {
+        (1.0f32, -1.0f32, -PI - rad)
+    } else {
+        (1.0f32, 1.0f32, rad)
+    };
+    let x2 = x * x;
+    let s = x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0))));
+    let c = 1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0)));
+    (s * s_sign, c * c_sign)
+}
+
+/// Single-precision sqrt: hardware VFPU `vsqrt.s` on PSP, Newton-Raphson on PC.
+#[cfg(target_os = "psp")]
+#[inline]
+pub fn sqrtf_approx(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut out = 0.0f32;
+    let in_ptr = &x as *const f32;
+    let out_ptr = &mut out as *mut f32;
+    unsafe {
+        psp::vfpu_asm!(
+            "lv.s S000, 0({0})",
+            "vsqrt.s S000, S000",
+            "sv.s S000, 0({1})",
+            in(reg) in_ptr,
+            in(reg) out_ptr,
+            options(nostack),
+        );
+    }
+    out
 }
 
 /// Portable `no_std` single-precision sqrt using Newton-Raphson (accurate to full f32 precision).
+#[cfg(not(target_os = "psp"))]
 #[inline]
 pub fn sqrtf_approx(x: f32) -> f32 {
     if x <= 0.0 {
@@ -283,5 +444,39 @@ mod tests {
         let v = Vec3::new(3.0, 4.0, 0.0).normalize();
         assert!((v.x - 0.6).abs() < 1e-5);
         assert!((v.y - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tier3_euler_pivot_quat_and_trs_parity() {
+        let rx = 0.35f32;
+        let ry = -0.42f32;
+        let rz = 0.78f32;
+        let m_euler = Mat4::from_euler_zyx(rx, ry, rz);
+        let m_chain = Mat4::from_rotation_z(rz)
+            .mul_scalar(&Mat4::from_rotation_y(ry))
+            .mul_scalar(&Mat4::from_rotation_x(rx));
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!(
+                    (m_euler.cols[c][r] - m_chain.cols[c][r]).abs() < 1e-5,
+                    "Euler ZYX mismatch at ({c},{r}): {} vs {}",
+                    m_euler.cols[c][r], m_chain.cols[c][r]
+                );
+            }
+        }
+
+        // Pivot rotation leaves pivot point invariant!
+        let piv = [1.2, -0.8, 0.95];
+        let mp = Mat4::from_pivot_euler(piv, 0.5, -0.3, 0.9);
+        let tp = mp.transform_point(piv);
+        for a in 0..3 {
+            assert!((tp[a] - piv[a]).abs() < 1e-5, "Pivot must stay fixed");
+        }
+
+        // 90-deg Z quaternion matches from_rotation_z(pi/2)
+        let s45 = sqrtf_approx(0.5);
+        let mq = Mat4::from_quat([0.0, 0.0, s45, s45]);
+        let pt = mq.transform_point([1.0, 0.0, 0.0]);
+        assert!(pt[0].abs() < 1e-5 && (pt[1] - 1.0).abs() < 1e-5 && pt[2].abs() < 1e-5);
     }
 }

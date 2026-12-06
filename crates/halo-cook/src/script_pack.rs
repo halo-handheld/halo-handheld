@@ -371,17 +371,20 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
         }
         if let Some(ca) = extract_cutscene_antr_clip(map, antr_path, anim_name) {
             let fstart = cut_frames.len() as u32;
-            for (fi, limb_e) in ca.frames.iter().enumerate() {
+            for (fi, limb_q) in ca.limb_quats.iter().enumerate() {
                 cut_frames.push(PackCutAnimFrame {
-                    limb_euler: *limb_e,
-                    root_delta: ca.root_deltas[fi],
+                    limb_quat: *limb_q,
+                    limb_dpos: ca.limb_dpos[fi],
+                    root_pos: ca.root_pos[fi],
+                    root_yaw: ca.root_yaw[fi],
+                    _pad: 0,
                 });
             }
             seen_cut.insert(kh, cut_clips.len());
             cut_clips.push(PackCutAnimClip {
                 key_hash: kh,
                 frame_start: fstart,
-                frame_count: ca.frames.len().min(u16::MAX as usize) as u16,
+                frame_count: ca.limb_quats.len().min(u16::MAX as usize) as u16,
                 orig_ticks: ca.orig_ticks,
                 flags: 0,
             });

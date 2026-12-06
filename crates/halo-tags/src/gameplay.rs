@@ -111,6 +111,7 @@ pub struct ExtractedPlacedObject {
     pub rot: [f32; 3],
     pub bounding_radius: f32,
     pub not_placed_auto: bool,
+    pub on_bsp_flags: u16,
     pub position_transition_secs: f32,
     pub door_open_secs: f32,
     pub machine_type: u16,
@@ -481,6 +482,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 rot,
                 bounding_radius: pi.bounding_radius,
                 not_placed_auto: (not_placed_flags & 1) != 0,
+                on_bsp_flags: if kind == PlacedObjectKind::Scenery && po + 34 <= map.data.len() { r_u16(&map.data, po + 32).unwrap_or(0) } else { 0 },
                 position_transition_secs: pi.position_transition_secs,
                 door_open_secs: pi.door_open_secs,
                 machine_type: pi.machine_type,
@@ -508,12 +510,11 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                     let type_idx = r_i16(&map.data, po).unwrap_or(-1);
                     let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
                     let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
-                    if type_idx < 0 || (type_idx as usize) >= vpal.len() || name_idx < 0 || (not_placed_flags & 1) == 0 {
+                    if type_idx < 0 || (type_idx as usize) >= vpal.len() {
                         continue;
                     }
                     let pi = &vpal[type_idx as usize];
-                    let low = pi.tag_path.to_ascii_lowercase();
-                    if !(low.contains("halo") || low.contains("fighterbomber") || low.contains("pelican") || low.contains("scorpion") || low.contains("chair") || low.contains("warthog") || low.contains("lifeboat") || low.contains("banshee")) {
+                    if pi.model_path.is_none() {
                         continue;
                     }
                     let pos = [
@@ -534,8 +535,9 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         name_index: name_idx,
                         pos,
                         rot,
-                        bounding_radius: pi.bounding_radius.max(8.0),
-                        not_placed_auto: true,
+                        bounding_radius: pi.bounding_radius.max(4.0),
+                        not_placed_auto: (not_placed_flags & 1) != 0,
+                        on_bsp_flags: 0,
                         position_transition_secs: 1.5,
                         door_open_secs: 2.0,
                         machine_type: 0,
@@ -592,6 +594,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         rot,
                         bounding_radius: pi.bounding_radius.max(0.8),
                         not_placed_auto: (not_placed_flags & 1) != 0,
+                        on_bsp_flags: 0,
                         position_transition_secs: 1.5,
                         door_open_secs: 2.0,
                         machine_type: 0,

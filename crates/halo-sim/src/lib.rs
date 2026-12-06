@@ -3377,8 +3377,8 @@ mod phase10d_props_tests {
         while buf.len() % 4 != 0 { buf.push(0); }
 
         let parts_off = buf.len() as u32;
-        let p_rock = PackPropPart { tex_index: 0, blend: PROP_BLEND_OPAQUE, leaf_side: 0, vert_off: rock_verts_off, vert_count: 36 };
-        let p_tree = PackPropPart { tex_index: 0, blend: PROP_BLEND_ALPHA_TEST, leaf_side: 0, vert_off: tree_verts_off, vert_count: 3 };
+        let p_rock = PackPropPart { tex_index: 0, blend: PROP_BLEND_OPAQUE, leaf_side: 0, vert_off: rock_verts_off, vert_count: 36, skin_off: 0 };
+        let p_tree = PackPropPart { tex_index: 0, blend: PROP_BLEND_ALPHA_TEST, leaf_side: 0, vert_off: tree_verts_off, vert_count: 3, skin_off: 0 };
         for pt in &[p_rock, p_tree] {
             let pb = unsafe { core::slice::from_raw_parts(pt as *const _ as *const u8, core::mem::size_of::<PackPropPart>()) };
             buf.extend_from_slice(pb);
@@ -3390,21 +3390,17 @@ mod phase10d_props_tests {
             center: [0.0, 0.0, 0.5],
             scale: [1.0, 1.0, 0.5],
             radius: 1.5,
-            door_slide_axis: [0.0; 3],
-            door_slide_dist: 0.0,
             part_off: parts_off,
             part_count: 1,
-            flags: 0,
+            ..Default::default()
         };
         let m_tree = PackPropModel {
             center: [0.0, 0.0, 2.5],
             scale: [1.4, 1.4, 3.0],
             radius: 3.6,
-            door_slide_axis: [0.0; 3],
-            door_slide_dist: 0.0,
             part_off: parts_off + core::mem::size_of::<PackPropPart>() as u32,
             part_count: 1,
-            flags: 0,
+            ..Default::default()
         };
         for md in &[m_rock, m_tree] {
             let mb = unsafe { core::slice::from_raw_parts(md as *const _ as *const u8, core::mem::size_of::<PackPropModel>()) };
@@ -3759,5 +3755,120 @@ mod tier2_opence_parity_tests {
         let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
         ws.hs_vm.add_explosion_shake(1.0);
         assert!(ws.hs_vm.shake_intensity >= 0.99);
+    }
+
+    #[test]
+    fn tier3_a10_x10_cutscene_parity_trace() {
+        extern crate std;
+        let sc_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/scripts.hpak";
+        let pr_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/props.hpak";
+        let sa_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/a10/script_audio.hpak";
+        let Ok(bytes) = std::fs::read(sc_path) else { return };
+        let prop_bytes = std::fs::read(pr_path).unwrap_or_default();
+        let sa_bytes = std::fs::read(sa_path).unwrap_or_default();
+        let obj_names = pack_format::prop_pack::parse_prop_header(&prop_bytes)
+            .map(|h| pack_format::prop_pack::prop_names(&prop_bytes, h))
+            .unwrap_or(&[]);
+        let sa_entries = pack_format::parse_script_audio_header(&sa_bytes).map(|(_, e)| e).unwrap_or(&[]);
+
+        let find_name = |want: &str| -> Option<u16> {
+            for (i, on) in obj_names.iter().enumerate() {
+                let end = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
+                if core::str::from_utf8(&on.name[..end]).unwrap_or("").eq_ignore_ascii_case(want) {
+                    return Some(i as u16);
+                }
+            }
+            None
+        };
+        let id_keyes = find_name("keyes_x10");
+        let id_cortana = find_name("cortana_x10");
+        let id_johnson = find_name("johnson");
+        let id_hog1 = find_name("x10_warthog_1");
+        let id_hog1a = find_name("x10_warthog_1a");
+        std::println!("IDs: keyes={:?} cortana={:?} johnson={:?} hog1={:?} hog1a={:?}", id_keyes, id_cortana, id_johnson, id_hog1, id_hog1a);
+
+        let mut w = World::new([-55.43, 0.80, 0.0], 0.01);
+        assert!(w.load_script_pack(&bytes));
+        let mut cur_bsp = 0u16;
+        let mut last_cam = [999.0f32; 3];
+        let mut last_k_anim = u16::MAX;
+        let mut last_k_rec = u16::MAX;
+        let mut last_c_created = false;
+        let mut last_c_anim = u16::MAX;
+        let mut last_h1_created = false;
+
+        for t in 0..7000u32 {
+            let acts = w.step_hs_vm_with_assets(&bytes, &[], &[], &[], &[], obj_names, &[], sa_entries, 9, false);
+            if let Some(nb) = acts.switch_bsp {
+                cur_bsp = nb;
+                std::println!("t={:4} ({:5.1}s) SWITCH_BSP -> bsp{}", t, t as f32 / 30.0, cur_bsp);
+            }
+            let cp = w.hs_vm.cam_pos;
+            if (cp[0]-last_cam[0]).abs() + (cp[1]-last_cam[1]).abs() + (cp[2]-last_cam[2]).abs() > 0.25 {
+                if t % 15 == 0 || (cp[0]-last_cam[0]).abs() > 2.0 {
+                    std::println!(
+                        "t={:4} ({:5.1}s) bsp{} CAM pos=({:6.2},{:6.2},{:6.2}) ypr_deg=({:6.1},{:5.1},{:5.1}) fov={:.1}",
+                        t, t as f32 / 30.0, cur_bsp, cp[0], cp[1], cp[2],
+                        w.hs_vm.cam_orient[0].to_degrees(),
+                        w.hs_vm.cam_orient[1].to_degrees(),
+                        w.hs_vm.cam_orient[2].to_degrees(),
+                        w.hs_vm.cam_fov,
+                    );
+                }
+                last_cam = cp;
+            }
+            if let Some(kid) = id_keyes {
+                if let Some(ov) = w.hs_vm.get_obj_override(kid) {
+                    if ov.cut_anim_idx != last_k_anim || ov.rec_anim_idx != last_k_rec {
+                        std::println!(
+                            "t={:4} KEYES pos=({:.2},{:.2},{:.2}) rec_d=({:.2},{:.2},{:.2}) yaw={:.1}deg anim_mode={} cut_idx={} rec_idx={} mov={}",
+                            t, ov.pos[0], ov.pos[1], ov.pos[2], ov.rec_delta[0], ov.rec_delta[1], ov.rec_delta[2],
+                            ov.yaw.to_degrees(), ov.anim_mode, ov.cut_anim_idx, ov.rec_anim_idx, ov.is_moving
+                        );
+                        last_k_anim = ov.cut_anim_idx;
+                        last_k_rec = ov.rec_anim_idx;
+                    }
+                }
+            }
+            if let Some(cid) = id_cortana {
+                let cr = w.hs_vm.is_object_created(cid);
+                let ca = w.hs_vm.get_obj_override(cid).map_or(u16::MAX, |o| o.cut_anim_idx);
+                if cr != last_c_created || ca != last_c_anim {
+                    let ov = w.hs_vm.get_obj_override(cid);
+                    std::println!("t={:4} CORTANA created={} ov={:?}", t, cr, ov.map(|o| (o.has_pos, o.pos, o.cut_anim_idx, o.anim_mode)));
+                    last_c_created = cr;
+                    last_c_anim = ca;
+                }
+            }
+            if let Some(hid) = id_hog1 {
+                let cr = w.hs_vm.is_object_created(hid);
+                if cr != last_h1_created {
+                    std::println!("t={:4} WARTHOG_1 created={} bsp={}", t, cr, cur_bsp);
+                    last_h1_created = cr;
+                }
+            }
+            if t >= 1440 && t <= 2520 && t % 120 == 0 {
+                let vid = t / 120;
+                let ko = id_keyes.and_then(|id| w.hs_vm.get_obj_override(id));
+                let co = id_cortana.map(|id| (w.hs_vm.is_object_created(id), w.hs_vm.get_obj_override(id)));
+                std::println!(
+                    "=== vid_{:03} (t={:4}, bsp{}) cam=({:.2},{:.2},{:.2}) ypr=({:.1},{:.1},{:.1}) ===",
+                    vid, t, cur_bsp, cp[0], cp[1], cp[2],
+                    w.hs_vm.cam_orient[0].to_degrees(), w.hs_vm.cam_orient[1].to_degrees(), w.hs_vm.cam_orient[2].to_degrees()
+                );
+                if let Some(o) = ko {
+                    std::println!("   keyes_x10: has_pos={} pos=({:.2},{:.2},{:.2}) rec_d=({:.2},{:.2},{:.2}) yaw={:.1} anim_mode={} cut_idx={} cut_t={} rec={} mov={}",
+                        o.has_pos, o.pos[0], o.pos[1], o.pos[2], o.rec_delta[0], o.rec_delta[1], o.rec_delta[2],
+                        o.yaw.to_degrees(), o.anim_mode, o.cut_anim_idx, o.cut_anim_tick, o.rec_anim_idx, o.is_moving);
+                }
+                if let Some((cc, cov)) = co {
+                    std::println!("   cortana_x10: created={} ov={:?}", cc, cov.map(|o| (o.has_pos, o.pos, o.cut_anim_idx)));
+                }
+            }
+            if t > 500 && !w.hs_vm.cinematic_active && !w.hs_vm.camera_control {
+                std::println!("t={:4} ({:5.1}s) X10 CUTSCENE ENDED! bsp={}", t, t as f32 / 30.0, cur_bsp);
+                break;
+            }
+        }
     }
 }

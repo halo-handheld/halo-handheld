@@ -5,6 +5,7 @@
 //! `equipment` (Health Packs, Overshield, Frag Grenades, Ammo), `object_names`,
 //! `player_starting_profiles`, and exact rev2 `PackGameplayGlobals`.
 
+use pack_format::prop_pack::PackPropSkin;
 use halo_tags::{
     gameplay::{
         extract_gameplay_globals, extract_object_names, extract_placed_objects,
@@ -21,7 +22,7 @@ use pack_format::prop_pack::{
     EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
     MACH_SUB_DECOR, MACH_SUB_DOOR_AUTO, MACH_SUB_DOOR_SCRIPTED, MACH_SUB_LOOK_LIGHT,
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
-    PROP_BLEND_OPAQUE, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
+    PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
     PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
     PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_DOUBLE_LEAF,
     PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE, PROP_PACK_MAGIC,
@@ -397,26 +398,68 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         for sh in &mode.shaders {
             let slow = sh.path.to_ascii_lowercase();
-            let blend = if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
+            let is_spec_mat = !is_sky_model
+                && (slow.contains("visor")
+                    || slow.contains("cyborg")
+                    || slow.contains("elite")
+                    || slow.contains("armor")
+                    || slow.contains("helmet")
+                    || slow.contains("chrome")
+                    || slow.contains("metal")
+                    || slow.contains("steel"));
+            let is_cortana = key.contains("cortana") || slow.contains("cortana");
+            let blend = if is_cortana {
+                PROP_BLEND_ADDITIVE
+            } else if is_sky_model && slow.contains("galaxy") {
+                PROP_BLEND_ADDITIVE
+            } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
+                PROP_BLEND_ALPHA_BLEND
+            } else if is_sky_model && slow.contains("space") {
+                PROP_BLEND_OPAQUE
+            } else if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
                 PROP_BLEND_ALPHA_TEST
             } else {
                 match sh.surface_kind {
                     ShaderSurfaceKind::AlphaTest => PROP_BLEND_ALPHA_TEST,
                     ShaderSurfaceKind::AlphaBlend => PROP_BLEND_ALPHA_BLEND,
                     ShaderSurfaceKind::Additive => PROP_BLEND_ADDITIVE,
-                    ShaderSurfaceKind::Opaque => PROP_BLEND_OPAQUE,
+                    ShaderSurfaceKind::Opaque => if is_spec_mat { PROP_BLEND_SPECULAR } else { PROP_BLEND_OPAQUE },
                 }
             };
-            let fmt = if blend == PROP_BLEND_OPAQUE { PROP_TEX_RGB565 } else { PROP_TEX_RGBA4444 };
-            let tidx = if let Some(bm) = &sh.bitmap {
+            let is_opaque_tex = blend == PROP_BLEND_OPAQUE || blend == PROP_BLEND_SPECULAR;
+            let fmt = if is_opaque_tex { PROP_TEX_RGB565 } else { PROP_TEX_RGBA4444 };
+            // For `sky\sky_x10\shaders\space`, prefer `sky\space\bitmaps\stars` so deep space has crisp stars (not a grey mask!)
+            let sky_stars_bm = if is_sky_model && slow.contains("space") {
+                map.decode_bitmap_by_path("sky\\space\\bitmaps\\stars", 0)
+            } else {
+                None
+            };
+            let bm_ref = sky_stars_bm.as_ref().or(sh.bitmap.as_ref());
+            let tidx = if let Some(bm) = bm_ref {
                 let mut rgba = resample_rgba(bm, tex_dim, tex_dim);
-                // Brighten dark indoor metallic props; preserve authentic emissive sky colors
-                if blend == PROP_BLEND_OPAQUE && !is_sky_model {
+                if is_sky_model && slow.contains("space") {
+                    for px in rgba.chunks_exact_mut(4) {
+                        let l = px[0] as u16;
+                        px[0] = ((l * 210) / 255).min(255) as u8;
+                        px[1] = ((l * 230) / 255).min(255) as u8;
+                        px[2] = (l + 8).min(255) as u8;
+                        px[3] = 255;
+                    }
+                } else if is_opaque_tex && !is_sky_model {
                     for px in rgba.chunks_exact_mut(4) {
                         px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
                         px[1] = ((px[1] as f32 * 1.18 + 10.0).min(255.0)) as u8;
                         px[2] = ((px[2] as f32 * 1.20 + 10.0).min(255.0)) as u8;
                         px[3] = 255;
+                    }
+                } else if is_cortana {
+                    // Authentic Xbox Halo CE Cortana glowing violet-cyan hologram!
+                    for px in rgba.chunks_exact_mut(4) {
+                        let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3).max(48);
+                        px[0] = ((l * 160) / 255 + 45).min(255) as u8;
+                        px[1] = ((l * 195) / 255 + 35).min(255) as u8;
+                        px[2] = ((l * 255) / 255 + 60).min(255) as u8;
+                        px[3] = ((l * 235) / 255 + 40).min(255) as u8;
                     }
                 } else if blend == PROP_BLEND_ADDITIVE {
                     for px in rgba.chunks_exact_mut(4) {
@@ -446,7 +489,76 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let slide_axis_idx: usize = if scale[0] > scale[1] { 0 } else { 1 };
         let is_biped = key.contains("characters\\") && !mode.nodes.is_empty();
         let mut node_limb: Vec<i8> = Vec::new();
+        let z_min = center[2] - scale[2];
+        let h_span = scale[2] * 2.0;
+        let mut limb_pivots: [[f32; 3]; 11] = [
+            [center[0], center[1], z_min + h_span * 0.50],
+            [center[0], center[1], z_min + h_span * 0.62],
+            [center[0], center[1], z_min + h_span * 0.84],
+            [center[0], center[1] + scale[1] * 0.35, z_min + h_span * 0.78],
+            [center[0], center[1] + scale[1] * 0.62, z_min + h_span * 0.75],
+            [center[0], center[1] - scale[1] * 0.35, z_min + h_span * 0.78],
+            [center[0], center[1] - scale[1] * 0.62, z_min + h_span * 0.75],
+            [center[0], center[1] + scale[1] * 0.20, z_min + h_span * 0.50],
+            [center[0], center[1] + scale[1] * 0.20, z_min + h_span * 0.26],
+            [center[0], center[1] - scale[1] * 0.20, z_min + h_span * 0.50],
+            [center[0], center[1] - scale[1] * 0.20, z_min + h_span * 0.26],
+        ];
+        let mut hand_marker: [f32; 3] = [center[0] + scale[0] * 0.55, center[1] - scale[1] * 0.42, z_min + h_span * 0.58];
+        let mut idle_quat: [[i8; 4]; 11] = [[0, 0, 0, 127]; 11];
+        let mut idle_dpos: [[i16; 3]; 11] = [[0; 3]; 11];
         if is_biped {
+            // Tier 3: Walk exact Xbox `mode.nodes` parent hierarchy for all 11 articulated limb pivots & `r_hand` marker!
+            let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
+            let q_mul = |a: [f32; 4], b: [f32; 4]| [
+                a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+            ];
+            let q_rot = |q: [f32; 4], v: [f32; 3]| {
+                let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+                let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+                let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+                [
+                    v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+                    v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+                    v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+                ]
+            };
+            let mut n_pos: Vec<[f32; 3]> = vec![[0.0; 3]; mode.nodes.len()];
+            let mut n_rot: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 1.0]; mode.nodes.len()];
+            let mut has_spine1 = false;
+            for (ni, nd) in mode.nodes.iter().enumerate() {
+                let lq = q_conj(nd.rot);
+                if nd.parent >= 0 && (nd.parent as usize) < ni {
+                    let pi = nd.parent as usize;
+                    let rp = q_rot(n_rot[pi], nd.pos);
+                    n_pos[ni] = [n_pos[pi][0] + rp[0], n_pos[pi][1] + rp[1], n_pos[pi][2] + rp[2]];
+                    n_rot[ni] = q_mul(n_rot[pi], lq);
+                } else {
+                    n_pos[ni] = nd.pos;
+                    n_rot[ni] = lq;
+                }
+                let nl = nd.name.to_ascii_lowercase();
+                if nl.contains("pelvis") { limb_pivots[0] = n_pos[ni]; }
+                else if nl.contains("spine1") || nl.contains("chest") { limb_pivots[1] = n_pos[ni]; has_spine1 = true; }
+                else if !has_spine1 && nl.contains("spine") { limb_pivots[1] = n_pos[ni]; }
+                else if nl.contains("head") { limb_pivots[2] = n_pos[ni]; }
+                else if nl.contains("l upperarm") { limb_pivots[3] = n_pos[ni]; }
+                else if nl.contains("l forearm") { limb_pivots[4] = n_pos[ni]; }
+                else if nl.contains("r upperarm") { limb_pivots[5] = n_pos[ni]; }
+                else if nl.contains("r forearm") { limb_pivots[6] = n_pos[ni]; }
+                else if nl.contains("l thigh") { limb_pivots[7] = n_pos[ni]; }
+                else if nl.contains("l calf") { limb_pivots[8] = n_pos[ni]; }
+                else if nl.contains("r thigh") { limb_pivots[9] = n_pos[ni]; }
+                else if nl.contains("r calf") { limb_pivots[10] = n_pos[ni]; }
+                if nl.contains("r hand") { hand_marker = n_pos[ni]; }
+            }
+            if let Some((iq, idp)) = halo_tags::anim::extract_biped_idle_pose(map, model_path, &mode.nodes) {
+                idle_quat = iq;
+                idle_dpos = idp;
+            }
             door_flags |= PROP_MODEL_BIPED;
             node_limb.resize(mode.nodes.len(), 11);
             for (ni, _nd) in mode.nodes.iter().enumerate() {
@@ -456,10 +568,15 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 while cur >= 0 && (cur as usize) < mode.nodes.len() && guard < 16 {
                     let nl = mode.nodes[cur as usize].name.to_ascii_lowercase();
                     if nl.contains("head") || nl.contains("neck") { grp = 12; break; }
-                    if nl.contains("l upperarm") || nl.contains("l forearm") || nl.contains("l hand") || nl.contains("l clavicle") { grp = 13; break; }
-                    if nl.contains("r upperarm") || nl.contains("r forearm") || nl.contains("r hand") || nl.contains("r clavicle") { grp = 14; break; }
-                    if nl.contains("l thigh") || nl.contains("l calf") || nl.contains("l foot") { grp = 15; break; }
-                    if nl.contains("r thigh") || nl.contains("r calf") || nl.contains("r foot") { grp = 16; break; }
+                    if nl.contains("l forearm") || nl.contains("l hand") { grp = 14; break; }
+                    if nl.contains("l upperarm") { grp = 13; break; }
+                    if nl.contains("r forearm") || nl.contains("r hand") { grp = 16; break; }
+                    if nl.contains("r upperarm") { grp = 15; break; }
+                    if nl.contains("l calf") || nl.contains("l foot") { grp = 18; break; }
+                    if nl.contains("l thigh") { grp = 17; break; }
+                    if nl.contains("r calf") || nl.contains("r foot") { grp = 20; break; }
+                    if nl.contains("r thigh") { grp = 19; break; }
+                    if nl.contains("clavicle") || nl.contains("spine") || nl.contains("chest") { grp = 11; break; }
                     if nl.contains("pelvis") { grp = 10; break; }
                     cur = mode.nodes[cur as usize].parent;
                     guard += 1;
@@ -492,8 +609,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             }
             let (tex, blend) = shader_tex.get(tri.shader_index).copied().unwrap_or((fallback_tex, PROP_BLEND_OPAQUE));
             let leaf: i8 = if is_biped {
-                let n0 = tri.verts[0].node0 as usize;
-                node_limb.get(n0).copied().unwrap_or(11)
+                // Smooth 2-bone per-vertex skinning: unify all limbs per shader/texture for 0 seam tears & fewer draw calls!
+                100
             } else if is_door {
                 if (door_flags & PROP_MODEL_LIFT_DOOR) != 0 {
                     1 // entire blast door rises cleanly upward
@@ -523,6 +640,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut parts: Vec<PackPropPart> = Vec::with_capacity(groups.len());
         for (tex, blend, leaf) in groups {
             let mut verts: Vec<PackPropVert> = Vec::new();
+            let mut skins: Vec<PackPropSkin> = Vec::new();
             for t in kept.iter().filter(|t| t.tex == tex && t.blend == blend && t.leaf == leaf) {
                 let e1 = [
                     t.verts[1].pos[0] - t.verts[0].pos[0],
@@ -555,6 +673,15 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     let qu = (v.uv[0].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                     let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                     verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
+                    if is_biped {
+                        let l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 10) as u8;
+                        let l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 10) as u8;
+                        let w0 = (v.weight0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                        skins.push(PackPropSkin {
+                            limbs: (l0 & 0x0F) | ((l1 & 0x0F) << 4),
+                            weight0: w0,
+                        });
+                    }
                 }
             }
             if verts.len() < 3 {
@@ -565,12 +692,25 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             for pv in &verts {
                 write_raw(out, pv);
             }
+            let skin_off = if !skins.is_empty() {
+                while (out.len() & 3) != 0 {
+                    out.push(0);
+                }
+                let so = out.len() as u32;
+                for sk in &skins {
+                    write_raw(out, sk);
+                }
+                so
+            } else {
+                0u32
+            };
             parts.push(PackPropPart {
                 tex_index: tex,
                 blend,
                 leaf_side: leaf,
                 vert_off: voff,
                 vert_count: verts.len() as u32,
+                skin_off,
             });
         }
         if parts.is_empty() {
@@ -591,6 +731,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             part_off,
             part_count: parts.len() as u16,
             flags: door_flags,
+            limb_pivots,
+            hand_marker,
+            idle_quat,
+            idle_dpos,
+            _pad_idle: 0,
         });
         model_keys.push(key);
         Some(midx)
@@ -624,18 +769,24 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             continue;
         }
 
-        // Compute `bsp_mask` against padded BSP AABBs
-        let mut bsp_mask: u16 = 0;
-        let pad = obj.bounding_radius.max(3.0);
-        for (bi, (bmin, bmax)) in bsp_bounds.iter().enumerate() {
-            if obj.pos[0] >= bmin[0] - pad
-                && obj.pos[0] <= bmax[0] + pad
-                && obj.pos[1] >= bmin[1] - pad
-                && obj.pos[1] <= bmax[1] + pad
-                && obj.pos[2] >= bmin[2] - pad
-                && obj.pos[2] <= bmax[2] + pad
-            {
-                bsp_mask |= 1u16 << bi;
+        // Use Bungie's exact `on_bsp_flags` when present; otherwise compute against padded BSP AABBs
+        let mut bsp_mask: u16 = obj.on_bsp_flags;
+        if bsp_mask == 0 {
+            let pad = obj.bounding_radius.max(3.0);
+            for (bi, (bmin, bmax)) in bsp_bounds.iter().enumerate() {
+                // Keep unnamed Cryo/Bridge interior crates out of cutscene BSP 8 (`x10hangar`)
+                if bi == 8 && obj.name_index < 0 && kind != PROP_KIND_MACHINE {
+                    continue;
+                }
+                if obj.pos[0] >= bmin[0] - pad
+                    && obj.pos[0] <= bmax[0] + pad
+                    && obj.pos[1] >= bmin[1] - pad
+                    && obj.pos[1] <= bmax[1] + pad
+                    && obj.pos[2] >= bmin[2] - pad
+                    && obj.pos[2] <= bmax[2] + pad
+                {
+                    bsp_mask |= 1u16 << bi;
+                }
             }
         }
         if bsp_mask == 0 {

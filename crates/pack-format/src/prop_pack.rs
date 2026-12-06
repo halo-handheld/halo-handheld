@@ -11,7 +11,7 @@
 use core::mem::size_of;
 
 pub const PROP_PACK_MAGIC: [u8; 4] = *b"HPRP";
-pub const PROP_PACK_VERSION: u32 = 1;
+pub const PROP_PACK_VERSION: u32 = 4;
 
 pub const PROP_KIND_SCENERY: u8 = 0;
 pub const PROP_KIND_MACHINE: u8 = 1;
@@ -46,6 +46,7 @@ pub const PROP_BLEND_OPAQUE: u8 = 0;
 pub const PROP_BLEND_ALPHA_TEST: u8 = 1;
 pub const PROP_BLEND_ALPHA_BLEND: u8 = 2;
 pub const PROP_BLEND_ADDITIVE: u8 = 3;
+pub const PROP_BLEND_SPECULAR: u8 = 4;
 
 pub const PROP_TEX_RGB565: u16 = 0;
 pub const PROP_TEX_RGBA4444: u16 = 1;
@@ -203,15 +204,27 @@ pub struct PackPropTex {
     pub data_len: u32,
 }
 
+/// Compact 2-byte per-vertex 2-bone skinning weights for smooth Xbox-parity biped props.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackPropSkin {
+    /// Packed 4-bit bone indices: `(limb0 & 0x0F) | ((limb1 & 0x0F) << 4)` (`0..10`).
+    pub limbs: u8,
+    /// Primary bone weight (`0..255` -> `0.0..1.0`; secondary weight = `1.0 - w0`).
+    pub weight0: u8,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackPropPart {
     pub tex_index: u16,
     pub blend: u8,
-    /// `0 = static frame`, `-1 = left/lower door leaf`, `+1 = right/upper door leaf`.
+    /// `0 = static`, `-1/+1 = door leaf`, `10..20 = rigid limb`, `100 = smooth 2-bone skinned`.
     pub leaf_side: i8,
     pub vert_off: u32,
     pub vert_count: u32,
+    /// Byte offset to `[PackPropSkin; vert_count]` for smooth 2-bone biped skinning (`0` if unskinned).
+    pub skin_off: u32,
 }
 
 #[repr(C)]
@@ -225,6 +238,17 @@ pub struct PackPropModel {
     pub part_off: u32,
     pub part_count: u16,
     pub flags: u16,
+    /// Tier 3: Exact rest-pose skeletal joint pivots cooked from Xbox `mode.nodes`
+    /// (`[0=pelvis, 1=torso, 2=head, 3=l_upperarm, 4=l_forearm, 5=r_upperarm, 6=r_forearm, 7=l_thigh, 8=l_calf, 9=r_thigh, 10=r_calf]`).
+    pub limb_pivots: [[f32; 3]; 11],
+    /// Tier 3: Exact rest-pose `r_hand` marker position for `objects_attach` (Keyes' pipe, Cortana chip, batons).
+    pub hand_marker: [f32; 3],
+    /// Natural Bungie idle pose delta quaternion `[x, y, z, w]` (`[-127..127]`) per limb from the biped's `.antr` tag
+    /// (prevents bind T-pose whenever idle, talking, seated, or walking!).
+    pub idle_quat: [[i8; 4]; 11],
+    /// Natural Bungie idle pose joint displacement `[dx, dy, dz]` in mm per limb.
+    pub idle_dpos: [[i16; 3]; 11],
+    pub _pad_idle: u16,
 }
 
 #[repr(C)]
@@ -340,6 +364,13 @@ pub fn prop_parts<'a>(bytes: &'a [u8], m: &PackPropModel) -> &'a [PackPropPart] 
 
 pub fn prop_verts<'a>(bytes: &'a [u8], p: &PackPropPart) -> &'a [PackPropVert] {
     unsafe { slice_at(bytes, p.vert_off, p.vert_count as usize) }
+}
+
+pub fn prop_part_skin<'a>(bytes: &'a [u8], p: &PackPropPart) -> &'a [PackPropSkin] {
+    if p.skin_off == 0 {
+        return &[];
+    }
+    unsafe { slice_at(bytes, p.skin_off, p.vert_count as usize) }
 }
 
 pub fn prop_textures<'a>(bytes: &'a [u8], hdr: &PropPackHeader) -> &'a [PackPropTex] {
