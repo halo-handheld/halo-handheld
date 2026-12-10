@@ -24,7 +24,7 @@ use pack_format::prop_pack::{
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
     PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
-    PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_DOUBLE_LEAF,
+    PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_CRASH_POD, PROP_MODEL_DOUBLE_LEAF,
     PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
     WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
@@ -463,7 +463,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 PROP_BLEND_ADDITIVE
             } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
                 PROP_BLEND_ALPHA_BLEND
-            } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear") || slow.contains("sky dusk")) {
+            } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear") || slow.contains("sky dusk") || slow.contains("water simple")) {
                 PROP_BLEND_OPAQUE
             } else if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
                 PROP_BLEND_ALPHA_TEST
@@ -553,7 +553,24 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             } else {
                 None
             };
-            let bm_ref = sky_clear_blue_bm.as_ref().or(sky_dusk_bm.as_ref()).or(sky_stars_bm.as_ref()).or(sh.bitmap.as_ref());
+            let sky_water_bm = if is_sky_model && slow.contains("water simple") {
+                let mut rgba = vec![0u8; 64 * 64 * 4];
+                for y in 0..64u32 {
+                    let t = (y as f32) / 63.0;
+                    // Smooth retail Halo CE Silent Cartographer ocean gradient (deep horizon blue -> rich sapphire sea)
+                    let r = (84.0 * (1.0 - t) + 22.0 * t) as u8;
+                    let g = (128.0 * (1.0 - t) + 70.0 * t) as u8;
+                    let b = (168.0 * (1.0 - t) + 132.0 * t) as u8;
+                    for x in 0..64u32 {
+                        let i = ((y * 64 + x) * 4) as usize;
+                        rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+                    }
+                }
+                Some(halo_tags::bitmap::DecodedBitmap { width: 64, height: 64, rgba })
+            } else {
+                None
+            };
+            let bm_ref = sky_clear_blue_bm.as_ref().or(sky_dusk_bm.as_ref()).or(sky_water_bm.as_ref()).or(sky_stars_bm.as_ref()).or(sh.bitmap.as_ref());
             let tidx = if let Some(bm) = bm_ref {
                 // High-fidelity rectangular skyboxes (256x256 / 512x128) & 256x256 hero Master Chief!
                 let (tex_w, tex_h): (u32, u32) = if is_sky_model {
@@ -574,7 +591,50 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     (64, 64)
                 };
                 let mut rgba = resample_rgba(bm, tex_w, tex_h);
-                if is_sky_model && slow.contains("space") {
+                if is_sky_model && slow.contains("cloud") {
+                    // Exact 1:1 Halo CE `b30` `clouds puffy light.schi` 2-stage shader:
+                    // MAP[0] = `sky\clear afternoon\bitmaps\cloud mask` (1x1 A8 mask dissolving mesh borders to alpha=0!)
+                    // MAP[1] = `clouds puffy light` tiled 6x6 across the sky canopy!
+                    let cloud_mask = if slow.contains("puffy") {
+                        map.decode_bitmap_by_path(r"sky\clear afternoon\bitmaps\cloud mask", 0)
+                    } else {
+                        None
+                    };
+                    if let Some(cm) = cloud_mask {
+                        let mask_rgba = resample_rgba(&cm, tex_w, tex_h);
+                        let src_clouds = rgba.clone();
+                        for y in 0..tex_h {
+                            let sy = (y * 6) % tex_h;
+                            for x in 0..tex_w {
+                                let sx = (x * 6) % tex_w;
+                                let di = ((y * tex_w + x) * 4) as usize;
+                                let si = ((sy * tex_w + sx) * 4) as usize;
+                                let m_a = mask_rgba[di + 3] as u32;
+                                let r = src_clouds[si] as u16;
+                                let g = src_clouds[si + 1] as u16;
+                                let b = src_clouds[si + 2] as u16;
+                                let lum = ((r * 77 + g * 150 + b * 29) >> 8) as u32;
+                                let c_a = lum.saturating_sub(95).saturating_mul(2).min(230);
+                                rgba[di] = ((r * 92 / 100) + 22).min(255) as u8;
+                                rgba[di + 1] = ((g * 94 / 100) + 18).min(255) as u8;
+                                rgba[di + 2] = ((b * 97 / 100) + 12).min(255) as u8;
+                                rgba[di + 3] = ((c_a * m_a) / 255) as u8;
+                            }
+                        }
+                    } else {
+                        let avg_a: u32 = rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
+                            / (rgba.len() / 4).max(1) as u32;
+                        if avg_a >= 235 {
+                            for px in rgba.chunks_exact_mut(4) {
+                                let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                px[0] = ((px[0] as u16 * 90 / 100) + 26).min(255) as u8;
+                                px[1] = ((px[1] as u16 * 92 / 100) + 22).min(255) as u8;
+                                px[2] = ((px[2] as u16 * 96 / 100) + 14).min(255) as u8;
+                                px[3] = ((lum.saturating_sub(115) * 2).min(205)) as u8;
+                            }
+                        }
+                    }
+                } else if is_sky_model && slow.contains("space") {
                     for px in rgba.chunks_exact_mut(4) {
                         let l = px[0] as u16;
                         px[0] = ((l * 215) / 255).min(255) as u8;
@@ -724,7 +784,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut door_flags = 0u16;
         if is_sky_model {
             door_flags |= PROP_MODEL_SKY;
-        } else if key.contains("pelican") || key.contains("longsword") || key.contains("lifepod") || key.contains("lifeboat") || key.contains("dropship") || key.contains("banshee") || key.contains("fighter") {
+        } else if key.contains("lifepod") || key.contains("lifeboat") {
+            door_flags |= PROP_MODEL_AIRCRAFT | PROP_MODEL_VEHICLE | PROP_MODEL_CRASH_POD;
+        } else if key.contains("pelican") || key.contains("longsword") || key.contains("dropship") || key.contains("banshee") || key.contains("fighter") {
             door_flags |= PROP_MODEL_AIRCRAFT | PROP_MODEL_VEHICLE;
         } else if key.contains("warthog") || key.contains("ghost") || key.contains("scorpion") || key.contains("chair") || key.contains("cryotube") {
             door_flags |= PROP_MODEL_VEHICLE;

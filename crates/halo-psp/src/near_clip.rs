@@ -316,29 +316,12 @@ pub unsafe fn draw_clipped_pack_tris(
     let lz = lp[0][2] * INV_32768;
     let lw = lp[0][3];
 
-    // Zero-copy GE hardware DMA fast-path: if every vertex in this batch is safely > 1.15 wu in front of near, submit raw 16-bit verts!
-    let mut all_batch_safe = true;
-    for pv in verts {
-        if (pv.x as f32) * lx + (pv.y as f32) * ly + (pv.z as f32) * lz + lw <= SAFE_D {
-            all_batch_safe = false;
-            break;
-        }
-    }
-    if all_batch_safe {
-        sys::sceGumDrawArray(
-            GuPrimitive::Triangles,
-            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
-            verts.len() as i32,
-            core::ptr::null_mut(),
-            verts.as_ptr() as *const c_void,
-        );
-        return (verts.len() / 3) as u32;
-    }
-
+    // Single-pass zero-copy contiguous-run GE DMA fast-path: submit runs of safe (> SAFE_D) 16-bit
+    // triangles directly to GE hardware with ZERO i16->f32 conversion, CLIP_STAGE copies, or dcache flushes!
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
+    let mut run_start = usize::MAX;
     let mut i = 0usize;
-    let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
     while i + 2 < verts.len() {
         let pv0 = &verts[i];
         let pv1 = &verts[i + 1];
@@ -346,31 +329,27 @@ pub unsafe fn draw_clipped_pack_tris(
         let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
         let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
         let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
-        i += 3;
-        if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
+        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
+            if run_start == usize::MAX {
+                run_start = i;
+            }
+            i += 3;
             continue;
         }
-        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
-            if stage_cnt + 3 > FLUSH_CAP {
-                flush_stage(&mut stage_cnt);
-            }
-            buf[stage_cnt] = ClippedVert {
-                u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv0.color565),
-                x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
-            };
-            buf[stage_cnt + 1] = ClippedVert {
-                u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv1.color565),
-                x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
-            };
-            buf[stage_cnt + 2] = ClippedVert {
-                u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv2.color565),
-                x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
-            };
-            stage_cnt += 3;
-            emitted_tris += 1;
+        if run_start != usize::MAX {
+            let run_len = i - run_start;
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                run_len as i32,
+                core::ptr::null_mut(),
+                verts.as_ptr().add(run_start) as *const c_void,
+            );
+            emitted_tris += (run_len / 3) as u32;
+            run_start = usize::MAX;
+        }
+        i += 3;
+        if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
             continue;
         }
         let (r0, g0, b0) = unpack_565(pv0.color565);
@@ -392,6 +371,17 @@ pub unsafe fn draw_clipped_pack_tris(
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
         clip_tri_5planes(v0, v1, v2, &lp, SAFE_D, &mut stage_cnt, &mut emitted_tris);
+    }
+    if run_start != usize::MAX {
+        let run_len = i - run_start;
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+            run_len as i32,
+            core::ptr::null_mut(),
+            verts.as_ptr().add(run_start) as *const c_void,
+        );
+        emitted_tris += (run_len / 3) as u32;
     }
     flush_stage(&mut stage_cnt);
     emitted_tris
@@ -425,7 +415,7 @@ pub unsafe fn draw_clipped_prop_tris(
         ];
     }
 
-    const SAFE_D: f32 = 1.15f32;
+    const SAFE_D: f32 = 1.0e9f32; // Skybox dome triangles span ~200 wu -> always 5-plane clip against GE guard band!
     let lx = lp[0][0] * INV_32768;
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
@@ -596,34 +586,16 @@ pub unsafe fn draw_clipped_prop_mat4(
         ];
     }
 
-    const SAFE_D: f32 = 0.35f32;
+    const SAFE_D: f32 = 0.25f32;
     let lx = lp[0][0] * INV_32768;
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
     let lw = lp[0][3];
 
-    let mut all_batch_safe = true;
-    for pv in verts {
-        if (pv.x as f32) * lx + (pv.y as f32) * ly + (pv.z as f32) * lz + lw <= SAFE_D {
-            all_batch_safe = false;
-            break;
-        }
-    }
-    if all_batch_safe {
-        sys::sceGumDrawArray(
-            GuPrimitive::Triangles,
-            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
-            verts.len() as i32,
-            core::ptr::null_mut(),
-            verts.as_ptr() as *const c_void,
-        );
-        return (verts.len() / 3) as u32;
-    }
-
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
+    let mut run_start = usize::MAX;
     let mut i = 0usize;
-    let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
     while i + 2 < verts.len() {
         let pv0 = &verts[i];
         let pv1 = &verts[i + 1];
@@ -631,31 +603,27 @@ pub unsafe fn draw_clipped_prop_mat4(
         let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
         let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
         let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
-        i += 3;
-        if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
+        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
+            if run_start == usize::MAX {
+                run_start = i;
+            }
+            i += 3;
             continue;
         }
-        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
-            if stage_cnt + 3 > FLUSH_CAP {
-                flush_stage(&mut stage_cnt);
-            }
-            buf[stage_cnt] = ClippedVert {
-                u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv0.color),
-                x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
-            };
-            buf[stage_cnt + 1] = ClippedVert {
-                u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv1.color),
-                x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
-            };
-            buf[stage_cnt + 2] = ClippedVert {
-                u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
-                color: rgb565_to_abgr8888(pv2.color),
-                x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
-            };
-            stage_cnt += 3;
-            emitted_tris += 1;
+        if run_start != usize::MAX {
+            let run_len = i - run_start;
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                run_len as i32,
+                core::ptr::null_mut(),
+                verts.as_ptr().add(run_start) as *const c_void,
+            );
+            emitted_tris += (run_len / 3) as u32;
+            run_start = usize::MAX;
+        }
+        i += 3;
+        if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
             continue;
         }
         let (r0, g0, b0) = unpack_565(pv0.color);
@@ -677,6 +645,17 @@ pub unsafe fn draw_clipped_prop_mat4(
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
         clip_tri_5planes(v0, v1, v2, &lp, SAFE_D, &mut stage_cnt, &mut emitted_tris);
+    }
+    if run_start != usize::MAX {
+        let run_len = i - run_start;
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+            run_len as i32,
+            core::ptr::null_mut(),
+            verts.as_ptr().add(run_start) as *const c_void,
+        );
+        emitted_tris += (run_len / 3) as u32;
     }
     flush_stage(&mut stage_cnt);
     emitted_tris

@@ -185,30 +185,57 @@ pub unsafe fn loaded_prop_placements() -> &'static [pack_format::prop_pack::Pack
 
 /// Resolve a named placed prop's world position, yaw, and optional named marker world position
 /// (used for 1:1 Halo CE `unit_enter_vehicle (player0) cryotube_1 ct-driver` `camera`/`driver` markers!).
-pub unsafe fn find_named_prop_marker_world(name_idx: i16, marker_name: &str) -> Option<([f32; 3], f32, [f32; 3])> {
+pub unsafe fn find_named_prop_marker_world(world: &World, name_idx: i16, marker_name: &str) -> Option<([f32; 3], f32, [f32; 3])> {
     if name_idx < 0 { return None; }
     let bytes = loaded_prop_bytes();
     let hdr = parse_prop_header(bytes)?;
     let models = prop_models(bytes, hdr);
     let placements = prop_placements(bytes, hdr);
     let pl = placements.iter().find(|p| p.name_index == name_idx && p.kind != PROP_KIND_SKY)?;
-    let mut mk_world = [pl.pos[0], pl.pos[1], pl.pos[2] + 0.62];
+    // Apply live HaloScript recording/teleport override so flying vehicles (e.g. b30 Echo 419 `insertion_pelican_1`)
+    // carry Master Chief cleanly through the air instead of pinning the camera to static placement coordinates!
+    let ov = world.hs_vm.get_obj_override(name_idx as u16);
+    let (live_pos, live_yaw, live_pitch, live_roll) = if let Some(o) = ov {
+        let p = if o.has_pos {
+            o.pos
+        } else {
+            [pl.pos[0] + o.rec_delta[0], pl.pos[1] + o.rec_delta[1], pl.pos[2] + o.rec_delta[2]]
+        };
+        let ly = if o.has_pos || o.has_yaw { o.yaw } else { pl.rot[0] };
+        let lp = if o.has_pitch { o.pitch } else { pl.rot[1] };
+        (p, ly, lp, pl.rot[2])
+    } else {
+        (pl.pos, pl.rot[0], pl.rot[1], pl.rot[2])
+    };
+    let mut look_yaw = live_yaw;
+    let mut mk_world = [live_pos[0], live_pos[1], live_pos[2] + 0.62];
     if let Some(md) = models.get(pl.model_index as usize) {
+        let is_aircraft = (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0;
         let mh = pack_format::prop_pack::fnv1a_lower(marker_name.as_bytes());
         let mc = (md.marker_count as usize).min(8);
-        let (sy, cy) = halo_sim::sim_sin_cos(pl.rot[0]);
+        let mut found_mk: Option<[f32; 3]> = None;
         for mk in &md.markers[..mc] {
             if mk.name_hash == mh {
-                mk_world = [
-                    pl.pos[0] + cy * mk.pos[0] - sy * mk.pos[1],
-                    pl.pos[1] + sy * mk.pos[0] + cy * mk.pos[1],
-                    pl.pos[2] + mk.pos[2],
-                ];
+                found_mk = Some(mk.pos);
                 break;
             }
         }
+        let local_off = if let Some(mp) = found_mk {
+            mp
+        } else if is_aircraft {
+            // Exact retail Bungie `vehicles\pelican\pelican.mode` world-space `camera p-riderlf`:
+            // `frame hull (0, 0, +1.405)` + local `(+0.510, +0.575, -0.344)` = `(+0.510, +0.575, +1.060)`!
+            // Seated on port troop-bay bench looking diagonally inward & aft across the bay out the open rear ramp!
+            look_yaw = live_yaw - 2.25f32;
+            [0.510f32, 0.575f32, 1.060f32]
+        } else {
+            [0.0f32, 0.0f32, 0.62f32]
+        };
+        let rot_m = Mat4::from_euler_zyx(live_roll, live_pitch, live_yaw);
+        let ro = rot_m.transform_point(local_off);
+        mk_world = [live_pos[0] + ro[0], live_pos[1] + ro[1], live_pos[2] + ro[2]];
     }
-    Some((pl.pos, pl.rot[0], mk_world))
+    Some((live_pos, look_yaw, mk_world))
 }
 
 /// Allocate the reusable `1,536 KB` prop pack buffer once at boot inside `mission_arena`.
@@ -1546,8 +1573,8 @@ pub unsafe fn draw_world_props(
                     };
                     let np = frustum_planes[0];
                     let near_dist = inst.pos[0] * np[0] + inst.pos[1] * np[1] + inst.pos[2] * np[2] + np[3];
-                    let is_inside_or_close = near_dist < (model.radius + 1.25)
-                        && inst.dist_sq <= (model.radius + 3.2) * (model.radius + 3.2);
+                    let is_inside_or_close = near_dist < (model.radius + 0.50)
+                        && inst.dist_sq <= (model.radius + 1.0) * (model.radius + 1.0);
                     if is_inside_or_close {
                         // Interior pods (`pod_of_death`, `intro_pod_2`), cryo tubes, close doors & vehicles:
                         // disable backface culling when camera is inside the hull & 5-plane CPU clip!
@@ -1644,7 +1671,9 @@ pub unsafe fn draw_world_props(
 
         for inst in &list[..cnt] {
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
-            let is_crashing_pod = (model.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0
+            let is_crash_flag = (model.flags & pack_format::prop_pack::PROP_MODEL_CRASH_POD) != 0
+                || (world.script_vm.mission_id == 1 && (model.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0);
+            let is_crashing_pod = is_crash_flag
                 && (inst.anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING || inst.rot[1].abs() > 0.04)
                 && inst.dist_sq > 2.2 * 2.2
                 && inst.dist_sq < 240.0 * 240.0;

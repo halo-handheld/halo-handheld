@@ -115,6 +115,8 @@ pub fn cook_shared_pack(
         (ModelId::Captain, "characters\\captain\\captain", false),
         (ModelId::MarineUnarmored, "characters\\marine\\marine", false),
         (ModelId::Cyborg, "characters\\cyborg\\cyborg", false),
+        (ModelId::Hunter, "characters\\hunter\\hunter", false),
+        (ModelId::Ghost, "vehicles\\ghost\\ghost", false),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
@@ -321,6 +323,7 @@ pub fn cook_shared_pack(
             ModelId::Jackal => Some(r"characters\jackal\jackal"),
             ModelId::Captain => Some(r"characters\captain\captain"),
             ModelId::Cyborg => Some(r"characters\cyborg\cyborg"),
+            ModelId::Hunter => Some(r"characters\hunter\hunter"),
             _ => None,
         };
         let prefer_unarmed = matches!(*id, ModelId::Crewman | ModelId::Captain);

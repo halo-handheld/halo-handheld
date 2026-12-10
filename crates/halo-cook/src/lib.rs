@@ -318,12 +318,14 @@ pub fn cook_bsp_with_pathfinding(
                                 &bm.rgba
                             }
                         } else if preset == SurfacePreset::Additive as u8 {
+                            let is_light_pin = sp_low.contains("light pin") || sp_low.contains("light dim");
                             let avg_a: u32 = bm.rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
                                 / (bm.rgba.len() / 4).max(1) as u32;
-                            if avg_a >= 200 {
+                            if avg_a >= 200 || is_light_pin {
                                 rgba_mod = bm.rgba.clone();
                                 for px in rgba_mod.chunks_exact_mut(4) {
-                                    px[3] = px[0].max(px[1]).max(px[2]);
+                                    let l = px[0].max(px[1]).max(px[2]);
+                                    px[3] = if is_light_pin { ((l as u16 * 38) / 100) as u8 } else { l };
                                 }
                                 &rgba_mod
                             } else {
@@ -331,15 +333,36 @@ pub fn cook_bsp_with_pathfinding(
                             }
                         } else if preset == SurfacePreset::AlphaBlend as u8
                             && (st.shader_class == "swat"
-                                || st.shader_path.to_ascii_lowercase().contains("water"))
+                                || sp_low.contains("water"))
                         {
                             rgba_mod = bm.rgba.clone();
+                            if sp_low.contains("b30") {
+                                // Authentic Halo CE Silent Cartographer deep sapphire-teal ocean water!
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    px[0] = ((px[0] as u16 * 18 / 100) + 14).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 32 / 100) + 46).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 46 / 100) + 86).min(255) as u8;
+                                    px[3] = 212;
+                                }
+                            } else {
+                                // Authentic Halo CE a30 translucent dark twilight slate-teal river
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    px[0] = ((px[0] as u16 * 26 / 100) + 14).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 38 / 100) + 22).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 46 / 100) + 30).min(255) as u8;
+                                    px[3] = 158;
+                                }
+                            }
+                            &rgba_mod
+                        } else if preset == SurfacePreset::AlphaBlend as u8 && sp_low.contains("waves") {
+                            // Sunlit translucent white ocean surf foam lapping onto b30 beach
+                            rgba_mod = bm.rgba.clone();
                             for px in rgba_mod.chunks_exact_mut(4) {
-                                // Authentic Halo CE translucent dark slate-teal water (never opaque sky-blue!)
-                                px[0] = ((px[0] as u16 * 26 / 100) + 14).min(255) as u8;
-                                px[1] = ((px[1] as u16 * 38 / 100) + 22).min(255) as u8;
-                                px[2] = ((px[2] as u16 * 46 / 100) + 30).min(255) as u8;
-                                px[3] = 158;
+                                let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                px[0] = ((lum * 75 / 100) + 56).min(255) as u8;
+                                px[1] = ((lum * 82 / 100) + 62).min(255) as u8;
+                                px[2] = ((lum * 88 / 100) + 68).min(255) as u8;
+                                px[3] = ((lum * 72 / 100).min(190)) as u8;
                             }
                             &rgba_mod
                         } else {
@@ -472,8 +495,10 @@ pub fn cook_bsp_with_pathfinding(
         } else {
             [albedo, albedo, albedo]
         };
-        // Solid opaque & alpha-test surfaces go into the collision mesh (Step 2.3)
-        if preset <= SurfacePreset::AlphaTest as u8 {
+        // Solid opaque & alpha-test surfaces go into the collision mesh (Step 2.3).
+        // Skip deep abyssal `underwater` ocean floor (-1200..+1200 wu on b30) so the 16x16 CollisionGrid stays tight on playable terrain!
+        let sh_col_low = mat.shader_path.to_ascii_lowercase();
+        if preset <= SurfacePreset::AlphaTest as u8 && !sh_col_low.contains("underwater") {
             let n_raw = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let l = len3(n_raw);
             if l > 1e-5 {
@@ -516,7 +541,10 @@ pub fn cook_bsp_with_pathfinding(
             let is_water = mat.shader_class == "swat"
                 || mat.shader_path.to_ascii_lowercase().contains("water");
             let limit = if is_water {
-                opts.water_edge_limit
+                let max_e = edge_len(tri.p[0], tri.p[1])
+                    .max(edge_len(tri.p[1], tri.p[2]))
+                    .max(edge_len(tri.p[2], tri.p[0]));
+                if max_e > 48.0 { 64.0 } else { opts.water_edge_limit }
             } else if is_floor_triangle(&tri.p) {
                 opts.floor_edge_limit
             } else {
@@ -969,8 +997,8 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
-    // Step 2.3: Build 16x16 2D spatial grid over collision_tris (~100x faster cpu_sim_ms!)
-    let dim = COLLISION_GRID_DIM;
+    // Step 2.3: Build adaptive 2D spatial grid over collision_tris (16x16 standard, 48x48 for huge islands like b30a -> 9x faster sim+AI!)
+    let dim = if collision_tris.len() > 12_000 { 48 } else { COLLISION_GRID_DIM };
     let mut g_min = [f32::INFINITY; 2];
     let mut g_max = [f32::NEG_INFINITY; 2];
     for t in &collision_tris {

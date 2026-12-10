@@ -353,8 +353,13 @@ fn main() {
         if !audio_only && !shared_only {
         for bi in targets {
             let bsp = &bsps[bi];
+            let mut bsp_opts = opts.clone();
+            let bname_low = bsp.name.to_ascii_lowercase();
+            if bname_low.ends_with("b30b") || bname_low.contains("\\b30b") {
+                bsp_opts.view_config = ViewConfig::PILLAR_OF_AUTUMN;
+            }
             let pf = extract_pathfinding(&map, bi).ok();
-            let (pack, stats) = cook_bsp_with_pathfinding(bsp, &opts, pf.as_ref()).unwrap_or_else(|e| {
+            let (pack, stats) = cook_bsp_with_pathfinding(bsp, &bsp_opts, pf.as_ref()).unwrap_or_else(|e| {
                 eprintln!("Cook failed for BSP {}: {}", bi, e);
                 process::exit(1);
             });

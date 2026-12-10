@@ -22,6 +22,7 @@ pub const TEAM_COVENANT: u8 = 1;
 pub const ACTOR_ELITE: u8 = 2;
 pub const ACTOR_GRUNT: u8 = 3;
 pub const ACTOR_JACKAL: u8 = 4;
+pub const ACTOR_HUNTER: u8 = 8;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +475,7 @@ impl World {
             5 => 12,        // Captain Keyes
             6 => 13,        // Unarmored Marine
             7 => 14,        // Spartan Bot (Cyborg MJOLNIR MP)
+            8 => 15,        // Hunter (Mgalekgolo heavy armored unit)
             _ => 5,         // Armored Marine
         };
         match actor_kind {
@@ -483,6 +485,13 @@ impl World {
                 b.shield = 75.0;
                 b.max_shield = 75.0;
                 b.grenades = 2;
+            }
+            8 => {
+                // 1:1 Halo CE Hunter: heavy front alloy armor (350 HP, no energy shield, orange back weak-spot!)
+                b.health = 350.0;
+                b.max_health = 350.0;
+                b.shield = 0.0;
+                b.max_shield = 0.0;
             }
             3 | 4 => {
                 b.health = 45.0;

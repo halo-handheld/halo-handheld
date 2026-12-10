@@ -724,7 +724,8 @@ unsafe fn psp_main_inner() {
     // Boot map selection flags: `map_bloodgulch.flag`, `map_a30.flag`, else `a10` (Pillar of Autumn).
     let prefer_bc = file_exists_z(b"ms0:/PSP/GAME/HALO/map_beavercreek.flag\0");
     let prefer_bg = !prefer_bc && file_exists_z(b"ms0:/PSP/GAME/HALO/map_bloodgulch.flag\0");
-    let prefer_a30 = !prefer_bc && !prefer_bg && file_exists_z(b"ms0:/PSP/GAME/HALO/map_a30.flag\0");
+    let prefer_b30 = !prefer_bc && !prefer_bg && file_exists_z(b"ms0:/PSP/GAME/HALO/map_b30.flag\0");
+    let prefer_a30 = !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"ms0:/PSP/GAME/HALO/map_a30.flag\0");
     let pack_loaded = if prefer_bc {
         try_load_file(
             &[
@@ -745,6 +746,16 @@ unsafe fn psp_main_inner() {
         )
         .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
         .map(|(n, ci)| (n, if ci == 0 { 10 } else { 0 }))
+    } else if prefer_b30 {
+        try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
+        .map(|(n, ci)| (n, if ci == 0 { 3 } else { 0 }))
     } else if prefer_a30 {
         try_load_file(
             &[
@@ -810,6 +821,8 @@ unsafe fn psp_main_inner() {
             &[b"ms0:/PSP/GAME/HALO/packs/beavercreek/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
         } else if map_tag == "BG" {
             &[b"ms0:/PSP/GAME/HALO/packs/bloodgulch/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+        } else if map_tag == "B30" {
+            &[b"ms0:/PSP/GAME/HALO/packs/b30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
         } else if map_tag == "A30" {
             &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
         } else {
@@ -935,6 +948,8 @@ unsafe fn psp_main_inner() {
         pack_format::campaign::BATTLE_CREEK_MISSION_ID
     } else if map_tag == "BG" {
         pack_format::campaign::BLOOD_GULCH_MISSION_ID
+    } else if map_tag == "B30" {
+        3
     } else if map_tag == "A30" {
         1
     } else {
@@ -1374,32 +1389,36 @@ unsafe fn psp_main_inner() {
                     world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_BACK;
                 }
             }
-            // 1:1 Halo CE Cryo Tube seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver`):
-            // locks Master Chief inside `cryotube_1` looking out through the frosted glass until the door opens
-            // and the player presses Action (`[D-Left]` or `[Square]`) — or HaloScript calls `unit_exit_vehicle`!
-            if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
-                let cryo_open = world
-                    .hs_vm
-                    .get_obj_override(world.hs_vm.cryotube_name_idx as u16)
-                    .map(|o| o.open_pos > 0.5 || o.open_target > 0.5)
-                    .unwrap_or(false);
-                let exit_pressed = (pad_tick.buttons & (halo_sim::controls::btn::LEFT | halo_sim::controls::btn::SQUARE)) != 0;
-                if cryo_open && exit_pressed {
-                    world.hs_vm.player_in_cryotube = false;
-                    world.hs_vm.cryotube_name_idx = -1;
-                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACTION;
-                    let pi = world.player_index;
-                    let pl = &mut world.bipeds[pi];
-                    pl.pos = [-55.20, 0.41, 0.04];
-                    pl.vel = [0.0; 3];
-                    pl.on_ground = true;
-                } else if let Some((tpos, tyaw, cam_mk)) =
-                    prop_renderer::find_named_prop_marker_world(world.hs_vm.cryotube_name_idx, "camera")
-                {
-                    let pi = world.player_index; let pl = &mut world.bipeds[pi];
-                    pl.pos = [cam_mk[0], cam_mk[1], tpos[2]];
-                    pl.vel = [0.0; 3];
-                    pl.on_ground = true;
+        }
+        // 1:1 Halo CE Scripted Vehicle Seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver` or
+        // `insertion_pelican_1 p-riderlf`): runs EVEN during cinematics so Echo 419 carries Chief across the ocean!
+        if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
+            let cryo_open = world
+                .hs_vm
+                .get_obj_override(world.hs_vm.cryotube_name_idx as u16)
+                .map(|o| o.open_pos > 0.5 || o.open_target > 0.5)
+                .unwrap_or(false);
+            let exit_pressed = (pad_tick.buttons & (halo_sim::controls::btn::LEFT | halo_sim::controls::btn::SQUARE)) != 0;
+            if cryo_open && exit_pressed && active_mission_id == 0 && !world.hs_vm.cinematic_active {
+                world.hs_vm.player_in_cryotube = false;
+                world.hs_vm.cryotube_name_idx = -1;
+                world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACTION;
+                let pi = world.player_index;
+                let pl = &mut world.bipeds[pi];
+                pl.pos = [-55.20, 0.41, 0.04];
+                pl.vel = [0.0; 3];
+                pl.on_ground = true;
+            } else if let Some((tpos, tyaw, cam_mk)) =
+                prop_renderer::find_named_prop_marker_world(world, world.hs_vm.cryotube_name_idx, "camera")
+            {
+                let pi = world.player_index; let pl = &mut world.bipeds[pi];
+                pl.pos = [cam_mk[0], cam_mk[1], (cam_mk[2] - 0.62).max(tpos[2])];
+                pl.vel = [0.0; 3];
+                pl.on_ground = true;
+                if world.hs_vm.cinematic_active {
+                    pl.yaw = tyaw;
+                    pl.pitch = -0.06;
+                } else {
                     let mut dy = pl.yaw - tyaw;
                     while dy > core::f32::consts::PI { dy -= 2.0 * core::f32::consts::PI; }
                     while dy < -core::f32::consts::PI { dy += 2.0 * core::f32::consts::PI; }
@@ -1407,6 +1426,26 @@ unsafe fn psp_main_inner() {
                     pl.pitch = pl.pitch.clamp(-0.65, 0.65);
                 }
             }
+        }
+        // Safe ground-snap on scripted vehicle disembark (`unit_exit_vehicle (player0)` from Echo 419 onto sloped beach sand!)
+        {
+            static mut PREV_SCRIPTED_SEAT: bool = false;
+            let cur_seat = world.hs_vm.loaded && world.hs_vm.player_in_cryotube;
+            if PREV_SCRIPTED_SEAT && !cur_seat && !col_world.tris.is_empty() {
+                let pi = world.player_index;
+                let p = world.bipeds[pi].pos;
+                if let Some(hit) = raycast_world([p[0], p[1], p[2] + 4.5], [0.0, 0.0, -1.0], 14.0, col_world) {
+                    world.bipeds[pi].pos[2] = (hit.point[2] + 0.08).max(p[2]);
+                    world.bipeds[pi].vel = [0.0; 3];
+                    world.bipeds[pi].on_ground = true;
+                }
+                if active_mission_id == 3 {
+                    // Face straight down the sunny Silent Cartographer beach toward the Covenant arch & Marines!
+                    world.bipeds[pi].yaw = -1.75f32;
+                    world.bipeds[pi].pitch = 0.0f32;
+                }
+            }
+            PREV_SCRIPTED_SEAT = cur_seat;
         }
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
         let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_only_start, t_sim_end));
@@ -1698,6 +1737,8 @@ unsafe fn psp_main_inner() {
                 72.0f32
             } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                 142.0f32
+            } else if active_mission_id == 3 {
+                185.0f32
             } else {
                 165.0f32
             };
@@ -1814,7 +1855,7 @@ unsafe fn psp_main_inner() {
             ]
         } else if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
             if let Some((_tpos, _tyaw, cam_mk)) =
-                prop_renderer::find_named_prop_marker_world(world.hs_vm.cryotube_name_idx, "camera")
+                prop_renderer::find_named_prop_marker_world(world, world.hs_vm.cryotube_name_idx, "camera")
             {
                 [cam_mk[0] + sh_off[0], cam_mk[1] + sh_off[1], cam_mk[2] + sh_off[2]]
             } else {
@@ -1830,7 +1871,9 @@ unsafe fn psp_main_inner() {
         // in open flat areas, and probes both cardinal walls AND all 5 forward frustum rays (bottom-center,
         // bottom-left/right corners, top corners) projecting hit distance onto `fwd` so hillsides, downward pitch,
         // crouching, and overhangs NEVER get sliced by the near plane!
-        if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
+        if !hs_cam_active && world.hs_vm.loaded && world.hs_vm.player_in_cryotube {
+            near_plane = 0.06f32;
+        } else if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
             let mut min_z_clear = 0.90f32;
             let cardinal_probes = [
                 [1.0f32, 0.0, 0.0],
@@ -1914,7 +1957,7 @@ unsafe fn psp_main_inner() {
             sys::sceGumLoadMatrix(&view_mat);
 
             // Outdoor sky dome + retail skybox model on ALL outdoor missions (a30, Blood Gulch, Battle Creek, etc.)
-            if view_cfg.distant_terrain != 0 || mission_by_id(active_mission_id).is_outdoor {
+            if is_outdoor {
                 sys::sceGuDisable(GuState::Fog);
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuDisable(GuState::DepthTest);
@@ -2052,7 +2095,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 12_500 } else if is_outdoor { 18_500 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2444,9 +2487,9 @@ unsafe fn psp_main_inner() {
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let frame_ceiling = if in_cin { 24_500u32 } else if is_outdoor { 25_800u32 } else { 22_500u32 };
+                let frame_ceiling = if in_cin { 22_000u32 } else if active_mission_id == 3 && is_outdoor { 22_000u32 } else if is_outdoor { 25_800u32 } else { 22_500u32 };
                 let cap = if in_cin { 12_000u32 } else { 12_500u32 };
-                let prop_floor = if in_cin { 5_500u32 } else if is_outdoor { 6_500u32 } else { 4_800u32 };
+                let prop_floor = if in_cin { 4_800u32 } else if active_mission_id == 3 && is_outdoor { 3_400u32 } else if is_outdoor { 6_500u32 } else { 4_800u32 };
                 let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).max(prop_floor).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
                     world,

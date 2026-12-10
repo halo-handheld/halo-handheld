@@ -188,6 +188,8 @@ def cmd_capture(args):
         flags.append("test_cutscene.flag")
     elif args.map == "a30":
         flags += ["map_a30.flag", "test_a30_lz.flag"]
+    elif args.map == "b30":
+        flags.append("map_b30.flag")
     elif args.map == "bloodgulch":
         flags.append("map_bloodgulch.flag")
     elif args.map == "beavercreek":

@@ -62,6 +62,7 @@ pub const PROP_MODEL_BIPED: u16 = 1 << 2;
 pub const PROP_MODEL_SKY: u16 = 1 << 3;
 pub const PROP_MODEL_VEHICLE: u16 = 1 << 4;
 pub const PROP_MODEL_AIRCRAFT: u16 = 1 << 5;
+pub const PROP_MODEL_CRASH_POD: u16 = 1 << 6;
 
 /// Exact retail rev2 weapon parameters extracted from `.weap` + `.jpt!`.
 #[repr(C)]

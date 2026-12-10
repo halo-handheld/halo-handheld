@@ -700,6 +700,8 @@ impl SharedAssets {
         let captain_m = self.find_model(ModelId::Captain);
         let marine_unarm_m = self.find_model(ModelId::MarineUnarmored);
         let cyborg_m = self.find_model(ModelId::Cyborg);
+        let hunter_m = self.find_model(ModelId::Hunter);
+        let _ghost_m = self.find_model(ModelId::Ghost);
         let gren_m = self.find_model(ModelId::FragGrenade);
         let hog_m = self.find_model(ModelId::Warthog);
         let banshee_m = self.find_model(ModelId::Banshee);
@@ -807,6 +809,10 @@ impl SharedAssets {
         } else {
             95.0 * 95.0
         };
+        // Collect visible bipeds and sort nearest-first so huge 32-actor battles (e.g. b30 Silent Cartographer beach)
+        // stay cleanly within PSP-3000 triangle & CPU budgets while prioritizing every nearby fighter!
+        let mut vis_bips = [(0usize, 0.0f32); halo_sim::MAX_BIPEDS];
+        let mut vis_bip_cnt = 0usize;
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
                 continue;
@@ -814,10 +820,10 @@ impl SharedAssets {
             let edx = b.pos[0] - ppos_e[0];
             let edy = b.pos[1] - ppos_e[1];
             let edz = b.pos[2] - ppos_e[2];
-            if edx * edx + edy * edy + edz * edz > max_bip_d2 {
+            let d2 = edx * edx + edy * edy + edz * edz;
+            if d2 > max_bip_d2 {
                 continue;
             }
-            // Step 3.8: 6-plane frustum + far-plane AABB cull on each character
             let emin = [b.pos[0] - 0.35, b.pos[1] - 0.35, b.pos[2]];
             let emax = [b.pos[0] + 0.35, b.pos[1] + 0.35, b.pos[2] + 0.85];
             let mut visible = true;
@@ -830,9 +836,32 @@ impl SharedAssets {
                     break;
                 }
             }
-            if !visible {
-                continue;
+            if visible && vis_bip_cnt < vis_bips.len() {
+                vis_bips[vis_bip_cnt] = (i, d2);
+                vis_bip_cnt += 1;
             }
+        }
+        // In-place insertion sort nearest-first (N <= 32)
+        for a in 1..vis_bip_cnt {
+            let key = vis_bips[a];
+            let mut j = a;
+            while j > 0 && vis_bips[j - 1].1 > key.1 {
+                vis_bips[j] = vis_bips[j - 1];
+                j -= 1;
+            }
+            vis_bips[j] = key;
+        }
+        let max_char_tris: u32 = if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
+        let char_tris_start = tris;
+        for &(i, d2) in &vis_bips[..vis_bip_cnt] {
+            if tris.saturating_sub(char_tris_start) >= max_char_tris {
+                break;
+            }
+            let b = &world.bipeds[i];
+            let edx = b.pos[0] - ppos_e[0];
+            let edy = b.pos[1] - ppos_e[1];
+            let edz = b.pos[2] - ppos_e[2];
+            let _ = d2;
             let model = match b.model_id {
                 4 => grunt_m.or(elite_m),
                 5 => marine_m.or(marine_unarm_m).or(elite_m),
@@ -841,6 +870,7 @@ impl SharedAssets {
                 12 => captain_m.or(crewman_m).or(marine_m),
                 13 => marine_unarm_m.or(marine_m),
                 14 => cyborg_m.or(marine_m).or(elite_m),
+                15 => hunter_m.or(elite_m),
                 _ => elite_m.or(grunt_m),
             };
             if let Some(m) = model {
@@ -866,23 +896,29 @@ impl SharedAssets {
                 if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
                     btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
                 }
-                let (draw_clip, draw_phase) = if b.health <= 0.0 {
-                    (pack_format::ANIM_CLIP_DIE, (b.death_ticks as f32 / 30.0).min(0.95))
+                if !is_mp && b.health > 0.0 && d2 > 22.0 * 22.0 {
+                    // Distant silhouette LOD (> 22 wu): zero-CPU-skinning HW DMA rigid draw (saves ~3-5ms on 32-biped battles!)
+                    tris += self.draw_model(m, &mut bound_tex, tex_changes);
                 } else {
-                    (b.anim_clip, b.anim_phase)
-                };
-                tris += self.draw_skinned_model(
-                    m,
-                    draw_clip,
-                    draw_phase,
-                    team_clut,
-                    btint,
-                    tris < 2_200,
-                    &mut bound_tex,
-                    tex_changes,
-                );
+                    let (draw_clip, draw_phase) = if b.health <= 0.0 {
+                        (pack_format::ANIM_CLIP_DIE, (b.death_ticks as f32 / 30.0).min(0.95))
+                    } else {
+                        (b.anim_clip, b.anim_phase)
+                    };
+                    tris += self.draw_skinned_model(
+                        m,
+                        draw_clip,
+                        draw_phase,
+                        team_clut,
+                        btint,
+                        tris < 2_200,
+                        &mut bound_tex,
+                        tex_changes,
+                    );
+                }
 
-                // Step 3.9: Round blob shadow underneath each character
+                // Step 3.9: Round blob shadow underneath nearby characters (<= 22 wu)
+                if d2 <= 22.0 * 22.0 {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -902,6 +938,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_BLOB.len() / 3) as u32;
+                }
                 drawn_enemies += 1;
             }
         }

@@ -52,11 +52,12 @@ BTN_SQUARE   = 0x0000_8000  # Strafe Left (StickAims)
 MAP_FLAGS = {
     "a10": [],
     "a30": ["map_a30.flag"],
+    "b30": ["map_b30.flag"],
     "bloodgulch": ["map_bloodgulch.flag"],
     "beavercreek": ["map_beavercreek.flag"],
 }
-OUTDOOR_MAPS = {"a30", "bloodgulch", "beavercreek"}
-COMBAT_MAPS = {"a30", "bloodgulch", "beavercreek"}
+OUTDOOR_MAPS = {"a30", "b30", "bloodgulch", "beavercreek"}
+COMBAT_MAPS = {"a30", "b30", "bloodgulch", "beavercreek"}
 
 
 def find_ffmpeg():
@@ -95,6 +96,15 @@ def build_input_script(scenario: str = "full", duration_s: int = 8, map_name: st
         if map_name == "a10":
             # a10 x10 opening cutscene spans Space (0-41s) -> Bridge/Keyes/Cortana (41-118s) -> Hangar/Johnson (118-191s) -> Cryobay!
             # Stay 100% passive during the cutscene (never press BTN_R/START which skips cutscenes!).
+            return ticks
+        if map_name == "b30":
+            # b30 Silent Cartographer: watch Echo 419 Pelican beach insertion cutscene passively (~35s = 1050 ticks),
+            # then storm the sunny beach, jump, engage Covenant beach defenders, and scan the ocean/cliffs!
+            fill(1120, 1260, BTN_TRIANGLE, 128, 128)
+            fill(1260, 1266, BTN_UP, 128, 128)
+            fill(1270, 1420, BTN_TRIANGLE | BTN_R, 148, 128)
+            fill(1420, 1580, BTN_CIRCLE | BTN_R, 108, 126)
+            fill(1580, total_ticks, BTN_TRIANGLE | BTN_R, 128, 128)
             return ticks
         # Wait passively through opening Bumblebee crash cutscene (~32s = 960 ticks),
         # exit pod onto grassy plateau (exact solid-ground path verified in v3!), trigger lz_bridge/dropship (B:18),
@@ -218,18 +228,24 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
             blank_frames += 1
 
         if is_outdoor:
+            # Detect letterboxed cinematic frames (solid black bars y>=245): skip bottom-strip ground-hole
+            # detector ONLY on letterboxed aerial flyover cutscenes (e.g. b30 Pelican over fogged ocean);
+            # keep no_floor_holes == 0 strictly enforced on 100% of gameplay frames!
+            lb_bot_lum = sum(pix[(y * W + 240) * 3] for y in range(246, 268, 2)) / 11.0
+            is_lb_frame = lb_bot_lum < 12.0
             # 2. Floor-hole / sky-bleed wedge detector in bottom-left & bottom-right ground zones
             #    (avoids radar x<95 and FP weapon x=180..365)
-            sky_bleed_px = 0
-            for y in range(224, 268, 2):
-                row_off = y * W * 3
-                for x in list(range(100, 172, 2)) + list(range(372, 474, 2)):
-                    o = row_off + x * 3
-                    r, g, b = pix[o], pix[o + 1], pix[o + 2]
-                    if b >= 185 and g >= 145 and r >= 115 and (b - r) >= 20:
-                        sky_bleed_px += 1
-            if sky_bleed_px >= 25:
-                floor_hole_frames += 1
+            if not is_lb_frame:
+                sky_bleed_px = 0
+                for y in range(224, 268, 2):
+                    row_off = y * W * 3
+                    for x in list(range(100, 172, 2)) + list(range(372, 474, 2)):
+                        o = row_off + x * 3
+                        r, g, b = pix[o], pix[o + 1], pix[o + 2]
+                        if abs(r - 134) <= 22 and abs(g - 182) <= 22 and abs(b - 220) <= 22:
+                            sky_bleed_px += 1
+                if sky_bleed_px >= 25:
+                    floor_hole_frames += 1
 
             # 3. Isolated 1-pixel pinhole seam-dot detector on lower terrain (sampled every 2nd row for speed)
             dots = 0

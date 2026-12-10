@@ -1349,8 +1349,22 @@ impl World {
                         self.spawn_particle(hp, [-aim_dir[0] * 1.2, -aim_dir[1] * 1.2, 0.5], 0xFFFF_B030, 0.07, 6);
                     } else {
                         let mut dmg = spec.damage;
-                        // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
-                        if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
+                        // 1:1 Halo CE Hunter (`ACTOR_HUNTER == 8`): heavy front armor deflects bullets (0.15x),
+                        // while exposed orange Lekgolo worm flesh on its back takes massive weak-spot damage (1-shot M6D Pistol)!
+                        if self.ai[ti].actor_kind == ai::ACTOR_HUNTER {
+                            let (hsy, hcy) = sim_sin_cos(self.bipeds[ti].yaw);
+                            let front_dot = hcy * (-aim_dir[0]) + hsy * (-aim_dir[1]);
+                            if front_dot > 0.10 {
+                                dmg *= 0.15;
+                            } else if front_dot < -0.25 {
+                                dmg = if wkind == WeaponKind::Pistol {
+                                    (dmg * 12.0).max(self.bipeds[ti].health + 1.0)
+                                } else {
+                                    dmg * 3.0
+                                };
+                            }
+                        } else if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
+                            // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
                             dmg = (dmg * 4.0).max(self.bipeds[ti].health + 1.0);
                         } else if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) && prev_sh > 0.0 {
                             // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
@@ -4189,6 +4203,21 @@ mod tier2_opence_parity_tests {
         w3.tick_controls(ControlValues::default(), &[]);
         assert_eq!(w3.bipeds[eli].shield, 0.0, "Plasma Pistol EMP must strip 100% of enemy shields in 1 hit");
         assert!(w3.bipeds[0].plasma_overheated, "EMP release must overheat Plasma Pistol");
+
+        // 4. Halo CE Hunter: front armor deflects M6D Pistol, exposed orange back is 1-shot M6D kill!
+        let mut wh = World::new([0.0, 0.0, 0.0], 0.0);
+        wh.psp_aim_assist_override = false;
+        wh.aim_assist_mode = controls::AimAssistMode::Off;
+        let hi = wh.spawn_ai_actor(ai::ACTOR_HUNTER, TEAM_COVENANT, 3, [5.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        wh.bipeds[0].active_weapon = 1; // M6D Pistol
+        let hp0 = wh.bipeds[hi].health;
+        wh.tick_controls(fire, &[]);
+        assert!(wh.bipeds[hi].health > hp0 - 15.0, "Hunter heavy front armor must deflect frontal pistol shot");
+        // Turn Hunter away (yaw = 0 -> back faces player at origin) -> 1-shot M6D Pistol kill!
+        wh.bipeds[hi].yaw = 0.0;
+        wh.bipeds[0].fire_cooldown = 0;
+        wh.tick_controls(fire, &[]);
+        assert!(wh.bipeds[hi].health <= 0.0, "M6D Pistol shot to Hunter exposed orange back must 1-shot kill!");
     }
 
     #[test]
@@ -4801,6 +4830,105 @@ mod tier2_opence_parity_tests {
         let view_m = crate::ai::AiViewParams::from_player(&wm);
         wm.step_ai(CollisionWorld::EMPTY, &[], &[], view_m, false);
         assert!(wm.player().shield < sh_before, "Close-quarters Spartan/Elite must melee-lunge player!");
+    }
+
+    #[test]
+    fn b30_silent_cartographer_insertion_and_beach_parity() {
+        extern crate std;
+        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/b30";
+        let (Ok(bsp_bytes), Ok(scr_bytes), Ok(pr_bytes), Ok(sh_bytes)) = (
+            std::fs::read(std::format!("{}/bsp0.hpak", base)),
+            std::fs::read(std::format!("{}/scripts.hpak", base)),
+            std::fs::read(std::format!("{}/props.hpak", base)),
+            std::fs::read(std::format!("{}/shared.hpak", base)),
+        ) else {
+            return;
+        };
+        let sa_bytes = std::fs::read(std::format!("{}/script_audio.hpak", base)).unwrap_or_default();
+        let hdr = pack_format::parse_header(&bsp_bytes).expect("b30 bsp0 hdr");
+        let (chdr, ccells, ctris) = pack_format::pack_collision(&bsp_bytes, hdr).expect("b30 col");
+        let col = CollisionWorld::from_pack(chdr, ccells, ctris);
+        let phdr = pack_format::prop_pack::parse_prop_header(&pr_bytes).expect("b30 prop hdr");
+        let obj_names = pack_format::prop_pack::prop_names(&pr_bytes, phdr);
+        let prop_pls = pack_format::prop_pack::prop_placements(&pr_bytes, phdr);
+        let shdr = pack_format::parse_shared_header(&sh_bytes).expect("b30 shared hdr");
+        let (encs, squads, spawns, fps) = pack_format::shared_encounters(&sh_bytes, shdr).expect("b30 encs");
+        let sa_entries = pack_format::parse_script_audio_header(&sa_bytes).map(|(_, e)| e).unwrap_or(&[]);
+
+        let find_name = |want: &str| -> u16 {
+            for (i, on) in obj_names.iter().enumerate() {
+                let end = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
+                if core::str::from_utf8(&on.name[..end]).unwrap_or("").eq_ignore_ascii_case(want) {
+                    return i as u16;
+                }
+            }
+            panic!("missing b30 object_name {}", want);
+        };
+        let id_p1 = find_name("insertion_pelican_1");
+        let id_p2 = find_name("insertion_pelican_2");
+
+        let mut w = World::new([-66.7, 18.0, 1.5], 0.0);
+        w.script_vm.mission_id = 3;
+        assert!(w.load_script_pack(&scr_bytes), "b30 scripts.hpak must load cleanly");
+
+        let mut entered_pelican = false;
+        let mut exited_pelican = false;
+        let mut p1_land_pos = [0.0f32; 3];
+        let mut p2_land_pos = [0.0f32; 3];
+        let mut max_ai_bipeds = 0usize;
+
+        for t in 0..1350u32 {
+            let _acts = w.step_hs_vm_with_assets(&scr_bytes, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            if w.hs_vm.player_in_cryotube {
+                entered_pelican = true;
+                if let Some(o) = w.hs_vm.get_obj_override(w.hs_vm.cryotube_name_idx as u16) {
+                    if o.has_pos {
+                        let pi = w.player_index;
+                        w.bipeds[pi].pos = [o.pos[0], o.pos[1], o.pos[2] + 0.44];
+                    }
+                }
+            } else if entered_pelican && !exited_pelican {
+                exited_pelican = true;
+                p1_land_pos = w.player().pos;
+                if let Some(o2) = w.hs_vm.get_obj_override(id_p2) { p2_land_pos = o2.pos; }
+                std::println!("[b30 test] t={} exited_pelican! P1=({:.1},{:.1},{:.1}) P2=({:.1},{:.1},{:.1})",
+                    t, p1_land_pos[0], p1_land_pos[1], p1_land_pos[2], p2_land_pos[0], p2_land_pos[1], p2_land_pos[2]);
+            }
+            if t == 1050 && !exited_pelican {
+                if let Some(o1) = w.hs_vm.get_obj_override(id_p1) { p1_land_pos = o1.pos; }
+                if let Some(o2) = w.hs_vm.get_obj_override(id_p2) { p2_land_pos = o2.pos; }
+            }
+            let alive = w.bipeds.iter().skip(1).filter(|b| b.active).count();
+            if alive > max_ai_bipeds { max_ai_bipeds = alive; }
+        }
+        let hit_p1 = crate::collision::raycast_world(
+            [p1_land_pos[0], p1_land_pos[1], p1_land_pos[2] + 10.0],
+            [0.0, 0.0, -1.0],
+            40.0,
+            col,
+        );
+        let hit_bungie = crate::collision::raycast_world(
+            [-59.5, 35.4, 15.0],
+            [0.0, 0.0, -1.0],
+            40.0,
+            col,
+        );
+        std::println!(
+            "[b30 test] entered={} exited={} P1=({:.1},{:.1},{:.1}) P2=({:.1},{:.1},{:.1}) gz_p1={:?} gz_bungie={:?} max_ai={}",
+            entered_pelican, exited_pelican,
+            p1_land_pos[0], p1_land_pos[1], p1_land_pos[2],
+            p2_land_pos[0], p2_land_pos[1], p2_land_pos[2],
+            hit_p1.map(|h| h.point[2]), hit_bungie.map(|h| h.point[2]), max_ai_bipeds
+        );
+        assert!(entered_pelican, "Master Chief must ride inside Echo 419 during cutscene_insertion!");
+        assert!(exited_pelican, "Echo 419 must unload Master Chief onto Silent Cartographer beach!");
+        let dx = p1_land_pos[0] - (-59.5);
+        let dy = p1_land_pos[1] - 35.4;
+        let dist = (dx * dx + dy * dy).sqrt();
+        assert!(dist < 18.0, "Echo 419 must land on beach LZ near (-59.5, 35.4), got ({:.1},{:.1}) dist={:.1}", p1_land_pos[0], p1_land_pos[1], dist);
+        let gz = hit_p1.expect("Solid b30a beach sand must exist under Echo 419 landing spot!").point[2];
+        assert!(gz > -1.0 && gz < 8.0, "Echo 419 must land on dry beach sand (z in -1..8), got gz={:.2}", gz);
+        assert!(max_ai_bipeds >= 10, "b30 beach assault must spawn Covenant + Marines, got {}", max_ai_bipeds);
     }
 
 }

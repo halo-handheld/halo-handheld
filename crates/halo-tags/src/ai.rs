@@ -10,6 +10,7 @@ pub const ACTOR_GRUNT: u8 = 3;
 pub const ACTOR_JACKAL: u8 = 4;
 pub const ACTOR_CAPTAIN: u8 = 5;
 pub const ACTOR_MARINE_UNARMORED: u8 = 6;
+pub const ACTOR_HUNTER: u8 = 8;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
@@ -130,7 +131,9 @@ fn classify_actor_path(path: &str) -> (u8, u8, u8) {
         WPN_AR
     };
 
-    if low.contains("elite") {
+    if low.contains("hunter") {
+        (ACTOR_HUNTER, TEAM_COVENANT, WPN_PLASMA_RIFLE)
+    } else if low.contains("elite") {
         (ACTOR_ELITE, TEAM_COVENANT, weapon)
     } else if low.contains("grunt") {
         (ACTOR_GRUNT, TEAM_COVENANT, weapon)

@@ -206,6 +206,8 @@ pub struct HsObjOverride {
     pub rec_tick: u16,
     pub rec_total: u16,
     pub rec_delete_on_end: bool,
+    /// 1:1 Halo CE `vehicle->vehicle.speed` (`vehicles.c:2576` `physics_variable_speed_update_seek`).
+    pub rec_speed: f32,
     pub attached_to: u16,
     pub attach_marker_hash: u32,
     pub attach_offset: [f32; 3],
@@ -245,6 +247,7 @@ impl HsObjOverride {
         rec_tick: 0,
         rec_total: 0,
         rec_delete_on_end: false,
+        rec_speed: 0.0,
         attached_to: u16::MAX,
         attach_marker_hash: 0,
         attach_offset: [0.0; 3],
@@ -905,6 +908,7 @@ impl HsVm {
             o.rec_total = total_ticks.max(1);
             o.rec_delete_on_end = delete_on_end;
             o.rec_delta = [0.0; 3];
+            o.rec_speed = 0.0;
             o.cut_anim_idx = u16::MAX;
             o.cut_anim_tick = 0;
             o.cut_anim_total = 0;
@@ -1275,8 +1279,11 @@ impl HsVm {
                     let is_vehicle = ot == 1;
                     // Vehicles with flight pitch or crouch/jump hover flags are aircraft (Pelican, Dropship, Lifepod)!
                     let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
-                    // Smooth natural human torso turning for bipeds (eliminates herky-jerky recorded joystick jitter!)
-                    if !is_vehicle && o.has_yaw && o.rec_tick > 1 {
+                    // 1:1 ChupathingyCE `vehicles.c:1580` `torque_scale = 0.05f` yaw inertia for aircraft
+                    // + smooth human torso turning (`0.24`) for bipeds!
+                    if is_aircraft && o.has_yaw && o.rec_tick > 1 {
+                        o.yaw = lerp_angle(o.yaw, yaw, 0.05);
+                    } else if !is_vehicle && o.has_yaw && o.rec_tick > 1 {
                         o.yaw = lerp_angle(o.yaw, yaw, 0.24);
                     } else {
                         o.yaw = yaw;
@@ -1286,35 +1293,52 @@ impl HsVm {
                         o.pitch = if is_aircraft { -pitch } else { pitch };
                         o.has_pitch = true;
                     }
-                    let move_yaw = if is_vehicle { yaw } else { o.yaw };
+                    let move_yaw = if is_vehicle && !is_aircraft { yaw } else { o.yaw };
                     let (sy, cy) = crate::sim_sin_cos(move_yaw);
                     let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
                     let (dx, dy, dz) = if is_aircraft {
-                        // Retail Halo CE aircraft (`vehicles.c`): momentum + drag so pulsed throttle flies smoothly,
-                        // AND bit 0 (`0x0001` = _vehicle_control_crouch_bit) = DESCEND (-z),
-                        // bit 1 (`0x0002` = _vehicle_control_jump_bit) = ASCEND (+z)!
-                        let max_spd = 0.85f32; // ~25.5 wu/s lifepod/dropship cruise
-                        let accel = 0.068f32;
-                        let drag = 0.955f32;
-                        // Fixed-wing/diving pods keep forward glide thrust when pitched nose-down (`pitch < -0.10`)!
+                        // Exact 1:1 ChupathingyCE `update_human_plane_physics` (`vehicles.c:1492`, `physics_variables.c`):
+                        // Retail `pelican.vehicle` / `c_dropship.vehicle` / `lifepod.vehicle`:
+                        // max_fwd = 0.50 wu/tick (15 wu/s), max_rev = 0.10, accel = 0.030, decel = 0.010,
+                        // thrust = (speed/max_fwd)^2, drive = (speed - dot(vel, fwd)) * thrust * 0.05!
+                        // Bit 0 (`0x0001` = crouch) = DESCEND (-z), Bit 1 (`0x0002` = jump) = ASCEND (+z).
                         let eff_tx = if pitch < -0.10 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0 {
-                            0.65f32
+                            0.65f32 // diving lifepods keep forward glide thrust when pitched nose-down
                         } else {
                             tx
                         };
-                        let lift = if (k0.ctrl_flags & 0x0001) != 0 {
-                            -0.055f32 // crouch = descend!
+                        let is_diving_pod = pitch < -0.15;
+                        let max_fwd = if is_diving_pod { 0.72f32 } else { 0.50f32 };
+                        let acc_rate = if is_diving_pod { 0.050f32 } else { 0.030f32 };
+                        let target_spd = if eff_tx >= 0.0 { eff_tx * max_fwd } else { eff_tx * 0.10 };
+                        if target_spd > o.rec_speed {
+                            let step = if o.rec_speed >= 0.0 { acc_rate } else { 0.010f32 };
+                            o.rec_speed = (o.rec_speed + step).min(target_spd);
+                        } else if target_spd < o.rec_speed {
+                            let step = if o.rec_speed > 0.0 { 0.010f32 } else { acc_rate };
+                            o.rec_speed = (o.rec_speed - step).max(target_spd);
+                        }
+                        let thr = (o.rec_speed / max_fwd).clamp(0.0, 1.0);
+                        let thr2 = thr * thr;
+                        let fx = cy * cp;
+                        let fy = sy * cp;
+                        let fz = sp;
+                        let dot = o.vel[0] * fx + o.vel[1] * fy + o.vel[2] * fz;
+                        let drive = (o.rec_speed - dot) * thr2 * 0.05;
+                        let vz_ctrl = if (k0.ctrl_flags & 0x0001) != 0 {
+                            -0.0056f32 // crouch = descend smoothly onto beach LZ
                         } else if (k0.ctrl_flags & 0x0002) != 0 {
-                            0.055f32  // jump = ascend!
+                            0.0055f32  // jump = ascend smoothly
                         } else {
                             0.0f32
                         };
-                        let ax = (cy * cp * eff_tx - sy * ty) * accel;
-                        let ay = (sy * cp * eff_tx + cy * ty) * accel;
-                        let az = sp * eff_tx * accel + lift * 0.35;
-                        o.vel[0] = (o.vel[0] * drag + ax).clamp(-max_spd, max_spd);
-                        o.vel[1] = (o.vel[1] * drag + ay).clamp(-max_spd, max_spd);
-                        o.vel[2] = (o.vel[2] * 0.92 + az).clamp(-0.55, 0.55);
+                        let z_scale = if pitch < -0.10 { 1.25f32 } else { 0.35f32 };
+                        let ax = fx * drive - sy * ty * 0.012;
+                        let ay = fy * drive + cy * ty * 0.012;
+                        let az = fz * drive * z_scale + vz_ctrl;
+                        o.vel[0] = (o.vel[0] * 0.9775 + ax).clamp(-max_fwd, max_fwd);
+                        o.vel[1] = (o.vel[1] * 0.9775 + ay).clamp(-max_fwd, max_fwd);
+                        o.vel[2] = (o.vel[2] * 0.945 + az).clamp(-0.55, 0.55);
                         (o.vel[0], o.vel[1], o.vel[2])
                     } else if is_vehicle {
                         let spd = 0.14f32;
@@ -2361,6 +2385,7 @@ impl HsVm {
                     if vidx < 512 && hov {
                         if let Some(i) = self.find_or_alloc_override(vidx) {
                             self.obj_overrides[i].vel = [0.0; 3];
+                            self.obj_overrides[i].rec_speed = 0.0;
                         }
                     }
                 }

@@ -288,6 +288,9 @@ impl HaloMap {
                         || pl.contains("cubemap")
                         || pl.contains("noise_mask")
                         || pl.contains("noise mask")
+                        || pl.contains("_mask")
+                        || pl.ends_with(" mask")
+                        || pl.contains(" mask\\")
                 })
                 .unwrap_or(false)
         };
