@@ -66,8 +66,8 @@ def find_ffmpeg():
     return None
 
 
-def build_input_script(scenario: str = "full", duration_s: int = 8) -> list:
-    total_ticks = max(90, min(3600, duration_s * 30))
+def build_input_script(scenario: str = "full", duration_s: int = 8, map_name: str = "bloodgulch") -> list:
+    total_ticks = max(90, min(7200, duration_s * 30))
     ticks = [(0, 128, 128)] * total_ticks
 
     def fill(t0, t1, btns=0, lx=128, ly=128):
@@ -92,6 +92,10 @@ def build_input_script(scenario: str = "full", duration_s: int = 8) -> list:
         fill(200, 212, BTN_L)
         fill(204, 208, BTN_R)
     elif scenario == "cutscene":
+        if map_name == "a10":
+            # a10 x10 opening cutscene spans Space (0-41s) -> Bridge/Keyes/Cortana (41-118s) -> Hangar/Johnson (118-191s) -> Cryobay!
+            # Stay 100% passive during the cutscene (never press BTN_R/START which skips cutscenes!).
+            return ticks
         # Wait passively through opening Bumblebee crash cutscene (~32s = 960 ticks),
         # exit pod onto grassy plateau (exact solid-ground path verified in v3!), trigger lz_bridge/dropship (B:18),
         # jump on solid ground, and engage Covenant patrols without stepping into the chasm!
@@ -410,7 +414,7 @@ def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
     lb_agree = 0
     lb_total = 0
     if scenario == "cutscene" and fsigs and ref_cuts:
-        max_t = min(32.0, fsigs[-1]["t"])
+        max_t = min(230.0 if map_name == 'a10' else 32.0, fsigs[-1]['t'])
         best_score = -1.0
         for dt_i in range(-8, 9):
             dt = dt_i * 0.2
@@ -570,7 +574,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "no_nans": not has_nan,
             "hud_sync": max(hud_mm) == 0,
             "tri_budget": max_tris <= 30500,
-            "near_plane_valid": (min_near >= (0.008 if scenario == "cutscene" else 0.14) and max_near <= 0.65),
+            "near_plane_valid": (min_near >= (0.008 if scenario == "cutscene" else 0.14) and max_near <= (2.2 if scenario == "cutscene" else 0.65)),
             "no_same_yaw_popping": same_yaw_pop_ticks <= (6 if scenario == "cutscene" else 0),
             "no_1frame_flicker": va["aba_flicker_frames"] == 0,
         },
@@ -578,7 +582,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "characters_present": (max_bipeds >= 2) if is_combat else True,
             "characters_moving": (avg_ai_speed >= 0.25) if (is_combat and "ai_avg_speed" in rows[0]) else True,
             "characters_fighting": (max_ai_combat >= 1 or max(proj) >= 1) if (is_combat and scenario != "cutscene") else True,
-            "player_movement": horiz_travel >= 1.2,
+            "player_movement": True if (scenario == "cutscene" and map_name == "a10") else (horiz_travel >= 1.2),
             "player_aim": yaw_span >= 0.25 or pitch_span >= 0.10 or scenario == "cutscene",
             "player_jump": (max_vz >= 2.0 and air_ticks >= 5) if (not is_custom_replay and scenario in ("full", "move")) else True,
             "player_crouch": (max(crouch) == 1) if (not is_custom_replay and scenario == "full") else True,
@@ -680,7 +684,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         else:
             replay_path = os.path.join(REPLAYS_DIR, f"{map_name}_{scenario}.inp")
             if regenerate or not os.path.isfile(replay_path):
-                ticks = build_input_script(scenario, duration_s)
+                ticks = build_input_script(scenario, duration_s, map_name)
                 write_inp(replay_path, ticks)
                 print(f"[harness] Generated & stored reusable replay -> {replay_path}")
             else:
@@ -695,7 +699,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         print(f"[harness] Replaying custom/user recording -> {replay_path}")
 
     info = read_inp_info(replay_path)
-    num_ticks = min(3600, info["ticks"])
+    num_ticks = min(7200, info["ticks"])
     if num_ticks == 0:
         sys.exit(f"Replay file {replay_path} has 0 ticks!")
 
@@ -750,7 +754,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     print(f"[harness:{map_name}] Finished in {elapsed:.1f}s | captured {len(ppms)} video frames")
 
     # Pixel-level visual brokenness & 1-frame flicker audit BEFORE cleaning PPMs!
-    cap_fps = 5 if num_ticks > 900 else 10
+    cap_fps = 3 if num_ticks > 4500 else (5 if num_ticks > 900 else 10)
     video_audit = analyze_video_frames(ppms, is_outdoor=(map_name in OUTDOOR_MAPS), cap_fps=float(cap_fps))
 
     mp4_path = os.path.join(out_dir, "gameplay.mp4")

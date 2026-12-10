@@ -131,6 +131,7 @@ pub fn cook_shared_pack(
     let mut model_tex_maps: Vec<Vec<u16>> = Vec::new();
 
     let shared_cyborg_mp = map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0);
+    let shared_crewman_mp = map.decode_bitmap_by_path("characters\\crewman\\bitmaps\\crewman_body_multipurpose", 0);
     for &(id, is_fp_weapon, ref m) in &extracted {
         let mut s_to_t = vec![u16::MAX; m.shaders.len()];
         for (si, sh) in m.shaders.iter().enumerate() {
@@ -173,6 +174,33 @@ pub fn cook_shared_pack(
                                 px[0] = (suit_r * (1.0 - mask) + arm_r * mask).clamp(0.0, 255.0) as u8;
                                 px[1] = (suit_g * (1.0 - mask) + arm_g * mask).clamp(0.0, 255.0) as u8;
                                 px[2] = (suit_b * (1.0 - mask) + arm_b * mask).clamp(0.0, 255.0) as u8;
+                                px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        }
+                    } else if id == ModelId::Crewman {
+                        let slow = sh.path.to_ascii_lowercase();
+                        if slow.contains("crewman_body") && !slow.contains("flesh") {
+                            let mut buf = bm.rgba.clone();
+                            for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                                let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                                let mask = if let Some(ref mp) = shared_crewman_mp {
+                                    if mp.width == bm.width && mp.height == bm.height && pi * 4 + 3 < mp.rgba.len() {
+                                        let ma = mp.rgba[pi * 4 + 3] as f32 / 255.0;
+                                        let mb = mp.rgba[pi * 4 + 2] as f32 / 255.0;
+                                        if ma > 0.05 { ma } else { (mb * 1.15).clamp(0.0, 1.0) }
+                                    } else if lum > 0.45 { 0.85 } else { 0.0 }
+                                } else if lum > 0.45 { 0.85 } else { 0.0 };
+                                // Authentic Halo CE Cryo Tech yellow-ochre jumpsuit (`a10` Cryo Bay!)
+                                let base_r = (px[0] as f32 * 0.90).min(230.0);
+                                let base_g = (px[1] as f32 * 0.90).min(230.0);
+                                let base_b = (px[2] as f32 * 0.90).min(230.0);
+                                let u_r = (lum * 205.0 + 16.0).min(245.0);
+                                let u_g = (lum * 172.0 + 12.0).min(230.0);
+                                let u_b = (lum * 72.0 + 8.0).min(160.0);
+                                px[0] = (base_r * (1.0 - mask) + u_r * mask).clamp(0.0, 255.0) as u8;
+                                px[1] = (base_g * (1.0 - mask) + u_g * mask).clamp(0.0, 255.0) as u8;
+                                px[2] = (base_b * (1.0 - mask) + u_b * mask).clamp(0.0, 255.0) as u8;
                                 px[3] = 255;
                             }
                             tinted_rgba = Some(buf);

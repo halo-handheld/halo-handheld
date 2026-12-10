@@ -411,9 +411,15 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             || key.contains("cortana")
             || key.contains("captain")
             || key.contains("cryotube");
-        // Decode retail Master Chief multipurpose mask once for authentic Xbox Halo CE Olive-Drab MJOLNIR tinting!
+        // Decode retail Master Chief & Crewman multipurpose masks for authentic Xbox Halo CE armor/uniform tinting!
+        let is_crewman = key.contains("crewman");
         let cyborg_mp = if is_cyborg {
             map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0)
+        } else {
+            None
+        };
+        let crewman_mp = if is_crewman {
+            map.decode_bitmap_by_path("characters\\crewman\\bitmaps\\crewman_body_multipurpose", 0)
         } else {
             None
         };
@@ -447,9 +453,12 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     || slow.contains("chrome")
                     || slow.contains("metal")
                     || slow.contains("steel"));
-            let is_cortana = key.contains("cortana") || slow.contains("cortana");
+            let is_cortana = key.contains("characters\\cortana") && !key.contains("cortana_chip");
+            let is_cortana_fx = key.contains("cortana effects");
             let blend = if is_cortana {
                 PROP_BLEND_ALPHA_BLEND
+            } else if is_cortana_fx {
+                PROP_BLEND_ADDITIVE
             } else if is_sky_model && slow.contains("galaxy") {
                 PROP_BLEND_ADDITIVE
             } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
@@ -611,6 +620,37 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[2] = (suit_b * (1.0 - mask) + arm_b * mask).clamp(0.0, 255.0) as u8;
                         px[3] = 255;
                     }
+                } else if is_crewman && is_opaque_tex && slow.contains("crewman_body") && !slow.contains("flesh") {
+                    // Authentic UNSC Bridge/Cryo crewman uniform tints (slate-blue / maroon / mustard-ochre / olive) via multipurpose mask!
+                    let mp_rgba = crewman_mp.as_ref().map(|mp| resample_rgba(mp, tex_w, tex_h));
+                    let (tr, tg, tb): (f32, f32, f32) = match variant_number.rem_euclid(4) {
+                        0 => (116.0, 124.0, 134.0), // UNSC slate-blue bridge crew
+                        1 => (154.0, 62.0, 58.0),   // UNSC maroon-red bridge officer
+                        2 => (178.0, 148.0, 70.0),  // UNSC ochre-yellow tech
+                        _ => (112.0, 126.0, 96.0),  // UNSC olive-khaki crew
+                    };
+                    for (pi, px) in rgba.chunks_exact_mut(4).enumerate() {
+                        let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                        let mask = if let Some(ref mp) = mp_rgba {
+                            let m_a = mp[pi * 4 + 3] as f32 / 255.0;
+                            let m_b = mp[pi * 4 + 2] as f32 / 255.0;
+                            if m_a > 0.05 { m_a } else { (m_b * 1.15).clamp(0.0, 1.0) }
+                        } else if lum > 0.45 {
+                            0.85
+                        } else {
+                            0.0
+                        };
+                        let base_r = (px[0] as f32 * 0.92).min(235.0);
+                        let base_g = (px[1] as f32 * 0.92).min(235.0);
+                        let base_b = (px[2] as f32 * 0.92).min(235.0);
+                        let u_r = (lum * tr * 1.25 + 10.0).min(245.0);
+                        let u_g = (lum * tg * 1.25 + 10.0).min(245.0);
+                        let u_b = (lum * tb * 1.25 + 10.0).min(245.0);
+                        px[0] = (base_r * (1.0 - mask) + u_r * mask).clamp(0.0, 255.0) as u8;
+                        px[1] = (base_g * (1.0 - mask) + u_g * mask).clamp(0.0, 255.0) as u8;
+                        px[2] = (base_b * (1.0 - mask) + u_b * mask).clamp(0.0, 255.0) as u8;
+                        px[3] = 255;
+                    }
                 } else if is_opaque_tex && !is_sky_model {
                     for px in rgba.chunks_exact_mut(4) {
                         px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
@@ -619,18 +659,22 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[3] = 255;
                     }
                 } else if is_cortana {
-                    // Authentic Xbox Halo CE Cortana luminous violet-cyan hologram preserving face, eyes, mouth & circuitry!
+                    // Authentic Xbox Halo CE Cortana translucent luminous violet-magenta + cyan circuitry hologram
+                    // using real Map 1 (`cortana_body`) preserving face, eyes, lips, hair & circuitry!
                     for px in rgba.chunks_exact_mut(4) {
                         let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
-                        px[0] = ((px[0] as u16 * 165) / 255 + 26).min(230) as u8;
-                        px[1] = ((px[1] as u16 * 115) / 255 + 14).min(205) as u8;
-                        px[2] = ((px[2] as u16 * 215) / 255 + 48).min(255) as u8;
-                        px[3] = ((lum * 105) / 255 + 135).min(225) as u8;
+                        // Boost dark Xbox hologram base map so face & luminous violet/cyan data lines pop clearly
+                        let hi = ((lum * 145) / 100).min(255);
+                        px[0] = ((hi * 175) / 255 + 48).min(245) as u8;
+                        px[1] = ((hi * 118) / 255 + 24).min(225) as u8;
+                        px[2] = ((hi * 225) / 255 + 78).min(255) as u8;
+                        px[3] = ((lum * 95) / 255 + 150).min(238) as u8;
                     }
                 } else if blend == PROP_BLEND_ADDITIVE {
+                    let is_area_light = slow.contains("area light") || slow.contains("light fixture");
                     for px in rgba.chunks_exact_mut(4) {
                         let luma = px[0].max(px[1]).max(px[2]);
-                        px[3] = luma;
+                        px[3] = if is_area_light { ((luma as u16 * 45) / 100) as u8 } else { luma };
                     }
                 } else if blend == PROP_BLEND_ALPHA_BLEND && !is_sky_model {
                     // Retail Halo CE `shader_transparent_glass` (`sGLA`) stores 255 alpha in its bitmap and
@@ -664,7 +708,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         }
                     }
                 }
-                let tkey = format!("p{}x{}_{}_{}", tex_w, tex_h, blend, sh.path.to_ascii_lowercase());
+                let tkey = if is_crewman && slow.contains("crewman_body") && !slow.contains("flesh") {
+                    format!("p{}x{}_v{}_{}_{}", tex_w, tex_h, variant_number.rem_euclid(4), blend, sh.path.to_ascii_lowercase())
+                } else {
+                    format!("p{}x{}_{}_{}", tex_w, tex_h, blend, sh.path.to_ascii_lowercase())
+                };
                 add_tex(out, textures, tex_keys, &tkey, &rgba, tex_w, tex_h, fmt)
             } else {
                 fallback_tex

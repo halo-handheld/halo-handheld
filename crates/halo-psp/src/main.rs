@@ -340,6 +340,7 @@ unsafe fn apply_surface_preset(preset: SurfacePreset, fog_abgr: u32) {
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
             sys::sceGuDepthMask(1);
+            sys::sceGuDisable(GuState::CullFace);
             // Additive surfaces fog to black so glows/waterfalls dissolve cleanly instead of bright boxes
             sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
         }
@@ -354,6 +355,7 @@ unsafe fn apply_surface_preset(preset: SurfacePreset, fog_abgr: u32) {
                 0,
             );
             sys::sceGuDepthMask(1);
+            sys::sceGuDisable(GuState::CullFace);
             sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
         }
     }
@@ -826,8 +828,8 @@ unsafe fn psp_main_inner() {
     let mut input_file_len: usize = 0;
     let mut ai_stress_mode = false;
     let mut harness_mode = false;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(3600 * core::mem::size_of::<InputTick>()) {
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, 3600 * core::mem::size_of::<InputTick>());
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(7200 * core::mem::size_of::<InputTick>()) {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, 7200 * core::mem::size_of::<InputTick>());
         if let Some((n, idx)) = try_load_file(
             &[
                 b"ms0:/PSP/GAME/HALO/harness.inp\0",
@@ -1706,19 +1708,29 @@ unsafe fn psp_main_inner() {
         if hs_cam_active && world.hs_vm.near_clip_override > 0.001 {
             near_plane = world.hs_vm.near_clip_override.clamp(0.008, 2.0);
         }
-        let fov_deg = if hs_cam_active {
-            world.hs_vm.cam_fov.clamp(38.0, 88.0)
+        // Exact 1:1 ChupathingyCE `main.c:1192` & `render_cameras.c:301` cutscene vertical FOV:
+        //   field_of_view_tangent = tan(field_of_view * 0.5) * 0.85
+        //   vertical_field_of_view = 2 * atan(0.75 * field_of_view_tangent)
+        // Maps Halo CE's default 70 deg camera point to exact 48.11 deg vertical FOV (matching 16:9 Hor+ framing 1:1!).
+        let (fov_deg, half_tan_y) = if hs_cam_active {
+            let hfov_rad = world.hs_vm.cam_fov.clamp(8.0, 120.0) * (core::f32::consts::PI / 180.0);
+            let (sh, ch) = sim_sin_cos(hfov_rad * 0.5);
+            let hty = ((sh / ch.max(1e-4)) * 0.6375f32).clamp(0.05, 1.15);
+            // Accurate minimax atan(x) for x in [0, 1.15] (< 0.005 deg error)
+            let atan_y = if hty <= 1.0 {
+                let x2 = hty * hty;
+                hty * (0.9998660 + x2 * (-0.3302995 + x2 * (0.1801410 + x2 * (-0.0851330 + x2 * 0.0208351))))
+            } else {
+                let inv = 1.0 / hty;
+                let x2 = inv * inv;
+                core::f32::consts::FRAC_PI_2
+                    - inv * (0.9998660 + x2 * (-0.3302995 + x2 * (0.1801410 + x2 * (-0.0851330 + x2 * 0.0208351))))
+            };
+            ((atan_y * (360.0 / core::f32::consts::PI)).clamp(6.0, 88.0), hty)
         } else if player.scoped {
-            38.0f32
+            (38.0f32, 0.3443f32)
         } else {
-            65.0f32
-        };
-        let half_tan_y = if hs_cam_active {
-            0.7002f32
-        } else if player.scoped {
-            0.3443f32
-        } else {
-            0.63707f32
+            (65.0f32, 0.63707f32)
         };
 
         let in_death_cam = !hs_cam_active && world.death_cam_ticks > 0;
@@ -2660,9 +2672,9 @@ unsafe fn psp_main_inner() {
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
             #[cfg(feature = "profiler")]
-            let harness_stride: u32 = if input_file_len > 900 { 6 } else { 3 };
+            let harness_stride: u32 = if input_file_len > 4500 { 10 } else if input_file_len > 900 { 6 } else { 3 };
             if record_video && !vid_readback_ptr.is_null() && (
-                (harness_mode && (frame_idx as usize) < input_file_len.min(3600) && (frame_idx % harness_stride) == 0)
+                (harness_mode && (frame_idx as usize) < input_file_len.min(7200) && (frame_idx % harness_stride) == 0)
                 || (!harness_mode && test_cutscene_flag && frame_idx < qa_end_frame && is_qa_keyframe)
                 || (!harness_mode && !test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)
             ) {

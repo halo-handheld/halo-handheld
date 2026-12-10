@@ -277,29 +277,79 @@ impl HaloMap {
             }
             None
         };
+        let tag_path_low = tag.path.to_ascii_lowercase();
+        let is_aux_map = |tid: u32| -> bool {
+            self.tags
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| {
+                    let pl = t.path.to_ascii_lowercase();
+                    pl.contains("cube map")
+                        || pl.contains("cubemap")
+                        || pl.contains("noise_mask")
+                        || pl.contains("noise mask")
+                })
+                .unwrap_or(false)
+        };
+        let read_ref_at = |abs_off: usize| -> Option<u32> {
+            if self.data.get(abs_off..abs_off + 4)? == b"mtib" {
+                let tid = read_u32(&self.data, abs_off + 12).ok()?;
+                if tid != 0 && tid != u32::MAX {
+                    return Some(tid);
+                }
+            }
+            None
+        };
         match shader_class {
             "senv" => {
-                // senv flags at +0x28: bit 0 = alpha_tested
+                // senv flags at +0x28: bit 0 = alpha_tested; base_map at +0x088, self_illum_map at +0x254
                 let flags = read_u16(&self.data, off + 0x28).unwrap_or(0);
                 let kind = if (flags & 1) != 0 {
                     ShaderSurfaceKind::AlphaTest
                 } else {
                     ShaderSurfaceKind::Opaque
                 };
-                (kind, read_ref_id(0x088))
+                let tid = read_ref_id(0x088).or_else(|| read_ref_id(0x254));
+                (kind, tid)
             }
             "sotr" | "schi" | "scex" => {
-                // Transparent chicago / generic: framebuffer blend function at +0x32 (2=add, 3=add_src, 0=alpha_blend)
-                let blend = read_u16(&self.data, off + 0x32).unwrap_or(0);
-                let kind = if blend == 2 || blend == 3 || blend == 4 {
+                // 1:1 ChupathingyCE shader_transparent_chicago/generic_definition:
+                // +0x2A = first_map_type (0=2D, 1..3=cubemap), +0x2C = framebuffer_blend_function
+                // (rasterizer_xbox.c:2091: 0=alpha_blend, 1=mult, 2=double_mult, 3=add, 4=rev_sub, 5=min, 6=max, 7=alpha_mult_add)
+                let blend = read_u16(&self.data, off + 0x2C).unwrap_or(0);
+                let is_glass_name = tag_path_low.contains("glass") || tag_path_low.contains("window");
+                let kind = if (3..=6).contains(&blend) || (blend == 7 && !is_glass_name) {
                     ShaderSurfaceKind::Additive
                 } else {
                     ShaderSurfaceKind::AlphaBlend
                 };
-                // Primary map tagref at +0x088 (or scan first valid mtib ref in shader)
-                let tid = read_ref_id(0x088).or_else(|| {
-                    (0..0x180).step_by(4).find_map(|r| read_ref_id(r))
-                });
+                // Collect diffuse map refs from `maps` reflexive (+0x54) and header scan, skipping reflection cubemaps & noise masks!
+                let mut candidates: Vec<u32> = Vec::new();
+                if let (Ok(mcnt), Ok(mva)) = (read_u32(&self.data, off + 0x54), read_u32(&self.data, off + 0x58)) {
+                    let mcnt = mcnt as usize;
+                    if mcnt > 0 && mcnt <= 8 && mva >= self.magic_delta {
+                        let mbase = (mva - self.magic_delta) as usize;
+                        let mstride = if shader_class == "sotr" { 100usize } else { 220usize };
+                        for mi in 0..mcnt {
+                            let mo = mbase + mi * mstride;
+                            for r in (0..mstride.saturating_sub(15)).step_by(4) {
+                                if let Some(tid) = read_ref_at(mo + r) {
+                                    candidates.push(tid);
+                                }
+                            }
+                        }
+                    }
+                }
+                for r in (0..0x240).step_by(4) {
+                    if let Some(tid) = read_ref_id(r) {
+                        candidates.push(tid);
+                    }
+                }
+                let tid = candidates
+                    .iter()
+                    .copied()
+                    .find(|&id| !is_aux_map(id))
+                    .or_else(|| candidates.first().copied());
                 (kind, tid)
             }
             "sgla" => {

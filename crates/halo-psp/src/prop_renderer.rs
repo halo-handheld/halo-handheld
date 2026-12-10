@@ -364,7 +364,7 @@ static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
 
 /// Hardware Trilinear Mipmap LRU cache for prop textures (Level 1 + Level 2) — eliminates distant
 /// sparkling/shimmering on trees, bushes, foliage, and rocks at zero pack-size cost!
-const MAX_MIP_SLOTS: usize = 48;
+const MAX_MIP_SLOTS: usize = 128;
 const MIP1_MAX_BYTES: usize = 64 * 64 * 2; // 8192 bytes (Level 1 of 128x128)
 const MIP2_MAX_BYTES: usize = 32 * 32 * 2; // 2048 bytes (Level 2 of 128x128)
 const MIP_SLOT_BYTES: usize = MIP1_MAX_BYTES + MIP2_MAX_BYTES; // 10240 bytes (16-byte aligned)

@@ -289,21 +289,41 @@ pub fn cook_bsp_with_pathfinding(
                         shader_to_pack_tex[si] = pack_idx;
                     } else {
                         let mut rgba_mod;
+                        let sp_low = st.shader_path.to_ascii_lowercase();
                         let rgba_src: &[u8] = if preset == SurfacePreset::AlphaBlend as u8
                             && (st.shader_class == "sgla"
-                                || st.shader_path.to_ascii_lowercase().contains("glass")
-                                || st.shader_path.to_ascii_lowercase().contains("window"))
+                                || sp_low.contains("glass")
+                                || sp_low.contains("window"))
                         {
                             let avg_a: u32 = bm.rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
                                 / (bm.rgba.len() / 4).max(1) as u32;
-                            if avg_a >= 210 {
+                            if avg_a >= 180 || sp_low.contains("cryo glass") || sp_low.contains("monitor glass") {
+                                let glass_a = if sp_low.contains("monitor glass") {
+                                    26u8
+                                } else if sp_low.contains("cryo glass") {
+                                    38u8
+                                } else {
+                                    46u8
+                                };
                                 rgba_mod = bm.rgba.clone();
                                 for px in rgba_mod.chunks_exact_mut(4) {
-                                    // Authentic Xbox Halo CE sgla translucent observation glass (~18% opacity cool sheen)
-                                    px[0] = ((px[0] as u16 / 2) + 72).min(255) as u8;
-                                    px[1] = ((px[1] as u16 / 2) + 92).min(255) as u8;
-                                    px[2] = ((px[2] as u16 / 2) + 104).min(255) as u8;
-                                    px[3] = 46;
+                                    // Authentic Xbox Halo CE translucent viewport/observation glass (~12-18% cool sheen)
+                                    px[0] = ((px[0] as u16 / 2) + 64).min(255) as u8;
+                                    px[1] = ((px[1] as u16 / 2) + 84).min(255) as u8;
+                                    px[2] = ((px[2] as u16 / 2) + 98).min(255) as u8;
+                                    px[3] = glass_a;
+                                }
+                                &rgba_mod
+                            } else {
+                                &bm.rgba
+                            }
+                        } else if preset == SurfacePreset::Additive as u8 {
+                            let avg_a: u32 = bm.rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
+                                / (bm.rgba.len() / 4).max(1) as u32;
+                            if avg_a >= 200 {
+                                rgba_mod = bm.rgba.clone();
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    px[3] = px[0].max(px[1]).max(px[2]);
                                 }
                                 &rgba_mod
                             } else {
@@ -425,11 +445,30 @@ pub fn cook_bsp_with_pathfinding(
             ];
             [c, c, c]
         } else if opts.bake_lightmaps {
-            [
+            let mut cs = [
                 bake_vertex_lightmap(lm_bm, v0.lm_uv, albedo),
                 bake_vertex_lightmap(lm_bm, v1.lm_uv, albedo),
                 bake_vertex_lightmap(lm_bm, v2.lm_uv, albedo),
-            ]
+            ];
+            let sh_l = mat.shader_path.to_ascii_lowercase();
+            // Self-illuminated Halo CE senv screens & light panels (e.g. Bridge cyan monitors, Cryo consoles)
+            if sh_l.contains("monitor") && !sh_l.contains("glass") {
+                for c in &mut cs {
+                    c[0] = c[0].max(165);
+                    c[1] = c[1].max(225);
+                    c[2] = c[2].max(255);
+                }
+            } else if sh_l.contains("flourescent")
+                || sh_l.contains("c board light")
+                || sh_l.contains("hazard light on")
+            {
+                for c in &mut cs {
+                    c[0] = c[0].max(220);
+                    c[1] = c[1].max(225);
+                    c[2] = c[2].max(230);
+                }
+            }
+            cs
         } else {
             [albedo, albedo, albedo]
         };
