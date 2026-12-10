@@ -503,8 +503,8 @@ pub struct HsVm {
     pub title_text: [u8; 32],
     pub title_ticks: u16,
     pub title_total: u16,
-    pub objective_text: [u8; 64],
-    pub help_text: [u8; 64],
+    pub objective_text: [u8; 128],
+    pub help_text: [u8; 128],
     pub show_help_text: bool,
     pub help_flash: bool,
 
@@ -601,8 +601,8 @@ impl HsVm {
         title_text: [0; 32],
         title_ticks: 0,
         title_total: 0,
-        objective_text: [0; 64],
-        help_text: [0; 64],
+        objective_text: [0; 128],
+        help_text: [0; 128],
         show_help_text: false,
         help_flash: false,
         nav_active: false,
@@ -1266,17 +1266,23 @@ impl HsVm {
                     let ty = (k0.ty_q as f32) * (1.0 / 127.0);
                     o.is_moving = tx.abs() > 0.08 || ty.abs() > 0.08;
 
-                    o.yaw = yaw;
-                    o.has_yaw = true;
                     let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
                     let is_vehicle = ot == 1;
                     // Vehicles with flight pitch or crouch/jump hover flags are aircraft (Pelican, Dropship, Lifepod)!
                     let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
+                    // Smooth natural human torso turning for bipeds (eliminates herky-jerky recorded joystick jitter!)
+                    if !is_vehicle && o.has_yaw && o.rec_tick > 1 {
+                        o.yaw = lerp_angle(o.yaw, yaw, 0.24);
+                    } else {
+                        o.yaw = yaw;
+                    }
+                    o.has_yaw = true;
                     if is_aircraft || (o.attached_to != u16::MAX) {
                         o.pitch = if is_aircraft { -pitch } else { pitch };
                         o.has_pitch = true;
                     }
-                    let (sy, cy) = crate::sim_sin_cos(yaw);
+                    let move_yaw = if is_vehicle { yaw } else { o.yaw };
+                    let (sy, cy) = crate::sim_sin_cos(move_yaw);
                     let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
                     let (dx, dy, dz) = if is_aircraft {
                         // Retail Halo CE aircraft (`vehicles.c`): momentum + drag so pulsed throttle flies smoothly,
@@ -1304,15 +1310,18 @@ impl HsVm {
                         ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
                     } else {
                         // Retail Halo CE biped movement speed calibrated against `keyes_walk_1/2` & `johnson_enter/pep_5a`!
-                        // When in `alert` seat (`unit_set_seat ... alert`, seat_state == 1) or crouch/walk flag (`0x0202`),
-                        // Halo CE plays `alert unarmed move-front` (~0.44 wu/s = 0.0147 wu/tick), NOT combat run!
+                        // Smooth EMA velocity blending gives natural grounded starts, strides, and stops.
                         let spd = if o.seat_state == 1 || (k0.ctrl_flags & 0x0202) != 0 {
                             0.0155f32 // ~0.465 wu/s authentic Bungie alert/cutscene walk!
                         } else {
                             0.032f32  // ~0.96 wu/s standard biped jog
                         };
-                        // Halo CE local basis: forward=(cy, sy), left=(-sy, cy)!
-                        ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
+                        let tvx = (cy * tx - sy * ty) * spd;
+                        let tvy = (sy * tx + cy * ty) * spd;
+                        o.vel[0] += (tvx - o.vel[0]) * 0.28;
+                        o.vel[1] += (tvy - o.vel[1]) * 0.28;
+                        o.is_moving = (o.vel[0] * o.vel[0] + o.vel[1] * o.vel[1]) > 0.000012;
+                        (o.vel[0], o.vel[1], 0.0)
                     };
                     if o.has_pos {
                         o.pos[0] += dx;
@@ -2756,7 +2765,7 @@ impl HsVm {
                 // If no live bipeds exist (e.g. actor despawned or headless script test), return 2 so scripts never deadlock
                 HsVal::int(if found && best > 0 { best as i32 } else { 2 })
             }
-            hs_op::VEHICLE_TEST_SEAT_LIST => HsVal::bool(view.player_in_vehicle),
+            hs_op::VEHICLE_TEST_SEAT_LIST => HsVal::bool(view.player_in_vehicle || self.player_in_cryotube),
 
             // --- Camera, Cutscenes, Fade & Chapter Titles (ref §1.4 & §6.5) ---
             hs_op::CINEMATIC_START => {

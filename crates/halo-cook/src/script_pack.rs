@@ -201,9 +201,9 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
 
     let hmt_off = buf.len() as u32;
     for hm in &ext.hud_messages {
-        let mut text = [0u8; 64];
+        let mut text = [0u8; 128];
         let tb = hm.text.as_bytes();
-        let n = tb.len().min(63);
+        let n = tb.len().min(127);
         text[..n].copy_from_slice(&tb[..n]);
         let ph = PackHudMessage {
             name_hash: fnv1a_32(hm.name.as_bytes()),

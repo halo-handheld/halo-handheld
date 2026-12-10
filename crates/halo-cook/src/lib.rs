@@ -247,7 +247,31 @@ pub fn cook_bsp_with_pathfinding(
                         tex_dxt1_bytes.push(dxt);
                         shader_to_pack_tex[si] = pack_idx;
                     } else {
-                        let (ct, mean_err) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, dim, dim);
+                        let mut rgba_mod;
+                        let rgba_src: &[u8] = if preset == SurfacePreset::AlphaBlend as u8
+                            && (st.shader_class == "sgla"
+                                || st.shader_path.to_ascii_lowercase().contains("glass")
+                                || st.shader_path.to_ascii_lowercase().contains("window"))
+                        {
+                            let avg_a: u32 = bm.rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
+                                / (bm.rgba.len() / 4).max(1) as u32;
+                            if avg_a >= 210 {
+                                rgba_mod = bm.rgba.clone();
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    // Authentic Xbox Halo CE sgla translucent observation glass (~18% opacity cool sheen)
+                                    px[0] = ((px[0] as u16 / 2) + 72).min(255) as u8;
+                                    px[1] = ((px[1] as u16 / 2) + 92).min(255) as u8;
+                                    px[2] = ((px[2] as u16 / 2) + 104).min(255) as u8;
+                                    px[3] = 46;
+                                }
+                                &rgba_mod
+                            } else {
+                                &bm.rgba
+                            }
+                        } else {
+                            &bm.rgba
+                        };
+                        let (ct, mean_err) = cook_texture_clut8(rgba_src, bm.width, bm.height, dim, dim);
                         err_sum += mean_err;
                         err_cnt += 1;
                         let pack_idx = cooked_textures.len() as u16;

@@ -78,8 +78,10 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     if begin_hud_atlas() {
         // -----------------------------------------------------------------
         // 1. Top-Left: Sleek Halo CE Weapon / Ammo / Grenade Visor
-        //    Matched tightly to Xbox 480p proportions scaled to 480x272!
+        //    Hidden during unarmed `a10` Cryo Bay tutorial (1:1 retail Halo CE parity!).
         // -----------------------------------------------------------------
+        let unarmed_hud = world.fp_weapon.unarmed;
+        if !unarmed_hud {
         let low_mag = w.mag_ammo == 0
             || (w.kind == WeaponKind::AssaultRifle && w.mag_ammo <= 12)
             || (w.kind == WeaponKind::Pistol && w.mag_ammo <= 3);
@@ -204,6 +206,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
             }
         }
+
+        } // end !unarmed_hud
 
         // -----------------------------------------------------------------
         // 2. Top-Right: Sleek Curved Master Chief Shield & 8-Tick Health Bar
@@ -398,7 +402,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
             }
         };
-        if !world.hs_vm.loaded || world.hs_vm.hud_show_crosshair {
+        if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
             draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
         }
 
@@ -498,12 +502,14 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     // ---------------------------------------------------------------------
     // 9. Compact Bungie HUD Prompts, Status & Understated Chapter Titles
     // ---------------------------------------------------------------------
-    if p.reload_timer > 0 {
-        draw_text_hud_compact(12, 46, HALO_AMBER, "Reloading...");
-    } else if w.mag_ammo == 0 && w.reserve_ammo == 0 {
-        draw_text_hud_compact(12, 46, HALO_RED_ALERT, "No Ammo");
-    } else if low_mag_prompt(w) {
-        draw_text_hud_compact(12, 46, HALO_AMBER, "Low Ammo");
+    if !world.fp_weapon.unarmed {
+        if p.reload_timer > 0 {
+            draw_text_hud_compact(12, 46, HALO_AMBER, "Reloading...");
+        } else if w.mag_ammo == 0 && w.reserve_ammo == 0 {
+            draw_text_hud_compact(12, 46, HALO_RED_ALERT, "No Ammo");
+        } else if low_mag_prompt(w) {
+            draw_text_hud_compact(12, 46, HALO_AMBER, "Low Ammo");
+        }
     }
 
     if p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
@@ -542,7 +548,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
             }
             BANNER_CHECKPOINT => {
-                draw_text_hud_compact(14, 56, 0xE880_FFA0, "Checkpoint... Done");
+                let help_vis = world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active && !world.hs_vm.help_str().is_empty();
+                let cy_chk = if help_vis { 76 } else if world.fp_weapon.unarmed { 18 } else { 56 };
+                draw_text_hud_compact(14, cy_chk, 0xE880_FFA0, "Checkpoint... Done");
             }
             BANNER_MISSION_COMPLETE => {
                 let txt = "MISSION COMPLETE";
@@ -606,7 +614,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Phase 10E: Retail `hmt ` HUD help prompt (Cryo Bay tutorial / Halo objectives)
+    // Phase 10E: Retail `hmt ` HUD help prompt with clean 2-line word wrap & zero overlap!
     if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
         let ht = world.hs_vm.help_str();
         if !ht.is_empty() {
@@ -615,7 +623,21 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             } else {
                 HALO_CYAN_BRIGHT
             };
-            draw_text_hud_compact(14, 54, col, ht);
+            let hy = if world.fp_weapon.unarmed { 40 } else { 52 };
+            if ht.len() <= 54 {
+                draw_text_hud_compact(14, hy, col, ht);
+            } else {
+                let split = ht.as_bytes()[..54]
+                    .iter()
+                    .rposition(|&b| b == b' ')
+                    .unwrap_or(54);
+                let l1 = ht[..split].trim_end();
+                let l2 = ht[split..].trim_start();
+                draw_text_hud_compact(14, hy, col, l1);
+                if !l2.is_empty() {
+                    draw_text_hud_compact(14, hy + 13, col, l2);
+                }
+            }
         }
     }
 

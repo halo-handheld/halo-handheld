@@ -609,28 +609,32 @@ fn eval_biped_hierarchy(
     let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
     let is_walking = inst.is_moving && !inst.seated;
 
-    let (s_bob, _) = halo_sim::sim_sin_cos(phase * 11.0);
+    let walk_cadence = phase * 3.6;
+    let (s_bob, _) = halo_sim::sim_sin_cos(walk_cadence * 2.0);
     if is_walking {
-        root_delta.z = s_bob.abs() * 0.022;
+        root_delta.z = s_bob.abs() * 0.010;
     } else if inst.seated && !use_real_sit {
         root_delta.z = -0.14;
     }
-    let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.2 } else { 1.3 });
-    e[1] = [0.0, st * if is_talking { 0.04 } else { 0.015 }, st * 0.03];
-    let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 3.4 } else { 1.0 });
-    let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.5 + 0.8);
-    e[2] = [0.0, sh1 * if is_talking { 0.09 } else { 0.03 }, sh2 * 0.14];
+    let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.0 } else { 1.1 });
+    let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.8 } else { 0.9 });
+    let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.2 + 0.8);
+    e[1] = [0.0, st * if is_talking { 0.03 } else { 0.012 }, st * 0.02];
+    e[2] = [0.0, sh1 * if is_talking { 0.06 } else { 0.02 }, sh2 * 0.08];
 
     if is_walking {
-        let (sw, cw) = halo_sim::sim_sin_cos(phase * 5.8);
-        e[3] = [0.0, sw * 0.34, 0.0];
-        e[4] = [0.0, (-0.18 - sw.max(0.0) * 0.24), 0.0];
-        e[5] = [0.0, -sw * 0.34, 0.0];
-        e[6] = [0.0, (-0.18 - (-sw).max(0.0) * 0.24), 0.0];
-        e[7] = [0.0, -sw * 0.44, 0.0];
-        e[8] = [0.0, (0.12 + cw.max(0.0) * 0.42), 0.0];
-        e[9] = [0.0, sw * 0.44, 0.0];
-        e[10] = [0.0, (0.12 + (-cw).max(0.0) * 0.42), 0.0];
+        let (sw, cw) = halo_sim::sim_sin_cos(walk_cadence);
+        // Grounded, natural Halo CE walk stride with subtle torso counter-twist
+        e[0] = [0.0, 0.0, sw * 0.035];
+        e[1] = [0.0, 0.025, -sw * 0.045];
+        e[3] = [0.0, sw * 0.22, 0.0];
+        e[4] = [0.0, (-0.12 - sw.max(0.0) * 0.14), 0.0];
+        e[5] = [0.0, -sw * 0.22, 0.0];
+        e[6] = [0.0, (-0.12 - (-sw).max(0.0) * 0.14), 0.0];
+        e[7] = [0.0, -sw * 0.28, 0.0];
+        e[8] = [0.0, (0.08 + cw.max(0.0) * 0.28), 0.0];
+        e[9] = [0.0, sw * 0.28, 0.0];
+        e[10] = [0.0, (0.08 + (-cw).max(0.0) * 0.28), 0.0];
     } else if inst.seated {
         let (stype, _) = halo_sim::sim_sin_cos(phase * 4.5);
         if use_real_sit {
@@ -1151,18 +1155,42 @@ pub unsafe fn draw_world_props(
                             let mut matched = false;
                             if inst.attach_marker_hash != 0 {
                                 let mc = (pmodel.marker_count as usize).min(8);
+                                let driver_h = pack_format::prop_pack::fnv1a_lower(b"driver");
+                                let mut found_mk = None;
                                 for mk in &pmodel.markers[..mc] {
                                     if mk.name_hash == inst.attach_marker_hash {
-                                        let m_attach = if pbslot != u8::MAX && (mk.limb_idx as usize) < 12 {
-                                            pmw.mul(&biped_bones[pbslot as usize][mk.limb_idx as usize])
-                                                .mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
-                                        } else {
-                                            pmw.mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
-                                        };
-                                        m_world = m_attach.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
-                                        matched = true;
+                                        found_mk = Some(mk);
                                         break;
                                     }
+                                }
+                                // Match `"driver"` marker for Halo CE vehicle seats (`ct-driver`, `w-driver`, `c-driver`)!
+                                if found_mk.is_none() && inst.seated {
+                                    for mk in &pmodel.markers[..mc] {
+                                        if mk.name_hash == driver_h {
+                                            found_mk = Some(mk);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(mk) = found_mk {
+                                    let is_cryo_seat = (pmodel.flags & pack_format::prop_pack::PROP_MODEL_LIFT_DOOR) != 0
+                                        && (pmodel.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0;
+                                    let m_attach = if pbslot != u8::MAX && (mk.limb_idx as usize) < 12 {
+                                        pmw.mul(&biped_bones[pbslot as usize][mk.limb_idx as usize])
+                                            .mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
+                                    } else if is_cryo_seat {
+                                        // Master Chief reclining cleanly inside `cryotube_1` glass cradle (olive-green helmet, gold visor & chest centered in glass)!
+                                        pmw.mul(&Mat4::from_translation(Vec3::new(
+                                            mk.pos[0] + 0.04,
+                                            mk.pos[1],
+                                            mk.pos[2] - 0.05,
+                                        )))
+                                        .mul(&Mat4::from_trs_zyx([0.0, 0.0, 0.0], 0.0, -0.46, 0.0, [1.0; 3]))
+                                    } else {
+                                        pmw.mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
+                                    };
+                                    m_world = m_attach.mul(&Mat4::from_scale(Vec3::new(inst.scale, inst.scale, inst.scale)));
+                                    matched = true;
                                 }
                             }
                             if !matched && pbslot != u8::MAX && !inst.seated {

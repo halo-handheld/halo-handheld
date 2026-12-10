@@ -114,11 +114,12 @@ pub fn cook_shared_pack(
         (ModelId::Jackal, "characters\\jackal\\jackal", false),
         (ModelId::Captain, "characters\\captain\\captain", false),
         (ModelId::MarineUnarmored, "characters\\marine\\marine", false),
+        (ModelId::Cyborg, "characters\\cyborg\\cyborg", false),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
     for &(id, path, is_fp_weapon) in specs {
-        let lod = if is_fp_weapon { 4 } else { 2 };
+        let lod = if is_fp_weapon || id == ModelId::Cyborg { 4 } else { 2 };
         if let Some(m) = map.extract_model_with_lod(path, 0, lod) {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
@@ -129,36 +130,65 @@ pub fn cook_shared_pack(
     let mut textures: Vec<CookedSharedTex> = Vec::new();
     let mut model_tex_maps: Vec<Vec<u16>> = Vec::new();
 
-    for &(_id, is_fp_weapon, ref m) in &extracted {
+    let shared_cyborg_mp = map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0);
+    for &(id, is_fp_weapon, ref m) in &extracted {
         let mut s_to_t = vec![u16::MAX; m.shaders.len()];
         for (si, sh) in m.shaders.iter().enumerate() {
             if let Some(bm) = &sh.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(sh.surface_kind) as u8;
                     let tex_idx = textures.len() as u16;
-                    if is_fp_weapon {
-                        // PLAN.md & Step 2.7: First-person weapons = 128 px, 8-bit palette
-                        let (ct, _) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, 128, 128);
-                        textures.push(CookedSharedTex {
-                            width: ct.width,
-                            height: ct.height,
-                            bpp: 8,
-                            preset,
-                            palette_bytes: bytemuck::cast_slice(&ct.palette_abgr).to_vec(),
-                            pixel_bytes: ct.swizzled_pixels,
-                        });
-                    } else {
-                        // Option A PSP-3000 High Parity: 128 px, 256-color CLUT8 for sharp characters & vehicles!
-                        let (ct, _) = cook_texture_clut8(&bm.rgba, bm.width, bm.height, 128, 128);
-                        textures.push(CookedSharedTex {
-                            width: ct.width,
-                            height: ct.height,
-                            bpp: 8,
-                            preset,
-                            palette_bytes: bytemuck::cast_slice(&ct.palette_abgr).to_vec(),
-                            pixel_bytes: ct.swizzled_pixels,
-                        });
+                    let mut tinted_rgba: Option<Vec<u8>> = None;
+                    if id == ModelId::Cyborg {
+                        let slow = sh.path.to_ascii_lowercase();
+                        let mut buf = bm.rgba.clone();
+                        if slow.contains("visor") {
+                            for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                                let py = (pi as u32) / bm.width.max(1);
+                                let grad = 1.0 - (py as f32 / bm.height.max(1) as f32) * 0.25;
+                                let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                                let hi = (0.55 + lum * 0.65) * grad;
+                                px[0] = (232.0 * hi + 18.0).clamp(0.0, 255.0) as u8;
+                                px[1] = (176.0 * hi + 10.0).clamp(0.0, 255.0) as u8;
+                                px[2] = (46.0 * hi + 4.0).clamp(0.0, 255.0) as u8;
+                                px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        } else if slow.contains("armor") {
+                            for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                                let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                                let mask = if let Some(ref mp) = shared_cyborg_mp {
+                                    if mp.width == bm.width && mp.height == bm.height && pi * 4 + 3 < mp.rgba.len() {
+                                        let ma = mp.rgba[pi * 4 + 3] as f32 / 255.0;
+                                        let mb = mp.rgba[pi * 4 + 2] as f32 / 255.0;
+                                        if ma > 0.05 { ma } else { (mb * 1.15).clamp(0.0, 1.0) }
+                                    } else if lum > 0.26 { 1.0 } else { 0.0 }
+                                } else if lum > 0.26 { 1.0 } else { 0.0 };
+                                let suit_r = (px[0] as f32 * 0.65 + 6.0).min(110.0);
+                                let suit_g = (px[1] as f32 * 0.68 + 7.0).min(115.0);
+                                let suit_b = (px[2] as f32 * 0.72 + 8.0).min(120.0);
+                                let arm_r = (lum * 138.0 + 18.0).min(255.0);
+                                let arm_g = (lum * 168.0 + 24.0).min(255.0);
+                                let arm_b = (lum * 86.0 + 12.0).min(255.0);
+                                px[0] = (suit_r * (1.0 - mask) + arm_r * mask).clamp(0.0, 255.0) as u8;
+                                px[1] = (suit_g * (1.0 - mask) + arm_g * mask).clamp(0.0, 255.0) as u8;
+                                px[2] = (suit_b * (1.0 - mask) + arm_b * mask).clamp(0.0, 255.0) as u8;
+                                px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        }
                     }
+                    let src_rgba = tinted_rgba.as_deref().unwrap_or(&bm.rgba);
+                    let dim = if is_fp_weapon { 128 } else { 128 };
+                    let (ct, _) = cook_texture_clut8(src_rgba, bm.width, bm.height, dim, dim);
+                    textures.push(CookedSharedTex {
+                        width: ct.width,
+                        height: ct.height,
+                        bpp: 8,
+                        preset,
+                        palette_bytes: bytemuck::cast_slice(&ct.palette_abgr).to_vec(),
+                        pixel_bytes: ct.swizzled_pixels,
+                    });
                     s_to_t[si] = tex_idx;
                 }
             }
@@ -262,11 +292,15 @@ pub fn cook_shared_pack(
             ModelId::Crewman => Some(r"characters\crewman\crewman"),
             ModelId::Jackal => Some(r"characters\jackal\jackal"),
             ModelId::Captain => Some(r"characters\captain\captain"),
+            ModelId::Cyborg => Some(r"characters\cyborg\cyborg"),
             _ => None,
         };
-        let anim_clips = antr_path
+        let mut anim_clips = antr_path
             .map(|ap| extract_character_anims(map, ap, m.nodes.len()))
             .unwrap_or_default();
+        if anim_clips.is_empty() && matches!(*id, ModelId::Crewman | ModelId::Marine | ModelId::MarineUnarmored) {
+            anim_clips = extract_character_anims(map, r"characters\marine\marine", m.nodes.len());
+        }
         let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
 
         // Group triangles by shader, then split each shader group by <= 8 bones (Step 3.3!)

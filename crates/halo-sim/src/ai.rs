@@ -1244,6 +1244,8 @@ impl World {
             if cl_idx < 0 || (cl_idx as usize) >= lists.len() || self.bipeds[bi].cmd_status < 2 {
                 continue;
             }
+            // Wake sleeping NPCs so physics integrates their command-list walk (e.g. Cryo Bay Tech Officer & Sam)!
+            self.bipeds[bi].wake();
             let cl = &lists[cl_idx as usize];
             let step = self.bipeds[bi].cmd_step as usize;
             if step >= cl.cmd_count as usize {
@@ -1286,7 +1288,7 @@ impl World {
                         let dx = goal[0] - my_pos[0];
                         let dy = goal[1] - my_pos[1];
                         let d2 = dx * dx + dy * dy;
-                        let tol = self.bipeds[bi].cmd_radius.max(0.55);
+                        let tol = self.bipeds[bi].cmd_radius.min(0.22).max(0.14);
                         if d2 <= tol * tol {
                             if atom.atom_type == 2 {
                                 if let Some(fp) = pt_at(atom.p2) {

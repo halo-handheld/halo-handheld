@@ -910,7 +910,7 @@ pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
             st.pending_gain_l = lq;
             st.pending_gain_r = rq;
             st.sound_id = sid as u16;
-            st.looping = entry.is_loop != 0;
+            st.looping = is_music && entry.is_loop != 0;
             st.channels = entry.channels;
             st.pending_open = true;
         }

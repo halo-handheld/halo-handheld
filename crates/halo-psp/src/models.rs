@@ -16,7 +16,7 @@ use psp::sys::{
 };
 use psp::vram_alloc::SimpleVramAllocator;
 
-pub const MAX_SHARED_TEXTURES: usize = 128;
+pub const MAX_SHARED_TEXTURES: usize = 256;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -551,6 +551,7 @@ impl SharedAssets {
         let jackal_m = self.find_model(ModelId::Jackal);
         let captain_m = self.find_model(ModelId::Captain);
         let marine_unarm_m = self.find_model(ModelId::MarineUnarmored);
+        let cyborg_m = self.find_model(ModelId::Cyborg);
         let gren_m = self.find_model(ModelId::FragGrenade);
         let hog_m = self.find_model(ModelId::Warthog);
         let banshee_m = self.find_model(ModelId::Banshee);
@@ -615,6 +616,27 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_BLOB.len() / 3) as u32;
+            }
+        }
+
+        // 0b. Standard Halo CE 3rd-person Master Chief death body & collapse animation when player dies!
+        if world.death_cam_ticks > 0 {
+            if let Some(cm) = cyborg_m.or(marine_m) {
+                let p = world.player();
+                // Smooth 22-tick Halo CE collapse from standing to sprawled flat on the ground
+                let t_fall = (world.death_cam_ticks as f32 / 22.0).clamp(0.0, 1.0);
+                let ease = t_fall * t_fall * (3.0 - 2.0 * t_fall);
+                let drop_z = -0.06 * ease;
+                let pitch_fall = -1.48 * ease; // falls backward onto ground (~85 deg)
+                let roll_fall = 0.28 * ease;
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+                let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] + drop_z + 0.08 * ease };
+                sys::sceGumTranslate(&pos);
+                sys::sceGumRotateZ(p.yaw);
+                sys::sceGumRotateY(pitch_fall);
+                sys::sceGumRotateX(roll_fall);
+                tris += self.draw_model(cm, &mut bound_tex, tex_changes);
             }
         }
 

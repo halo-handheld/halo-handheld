@@ -458,16 +458,16 @@ fn sanitize_hud_text(raw: &str) -> String {
         .replace("|n", " - ")
         .replace("\r\n", " ")
         .replace('\n', " ")
-        .replace("%action", "[LEFT]")
-        .replace("%rotate-weapons", "[UP]")
-        .replace("%use-equipment", "[DOWN]")
-        .replace("%crouch", "[SELECT]")
-        .replace("%jump", "[CROSS]")
+        .replace("%action", "[D-Left]")
+        .replace("%rotate-weapons", "[D-Right]")
+        .replace("%use-equipment", "[Select]")
+        .replace("%crouch", "[D-Down]")
+        .replace("%jump", "[D-Up]")
         .replace("%fire-weapon", "[R]")
         .replace("%throw-grenade", "[L]")
-        .replace("%move", "Face Buttons")
-        .replace("%look", "Analog Stick")
-        .replace("%left-stick", "Face Buttons");
+        .replace("%move", "[Face Btns]")
+        .replace("%look", "[Stick]")
+        .replace("%left-stick", "[Face Btns]");
     // Strip Xbox button icon escape placeholders or extra whitespace
     while s.contains("  ") {
         s = s.replace("  ", " ");
@@ -728,23 +728,24 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
             } else {
                 &[]
             };
+            // Map Xbox Halo CE HMT button icon IDs to the exact PSP Stick-Aims control preset!
             let icon_label = |id: u8| -> &'static str {
                 match id {
-                    0 => "[Cross]",
-                    1 => "[Circle]",
-                    2 | 18 => "[Square]",
-                    3 | 23 => "[Triangle]",
-                    4 => "[D-Right]",
-                    5 | 12 | 21 => "[D-Up]",
-                    6 | 19 => "[L]",
-                    7 | 20 => "[R]",
+                    0 => "[D-Up/Cross]",      // Xbox A (Jump / Accept)
+                    1 => "[D-Right/Circle]",  // Xbox B (Melee / Cancel / Toggle Invert)
+                    2 | 18 => "[D-Left]",     // Xbox X (Action / Reload / Exit Cryo)
+                    3 | 23 => "[D-Right]",    // Xbox Y (Swap Weapon)
+                    4 => "[Select]",          // Xbox White (Flashlight)
+                    5 | 12 | 21 => "[D-Down]",// Xbox Black / LS-Click (Crouch)
+                    6 | 19 => "[L]",          // Xbox L-Trigger (Grenade)
+                    7 | 20 => "[R]",          // Xbox R-Trigger (Fire)
                     8 => "[D-Pad]",
                     9 => "[Start]",
                     10 => "[Select]",
-                    11 | 22 => "[D-Down]",
-                    13 | 16 | 30 => "[Stick]",
-                    14 | 17 | 31 => "[Face Btns]",
-                    _ => "[Btn]",
+                    11 | 22 => "[D-Up]",      // Jump
+                    13 | 16 | 30 => "[Face Btns]", // Xbox Left Stick (Move)
+                    14 | 17 | 31 => "[Stick]",     // Xbox Right Stick (Look)
+                    _ => "[D-Down]",
                 }
             };
             for mi in 0..msg_cnt {
@@ -925,7 +926,7 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
                             }
                             _ => break,
                         }
-                        if force_key || t >= last_key_t + 4 {
+                        if force_key || t >= last_key_t + 2 {
                             let cur_t = t.min(u16::MAX as u32) as u16;
                             if let Some(last) = keys.last_mut() {
                                 if last.tick == cur_t {

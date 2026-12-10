@@ -610,14 +610,14 @@ impl Default for PackCutsceneTitle {
 #[derive(Clone, Copy, Debug)]
 pub struct PackHudMessage {
     pub name_hash: u32,
-    pub text: [u8; 64],
+    pub text: [u8; 128],
 }
 
 impl Default for PackHudMessage {
     fn default() -> Self {
         Self {
             name_hash: 0,
-            text: [0; 64],
+            text: [0; 128],
         }
     }
 }
@@ -948,7 +948,7 @@ mod tests {
         assert_eq!(size_of::<PackCamPoint>(), 32);
         assert_eq!(size_of::<PackCutsceneFlag>(), 24);
         assert_eq!(size_of::<PackCutsceneTitle>(), 44);
-        assert_eq!(size_of::<PackHudMessage>(), 68);
+        assert_eq!(size_of::<PackHudMessage>(), 132);
         assert_eq!(size_of::<ScriptPackHeader>(), 184);
         assert_eq!(hs_op::from_name("sleep_until"), hs_op::SLEEP_UNTIL);
         assert_eq!(hs_op::from_name("camera_set"), hs_op::CAMERA_SET);

@@ -361,14 +361,18 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         if let Some(pos) = model_keys.iter().position(|k| k == &cache_key) {
             return Some(pos as u16);
         }
-        // High-Parity PSP-3000 LOD selection: High (`3`) for characters, vehicles, weapons & hero props; Medium (`2`) for general scenery.
-        let is_high_detail = key.contains("characters\\")
+        // High-Parity PSP-3000 LOD selection: Superhigh (`4`) for hero Master Chief (`cyborg`),
+        // High (`3`) for skyboxes, characters, vehicles, weapons & hero props; Medium (`2`) for general scenery.
+        let is_cyborg = key.contains("cyborg");
+        let is_sky_early = key.starts_with("sky\\") || key.contains("\\sky\\") || key.contains("sky_x10") || key.contains("skydusk");
+        let is_high_detail = is_sky_early
+            || key.contains("characters\\")
             || key.contains("vehicles\\")
             || key.contains("weapons\\")
             || key.contains("cortana")
             || key.contains("cryotube")
             || key.contains("chair");
-        let target_lod = if is_high_detail { 3 } else { 2 };
+        let target_lod = if is_cyborg { 4 } else if is_high_detail { 3 } else { 2 };
         let mode: ExtractedModel = map.extract_model_with_lod(model_path, variant_number, target_lod)?;
         if mode.triangles.is_empty() {
             return None;
@@ -400,14 +404,19 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         // Keep 100% of Bungie's lowest artist-authored LOD triangles intact (NEVER skip individual triangles -> zero Swiss-cheese holes!)
         let step = 1usize;
 
-        let is_sky_model = key.starts_with("sky\\") || key.contains("\\sky\\") || key.contains("sky_x10") || key.contains("skydusk");
+        let is_sky_model = is_sky_early;
         let is_hero_tex = key.contains("characters\\")
             || key.contains("vehicles\\")
             || key.contains("weapons\\")
             || key.contains("cortana")
             || key.contains("captain")
             || key.contains("cryotube");
-        let tex_dim: u32 = if is_sky_model || is_hero_tex { 128 } else { 64 };
+        // Decode retail Master Chief multipurpose mask once for authentic Xbox Halo CE Olive-Drab MJOLNIR tinting!
+        let cyborg_mp = if is_cyborg {
+            map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0)
+        } else {
+            None
+        };
         // Cook shader textures for this model
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         for sh in &mode.shaders {
@@ -450,13 +459,69 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             };
             let bm_ref = sky_stars_bm.as_ref().or(sh.bitmap.as_ref());
             let tidx = if let Some(bm) = bm_ref {
-                let mut rgba = resample_rgba(bm, tex_dim, tex_dim);
+                // High-fidelity rectangular skyboxes (256x256 / 512x128) & 256x256 hero Master Chief!
+                let (tex_w, tex_h): (u32, u32) = if is_sky_model {
+                    if bm.width >= 512 && bm.width >= bm.height * 2 {
+                        (512, 128)
+                    } else if bm.width >= 256 || bm.height >= 256 {
+                        (256, 256)
+                    } else if bm.width >= 128 && bm.height >= 64 && bm.width > bm.height {
+                        (128, 64)
+                    } else {
+                        (128, 128)
+                    }
+                } else if is_cyborg && (slow.contains("armor") || slow.contains("visor")) {
+                    (256, 256)
+                } else if is_hero_tex {
+                    (128, 128)
+                } else {
+                    (64, 64)
+                };
+                let mut rgba = resample_rgba(bm, tex_w, tex_h);
                 if is_sky_model && slow.contains("space") {
                     for px in rgba.chunks_exact_mut(4) {
                         let l = px[0] as u16;
-                        px[0] = ((l * 210) / 255).min(255) as u8;
-                        px[1] = ((l * 230) / 255).min(255) as u8;
-                        px[2] = (l + 8).min(255) as u8;
+                        px[0] = ((l * 215) / 255).min(255) as u8;
+                        px[1] = ((l * 235) / 255).min(255) as u8;
+                        px[2] = (l + 10).min(255) as u8;
+                        px[3] = 255;
+                    }
+                } else if is_cyborg && slow.contains("visor") {
+                    // Iconic Master Chief reflective Metallic Gold MJOLNIR Mark V visor!
+                    for (pi, px) in rgba.chunks_exact_mut(4).enumerate() {
+                        let py = (pi as u32) / tex_w;
+                        let grad = 1.0 - (py as f32 / tex_h.max(1) as f32) * 0.25;
+                        let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                        let hi = (0.55 + lum * 0.65) * grad;
+                        px[0] = (232.0 * hi + 18.0).clamp(0.0, 255.0) as u8;
+                        px[1] = (176.0 * hi + 10.0).clamp(0.0, 255.0) as u8;
+                        px[2] = (46.0 * hi + 4.0).clamp(0.0, 255.0) as u8;
+                        px[3] = 255;
+                    }
+                } else if is_cyborg && slow.contains("armor") {
+                    // Authentic Xbox Halo CE Master Chief Olive-Drab Sage Green MJOLNIR armor via multipurpose mask!
+                    let mp_rgba = cyborg_mp.as_ref().map(|mp| resample_rgba(mp, tex_w, tex_h));
+                    for (pi, px) in rgba.chunks_exact_mut(4).enumerate() {
+                        let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11) / 255.0;
+                        let mask = if let Some(ref mp) = mp_rgba {
+                            let m_a = mp[pi * 4 + 3] as f32 / 255.0;
+                            let m_b = mp[pi * 4 + 2] as f32 / 255.0;
+                            if m_a > 0.05 { m_a } else { (m_b * 1.15).clamp(0.0, 1.0) }
+                        } else if lum > 0.26 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        // Blend between crisp charcoal-black techsuit (mask=0) and Olive-Drab Sage Green armor (mask=1)
+                        let suit_r = (px[0] as f32 * 0.65 + 6.0).min(110.0);
+                        let suit_g = (px[1] as f32 * 0.68 + 7.0).min(115.0);
+                        let suit_b = (px[2] as f32 * 0.72 + 8.0).min(120.0);
+                        let arm_r = (lum * 138.0 + 18.0).min(255.0);
+                        let arm_g = (lum * 168.0 + 24.0).min(255.0);
+                        let arm_b = (lum * 86.0 + 12.0).min(255.0);
+                        px[0] = (suit_r * (1.0 - mask) + arm_r * mask).clamp(0.0, 255.0) as u8;
+                        px[1] = (suit_g * (1.0 - mask) + arm_g * mask).clamp(0.0, 255.0) as u8;
+                        px[2] = (suit_b * (1.0 - mask) + arm_b * mask).clamp(0.0, 255.0) as u8;
                         px[3] = 255;
                     }
                 } else if is_opaque_tex && !is_sky_model {
@@ -512,8 +577,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         }
                     }
                 }
-                let tkey = format!("p{}_{}_{}", tex_dim, blend, sh.path.to_ascii_lowercase());
-                add_tex(out, textures, tex_keys, &tkey, &rgba, tex_dim, tex_dim, fmt)
+                let tkey = format!("p{}x{}_{}_{}", tex_w, tex_h, blend, sh.path.to_ascii_lowercase());
+                add_tex(out, textures, tex_keys, &tkey, &rgba, tex_w, tex_h, fmt)
             } else {
                 fallback_tex
             };
@@ -817,8 +882,18 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                     verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
                     if is_biped {
-                        let l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
-                        let l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                        let mut l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                        let mut l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                        // For talking human bipeds without a skeletal `frame jawbone` (Sgt. Johnson, Marines, Crewmen),
+                        // bind lower-front chin/mouth vertices of `bip01 head` (limb 2) to limb 11 (`jaw_pivot`)!
+                        if has_jaw != 0 && l0 == 2 && !node_limb.iter().any(|&g| g == 21) {
+                            let dx_j = v.pos[0] - jaw_pivot[0];
+                            let dz_j = v.pos[2] - jaw_pivot[2];
+                            if dx_j > 0.004 && dz_j < 0.014 && dz_j > -0.048 {
+                                l0 = 11;
+                                l1 = 2;
+                            }
+                        }
                         let w0 = (v.weight0 * 255.0).round().clamp(0.0, 255.0) as u8;
                         skins.push(PackPropSkin {
                             limbs: (l0 & 0x0F) | ((l1 & 0x0F) << 4),

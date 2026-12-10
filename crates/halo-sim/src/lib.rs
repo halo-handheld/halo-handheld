@@ -988,7 +988,7 @@ impl World {
                 cv.throw_grenade,
                 cv.use_action || cv.reload,
                 cv.jump,
-                cv.melee,
+                cv.melee || cv.change_weapon,
             );
             let b = &mut self.bipeds[pi];
 
@@ -1200,7 +1200,9 @@ impl World {
             }
 
             // Step 2.8 & Tier 2: Weapon Fire (hitscan + headshots + Jackal shield + plasma EMP + glass shatter)
-            let can_fire = {
+            let can_fire = if self.fp_weapon.unarmed {
+                false
+            } else {
                 let b = &self.bipeds[pi];
                 let wkind = b.weapons[b.active_weapon as usize].kind;
                 let is_plasma = matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
@@ -1488,9 +1490,11 @@ impl World {
                     b.anim_phase += 0.08;
                 }
             }
+            let was_on_ground = b.on_ground;
             if !b.on_ground && !b.on_ladder {
                 b.vel[2] += GRAVITY * DT;
             }
+            let pre_land_vz = b.vel[2];
             let next_pos = [
                 b.pos[0] + b.vel[0] * DT,
                 b.pos[1] + b.vel[1] * DT,
@@ -1521,9 +1525,36 @@ impl World {
                 }
             }
 
-            // Put non-player biped to sleep ONLY when it reached an exact bit-for-bit fixed point
+            // 1:1 ChupathingyCE `biped_falling_damage` (`units/bipeds.c:790-845`):
+            // Lethal mid-air terminal fall velocity (`<-14.5 wu/s` or abyss `z < -45`) + scaled landing impact damage (`7.2..11.8 wu/s`)!
+            if b.is_player && b.health > 0.0 && !self.hs_vm.cinematic_active && !self.hs_vm.player_in_cryotube {
+                if !b.on_ground && (b.vel[2] < -14.5 || b.pos[2] < -45.0) {
+                    b.shield = 0.0;
+                    b.health = 0.0;
+                    b.recent_damage_ticks = 30;
+                    self.death_cam_ticks = self.death_cam_ticks.max(1);
+                } else if !was_on_ground && b.on_ground && pre_land_vz < -7.2 {
+                    let impact_v = -pre_land_vz;
+                    let frac = ((impact_v - 7.2) / (11.8 - 7.2)).clamp(0.0, 1.0);
+                    let fall_dmg = frac * (b.max_shield + b.max_health) * 1.05;
+                    let sh_abs = fall_dmg.min(b.shield);
+                    b.shield -= sh_abs;
+                    let rem = fall_dmg - sh_abs;
+                    if rem > 0.0 {
+                        b.health = (b.health - rem).max(0.0);
+                    }
+                    b.shield_delay_ticks = self.gameplay.shield_recharge_ticks;
+                    b.recent_damage_ticks = 24;
+                    if b.health <= 0.0 {
+                        self.death_cam_ticks = self.death_cam_ticks.max(1);
+                    }
+                }
+            }
+
+            // Put non-player biped to sleep ONLY when idle & not running an active HaloScript command list
             if self.sleeping_enabled
                 && !b.is_player
+                && b.cmd_status < 2
                 && b.on_ground
                 && b.shield >= b.max_shield
                 && b.shield_delay_ticks == 0
@@ -1834,13 +1865,25 @@ impl World {
                 }
             } else if !col_world.tris.is_empty() && !self.bipeds[bi].on_ground {
                 let bp = self.bipeds[bi].pos;
-                let origin = [bp[0], bp[1], bp[2] + 6.0];
-                if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 14.0, *col_world) {
-                    let fz = origin[2] - hit.t;
-                    if bp[2] < fz - 0.1 {
-                        self.bipeds[bi].pos[2] = fz + 0.05;
+                // Cast downward from waist height (+0.45) first so indoor NPCs NEVER teleport onto ceilings above them!
+                let waist = [bp[0], bp[1], bp[2] + 0.45];
+                if let Some(hit) = collision::raycast_world(waist, [0.0, 0.0, -1.0], 2.5, *col_world) {
+                    let fz = waist[2] - hit.t;
+                    if (fz - bp[2]).abs() <= 0.45 && bp[2] < fz + 0.02 {
+                        self.bipeds[bi].pos[2] = fz + 0.02;
                         self.bipeds[bi].vel[2] = 0.0;
                         self.bipeds[bi].on_ground = true;
+                    }
+                } else {
+                    // Truly below outdoor terrain (no floor beneath waist): rescue upward onto terrain surface.
+                    let origin = [bp[0], bp[1], bp[2] + 6.0];
+                    if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 10.0, *col_world) {
+                        let fz = origin[2] - hit.t;
+                        if bp[2] < fz - 0.1 {
+                            self.bipeds[bi].pos[2] = fz + 0.05;
+                            self.bipeds[bi].vel[2] = 0.0;
+                            self.bipeds[bi].on_ground = true;
+                        }
                     }
                 }
             }
@@ -2441,7 +2484,12 @@ impl World {
                 }
                 self.fp_weapon = fp_weapon::FpWeaponController::new(wk1);
             } else if apply_unarmed_profile {
-                p.grenades = hdr.starting_profile.frag_grenades;
+                // Retail Halo CE `a10` Cryo Bay tutorial: 0 weapons, 0 ammo, 0 grenades until Bridge Pistol handoff!
+                p.weapons[0].mag_ammo = 0;
+                p.weapons[0].reserve_ammo = 0;
+                p.weapons[1].mag_ammo = 0;
+                p.weapons[1].reserve_ammo = 0;
+                p.grenades = 0;
                 self.fp_weapon.set_unarmed(true, WeaponKind::AssaultRifle);
             }
         }
@@ -4187,6 +4235,115 @@ mod tier2_opence_parity_tests {
         assert!(saw_cship_descend, "Bug 5: a30 lz_cship never descended!");
         assert!(saw_cship_open, "Bug 5: a30 lz_cship bay doors never opened!");
         assert!(max_a30_enemies >= 4, "Bug 4: a30 Covenant enemies never unloaded/spawned! (got {})", max_a30_enemies);
+    }
+
+    #[test]
+    fn parity_batch2_a10_cryo_and_fall_verification() {
+        extern crate std;
+        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+        let a10_sc = std::fs::read(std::format!("{}/a10/scripts.hpak", base)).expect("a10 scripts.hpak");
+        let a10_pr = std::fs::read(std::format!("{}/a10/props.hpak", base)).expect("a10 props.hpak");
+        let a10_sh = std::fs::read(std::format!("{}/a10/shared.hpak", base)).expect("a10 shared.hpak");
+        let a10_sa = std::fs::read(std::format!("{}/a10/script_audio.hpak", base)).expect("a10 script_audio.hpak");
+        let a10_bsp = std::fs::read(std::format!("{}/a10/bsp0.hpak", base)).expect("a10 bsp0.hpak");
+
+        let phdr = pack_format::prop_pack::parse_prop_header(&a10_pr).expect("a10 prop hdr");
+        let obj_names = pack_format::prop_pack::prop_names(&a10_pr, phdr);
+        let prop_pls = pack_format::prop_pack::prop_placements(&a10_pr, phdr);
+        let shdr = pack_format::parse_shared_header(&a10_sh).expect("a10 shared hdr");
+        let (encs, squads, spawns, fps) = pack_format::shared_encounters(&a10_sh, shdr).expect("a10 encs");
+        let sa_entries = pack_format::parse_script_audio_header(&a10_sa).map(|(_, e)| e).unwrap_or(&[]);
+        let sc_hdr = pack_format::script_pack::parse_script_header(&a10_sc).expect("a10 sc hdr");
+        let hmt = pack_format::script_pack::script_hud_messages(&a10_sc, sc_hdr);
+
+        fn hmt_str(m: &pack_format::script_pack::PackHudMessage) -> &str {
+            let end = m.text.iter().position(|&b| b == 0).unwrap_or(m.text.len());
+            core::str::from_utf8(&m.text[..end]).unwrap_or("")
+        }
+        let inv_msg = hmt.iter().find(|m| hmt_str(m).contains("inverted")).expect("invert msg");
+        let inv_s = hmt_str(inv_msg);
+        std::println!("INV_MSG (len={}): {}", inv_s.len(), inv_s);
+        assert!(inv_s.len() > 68, "Invert-look prompt still truncated: {}", inv_s);
+
+        let find_name = |want: &str| -> u16 {
+            for (i, on) in obj_names.iter().enumerate() {
+                let end = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
+                if core::str::from_utf8(&on.name[..end]).unwrap_or("").eq_ignore_ascii_case(want) {
+                    return i as u16;
+                }
+            }
+            u16::MAX
+        };
+        let id_asst = find_name("assistant");
+        let id_tech = find_name("technician");
+        let id_c1 = find_name("casket_1");
+        let id_c2 = find_name("casket_2");
+
+        let mut w = World::new([-55.43, 0.80, 0.0], 0.01);
+        assert!(w.load_script_pack(&a10_sc));
+        w.load_props_pack(&a10_pr, true);
+
+        // 1. Verify unarmed Cryo Bay tutorial starting profile (no weapon, no ammo, no grenades)
+        assert!(w.fp_weapon.unarmed, "a10 tutorial must start unarmed!");
+        assert_eq!(w.player().weapons[0].mag_ammo, 0);
+        assert_eq!(w.player().weapons[0].reserve_ammo, 0);
+        assert_eq!(w.player().grenades, 0);
+
+        let bhdr = pack_format::parse_header(&a10_bsp).expect("bsp hdr");
+        let col = if let Some((chdr, cells, tris)) = pack_format::pack_collision(&a10_bsp, bhdr) {
+            CollisionWorld::from_pack(chdr, cells, tris)
+        } else {
+            CollisionWorld::EMPTY
+        };
+
+        for t in 0..7600u32 {
+            let _acts = w.step_hs_vm_with_assets(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            if t >= 6600 {
+                w.step_command_lists(&a10_sc, &[]);
+                w.snap_hs_bipeds_and_riders(&col, &a10_sc, prop_pls);
+                w.tick_controls_world(crate::controls::ControlValues::default(), col);
+                let view = crate::ai::AiViewParams::from_player(&w);
+                w.step_ai(col, &[], &[], view, false);
+            }
+            if t == 6700 || t == 6900 || t == 7100 || t == 7200 || t == 7400 || t == 7550 {
+                let p = w.player();
+                std::println!(
+                    "t={} cin={} cam_ctrl={} cryo={} p=({:.2},{:.2},{:.2}) asst={} tech={} c1={} c2={}",
+                    t, w.hs_vm.cinematic_active, w.hs_vm.camera_control, w.hs_vm.player_in_cryotube,
+                    p.pos[0], p.pos[1], p.pos[2],
+                    w.hs_vm.is_object_created(id_asst), w.hs_vm.is_object_created(id_tech),
+                    w.hs_vm.is_object_created(id_c1), w.hs_vm.is_object_created(id_c2),
+                );
+                for (bi, b) in w.bipeds.iter().enumerate() {
+                    if b.active && !b.is_player {
+                        std::println!(
+                            "   bip[{}] mdl={} team={} hp={:.0} pos=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) cmd_st={} sleep={}",
+                            bi, b.model_id, b.team, b.health, b.pos[0], b.pos[1], b.pos[2],
+                            b.vel[0], b.vel[1], b.vel[2], b.cmd_status, b.sleeping
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Verify Sam (floor z~0.0) & Tech Officer (upper observation booth z~1.50, y~0.2..0.5) are NOT snapped onto the ceiling!
+        let floor_tech = w.bipeds.iter().find(|b| b.active && !b.is_player && b.model_id == 10 && b.pos[2] < 0.4);
+        let booth_tech = w.bipeds.iter().find(|b| b.active && !b.is_player && b.model_id == 10 && b.pos[2] > 1.25 && b.pos[2] < 1.75 && b.pos[1].abs() < 0.75);
+        assert!(floor_tech.is_some(), "Sam must stand on Cryo Bay floor (z~0.0), not ceiling!");
+        assert!(booth_tech.is_some(), "Tech Officer must stand inside upper observation booth window (z~1.50, |y|<0.75), not on roof!");
+
+        // 3. Verify Halo CE fall damage kills player on terminal velocity (-15.0 wu/s) AND lethal impact (-12.5 wu/s)
+        let mut wf = World::new([0.0, 0.0, 20.0], 0.0);
+        wf.bipeds[0].on_ground = false;
+        wf.bipeds[0].vel[2] = -15.0;
+        wf.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
+        assert!(wf.death_cam_ticks > 0 && wf.player().health <= 0.0, "Terminal fall velocity (-15.0 wu/s) must kill player immediately!");
+
+        let mut wi = World::new([0.0, 0.0, 0.15], 0.0);
+        wi.bipeds[0].on_ground = false;
+        wi.bipeds[0].vel[2] = -12.5;
+        wi.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
+        assert!(wi.death_cam_ticks > 0 && wi.player().health <= 0.0, "Lethal impact landing (-12.5 wu/s) must kill player immediately!");
     }
 
 }

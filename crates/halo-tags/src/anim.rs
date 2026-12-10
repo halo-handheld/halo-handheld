@@ -288,8 +288,8 @@ pub fn extract_character_anims(
 
     let queries: [(u8, bool, usize, &[&str]); 4] = [
         // (clip_kind, looping, max_keyframes, ordered substring patterns)
-        (0, true, 10, &["stand pistol idle", "stand rifle idle", "alert pistol idle", "alert rifle idle"]),
-        (1, true, 12, &["stand pistol move-front", "alert rifle move-front", "alert pistol move-front", "flee pistol move-front"]),
+        (0, true, 10, &["stand unarmed idle", "alert unarmed idle", "stand pistol idle", "stand rifle idle", "alert pistol idle", "alert rifle idle", "stand idle", "idle"]),
+        (1, true, 12, &["stand unarmed move-front", "alert unarmed move-front", "stand pistol move-front", "alert rifle move-front", "alert pistol move-front", "flee pistol move-front", "move-front"]),
         (2, false, 8, &["stand pistol pp fire-1", "stand pistol hp fire-1", "stand rifle ar fire-1", "fire-1"]),
         (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
     ];
@@ -1249,16 +1249,27 @@ pub fn extract_biped_sit_pose(
         let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
         anims.push((ao, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
     }
-    let pats = [
-        "w-driver idle",
-        "c-driver idle",
-        "p-rider",
-        "passenger idle",
-        "w-passenger idle",
-        "chair",
-        "seat",
-        "driver idle",
-    ];
+    let is_cyborg = mode_path.to_ascii_lowercase().contains("cyborg");
+    let pats: &[&str] = if is_cyborg {
+        &[
+            "ct-driver idle",
+            "ct-driver",
+            "cryo",
+            "w-driver idle",
+            "driver idle",
+        ]
+    } else {
+        &[
+            "w-driver idle",
+            "c-driver idle",
+            "p-rider",
+            "passenger idle",
+            "w-passenger idle",
+            "chair",
+            "seat",
+            "driver idle",
+        ]
+    };
     let mut chosen_ao: Option<usize> = None;
     'outer: for pat in pats {
         for (ao, nm) in &anims {
@@ -1285,10 +1296,60 @@ pub fn extract_biped_jaw_talk_pose(
     if mode_nodes.is_empty() {
         return None;
     }
-    let jaw_ni = mode_nodes.iter().position(|n| {
+    let mlow = mode_path.to_ascii_lowercase();
+    let jaw_ni_opt = mode_nodes.iter().position(|n| {
         let nl = n.name.to_ascii_lowercase();
         nl.contains("jawbone") || nl.contains("jaw")
-    })?;
+    });
+    let head_ni_opt = mode_nodes.iter().position(|n| {
+        let nl = n.name.to_ascii_lowercase();
+        nl.contains("head")
+    });
+    // For talking human bipeds without a separate `frame jawbone` (Sgt. Avery Johnson / Marines / Crewmen),
+    // compute an exact anatomical jaw hinge pivot relative to `bip01 head` so retail `snd!` mouth_data animates their mouth!
+    if jaw_ni_opt.is_none() {
+        let is_human_talker = mlow.contains("marine") || mlow.contains("crewman") || mlow.contains("johnson");
+        let Some(hni) = head_ni_opt.filter(|_| is_human_talker) else {
+            return None;
+        };
+        let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
+        let q_mul = |a: [f32; 4], b: [f32; 4]| [
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ];
+        let q_rot = |q: [f32; 4], v: [f32; 3]| {
+            let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+            let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+            let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+            [
+                v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+                v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+                v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+            ]
+        };
+        let mut n_pos = vec![[0.0f32; 3]; mode_nodes.len()];
+        let mut n_rot = vec![[0.0f32, 0.0, 0.0, 1.0]; mode_nodes.len()];
+        for (ni, nd) in mode_nodes.iter().enumerate() {
+            let lq = q_conj(nd.rot);
+            if nd.parent >= 0 && (nd.parent as usize) < ni {
+                let pi = nd.parent as usize;
+                let rp = q_rot(n_rot[pi], nd.pos);
+                n_pos[ni] = [n_pos[pi][0] + rp[0], n_pos[pi][1] + rp[1], n_pos[pi][2] + rp[2]];
+                n_rot[ni] = q_mul(n_rot[pi], lq);
+            } else {
+                n_pos[ni] = nd.pos;
+                n_rot[ni] = lq;
+            }
+        }
+        let hp = n_pos[hni];
+        // Anatomical jaw joint sits right below ears, slightly forward of neck pivot, pitching +11 deg downward (+Y)
+        let jaw_piv = [hp[0] + 0.008, hp[1], hp[2] + 0.012];
+        // sin(5.5 deg) = 0.0958 -> ~12/127 around +Y (clean, clearly visible speech opening without distortion)
+        return Some((jaw_piv, [0, 12, 0, 126], [0, 0, 0]));
+    }
+    let jaw_ni = jaw_ni_opt?;
 
     // Compute exact model-space rest-pose position & orientation of `jaw_ni`
     let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];

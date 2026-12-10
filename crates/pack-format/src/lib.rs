@@ -575,6 +575,7 @@ pub enum ModelId {
     Jackal = 11,
     Captain = 12,
     MarineUnarmored = 13,
+    Cyborg = 14,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).

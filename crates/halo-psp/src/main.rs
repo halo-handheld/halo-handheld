@@ -661,9 +661,10 @@ unsafe fn psp_main_inner() {
     let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(3 * 1024 * 1024) {
+    const SHARED_PACK_CAP: usize = 4 * 1024 * 1024;
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
         shared_buf_ptr = buf_ptr;
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, 2 * 1024 * 1024);
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
         let sh_paths: &[&[u8]] = if map_tag == "A30" {
             &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
         } else {
@@ -811,10 +812,10 @@ unsafe fn psp_main_inner() {
     let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
     let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
-    let _unarmed_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/unarmed_start.flag\0");
-    let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _unarmed_flag);
-    let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
     let _bench_combat = map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+    let _apply_unarmed = !ai_stress_mode && !_bench_combat;
+    let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _apply_unarmed);
+    let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
     if _scripts_loaded && !ai_stress_mode && !_bench_combat {
         for bi in 0..halo_sim::MAX_BIPEDS {
             if bi != world.player_index {
@@ -1189,10 +1190,36 @@ unsafe fn psp_main_inner() {
         );
         if !cutscene_freezes_game {
             world.tick_pad(pad_tick, col_world);
+            // 1:1 Halo CE Tutorial Action Helpers:
+            // Allow [Cross] (Accept) and [Circle] (Cancel / Toggle Invert) in addition to [D-Up]/[D-Right] during prompts!
+            if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
+                if (pad_tick.buttons & halo_sim::controls::btn::CROSS) != 0 {
+                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACCEPT;
+                }
+                if (pad_tick.buttons & halo_sim::controls::btn::CIRCLE) != 0 {
+                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_BACK;
+                }
+            }
             // 1:1 Halo CE Cryo Tube seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver`):
-            // locks Master Chief inside `cryotube_1` looking out through the glass window until `unit_exit_vehicle`!
+            // locks Master Chief inside `cryotube_1` looking out through the frosted glass until the door opens
+            // and the player presses Action (`[D-Left]` or `[Square]`) — or HaloScript calls `unit_exit_vehicle`!
             if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
-                if let Some((tpos, tyaw, cam_mk)) =
+                let cryo_open = world
+                    .hs_vm
+                    .get_obj_override(world.hs_vm.cryotube_name_idx as u16)
+                    .map(|o| o.open_pos > 0.5 || o.open_target > 0.5)
+                    .unwrap_or(false);
+                let exit_pressed = (pad_tick.buttons & (halo_sim::controls::btn::LEFT | halo_sim::controls::btn::SQUARE)) != 0;
+                if cryo_open && exit_pressed {
+                    world.hs_vm.player_in_cryotube = false;
+                    world.hs_vm.cryotube_name_idx = -1;
+                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACTION;
+                    let pi = world.player_index;
+                    let pl = &mut world.bipeds[pi];
+                    pl.pos = [-55.20, 0.41, 0.04];
+                    pl.vel = [0.0; 3];
+                    pl.on_ground = true;
+                } else if let Some((tpos, tyaw, cam_mk)) =
                     prop_renderer::find_named_prop_marker_world(world.hs_vm.cryotube_name_idx, "camera")
                 {
                     let pi = world.player_index; let pl = &mut world.bipeds[pi];
@@ -1322,7 +1349,7 @@ unsafe fn psp_main_inner() {
 
                 if !shared_buf_ptr.is_null() {
                     let sh_z = build_mission_path(m.code, "shared.hpak", &mut pbuf);
-                    let sh_slice = core::slice::from_raw_parts_mut(shared_buf_ptr, 2 * 1024 * 1024);
+                    let sh_slice = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
                     if let Some((n_sh, _)) = try_load_file(&[sh_z], sh_slice) {
                         shared_ptr = shared_buf_ptr as *const u8;
                         shared_len = n_sh;
@@ -1360,7 +1387,7 @@ unsafe fn psp_main_inner() {
                     }
                     audio::stop_script_music();
                     audio::stop_script_dialog();
-                    let _ = prop_renderer::load_map_props(world, adir, !automated_run);
+                    let _ = prop_renderer::load_map_props(world, adir, true);
                     let _ = script_loader::load_map_scripts(world, adir);
                 }
                 last_vcount = sys::sceDisplayGetVcount();
