@@ -220,6 +220,11 @@ def audit_csv(csv_path: str, scenario: str, is_custom_replay: bool = False) -> d
             "weapon_fire": (ammo_spent > 0 or max(proj) > 0) if scenario in ("full", "combat") else True,
             "weapon_swap": (len(distinct_weapons) >= 2) if scenario in ("full", "combat") else True,
         })
+    else:
+        checks.update({
+            "movement_travel": horiz_travel >= 1.2,
+            "aim_look": yaw_span >= 0.25 or pitch_span >= 0.10,
+        })
     return {
         "passed": all(checks.values()),
         "rows": len(rows),
@@ -281,13 +286,19 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
 
     is_custom = replay_path is not None
     if replay_path is None:
-        replay_path = os.path.join(REPLAYS_DIR, f"{map_name}_{scenario}.inp")
-        if regenerate or not os.path.isfile(replay_path):
-            ticks = build_input_script(scenario, duration_s)
-            write_inp(replay_path, ticks)
-            print(f"[harness] Generated & stored reusable replay -> {replay_path}")
+        user_rep = os.path.join(REPLAYS_DIR, f"user_{map_name}.inp")
+        if not regenerate and scenario == "full" and os.path.isfile(user_rep):
+            replay_path = user_rep
+            is_custom = True
+            print(f"[harness] Using recorded user replay -> {replay_path}")
         else:
-            print(f"[harness] Reusing stored replay -> {replay_path}")
+            replay_path = os.path.join(REPLAYS_DIR, f"{map_name}_{scenario}.inp")
+            if regenerate or not os.path.isfile(replay_path):
+                ticks = build_input_script(scenario, duration_s)
+                write_inp(replay_path, ticks)
+                print(f"[harness] Generated & stored reusable replay -> {replay_path}")
+            else:
+                print(f"[harness] Reusing stored replay -> {replay_path}")
     else:
         if not os.path.isfile(replay_path):
             alt = os.path.join(REPLAYS_DIR, replay_path if replay_path.endswith(".inp") else f"{replay_path}.inp")
@@ -377,13 +388,18 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         )
         splices = sorted(glob.glob(os.path.join(out_dir, "splice_*.png")))
         if splices:
-            cols = min(3, len(splices))
+            cols = 6 if len(splices) > 12 else min(3, len(splices))
             rows_g = math.ceil(len(splices) / cols)
+            vf_tile = (
+                f"scale=240:136,tile={cols}x{rows_g}:padding=2:color=black"
+                if len(splices) > 12
+                else f"tile={cols}x{rows_g}:padding=4:color=black"
+            )
             subprocess.run(
                 [
                     ffmpeg_bin, "-y", "-loglevel", "error",
                     "-i", os.path.join(out_dir, "splice_%02d.png"),
-                    "-filter_complex", f"tile={cols}x{rows_g}:padding=4:color=black",
+                    "-filter_complex", vf_tile,
                     contact_path,
                 ],
                 check=False,
