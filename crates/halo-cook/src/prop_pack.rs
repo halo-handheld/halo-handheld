@@ -12,7 +12,6 @@ use halo_tags::{
         extract_scenario_skies, extract_starting_profiles, PlacedObjectKind,
     },
     bitmap::DecodedBitmap,
-    model::ExtractedModel,
     HaloMap, ShaderSurfaceKind,
 };
 use pack_format::prop_pack::{
@@ -25,7 +24,8 @@ use pack_format::prop_pack::{
     PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
     PROP_FLAG_STARTS_OPEN, PROP_KIND_EQUIPMENT, PROP_KIND_MACHINE, PROP_KIND_SCENERY,
     PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_CRASH_POD, PROP_MODEL_DOUBLE_LEAF,
-    PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE, PROP_PACK_MAGIC,
+    PROP_MODEL_BILLBOARD_LAST, PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE,
+    PackPropLod, MAX_PROP_LODS, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
     WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
 };
@@ -373,7 +373,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             || key.contains("cryotube")
             || key.contains("chair");
         let target_lod = if is_cyborg { 4 } else if is_high_detail { 3 } else { 2 };
-        let mode: ExtractedModel = map.extract_model_with_lod(model_path, variant_number, target_lod)?;
+        let (mode, native_lods) = map.extract_model_all_lods(model_path, variant_number, target_lod)?;
         if mode.triangles.is_empty() {
             return None;
         }
@@ -423,8 +423,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         } else {
             None
         };
-        // Cook shader textures for this model
+        // Cook shader textures for this model (and keep cooked RGBA for tree/bush billboard baking)
+        let is_foliage_bb = !is_sky_model && crate::lod_simplify::is_foliage_billboard_model(&key);
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
+        let mut shader_bb_rgba: Vec<Option<(u32, u32, Vec<u8>)>> = Vec::with_capacity(mode.shaders.len());
         if is_sky_model {
             println!("  [SKY] {} (tris={}, shaders={}, center={:?}, scale={:?})", key, mode.triangles.len(), mode.shaders.len(), center, scale);
             for (si, sh) in mode.shaders.iter().enumerate() {
@@ -806,8 +808,14 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 } else {
                     format!("p{}x{}_{}_{}", tex_w, tex_h, blend, sh.path.to_ascii_lowercase())
                 };
+                if is_foliage_bb {
+                    shader_bb_rgba.push(Some((tex_w as u32, tex_h as u32, rgba.clone())));
+                }
                 add_tex(out, textures, tex_keys, &tkey, &rgba, tex_w, tex_h, fmt)
             } else {
+                if is_foliage_bb {
+                    shader_bb_rgba.push(None);
+                }
                 fallback_tex
             };
             shader_tex.push((tidx, blend));
@@ -1031,148 +1039,308 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             }
         }
 
-        // Group triangles by `(tex_index, blend, leaf_side)`
+        // Helper: cook one triangle list into `(part_off, part_count, tri_count)` inside `out`
         struct TmpTri {
             verts: [halo_tags::model::ModelVertex; 3],
             tex: u16,
             blend: u8,
             leaf: i8,
         }
-        let mut kept: Vec<TmpTri> = Vec::with_capacity(mode.triangles.len() / step + 1);
-        for (ti, tri) in mode.triangles.iter().enumerate() {
-            if step > 1 && (ti % step) != 0 {
-                continue;
-            }
-            let (tex, blend) = shader_tex.get(tri.shader_index).copied().unwrap_or((fallback_tex, PROP_BLEND_OPAQUE));
-            let leaf: i8 = if is_biped {
-                // Smooth 2-bone per-vertex skinning: unify all limbs per shader/texture for 0 seam tears & fewer draw calls!
-                100
-            } else if is_door {
-                if (door_flags & PROP_MODEL_LIFT_DOOR) != 0 {
-                    1 // entire blast door rises cleanly upward
-                } else {
-                    // Split into left (-1) & right (+1) leaves by triangle centroid along the door width axis
-                    let c = (tri.verts[0].pos[slide_axis_idx]
-                        + tri.verts[1].pos[slide_axis_idx]
-                        + tri.verts[2].pos[slide_axis_idx])
-                        / 3.0;
-                    if c < center[slide_axis_idx] { -1 } else { 1 }
+        let emit_tris_as_parts = |tris: &[halo_tags::model::ModelTriangle],
+                                  out_buf: &mut Vec<u8>|
+         -> Option<(u32, u16, u16)> {
+            let mut kept: Vec<TmpTri> = Vec::with_capacity(tris.len());
+            for (ti, tri) in tris.iter().enumerate() {
+                if step > 1 && (ti % step) != 0 {
+                    continue;
                 }
-            } else if key.contains("cryotube") {
-                if tri.verts[0].node0 == 1 || tri.verts[1].node0 == 1 || tri.verts[2].node0 == 1 { 1 } else { 0 }
-            } else {
-                0
-            };
-            kept.push(TmpTri { verts: tri.verts, tex, blend, leaf });
-        }
-
-        let mut groups: Vec<(u16, u8, i8)> = Vec::new();
-        for t in &kept {
-            let k = (t.tex, t.blend, t.leaf);
-            if !groups.contains(&k) {
-                groups.push(k);
-            }
-        }
-        groups.sort_by_key(|&(_, blend, leaf)| (blend, leaf));
-
-        let mut parts: Vec<PackPropPart> = Vec::with_capacity(groups.len());
-        for (tex, blend, leaf) in groups {
-            let mut verts: Vec<PackPropVert> = Vec::new();
-            let mut skins: Vec<PackPropSkin> = Vec::new();
-            for t in kept.iter().filter(|t| t.tex == tex && t.blend == blend && t.leaf == leaf) {
-                let e1 = [
-                    t.verts[1].pos[0] - t.verts[0].pos[0],
-                    t.verts[1].pos[1] - t.verts[0].pos[1],
-                    t.verts[1].pos[2] - t.verts[0].pos[2],
-                ];
-                let e2 = [
-                    t.verts[2].pos[0] - t.verts[0].pos[0],
-                    t.verts[2].pos[1] - t.verts[0].pos[1],
-                    t.verts[2].pos[2] - t.verts[0].pos[2],
-                ];
-                let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85;
-                let shade = if is_sky_model || blend == PROP_BLEND_ADDITIVE {
-                    255u32
+                let (tex, blend) = shader_tex
+                    .get(tri.shader_index)
+                    .copied()
+                    .unwrap_or((fallback_tex, PROP_BLEND_OPAQUE));
+                let leaf: i8 = if is_biped {
+                    100
+                } else if is_door {
+                    if (door_flags & PROP_MODEL_LIFT_DOOR) != 0 {
+                        1
+                    } else {
+                        let c = (tri.verts[0].pos[slide_axis_idx]
+                            + tri.verts[1].pos[slide_axis_idx]
+                            + tri.verts[2].pos[slide_axis_idx])
+                            / 3.0;
+                        if c < center[slide_axis_idx] { -1 } else { 1 }
+                    }
+                } else if key.contains("cryotube") {
+                    if tri.verts[0].node0 == 1 || tri.verts[1].node0 == 1 || tri.verts[2].node0 == 1 { 1 } else { 0 }
                 } else {
-                    (192.0 + ndotl.clamp(-0.5, 1.0) * 63.0).clamp(140.0, 255.0) as u32
+                    0
                 };
-                let sh5 = ((shade as u16) >> 3).min(31);
-                let sh6 = ((shade as u16) >> 2).min(63);
-                let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+                kept.push(TmpTri { verts: tri.verts, tex, blend, leaf });
+            }
+            let mut groups: Vec<(u16, u8, i8)> = Vec::new();
+            for t in &kept {
+                let k = (t.tex, t.blend, t.leaf);
+                if !groups.contains(&k) {
+                    groups.push(k);
+                }
+            }
+            groups.sort_by_key(|&(_, blend, leaf)| (blend, leaf));
 
-                let uv_shift_u = ((t.verts[0].uv[0] + t.verts[1].uv[0] + t.verts[2].uv[0]) / 3.0).floor();
-                let uv_shift_v = ((t.verts[0].uv[1] + t.verts[1].uv[1] + t.verts[2].uv[1]) / 3.0).floor();
-                for v in &t.verts {
-                    let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    let su = (v.uv[0] - uv_shift_u).clamp(-15.9, 15.9);
-                    let sv = (v.uv[1] - uv_shift_v).clamp(-15.9, 15.9);
-                    let qu = (su * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                    let qv = (sv * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                    verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
-                    if is_biped {
-                        let mut l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
-                        let mut l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
-                        // For talking human bipeds without a skeletal `frame jawbone` (Sgt. Johnson, Marines, Crewmen),
-                        // bind lower-front chin/mouth vertices of `bip01 head` (limb 2) to limb 11 (`jaw_pivot`)!
-                        if has_jaw != 0 && l0 == 2 && !node_limb.iter().any(|&g| g == 21) {
-                            let dx_j = v.pos[0] - jaw_pivot[0];
-                            let dz_j = v.pos[2] - jaw_pivot[2];
-                            if dx_j > 0.004 && dz_j < 0.014 && dz_j > -0.048 {
-                                l0 = 11;
-                                l1 = 2;
+            let mut parts: Vec<PackPropPart> = Vec::with_capacity(groups.len());
+            let mut total_tris: u32 = 0;
+            for (tex, blend, leaf) in groups {
+                let mut verts: Vec<PackPropVert> = Vec::new();
+                let mut skins: Vec<PackPropSkin> = Vec::new();
+                for t in kept.iter().filter(|t| t.tex == tex && t.blend == blend && t.leaf == leaf) {
+                    let e1 = [
+                        t.verts[1].pos[0] - t.verts[0].pos[0],
+                        t.verts[1].pos[1] - t.verts[0].pos[1],
+                        t.verts[1].pos[2] - t.verts[0].pos[2],
+                    ];
+                    let e2 = [
+                        t.verts[2].pos[0] - t.verts[0].pos[0],
+                        t.verts[2].pos[1] - t.verts[0].pos[1],
+                        t.verts[2].pos[2] - t.verts[0].pos[2],
+                    ];
+                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85;
+                    let shade = if is_sky_model || blend == PROP_BLEND_ADDITIVE {
+                        255u32
+                    } else {
+                        (192.0 + ndotl.clamp(-0.5, 1.0) * 63.0).clamp(140.0, 255.0) as u32
+                    };
+                    let sh5 = ((shade as u16) >> 3).min(31);
+                    let sh6 = ((shade as u16) >> 2).min(63);
+                    let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+
+                    let uv_shift_u = ((t.verts[0].uv[0] + t.verts[1].uv[0] + t.verts[2].uv[0]) / 3.0).floor();
+                    let uv_shift_v = ((t.verts[0].uv[1] + t.verts[1].uv[1] + t.verts[2].uv[1]) / 3.0).floor();
+                    for v in &t.verts {
+                        let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        let su = (v.uv[0] - uv_shift_u).clamp(-15.9, 15.9);
+                        let sv = (v.uv[1] - uv_shift_v).clamp(-15.9, 15.9);
+                        let qu = (su * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                        let qv = (sv * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                        verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
+                        if is_biped {
+                            let mut l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                            let mut l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                            if has_jaw != 0 && l0 == 2 && !node_limb.iter().any(|&g| g == 21) {
+                                let dx_j = v.pos[0] - jaw_pivot[0];
+                                let dz_j = v.pos[2] - jaw_pivot[2];
+                                if dx_j > 0.004 && dz_j < 0.014 && dz_j > -0.048 {
+                                    l0 = 11;
+                                    l1 = 2;
+                                }
+                            }
+                            let w0 = (v.weight0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                            skins.push(PackPropSkin {
+                                limbs: (l0 & 0x0F) | ((l1 & 0x0F) << 4),
+                                weight0: w0,
+                            });
+                        }
+                    }
+                }
+                if verts.len() < 3 {
+                    continue;
+                }
+                total_tris += (verts.len() / 3) as u32;
+                align16(out_buf);
+                let voff = out_buf.len() as u32;
+                for pv in &verts {
+                    write_raw(out_buf, pv);
+                }
+                let skin_off = if !skins.is_empty() {
+                    while (out_buf.len() & 3) != 0 {
+                        out_buf.push(0);
+                    }
+                    let so = out_buf.len() as u32;
+                    for sk in &skins {
+                        write_raw(out_buf, sk);
+                    }
+                    so
+                } else {
+                    0u32
+                };
+                parts.push(PackPropPart {
+                    tex_index: tex,
+                    blend,
+                    leaf_side: leaf,
+                    vert_off: voff,
+                    vert_count: verts.len() as u32,
+                    skin_off,
+                });
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            align16(out_buf);
+            let poff = out_buf.len() as u32;
+            for pt in &parts {
+                write_raw(out_buf, pt);
+            }
+            Some((poff, parts.len() as u16, total_tris.min(u16::MAX as u32) as u16))
+        };
+
+        // Build ordered LOD list (0 = highest detail -> lod_count-1 = simplest):
+        // 1. All distinct native Halo CE LODs with their on-screen pixel thresholds (scaled 480p -> 272p PSP)
+        // 2. If only 1 native level exists, generate a ~25% simplified watertight copy
+        // 3. For trees & bushes, append a 2-triangle camera-facing billboard sprite as the final level!
+        const PX_480_TO_272: f32 = 272.0 / 480.0;
+        let mut lods = [PackPropLod::default(); MAX_PROP_LODS];
+        let mut lod_count = 0usize;
+
+        if is_sky_model {
+            let (poff, pcnt, tcnt) = emit_tris_as_parts(&mode.triangles, out)?;
+            lods[0] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: 0.0 };
+            lod_count = 1;
+        } else {
+            // Reserve 1 slot for tree billboard if applicable
+            let max_mesh_lods = if is_foliage_bb { MAX_PROP_LODS - 1 } else { MAX_PROP_LODS };
+            let mut chosen_native: Vec<(f32, Vec<halo_tags::model::ModelTriangle>)> = Vec::new();
+            if native_lods.len() <= max_mesh_lods {
+                for &(_li, cut480, ref tris) in &native_lods {
+                    chosen_native.push((cut480 * PX_480_TO_272, tris.clone()));
+                }
+            } else {
+                // Keep highest, lowest, and evenly spaced intermediate native levels
+                for slot in 0..max_mesh_lods {
+                    let src_i = (slot * (native_lods.len() - 1)) / (max_mesh_lods - 1).max(1);
+                    let (_li, cut480, ref tris) = native_lods[src_i];
+                    chosen_native.push((cut480 * PX_480_TO_272, tris.clone()));
+                }
+            }
+
+            // Emit native LODs
+            for (ci, (raw_px, tris)) in chosen_native.iter().enumerate() {
+                if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(tris, out) {
+                    let fallback_px = match ci {
+                        0 => 48.0,
+                        1 => 26.0,
+                        2 => 14.0,
+                        _ => 0.0,
+                    };
+                    let mpx = if *raw_px >= 6.0 { *raw_px } else { fallback_px };
+                    lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: mpx };
+                    lod_count += 1;
+                }
+            }
+            if lod_count == 0 {
+                return None;
+            }
+
+            // If a model has only one native level (or its simplest native level still exceeds 400 tris),
+            // generate a ~25% simplified watertight copy for distant persistence!
+            let need_extra_simp = (lod_count == 1 && mode.triangles.len() >= 24)
+                || (lod_count >= 2 && lods[lod_count - 1].tri_count > 400);
+            if need_extra_simp && lod_count < max_mesh_lods {
+                let src_tris = if lod_count == 1 {
+                    &mode.triangles
+                } else {
+                    &chosen_native.last().unwrap().1
+                };
+                let simp_tris = crate::lod_simplify::simplify_model_triangles(src_tris, 0.25);
+                if simp_tris.len() + 4 < src_tris.len() {
+                    if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(&simp_tris, out) {
+                        if lod_count == 1 {
+                            lods[0].min_px = if is_foliage_bb { 44.0 } else { 32.0 };
+                        } else {
+                            lods[lod_count - 1].min_px = 26.0;
+                        }
+                        lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: 0.0 };
+                        lod_count += 1;
+                    }
+                    // For huge distant structures whose ~25% LOD still exceeds 350 tris (e.g. b30 3k-4k tri landmarks),
+                    // emit a coarse ~10% far-silhouette mesh so aerial views stay well within PSP GE budgets.
+                    if !is_foliage_bb && lod_count < max_mesh_lods && lods[lod_count - 1].tri_count > 350 {
+                        let far_tris = crate::lod_simplify::simplify_model_triangles(&simp_tris, 0.35);
+                        if far_tris.len() + 8 < simp_tris.len() {
+                            if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(&far_tris, out) {
+                                lods[lod_count - 1].min_px = 18.0;
+                                lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: 0.0 };
+                                lod_count += 1;
                             }
                         }
-                        let w0 = (v.weight0 * 255.0).round().clamp(0.0, 255.0) as u8;
-                        skins.push(PackPropSkin {
-                            limbs: (l0 & 0x0F) | ((l1 & 0x0F) << 4),
-                            weight0: w0,
-                        });
                     }
                 }
             }
-            if verts.len() < 3 {
-                continue;
-            }
-            align16(out);
-            let voff = out.len() as u32;
-            for pv in &verts {
-                write_raw(out, pv);
-            }
-            let skin_off = if !skins.is_empty() {
-                while (out.len() & 3) != 0 {
-                    out.push(0);
+
+            // Ensure strictly decreasing pixel thresholds across mesh levels
+            for i in 0..lod_count.saturating_sub(1) {
+                if lods[i].min_px < 12.0 {
+                    lods[i].min_px = 32.0 / ((i + 1) as f32);
                 }
-                let so = out.len() as u32;
-                for sk in &skins {
-                    write_raw(out, sk);
+                if i > 0 && lods[i].min_px >= lods[i - 1].min_px * 0.85 {
+                    lods[i].min_px = (lods[i - 1].min_px * 0.58).max(10.0);
                 }
-                so
-            } else {
-                0u32
-            };
-            parts.push(PackPropPart {
-                tex_index: tex,
-                blend,
-                leaf_side: leaf,
-                vert_off: voff,
-                vert_count: verts.len() as u32,
-                skin_off,
-            });
+            }
+
+            // For trees and bushes, bake a 64x64 RGBA4444 camera-facing billboard sprite as the last LOD!
+            if is_foliage_bb && lod_count < MAX_PROP_LODS {
+                let bb_rgba = crate::lod_simplify::bake_tree_billboard(&mode, &shader_bb_rgba, bmin, bmax, 64);
+                let bb_opaque = bb_rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+                if bb_opaque >= 24 {
+                    let bb_key = format!("bb64_{}", cache_key);
+                    let bb_tex = add_tex(out, textures, tex_keys, &bb_key, &bb_rgba, 64, 64, PROP_TEX_RGBA4444);
+                    // 2-triangle upright quad spanning [-1..+1] X and [-1..+1] Z at Y=0
+                    let qv = |x: i16, z: i16, u: i16, v: i16| PackPropVert {
+                        u,
+                        v,
+                        color: 0xFFFF,
+                        x,
+                        y: 0,
+                        z,
+                    };
+                    let bb_verts = [
+                        qv(-32767, -32767, 0, 2048),
+                        qv(32767, -32767, 2048, 2048),
+                        qv(32767, 32767, 2048, 0),
+                        qv(-32767, -32767, 0, 2048),
+                        qv(32767, 32767, 2048, 0),
+                        qv(-32767, 32767, 0, 0),
+                    ];
+                    align16(out);
+                    let voff = out.len() as u32;
+                    for pv in &bb_verts {
+                        write_raw(out, pv);
+                    }
+                    align16(out);
+                    let poff = out.len() as u32;
+                    let bb_part = PackPropPart {
+                        tex_index: bb_tex,
+                        blend: PROP_BLEND_ALPHA_TEST,
+                        leaf_side: 0,
+                        vert_off: voff,
+                        vert_count: 6,
+                        skin_off: 0,
+                    };
+                    write_raw(out, &bb_part);
+                    // Set threshold on previous level before dropping to billboard
+                    let prev_min = if lod_count >= 2 {
+                        (lods[lod_count - 2].min_px * 0.55).clamp(16.0, 26.0)
+                    } else {
+                        22.0
+                    };
+                    lods[lod_count - 1].min_px = prev_min;
+                    lods[lod_count] = PackPropLod {
+                        part_off: poff,
+                        part_count: 1,
+                        tri_count: 2,
+                        min_px: 0.0,
+                    };
+                    lod_count += 1;
+                    door_flags |= PROP_MODEL_BILLBOARD_LAST;
+                }
+            }
+            // Simplest LOD always has min_px = 0.0
+            lods[lod_count - 1].min_px = 0.0;
         }
-        if parts.is_empty() {
-            return None;
-        }
-        align16(out);
-        let part_off = out.len() as u32;
-        for pt in &parts {
-            write_raw(out, pt);
-        }
+
         let midx = models.len() as u16;
         models.push(PackPropModel {
             center,
@@ -1180,8 +1348,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             radius,
             door_slide_axis,
             door_slide_dist,
-            part_off,
-            part_count: parts.len() as u16,
+            part_off: lods[0].part_off,
+            part_count: lods[0].part_count,
             flags: door_flags,
             limb_pivots,
             hand_marker,
@@ -1197,7 +1365,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             jaw_open_quat,
             jaw_open_dpos,
             has_jaw,
-            _pad_jaw: 0,
+            lod_count: lod_count as u8,
+            _pad_lod: 0,
+            lods,
         });
         model_keys.push(cache_key);
         Some(midx)

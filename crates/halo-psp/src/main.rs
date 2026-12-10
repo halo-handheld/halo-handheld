@@ -10,6 +10,7 @@
 mod hud;
 mod near_clip;
 mod fp_renderer;
+mod persist;
 mod prop_renderer;
 mod script_loader;
 mod hud_assets;
@@ -318,6 +319,63 @@ fn find_camera_clusters(clusters: &[PackCluster], cam: [f32; 3]) -> ([u32; 8], u
     (out, cnt)
 }
 
+fn cluster_pvs_is_catchall(vis_table: &[u8], cl_cnt: u32, ci: u32) -> bool {
+    if cl_cnt < 32 || vis_table.is_empty() {
+        return false;
+    }
+    let mut vis_n = 0u32;
+    for j in 0..cl_cnt {
+        if cluster_visible(vis_table, cl_cnt, ci, j) {
+            vis_n += 1;
+        }
+    }
+    vis_n * 100 >= cl_cnt * 95
+}
+
+fn find_camera_clusters_pvs(
+    clusters: &[PackCluster],
+    vis_table: &[u8],
+    cl_cnt: u32,
+    cam: [f32; 3],
+) -> ([u32; 8], usize) {
+    let mut out = [0u32; 8];
+    let mut cnt = 0usize;
+    let mut best_near: Option<(u32, f32)> = None;
+    let pad = 0.65f32;
+    for (i, c) in clusters.iter().enumerate() {
+        if cluster_pvs_is_catchall(vis_table, cl_cnt, i as u32) {
+            continue;
+        }
+        if cam[0] >= c.aabb_min[0] - pad
+            && cam[0] <= c.aabb_max[0] + pad
+            && cam[1] >= c.aabb_min[1] - pad
+            && cam[1] <= c.aabb_max[1] + pad
+            && cam[2] >= c.aabb_min[2] - pad
+            && cam[2] <= c.aabb_max[2] + pad
+        {
+            if cnt < out.len() {
+                out[cnt] = i as u32;
+                cnt += 1;
+            }
+        }
+        // Clamped AABB distance (handles huge 600-wu ocean planes accurately when camera flies above water!)
+        let nx = cam[0].clamp(c.aabb_min[0], c.aabb_max[0]) - cam[0];
+        let ny = cam[1].clamp(c.aabb_min[1], c.aabb_max[1]) - cam[1];
+        let nz = cam[2].clamp(c.aabb_min[2], c.aabb_max[2]) - cam[2];
+        let d2 = nx * nx + ny * ny + nz * nz;
+        if best_near.map_or(true, |(_, bd)| d2 < bd) {
+            best_near = Some((i as u32, d2));
+        }
+    }
+    if cnt == 0 {
+        if let Some((ni, _)) = best_near {
+            out[0] = ni;
+            cnt = 1;
+        }
+    }
+    (out, cnt)
+}
+
 unsafe fn apply_surface_preset(preset: SurfacePreset, fog_abgr: u32) {
     match preset {
         SurfacePreset::Opaque => {
@@ -440,7 +498,7 @@ fn discover_installed_missions() -> u16 {
 }
 
 const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
-const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed\n";
+const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun\n";
 static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
 static mut DEBUG_LOG_LEN: usize = 0;
 static mut DEBUG_LOG_INIT: bool = false;
@@ -1060,6 +1118,7 @@ unsafe fn psp_main_inner() {
         &mut tex_pixel_ptrs,
     );
     // Tier 3: Hand unused tail of `bsp_vram_slab` (`256..512 KB` free eDRAM) to `PropVramCache`!
+    persist::reset();
     prop_renderer::set_vram_cache_region(
         bsp_vram_ptr.add(bsp_vram_used_bytes),
         bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
@@ -1295,7 +1354,8 @@ unsafe fn psp_main_inner() {
                 world.despawn_distant_ai(12.0);
                 let new_bytes = streamer.active_bytes();
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
-                prop_renderer::set_vram_cache_region(
+                persist::reset();
+    prop_renderer::set_vram_cache_region(
                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
                 );
@@ -1561,7 +1621,8 @@ unsafe fn psp_main_inner() {
                     }
                 }
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
-                prop_renderer::set_vram_cache_region(
+                persist::reset();
+    prop_renderer::set_vram_cache_region(
                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
                 );
@@ -1727,26 +1788,39 @@ unsafe fn psp_main_inner() {
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
-        // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog — rely purely on Bungie portal/cluster PVS!
-        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || hs_cam_active;
+        // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog; Silent Cartographer (b30)
+        // keeps authentic Halo CE ocean coastal mist active during both the aerial opening cutscene and island gameplay
+        // so distant backside island terrain & props dissolve smoothly into mist instead of overwhelming the PSP GE!
+        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || (hs_cam_active && active_mission_id != 3);
         let (mut near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
+        } else if hs_cam_active && is_outdoor && active_mission_id == 3 {
+            if !world.hs_vm.player_in_cryotube {
+                // External aerial ocean flyover (t=0..10.5s before white-flash cut into Echo 419):
+                // matches retail Halo CE blue-lavender hazy island opening while masking the far side of the island!
+                (0.04f32, 95.0f32, 215.0f32, 228.0f32)
+            } else {
+                // Inside Echo 419 approaching beach (t=10.5..34s): exact same fog_end as beach gameplay -> zero transition pop!
+                (0.04f32, 48.0f32, 138.0f32, 148.0f32)
+            }
         } else if hs_cam_active && is_outdoor {
             (0.04f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
             // Retail Halo CE interior close-up near plane (`0.015 wu`) so Cortana & over-the-shoulder shots never clip!
             (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
-            let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
-                72.0f32
-            } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                142.0f32
-            } else if active_mission_id == 3 {
-                185.0f32
+            if active_mission_id == 3 {
+                (0.48f32, 48.0f32 * zoom_mul, 138.0f32 * zoom_mul, 148.0f32 * zoom_mul)
             } else {
-                165.0f32
-            };
-            (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+                let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                    72.0f32
+                } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                    142.0f32
+                } else {
+                    165.0f32
+                };
+                (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+            }
         } else {
             (0.32f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
@@ -2048,15 +2122,38 @@ unsafe fn psp_main_inner() {
             }
 
             let bytes = active_pack;
+            let mut b30_vis_mask = [0u64; 4];
+            let mut b30_vis_mask_valid = false;
             if let Some(hdr) = parse_header(bytes) {
                 let textures = pack_textures(bytes, hdr).unwrap_or(&[]);
                 if let Some(clusters) = pack_clusters(bytes, hdr) {
-                    let (cam_cls, cam_cl_cnt) = find_camera_clusters(clusters, cam_pos);
                     let vis_table = if hdr.visibility_offset != 0 {
                         bytes.get(hdr.visibility_offset as usize..).unwrap_or(&[])
                     } else {
                         &[]
                     };
+                    let use_b30_pvs = active_mission_id == 3 && is_outdoor && !vis_table.is_empty();
+                    let (cam_cls, cam_cl_cnt) = if use_b30_pvs {
+                        find_camera_clusters_pvs(clusters, vis_table, hdr.cluster_count, cam_pos)
+                    } else {
+                        find_camera_clusters(clusters, cam_pos)
+                    };
+                    if use_b30_pvs && cam_cl_cnt > 0 {
+                        let cl_n = (hdr.cluster_count as usize).min(256);
+                        for j in 0..cl_n {
+                            let mut vis = false;
+                            for k in 0..cam_cl_cnt {
+                                if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], j as u32) {
+                                    vis = true;
+                                    break;
+                                }
+                            }
+                            if vis {
+                                b30_vis_mask[j >> 6] |= 1u64 << (j & 63);
+                            }
+                        }
+                        b30_vis_mask_valid = true;
+                    }
 
                     let mut vis_pairs = [(0usize, 0.0f32); 256];
                     let mut vis_count = 0usize;
@@ -2067,12 +2164,25 @@ unsafe fn psp_main_inner() {
                         if !frustum.intersects_aabb(cl.aabb_min, cl.aabb_max) {
                             continue;
                         }
+                        // Cull completely buried subterranean shaft rooms (e.g. b30 Z=-181..-22) when camera is outdoors above sea level
+                        if is_outdoor && cam_pos[2] > -2.0 && cl.aabb_max[2] < -4.0 {
+                            continue;
+                        }
                         let nx = cam_pos[0].clamp(cl.aabb_min[0], cl.aabb_max[0]) - cam_pos[0];
                         let ny = cam_pos[1].clamp(cl.aabb_min[1], cl.aabb_max[1]) - cam_pos[1];
                         let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
                         let dist_sq = nx * nx + ny * ny + nz * nz;
-                        // Indoor portal PVS only (open outdoor canyons use frustum culling alone so jumping/turning never pops cliffs or bases!)
-                        if !is_outdoor && !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
+                        let far_lim = far_plane + 4.0;
+                        if dist_sq > far_lim * far_lim {
+                            continue;
+                        }
+                        // Portal PVS for indoor levels AND Silent Cartographer (culls 38+ buried interior Forerunner rooms on b30!)
+                        if use_b30_pvs && b30_vis_mask_valid && dist_sq > 4.0 * 4.0 {
+                            let in_mask = ci < 256 && ((b30_vis_mask[ci >> 6] >> (ci & 63)) & 1) != 0;
+                            if !in_mask && !cluster_pvs_is_catchall(vis_table, hdr.cluster_count, ci as u32) {
+                                continue;
+                            }
+                        } else if !is_outdoor && !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
                             let mut any_vis = false;
                             for k in 0..cam_cl_cnt {
                                 if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
@@ -2103,13 +2213,10 @@ unsafe fn psp_main_inner() {
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
+                    // Change 5: Draw EVERY visible map chunk (never skip a chunk or leave a gap!).
                     for i in 0..vis_count {
                         let ci = vis_pairs[i].0;
                         let cl_tris = clusters[ci].vertex_count / 3;
-                        // Always draw the player's current/nearest cluster even if large; cap distant background rooms!
-                        if keep_vis > 0 && acc_bsp_tris + cl_tris > bsp_tri_budget {
-                            continue;
-                        }
                         acc_bsp_tris += cl_tris;
                         vis_clusters[keep_vis] = ci;
                         keep_vis += 1;
@@ -2130,7 +2237,7 @@ unsafe fn psp_main_inner() {
                         cluster_idx: u16,
                         batch_idx: u16,
                     }
-                    let mut cmds = [DrawCmd { sort_key: 0, cluster_idx: 0, batch_idx: 0 }; 1024];
+                    let mut cmds = [DrawCmd { sort_key: 0, cluster_idx: 0, batch_idx: 0 }; 2048];
                     let mut cmd_count = 0usize;
 
                     for &ci in &vis_clusters[..vis_count] {
@@ -2278,8 +2385,11 @@ unsafe fn psp_main_inner() {
                     sys::sceGuTexOffset(0.0, 0.0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let sw_out = 95.0f32;
-                        let sw_in = 82.0f32;
+                        let (sw_out, sw_in) = if active_mission_id == 3 {
+                            (70.0f32, 58.0f32)
+                        } else {
+                            (95.0f32, 82.0f32)
+                        };
                         let mut near_tile_tris = 0u32;
                         apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
 
@@ -2318,8 +2428,11 @@ unsafe fn psp_main_inner() {
                                 tile_is_far[ti] = true;
                             }
 
-                            let force_far = near_tile_tris > if hs_cam_active { 4_200 } else { 7_200 };
-                            let flat_enough_for_far = (tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0;
+                            let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
+                            let force_far = near_tile_tris > if hs_cam_active { 4_200 } else { 7_200 }
+                                || (over_map_cap && depth >= 28.0);
+                            let flat_enough_for_far = (tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0
+                                || (over_map_cap && depth >= 52.0);
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -2482,14 +2595,18 @@ unsafe fn psp_main_inner() {
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
             // Retail Halo CE b30: while seated inside Echo 419 (`player_in_cryotube && !hs_cam_active`),
             // render armored Marines riding across from Chief in the troop bay + his FP Assault Rifle!
+            persist::begin_frame(cam_pos, streamer.active_bsp as u8);
             let show_pelican_fp = active_mission_id == 3 && world.hs_vm.player_in_cryotube && !hs_cam_active;
             if show_pelican_fp || !(hs_cam_active || world.hs_vm.cinematic_active) {
+                let focal_px = 272.0f32 / (2.0f32 * half_tan_y.max(0.05));
                 let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
                     world,
                     &frustum.planes,
                     cam_pos,
                     fwd,
                     near_plane,
+                    fog_end,
+                    focal_px,
                     right,
                     cam_up,
                     sky_abgr,
@@ -2503,16 +2620,27 @@ unsafe fn psp_main_inner() {
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Cutscene Characters, Doors, Cryo Tubes, Trees, Pickups) ---
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
-                let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let frame_ceiling = if in_cin { 22_000u32 } else if active_mission_id == 3 && is_outdoor { 22_000u32 } else if is_outdoor { 25_800u32 } else { 22_500u32 };
-                let cap = if in_cin { 12_000u32 } else { 12_500u32 };
-                let prop_floor = if in_cin { 4_800u32 } else if active_mission_id == 3 && is_outdoor { 3_400u32 } else if is_outdoor { 6_500u32 } else { 4_800u32 };
-                let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).max(prop_floor).min(cap);
+                let focal_px = 272.0f32 / (2.0f32 * half_tan_y.max(0.05));
+                // Fixed world-object triangle cap (independent of map chunk count -> zero map-driven popping!).
+                let prop_budget: u32 = if active_mission_id == 3 && in_cin {
+                    6_500u32
+                } else if in_cin {
+                    10_000u32
+                } else if is_outdoor {
+                    7_500u32
+                } else {
+                    6_500u32
+                };
+                let vis_mask_opt = if b30_vis_mask_valid { Some(&b30_vis_mask) } else { None };
                 let p_tris = prop_renderer::draw_world_props(
                     world,
+                    active_pack,
+                    vis_mask_opt,
                     script_loader::loaded_script_bytes(),
                     &frustum.planes,
                     cam_pos,
+                    fog_end,
+                    focal_px,
                     active_mission_id != 0,
                     sky_abgr,
                     active_dyn_lights,
@@ -2636,6 +2764,7 @@ unsafe fn psp_main_inner() {
             }
         }
         let ai_avg_speed = if ai_alive_cnt > 0 { ai_speed_sum / (ai_alive_cnt as f32) } else { 0.0 };
+        let pstats = persist::end_frame();
         if debug_metrics_on {
             use core::fmt::Write;
             let w_short = match sim_w.kind {
@@ -2672,10 +2801,10 @@ unsafe fn psp_main_inner() {
                 font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
-            let mut csv_line = halo_prof::StackBuf::<256>::new();
+            let mut csv_line = halo_prof::StackBuf::<320>::new();
             let _ = writeln!(
                 csv_line,
-                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3}",
+                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{}",
                 frame_idx,
                 world.tick_count,
                 active_mission_id,
@@ -2703,7 +2832,11 @@ unsafe fn psp_main_inner() {
                 arena_hw_kb,
                 hud_mismatches,
                 ai_combat_cnt,
-                ai_avg_speed
+                ai_avg_speed,
+                pstats.obj_pops,
+                pstats.obj_skipped,
+                pstats.lod_flickers,
+                pstats.prop_tri_overrun
             );
             debug_log_push(csv_line.as_str());
             if (frame_idx % 30) == 29 {

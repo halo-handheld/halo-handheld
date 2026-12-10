@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::ptr;
 use halo_sim::{sim_sin_cos, Biped, ProjectileKind, WeaponKind, World};
 use pack_format::{
-    anim_clip_poses, model_anims, model_nodes, model_part_skinned_vertices, model_part_vertices,
+    anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_skinned_vertices, model_part_vertices,
     model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
     PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
 };
@@ -488,10 +488,56 @@ impl SharedAssets {
         tris
     }
 
+    /// Draw simplified distant rigid LOD (`lod1`) with exact Red/Blue MP team CLUT preservation.
+    pub unsafe fn draw_model_lod1(
+        &self,
+        model: &PackModel,
+        team_clut: u8,
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(hdr) = parse_shared_header(bytes) else { return 0 };
+        let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
+        let Some(parts) = model_lod1_parts(bytes, model) else { return 0 };
+
+        let trans = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
+        let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
+        sys::sceGumTranslate(&trans);
+        sys::sceGumScale(&scl);
+
+        let mut tris = 0u32;
+        for part in parts {
+            if part.preset >= SurfacePreset::Additive as u8 {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+            }
+            self.bind_texture(bytes, textures, part.texture_index, team_clut, bound_tex, tex_changes);
+            if let Some(verts) = model_part_vertices(bytes, part) {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            }
+        }
+        sys::sceGuDisable(GuState::Blend);
+        tris
+    }
+
     /// Draw a hardware 8-bone skinned character model evaluated from its real cooked Halo CE `antr` clip!
     pub unsafe fn draw_skinned_model(
         &self,
         model: &PackModel,
+        use_lod1: bool,
         clip_kind: u8,
         anim_time: f32,
         team_clut: u8,
@@ -503,7 +549,11 @@ impl SharedAssets {
         let Some(bytes) = self.bytes() else { return 0 };
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
-        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        let Some(parts) = (if use_lod1 {
+            model_lod1_parts(bytes, model).or_else(|| model_parts(bytes, model))
+        } else {
+            model_parts(bytes, model)
+        }) else { return 0 };
         let nodes = model_nodes(bytes, model).unwrap_or(&[]);
         let anims = model_anims(bytes, model).unwrap_or(&[]);
         let ncnt = nodes.len().min(MAX_SKEL_NODES);
@@ -677,6 +727,8 @@ impl SharedAssets {
         cam_pos: [f32; 3],
         cam_fwd: [f32; 3],
         near_plane: f32,
+        fog_end: f32,
+        focal_px: f32,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         fog_abgr: u32,
@@ -709,7 +761,7 @@ impl SharedAssets {
         let spirit_m = self.find_model(ModelId::CovenantDropship);
 
         // 0. Phase 6: Draw active vehicles (Warthog, Banshee, Pelican, Covenant Dropship) + blob shadows!
-        for v in &world.vehicles {
+        for (vi, v) in world.vehicles.iter().enumerate() {
             if !v.active {
                 continue;
             }
@@ -729,6 +781,17 @@ impl SharedAssets {
             if !vis {
                 continue;
             }
+            let vdx = v.pos[0] - cam_pos[0];
+            let vdy = v.pos[1] - cam_pos[1];
+            let vdz = v.pos[2] - cam_pos[2];
+            let vd2 = vdx * vdx + vdy * vdy + vdz * vdz;
+            let vfog = fog_end + r_cull;
+            if vd2 > vfog * vfog {
+                continue;
+            }
+            if vi < 32 {
+                crate::persist::mark_visible(crate::persist::OBJ_BASE_VEHICLE + vi);
+            }
             let vmodel = match v.model_id() {
                 6 => hog_m,
                 7 => banshee_m,
@@ -736,6 +799,21 @@ impl SharedAssets {
                 _ => spirit_m,
             };
             if let Some(m) = vmodel {
+                let vdist = psp_math::sqrtf_approx(vd2).max(0.25);
+                let v_px = (2.0 * r_cull * focal_px) / vdist;
+                let vlod = if vi < 32 {
+                    crate::persist::select_shared_lod(
+                        crate::persist::OBJ_BASE_VEHICLE + vi,
+                        v_px,
+                        m.lod1_min_px,
+                        m.lod1_part_count > 0,
+                    )
+                } else {
+                    0
+                };
+                if vi < 32 {
+                    crate::persist::mark_drawn(crate::persist::OBJ_BASE_VEHICLE + vi, vlod);
+                }
                 if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                     tris += self.draw_model_clipped(
                         m, v.pos, v.yaw, v.pitch, frustum_planes, &mut bound_tex, tex_changes,
@@ -747,7 +825,11 @@ impl SharedAssets {
                     sys::sceGumTranslate(&pos);
                     sys::sceGumRotateZ(v.yaw);
                     sys::sceGumRotateY(-v.pitch);
-                    tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                    if vlod > 0 && m.lod1_part_count > 0 {
+                        tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
+                    } else {
+                        tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                    }
                 }
 
                 // Scaled round blob shadow underneath vehicle (Phase 6 model rule)
@@ -779,7 +861,7 @@ impl SharedAssets {
         if world.death_cam_ticks > 0 {
             if let Some(cm) = cyborg_m.or(marine_m) {
                 let p = world.player();
-                let t_die = (world.death_cam_ticks as f32 / 30.0).min(0.95);
+                let t_die = world.death_cam_ticks as f32 / 30.0;
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
                 let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
@@ -788,6 +870,7 @@ impl SharedAssets {
                 let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
                 tris += self.draw_skinned_model(
                     cm,
+                    false,
                     pack_format::ANIM_CLIP_DIE,
                     t_die,
                     if is_mp { 1 } else { 0 },
@@ -800,26 +883,32 @@ impl SharedAssets {
         }
 
         // 1. Enemies (culled by distance + frustum, Step 3.8)
-        let ppos_e = world.player().pos;
         let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
-        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 {
-            45.0 * 45.0
-        } else if is_mp {
-            180.0 * 180.0
-        } else {
-            95.0 * 95.0
+        let bfog = fog_end + 1.0;
+        let max_bip_d2: f32 = bfog * bfog;
+        let resolve_bip_model = |model_id: u8| -> Option<&PackModel> {
+            match model_id {
+                4 => grunt_m.or(elite_m),
+                5 => marine_m.or(marine_unarm_m).or(elite_m),
+                10 => crewman_m.or(marine_unarm_m).or(marine_m),
+                11 => jackal_m.or(grunt_m).or(elite_m),
+                12 => captain_m.or(crewman_m).or(marine_m),
+                13 => marine_unarm_m.or(marine_m),
+                14 => cyborg_m.or(marine_m).or(elite_m),
+                15 => hunter_m.or(elite_m),
+                _ => elite_m.or(grunt_m),
+            }
         };
-        // Collect visible bipeds and sort nearest-first so huge 32-actor battles (e.g. b30 Silent Cartographer beach)
-        // stay cleanly within PSP-3000 triangle & CPU budgets while prioritizing every nearby fighter!
-        let mut vis_bips = [(0usize, 0.0f32); halo_sim::MAX_BIPEDS];
+        let mut vis_bips = [(0usize, 0.0f32, 0u8); halo_sim::MAX_BIPEDS];
         let mut vis_bip_cnt = 0usize;
+        let mut char_planned_tris = 0u32;
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
                 continue;
             }
-            let edx = b.pos[0] - ppos_e[0];
-            let edy = b.pos[1] - ppos_e[1];
-            let edz = b.pos[2] - ppos_e[2];
+            let edx = b.pos[0] - cam_pos[0];
+            let edy = b.pos[1] - cam_pos[1];
+            let edz = b.pos[2] - cam_pos[2];
             let d2 = edx * edx + edy * edy + edz * edz;
             if d2 > max_bip_d2 {
                 continue;
@@ -836,12 +925,32 @@ impl SharedAssets {
                     break;
                 }
             }
-            if visible && vis_bip_cnt < vis_bips.len() {
-                vis_bips[vis_bip_cnt] = (i, d2);
+            if !visible {
+                continue;
+            }
+            if i < 32 {
+                crate::persist::mark_visible(crate::persist::OBJ_BASE_BIPED + i);
+            }
+            let Some(m) = resolve_bip_model(b.model_id) else { continue };
+            let bdist = psp_math::sqrtf_approx(d2).max(0.25);
+            let b_px = (2.0 * 0.95 * focal_px) / bdist;
+            let lod = if i < 32 && b.health > 0.0 {
+                crate::persist::select_shared_lod(
+                    crate::persist::OBJ_BASE_BIPED + i,
+                    b_px,
+                    m.lod1_min_px,
+                    m.lod1_part_count > 0,
+                )
+            } else {
+                0
+            };
+            let t_est = if lod > 0 && m.lod1_part_count > 0 { m.lod1_triangles } else { m.total_triangles };
+            char_planned_tris += t_est;
+            if vis_bip_cnt < vis_bips.len() {
+                vis_bips[vis_bip_cnt] = (i, d2, lod);
                 vis_bip_cnt += 1;
             }
         }
-        // In-place insertion sort nearest-first (N <= 32)
         for a in 1..vis_bip_cnt {
             let key = vis_bips[a];
             let mut j = a;
@@ -852,73 +961,79 @@ impl SharedAssets {
             vis_bips[j] = key;
         }
         let max_char_tris: u32 = if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
-        let char_tris_start = tris;
-        for &(i, d2) in &vis_bips[..vis_bip_cnt] {
-            if tris.saturating_sub(char_tris_start) >= max_char_tris {
-                break;
+        while char_planned_tris > max_char_tris {
+            let mut far_idx: Option<usize> = None;
+            for k in (0..vis_bip_cnt).rev() {
+                let (bi, _, lod) = vis_bips[k];
+                if lod == 0 && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
+                    if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
+                        if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
+                            far_idx = Some(k);
+                            break;
+                        }
+                    }
+                }
             }
+            let Some(fk) = far_idx else { break };
+            let bi = vis_bips[fk].0;
+            let m = resolve_bip_model(world.bipeds[bi].model_id).unwrap();
+            vis_bips[fk].2 = 1;
+            char_planned_tris = char_planned_tris.saturating_sub(m.total_triangles.saturating_sub(m.lod1_triangles));
+            if bi < 32 {
+                crate::persist::note_budget_downgrade(crate::persist::OBJ_BASE_BIPED + bi);
+            }
+        }
+        if char_planned_tris > max_char_tris {
+            crate::persist::add_prop_tri_overrun(char_planned_tris - max_char_tris);
+        }
+        for &(i, d2, lod) in &vis_bips[..vis_bip_cnt] {
             let b = &world.bipeds[i];
-            let edx = b.pos[0] - ppos_e[0];
-            let edy = b.pos[1] - ppos_e[1];
-            let edz = b.pos[2] - ppos_e[2];
-            let _ = d2;
-            let model = match b.model_id {
-                4 => grunt_m.or(elite_m),
-                5 => marine_m.or(marine_unarm_m).or(elite_m),
-                10 => crewman_m.or(marine_unarm_m).or(marine_m),
-                11 => jackal_m.or(grunt_m).or(elite_m),
-                12 => captain_m.or(crewman_m).or(marine_m),
-                13 => marine_unarm_m.or(marine_m),
-                14 => cyborg_m.or(marine_m).or(elite_m),
-                15 => hunter_m.or(elite_m),
-                _ => elite_m.or(grunt_m),
+            let Some(m) = resolve_bip_model(b.model_id) else { continue };
+            let flinch = if b.hit_flash_ticks > 0 { -0.14 * (b.hit_flash_ticks as f32 / 6.0) } else { 0.0 };
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            let pos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] };
+            sys::sceGumTranslate(&pos);
+            sys::sceGumRotateZ(b.yaw);
+            if flinch != 0.0 {
+                sys::sceGumRotateY(flinch);
+            }
+            let mut btint = if d2 <= 14.0 * 14.0 {
+                eval_dyn_light_abgr([b.pos[0], b.pos[1], b.pos[2] + 0.45], dyn_lights)
+            } else {
+                0
             };
-            if let Some(m) = model {
-                let flinch = if b.hit_flash_ticks > 0 { -0.14 * (b.hit_flash_ticks as f32 / 6.0) } else { 0.0 };
-                sys::sceGumMatrixMode(MatrixMode::Model);
-                sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] };
-                sys::sceGumTranslate(&pos);
-                sys::sceGumRotateZ(b.yaw);
-                if flinch != 0.0 {
-                    sys::sceGumRotateY(flinch);
-                }
-                let mut btint = if edx * edx + edy * edy + edz * edz <= 14.0 * 14.0 {
-                    eval_dyn_light_abgr([b.pos[0], b.pos[1], b.pos[2] + 0.45], dyn_lights)
-                } else {
-                    0
-                };
-                let team_clut: u8 = if is_mp && b.model_id == 14 {
-                    if b.team == 1 { 2 } else { 1 }
-                } else {
-                    0
-                };
-                if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
-                    btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
-                }
-                if !is_mp && b.health > 0.0 && d2 > 22.0 * 22.0 {
-                    // Distant silhouette LOD (> 22 wu): zero-CPU-skinning HW DMA rigid draw (saves ~3-5ms on 32-biped battles!)
-                    tris += self.draw_model(m, &mut bound_tex, tex_changes);
-                } else {
-                    let (draw_clip, draw_phase) = if b.health <= 0.0 {
-                        (pack_format::ANIM_CLIP_DIE, (b.death_ticks as f32 / 30.0).min(0.95))
-                    } else {
-                        (b.anim_clip, b.anim_phase)
-                    };
-                    tris += self.draw_skinned_model(
-                        m,
-                        draw_clip,
-                        draw_phase,
-                        team_clut,
-                        btint,
-                        tris < 2_200,
-                        &mut bound_tex,
-                        tex_changes,
-                    );
-                }
+            let team_clut: u8 = if is_mp && b.model_id == 14 {
+                if b.team == 1 { 2 } else { 1 }
+            } else {
+                0
+            };
+            if btint == 0 && b.model_id == 3 && b.shield > 0.0 && d2 <= 12.0 * 12.0 {
+                btint = 0x0044_2418;
+            }
+            let (draw_clip, draw_phase) = if b.health <= 0.0 {
+                (pack_format::ANIM_CLIP_DIE, b.death_ticks as f32 / 30.0)
+            } else {
+                (b.anim_clip, b.anim_phase)
+            };
+            let use_lod1 = lod > 0 && m.lod1_part_count > 0;
+            if use_lod1 && m.anim_count == 0 {
+                tris += self.draw_model_lod1(m, team_clut, &mut bound_tex, tex_changes);
+            } else {
+                tris += self.draw_skinned_model(
+                    m,
+                    use_lod1,
+                    draw_clip,
+                    draw_phase,
+                    team_clut,
+                    btint,
+                    !use_lod1 && tris < 2_200,
+                    &mut bound_tex,
+                    tex_changes,
+                );
+            }
 
-                // Step 3.9: Round blob shadow underneath nearby characters (<= 22 wu)
-                if d2 <= 22.0 * 22.0 {
+            if d2 <= 22.0 * 22.0 {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -938,9 +1053,11 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_BLOB.len() / 3) as u32;
-                }
-                drawn_enemies += 1;
             }
+            if i < 32 {
+                crate::persist::mark_drawn(crate::persist::OBJ_BASE_BIPED + i, lod);
+            }
+            drawn_enemies += 1;
         }
 
         // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + glowing Plasma Bolts / Bullets)

@@ -555,7 +555,7 @@ mod phase2_format_tests {
 }
 
 pub const SHARED_MAGIC: [u8; 4] = *b"SHPK";
-pub const SHARED_VERSION: u32 = 1;
+pub const SHARED_VERSION: u32 = 2;
 
 /// Model slot IDs inside `shared.hpak` (Steps 2.7, 3.1, 3.2).
 #[repr(u32)]
@@ -626,6 +626,13 @@ pub struct PackModel {
     pub uv_scale: [f32; 2],
     pub anim_count: u32,
     pub anims_offset: u32,
+    /// Optional simplified distant LOD (`lod1`: real Halo CE lowest LOD or ~25% mesh) for zero-pop persistence!
+    pub lod1_part_count: u32,
+    pub lod1_parts_offset: u32,
+    pub lod1_triangles: u32,
+    /// On-screen size threshold in PSP pixels (272p): drop from `lod0` to `lod1` when `< lod1_min_px`,
+    /// return to `lod0` only when `> lod1_min_px * 1.1`.
+    pub lod1_min_px: f32,
 }
 
 /// One draw part of a cooked model (Step 3.3: at most 8 bones per part! 32 bytes).
@@ -787,6 +794,18 @@ pub fn model_parts<'a>(bytes: &'a [u8], m: &PackModel) -> Option<&'a [PackModelP
     bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
 }
 
+pub fn model_lod1_parts<'a>(bytes: &'a [u8], m: &PackModel) -> Option<&'a [PackModelPart]> {
+    if m.lod1_part_count == 0 || m.lod1_parts_offset == 0 {
+        return model_parts(bytes, m);
+    }
+    let start = m.lod1_parts_offset as usize;
+    let len = (m.lod1_part_count as usize).checked_mul(core::mem::size_of::<PackModelPart>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
 pub fn model_part_vertices<'a>(bytes: &'a [u8], part: &PackModelPart) -> Option<&'a [PackVertex]> {
     let start = part.vertices_offset as usize;
     let len = (part.vertex_count as usize).checked_mul(core::mem::size_of::<PackVertex>())?;
@@ -804,7 +823,7 @@ mod shared_pack_tests {
     fn shared_pack_structs_are_aligned() {
         assert_eq!(core::mem::size_of::<SharedPackHeader>(), 32);
         assert_eq!(core::mem::size_of::<PackModelTexture>(), 32);
-        assert_eq!(core::mem::size_of::<PackModel>(), 64);
+        assert_eq!(core::mem::size_of::<PackModel>(), 80);
         assert_eq!(core::mem::size_of::<PackModelPart>(), 32);
         assert_eq!(core::mem::size_of::<PackBoneNode>(), 32);
     }

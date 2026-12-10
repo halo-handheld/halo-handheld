@@ -10,7 +10,8 @@ use core::ptr;
 use halo_prof::Arena;
 use halo_sim::World;
 use pack_format::prop_pack::{
-    parse_prop_header, prop_models, prop_part_skin, prop_parts, prop_placements, prop_texture_pixels,
+    parse_prop_header, prop_lod_parts, prop_lod_tris, prop_models, prop_part_skin, prop_parts,
+    prop_placements, prop_texture_pixels, PROP_MODEL_BILLBOARD_LAST,
     prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
     PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_BLEND_SPECULAR, PROP_FLAG_NOT_PLACED_AUTO,
     PROP_KIND_SCENERY, PROP_KIND_SKY, PROP_MODEL_BIPED, PROP_TEX_RGB565,
@@ -24,7 +25,7 @@ use psp::sys::{
 use psp_math::{Mat4, Vec3};
 
 const PROP_PACK_CAP: usize = 12 * 1024 * 1024;
-const MAX_VISIBLE_PROPS: usize = 256;
+const MAX_VISIBLE_PROPS: usize = 1024;
 /// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 36,864 x 20 B = 1.44 MB`).
 const SKIN_VERTS_PER_FRAME: usize = 81_920;
 const MAX_BLEND_SLOTS: usize = 64;
@@ -373,6 +374,7 @@ const PROP_VRAM_SLOT_BYTES: usize = 32 * 1024;
 struct VramSlot {
     tex_index: u16,
     last_used: u32,
+    last_used_frame: u32,
 }
 
 struct PropVramCache {
@@ -386,7 +388,7 @@ static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
     base_ptr: ptr::null_mut(),
     slot_count: 0,
     clock: 0,
-    slots: [VramSlot { tex_index: u16::MAX, last_used: 0 }; MAX_PROP_VRAM_SLOTS],
+    slots: [VramSlot { tex_index: u16::MAX, last_used: 0, last_used_frame: 0 }; MAX_PROP_VRAM_SLOTS],
 };
 
 /// Hardware Trilinear Mipmap LRU cache for prop textures (Level 1 + Level 2) — eliminates distant
@@ -412,7 +414,7 @@ struct PropMipMeta {
 }
 
 static mut PROP_MIP_CACHE: PropMipMeta = PropMipMeta {
-    slots: [VramSlot { tex_index: u16::MAX, last_used: 0 }; MAX_MIP_SLOTS],
+    slots: [VramSlot { tex_index: u16::MAX, last_used: 0, last_used_frame: 0 }; MAX_MIP_SLOTS],
     clock: 0,
 };
 
@@ -495,12 +497,14 @@ pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
     for i in 0..MAX_PROP_VRAM_SLOTS {
         (*sp.add(i)).tex_index = u16::MAX;
         (*sp.add(i)).last_used = 0;
+        (*sp.add(i)).last_used_frame = 0;
     }
     PROP_MIP_CACHE.clock = 0;
     let mp = &raw mut PROP_MIP_CACHE.slots as *mut VramSlot;
     for i in 0..MAX_MIP_SLOTS {
         (*mp.add(i)).tex_index = u16::MAX;
         (*mp.add(i)).last_used = 0;
+        (*mp.add(i)).last_used_frame = 0;
     }
     let pm = &raw mut PREV_PROP_DRAWN as *mut u64;
     for i in 0..16 {
@@ -529,67 +533,73 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     } else {
         TexturePixelFormat::Psm4444
     };
-    // Tier 3 LRU eDRAM cache lookup / upload for hot 64x64 and 128x128 prop textures!
+    // Change 6: Frame-safe LRU eDRAM cache! Never evict a slot already used earlier in the current GE frame;
+    // on a same-frame miss, read that frame's texture directly from main memory (`px.as_ptr()`) and still draw!
+    let cur_frame = crate::persist::frame_number();
     let mut tex_ptr = px.as_ptr() as *const c_void;
     let sc = PROP_VRAM_CACHE.slot_count;
     if sc > 0 && px.len() <= PROP_VRAM_SLOT_BYTES && !PROP_VRAM_CACHE.base_ptr.is_null() {
         PROP_VRAM_CACHE.clock = PROP_VRAM_CACHE.clock.wrapping_add(1);
         let clk = PROP_VRAM_CACHE.clock;
         let mut hit_slot: Option<usize> = None;
-        let mut lru_slot = 0usize;
+        let mut evict_slot: Option<usize> = None;
         let mut lru_clk = u32::MAX;
         for i in 0..sc {
-            if PROP_VRAM_CACHE.slots[i].tex_index == tex_index {
+            let sl = PROP_VRAM_CACHE.slots[i];
+            if sl.tex_index == tex_index {
                 hit_slot = Some(i);
                 break;
             }
-            if PROP_VRAM_CACHE.slots[i].tex_index == u16::MAX {
-                lru_slot = i;
+            if sl.tex_index == u16::MAX {
+                evict_slot = Some(i);
                 lru_clk = 0;
-            } else if PROP_VRAM_CACHE.slots[i].last_used < lru_clk {
-                lru_clk = PROP_VRAM_CACHE.slots[i].last_used;
-                lru_slot = i;
+            } else if sl.last_used_frame != cur_frame && sl.last_used < lru_clk {
+                lru_clk = sl.last_used;
+                evict_slot = Some(i);
             }
         }
-        let slot_i = if let Some(hi) = hit_slot {
+        if let Some(hi) = hit_slot {
             PROP_VRAM_CACHE.slots[hi].last_used = clk;
-            hi
-        } else {
-            let dst = PROP_VRAM_CACHE.base_ptr.add(lru_slot * PROP_VRAM_SLOT_BYTES);
+            PROP_VRAM_CACHE.slots[hi].last_used_frame = cur_frame;
+            tex_ptr = PROP_VRAM_CACHE.base_ptr.add(hi * PROP_VRAM_SLOT_BYTES) as *const c_void;
+        } else if let Some(ei) = evict_slot {
+            let dst = PROP_VRAM_CACHE.base_ptr.add(ei * PROP_VRAM_SLOT_BYTES);
             ptr::copy_nonoverlapping(px.as_ptr(), dst, px.len());
-            PROP_VRAM_CACHE.slots[lru_slot] = VramSlot { tex_index, last_used: clk };
-            lru_slot
-        };
-        tex_ptr = PROP_VRAM_CACHE.base_ptr.add(slot_i * PROP_VRAM_SLOT_BYTES) as *const c_void;
+            PROP_VRAM_CACHE.slots[ei] = VramSlot { tex_index, last_used: clk, last_used_frame: cur_frame };
+            tex_ptr = dst as *const c_void;
+        }
     }
 
     let w = td.width as usize;
     let h = td.height as usize;
     let can_mip = w >= 16 && h >= 16 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
+    let mut chosen_mslot: Option<usize> = None;
     if can_mip {
         PROP_MIP_CACHE.clock = PROP_MIP_CACHE.clock.wrapping_add(1);
         let mclk = PROP_MIP_CACHE.clock;
         let mut mhit: Option<usize> = None;
-        let mut mlru = 0usize;
+        let mut mevict: Option<usize> = None;
         let mut mlru_clk = u32::MAX;
         for i in 0..MAX_MIP_SLOTS {
-            if PROP_MIP_CACHE.slots[i].tex_index == tex_index {
+            let sl = PROP_MIP_CACHE.slots[i];
+            if sl.tex_index == tex_index {
                 mhit = Some(i);
                 break;
             }
-            if PROP_MIP_CACHE.slots[i].tex_index == u16::MAX {
-                mlru = i;
+            if sl.tex_index == u16::MAX {
+                mevict = Some(i);
                 mlru_clk = 0;
-            } else if PROP_MIP_CACHE.slots[i].last_used < mlru_clk {
-                mlru_clk = PROP_MIP_CACHE.slots[i].last_used;
-                mlru = i;
+            } else if sl.last_used_frame != cur_frame && sl.last_used < mlru_clk {
+                mlru_clk = sl.last_used;
+                mevict = Some(i);
             }
         }
-        let mslot = if let Some(hi) = mhit {
+        if let Some(hi) = mhit {
             PROP_MIP_CACHE.slots[hi].last_used = mclk;
-            hi
-        } else {
-            let base = (&raw mut PROP_MIP_DATA.data[mlru]) as *mut u8;
+            PROP_MIP_CACHE.slots[hi].last_used_frame = cur_frame;
+            chosen_mslot = Some(hi);
+        } else if let Some(ei) = mevict {
+            let base = (&raw mut PROP_MIP_DATA.data[ei]) as *mut u8;
             let m1 = base as *mut u16;
             let m2 = base.add(MIP1_MAX_BYTES) as *mut u16;
             let src0 = px.as_ptr() as *const u16;
@@ -601,9 +611,11 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
                 downsample_2x2_4444(m1, w >> 1, h >> 1, m2);
             }
             sys::sceKernelDcacheWritebackRange(base as *const c_void, MIP_SLOT_BYTES as u32);
-            PROP_MIP_CACHE.slots[mlru] = VramSlot { tex_index, last_used: mclk };
-            mlru
-        };
+            PROP_MIP_CACHE.slots[ei] = VramSlot { tex_index, last_used: mclk, last_used_frame: cur_frame };
+            chosen_mslot = Some(ei);
+        }
+    }
+    if let Some(mslot) = chosen_mslot {
         let base = (&raw const PROP_MIP_DATA.data[mslot]) as *const u8;
         let m1_ptr = base as *const c_void;
         let m2_ptr = base.add(MIP1_MAX_BYTES) as *const c_void;
@@ -898,15 +910,159 @@ struct DrawInst {
     attach_marker_hash: u32,
     mouth_aperture: f32,
     sticky_id: u16,
+    track_id: u16,
+    lod_level: u8,
+}
+
+const EMPTY_DRAW_INST: DrawInst = DrawInst {
+    model_idx: 0,
+    priority: 1,
+    dist_sq: 0.0,
+    pos: [0.0; 3],
+    rot: [0.0; 3],
+    open_pos: 0.0,
+    scale: 1.0,
+    anim_mode: 0,
+    anim_tick: 0,
+    name_idx: -1,
+    seated: false,
+    is_moving: false,
+    cut_anim_idx: u16::MAX,
+    cut_anim_tick: 0,
+    attached_to: u16::MAX,
+    attach_marker_hash: 0,
+    mouth_aperture: 0.0,
+    sticky_id: u16::MAX,
+    track_id: u16::MAX,
+    lod_level: 0,
+};
+static mut PROP_DRAW_LIST: [DrawInst; MAX_VISIBLE_PROPS] = [EMPTY_DRAW_INST; MAX_VISIBLE_PROPS];
+static mut PROP_DRAW_ORDER: [(u32, u16); MAX_VISIBLE_PROPS] = [(0, 0); MAX_VISIBLE_PROPS];
+static mut PROP_INST_BIPED_SLOT: [u8; MAX_VISIBLE_PROPS] = [u8::MAX; MAX_VISIBLE_PROPS];
+
+// Strictly-interior BSP cluster assignment per static prop placement (cached lazily per BSP+PropPack).
+// `-1` = outdoor or near outdoor cluster boundary (always drawn within fog_end -> 0% pop risk).
+// `>= 0` = strictly buried inside an interior Forerunner cluster invisible from all ocean/sky clusters.
+static mut PROP_INTERIOR_CL: [i16; 1024] = [-1; 1024];
+static mut PROP_PVS_CACHE_KEY: (usize, usize, u8) = (0, 0, 255);
+
+#[inline]
+fn cluster_bit_set(mask: &[u64; 4], ci: usize) -> bool {
+    let w = ci >> 6;
+    if w >= 4 {
+        return true;
+    }
+    ((mask[w] >> (ci & 63)) & 1) != 0
+}
+
+unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_bsp: u8) {
+    let key = (bsp_bytes.as_ptr() as usize, prop_bytes.len(), active_bsp);
+    if PROP_PVS_CACHE_KEY == key {
+        return;
+    }
+    PROP_PVS_CACHE_KEY = key;
+    let tbl = &mut *(&raw mut PROP_INTERIOR_CL);
+    for slot in tbl.iter_mut() {
+        *slot = -1;
+    }
+    let Some(hdr) = pack_format::parse_header(bsp_bytes) else { return };
+    if hdr.cluster_count < 32 || hdr.visibility_offset == 0 {
+        return;
+    }
+    let Some(clusters) = pack_format::pack_clusters(bsp_bytes, hdr) else { return };
+    let vis_table = bsp_bytes.get(hdr.visibility_offset as usize..).unwrap_or(&[]);
+    if vis_table.is_empty() {
+        return;
+    }
+    let cl_cnt = (hdr.cluster_count as usize).min(clusters.len()).min(256);
+
+    // Identify ocean/open-sky clusters (wide >200 wu outdoor ocean planes, e.g. b30 clusters 9,12,15,18)
+    let mut outdoor_vis = [0u64; 4];
+    let mut found_ocean = false;
+    for ci in 0..cl_cnt {
+        let cl = &clusters[ci];
+        let span_x = cl.aabb_max[0] - cl.aabb_min[0];
+        let span_y = cl.aabb_max[1] - cl.aabb_min[1];
+        if span_x > 200.0 && span_y > 200.0 {
+            // Exclude synthetic catchall clusters that mark >=95% visible
+            let mut vis_n = 0usize;
+            for j in 0..cl_cnt {
+                if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
+                    vis_n += 1;
+                }
+            }
+            if vis_n < (cl_cnt * 95) / 100 {
+                found_ocean = true;
+                for j in 0..cl_cnt {
+                    if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
+                        outdoor_vis[j >> 6] |= 1u64 << (j & 63);
+                    }
+                }
+            }
+        }
+    }
+    if !found_ocean {
+        return;
+    }
+    let Some(phdr) = parse_prop_header(prop_bytes) else { return };
+    let placements = prop_placements(prop_bytes, phdr);
+    for (pi, pl) in placements.iter().enumerate().take(1024) {
+        let pos = pl.pos;
+        let pad = pl.radius.clamp(0.5, 4.0) + 1.5;
+        // If expanded sphere touches ANY outdoor-visible cluster (excluding catchall), keep outdoor (-1)
+        let mut touches_outdoor = false;
+        let mut best_int: i16 = -1;
+        let mut best_vol = f32::MAX;
+        for ci in 0..cl_cnt {
+            let cl = &clusters[ci];
+            if pos[0] < cl.aabb_min[0] - pad || pos[0] > cl.aabb_max[0] + pad
+                || pos[1] < cl.aabb_min[1] - pad || pos[1] > cl.aabb_max[1] + pad
+                || pos[2] < cl.aabb_min[2] - pad || pos[2] > cl.aabb_max[2] + pad
+            {
+                continue;
+            }
+            if cluster_bit_set(&outdoor_vis, ci) {
+                // Ignore catchall cluster (e.g. b30 cluster 105)
+                let mut vis_n = 0usize;
+                for j in 0..cl_cnt {
+                    if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
+                        vis_n += 1;
+                    }
+                }
+                if vis_n < (cl_cnt * 95) / 100 {
+                    touches_outdoor = true;
+                    break;
+                }
+            } else if pos[0] >= cl.aabb_min[0] && pos[0] <= cl.aabb_max[0]
+                && pos[1] >= cl.aabb_min[1] && pos[1] <= cl.aabb_max[1]
+                && pos[2] >= cl.aabb_min[2] && pos[2] <= cl.aabb_max[2]
+            {
+                let vol = (cl.aabb_max[0] - cl.aabb_min[0])
+                    * (cl.aabb_max[1] - cl.aabb_min[1])
+                    * (cl.aabb_max[2] - cl.aabb_min[2]);
+                if vol < best_vol {
+                    best_vol = vol;
+                    best_int = ci as i16;
+                }
+            }
+        }
+        if !touches_outdoor && best_int >= 0 {
+            tbl[pi] = best_int;
+        }
+    }
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
 /// Automatically enforces `tri_budget` so total frame triangles stay `<= 15,000` at 30 fps!
 pub unsafe fn draw_world_props(
     world: &World,
+    bsp_bytes: &[u8],
+    vis_cluster_mask: Option<&[u64; 4]>,
     script_bytes: &[u8],
     frustum_planes: &[[f32; 4]; 6],
     cam_pos: [f32; 3],
+    fog_end: f32,
+    focal_px: f32,
     is_outdoor: bool,
     fog_abgr: u32,
     dyn_lights: &[DynLight],
@@ -928,30 +1084,13 @@ pub unsafe fn draw_world_props(
     }
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
-    let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 215.0f32 } else { 85.0f32 };
-    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 145.0f32 } else { 52.0f32 };
+    if vis_cluster_mask.is_some() && !bsp_bytes.is_empty() {
+        ensure_prop_interior_pvs(bsp_bytes, bytes, world.script_vm.current_bsp as u8);
+    }
+    let interior_cl = &*(&raw const PROP_INTERIOR_CL);
+    let _ = is_outdoor;
 
-    let mut list = [DrawInst {
-        model_idx: 0,
-        priority: 1,
-        dist_sq: 0.0,
-        pos: [0.0; 3],
-        rot: [0.0; 3],
-        open_pos: 0.0,
-        scale: 1.0,
-        anim_mode: 0,
-        anim_tick: 0,
-        name_idx: -1,
-        seated: false,
-        is_moving: false,
-        cut_anim_idx: u16::MAX,
-        cut_anim_tick: 0,
-        attached_to: u16::MAX,
-        attach_marker_hash: 0,
-        mouth_aperture: 0.0,
-        sticky_id: u16::MAX,
-    }; MAX_VISIBLE_PROPS];
+    let list = &mut *(&raw mut PROP_DRAW_LIST);
     let mut cnt = 0usize;
 
     let mut push_inst = |inst: DrawInst| {
@@ -1084,6 +1223,14 @@ pub unsafe fn draw_world_props(
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
         let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
         let anim_tick = ov.map_or(0u16, |o| o.anim_tick);
+        if let Some(vmask) = vis_cluster_mask {
+            if pl_idx < 1024 && ov.map_or(true, |o| !o.has_pos) {
+                let icl = interior_cl[pl_idx];
+                if icl >= 0 && !cluster_bit_set(vmask, icl as usize) {
+                    continue;
+                }
+            }
+        }
         let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
         let dx = wc[0] - cam_pos[0];
         let dy = wc[1] - cam_pos[1];
@@ -1093,30 +1240,26 @@ pub unsafe fn draw_world_props(
             (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
         });
         let sid = (pl_idx as u16) & 1023;
-        let was_drawn = (PREV_PROP_DRAWN[(sid >> 6) as usize] & (1u64 << (sid & 63))) != 0;
-        let hyst = if was_drawn { 1.12f32 } else { 1.0f32 };
-        let lim = if (not_auto && in_cinematic) || pl.radius >= 15.0 {
+        let track_id = if pl_idx < 1024 { (crate::persist::OBJ_BASE_SCENERY + pl_idx) as u16 } else { u16::MAX };
+        let fog_lim = fog_end + br;
+        let close_guard = br + 3.5;
+        let in_view = d2 <= close_guard * close_guard || sphere_in_frustum(frustum_planes, wc, br);
+        if track_id != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
+            crate::persist::mark_visible(track_id as usize);
+        }
+        let lim = if !is_outdoor && ((not_auto && in_cinematic) || pl.radius >= 15.0) {
             2500.0 + br
-        } else if is_veh_mdl {
-            260.0 + br
-        } else if pl.radius >= 1.2 {
-            max_dist_large * hyst + br
         } else {
-            max_dist_small * hyst + br
+            fog_lim
         };
         if d2 > lim * lim {
             continue;
         }
-        let close_guard = br + 3.5;
-        if !(not_auto && in_cinematic && pl.radius >= 8.0)
-            && d2 > close_guard * close_guard
-            && !sphere_in_frustum(frustum_planes, wc, br)
-        {
+        if !(!is_outdoor && not_auto && in_cinematic && pl.radius >= 8.0) && !in_view {
             continue;
         }
-        let is_hero_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
-            (m.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE)) != 0
-        });
+        let Some(md) = models.get(pl.model_index as usize) else { continue };
+        let is_hero_mdl = (md.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE)) != 0;
         let prio = if is_veh_mdl || (in_cinematic && is_hero_mdl) {
             0u8
         } else if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 {
@@ -1124,10 +1267,17 @@ pub unsafe fn draw_world_props(
         } else {
             2u8
         };
+        let screen_px = if in_cinematic && is_hero_mdl && (!is_outdoor || d2 <= 38.0 * 38.0) {
+            1.0e6f32
+        } else {
+            let dist = psp_math::sqrtf_approx(d2).max(0.25);
+            (2.0 * (md.radius * obj_scale).max(0.2) * focal_px) / dist
+        };
+        let lod_level = crate::persist::select_prop_lod(track_id as usize, screen_px, &md.lods, md.lod_count);
         push_inst(DrawInst {
             model_idx: pl.model_index,
             priority: prio,
-            dist_sq: if was_drawn { d2 * 0.78 } else { d2 },
+            dist_sq: d2,
             pos,
             rot,
             open_pos: ov.map_or(0.0, |o| o.open_pos),
@@ -1143,12 +1293,17 @@ pub unsafe fn draw_world_props(
             attach_marker_hash: ov.map_or(0, |o| o.attach_marker_hash),
             mouth_aperture: ov.map_or(0.0, |o| o.mouth_aperture),
             sticky_id: sid,
+            track_id,
+            lod_level,
         });
     }
 
     // 2. Live Animated Machines & Doors
-    for m in &world.machines {
+    for (mi, m) in world.machines.iter().enumerate() {
         if !m.active || m.model_index == u16::MAX || (m.bsp_mask & bsp_bit) == 0 {
+            continue;
+        }
+        if vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && m.pos[2] + m.radius < -4.0 {
             continue;
         }
         let (wc, br) = world_bound(m.pos, m.rot, m.model_index, m.radius);
@@ -1156,14 +1311,20 @@ pub unsafe fn draw_world_props(
         let dy = wc[1] - cam_pos[1];
         let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        let lim = if m.radius >= 1.5 { max_dist_large + br } else { 52.0 + br };
-        if d2 > lim * lim {
-            continue;
-        }
+        let m_tid = if mi < 128 { (crate::persist::OBJ_BASE_MACHINE + mi) as u16 } else { u16::MAX };
         let close_guard = br + 3.5;
-        if d2 > close_guard * close_guard && !sphere_in_frustum(frustum_planes, wc, br) {
+        let in_view = d2 <= close_guard * close_guard || sphere_in_frustum(frustum_planes, wc, br);
+        let fog_lim = fog_end + br;
+        if m_tid != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
+            crate::persist::mark_visible(m_tid as usize);
+        }
+        if d2 > fog_lim * fog_lim || !in_view {
             continue;
         }
+        let Some(md) = models.get(m.model_index as usize) else { continue };
+        let dist = psp_math::sqrtf_approx(d2).max(0.25);
+        let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
+        let lod_level = crate::persist::select_prop_lod(m_tid as usize, screen_px, &md.lods, md.lod_count);
         push_inst(DrawInst {
             model_idx: m.model_index,
             priority: 0,
@@ -1183,25 +1344,37 @@ pub unsafe fn draw_world_props(
             attach_marker_hash: 0,
             mouth_aperture: 0.0,
             sticky_id: u16::MAX,
+            track_id: m_tid,
+            lod_level,
         });
     }
 
     // 3. Live Pickups (Weapons, Health Packs, Overshield, Ammo, Enemy Drops)
     let spin = (world.tick_count as f32) * 0.04;
-    for pk in &world.pickups {
+    for (pki, pk) in world.pickups.iter().enumerate() {
         if !pk.active || pk.model_index == u16::MAX || (pk.bsp_mask & bsp_bit) == 0 {
+            continue;
+        }
+        if vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && pk.pos[2] < -4.5 {
             continue;
         }
         let dx = pk.pos[0] - cam_pos[0];
         let dy = pk.pos[1] - cam_pos[1];
         let dz = pk.pos[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > max_dist_small * max_dist_small {
+        let pk_tid = if pki < 128 { (crate::persist::OBJ_BASE_PICKUP + pki) as u16 } else { u16::MAX };
+        let in_view = sphere_in_frustum(frustum_planes, pk.pos, 0.75);
+        let fog_lim = fog_end + 0.75;
+        if pk_tid != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
+            crate::persist::mark_visible(pk_tid as usize);
+        }
+        if d2 > fog_lim * fog_lim || !in_view {
             continue;
         }
-        if !sphere_in_frustum(frustum_planes, pk.pos, 0.75) {
-            continue;
-        }
+        let Some(md) = models.get(pk.model_index as usize) else { continue };
+        let dist = psp_math::sqrtf_approx(d2).max(0.25);
+        let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
+        let lod_level = crate::persist::select_prop_lod(pk_tid as usize, screen_px, &md.lods, md.lod_count);
         let bob = if pk.is_dynamic_drop { 0.05 } else { 0.0 };
         push_inst(DrawInst {
             model_idx: pk.model_index,
@@ -1222,6 +1395,8 @@ pub unsafe fn draw_world_props(
             attach_marker_hash: 0,
             mouth_aperture: 0.0,
             sticky_id: u16::MAX,
+            track_id: pk_tid,
+            lod_level,
         });
     }
 
@@ -1229,58 +1404,80 @@ pub unsafe fn draw_world_props(
         return 0;
     }
 
-    // 1. Sort by `(priority, dist_sq)` so nearby doors, cryo tubes, pickups & hero props ALWAYS fit in tri_budget!
-    for i in 1..cnt {
-        let key = list[i];
-        let mut j = i;
-        while j > 0
-            && (list[j - 1].priority > key.priority
-                || (list[j - 1].priority == key.priority && list[j - 1].dist_sq > key.dist_sq))
-        {
-            list[j] = list[j - 1];
-            j -= 1;
-        }
-        list[j] = key;
-    }
-    // 2. Select whole watertight models that fit inside `tri_budget` (never draw half a model!)
-    let mut keep_cnt = 0usize;
+    // 1. O(N log N) Shell sort on 8-byte `(dist_bits, idx)` keys (0 struct copies, fits 100% in PSP L1 cache!)
+    let order = &mut *(&raw mut PROP_DRAW_ORDER);
     let mut planned_tris = 0u32;
     for i in 0..cnt {
-        let inst = list[i];
-        let Some(model) = models.get(inst.model_idx as usize) else { continue };
-        let mut mtris = 0u32;
-        for part in prop_parts(bytes, model) {
-            mtris += (part.vert_count / 3) as u32;
+        let inst = &list[i];
+        order[i] = (inst.dist_sq.max(0.0).to_bits(), i as u16);
+        if let Some(model) = models.get(inst.model_idx as usize) {
+            planned_tris += prop_lod_tris(model, inst.lod_level as usize);
         }
-        if mtris == 0 || planned_tris + mtris > tri_budget {
-            continue;
-        }
-        planned_tris += mtris;
-        list[keep_cnt] = inst;
-        keep_cnt += 1;
     }
-    cnt = keep_cnt;
+    let shell_sort = |arr: &mut [(u32, u16)], n: usize| {
+        let mut gap = n / 2;
+        while gap > 0 {
+            let mut i = gap;
+            while i < n {
+                let tmp = arr[i];
+                let mut j = i;
+                while j >= gap && arr[j - gap].0 > tmp.0 {
+                    arr[j] = arr[j - gap];
+                    j -= gap;
+                }
+                arr[j] = tmp;
+                i += 1;
+            }
+            gap /= 2;
+        }
+    };
+    if planned_tris > tri_budget {
+        shell_sort(order, cnt);
+        // 2. O(N) farthest-first LOD degradation (Change 3): NEVER skip a visible world object!
+        let mut k = cnt;
+        while k > 0 && planned_tris > tri_budget {
+            k -= 1;
+            let idx = order[k].1 as usize;
+            let inst = &mut list[idx];
+            if (in_cinematic && inst.priority == 0)
+                || (inst.track_id != u16::MAX && !crate::persist::can_change_lod(inst.track_id as usize))
+            {
+                continue;
+            }
+            let Some(model) = models.get(inst.model_idx as usize) else { continue };
+            let lc = (model.lod_count as usize).max(1);
+            while planned_tris > tri_budget && (inst.lod_level as usize) + 1 < lc {
+                let cur_t = prop_lod_tris(model, inst.lod_level as usize);
+                let nxt_t = prop_lod_tris(model, (inst.lod_level as usize) + 1);
+                if nxt_t >= cur_t {
+                    break;
+                }
+                inst.lod_level += 1;
+                planned_tris = planned_tris.saturating_sub(cur_t - nxt_t);
+                if inst.track_id != u16::MAX {
+                    crate::persist::note_budget_downgrade(inst.track_id as usize);
+                }
+            }
+        }
+        if planned_tris > tri_budget {
+            crate::persist::add_prop_tri_overrun(planned_tris - tri_budget);
+        }
+    }
     let mut next_mask = [0u64; 16];
     for i in 0..cnt {
-        let sid = list[i].sticky_id;
+        let inst = &list[i];
+        let sid = inst.sticky_id;
         if sid < 1024 {
             next_mask[(sid >> 6) as usize] |= 1u64 << (sid & 63);
         }
+        if inst.track_id != u16::MAX {
+            crate::persist::mark_drawn(inst.track_id as usize, inst.lod_level);
+        }
+        // Key by `(model_idx, lod_level)` so identical trees/billboards/rocks share ONE texture bind!
+        order[i] = (((inst.model_idx as u32) << 8) | (inst.lod_level as u32), i as u16);
     }
     PREV_PROP_DRAWN = next_mask;
-    if cnt == 0 {
-        return 0;
-    }
-    // 3. Re-sort selected watertight instances by `model_idx` so identical trees/doors/rocks share ONE texture bind!
-    for i in 1..cnt {
-        let key = list[i];
-        let mut j = i;
-        while j > 0 && list[j - 1].model_idx > key.model_idx {
-            list[j] = list[j - 1];
-            j -= 1;
-        }
-        list[j] = key;
-    }
+    shell_sort(order, cnt);
 
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
@@ -1288,14 +1485,18 @@ pub unsafe fn draw_world_props(
     // Option A: Pre-evaluate VFPU hierarchical skeletal matrices (with 6-tick smooth cross-clip blending)
     // and cache parent transforms + models for exact named-marker `objects_attach` / `vehicle_load_magic`!
     let mut biped_bones = [[Mat4::IDENTITY; 12]; 48];
-    let mut inst_biped_slot = [u8::MAX; MAX_VISIBLE_PROPS];
+    let inst_biped_slot = &mut *(&raw mut PROP_INST_BIPED_SLOT);
+    for s in inst_biped_slot[..cnt].iter_mut() {
+        *s = u8::MAX;
+    }
     let mut biped_slot_cnt = 0usize;
     // `(name_idx, model_idx, biped_slot, m_world)`
     let mut parent_cache = [(u16::MAX, u16::MAX, u8::MAX, Mat4::IDENTITY); 48];
     let mut parent_cache_cnt = 0usize;
     let cur_tick = world.hs_vm.ticks_executed;
 
-    for (ii, inst) in list[..cnt].iter().enumerate() {
+    for ii in 0..cnt {
+        let inst = &list[order[ii].1 as usize];
         let Some(model) = models.get(inst.model_idx as usize) else { continue };
         let mut bslot = u8::MAX;
         if (model.flags & PROP_MODEL_BIPED) != 0 && biped_slot_cnt < biped_bones.len() {
@@ -1331,11 +1532,12 @@ pub unsafe fn draw_world_props(
     // Option A: Strict 2-pass transparency sorting with ZERO mid-model cutoffs!
     // Every instance accepted in Step 2 (`planned_tris`) draws 100% watertight across both passes.
     for pass in 0..2u8 {
-        for (ii, inst) in list[..cnt].iter().enumerate() {
+        for ii in 0..cnt {
+            let inst = &list[order[ii].1 as usize];
             let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
                 continue;
             };
-            let parts = prop_parts(bytes, model);
+            let parts = prop_lod_parts(bytes, model, inst.lod_level as usize);
             if parts.is_empty() {
                 continue;
             }
@@ -1413,8 +1615,36 @@ pub unsafe fn draw_world_props(
                     }
                 }
             }
-            let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
-                .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
+            let is_billboard_lod = (model.flags & PROP_MODEL_BILLBOARD_LAST) != 0
+                && (inst.lod_level as usize) + 1 >= (model.lod_count as usize).max(1);
+            let m_norm = if is_billboard_lod {
+                let tx = cam_pos[0] - inst.pos[0];
+                let ty = cam_pos[1] - inst.pos[1];
+                let inv_l = 1.0f32 / psp_math::sqrtf_approx(tx * tx + ty * ty).max(1e-4);
+                let fx = tx * inv_l;
+                let fy = ty * inv_l;
+                let rx = -fy;
+                let ry = fx;
+                let half_w = model.scale[0].max(model.scale[1]) * 1.04 * inst.scale;
+                let half_h = model.scale[2] * 1.04 * inst.scale;
+                m_world = Mat4 {
+                    cols: [
+                        [rx * half_w, ry * half_w, 0.0, 0.0],
+                        [fx * 0.01, fy * 0.01, 0.0, 0.0],
+                        [0.0, 0.0, half_h, 0.0],
+                        [
+                            inst.pos[0] + model.center[0] * inst.scale,
+                            inst.pos[1] + model.center[1] * inst.scale,
+                            inst.pos[2] + model.center[2] * inst.scale,
+                            1.0,
+                        ],
+                    ],
+                };
+                Mat4::IDENTITY
+            } else {
+                Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
+                    .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])))
+            };
             let dyn_abgr = if pass == 0 && inst.dist_sq <= 14.0 * 14.0 {
                 eval_dyn_light_abgr(inst.pos, dyn_lights)
             } else {

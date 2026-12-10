@@ -466,6 +466,87 @@ pub fn cook_shared_pack(
             off
         };
 
+        // Emit simplified distant LOD (`lod1`: ~25% tris) for non-FP characters & vehicles.
+        // Characters keep full PSP GE hardware 8-bone skinning (`PART_FLAG_SKINNED`) so distant
+        // Marines, Grunts, Elites, Jackals, and Spartans animate naturally instead of freezing in T-pose!
+        let (lod1_part_count, lod1_parts_offset, lod1_triangles, lod1_min_px) = if !*_is_fp && filtered_tris.len() >= 80 {
+            let simp_tris = crate::lod_simplify::simplify_model_triangles(&filtered_tris, 0.25);
+            let mut lod1_by_sh: BTreeMap<usize, Vec<&ModelTriangle>> = BTreeMap::new();
+            for t in &simp_tris {
+                lod1_by_sh.entry(t.shader_index).or_default().push(t);
+            }
+            let mut lod1_parts: Vec<PackModelPart> = Vec::new();
+            for (sh_idx, tris_list) in lod1_by_sh {
+                let tex_idx = model_tex_maps[mi].get(sh_idx).copied().unwrap_or(u16::MAX);
+                let preset = m.shaders.get(sh_idx).map(|sh| map_shader_preset(sh.surface_kind) as u8).unwrap_or(0);
+                let subparts = if is_skinned {
+                    split_tris_by_max_bones(&tris_list, MAX_GE_BONES_PER_PART)
+                } else {
+                    vec![(Vec::new(), tris_list)]
+                };
+                for (bones_vec, part_tris) in subparts {
+                    align16(&mut buf);
+                    let v_off = buf.len() as u32;
+                    for t in &part_tris {
+                        let e1 = [t.verts[1].pos[0] - t.verts[0].pos[0], t.verts[1].pos[1] - t.verts[0].pos[1], t.verts[1].pos[2] - t.verts[0].pos[2]];
+                        let e2 = [t.verts[2].pos[0] - t.verts[0].pos[0], t.verts[2].pos[1] - t.verts[0].pos[1], t.verts[2].pos[2] - t.verts[0].pos[2]];
+                        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                        let shade = (188.0 + ((nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85).clamp(-0.5, 1.0) * 67.0).clamp(132.0, 255.0) as u8;
+                        let col565 = rgb_to_psp5650(shade, shade, shade);
+                        for v in &t.verts {
+                            let q = quantize_pos(v.pos, center, scale);
+                            let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            if is_skinned {
+                                let mut weights = [0u8; 8];
+                                let l0 = bones_vec.iter().position(|&b| b == v.node0).unwrap_or(0).min(7);
+                                let l1 = bones_vec.iter().position(|&b| b == v.node1).unwrap_or(l0).min(7);
+                                let w0 = (v.weight0.clamp(0.0, 1.0) * 128.0).round() as u8;
+                                let w1 = 128u8.saturating_sub(w0);
+                                if l0 == l1 {
+                                    weights[l0] = 128;
+                                } else {
+                                    weights[l0] = w0;
+                                    weights[l1] = w1;
+                                }
+                                let sv = PackSkinnedVertex { weights, u, v: vv, color: col565, x: q[0], y: q[1], z: q[2] };
+                                buf.extend_from_slice(bytemuck::bytes_of(&sv));
+                            } else {
+                                let pv = PackVertex { u, v: vv, color565: col565, x: q[0], y: q[1], z: q[2] };
+                                buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                            }
+                        }
+                    }
+                    let mut bones_arr = [0u8; 8];
+                    for (bi, &b) in bones_vec.iter().take(8).enumerate() {
+                        bones_arr[bi] = b;
+                    }
+                    lod1_parts.push(PackModelPart {
+                        texture_index: tex_idx,
+                        preset,
+                        bone_count: bones_vec.len().min(8) as u8,
+                        bones: bones_arr,
+                        vertices_offset: v_off,
+                        vertex_count: (part_tris.len() * 3) as u32,
+                        flags: if is_skinned { PART_FLAG_SKINNED } else { 0 },
+                        _pad: [0; 2],
+                    });
+                }
+            }
+            align16(&mut buf);
+            let l1_off = buf.len() as u32;
+            buf.extend_from_slice(bytemuck::cast_slice(&lod1_parts));
+            // Use Halo CE low-detail cutoff (scaled 480p -> 272p PSP), clamped to clean range [22..38 px]
+            let halo_cut = m.detail_cutoff_pixels[1].max(m.detail_cutoff_pixels[2] * 0.5) * (272.0 / 480.0);
+            let min_px = if halo_cut >= 10.0 { halo_cut.clamp(18.0, 38.0) } else { 24.0 };
+            (lod1_parts.len() as u32, l1_off, simp_tris.len() as u32, min_px)
+        } else {
+            (0, 0, 0, 0.0)
+        };
+
         pack_models[mi] = PackModel {
             model_id: *id as u32,
             part_count: parts.len() as u32,
@@ -478,6 +559,10 @@ pub fn cook_shared_pack(
             uv_scale: m.uv_scale,
             anim_count: pack_clips.len() as u32,
             anims_offset,
+            lod1_part_count,
+            lod1_parts_offset,
+            lod1_triangles,
+            lod1_min_px,
         };
         model_summary.push((m.path.clone(), parts.len(), filtered_tris.len()));
     }

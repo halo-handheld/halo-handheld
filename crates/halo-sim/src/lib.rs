@@ -1544,9 +1544,6 @@ impl World {
                         // Face movement direction (approx atan2 via unit vector)
                         b.yaw = lib_atan2(dy, dx);
                     }
-                    b.anim_phase += 0.22;
-                } else if !self.sleeping_enabled {
-                    b.anim_phase += 0.08;
                 }
             }
             let was_on_ground = b.on_ground;

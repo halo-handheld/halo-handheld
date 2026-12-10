@@ -372,10 +372,11 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
         ge_bones[n] = delta_to_ge_bone_matrix(delta, weap.center, weap.scale);
     }
 
-    // Dedicated FP projection (`near = 0.01`, `far = 2.5`, 56 deg FOV) so hands & AR stock never clip!
+    // Exact retail Halo CE 16:9 Hor+ vertical FOV (48.11 deg -> 70 deg 4:3 equiv) so Master Chief's
+    // unmodeled left elbow/shoulder stump stays framed out of view during AR/Pistol reloads!
     sys::sceGumMatrixMode(MatrixMode::Projection);
     sys::sceGumLoadIdentity();
-    sys::sceGumPerspective(58.0, 480.0 / 272.0, 0.01, 2.5);
+    sys::sceGumPerspective(48.11, 480.0 / 272.0, 0.01, 2.5);
 
     sys::sceGumMatrixMode(MatrixMode::View);
     sys::sceGumLoadIdentity();

@@ -45,6 +45,8 @@ pub struct ModelShader {
 pub struct ExtractedModel {
     pub path: String,
     pub uv_scale: [f32; 2],
+    /// Exact Halo CE Xbox `mode` header `+0x08..+0x1C` on-screen pixel thresholds (`[0]=super_low .. [4]=super_high`, 480p).
+    pub detail_cutoff_pixels: [f32; 5],
     pub nodes: Vec<ModelNode>,
     pub markers: Vec<ModelMarker>,
     pub shaders: Vec<ModelShader>,
@@ -117,6 +119,11 @@ impl HaloMap {
             t.class == *b"edom" && t.path.eq_ignore_ascii_case(exact_path)
         })?;
         let moff = tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let mut detail_cutoff_pixels = [0.0f32; 5];
+        for i in 0..5 {
+            let v = r_f32(&self.data, moff + 0x08 + i * 4).unwrap_or(0.0);
+            detail_cutoff_pixels[i] = if v.is_finite() && v >= 0.0 && v <= 4096.0 { v } else { 0.0 };
+        }
         let u_sc = r_f32(&self.data, moff + 0x30).unwrap_or(1.0);
         let v_sc = r_f32(&self.data, moff + 0x34).unwrap_or(1.0);
         let uv_scale = [
@@ -379,11 +386,38 @@ impl HaloMap {
         Some(ExtractedModel {
             path: tag.path.clone(),
             uv_scale,
+            detail_cutoff_pixels,
             nodes,
             markers,
             shaders,
             triangles,
         })
+    }
+
+    /// Extract the base model at `max_lod` plus all distinct simpler Halo CE detail levels down to `0` (`super_low`),
+    /// ordered from highest detail (index 0) to simplest native LOD. Each tuple is `(halo_lod_idx, cutoff_px_480p, triangles)`.
+    pub fn extract_model_all_lods(
+        &self,
+        exact_path: &str,
+        variant_number: i16,
+        max_lod: usize,
+    ) -> Option<(ExtractedModel, Vec<(usize, f32, Vec<ModelTriangle>)>)> {
+        let base = self.extract_model_with_lod(exact_path, variant_number, max_lod)?;
+        let cuts = base.detail_cutoff_pixels;
+        let mut levels: Vec<(usize, f32, Vec<ModelTriangle>)> = Vec::new();
+        levels.push((max_lod.min(4), cuts[max_lod.min(4)], base.triangles.clone()));
+        for li in (0..max_lod.min(4)).rev() {
+            if let Some(m) = self.extract_model_with_lod(exact_path, variant_number, li) {
+                if !m.triangles.is_empty() {
+                    let prev_n = levels.last().map_or(usize::MAX, |l| l.2.len());
+                    // Only keep genuinely simpler native detail levels (at least 10% fewer tris)
+                    if m.triangles.len() + (prev_n / 10).max(4) < prev_n {
+                        levels.push((li, cuts[li], m.triangles));
+                    }
+                }
+            }
+        }
+        Some((base, levels))
     }
 
     fn classify_model_shader(&self, shader_class: &str, shader_tag_id: u32) -> (ShaderSurfaceKind, Option<u32>) {

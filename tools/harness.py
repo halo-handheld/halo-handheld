@@ -512,6 +512,14 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     hud_mm = icol("hud_mismatches")
     ai_combat = icol_opt("ai_combat_cnt", 0)
     ai_speed = fcol_opt("ai_avg_speed", 0.0)
+    obj_pops = icol_opt("obj_pops", 0)
+    obj_skipped = icol_opt("obj_skipped", 0)
+    lod_flickers = icol_opt("lod_flickers", 0)
+    prop_overrun = icol_opt("prop_tri_overrun", 0)
+    total_obj_pops = sum(obj_pops)
+    total_obj_skipped = sum(obj_skipped)
+    total_lod_flickers = sum(lod_flickers)
+    max_prop_overrun = max(prop_overrun) if prop_overrun else 0
 
     # Stuttering metrics (ignore tick 0 cold boot frame)
     fps_steady = fps[1:]
@@ -583,22 +591,24 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
         "stuttering": {
             "avg_fps_ok": avg_fps >= 26.0,
             "low_fps_ratio_ok": low_fps_pct <= 3.0,
-            "no_consecutive_stutter": max_consec_drop <= 2,
+            "no_consecutive_stutter": max_consec_drop <= 1,
             "p95_cpu_ok": p95_cpu_ms <= 28.0,
         },
         "glitches": {
             "no_nans": not has_nan,
             "hud_sync": max(hud_mm) == 0,
-            "tri_budget": max_tris <= 30500,
+            "tri_budget": max_tris <= (65000 if scenario == "cutscene" else 38000),
             "near_plane_valid": (min_near >= (0.008 if scenario == "cutscene" else 0.14) and max_near <= (2.2 if scenario == "cutscene" else 0.65)),
             "no_same_yaw_popping": same_yaw_pop_ticks <= (6 if scenario == "cutscene" else 0),
             "no_1frame_flicker": va["aba_flicker_frames"] == 0,
+            "zero_obj_pops": total_obj_pops == 0,
+            "zero_lod_flickers": total_lod_flickers == 0,
         },
         "character_behavior": {
             "characters_present": (max_bipeds >= 2) if is_combat else True,
             "characters_moving": (avg_ai_speed >= 0.25) if (is_combat and "ai_avg_speed" in rows[0]) else True,
             "characters_fighting": (max_ai_combat >= 1 or max(proj) >= 1) if (is_combat and scenario != "cutscene") else True,
-            "player_movement": True if (scenario == "cutscene" and map_name == "a10") else (horiz_travel >= 1.2),
+            "player_movement": True if ((scenario == "cutscene" and map_name == "a10") or scenario == "turn") else (horiz_travel >= 1.2),
             "player_aim": yaw_span >= 0.25 or pitch_span >= 0.10 or scenario == "cutscene",
             "player_jump": (max_vz >= 2.0 and air_ticks >= 5) if (not is_custom_replay and scenario in ("full", "move")) else True,
             "player_crouch": (max(crouch) == 1) if (not is_custom_replay and scenario == "full") else True,
@@ -632,6 +642,10 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "max_cpu_ms": round(max_cpu_ms, 2),
             "max_tris": max_tris,
             "same_yaw_pop_ticks": same_yaw_pop_ticks,
+            "total_obj_pops": total_obj_pops,
+            "total_obj_skipped": total_obj_skipped,
+            "total_lod_flickers": total_lod_flickers,
+            "max_prop_tri_overrun": max_prop_overrun,
             "near_plane_range": [round(min_near, 3), round(max_near, 3)],
             "horiz_travel_wu": round(horiz_travel, 2),
             "yaw_span_rad": round(yaw_span, 2),
@@ -871,6 +885,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         va = m["video_audit"]
         print(f"  FPS={m['avg_fps']} (drops={m['low_fps_pct']}%, max_consec={m['max_consec_drop']}, p95_cpu={m['p95_cpu_ms']}ms) | MaxTris={m['max_tris']} | Near={m['near_plane_range']}")
         print(f"  Visual: blanks={va['blank_frames']} floor_holes={va['floor_hole_frames']} seam_dots/f={va['avg_seam_dots']} sky_chk={va['sky_checker_frames']} 1f_flickers={va['aba_flicker_frames']}")
+        print(f"  Persist: obj_pops={m['total_obj_pops']} obj_skipped={m['total_obj_skipped']} lod_flickers={m['total_lod_flickers']} prop_tri_overrun={m['max_prop_tri_overrun']}")
         print(f"  Chars:  bipeds={m['max_bipeds']} ai_spd={m['avg_ai_speed']}wu/s ai_combat={m['max_ai_combat']} | Player: travel={m['horiz_travel_wu']}wu jump={m['jump_rise_wu']}wu ammo={m['ammo_spent']} weaps={m['weapons_used']}")
         ce = m.get("halo_ce_parity", {})
         if ce.get("available"):
@@ -904,7 +919,7 @@ def main():
 
     ap = argparse.ArgumentParser(description="Halo CE PSP Automated 4-Pillar Gameplay & Parity Test Harness")
     ap.add_argument("map", choices=list(MAP_FLAGS.keys()), help="Map to test")
-    ap.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
+    ap.add_argument("--scenario", choices=["full", "move", "combat", "cutscene", "turn"], default="full")
     ap.add_argument("--duration", type=int, default=8)
     ap.add_argument("--splice", type=float, default=2.0)
     ap.add_argument("--replay", default=None, help="Path or name of stored/user-recorded .inp file to replay")

@@ -11,7 +11,7 @@
 use core::mem::size_of;
 
 pub const PROP_PACK_MAGIC: [u8; 4] = *b"HPRP";
-pub const PROP_PACK_VERSION: u32 = 5;
+pub const PROP_PACK_VERSION: u32 = 6;
 
 pub const PROP_KIND_SCENERY: u8 = 0;
 pub const PROP_KIND_MACHINE: u8 = 1;
@@ -63,6 +63,8 @@ pub const PROP_MODEL_SKY: u16 = 1 << 3;
 pub const PROP_MODEL_VEHICLE: u16 = 1 << 4;
 pub const PROP_MODEL_AIRCRAFT: u16 = 1 << 5;
 pub const PROP_MODEL_CRASH_POD: u16 = 1 << 6;
+pub const PROP_MODEL_BILLBOARD_LAST: u16 = 1 << 7;
+pub const MAX_PROP_LODS: usize = 4;
 
 /// Exact retail rev2 weapon parameters extracted from `.weap` + `.jpt!`.
 #[repr(C)]
@@ -239,6 +241,18 @@ pub struct PackPropMarker {
     pub pos: [f32; 3],
 }
 
+/// One detail level of a prop model (`0` = most detailed, `lod_count - 1` = simplest).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackPropLod {
+    pub part_off: u32,
+    pub part_count: u16,
+    pub tri_count: u16,
+    /// On-screen size threshold in PSP pixels (272p): drop to `level + 1` when `< min_px`,
+    /// return to `level` only when `> min_px * 1.1`. Simplest level has `min_px = 0.0`.
+    pub min_px: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackPropModel {
@@ -276,7 +290,9 @@ pub struct PackPropModel {
     /// Full-open jaw delta translation `[dx, dy, dz]` in mm from `antr` `stand talk`.
     pub jaw_open_dpos: [i16; 3],
     pub has_jaw: u8,
-    pub _pad_jaw: u8,
+    pub lod_count: u8,
+    pub _pad_lod: u16,
+    pub lods: [PackPropLod; MAX_PROP_LODS],
 }
 
 #[repr(C)]
@@ -388,6 +404,23 @@ pub fn prop_models<'a>(bytes: &'a [u8], hdr: &PropPackHeader) -> &'a [PackPropMo
 
 pub fn prop_parts<'a>(bytes: &'a [u8], m: &PackPropModel) -> &'a [PackPropPart] {
     unsafe { slice_at(bytes, m.part_off, m.part_count as usize) }
+}
+
+pub fn prop_lod_parts<'a>(bytes: &'a [u8], m: &PackPropModel, lod: usize) -> &'a [PackPropPart] {
+    let lc = (m.lod_count as usize).clamp(1, MAX_PROP_LODS);
+    let li = lod.min(lc - 1);
+    let ld = &m.lods[li];
+    if ld.part_count > 0 {
+        unsafe { slice_at(bytes, ld.part_off, ld.part_count as usize) }
+    } else {
+        prop_parts(bytes, m)
+    }
+}
+
+#[inline]
+pub fn prop_lod_tris(m: &PackPropModel, lod: usize) -> u32 {
+    let lc = (m.lod_count as usize).clamp(1, MAX_PROP_LODS);
+    m.lods[lod.min(lc - 1)].tri_count as u32
 }
 
 pub fn prop_verts<'a>(bytes: &'a [u8], p: &PackPropPart) -> &'a [PackPropVert] {
