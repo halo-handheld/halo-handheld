@@ -109,6 +109,7 @@ pub struct ControlValues {
 pub struct BindingTable {
     pub bindings: [Binding; ACTION_COUNT],
     pub crouch_toggle: bool,
+    pub stick_moves: bool,
     pub deadzone: f32,
     // Internal per-button hold duration trackers for tap/hold resolution
     hold_l: u8,
@@ -148,6 +149,7 @@ impl BindingTable {
                 Binding { primary: btn::START, secondary: 0, trigger: TriggerKind::Press },           // SkipCutscene
             ],
             crouch_toggle: false,
+            stick_moves: false,
             deadzone: 0.18,
             hold_l: 0,
             l_chord_used: false,
@@ -227,25 +229,36 @@ impl BindingTable {
 
         let mut cv = ControlValues::default();
 
-        // Analog stick look
+        // Analog stick & face button mapping (StickAims vs StickMoves)
         let sx = (tick.lx as f32 - 128.0) / 128.0;
         let sy = (tick.ly as f32 - 128.0) / 128.0;
-        if sx.abs() > self.deadzone {
-            cv.look_yaw = -sx;
-        }
-        if sy.abs() > self.deadzone {
-            cv.look_pitch = -sy;
-        }
-
-        // Movement bindings
         let b_fwd = self.bindings[Action::MoveForward as usize].primary;
         let b_back = self.bindings[Action::MoveBack as usize].primary;
         let b_left = self.bindings[Action::MoveLeft as usize].primary;
         let b_right = self.bindings[Action::MoveRight as usize].primary;
-        if (cur & b_fwd) != 0 { cv.move_forward += 1.0; }
-        if (cur & b_back) != 0 { cv.move_forward -= 1.0; }
-        if (cur & b_right) != 0 { cv.move_right += 1.0; }
-        if (cur & b_left) != 0 { cv.move_right -= 1.0; }
+        if self.stick_moves {
+            if sy.abs() > self.deadzone {
+                cv.move_forward = -sy;
+            }
+            if sx.abs() > self.deadzone {
+                cv.move_right = sx;
+            }
+            if (cur & b_fwd) != 0 { cv.look_pitch += 0.85; }
+            if (cur & b_back) != 0 { cv.look_pitch -= 0.85; }
+            if (cur & b_left) != 0 { cv.look_yaw += 0.85; }
+            if (cur & b_right) != 0 { cv.look_yaw -= 0.85; }
+        } else {
+            if sx.abs() > self.deadzone {
+                cv.look_yaw = -sx;
+            }
+            if sy.abs() > self.deadzone {
+                cv.look_pitch = -sy;
+            }
+            if (cur & b_fwd) != 0 { cv.move_forward += 1.0; }
+            if (cur & b_back) != 0 { cv.move_forward -= 1.0; }
+            if (cur & b_right) != 0 { cv.move_right += 1.0; }
+            if (cur & b_left) != 0 { cv.move_right -= 1.0; }
+        }
 
         // L + R Melee chord vs R immediate Fire vs L tap-on-release Grenade
         let b_melee = self.bindings[Action::Melee as usize];
@@ -579,8 +592,9 @@ impl BindingTable {
         match preset {
             ControlPreset::StickAims => {}
             ControlPreset::StickMoves => {
-                // Swap face buttons and D-pad jump/crouch for classic PSP stick-move players
-                t.bindings[Action::Jump as usize] = Binding { primary: btn::CROSS, secondary: 0, trigger: TriggerKind::Press };
+                // Classic PSP stick-move preset: Analog stick moves/strafes, face buttons look, D-Pad UP jumps!
+                t.stick_moves = true;
+                t.bindings[Action::Jump as usize] = Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Press };
                 t.bindings[Action::Crouch as usize] = Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous };
             }
             ControlPreset::Southpaw => {
@@ -681,6 +695,7 @@ impl ControlsConfig {
         cfg.sensitivity = slice[8].clamp(1, 10);
         cfg.invert_y = slice[9] != 0;
         cfg.table.crouch_toggle = slice[10] != 0;
+        cfg.table.stick_moves = cfg.preset == ControlPreset::StickMoves;
         let dz = f32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
         if dz >= 0.05 && dz <= 0.5 {
             cfg.table.deadzone = dz;
@@ -699,6 +714,12 @@ impl ControlsConfig {
             };
             cfg.table.bindings[i] = Binding { primary, secondary, trigger: trig };
             off += 12;
+        }
+        // Auto-repair legacy broken StickMoves controls.bin where Jump collided with Cross (Look Down)
+        if cfg.preset == ControlPreset::StickMoves
+            && cfg.table.bindings[Action::Jump as usize].primary == btn::CROSS
+        {
+            cfg.table.bindings[Action::Jump as usize].primary = btn::UP;
         }
         (cfg, true)
     }

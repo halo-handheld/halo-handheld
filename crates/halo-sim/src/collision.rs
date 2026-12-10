@@ -231,7 +231,7 @@ pub fn resolve_biped_collision(
     if !on_ground && vel[2] <= 0.1 {
         let probe_origin = [pos[0], pos[1], pos[2] + radius];
         if let Some(hit) = raycast(probe_origin, [0.0, 0.0, -1.0], radius + 0.06, tris) {
-            if hit.normal[2] >= 0.65 {
+            if hit.normal[2].abs() >= 0.65 {
                 pos[2] = hit.point[2];
                 if vel[2] < 0.0 {
                     vel[2] = 0.0;
@@ -479,7 +479,7 @@ pub fn resolve_biped_collision_world(
             );
         }
         if let Some(hit) = best_hit {
-            if hit.normal[2] >= 0.65 {
+            if hit.normal[2].abs() >= 0.65 {
                 pos[2] = hit.point[2];
                 if vel[2] < 0.0 { vel[2] = 0.0; }
                 on_ground = true;

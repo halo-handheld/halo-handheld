@@ -38,7 +38,7 @@ pub const PLAYER_EYE_STAND: f32 = 0.62;
 pub const PLAYER_EYE_CROUCH: f32 = 0.38;
 pub const PLAYER_WALK_SPEED: f32 = 2.25;
 pub const PLAYER_CROUCH_SPEED: f32 = 1.15;
-pub const PLAYER_JUMP_VEL: f32 = 2.85;
+pub const PLAYER_JUMP_VEL: f32 = 3.65;
 pub const GRAVITY: f32 = -8.8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,6 +421,8 @@ pub struct World {
     pub last_shot_hit: bool,
     pub last_damage_dir: [f32; 2],
     pub last_damage_ticks: u8,
+    pub player_coyote_ticks: u8,
+    pub player_jump_buf_ticks: u8,
     pub aim_assist_active: bool,
     pub ai: [AiState; MAX_BIPEDS],
     pub sounds: [SoundEvent; MAX_SOUND_EVENTS],
@@ -476,6 +478,8 @@ impl World {
             last_shot_hit: false,
             last_damage_dir: [0.0, 0.0],
             last_damage_ticks: 0,
+            player_coyote_ticks: 0,
+            player_jump_buf_ticks: 0,
             aim_assist_active: false,
             ai: [AiState::EMPTY; MAX_BIPEDS],
             sounds: [SoundEvent::EMPTY; MAX_SOUND_EVENTS],
@@ -1061,9 +1065,23 @@ impl World {
                     b.vel[0] *= 0.45;
                     b.vel[1] *= 0.45;
                 }
-            } else if walk_allowed && cv.jump && b.on_ground {
-                b.vel[2] = PLAYER_JUMP_VEL;
-                b.on_ground = false;
+            } else {
+                if b.on_ground {
+                    self.player_coyote_ticks = 4;
+                } else {
+                    self.player_coyote_ticks = self.player_coyote_ticks.saturating_sub(1);
+                }
+                if cv.jump {
+                    self.player_jump_buf_ticks = 4;
+                } else {
+                    self.player_jump_buf_ticks = self.player_jump_buf_ticks.saturating_sub(1);
+                }
+                if walk_allowed && self.player_jump_buf_ticks > 0 && (b.on_ground || self.player_coyote_ticks > 0) {
+                    b.vel[2] = PLAYER_JUMP_VEL;
+                    b.on_ground = false;
+                    self.player_coyote_ticks = 0;
+                    self.player_jump_buf_ticks = 0;
+                }
             }
 
             // Reload handling
@@ -4632,6 +4650,61 @@ mod tier2_opence_parity_tests {
         }
         assert_eq!(w.mp_kills, 1, "Killing Blue Spartan bot must increment Red score!");
         assert!(w.bipeds[blue_idx].active && w.bipeds[blue_idx].health >= 75.0, "Blue bot must respawn with full health!");
+    }
+
+    #[test]
+    fn player_jump_coyote_buffer_inverted_floor_and_stick_moves() {
+        // 1. Inverted-winding floor (normal = -Z) must still keep on_ground = true and allow jumping!
+        let floor_inv = PackCollisionTri {
+            v0: [-10.0, -10.0, 0.0],
+            v1: [-10.0, 10.0, 0.0],
+            v2: [10.0, 10.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            d: 0.0,
+            flags: 0,
+            _p1: 0.0, _p2: 0.0,
+        };
+        let floor_inv2 = PackCollisionTri {
+            v0: [-10.0, -10.0, 0.0],
+            v1: [10.0, 10.0, 0.0],
+            v2: [10.0, -10.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            d: 0.0,
+            flags: 0,
+            _p1: 0.0, _p2: 0.0,
+        };
+        let tris = [floor_inv, floor_inv2];
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // Settle onto inverted-normal floor for 10 ticks
+        for _ in 0..10 {
+            w.tick_controls(ControlValues::default(), &tris);
+        }
+        assert!(w.player().on_ground, "Player must stay grounded on double-sided inverted-normal floor");
+
+        // Trigger jump via StickMoves preset (D-Pad UP)
+        let mut cfg = crate::controls::ControlsConfig::default_config();
+        cfg.apply_preset(crate::controls::ControlPreset::StickMoves);
+        assert!(cfg.table.stick_moves);
+        assert_eq!(cfg.table.bindings[crate::controls::Action::Jump as usize].primary, crate::controls::btn::UP);
+        w.controls = cfg.table;
+
+        w.tick_pad(
+            pack_format::InputTick { buttons: crate::controls::btn::UP, lx: 128, ly: 0, _pad: [0, 0] },
+            CollisionWorld::from_flat(&tris),
+        );
+        let mut peak_z = w.player().pos[2];
+        let start_x = w.player().pos[0];
+        for _ in 0..25 {
+            w.tick_pad(
+                pack_format::InputTick { buttons: 0, lx: 128, ly: 0, _pad: [0, 0] },
+                CollisionWorld::from_flat(&tris),
+            );
+            if w.player().pos[2] > peak_z {
+                peak_z = w.player().pos[2];
+            }
+        }
+        assert!(peak_z >= 0.60, "Halo CE Spartan jump must reach >= 0.60 wu peak, got {peak_z}");
+        assert!(w.player().pos[0] > start_x + 0.5, "StickMoves analog stick must move player forward");
     }
 
     #[test]
