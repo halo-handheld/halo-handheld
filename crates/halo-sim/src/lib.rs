@@ -956,8 +956,12 @@ impl World {
             self.death_cam_ticks = self.death_cam_ticks.saturating_add(1);
             self.death_cam_yaw += 0.022; // smooth 3rd-person orbit over ~3.07s
             self.respawn_timer = 92u16.saturating_sub(self.death_cam_ticks);
+            let is_mp = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
             if self.death_cam_ticks >= 92 {
-                self.pending_death_revert = true;
+                if !is_mp {
+                    self.pending_death_revert = true;
+                }
                 self.death_cam_ticks = 0;
                 self.respawn_timer = 0;
                 let b = &mut self.bipeds[pi];

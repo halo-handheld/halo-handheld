@@ -1306,7 +1306,9 @@ unsafe fn psp_main_inner() {
                 );
             }
         }
-        if (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
+        let is_mp_active = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            || active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        if !is_mp_active && (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
             world.script_vm.pending_checkpoint = false;
             let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
             if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
@@ -1315,7 +1317,7 @@ unsafe fn psp_main_inner() {
         }
         if world.pending_death_revert {
             world.pending_death_revert = false;
-            if menu.has_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
+            if !is_mp_active && menu.has_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
                 let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
                 if let Some(n) = read_checkpoint_bin(cbuf) {
                     let mut tmp_map = active_mission_id;
@@ -1563,11 +1565,19 @@ unsafe fn psp_main_inner() {
             // Retail Halo CE interior close-up near plane (`0.015 wu`) so Cortana & over-the-shoulder shots never clip!
             (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
-            // 16-bit PSP depth precision fix: near_plane=0.55 gives 2.5x better distant hill precision (FP weapon uses separate depth pass!)
-            (0.55f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
+            // Keep near_plane=0.16 strictly < PLAYER_RADIUS (0.20 wu) so walls NEVER clip up close,
+            // while tightening far_plane per map for crisp 16-bit depth precision!
+            let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                72.0f32
+            } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                148.0f32
+            } else {
+                168.0f32
+            };
+            (0.16f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
         } else {
-            // Tier 3 zero indoor distance fog: wall-to-wall crisp corridors via Bungie portal/cluster PVS!
-            (0.22f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
+            // Indoor near_plane=0.15 (< PLAYER_RADIUS=0.20) so corridor walls never clip up close!
+            (0.15f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
         if hs_cam_active && world.hs_vm.near_clip_override > 0.001 {
             near_plane = world.hs_vm.near_clip_override.clamp(0.008, 2.0);

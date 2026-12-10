@@ -599,7 +599,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     }
 
     if p.health <= 0.0 {
-        let txt = "Reverting to Checkpoint...";
+        let is_mp_map = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        let txt = if is_mp_map { "Respawning at Red Base..." } else { "Reverting to Checkpoint..." };
         let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
         draw_text_hud_compact(240 - tw / 2, 122, HALO_RED_ALERT, txt);
     } else if in_veh.is_none() {

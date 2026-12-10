@@ -47,8 +47,8 @@ pub struct CookOptions {
 impl Default for CookOptions {
     fn default() -> Self {
         Self {
-            floor_edge_limit: 7.0,
-            wall_edge_limit: 14.0,
+            floor_edge_limit: 4.5,
+            wall_edge_limit: 4.5,
             water_edge_limit: 256.0,
             split_edges: true,
             bake_lightmaps: true,

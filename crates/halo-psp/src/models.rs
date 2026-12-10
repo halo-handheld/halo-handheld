@@ -178,11 +178,30 @@ fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) 
     }
 }
 
+const MAX_TEAM_CLUT_SLOTS: usize = 4;
+
+#[repr(C, align(16))]
+struct AlignedClut([u32; 256]);
+
+static mut TEAM_RED_CLUTS: [AlignedClut; MAX_TEAM_CLUT_SLOTS] = [
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+];
+static mut TEAM_BLUE_CLUTS: [AlignedClut; MAX_TEAM_CLUT_SLOTS] = [
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+    AlignedClut([0; 256]),
+];
+
 pub struct SharedAssets {
     pub data_ptr: *const u8,
     pub data_len: usize,
     pub tex_ptrs: [*const c_void; MAX_SHARED_TEXTURES],
     pub vram_used_bytes: usize,
+    team_clut_slot: [u8; MAX_SHARED_TEXTURES],
     slab_ptr: *mut u8,
     slab_cap: usize,
 }
@@ -203,6 +222,7 @@ impl SharedAssets {
             data_len,
             tex_ptrs: [ptr::null(); MAX_SHARED_TEXTURES],
             vram_used_bytes: 0,
+            team_clut_slot: [u8::MAX; MAX_SHARED_TEXTURES],
             slab_ptr,
             slab_cap,
         };
@@ -216,6 +236,7 @@ impl SharedAssets {
         self.data_len = data_len;
         self.tex_ptrs = [ptr::null(); MAX_SHARED_TEXTURES];
         self.vram_used_bytes = 0;
+        self.team_clut_slot = [u8::MAX; MAX_SHARED_TEXTURES];
         if data_ptr.is_null() || data_len < 32 {
             return;
         }
@@ -241,6 +262,80 @@ impl SharedAssets {
                 self.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
             }
         }
+        // Pre-bake hardware Red/Blue CLUT palettes for Multiplayer Spartan (Cyborg) olive-green armor parts
+        // once at level load (immutable during rendering -> 0 GE DMA hazard, 1-pass draw, 0 flicker).
+        if let Some(models) = shared_models(bytes, hdr) {
+            if let Some(cyborg) = models.iter().find(|m| m.model_id == ModelId::Cyborg as u32) {
+                if let Some(parts) = model_parts(bytes, cyborg) {
+                    let mut next_slot = 0usize;
+                    for part in parts {
+                        if part.preset >= SurfacePreset::Additive as u8 {
+                            continue;
+                        }
+                        let ti = part.texture_index as usize;
+                        if ti >= textures.len()
+                            || ti >= MAX_SHARED_TEXTURES
+                            || self.team_clut_slot[ti] != u8::MAX
+                            || next_slot >= MAX_TEAM_CLUT_SLOTS
+                        {
+                            continue;
+                        }
+                        let tx = &textures[ti];
+                        let n = if tx.bpp == 4 { 16usize } else { 256usize };
+                        let pal_off = tx.palette_offset as usize;
+                        if pal_off + n * 4 > bytes.len() {
+                            continue;
+                        }
+                        let mut greenish = 0usize;
+                        for ci in 0..n {
+                            let c = u32::from_le_bytes([
+                                bytes[pal_off + ci * 4],
+                                bytes[pal_off + ci * 4 + 1],
+                                bytes[pal_off + ci * 4 + 2],
+                                bytes[pal_off + ci * 4 + 3],
+                            ]);
+                            let r = c & 0xFF;
+                            let g = (c >> 8) & 0xFF;
+                            let b = (c >> 16) & 0xFF;
+                            if g > b + 4 && g >= r {
+                                greenish += 1;
+                            }
+                        }
+                        // Only recolor armor textures (256/256 olive-green); preserve pure gold visor (0/256)!
+                        if greenish < n / 4 {
+                            continue;
+                        }
+                        let red_dst = &mut (*core::ptr::addr_of_mut!(TEAM_RED_CLUTS))[next_slot].0;
+                        let blue_dst = &mut (*core::ptr::addr_of_mut!(TEAM_BLUE_CLUTS))[next_slot].0;
+                        for ci in 0..n {
+                            let c = u32::from_le_bytes([
+                                bytes[pal_off + ci * 4],
+                                bytes[pal_off + ci * 4 + 1],
+                                bytes[pal_off + ci * 4 + 2],
+                                bytes[pal_off + ci * 4 + 3],
+                            ]);
+                            let r = c & 0xFF;
+                            let g = (c >> 8) & 0xFF;
+                            let b = (c >> 16) & 0xFF;
+                            let a = (c >> 24) & 0xFF;
+                            let v = (r * 64 + g * 168 + b * 24) >> 8;
+                            // Halo CE Crimson Red Team armor
+                            let rr = ((v * 336) >> 8).min(255);
+                            let rg = ((v * 56) >> 8).min(255);
+                            let rb = ((v * 48) >> 8).min(255);
+                            red_dst[ci] = rr | (rg << 8) | (rb << 16) | (a << 24);
+                            // Halo CE Cobalt Blue Team armor
+                            let br = ((v * 56) >> 8).min(255);
+                            let bg = ((v * 114) >> 8).min(255);
+                            let bb = ((v * 344) >> 8).min(255);
+                            blue_dst[ci] = br | (bg << 8) | (bb << 16) | (a << 24);
+                        }
+                        self.team_clut_slot[ti] = next_slot as u8;
+                        next_slot += 1;
+                    }
+                }
+            }
+        }
         sys::sceKernelDcacheWritebackAll();
     }
 
@@ -264,10 +359,12 @@ impl SharedAssets {
         bytes: &[u8],
         textures: &[PackModelTexture],
         tex_idx: u16,
+        team_clut: u8,
         bound_tex: &mut u16,
         tex_changes: &mut u32,
     ) {
-        if tex_idx == *bound_tex {
+        let cache_key = tex_idx | ((team_clut as u16) << 12);
+        if cache_key == *bound_tex {
             return;
         }
         if (tex_idx as usize) < textures.len()
@@ -275,7 +372,14 @@ impl SharedAssets {
             && !self.tex_ptrs[tex_idx as usize].is_null()
         {
             let tx = &textures[tex_idx as usize];
-            let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
+            let slot = self.team_clut_slot[tex_idx as usize] as usize;
+            let pal_ptr = if team_clut == 1 && slot < MAX_TEAM_CLUT_SLOTS {
+                core::ptr::addr_of!((*core::ptr::addr_of!(TEAM_RED_CLUTS))[slot].0) as *const c_void
+            } else if team_clut == 2 && slot < MAX_TEAM_CLUT_SLOTS {
+                core::ptr::addr_of!((*core::ptr::addr_of!(TEAM_BLUE_CLUTS))[slot].0) as *const c_void
+            } else {
+                bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void
+            };
             sys::sceGuEnable(GuState::Texture2D);
             if tx.bpp == 4 {
                 sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0x0F, 0);
@@ -297,7 +401,7 @@ impl SharedAssets {
         } else {
             sys::sceGuDisable(GuState::Texture2D);
         }
-        *bound_tex = tex_idx;
+        *bound_tex = cache_key;
     }
 
     /// Draw one `PackModel` at the current GUM Model matrix (returns triangles drawn).
@@ -325,7 +429,7 @@ impl SharedAssets {
             } else {
                 sys::sceGuDisable(GuState::Blend);
             }
-            self.bind_texture(bytes, textures, part.texture_index, bound_tex, tex_changes);
+            self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
             if let Some(verts) = model_part_vertices(bytes, part) {
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
@@ -350,6 +454,7 @@ impl SharedAssets {
         model: &PackModel,
         clip_kind: u8,
         anim_time: f32,
+        team_clut: u8,
         dyn_tint: u32,
         allow_extra_pass: bool,
         bound_tex: &mut u16,
@@ -461,7 +566,7 @@ impl SharedAssets {
             } else {
                 sys::sceGuDisable(GuState::Blend);
             }
-            self.bind_texture(bytes, textures, part.texture_index, bound_tex, tex_changes);
+            self.bind_texture(bytes, textures, part.texture_index, team_clut, bound_tex, tex_changes);
 
             if (part.flags & PART_FLAG_SKINNED) != 0 {
                 if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
@@ -629,10 +734,12 @@ impl SharedAssets {
                 let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
                 sys::sceGumTranslate(&pos);
                 sys::sceGumRotateZ(p.yaw);
+                let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
                 tris += self.draw_skinned_model(
                     cm,
                     pack_format::ANIM_CLIP_DIE,
                     t_die,
+                    if is_mp { 1 } else { 0 },
                     0,
                     false,
                     &mut bound_tex,
@@ -643,7 +750,14 @@ impl SharedAssets {
 
         // 1. Enemies (culled by distance + frustum, Step 3.8)
         let ppos_e = world.player().pos;
-        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 45.0 * 45.0 } else { 95.0 * 95.0 };
+        let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
+        let max_bip_d2: f32 = if world.script_vm.mission_id == 0 {
+            45.0 * 45.0
+        } else if is_mp {
+            180.0 * 180.0
+        } else {
+            95.0 * 95.0
+        };
         for (i, b) in world.bipeds.iter().enumerate() {
             if i == world.player_index || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
                 continue;
@@ -695,10 +809,12 @@ impl SharedAssets {
                 } else {
                     0
                 };
-                if b.model_id == 14 {
-                    // Blood Gulch Multiplayer Spartan Bots: distinct Cobalt Blue (team 1) vs Crimson Red (team 0) armor!
-                    btint = if b.team == 1 { 0x00D8_5814 } else { 0x0018_22D0 };
-                } else if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
+                let team_clut: u8 = if is_mp && b.model_id == 14 {
+                    if b.team == 1 { 2 } else { 1 }
+                } else {
+                    0
+                };
+                if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
                     btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
                 }
                 let (draw_clip, draw_phase) = if b.health <= 0.0 {
@@ -710,6 +826,7 @@ impl SharedAssets {
                     m,
                     draw_clip,
                     draw_phase,
+                    team_clut,
                     btint,
                     tris < 2_200,
                     &mut bound_tex,
