@@ -65,6 +65,24 @@ Every item MUST be verified both via **host `cargo test` parity traces** AND **4
 
 ---
 
+
+### Completed Batch 2 Real-Hardware & PPSSPP Parity Audit (`3ce2b12` — 10/10 Resolved)
+
+| # | Area | Reported Defect | Verified Root Cause & Fix |
+|---|---|---|---|
+| 9 | `a10` | Talking characters (Sgt. Johnson, Marines, Crewmen) mouths not moving | Generated anatomical chin/mouth hinge skinning (`limb 11`) for human talkers lacking `frame jawbone`, driven by retail `snd!` `mouth_data` |
+| 10 | `a10`/`a30` | Blurry, low-fidelity skyboxes | Cooked skybox models at LOD `3` with `256×256` (`threshold`, `basis`, `ring dusk`, `horizon land`) & `512×128` (`galaxy`, `clouds dusk`) textures |
+| 11 | `a10` | Herky-jerky unnatural character walking | 2-tick `recorded_animations` keyframes, yaw lerp + walk velocity EMA smoothing, softened procedural gait cadence/bob |
+| 12 | `a10` | Master Chief white/silver & standing half outside `cryotube_1` | Superhigh LOD `4` `cyborg` + `256×256` `cyborg multipurpose` Olive-Drab Sage Green MJOLNIR + Metallic Gold visor, reclined inside `cryotube_1` via `"driver"` seat marker |
+| 13 | `a10` | Cryo Bay upper observation booth empty & Sam T-posing | Fixed 3 root causes: waist-height floor snap (stopped ceiling-roof teleport), BSP `sgla` translucent glass (`alpha = 46`), `Crewman` `marine.antr` fallback (4 clips) + `4 MB` `SHARED_PACK_CAP` |
+| 14 | `a10` | Cannot exit cryo tube + cryo-exit sound looping infinitely | Fixed `audio.rs` (`st.looping = is_music && entry.is_loop != 0`), `VEHICLE_TEST_SEAT_LIST` in cryo tube, and `[D-Left]`/`[Square]` cryo exit once door opens |
+| 15 | `a10` | Armed with weapon, `598` ammo & reticle during Cryo Bay tutorial | Enforced retail unarmed `starting_profile` (`0` ammo/grenades, firing disabled) and hid top-left weapon/ammo/grenade visor & reticle while unarmed |
+| 16 | `a10` | HUD text overlap (`Checkpoint... Done`) & truncated invert-look prompt | Expanded `PackHudMessage.text` to `128` bytes, aligned button labels to PSP control preset, separated checkpoint banner & 2-line wrapped tutorial prompt |
+| 17 | `a10` | Invert-look prompt & PC/PSP key mapping clarity | Exposed `[D-Right]`/`[Circle]` (`Q`/`Tab`/`D` on PPSSPP) cancel/invert toggle & `[D-Up]`/`[Cross]` (`Space`/`S`) accept during prompts |
+| 18 | `a10`/`a30` | Standard Halo CE fall damage & death animation | Ported `ChupathingyCE` `biped_falling_damage` (`<-14.5 wu/s` / `z < -45` instant death, `7.2..11.8 wu/s` scaled impact) + 22-tick 3rd-person collapsing `ModelId::Cyborg` death body & orbiting death camera |
+
+*See `.agents/skills/game-porting/SKILL.md` for the full cross-layer porting lessons table.*
+
 ## 4. Build, Cook & Thermal Verification Protocol
 
 - **Thermal Guard (MANDATORY):** Run `python3 <HOME>/.gemini/antigravity/scratch/check_temp.py` before/after compiles, cooks, and PPSSPP runs. Always pass `CARGO_BUILD_JOBS=1`. If `soc_avg >= 56.0°C`, wait 60s before continuing.

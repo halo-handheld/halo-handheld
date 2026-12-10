@@ -19,6 +19,18 @@
   6. [x] `a30` Opening lifepod crash cutscene (`camera_set_first_person chief` cockpit tracking, `camera_set_relative`, `near_plane = 0.01`, `intro_pod_fly`/`intro_pod_fly_2`)
   7. [x] `a10` Tutorial Cryo Bay characters (`characters\crewman\crewman` for Sam & Tech Officer, plus `jackal`/`captain`/`marine` in `shared.hpak`)
   8. [x] `a10` Cryo Tube status & player positioning (`unit_enter_vehicle` seat camera/lock, translucent frosted `cryotube_1` glass, full-clearance `1.15 wu` animated door on `unit_open`/`unit_close`)
+- **Completed Batch 2 Parity Audit (`3ce2b12`, 10/10 Host + PPSSPP Visually Verified; 78/78 tests passing):**
+  9. [x] Talking human jaw lip-sync (`marine_armored`/Sgt. Johnson, `marine`, `crewman` anatomical `limb 11` chin hinge + `snd!` `mouth_data`)
+  10. [x] High-fidelity skyboxes (LOD `3`, `256×256` & `512×128` rectangular power-of-two textures)
+  11. [x] Smooth character walking (2-tick `recorded_animations`, yaw lerp + velocity EMA, smooth gait)
+  12. [x] Hero Master Chief polish (`cyborg` Superhigh LOD `4`, `256×256` Olive-Drab Sage Green MJOLNIR + Metallic Gold visor, reclined inside `cryotube_1`)
+  13. [x] Cryo Bay observation booth Tech Officer & Sam visible and animated (waist-height floor snap fixing ceiling teleport, translucent BSP `sgla` glass `alpha = 46`, `Crewman` `marine.antr` 4 clips, `SHARED_PACK_CAP = 4 MB`, `MAX_SHARED_TEXTURES = 256`)
+  14. [x] Cryo-tube exit (`[D-Left]`/`[Square]`, `VEHICLE_TEST_SEAT_LIST`) & one-shot SFX loop fix (`audio.rs:913`)
+  15. [x] Unarmed `a10` tutorial (`starting_profile`, `0` ammo/grenades, weapon/ammo/reticle hidden while unarmed)
+  16. [x] Non-overlapping, non-truncated HUD (`PackHudMessage.text = [u8; 128]`, accurate PSP button prompts, separated `Checkpoint... Done` row)
+  17. [x] Invert-look prompt accept/cancel buttons (`[D-Up]`/`[Cross]` & `[D-Right]`/`[Circle]`) + PC PPSSPP keymap documentation
+  18. [x] Standard Halo CE fall damage (`ChupathingyCE` `biped_falling_damage`) + 3rd-person collapsing `ModelId::Cyborg` death animation & death camera
+- **Porting Institutional Knowledge:** See `.agents/skills/game-porting/SKILL.md` for all cross-layer parity requirements, difficulties encountered, and proven solutions from this port.
 
 ---
 
