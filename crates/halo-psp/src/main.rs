@@ -524,6 +524,9 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
     if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         return world.spawn_bloodgulch_bots();
     }
+    if mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+        return world.spawn_battlecreek_bots();
+    }
     let mut loaded_encounters = 0usize;
     let _m = mission_by_id(mission_id);
     if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
@@ -605,9 +608,20 @@ unsafe fn psp_main_inner() {
     };
 
     // Boot map selection flags: `map_bloodgulch.flag`, `map_a30.flag`, else `a10` (Pillar of Autumn).
-    let prefer_bg = file_exists_z(b"ms0:/PSP/GAME/HALO/map_bloodgulch.flag\0");
-    let prefer_a30 = !prefer_bg && file_exists_z(b"ms0:/PSP/GAME/HALO/map_a30.flag\0");
-    let pack_loaded = if prefer_bg {
+    let prefer_bc = file_exists_z(b"ms0:/PSP/GAME/HALO/map_beavercreek.flag\0");
+    let prefer_bg = !prefer_bc && file_exists_z(b"ms0:/PSP/GAME/HALO/map_bloodgulch.flag\0");
+    let prefer_a30 = !prefer_bc && !prefer_bg && file_exists_z(b"ms0:/PSP/GAME/HALO/map_a30.flag\0");
+    let pack_loaded = if prefer_bc {
+        try_load_file(
+            &[
+                b"ms0:/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| n > 40 && parse_header(&boot_mem.section_slot_a.as_slice()[..n]).is_some())
+        .map(|(n, ci)| (n, if ci == 0 { 11 } else { 0 }))
+    } else if prefer_bg {
         try_load_file(
             &[
                 b"ms0:/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak\0",
@@ -644,6 +658,7 @@ unsafe fn psp_main_inner() {
         Some((n, 0)) => (Some(n), "A10"),
         Some((n, 1)) => (Some(n), "A30"),
         Some((n, 10)) => (Some(n), "BG"),
+        Some((n, 11)) => (Some(n), "BC"),
         Some((n, _)) => (Some(n), "B30"),
         None => (None, "NONE"),
     };
@@ -677,7 +692,9 @@ unsafe fn psp_main_inner() {
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
-        let sh_paths: &[&[u8]] = if map_tag == "BG" {
+        let sh_paths: &[&[u8]] = if map_tag == "BC" {
+            &[b"ms0:/PSP/GAME/HALO/packs/beavercreek/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+        } else if map_tag == "BG" {
             &[b"ms0:/PSP/GAME/HALO/packs/bloodgulch/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
         } else if map_tag == "A30" {
             &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
@@ -795,7 +812,9 @@ unsafe fn psp_main_inner() {
         let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/voice_stress.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
     };
-    let mut active_mission_id: u8 = if map_tag == "BG" {
+    let mut active_mission_id: u8 = if map_tag == "BC" {
+        pack_format::campaign::BATTLE_CREEK_MISSION_ID
+    } else if map_tag == "BG" {
         pack_format::campaign::BLOOD_GULCH_MISSION_ID
     } else if map_tag == "A30" {
         1
@@ -859,10 +878,13 @@ unsafe fn psp_main_inner() {
     let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0");
-    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg;
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc;
     if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let _ = world.spawn_bloodgulch_bots();
+    } else if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+        world.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        let _ = world.spawn_battlecreek_bots();
     }
     let start_screen = if test_menu_flag || !automated_run {
         MenuScreen::MainMenu
@@ -1214,7 +1236,7 @@ unsafe fn psp_main_inner() {
         );
         if !cutscene_freezes_game {
             world.tick_pad(pad_tick, col_world);
-            world.step_bloodgulch_slayer();
+            world.step_multiplayer_slayer();
             // 1:1 Halo CE Tutorial Action Helpers:
             // Allow [Cross] (Accept) and [Circle] (Cancel / Toggle Invert) in addition to [D-Up]/[D-Right] during prompts!
             if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
@@ -1408,7 +1430,7 @@ unsafe fn psp_main_inner() {
                     apply_controls_to_world(world, &controls_cfg);
                     audio::stop_script_music();
                     audio::stop_script_dialog();
-                    let apply_unarmed = active_mission_id != pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+                    let apply_unarmed = active_mission_id != pack_format::campaign::BLOOD_GULCH_MISSION_ID && active_mission_id != pack_format::campaign::BATTLE_CREEK_MISSION_ID;
                     let _ = prop_renderer::load_map_props(world, adir, apply_unarmed);
                     let _ = script_loader::load_map_scripts(world, adir);
                     if !shared_ptr.is_null() {
@@ -1693,8 +1715,8 @@ unsafe fn psp_main_inner() {
             };
             sys::sceGumLoadMatrix(&view_mat);
 
-            // Outdoor sky dome only on outdoor missions
-            if view_cfg.distant_terrain != 0 {
+            // Outdoor sky dome + retail skybox model on ALL outdoor missions (a30, Blood Gulch, Battle Creek, etc.)
+            if view_cfg.distant_terrain != 0 || mission_by_id(active_mission_id).is_outdoor {
                 sys::sceGuDisable(GuState::Fog);
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuDisable(GuState::DepthTest);

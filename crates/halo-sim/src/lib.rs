@@ -938,6 +938,7 @@ impl World {
         }
         self.last_shot_hit = false;
         self.aim_assist_active = false;
+        self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
 
         // 0. Phase 6: Step vehicles (enter/exit, Warthog driving/turret/AI gunner, Banshee flight, dropships)
         self.step_vehicles(cv, col);
@@ -1811,7 +1812,7 @@ impl World {
         self.spawn_facing = 2.15;
 
         // 2 Drivable Warthogs outside Red Base & Blue Base (exact retail Blood Gulch positions!)
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [87.5, -148.0, 0.45], 2.20);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 0.45], 2.20);
         let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
 
         let mut count = 0usize;
@@ -1844,25 +1845,106 @@ impl World {
         count
     }
 
-    /// 30 Hz Slayer Bot Match manager for Blood Gulch (`mission_id == 10`):
+    /// Battle Creek Multiplayer Slayer vs. Spartan Combat Bots (`beavercreek.map`, mission_id == 11).
+    /// Uses exact retail Xbox `beavercreek.map` Red Base (`x ~ 22..30`) & Blue Base (`x ~ -2..6`) spawns!
+    pub fn spawn_battlecreek_bots(&mut self) -> usize {
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.last_damage_ticks = 0;
+        self.fp_weapon.unarmed = false;
+
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = [22.50, 13.71, -0.18];
+            p.yaw = core::f32::consts::PI; // facing -X across the creek toward Blue Base!
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 4;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+        }
+        self.spawn_pos = [22.50, 13.71, -0.18];
+        self.spawn_facing = core::f32::consts::PI;
+
+        let mut count = 0usize;
+        // 3 Red Team Ally Spartan Bots (exact retail beavercreek team=0 spawns)
+        let red_spawns: [([f32; 3], f32, u8); 3] = [
+            ([24.97, 17.00, -0.18], core::f32::consts::PI, 0),
+            ([24.83, 10.47, -0.18], core::f32::consts::PI, 1),
+            ([21.42, 11.43, -0.18], -3.05, 0),
+        ];
+        for &(pos, yaw, weap) in &red_spawns {
+            if let Ok(bi) = self.spawn_ai_actor(7, 0, weap, pos, yaw, 0, 0) {
+                self.ai[bi].alert_ticks = 900;
+                count += 1;
+            }
+        }
+        // 5 Blue Team Enemy Spartan Bots (exact retail beavercreek team=1 spawns & mid-creek)
+        let blue_spawns: [([f32; 3], f32, u8); 5] = [
+            ([11.38, 18.55, -0.18], 0.0, 0),
+            ([11.28, 8.58, -0.18], 0.0, 1),
+            ([6.70, 15.43, -0.18], 0.0, 0),
+            ([5.74, 10.53, -0.12], 0.0, 0),
+            ([2.35, 19.38, -0.18], 0.0, 1),
+        ];
+        for &(pos, yaw, weap) in &blue_spawns {
+            if let Ok(bi) = self.spawn_ai_actor(7, 1, weap, pos, yaw, 0, 0) {
+                self.ai[bi].alert_ticks = 900;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn step_bloodgulch_slayer(&mut self) {
+        self.step_multiplayer_slayer();
+    }
+
+    /// 30 Hz Slayer Bot Match manager for Blood Gulch (`10`) & Battle Creek (`11`):
     /// tracks kills/deaths, respawns defeated Red/Blue Spartan bots after 3s (`90` ticks),
     /// and respawns the player cleanly at Red Base after death cam.
-    pub fn step_bloodgulch_slayer(&mut self) {
-        if self.script_vm.mission_id != pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+    pub fn step_multiplayer_slayer(&mut self) {
+        let mid = self.script_vm.mission_id;
+        let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        if !is_bg && !is_bc {
             return;
         }
-        const RED_RESPAWNS: [[f32; 3]; 4] = [
+        const BG_RED: [[f32; 3]; 4] = [
             [98.49, -157.64, 1.75],
             [94.42, -156.70, 1.75],
             [91.89, -157.78, 1.75],
             [86.75, -157.66, 0.35],
         ];
-        const BLUE_RESPAWNS: [[f32; 3]; 4] = [
+        const BG_BLUE: [[f32; 3]; 4] = [
             [43.91, -80.68, 1.75],
             [41.54, -82.79, 1.75],
             [39.59, -89.48, 0.35],
             [44.15, -77.48, 1.75],
         ];
+        const BC_RED: [[f32; 3]; 4] = [
+            [22.50, 13.71, -0.18],
+            [24.97, 17.00, -0.18],
+            [24.83, 10.47, -0.18],
+            [27.04, 18.03, -0.18],
+        ];
+        const BC_BLUE: [[f32; 3]; 4] = [
+            [2.35, 19.38, -0.18],
+            [6.70, 15.43, -0.18],
+            [3.03, 10.55, -0.12],
+            [5.76, 17.05, -0.12],
+        ];
+        let (red_sp, blue_sp, red_yaw, blue_yaw) = if is_bg {
+            (&BG_RED, &BG_BLUE, 2.15f32, -1.00f32)
+        } else {
+            (&BC_RED, &BC_BLUE, core::f32::consts::PI, 0.0f32)
+        };
 
         // Player respawn at Red Base once death cam finishes
         let pi = self.player_index;
@@ -1870,18 +1952,21 @@ impl World {
             self.mp_deaths = self.mp_deaths.saturating_add(1);
         }
         if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks >= 90 {
-            let sp = RED_RESPAWNS[(self.tick_count as usize) % RED_RESPAWNS.len()];
+            let sp = red_sp[(self.tick_count as usize) % red_sp.len()];
             let p = &mut self.bipeds[pi];
             p.pos = sp;
             p.vel = [0.0; 3];
-            p.yaw = 2.15;
+            p.yaw = red_yaw;
             p.pitch = 0.0;
             p.health = p.max_health;
             p.shield = p.max_shield;
+            p.death_ticks = 0;
+            p.anim_clip = 0;
             p.grenades = 4;
             p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
             p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
             self.death_cam_ticks = 0;
+            self.last_damage_ticks = 0;
             self.pending_death_revert = false;
         }
 
@@ -1907,9 +1992,9 @@ impl World {
                     let team = self.bipeds[bi].team;
                     let idx = ((self.tick_count as usize) + bi) % 4;
                     let (sp, yaw) = if team == 0 {
-                        (RED_RESPAWNS[idx], 2.15)
+                        (red_sp[idx], red_yaw)
                     } else {
-                        (BLUE_RESPAWNS[idx], -1.00)
+                        (blue_sp[idx], blue_yaw)
                     };
                     let b = &mut self.bipeds[bi];
                     b.active = true;
@@ -1918,11 +2003,14 @@ impl World {
                     b.yaw = yaw;
                     b.health = b.max_health.max(75.0);
                     b.shield = b.max_shield.max(75.0);
+                    b.death_ticks = 0;
+                    b.anim_clip = 0;
+                    b.anim_phase = 0.0;
                     b.grenades = 2;
                     b.wake();
                     self.ai[bi].enabled = true;
                     self.ai[bi].home_pos = sp;
-                    self.ai[bi].alert_ticks = 300;
+                    self.ai[bi].alert_ticks = 900;
                 }
             }
         }
@@ -4529,6 +4617,21 @@ mod tier2_opence_parity_tests {
         }
         assert_eq!(w.mp_kills, 1, "Killing Blue Spartan bot must increment Red score!");
         assert!(w.bipeds[blue_idx].active && w.bipeds[blue_idx].health >= 75.0, "Blue bot must respawn with full health!");
+    }
+
+    #[test]
+    fn battlecreek_bots_and_damage_indicator_decay() {
+        extern crate std;
+        let mut w = World::new([22.5, 13.7, -0.18], core::f32::consts::PI);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        let n = w.spawn_battlecreek_bots();
+        assert_eq!(n, 8, "Battle Creek must spawn 3 Red + 5 Blue Spartan bots");
+        w.last_damage_ticks = 24;
+        for _ in 0..30 {
+            w.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
+            w.step_multiplayer_slayer();
+        }
+        assert_eq!(w.last_damage_ticks, 0, "Red damage indicator must decay to 0 and never stay stuck!");
     }
 
 }

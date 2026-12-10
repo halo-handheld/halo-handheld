@@ -539,7 +539,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let bkind = world.script_vm.banner_kind;
     if bkind != 0 && world.script_vm.banner_ticks > 0 {
         let m = mission_by_id(world.script_vm.mission_id);
-        if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+        if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
             let mut sbuf = StackBuf::<48>::new();
             let _ = write!(&mut sbuf, "SLAYER  RED {}  -  {} BLUE", world.mp_kills, world.mp_deaths);
             let stxt = sbuf.as_str();

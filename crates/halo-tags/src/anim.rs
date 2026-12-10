@@ -283,12 +283,18 @@ pub fn extract_character_anims_styled(
     }
     let abase = (anim_va - map.magic_delta) as usize;
 
-    // Collect (anim_index, lower_name)
+    // Collect (anim_index, lower_name) for FULL-BODY BASE animations ONLY (`anim_type == 0`).
+    // Overlay animations (`anim_type == 1`, e.g. `stand rifle ar fire-1`) store delta rotations for only 2-3 recoil bones
+    // and would collapse all other 16 bones to identity if played as a full-body base clip!
     let mut names: Vec<(usize, String)> = Vec::with_capacity(anim_cnt as usize);
     for ai in 0..(anim_cnt as usize) {
         let ao = abase + ai * 180;
         if ao + 180 > map.data.len() {
             break;
+        }
+        let anim_type = r_u16(&map.data, ao + 0x20).unwrap_or(0);
+        if anim_type != 0 {
+            continue;
         }
         let raw = &map.data[ao..ao + 32];
         let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
@@ -308,7 +314,7 @@ pub fn extract_character_anims_styled(
         [
             (0, true, 10, &["stand rifle idle", "alert rifle idle", "stand pistol idle", "alert pistol idle", "stand unarmed idle", "idle"]),
             (1, true, 12, &["stand rifle move-front", "alert rifle move-front", "stand pistol move-front", "alert pistol move-front", "flee pistol move-front", "move-front"]),
-            (2, false, 8, &["stand rifle ar fire-1", "stand pistol pp fire-1", "stand pistol hp fire-1", "fire-1"]),
+            (2, false, 8, &["stand rifle idle", "stand pistol idle", "alert rifle idle", "alert pistol idle", "idle"]),
             (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
         ]
     };

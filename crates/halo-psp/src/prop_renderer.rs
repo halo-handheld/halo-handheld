@@ -1544,7 +1544,13 @@ pub unsafe fn draw_sky_prop(
         return 0;
     }
 
-    let norm_scale = target_radius / model.radius.max(1.0);
+    let ex = model.center[0].abs() + model.scale[0].abs();
+    let ey = model.center[1].abs() + model.scale[1].abs();
+    let ez = model.center[2].abs() + model.scale[2].abs();
+    let max_ext = psp_math::sqrtf_approx(ex * ex + ey * ey + ez * ez)
+        .max(model.radius)
+        .max(1.0);
+    let norm_scale = (target_radius * 0.72) / max_ext;
 
     sys::sceGuDisable(GuState::Fog);
     sys::sceGuDisable(GuState::DepthTest);

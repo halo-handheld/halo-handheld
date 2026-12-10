@@ -229,6 +229,30 @@ pub unsafe fn draw_menu(
             );
         }
 
+        MenuScreen::MultiplayerSelect => {
+            draw_halo_panel(48, 22, 432, 62);
+            draw_text_large(96, 34, COL_HALO_HEADER, "MULTIPLAYER (SLAYER BOTS)");
+
+            draw_halo_panel(48, 78, 432, 222);
+            let sy = 96 + (menu.cursor as i16) * 28;
+            draw_selection_bar(56, sy - 3, 424, sy + 20);
+
+            let items = [
+                "BLOOD GULCH  (RED VS BLUE + WARTHOGS)",
+                "BATTLE CREEK  (RED VS BLUE CANYON)",
+                "BACK",
+            ];
+            for (i, label) in items.iter().enumerate() {
+                let y = 98 + (i as i16) * 28;
+                let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_large(68, y, col, label);
+            }
+            let st = menu.status_str();
+            if !st.is_empty() {
+                draw_text_small(68, 200, COL_HALO_GOLD, st);
+            }
+            draw_text_small(48, 250, COL_HALO_MUTED, "[X] SELECT MAP   [O] BACK");
+        }
         MenuScreen::DifficultySelect => {
             let pm = mission_by_id(menu.pending_mission_id);
             draw_screen_header("CHOOSE DIFFICULTY");

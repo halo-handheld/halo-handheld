@@ -17,6 +17,7 @@ pub enum MenuScreen {
     None,
     MainMenu,
     MissionSelect,
+    MultiplayerSelect,
     DifficultySelect,
     PauseMenu,
     ControlsMenu,
@@ -118,7 +119,7 @@ impl MenuState {
     /// or Controls opened from Main Menu) where the 3D Halo Ringworld & title theme are active.
     pub fn is_frontend(&self) -> bool {
         match self.screen {
-            MenuScreen::MainMenu | MenuScreen::DifficultySelect => true,
+            MenuScreen::MainMenu | MenuScreen::MultiplayerSelect | MenuScreen::DifficultySelect => true,
             MenuScreen::MissionSelect | MenuScreen::ControlsMenu => {
                 self.return_screen != MenuScreen::PauseMenu
             }
@@ -184,6 +185,7 @@ impl MenuState {
             MenuScreen::None => 0,
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
+            MenuScreen::MultiplayerSelect => 3,                      // Blood Gulch, Battle Creek, BACK
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => 6,
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
@@ -330,17 +332,10 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         2 => {
-                            let bg_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
-                            if (self.installed_missions_mask & (1u16 << bg_id)) != 0 {
-                                self.pending_mission_id = bg_id;
-                                self.difficulty_return_screen = MenuScreen::MainMenu;
-                                self.screen = MenuScreen::DifficultySelect;
-                                self.cursor = self.selected_difficulty as usize;
-                                self.last_sfx = MenuSfx::Forward;
-                            } else {
-                                self.set_status("BLOOD GULCH PACK MISSING");
-                                self.last_sfx = MenuSfx::Error;
-                            }
+                            self.return_screen = MenuScreen::MainMenu;
+                            self.screen = MenuScreen::MultiplayerSelect;
+                            self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
                         }
                         3 => {
                             self.return_screen = MenuScreen::MainMenu;
@@ -384,6 +379,38 @@ impl MenuState {
                         self.screen = self.return_screen;
                         self.cursor = 0;
                         self.last_sfx = MenuSfx::Back;
+                    }
+                }
+            }
+            MenuScreen::MultiplayerSelect => {
+                if back {
+                    self.screen = self.return_screen;
+                    self.cursor = 2;
+                    self.last_sfx = MenuSfx::Back;
+                } else if confirm {
+                    match self.cursor {
+                        0 | 1 => {
+                            let mid = if self.cursor == 0 {
+                                pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                            } else {
+                                pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                            };
+                            if (self.installed_missions_mask & (1u16 << mid)) != 0 {
+                                self.pending_mission_id = mid;
+                                self.difficulty_return_screen = MenuScreen::MultiplayerSelect;
+                                self.screen = MenuScreen::DifficultySelect;
+                                self.cursor = self.selected_difficulty as usize;
+                                self.last_sfx = MenuSfx::Forward;
+                            } else {
+                                self.set_status("MAP PACK NOT INSTALLED");
+                                self.last_sfx = MenuSfx::Error;
+                            }
+                        }
+                        _ => {
+                            self.screen = self.return_screen;
+                            self.cursor = 2;
+                            self.last_sfx = MenuSfx::Back;
+                        }
                     }
                 }
             }

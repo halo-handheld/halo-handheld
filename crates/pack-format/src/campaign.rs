@@ -7,7 +7,8 @@
 use crate::ViewConfig;
 
 pub const BLOOD_GULCH_MISSION_ID: u8 = 10;
-pub const CAMPAIGN_MISSION_COUNT: usize = 11;
+pub const BATTLE_CREEK_MISSION_ID: u8 = 11;
+pub const CAMPAIGN_MISSION_COUNT: usize = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -208,6 +209,23 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         bsp_count: 1,
         is_outdoor: true,
         has_vehicles: true,
+        default_view: ViewConfig::HALO_OUTDOOR,
+        next_mission_id: None,
+    },
+    MissionDef {
+        id: 11,
+        code: "beavercreek",
+        title: "BATTLE CREEK (BOTS)",
+        subtitle: "MULTIPLAYER SLAYER - RED VS BLUE BOTS",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE CREEK & TELEPORTERS",
+            "DEFEND RED BASE",
+            "DOMINATE BATTLE CREEK SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: false,
         default_view: ViewConfig::HALO_OUTDOOR,
         next_mission_id: None,
     },

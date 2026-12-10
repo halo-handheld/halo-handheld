@@ -619,24 +619,25 @@ impl SharedAssets {
             }
         }
 
-        // 0b. Standard Halo CE 3rd-person Master Chief death body & collapse animation when player dies!
+        // 0b. Standard Halo CE 3rd-person Master Chief death body using real skinned Bungie `stand landing-dead` clip!
         if world.death_cam_ticks > 0 {
             if let Some(cm) = cyborg_m.or(marine_m) {
                 let p = world.player();
-                // Smooth 22-tick Halo CE collapse from standing to sprawled flat on the ground
-                let t_fall = (world.death_cam_ticks as f32 / 22.0).clamp(0.0, 1.0);
-                let ease = t_fall * t_fall * (3.0 - 2.0 * t_fall);
-                let drop_z = -0.06 * ease;
-                let pitch_fall = -1.48 * ease; // falls backward onto ground (~85 deg)
-                let roll_fall = 0.28 * ease;
+                let t_die = (world.death_cam_ticks as f32 / 30.0).min(0.95);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] + drop_z + 0.08 * ease };
+                let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
                 sys::sceGumTranslate(&pos);
                 sys::sceGumRotateZ(p.yaw);
-                sys::sceGumRotateY(pitch_fall);
-                sys::sceGumRotateX(roll_fall);
-                tris += self.draw_model(cm, &mut bound_tex, tex_changes);
+                tris += self.draw_skinned_model(
+                    cm,
+                    pack_format::ANIM_CLIP_DIE,
+                    t_die,
+                    0,
+                    false,
+                    &mut bound_tex,
+                    tex_changes,
+                );
             }
         }
 
@@ -644,7 +645,7 @@ impl SharedAssets {
         let ppos_e = world.player().pos;
         let max_bip_d2: f32 = if world.script_vm.mission_id == 0 { 45.0 * 45.0 } else { 95.0 * 95.0 };
         for (i, b) in world.bipeds.iter().enumerate() {
-            if i == world.player_index || !b.active || b.health <= 0.0 {
+            if i == world.player_index || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
                 continue;
             }
             let edx = b.pos[0] - ppos_e[0];
@@ -700,10 +701,15 @@ impl SharedAssets {
                 } else if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
                     btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
                 }
+                let (draw_clip, draw_phase) = if b.health <= 0.0 {
+                    (pack_format::ANIM_CLIP_DIE, (b.death_ticks as f32 / 30.0).min(0.95))
+                } else {
+                    (b.anim_clip, b.anim_phase)
+                };
                 tris += self.draw_skinned_model(
                     m,
-                    b.anim_clip,
-                    b.anim_phase,
+                    draw_clip,
+                    draw_phase,
                     btint,
                     tris < 2_200,
                     &mut bound_tex,
