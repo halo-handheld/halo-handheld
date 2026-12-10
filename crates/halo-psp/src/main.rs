@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
 mod hud;
+mod near_clip;
 mod fp_renderer;
 mod prop_renderer;
 mod script_loader;
@@ -1565,19 +1566,16 @@ unsafe fn psp_main_inner() {
             // Retail Halo CE interior close-up near plane (`0.015 wu`) so Cortana & over-the-shoulder shots never clip!
             (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
-            // Keep near_plane=0.16 strictly < PLAYER_RADIUS (0.20 wu) so walls NEVER clip up close,
-            // while tightening far_plane per map for crisp 16-bit depth precision!
             let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
                 72.0f32
             } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                148.0f32
+                142.0f32
             } else {
-                168.0f32
+                165.0f32
             };
-            (0.16f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+            (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
         } else {
-            // Indoor near_plane=0.15 (< PLAYER_RADIUS=0.20) so corridor walls never clip up close!
-            (0.15f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
+            (0.32f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
         if hs_cam_active && world.hs_vm.near_clip_override > 0.001 {
             near_plane = world.hs_vm.near_clip_override.clamp(0.008, 2.0);
@@ -1596,10 +1594,6 @@ unsafe fn psp_main_inner() {
         } else {
             0.63707f32
         };
-
-        sys::sceGumMatrixMode(MatrixMode::Projection);
-        sys::sceGumLoadIdentity();
-        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
 
         let in_death_cam = !hs_cam_active && world.death_cam_ticks > 0;
         let sh_off = world.hs_vm.shake_offset;
@@ -1694,6 +1688,38 @@ unsafe fn psp_main_inner() {
             [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
         };
         let (right, cam_up) = (right_hs, up_hs);
+        // Adaptive wall-safe near_plane: uses high near_plane (~0.48 wu outdoors -> 3.2x sharper 16-bit Z at 100 wu!)
+        // in open areas, and smoothly tightens down to 0.20 wu (< PLAYER_RADIUS=0.24) when hugging a wall!
+        if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
+            let mut min_clear = 0.80f32;
+            let probes = [
+                [1.0f32, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, -1.0],
+                fwd,
+            ];
+            for dir in probes {
+                if let Some(h) = raycast_world(cam_pos, dir, min_clear, col_world) {
+                    if h.t < min_clear {
+                        min_clear = h.t;
+                    }
+                }
+            }
+            let max_near = if player.crouching {
+                0.30f32
+            } else if is_outdoor {
+                0.52f32
+            } else {
+                0.36f32
+            };
+            let min_near = if is_outdoor { 0.20f32 } else { 0.18f32 };
+            near_plane = (min_clear * 0.78).clamp(min_near, max_near);
+        }
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumLoadIdentity();
+        sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
         let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, near_plane, far_plane);
 
         let mut triangles_drawn: u32 = 0;
@@ -1752,6 +1778,8 @@ unsafe fn psp_main_inner() {
                     triangles_drawn += prop_renderer::draw_sky_prop(
                         sky_prop_bytes,
                         cam_pos,
+                        fwd,
+                        near_plane,
                         0,
                         (far_plane * 0.72).clamp(24.0, 220.0),
                         &mut texture_changes,
@@ -1782,6 +1810,8 @@ unsafe fn psp_main_inner() {
                     triangles_drawn += prop_renderer::draw_sky_prop(
                         sky_prop_bytes,
                         cam_pos,
+                        fwd,
+                        near_plane,
                         1,
                         1200.0,
                         &mut texture_changes,
@@ -1795,6 +1825,8 @@ unsafe fn psp_main_inner() {
                         triangles_drawn += prop_renderer::draw_sky_prop(
                             sky_prop_bytes,
                             cam_pos,
+                            fwd,
+                            near_plane,
                             1,
                             (far_plane * 0.65).clamp(40.0, 180.0),
                             &mut texture_changes,
@@ -1915,20 +1947,26 @@ unsafe fn psp_main_inner() {
                             }
                         } else if let Some(verts) = cluster_vertices(bytes, cl) {
                             sys::sceGuDisable(GuState::Texture2D);
-                            sys::sceGumMatrixMode(MatrixMode::Model);
-                            sys::sceGumLoadIdentity();
-                            let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
-                            let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
-                            sys::sceGumTranslate(&trans);
-                            sys::sceGumScale(&scl);
-                            sys::sceGumDrawArray(
-                                GuPrimitive::Triangles,
-                                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
-                                verts.len() as i32,
-                                ptr::null_mut(),
-                                verts.as_ptr() as *const c_void,
-                            );
-                            triangles_drawn += (verts.len() / 3) as u32;
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 0.05) {
+                                triangles_drawn += near_clip::draw_clipped_pack_tris(
+                                    verts, cl.center, cl.scale, cam_pos, fwd, near_plane + 0.015,
+                                );
+                            } else {
+                                sys::sceGumMatrixMode(MatrixMode::Model);
+                                sys::sceGumLoadIdentity();
+                                let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
+                                let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
+                                sys::sceGumTranslate(&trans);
+                                sys::sceGumScale(&scl);
+                                sys::sceGumDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                    verts.len() as i32,
+                                    ptr::null_mut(),
+                                    verts.as_ptr() as *const c_void,
+                                );
+                                triangles_drawn += (verts.len() / 3) as u32;
+                            }
                         }
                     }
 
@@ -1990,27 +2028,34 @@ unsafe fn psp_main_inner() {
                             }
                             bound_tex = b.texture_index;
                         }
-                        if cmd.cluster_idx != bound_cluster {
-                            sys::sceGumMatrixMode(MatrixMode::Model);
-                            sys::sceGumLoadIdentity();
-                            let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
-                            let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
-                            sys::sceGumTranslate(&trans);
-                            sys::sceGumScale(&scl);
-                            bound_cluster = cmd.cluster_idx;
-                        }
                         if let Some(verts) = batch_vertices(bytes, b) {
-                            sys::sceGumDrawArray(
-                                GuPrimitive::Triangles,
-                                VertexType::TEXTURE_16BIT
-                                    | VertexType::COLOR_5650
-                                    | VertexType::VERTEX_16BIT
-                                    | VertexType::TRANSFORM_3D,
-                                verts.len() as i32,
-                                ptr::null_mut(),
-                                verts.as_ptr() as *const c_void,
-                            );
-                            triangles_drawn += (verts.len() / 3) as u32;
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 0.05) {
+                                triangles_drawn += near_clip::draw_clipped_pack_tris(
+                                    verts, cl.center, cl.scale, cam_pos, fwd, near_plane + 0.015,
+                                );
+                                bound_cluster = u16::MAX;
+                            } else {
+                                if cmd.cluster_idx != bound_cluster {
+                                    sys::sceGumMatrixMode(MatrixMode::Model);
+                                    sys::sceGumLoadIdentity();
+                                    let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
+                                    let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
+                                    sys::sceGumTranslate(&trans);
+                                    sys::sceGumScale(&scl);
+                                    bound_cluster = cmd.cluster_idx;
+                                }
+                                sys::sceGumDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::TEXTURE_16BIT
+                                        | VertexType::COLOR_5650
+                                        | VertexType::VERTEX_16BIT
+                                        | VertexType::TRANSFORM_3D,
+                                    verts.len() as i32,
+                                    ptr::null_mut(),
+                                    verts.as_ptr() as *const c_void,
+                                );
+                                triangles_drawn += (verts.len() / 3) as u32;
+                            }
                         }
                     }
 
@@ -2056,7 +2101,7 @@ unsafe fn psp_main_inner() {
                                 tile_is_far[ti] = true;
                             }
 
-                            let force_far = !hs_cam_active && near_tile_tris > 2_800;
+                            let force_far = !hs_cam_active && near_tile_tris > 6_500;
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 {
                                 // Skip steep vertical cliff-spanning heightmap tiles (their real cliffs live in solid BSP!)
                                 if tile.aabb_max[2] - tile.aabb_min[2] <= 10.0 && far_list_len < far_list.len() {
@@ -2064,12 +2109,17 @@ unsafe fn psp_main_inner() {
                                     far_list_len += 1;
                                 }
                             } else if let Some(batches) = far_tile_near_batches(bytes, tile) {
-                                sys::sceGumMatrixMode(MatrixMode::Model);
-                                sys::sceGumLoadIdentity();
-                                let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
-                                let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
-                                sys::sceGumTranslate(&trans);
-                                sys::sceGumScale(&scl);
+                                let tile_needs_clip = near_clip::aabb_crosses_near(
+                                    tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 0.05,
+                                );
+                                if !tile_needs_clip {
+                                    sys::sceGumMatrixMode(MatrixMode::Model);
+                                    sys::sceGumLoadIdentity();
+                                    let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
+                                    let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
+                                    sys::sceGumTranslate(&trans);
+                                    sys::sceGumScale(&scl);
+                                }
                                 for b in batches {
                                     if b.texture_index != bound_tex {
                                         if (b.texture_index as usize) < textures.len()
@@ -2093,14 +2143,20 @@ unsafe fn psp_main_inner() {
                                         bound_tex = b.texture_index;
                                     }
                                     if let Some(verts) = batch_vertices(bytes, b) {
-                                        sys::sceGumDrawArray(
-                                            GuPrimitive::Triangles,
-                                            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
-                                            verts.len() as i32,
-                                            ptr::null_mut(),
-                                            verts.as_ptr() as *const c_void,
-                                        );
-                                        let nt = (verts.len() / 3) as u32;
+                                        let nt = if tile_needs_clip {
+                                            near_clip::draw_clipped_pack_tris(
+                                                verts, tile.center, tile.scale, cam_pos, fwd, near_plane + 0.015,
+                                            )
+                                        } else {
+                                            sys::sceGumDrawArray(
+                                                GuPrimitive::Triangles,
+                                                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                                verts.len() as i32,
+                                                ptr::null_mut(),
+                                                verts.as_ptr() as *const c_void,
+                                            );
+                                            (verts.len() / 3) as u32
+                                        };
                                         near_tile_tris += nt;
                                         triangles_drawn += nt;
                                     }
@@ -2109,6 +2165,8 @@ unsafe fn psp_main_inner() {
                         }
 
                         if far_list_len > 0 {
+                            // Bias coarse far heightmap slightly deeper so it NEVER Z-fights with real BSP cliffs!
+                            sys::sceGuDepthRange(65480, 0);
                             sys::sceGuDisable(GuState::CullFace);
                             let sheet_idx = fhdr.far_sheet_tex_index as usize;
                             if sheet_idx < textures.len() && sheet_idx < MAX_CACHED_TEXTURES && !tex_pixel_ptrs[sheet_idx].is_null() {
@@ -2144,6 +2202,7 @@ unsafe fn psp_main_inner() {
                                     triangles_drawn += ftris;
                                 }
                             }
+                            sys::sceGuDepthRange(65535, 0);
                             sys::sceGuColor(0xFFFF_FFFF);
                             sys::sceGuEnable(GuState::CullFace);
                         }

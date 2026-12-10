@@ -17,7 +17,7 @@ use pack_format::prop_pack::{
 };
 use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
-    IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3,
+    IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4,
     ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat,
     VertexType,
 };
@@ -1514,6 +1514,8 @@ pub unsafe fn draw_world_props(
 pub unsafe fn draw_sky_prop(
     bytes: &[u8],
     cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    near_plane: f32,
     preferred_sky_idx: u8,
     target_radius: f32,
     tex_changes: &mut u32,
@@ -1559,16 +1561,17 @@ pub unsafe fn draw_sky_prop(
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
 
-    sys::sceGumMatrixMode(MatrixMode::Model);
-    sys::sceGumLoadIdentity();
-    let wp = ScePspFVector3 { x: cam_pos[0], y: cam_pos[1], z: cam_pos[2] };
-    sys::sceGumTranslate(&wp);
-    let ns = ScePspFVector3 { x: norm_scale, y: norm_scale, z: norm_scale };
-    sys::sceGumScale(&ns);
-    let ctr = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
-    let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
-    sys::sceGumTranslate(&ctr);
-    sys::sceGumScale(&scl);
+    let world_center = [
+        cam_pos[0] + model.center[0] * norm_scale,
+        cam_pos[1] + model.center[1] * norm_scale,
+        cam_pos[2] + model.center[2] * norm_scale,
+    ];
+    let world_scale = [
+        model.scale[0] * norm_scale,
+        model.scale[1] * norm_scale,
+        model.scale[2] * norm_scale,
+    ];
+    let clip_z = near_plane + 0.02;
 
     let mut tris = 0u32;
     let mut last_tex: u16 = u16::MAX;
@@ -1634,17 +1637,14 @@ pub unsafe fn draw_sky_prop(
                 last_blend = part.blend;
             }
 
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::TEXTURE_16BIT
-                    | VertexType::COLOR_5650
-                    | VertexType::VERTEX_16BIT
-                    | VertexType::TRANSFORM_3D,
-                verts.len() as i32,
-                ptr::null_mut(),
-                verts.as_ptr() as *const c_void,
+            tris += crate::near_clip::draw_clipped_prop_tris(
+                verts,
+                world_center,
+                world_scale,
+                cam_pos,
+                cam_fwd,
+                clip_z,
             );
-            tris += pt_tris;
         }
     }
 
