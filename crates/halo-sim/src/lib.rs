@@ -1715,6 +1715,17 @@ impl World {
                             let sl = sqrtf_approx(sx * sx + sy * sy).max(1e-4);
                             self.last_damage_dir = [sx / sl, sy / sl];
                             self.last_damage_ticks = 24;
+                        } else if self.ai[bi].enabled && self.bipeds[bi].health > 0.0 && owner_idx < MAX_BIPEDS && self.bipeds[owner_idx].team != self.bipeds[bi].team {
+                            // Halo CE `actor_stimulus.c`: immediately react when shot from behind, turn toward attacker, evade, & alert squad!
+                            let atk_pos = self.bipeds[owner_idx].pos;
+                            self.ai[bi].alert_ticks = 300;
+                            self.ai[bi].last_known_pos = atk_pos;
+                            self.ai[bi].target_idx = owner_idx as i16;
+                            self.bipeds[bi].wake();
+                            if (self.ai[bi].actor_kind == 2 || self.ai[bi].actor_kind == 7) && self.ai[bi].evade_ticks == 0 && (ps > 0.0 && self.bipeds[bi].shield <= 0.0 || dmg >= 15.0) {
+                                self.ai[bi].evade_ticks = 14;
+                                self.ai[bi].strafe_dir = -self.ai[bi].strafe_dir;
+                            }
                         }
                         self.emit_damage_audio(bi, ps, ph);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
@@ -4632,6 +4643,37 @@ mod tier2_opence_parity_tests {
             w.step_multiplayer_slayer();
         }
         assert_eq!(w.last_damage_ticks, 0, "Red damage indicator must decay to 0 and never stay stuck!");
+    }
+
+    #[test]
+    fn halo_ce_ai_parity_reflex_grenade_dodge_melee_and_lead() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        // Spawn Blue Spartan Bot facing AWAY (+X) at x=5.0
+        let bi = w.spawn_ai_actor(7, 1, 0, [5.0, 0.0, 0.0], 0.0, 0, 0).expect("spartan");
+        assert_eq!(w.ai[bi].target_idx, -1);
+
+        // 1. Shoot bot from behind -> projectile hits -> immediate stimulus reflex locks target & alerts!
+        let _ = w.spawn_projectile(ProjectileKind::Bullet, 0, [4.6, 0.0, 0.5], [16.0, 0.0, 0.0], 10);
+        w.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
+        assert_eq!(w.ai[bi].target_idx, 0, "Shot-from-behind AI must lock onto attacker!");
+        assert!(w.ai[bi].alert_ticks >= 250, "Shot-from-behind AI must become alerted!");
+
+        // 2. Drop a live FragGrenade right next to bot -> must trigger evade dodge away from grenade!
+        let _ = w.spawn_projectile(ProjectileKind::FragGrenade, 0, [5.5, 0.0, 0.1], [0.0, 0.0, 0.0], 60);
+        let view = crate::ai::AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.ai[bi].evade_ticks > 0, "Spartan/Elite must dodge live grenade!");
+        assert!(w.bipeds[bi].vel[0] < -0.5, "Must evade AWAY from grenade at +X!");
+
+        // 3. Close-quarters melee lunge: place Spartan at 1.1 wu from player -> melee hits player!
+        let mut wm = World::new([0.0, 0.0, 0.0], 0.0);
+        let mi = wm.spawn_ai_actor(7, 1, 0, [1.1, 0.0, 0.0], core::f32::consts::PI, 0, 0).expect("melee bot");
+        wm.ai[mi].alert_ticks = 200;
+        let sh_before = wm.player().shield;
+        let view_m = crate::ai::AiViewParams::from_player(&wm);
+        wm.step_ai(CollisionWorld::EMPTY, &[], &[], view_m, false);
+        assert!(wm.player().shield < sh_before, "Close-quarters Spartan/Elite must melee-lunge player!");
     }
 
 }

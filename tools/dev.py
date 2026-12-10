@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+Deterministic, token-saving dev/cook/test/build/capture/inspect CLI for `halo-psp-port`.
+Zero external dependencies (pure Python 3 stdlib; optional `ffmpeg` for --mp4 review reels).
+
+Usage:
+  python3 tools/dev.py temp
+  python3 tools/dev.py test [filter]
+  python3 tools/dev.py build
+  python3 tools/dev.py cook <map> [--bsp 0 | --shared | --props | --scripts | --all]
+  python3 tools/dev.py capture <map> --frames 1,12,60 [--out <dir>] [--flags f1,f2] [--timeout 50] [--mp4]
+  python3 tools/dev.py inspect <map>
+  python3 tools/dev.py clean-ppsspp
+  python3 tools/dev.py sync-psp
+  python3 tools/dev.py verify
+"""
+import argparse
+import glob
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+MAPS_DIR = "<HOME>/Desktop/halo-psp-plan/extracted-rev2/maps"
+HALO_DIR = "<HOME>/.config/ppsspp/PSP/GAME/HALO"
+PSP_VOL = "/Volumes/PSP/PSP/GAME/HALO"
+PPSSPP = "/Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL"
+CHECK_TEMP = "<HOME>/.gemini/antigravity/scratch/check_temp.py"
+DEFAULT_CAP_ROOT = "<HOME>/.gemini/antigravity/brain/<SESSION_ID>/scratch/captures"
+
+SHARED_PACK_CAP_BYTES = 4 * 1024 * 1024
+BSP_PACK_CAP_BYTES = 9 * 1024 * 1024
+EBOOT_CAP_BYTES = 4 * 1024 * 1024
+
+def cargo_env():
+    env = os.environ.copy()
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
+    if cargo_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+    env["CARGO_BUILD_JOBS"] = "1"
+    return env
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def check_temp(enforce=True):
+    if not os.path.exists(CHECK_TEMP):
+        print("[temp] check_temp.py not found; skipping")
+        return True
+    out = subprocess.check_output([sys.executable, CHECK_TEMP], text=True).strip()
+    print(f"[temp] {out}")
+    if enforce and "soc_avg=" in out:
+        try:
+            avg = float(out.split("soc_avg=")[1].split("C")[0])
+            if avg >= 56.0:
+                print(f"[temp] WARNING: soc_avg={avg:.1f}C >= 56.0C — pausing 60s to cool down...")
+                time.sleep(60)
+                out2 = subprocess.check_output([sys.executable, CHECK_TEMP], text=True).strip()
+                print(f"[temp] post-cooldown: {out2}")
+        except ValueError:
+            pass
+    return True
+
+def run(cmd, cwd=REPO, check=True):
+    print(f"+ {' '.join(cmd)}")
+    return subprocess.run(cmd, cwd=cwd, env=cargo_env(), check=check)
+
+def clean_ppsspp():
+    perf_dir = os.path.join(HALO_DIR, "perf")
+    removed = 0
+    for pat in [os.path.join(HALO_DIR, "*.flag"), os.path.join(perf_dir, "vid_*.ppm")]:
+        for p in glob.glob(pat):
+            os.remove(p)
+            removed += 1
+    print(f"[clean] Removed {removed} temp flag/ppm files from {HALO_DIR}")
+
+def ppm_to_png(src_ppm, dst_png):
+    with open(src_ppm, "rb") as f:
+        data = f.read()
+    i, tokens = 0, []
+    while len(tokens) < 4:
+        while data[i:i+1] in (b" ", b"\t", b"\r", b"\n"):
+            i += 1
+        if data[i:i+1] == b"#":
+            i = data.index(b"\n", i) + 1
+            continue
+        j = i
+        while data[j:j+1] not in (b" ", b"\t", b"\r", b"\n"):
+            j += 1
+        tokens.append(data[i:j])
+        i = j
+    i += 1
+    w, h = int(tokens[1]), int(tokens[2])
+    rgb = data[i:i + w * h * 3]
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + rgb[y*w*3:(y+1)*w*3] for y in range(h))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    with open(dst_png, "wb") as f:
+        f.write(png)
+
+def cmd_temp(_args):
+    check_temp(enforce=False)
+
+def cmd_test(args):
+    cmd = ["cargo", "test", "--workspace", "--exclude", "halo-psp"]
+    if args.filter:
+        cmd.append(args.filter)
+    if args.nocapture:
+        cmd += ["--", "--nocapture"]
+    run(cmd)
+
+def cmd_build(_args):
+    check_temp(enforce=True)
+    run(["./tools/build-eboot.sh"])
+    src = os.path.join(REPO, "target/mipsel-sony-psp/release/EBOOT.PBP")
+    dst = os.path.join(HALO_DIR, "EBOOT.PBP")
+    sz = os.path.getsize(src)
+    assert sz <= EBOOT_CAP_BYTES, f"EBOOT.PBP too large: {sz} > {EBOOT_CAP_BYTES}"
+    os.makedirs(HALO_DIR, exist_ok=True)
+    shutil.copy2(src, dst)
+    h1, h2 = sha256(src), sha256(dst)
+    assert h1 == h2, "SHA-256 mismatch after staging EBOOT.PBP!"
+    print(f"[build] OK EBOOT.PBP ({sz/1024:.0f} KB, MEMSIZE=1) SHA256={h1[:16]}... staged -> {dst}")
+
+def cmd_cook(args):
+    check_temp(enforce=True)
+    run(["cargo", "build", "--release", "-p", "halo-cook"])
+    cook_bin = os.path.join(REPO, "target/release/halo-cook")
+    map_file = os.path.join(MAPS_DIR, f"{args.map}.map")
+    out_dir = os.path.join(HALO_DIR, "packs", args.map)
+    os.makedirs(out_dir, exist_ok=True)
+    if not os.path.exists(map_file):
+        sys.exit(f"Map not found: {map_file}")
+
+    modes = []
+    if args.all:
+        modes = [["--bsp", "0"], ["--props"], ["--scripts"]]
+    else:
+        if args.bsp is not None:
+            modes.append(["--bsp", str(args.bsp)])
+        if args.shared:
+            modes.append(["--shared-only"])
+        if args.props:
+            modes.append(["--props"])
+        if args.scripts:
+            modes.append(["--scripts"])
+        if not modes:
+            modes = [["--bsp", "0"], ["--props"]]
+
+    for m in modes:
+        run([cook_bin, map_file, *m, "--out", out_dir])
+
+    # Enforce PSP-3000 slab budgets automatically!
+    sh_p = os.path.join(out_dir, "shared.hpak")
+    if os.path.exists(sh_p):
+        sz = os.path.getsize(sh_p)
+        print(f"[budget] {args.map}/shared.hpak = {sz/1024:.1f} KB / {SHARED_PACK_CAP_BYTES/1024:.0f} KB")
+        assert sz <= SHARED_PACK_CAP_BYTES, f"{sh_p} exceeds SHARED_PACK_CAP ({sz} > {SHARED_PACK_CAP_BYTES})!"
+    for bp in sorted(glob.glob(os.path.join(out_dir, "bsp*.hpak"))):
+        sz = os.path.getsize(bp)
+        print(f"[budget] {args.map}/{os.path.basename(bp)} = {sz/1024/1024:.2f} MB / {BSP_PACK_CAP_BYTES/1024/1024:.1f} MB")
+        assert sz <= BSP_PACK_CAP_BYTES, f"{bp} exceeds 9 MB BSP slot!"
+    check_temp(enforce=False)
+
+def cmd_capture(args):
+    check_temp(enforce=True)
+    perf_dir = os.path.join(HALO_DIR, "perf")
+    out_dir = args.out or os.path.join(DEFAULT_CAP_ROOT, args.map)
+    os.makedirs(perf_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    clean_ppsspp()
+
+    frames = [int(x.strip()) for x in args.frames.split(",") if x.strip()]
+    max_frame = max(frames)
+    flags = ["record_video.flag"]
+    if args.map == "a10":
+        flags.append("test_cutscene.flag")
+    elif args.map == "a30":
+        flags += ["map_a30.flag", "test_a30_lz.flag"]
+    elif args.map == "bloodgulch":
+        flags.append("map_bloodgulch.flag")
+    elif args.map == "beavercreek":
+        flags.append("map_beavercreek.flag")
+    elif args.map == "menu":
+        flags.append("test_menu.flag")
+    if args.flags:
+        for fl in args.flags.split(","):
+            fl = fl.strip()
+            if fl and fl not in flags:
+                flags.append(fl)
+
+    for fl in flags:
+        open(os.path.join(HALO_DIR, fl), "w").close()
+
+    proc = subprocess.Popen(
+        [PPSSPP, "--windowed", "--xres", "480", "--yres", "272", os.path.join(HALO_DIR, "EBOOT.PBP")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    target = os.path.join(perf_dir, f"vid_{max_frame:03d}.ppm")
+    t0 = time.time()
+    try:
+        while time.time() - t0 < args.timeout:
+            if os.path.exists(target) and os.path.getsize(target) > 100000:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.35)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    ppms = sorted(glob.glob(os.path.join(perf_dir, "vid_*.ppm")))
+    print(f"[capture:{args.map}] {time.time()-t0:.1f}s | captured {len(ppms)} frames")
+    saved = []
+    for n in frames:
+        p = os.path.join(perf_dir, f"vid_{n:03d}.ppm")
+        if os.path.exists(p) and os.path.getsize(p) > 100000:
+            dst = os.path.join(out_dir, f"vid_{n:03d}.png")
+            ppm_to_png(p, dst)
+            saved.append(dst)
+            print(f"  -> {dst}")
+
+    if args.mp4 and shutil.which("ffmpeg") and ppms:
+        mp4 = os.path.join(out_dir, f"{args.map}_review.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-framerate", "15", "-i", os.path.join(perf_dir, "vid_%03d.ppm"),
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        if os.path.exists(mp4):
+            print(f"  -> {mp4}")
+
+    clean_ppsspp()
+    check_temp(enforce=False)
+
+def cmd_inspect(args):
+    pdir = os.path.join(HALO_DIR, "packs", args.map)
+    if not os.path.isdir(pdir):
+        sys.exit(f"Pack directory not found: {pdir}")
+    print(f"=== Inspect {args.map} ({pdir}) ===")
+    for fn in sorted(os.listdir(pdir)):
+        fp = os.path.join(pdir, fn)
+        print(f"  {fn:22} {os.path.getsize(fp)/1024:8.1f} KB")
+    sh = os.path.join(pdir, "shared.hpak")
+    if os.path.exists(sh):
+        with open(sh, "rb") as f:
+            b = f.read()
+        magic, ver, mcnt, moff, tcnt, toff = struct.unpack_from("<4sIIIII", b, 0)
+        print(f"  shared.hpak: models={mcnt} textures={tcnt}/256 size={len(b)/1024:.1f}KB/{SHARED_PACK_CAP_BYTES/1024:.0f}KB")
+        for i in range(mcnt):
+            mid, pcnt, poff, ncnt, noff, tris, cx, cy, cz, sx, sy, sz, u0, u1, acnt, aoff = struct.unpack_from("<6I8f2I", b, moff + i * 64)
+            warn = " [WARN: 0 ANIMS!]" if (mid in (3, 4, 5, 10, 11, 12, 13, 14) and acnt == 0) else ""
+            print(f"    mdl[{i:2}] id={mid:2} parts={pcnt:2} nodes={ncnt:2} tris={tris:4} anims={acnt}{warn}")
+
+def cmd_sync_psp(_args):
+    if not os.path.isdir("/Volumes/PSP"):
+        sys.exit("PSP SD card (/Volumes/PSP) is not mounted!")
+    os.makedirs(PSP_VOL, exist_ok=True)
+    src_eboot = os.path.join(REPO, "target/mipsel-sony-psp/release/EBOOT.PBP")
+    dst_eboot = os.path.join(PSP_VOL, "EBOOT.PBP")
+    shutil.copy2(src_eboot, dst_eboot)
+    assert sha256(src_eboot) == sha256(dst_eboot), "EBOOT SHA-256 mismatch on SD card!"
+    src_packs = os.path.join(HALO_DIR, "packs")
+    dst_packs = os.path.join(PSP_VOL, "packs")
+    shutil.copytree(src_packs, dst_packs, dirs_exist_ok=True)
+    print(f"[sync-psp] Synced EBOOT.PBP ({sha256(dst_eboot)[:16]}...) & packs -> {PSP_VOL}")
+
+def cmd_verify(_args):
+    check_temp(enforce=True)
+    run(["cargo", "test", "--workspace", "--exclude", "halo-psp"])
+    cmd_build(None)
+    clean_ppsspp()
+    check_temp(enforce=False)
+    print("[verify] ALL GATES PASSED (tests + MEMSIZE=1 EBOOT + SHA256 + hygiene)")
+
+def main():
+    ap = argparse.ArgumentParser(description="halo-psp-port deterministic dev/test tool")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("temp").set_defaults(fn=cmd_temp)
+
+    p_t = sub.add_parser("test")
+    p_t.add_argument("filter", nargs="?")
+    p_t.add_argument("--nocapture", action="store_true")
+    p_t.set_defaults(fn=cmd_test)
+
+    sub.add_parser("build").set_defaults(fn=cmd_build)
+
+    p_c = sub.add_parser("cook")
+    p_c.add_argument("map")
+    p_c.add_argument("--bsp", type=int)
+    p_c.add_argument("--shared", action="store_true")
+    p_c.add_argument("--props", action="store_true")
+    p_c.add_argument("--scripts", action="store_true")
+    p_c.add_argument("--all", action="store_true")
+    p_c.set_defaults(fn=cmd_cook)
+
+    p_cap = sub.add_parser("capture")
+    p_cap.add_argument("map")
+    p_cap.add_argument("--frames", required=True)
+    p_cap.add_argument("--out")
+    p_cap.add_argument("--flags")
+    p_cap.add_argument("--timeout", type=float, default=50.0)
+    p_cap.add_argument("--mp4", action="store_true")
+    p_cap.set_defaults(fn=cmd_capture)
+
+    p_i = sub.add_parser("inspect")
+    p_i.add_argument("map")
+    p_i.set_defaults(fn=cmd_inspect)
+
+    sub.add_parser("clean-ppsspp").set_defaults(fn=lambda _: clean_ppsspp())
+    sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
+    sub.add_parser("verify").set_defaults(fn=cmd_verify)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

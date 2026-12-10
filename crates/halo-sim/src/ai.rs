@@ -93,6 +93,15 @@ pub struct AiState {
     pub strafe_ticks: u8,
     pub home_pos: [f32; 3],
     pub cluster_index: i16,
+    /// Elite / Spartan combat evade side-lunge timer (`actor_type_elite.c`).
+    pub evade_ticks: u8,
+    /// Close-quarters melee lunge cooldown (`action_charge.c`).
+    pub melee_cd: u8,
+    /// Consecutive ticks blocked against a rock/wall/vehicle (`actor_moving.c`).
+    pub stuck_ticks: u8,
+    /// Map-control waypoint cursor for multiplayer bot roaming (Blood Gulch / Battle Creek).
+    pub patrol_wp: u8,
+    pub prev_pos: [f32; 3],
 }
 
 impl AiState {
@@ -122,6 +131,11 @@ impl AiState {
         strafe_ticks: 0,
         home_pos: [0.0; 3],
         cluster_index: -1,
+        evade_ticks: 0,
+        melee_cd: 0,
+        stuck_ticks: 0,
+        patrol_wp: 0,
+        prev_pos: [0.0; 3],
     };
 }
 
@@ -340,22 +354,71 @@ fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn actor_sight_range_wu(actor_kind: u8) -> f32 {
     match actor_kind {
-        2 => 11.5, // Elite (~35 m)
-        0 | 1 => 10.0, // Marine / Crewman (~30 m)
-        _ => 8.5,  // Grunt / Jackal (~26 m)
+        7 => 34.0,     // Spartan Bot (~103 m — full Blood Gulch / Battle Creek canyon vision!)
+        2 => 22.0,     // Elite (~67 m)
+        0 | 1 | 5 | 6 => 18.0, // Marine / Crewman / Captain (~55 m)
+        _ => 15.0,     // Grunt / Jackal (~46 m)
     }
 }
 
-fn actor_move_speed_wu(actor_kind: u8, behavior: AiBehavior) -> f32 {
+fn actor_move_speed_wu(actor_kind: u8, behavior: AiBehavior, evading: bool) -> f32 {
     let base = match actor_kind {
-        2 => 1.55, // Elite
-        0 | 1 => 1.35, // Marine
-        _ => 1.15, // Grunt
+        7 => 2.15,     // Spartan Bot (matches Master Chief sprint speed!)
+        2 => 1.80,     // Elite (agile Covenant warrior)
+        0 | 1 | 5 | 6 => 1.55, // Marine
+        _ => 1.25,     // Grunt / Jackal
     };
-    match behavior {
-        AiBehavior::Flee => base * 1.25,
-        AiBehavior::TakeCover => base * 1.10,
-        _ => base,
+    let mult = if evading {
+        1.55
+    } else {
+        match behavior {
+            AiBehavior::Flee => 1.30,
+            AiBehavior::TakeCover => 1.20,
+            AiBehavior::MoveToFiringPos => 1.08,
+            _ => 1.0,
+        }
+    };
+    base * mult
+}
+
+#[inline]
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    while a > core::f32::consts::PI {
+        a -= core::f32::consts::TAU;
+    }
+    while a < -core::f32::consts::PI {
+        a += core::f32::consts::TAU;
+    }
+    a
+}
+
+fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
+    if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [86.5, -142.0, 0.50], // Red Base front
+            [74.0, -130.0, 0.70], // Red side hill
+            [68.0, -118.0, 0.60], // Mid-canyon ridge
+            [81.0, -112.0, 1.30], // East cliff overlook
+            [56.0, -124.0, 0.70], // West cliff cave path
+            [60.0, -104.0, 0.55], // Blue mid-field
+            [49.5, -93.0, 0.50],  // Blue Base front
+            [43.5, -82.0, 1.75],  // Blue Base roof
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [22.5, 13.7, -0.18], // Red Base courtyard
+            [17.0, 17.5, -0.18], // Red north flank
+            [17.0, 10.0, -0.18], // Red south flank
+            [13.5, 13.7, -0.35], // Creek center bridge
+            [11.3, 18.5, -0.18], // North boulder overlook
+            [11.3, 8.6, -0.18],  // South boulder overlook
+            [6.7, 15.4, -0.18],  // Blue Base front
+            [3.0, 10.6, -0.15],  // Blue Base flank
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
+    } else {
+        None
     }
 }
 
@@ -454,6 +517,8 @@ impl World {
         ai.fp_slice_start = fp_slice_start;
         ai.fp_slice_count = fp_slice_count;
         ai.home_pos = pos;
+        ai.prev_pos = pos;
+        ai.patrol_wp = (idx as u8) % 8;
         ai.grenade_cd = 150 + ((idx as u16 * 37) % 120);
         ai.strafe_dir = if (idx & 1) == 0 { 1 } else { -1 };
         self.ai[idx] = ai;
@@ -748,29 +813,28 @@ impl World {
         let my_max_shield = self.bipeds[idx].max_shield;
         let actor_kind = self.ai[idx].actor_kind;
         let weapon_kind = self.ai[idx].weapon_kind;
+        let is_mp_bot = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
 
-        // Tick down cooldowns scaled by update interval
         self.ai[idx].fire_cd = self.ai[idx].fire_cd.saturating_sub(dt_scale as u8);
         self.ai[idx].grenade_cd = self.ai[idx].grenade_cd.saturating_sub(dt_scale);
         self.ai[idx].alert_ticks = self.ai[idx].alert_ticks.saturating_sub(dt_scale);
         self.ai[idx].strafe_ticks = self.ai[idx].strafe_ticks.saturating_sub(dt_scale as u8);
+        self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.saturating_sub(dt_scale as u8);
+        self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_scale as u8);
 
-        // --- Step 4.3: Perception (Sight + Hearing) ---
         let (sy, cy) = sim_sin_cos(my_yaw);
         let fwd_xy = [cy, sy];
         let sight_range = actor_sight_range_wu(actor_kind);
         let sight_range_sq = sight_range * sight_range;
 
-        // Stagger expensive LOS raycasts every 4 ticks per actor when scheduler is on (~7.5 Hz LOS),
-        // reusing cached `seen_target` in between; always check every tick in parity mode (`!scheduler_enabled`).
         let do_los_scan = !scheduler_enabled
             || ((self.tick_count as usize + idx) & 3) == 0
             || self.ai[idx].target_idx < 0;
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         if do_los_scan {
-            // Collect up to 2 nearest in-cone opposing candidates before raycasting!
-            let mut cands: [(usize, f32, [f32; 3]); 2] = [(usize::MAX, f32::MAX, [0.0; 3]); 2];
+            let mut cands: [(usize, f32, [f32; 3]); 3] = [(usize::MAX, f32::MAX, [0.0; 3]); 3];
             for ti in 0..MAX_BIPEDS {
                 if ti == idx {
                     continue;
@@ -784,10 +848,10 @@ impl World {
                 let dy = t_eye[1] - my_eye[1];
                 let dz = t_eye[2] - my_eye[2];
                 let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 > sight_range_sq || d2 < 1e-6 || d2 >= cands[1].1 {
+                if d2 > sight_range_sq || d2 < 1e-6 || d2 >= cands[2].1 {
                     continue;
                 }
-                if d2 > 2.5 * 2.5 && self.ai[idx].alert_ticks == 0 {
+                if d2 > 3.2 * 3.2 && self.ai[idx].alert_ticks == 0 {
                     let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
                     let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
                     if dot_fwd < 0.25 {
@@ -795,10 +859,14 @@ impl World {
                     }
                 }
                 if d2 < cands[0].1 {
+                    cands[2] = cands[1];
                     cands[1] = cands[0];
                     cands[0] = (ti, d2, t_eye);
-                } else {
+                } else if d2 < cands[1].1 {
+                    cands[2] = cands[1];
                     cands[1] = (ti, d2, t_eye);
+                } else {
+                    cands[2] = (ti, d2, t_eye);
                 }
             }
             for &(ti, d2, t_eye) in &cands {
@@ -808,13 +876,13 @@ impl World {
                 let dist = sqrtf_approx(d2);
                 let dir = [(t_eye[0] - my_eye[0]) / dist, (t_eye[1] - my_eye[1]) / dist, (t_eye[2] - my_eye[2]) / dist];
                 let blocked = if !col.tris.is_empty() {
-                    raycast_blocked_world(my_eye, dir, dist - 0.25, col)
+                    raycast_blocked_world(my_eye, dir, (dist - 0.25).max(0.1), col)
                 } else {
                     false
                 };
                 if !blocked {
                     best_seen = Some((ti, dist, self.bipeds[ti].pos));
-                    break; // nearest visible candidate wins!
+                    break;
                 }
             }
         } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
@@ -827,7 +895,6 @@ impl World {
             }
         }
 
-        // Hearing check against this tick's gunfire / explosions
         let mut heard_pos: Option<[f32; 3]> = None;
         for s in &self.sounds {
             if !s.active || s.team == my_team {
@@ -846,13 +913,32 @@ impl World {
         if let Some((ti, _dist, tpos)) = best_seen {
             self.ai[idx].target_idx = ti as i16;
             self.ai[idx].last_known_pos = tpos;
-            self.ai[idx].alert_ticks = 210; // 7 seconds memory
+            self.ai[idx].alert_ticks = 240;
+            for ai_i in 0..MAX_BIPEDS {
+                if ai_i == idx || ai_i == self.player_index {
+                    continue;
+                }
+                if self.bipeds[ai_i].active
+                    && self.bipeds[ai_i].health > 0.0
+                    && self.bipeds[ai_i].team == my_team
+                    && self.ai[ai_i].enabled
+                    && !self.ai[ai_i].seen_target
+                    && dist_sq_3(my_pos, self.bipeds[ai_i].pos) <= 12.0 * 12.0
+                {
+                    self.ai[ai_i].last_known_pos = tpos;
+                    if self.ai[ai_i].alert_ticks < 180 {
+                        self.ai[ai_i].alert_ticks = 180;
+                    }
+                    if self.ai[ai_i].target_idx < 0 {
+                        self.ai[ai_i].target_idx = ti as i16;
+                    }
+                }
+            }
         } else if let Some(hpos) = heard_pos {
             self.ai[idx].last_known_pos = hpos;
-            if self.ai[idx].alert_ticks < 150 {
-                self.ai[idx].alert_ticks = 150;
+            if self.ai[idx].alert_ticks < 180 {
+                self.ai[idx].alert_ticks = 180;
             }
-            // Lock onto nearest opposing biped near the sound if we don't have a live target
             if self.ai[idx].target_idx < 0 {
                 let mut near_t: Option<(usize, f32)> = None;
                 for ti in 0..MAX_BIPEDS {
@@ -861,7 +947,7 @@ impl World {
                         continue;
                     }
                     let d2 = dist_sq_3(tb.pos, hpos);
-                    if d2 < 9.0 && near_t.map_or(true, |(_, bd)| d2 < bd) {
+                    if d2 < 16.0 && near_t.map_or(true, |(_, bd)| d2 < bd) {
                         near_t = Some((ti, d2));
                     }
                 }
@@ -871,7 +957,6 @@ impl World {
             }
         }
 
-        // Clear dead targets
         if self.ai[idx].target_idx >= 0 {
             let ti = self.ai[idx].target_idx as usize;
             if ti >= MAX_BIPEDS || !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 {
@@ -879,10 +964,23 @@ impl World {
             }
         }
 
-        // --- Step 4.5: Behavior Selection (Shoot, TakeCover, Flee, MoveToFiringPos, Idle) ---
+        let mut danger_grenade: Option<[f32; 3]> = None;
+        for p in &self.projectiles {
+            if p.active && p.kind == ProjectileKind::FragGrenade {
+                let gd2 = dist_sq_3(my_pos, p.pos);
+                if gd2 <= 4.8 * 4.8 {
+                    danger_grenade = Some(p.pos);
+                    break;
+                }
+            }
+        }
+        if danger_grenade.is_some() && self.ai[idx].evade_ticks == 0 {
+            self.ai[idx].evade_ticks = 16;
+            self.ai[idx].strafe_dir = if (self.next_rand_u32() & 1) == 0 { 1 } else { -1 };
+        }
+
         let mut nearby_dead_elite = false;
         if actor_kind == 3 {
-            // Grunt panic check: nearby dead Elite within 4 wu
             for oi in 0..MAX_BIPEDS {
                 if oi == idx || !self.bipeds[oi].active {
                     continue;
@@ -898,21 +996,24 @@ impl World {
             }
         }
 
+        let prev_behavior = self.ai[idx].behavior;
         let new_behavior = if self.bipeds[idx].retreating {
             AiBehavior::Flee
         } else if self.bipeds[idx].berserk && (best_seen.is_some() || self.ai[idx].target_idx >= 0) {
             AiBehavior::Attack
-        } else if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
+        } else if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 && !is_mp_bot {
             AiBehavior::Idle
         } else if actor_kind == 3 && (my_health < 20.0 || nearby_dead_elite) {
-            // Grunt flees when wounded or Elite leader falls!
             AiBehavior::Flee
         } else if my_max_shield > 0.0 && my_shield < 18.0 {
-            // Elite takes cover when shields are depleted!
+            if prev_behavior != AiBehavior::TakeCover && (actor_kind == 2 || actor_kind == 7) {
+                self.ai[idx].evade_ticks = 14;
+                self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+            }
             AiBehavior::TakeCover
-        } else if self.ai[idx].behavior == AiBehavior::TakeCover
+        } else if prev_behavior == AiBehavior::TakeCover
             && my_max_shield > 0.0
-            && my_shield < 50.0
+            && my_shield < (my_max_shield * 0.65)
         {
             AiBehavior::TakeCover
         } else if best_seen.is_some() {
@@ -922,87 +1023,162 @@ impl World {
         };
         self.ai[idx].behavior = new_behavior;
 
-        // --- Step 4.4: Pick Firing Position / Navigation Goal ---
+        self.bipeds[idx].crouching = new_behavior == AiBehavior::TakeCover && best_seen.is_none() && self.ai[idx].evade_ticks == 0;
+
         let target_pos = if self.ai[idx].target_idx >= 0 {
             self.bipeds[self.ai[idx].target_idx as usize].pos
         } else {
             self.ai[idx].last_known_pos
         };
 
-        let goal_pos: Option<[f32; 3]> = match new_behavior {
-            AiBehavior::Idle => {
-                if self.bipeds[idx].follow_player {
-                    let pp = self.bipeds[self.player_index].pos;
-                    if dist_sq_3(my_pos, pp) > 3.5 * 3.5 {
-                        Some(pp)
+        let goal_pos: Option<[f32; 3]> = if let Some(gpos) = danger_grenade {
+            let dx = my_pos[0] - gpos[0];
+            let dy = my_pos[1] - gpos[1];
+            let d = sqrtf_approx(dx * dx + dy * dy + 1e-4);
+            let side = self.ai[idx].strafe_dir as f32;
+            Some([
+                my_pos[0] + (dx / d) * 4.5 + (-dy / d) * side * 2.0,
+                my_pos[1] + (dy / d) * 4.5 + (dx / d) * side * 2.0,
+                my_pos[2],
+            ])
+        } else {
+            match new_behavior {
+                AiBehavior::Idle => {
+                    if self.bipeds[idx].follow_player {
+                        let pp = self.bipeds[self.player_index].pos;
+                        if dist_sq_3(my_pos, pp) > 3.5 * 3.5 {
+                            Some(pp)
+                        } else {
+                            self.bipeds[idx].vel[0] *= 0.5;
+                            self.bipeds[idx].vel[1] *= 0.5;
+                            return;
+                        }
                     } else {
                         self.bipeds[idx].vel[0] *= 0.5;
                         self.bipeds[idx].vel[1] *= 0.5;
                         return;
                     }
-                } else {
-                    self.bipeds[idx].vel[0] *= 0.5;
-                    self.bipeds[idx].vel[1] *= 0.5;
-                    return;
                 }
-            }
-            AiBehavior::Flee => {
-                // Run directly away from threat
-                let dx = my_pos[0] - target_pos[0];
-                let dy = my_pos[1] - target_pos[1];
-                let d = sqrtf_approx(dx * dx + dy * dy + 1e-4);
-                Some([my_pos[0] + (dx / d) * 4.0, my_pos[1] + (dy / d) * 4.0, my_pos[2]])
-            }
-            AiBehavior::TakeCover => {
-                // Pick a firing position farther from target if available, else retreat back + sideways
-                if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, true) {
-                    self.ai[idx].chosen_fp = fp_idx as i16;
-                    Some(firing_positions[fp_idx].pos)
-                } else {
+                AiBehavior::Flee => {
                     let dx = my_pos[0] - target_pos[0];
                     let dy = my_pos[1] - target_pos[1];
                     let d = sqrtf_approx(dx * dx + dy * dy + 1e-4);
-                    let side = self.ai[idx].strafe_dir as f32;
-                    Some([
-                        my_pos[0] + (dx / d) * 2.5 + (-dy / d) * side * 1.5,
-                        my_pos[1] + (dy / d) * 2.5 + (dx / d) * side * 1.5,
-                        my_pos[2],
-                    ])
+                    Some([my_pos[0] + (dx / d) * 4.5, my_pos[1] + (dy / d) * 4.5, my_pos[2]])
                 }
-            }
-            AiBehavior::MoveToFiringPos => {
-                if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, false) {
-                    self.ai[idx].chosen_fp = fp_idx as i16;
-                    Some(firing_positions[fp_idx].pos)
-                } else {
-                    Some(self.ai[idx].last_known_pos)
+                AiBehavior::TakeCover => {
+                    if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, true) {
+                        self.ai[idx].chosen_fp = fp_idx as i16;
+                        Some(firing_positions[fp_idx].pos)
+                    } else if best_seen.is_none() {
+                        self.bipeds[idx].vel[0] *= 0.35;
+                        self.bipeds[idx].vel[1] *= 0.35;
+                        None
+                    } else {
+                        let dx = my_pos[0] - target_pos[0];
+                        let dy = my_pos[1] - target_pos[1];
+                        let base_ang = lib_atan2(dy, dx);
+                        let t_eye = [target_pos[0], target_pos[1], target_pos[2] + 0.62];
+                        let offsets: [f32; 6] = [0.0, 0.9, -0.9, 1.65, -1.65, 2.3];
+                        let mut best_cov = [my_pos[0] + cy * 3.0, my_pos[1] + sy * 3.0, my_pos[2]];
+                        let mut found_los_break = false;
+                        for &ang_off in &offsets {
+                            let (sa, ca) = sim_sin_cos(base_ang + ang_off);
+                            let cand = [my_pos[0] + ca * 4.0, my_pos[1] + sa * 4.0, my_pos[2]];
+                            let c_eye = [cand[0], cand[1], cand[2] + 0.50];
+                            let cdx = t_eye[0] - c_eye[0];
+                            let cdy = t_eye[1] - c_eye[1];
+                            let cdz = t_eye[2] - c_eye[2];
+                            let cd = sqrtf_approx(cdx * cdx + cdy * cdy + cdz * cdz).max(0.1);
+                            if !col.tris.is_empty()
+                                && raycast_blocked_world(c_eye, [cdx / cd, cdy / cd, cdz / cd], (cd - 0.3).max(0.1), col)
+                            {
+                                best_cov = cand;
+                                found_los_break = true;
+                                break;
+                            }
+                        }
+                        if !found_los_break {
+                            let (sa, ca) = sim_sin_cos(base_ang + (self.ai[idx].strafe_dir as f32) * 0.7);
+                            best_cov = [my_pos[0] + ca * 3.8, my_pos[1] + sa * 3.8, my_pos[2]];
+                        }
+                        Some(best_cov)
+                    }
                 }
-            }
-            AiBehavior::Attack => {
-                // Strafe around ideal combat distance (2.2..5.5 wu) or move to an offensive firing pos
-                let dx = target_pos[0] - my_pos[0];
-                let dy = target_pos[1] - my_pos[1];
-                let dist = sqrtf_approx(dx * dx + dy * dy + 1e-4);
-                if self.ai[idx].strafe_ticks == 0 {
-                    self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
-                    self.ai[idx].strafe_ticks = 30 + (self.next_rand_u32() % 40) as u8;
+                AiBehavior::MoveToFiringPos => {
+                    if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, false) {
+                        self.ai[idx].chosen_fp = fp_idx as i16;
+                        Some(firing_positions[fp_idx].pos)
+                    } else if is_mp_bot && self.ai[idx].alert_ticks == 0 {
+                        if let Some(cp) = mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp) {
+                            if dist_sq_3(my_pos, cp) < 3.2 * 3.2 {
+                                self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1 + (self.next_rand_u32() % 3) as u8);
+                            }
+                            mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp)
+                        } else {
+                            Some(self.ai[idx].last_known_pos)
+                        }
+                    } else {
+                        let lkp = self.ai[idx].last_known_pos;
+                        if is_mp_bot && dist_sq_3(my_pos, lkp) < 2.2 * 2.2 {
+                            self.ai[idx].alert_ticks = 0;
+                            self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                            mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp)
+                        } else {
+                            Some(lkp)
+                        }
+                    }
                 }
-                let side = self.ai[idx].strafe_dir as f32;
-                let nx = dx / dist;
-                let ny = dy / dist;
-                let push = if dist > 5.2 { 0.65 } else if dist < 2.0 { -0.55 } else { 0.0 };
-                Some([
-                    my_pos[0] + (nx * push - ny * side * 0.75) * 1.8,
-                    my_pos[1] + (ny * push + nx * side * 0.75) * 1.8,
-                    my_pos[2],
-                ])
+                AiBehavior::Attack => {
+                    let dx = target_pos[0] - my_pos[0];
+                    let dy = target_pos[1] - my_pos[1];
+                    let dist = sqrtf_approx(dx * dx + dy * dy + 1e-4);
+                    // Real Halo CE `actor_firing_position.c`: at long range (>8 wu), advance toward best encounter firing position!
+                    let long_fp = if dist > 8.0 && self.ai[idx].fp_slice_count > 0 {
+                        self.pick_firing_pos(idx, target_pos, firing_positions, false)
+                    } else {
+                        None
+                    };
+                    if let Some(fp_idx) = long_fp {
+                        self.ai[idx].chosen_fp = fp_idx as i16;
+                        Some(firing_positions[fp_idx].pos)
+                    } else {
+                        if self.ai[idx].strafe_ticks == 0 {
+                            self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                            self.ai[idx].strafe_ticks = 18 + (self.next_rand_u32() % 32) as u8;
+                        }
+                        let side = self.ai[idx].strafe_dir as f32;
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        let (push, strafe_w) = if (actor_kind == 2 || actor_kind == 7) && dist < 2.3 && self.ai[idx].melee_cd == 0 {
+                            (1.0, 0.20)
+                        } else if self.ai[idx].evade_ticks > 0 {
+                            (-0.15, 1.15)
+                        } else if dist > 9.5 {
+                            (0.85, 0.45)
+                        } else if dist > 5.0 {
+                            (0.45, 0.85)
+                        } else if dist < 1.9 {
+                            (-0.50, 0.90)
+                        } else {
+                            (0.05, 0.95)
+                        };
+                        Some([
+                            my_pos[0] + (nx * push - ny * side * strafe_w) * 2.2,
+                            my_pos[1] + (ny * push + nx * side * strafe_w) * 2.2,
+                            my_pos[2],
+                        ])
+                    }
+                }
             }
         };
 
-        // Route via cooked walkable navmesh (Step 4.4) when moving toward a distant goal
         if let Some(gp) = goal_pos {
             let mut nav_node = self.ai[idx].nav_node;
-            let waypoint = if new_behavior != AiBehavior::Attack && dist_sq_3(my_pos, gp) > 2.5 * 2.5 && !nav_nodes.is_empty() {
+            let waypoint = if new_behavior != AiBehavior::Attack
+                && danger_grenade.is_none()
+                && dist_sq_3(my_pos, gp) > 2.5 * 2.5
+                && !nav_nodes.is_empty()
+            {
                 compute_nav_waypoint_with_doors(my_pos, gp, nav_nodes, &self.machines, &mut nav_node)
             } else {
                 gp
@@ -1011,48 +1187,154 @@ impl World {
             self.ai[idx].next_waypoint = waypoint;
             self.ai[idx].has_waypoint = true;
 
-            let dx = waypoint[0] - my_pos[0];
-            let dy = waypoint[1] - my_pos[1];
+            let mut dx = waypoint[0] - my_pos[0];
+            let mut dy = waypoint[1] - my_pos[1];
             let d = sqrtf_approx(dx * dx + dy * dy);
-            let spd = actor_move_speed_wu(actor_kind, new_behavior);
+            let spd = actor_move_speed_wu(actor_kind, new_behavior, self.ai[idx].evade_ticks > 0);
+
             if d > 0.2 {
-                self.bipeds[idx].vel[0] = (dx / d) * spd;
-                self.bipeds[idx].vel[1] = (dy / d) * spd;
+                let mut sep_x = 0.0f32;
+                let mut sep_y = 0.0f32;
+                for v in &self.vehicles {
+                    if !v.active {
+                        continue;
+                    }
+                    let vx = my_pos[0] - v.pos[0];
+                    let vy = my_pos[1] - v.pos[1];
+                    let vd2 = vx * vx + vy * vy;
+                    if vd2 > 1e-4 && vd2 < 2.4 * 2.4 {
+                        let vd = sqrtf_approx(vd2);
+                        let push = (2.4 - vd) / 2.4;
+                        sep_x += (vx / vd) * push * 2.2;
+                        sep_y += (vy / vd) * push * 2.2;
+                    }
+                }
+                for oi in 0..MAX_BIPEDS {
+                    if oi == idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                        continue;
+                    }
+                    let ox = my_pos[0] - self.bipeds[oi].pos[0];
+                    let oy = my_pos[1] - self.bipeds[oi].pos[1];
+                    let od2 = ox * ox + oy * oy;
+                    if od2 > 1e-4 && od2 < 0.95 * 0.95 {
+                        let od = sqrtf_approx(od2);
+                        let push = (0.95 - od) / 0.95;
+                        sep_x += (ox / od) * push * 1.4;
+                        sep_y += (oy / od) * push * 1.4;
+                    }
+                }
+                dx = dx / d + sep_x;
+                dy = dy / d + sep_y;
+
+                let moved_sq = dist_sq_3(my_pos, self.ai[idx].prev_pos);
+                if moved_sq < 0.0018 {
+                    self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.saturating_add(dt_scale as u8);
+                } else {
+                    self.ai[idx].stuck_ticks = 0;
+                }
+                if self.ai[idx].stuck_ticks >= 6 {
+                    if self.ai[idx].stuck_ticks == 6 || self.ai[idx].stuck_ticks == 18 {
+                        self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                        if is_mp_bot && self.ai[idx].stuck_ticks >= 18 {
+                            self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                        }
+                    }
+                    let side = self.ai[idx].strafe_dir as f32;
+                    let tx = -dy * side;
+                    let ty = dx * side;
+                    dx = dx * 0.25 + tx * 1.35;
+                    dy = dy * 0.25 + ty * 1.35;
+                    if self.bipeds[idx].on_ground && self.ai[idx].stuck_ticks >= 9 {
+                        self.bipeds[idx].vel[2] = 2.65;
+                        self.bipeds[idx].on_ground = false;
+                        self.ai[idx].stuck_ticks = 0;
+                    }
+                }
+
+                let fl = sqrtf_approx(dx * dx + dy * dy).max(1e-4);
+                let nx = dx / fl;
+                let ny = dy / fl;
+                self.bipeds[idx].vel[0] = nx * spd;
+                self.bipeds[idx].vel[1] = ny * spd;
                 self.bipeds[idx].wake();
-                
-                if new_behavior == AiBehavior::Flee && self.ai[idx].behavior != AiBehavior::Flee {
-            self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
-        }
-        if new_behavior == AiBehavior::Flee || new_behavior == AiBehavior::MoveToFiringPos || new_behavior == AiBehavior::TakeCover {
-                    self.bipeds[idx].yaw = lib_atan2(dy, dx);
+
+                if new_behavior == AiBehavior::Flee && prev_behavior != AiBehavior::Flee {
+                    self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
+                }
+                if new_behavior != AiBehavior::Attack && best_seen.is_none() {
+                    let want_yaw = lib_atan2(ny, nx);
+                    let dyaw = wrap_angle_pi(want_yaw - self.bipeds[idx].yaw);
+                    let max_turn = 0.28 * (dt_scale as f32);
+                    self.bipeds[idx].yaw = wrap_angle_pi(self.bipeds[idx].yaw + dyaw.clamp(-max_turn, max_turn));
                 }
             } else {
                 self.bipeds[idx].vel[0] *= 0.4;
                 self.bipeds[idx].vel[1] *= 0.4;
+                self.ai[idx].stuck_ticks = 0;
             }
         }
+        self.ai[idx].prev_pos = my_pos;
 
-        // --- Step 4.5 & 4.6: Aim, Shoot, and Throw Grenades when attacking a visible target ---
         if let Some((ti, dist, _tpos)) = best_seen {
             let t_eye = self.bipeds[ti].eye_pos();
-            let dx = t_eye[0] - my_eye[0];
-            let dy = t_eye[1] - my_eye[1];
-            let dz = (t_eye[2] - 0.12) - my_eye[2];
-            self.bipeds[idx].yaw = lib_atan2(dy, dx);
+            let t_vel = self.bipeds[ti].vel;
+            let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
+                2 => (5u8, 4u8, 22u8, 11.5f32, 0.055f32),
+                3 => (3u8, 6u8, 28u8, 9.5f32, 0.070f32),
+                0 => (6u8, 3u8, 18u8, 20.0f32, 0.050f32),
+                1 => (3u8, 7u8, 20u8, 22.0f32, 0.032f32),
+                _ => (3u8, 6u8, 24u8, 16.0f32, 0.055f32),
+            };
+            let lead_skill = match actor_kind {
+                7 => 0.85,
+                2 => 0.78,
+                0 | 5 | 6 => 0.65,
+                _ => 0.40,
+            };
+            let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
+            let aim_x = t_eye[0] + t_vel[0] * lead_t;
+            let aim_y = t_eye[1] + t_vel[1] * lead_t;
+            let aim_z = (t_eye[2] - 0.10) + t_vel[2] * lead_t * 0.5;
+            let dx = aim_x - my_eye[0];
+            let dy = aim_y - my_eye[1];
+            let dz = aim_z - my_eye[2];
+
+            let want_yaw = lib_atan2(dy, dx);
+            let dyaw = wrap_angle_pi(want_yaw - self.bipeds[idx].yaw);
+            let max_turn = 0.42 * (dt_scale as f32);
+            self.bipeds[idx].yaw = wrap_angle_pi(self.bipeds[idx].yaw + dyaw.clamp(-max_turn, max_turn));
 
             if new_behavior == AiBehavior::Attack {
-                // Step 4.6: AI Grenade throw when target is at mid-range (2.4..8.0 wu)
+                if (actor_kind == 2 || actor_kind == 7) && dist <= 1.45 && self.ai[idx].melee_cd == 0 {
+                    self.ai[idx].melee_cd = 42;
+                    let dmg = 30.0 * self.difficulty.enemy_damage_scale().clamp(0.7, 1.5);
+                    let ps = self.bipeds[ti].shield;
+                    let ph = self.bipeds[ti].health;
+                    self.bipeds[ti].apply_damage(dmg);
+                    let inv_d = 1.0 / dist.max(0.1);
+                    self.bipeds[ti].vel[0] += dx * inv_d * 2.2;
+                    self.bipeds[ti].vel[1] += dy * inv_d * 2.2;
+                    if ti == self.player_index {
+                        self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
+                        self.last_damage_ticks = 24;
+                    }
+                    self.emit_damage_audio(ti, ps, ph);
+                    self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, t_eye, 0.95);
+                    self.bipeds[idx].fire_anim_ticks = 10;
+                    return;
+                }
+
                 if self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
                     && dist >= 2.4
-                    && dist <= 8.0
+                    && dist <= 10.5
                 {
                     let roll = self.next_rand_u32() % 100;
                     if roll < 45 {
                         self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = 270; // 9 seconds cooldown
+                        self.ai[idx].grenade_cd = 270;
                         let inv_d = 1.0 / dist.max(0.1);
-                        let speed = (dist * 1.15).clamp(4.5, 7.8);
+                        let speed = (dist * 1.15).clamp(4.8, 8.6);
                         let gpos = [
                             my_eye[0] + dx * inv_d * 0.35,
                             my_eye[1] + dy * inv_d * 0.35,
@@ -1070,30 +1352,30 @@ impl World {
                             gvel,
                             70,
                         );
-                        self.emit_sound(gpos, 8.0, my_team);
+                        self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         return;
                     } else {
-                        self.ai[idx].grenade_cd = 20;
+                        self.ai[idx].grenade_cd = 16;
                     }
                 }
 
-                // Step 4.5: Fire weapon burst!
-                if self.ai[idx].fire_cd == 0 {
-                    let (burst_len, shot_interval, pause_cd, bolt_speed) = match weapon_kind {
-                        2 => (4u8, 4u8, 28u8, 9.5f32),  // Elite Plasma Rifle
-                        3 => (2u8, 7u8, 34u8, 8.2f32),  // Grunt Plasma Pistol
-                        0 => (5u8, 3u8, 24u8, 14.0f32), // Marine Assault Rifle
-                        _ => (2u8, 8u8, 30u8, 13.0f32), // Pistol / Needler
+                if self.ai[idx].fire_cd == 0 && dyaw.abs() < 0.65 {
+                    let diff_scale = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 1.35f32,
+                        pack_format::campaign::Difficulty::Normal => 1.00f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.78f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.58f32,
                     };
+                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(10.0, 38.0) as u8;
                     if self.ai[idx].burst_rem == 0 {
                         self.ai[idx].burst_rem = burst_len;
                     }
 
-                    // Slight deterministic inaccuracy spread so fights feel fair and authentic
-                    let spread_x = (self.next_rand_f32() - 0.5) * 0.08;
-                    let spread_y = (self.next_rand_f32() - 0.5) * 0.08;
-                    let spread_z = (self.next_rand_f32() - 0.5) * 0.05;
+                    let spread = base_spread * diff_scale;
+                    let spread_x = (self.next_rand_f32() - 0.5) * spread;
+                    let spread_y = (self.next_rand_f32() - 0.5) * spread;
+                    let spread_z = (self.next_rand_f32() - 0.5) * (spread * 0.65);
                     let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.01);
                     let dir = [
                         dx / len + spread_x,
@@ -1106,15 +1388,16 @@ impl World {
                         my_eye[1] + dir[1] * 0.35,
                         my_eye[2] + dir[2] * 0.35 - 0.08,
                     ];
-                    let pkind = if my_team == TEAM_COVENANT {
+                    let pkind = if weapon_kind >= 2 {
                         ProjectileKind::PlasmaBolt
                     } else {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, 45);
-                    self.bipeds[idx].fire_anim_ticks = 9;
-                    let asid = match self.ai[idx].weapon_kind {
+                    let life_ticks: u16 = if is_mp_bot { 65 } else { 48 };
+                    let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, life_ticks);
+                    self.bipeds[idx].fire_anim_ticks = 8;
+                    let asid = match weapon_kind {
                         2 => pack_format::SoundId::PlasmaRifleFire,
                         3 | 4 => pack_format::SoundId::PlasmaPistolFire,
                         1 => pack_format::SoundId::PistolFire,
@@ -1122,9 +1405,9 @@ impl World {
                     };
                     self.audio_queue.push_3d(asid, muzzle, 0.8);
 
-                    let flash_col = if my_team == TEAM_COVENANT { 0xFFFF_D040 } else { 0xE040_D0FF };
+                    let flash_col = if weapon_kind >= 2 { 0xFFFF_D040 } else { 0xE040_D0FF };
                     self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.045, 2);
-                    self.emit_sound(muzzle, 10.0, my_team);
+                    self.emit_sound(muzzle, 14.0, my_team);
                     stats.shots_fired += 1;
 
                     self.ai[idx].burst_rem -= 1;

@@ -122,7 +122,14 @@ Cook and verify every pack for `<map>` with platform-appropriate PSP budgets tha
 
 ## Phase 6 — Mandatory Verification Gates (Do Not Declare Done Until All 4 Pass)
 
-### Gate 1 — Automated Host Parity Tests (`CARGO_BUILD_JOBS=1 cargo test --workspace --exclude halo-psp`)
+### Fast Deterministic CLI (`tools/dev.py` — Use for All Repeated Tasks)
+- `python3 tools/dev.py cook <map> --all` — Thermal-guarded cook + automatic PSP-3000 slab budget assertions (`shared.hpak <= 4 MB`, `bsp0.hpak <= 9 MB`).
+- `python3 tools/dev.py inspect <map>` — Inspect pack sizes, texture counts, and `0 anims` T-pose warnings.
+- `python3 tools/dev.py verify` — One-command `temp` + full `cargo test` + `MEMSIZE=1` `EBOOT.PBP` build + SHA-256 staging + PPSSPP hygiene cleanup.
+- `python3 tools/dev.py capture <map> --frames 1,12,60 [--mp4]` — Automated PPSSPP capture + PPM->PNG conversion (+ optional `ffmpeg` `.mp4` reel) + auto-cleanup.
+- `python3 tools/dev.py sync-psp` — SHA-256 verified sync to mounted `/Volumes/PSP` SD card.
+
+### Gate 1 — Automated Host Parity Tests (`python3 tools/dev.py test`)
 Add a dedicated mission parity test in `crates/halo-sim/src/lib.rs` verifying:
 - Intro cutscene camera/actors/lip-sync + natural cutscene end AND skip equivalence.
 - Starting profile (armed/unarmed, ammo, grenades).
