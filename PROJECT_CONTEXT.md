@@ -136,3 +136,8 @@ Always use these deterministic tools instead of writing ad-hoc inline shell/Pyth
 | **`check_temp.py`** | Apple Silicon SoC thermal monitor (pause 60s if `soc_avg >= 56.0°C`) | `python3 <HOME>/.gemini/antigravity/scratch/check_temp.py` |
 | **Retail Xbox v5 `.map` Files** | Source assets for `halo-cook` (`a10`, `a30`, `bloodgulch`, `beavercreek`, `ui`, etc.) | `<HOME>/Desktop/halo-psp-plan/extracted-rev2/maps/` |
 | **ChupathingyCE Blam! C Source** | Ground-truth 1:1 Halo CE C reference (`source/hs/`, `source/ai/`, `source/units/`, `source/shaders/`) | `<HOME>/Desktop/test-work/sierra-tools/cache/engine-chupa-d98982b8e92c1bf2c96cf9953b9b890b2a421616/source/` |
+
+### Automated Gameplay & Halo CE Parity Test Harness (`tools/harness.py`)
+- Run `python3 tools/dev.py harness <a10|a30|bloodgulch|beavercreek> [--scenario full|move|combat] [--duration 8] [--splice 2.0]` (or `python3 tools/harness.py ...`).
+- Generates a scripted binary `harness.inp` (movement, aiming, jumping, crouching, firing, reloading, weapon swap, scope zoom, grenade, melee), runs PPSSPP with `record_video.flag` + `debug_log.flag`, encodes `gameplay.mp4` via `ffmpeg`, splices PNG frames every 2 seconds (`splice_NN.png` + `contact_sheet.png`), and runs an automated Halo CE parity scorecard against `debug_metrics.csv`.
+- **In-Game Debug Metrics & Logging:** Toggle `DEBUG METRICS: < YES / NO >` in Pause Menu or Controls & Settings (persisted in `controls.bin` byte 11) to show the live top-of-screen metrics bar (`FPS`, `CPU/GE ms`, `TRIS`, `NEAR`, `MEM`, `POS/VZ/GND`, `WEAPON/AMMO/CHG`) and log buffered telemetry to `ms0:/PSP/GAME/HALO/debug_metrics.csv` on both PSP and PPSSPP.

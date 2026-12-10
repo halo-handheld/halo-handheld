@@ -1203,15 +1203,23 @@ impl World {
                     }
                     if wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
                         if cv.fire && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
-                            b.plasma_charge = (b.plasma_charge + 0.035).min(1.0);
-                            b.plasma_heat = (b.plasma_heat + 0.008).min(1.0);
-                            if b.plasma_heat >= 1.0 {
-                                b.plasma_overheated = true;
-                                b.plasma_charge = 0.0;
+                            // 1:1 Halo CE Plasma Pistol overcharge: builds smoothly to 1.0 in ~0.83s,
+                            // holds ready at 1.0 while slowly draining battery (1 unit / 10 ticks),
+                            // and fires a homing EMP bolt upon releasing the trigger!
+                            b.plasma_charge = (b.plasma_charge + 0.04).min(1.0);
+                            if b.plasma_charge < 1.0 {
+                                b.plasma_heat = (b.plasma_heat + 0.006).min(0.85);
+                            } else if (self.tick_count % 10) == 0 {
+                                let sl = &mut b.weapons[b.active_weapon as usize];
+                                sl.mag_ammo = sl.mag_ammo.saturating_sub(1);
+                                if sl.mag_ammo == 0 {
+                                    b.plasma_charge = 0.0;
+                                    b.was_firing_plasma = false;
+                                }
                             }
                             b.was_firing_plasma = true;
                         } else if b.was_firing_plasma && !cv.fire {
-                            if b.plasma_charge >= 0.65 && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
+                            if b.plasma_charge >= 0.45 && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
                                 emp_release_fire = true;
                             }
                             b.plasma_charge = 0.0;
@@ -1262,7 +1270,14 @@ impl World {
                         b.plasma_overheated = true;
                     }
                 }
-                self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { spec.fire_cooldown_ticks };
+                // 1:1 Halo CE Plasma Rifle fire-rate ramp: accelerates from 5 -> 4 -> 3 tick cooldown as heat builds!
+                let pr_cd = if wkind == WeaponKind::PlasmaRifle {
+                    let h = self.bipeds[pi].plasma_heat;
+                    if h >= 0.55 { 3 } else if h >= 0.25 { 4 } else { 5 }
+                } else {
+                    spec.fire_cooldown_ticks
+                };
+                self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { pr_cd };
                 self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
                 self.fp_weapon.on_fire(wkind);
                 let fsid = match wkind {
@@ -4705,6 +4720,36 @@ mod tier2_opence_parity_tests {
         }
         assert!(peak_z >= 0.60, "Halo CE Spartan jump must reach >= 0.60 wu peak, got {peak_z}");
         assert!(w.player().pos[0] > start_x + 0.5, "StickMoves analog stick must move player forward");
+    }
+
+    #[test]
+    fn plasma_pistol_overcharge_hold_and_plasma_rifle_ramp_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // 1. Plasma Pistol: holding fire charges plasma_charge to 1.0, stays ready, releases EMP & overheats!
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+        w.bipeds[0].active_weapon = 0;
+        let mut fire_cv = ControlValues::default();
+        fire_cv.fire = true;
+        for _ in 0..32 {
+            w.tick_controls(fire_cv, &[]);
+        }
+        assert!(w.player().plasma_charge >= 0.99, "Holding Plasma Pistol trigger must build full charge");
+        assert!(!w.player().plasma_overheated, "Holding charge must NOT cancel before release");
+        let ammo_before_rel = w.player().weapons[0].mag_ammo;
+        w.tick_controls(ControlValues::default(), &[]);
+        assert!(w.player().weapons[0].mag_ammo + 10 == ammo_before_rel, "Releasing charged Plasma Pistol must fire 10-battery EMP shot");
+        assert!(w.player().plasma_overheated, "EMP overcharge release must trigger overheat vent");
+
+        // 2. Plasma Rifle: holding fire ramps fire rate faster (cooldown 5 -> 3) as heat rises!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaRifle, mag_ammo: 100, reserve_ammo: 0 };
+        w2.bipeds[0].active_weapon = 0;
+        w2.tick_controls(fire_cv, &[]);
+        assert_eq!(w2.player().fire_cooldown, 5, "Cold Plasma Rifle starts at 5-tick cooldown");
+        w2.bipeds[0].plasma_heat = 0.65;
+        w2.bipeds[0].fire_cooldown = 0;
+        w2.tick_controls(fire_cv, &[]);
+        assert_eq!(w2.player().fire_cooldown, 3, "Hot Plasma Rifle must ramp to 3-tick rapid fire");
     }
 
     #[test]

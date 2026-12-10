@@ -614,6 +614,7 @@ pub struct ControlsConfig {
     pub aim_assist: AimAssistMode,
     pub sensitivity: u8, // 1..=10, default 5
     pub invert_y: bool,
+    pub debug_overlay: bool,
     pub table: BindingTable,
 }
 
@@ -624,6 +625,7 @@ impl ControlsConfig {
             aim_assist: AimAssistMode::Psp,
             sensitivity: 5,
             invert_y: false,
+            debug_overlay: false,
             table: BindingTable::stick_aims_preset(),
         }
     }
@@ -652,7 +654,7 @@ impl ControlsConfig {
         out[8] = self.sensitivity.clamp(1, 10);
         out[9] = if self.invert_y { 1 } else { 0 };
         out[10] = if self.table.crouch_toggle { 1 } else { 0 };
-        out[11] = 0;
+        out[11] = if self.debug_overlay { 1 } else { 0 };
         out[12..16].copy_from_slice(&self.table.deadzone.to_le_bytes());
         let mut off = 16usize;
         for i in 0..ACTION_COUNT {
@@ -695,6 +697,7 @@ impl ControlsConfig {
         cfg.sensitivity = slice[8].clamp(1, 10);
         cfg.invert_y = slice[9] != 0;
         cfg.table.crouch_toggle = slice[10] != 0;
+        cfg.debug_overlay = slice[11] != 0;
         cfg.table.stick_moves = cfg.preset == ControlPreset::StickMoves;
         let dz = f32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
         if dz >= 0.05 && dz <= 0.5 {

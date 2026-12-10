@@ -60,8 +60,8 @@ pub const REMAPPABLE_ACTIONS: [Action; 10] = [
 
 /// Controls screen rows:
 /// 0: Preset | 1: Aim Assist | 2: Sensitivity | 3: Invert Y | 4: Crouch Mode |
-/// 5..14: 10 Remappable Actions | 15: Reset to Preset | 16: Save & Back
-pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 2;
+/// 5..14: 10 Remappable Actions | 15: Debug Metrics Overlay & Log | 16: Reset to Preset | 17: Save & Back
+pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 3;
 
 pub struct MenuState {
     pub screen: MenuScreen,
@@ -187,7 +187,7 @@ impl MenuState {
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerSelect => 3,                      // Blood Gulch, Battle Creek, BACK
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
-            MenuScreen::PauseMenu => 6,
+            MenuScreen::PauseMenu => 7,
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
         }
     }
@@ -476,12 +476,31 @@ impl MenuState {
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Forward;
                         }
-                        _ => {
+                        5 => {
                             self.screen = MenuScreen::MainMenu;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Back;
                         }
+                        _ => {
+                            controls.debug_overlay = !controls.debug_overlay;
+                            self.set_status(if controls.debug_overlay {
+                                "DEBUG METRICS + LOG: YES"
+                            } else {
+                                "DEBUG METRICS + LOG: NO"
+                            });
+                            self.last_sfx = MenuSfx::Cursor;
+                            return MenuAction::SaveControls;
+                        }
                     }
+                } else if self.cursor == 6 && (left || right) {
+                    controls.debug_overlay = !controls.debug_overlay;
+                    self.set_status(if controls.debug_overlay {
+                        "DEBUG METRICS + LOG: YES"
+                    } else {
+                        "DEBUG METRICS + LOG: NO"
+                    });
+                    self.last_sfx = MenuSfx::Cursor;
+                    return MenuAction::SaveControls;
                 }
             }
             MenuScreen::ControlsMenu => {
@@ -544,6 +563,17 @@ impl MenuState {
                         }
                     }
                     15 => {
+                        if left || right || confirm {
+                            controls.debug_overlay = !controls.debug_overlay;
+                            self.set_status(if controls.debug_overlay {
+                                "DEBUG METRICS + LOG: YES"
+                            } else {
+                                "DEBUG METRICS + LOG: NO"
+                            });
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                    }
+                    16 => {
                         if confirm {
                             controls.apply_preset(controls.preset);
                             self.set_status("RESET TO PRESET");

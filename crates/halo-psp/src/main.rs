@@ -437,6 +437,73 @@ fn discover_installed_missions() -> u16 {
     mask
 }
 
+const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
+const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches\n";
+static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
+static mut DEBUG_LOG_LEN: usize = 0;
+static mut DEBUG_LOG_INIT: bool = false;
+
+unsafe fn debug_log_flush() {
+    let len = *core::ptr::addr_of!(DEBUG_LOG_LEN);
+    if len == 0 {
+        return;
+    }
+    let init = *core::ptr::addr_of!(DEBUG_LOG_INIT);
+    let flags = if !init {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+    } else {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+    };
+    let fd = sys::sceIoOpen(DEBUG_LOG_PATH.as_ptr(), flags, 0o777);
+    if fd.0 >= 0 {
+        if !init {
+            sys::sceIoWrite(fd, DEBUG_LOG_HEADER.as_ptr() as *const c_void, DEBUG_LOG_HEADER.len());
+            *core::ptr::addr_of_mut!(DEBUG_LOG_INIT) = true;
+        }
+        sys::sceIoWrite(fd, core::ptr::addr_of!(DEBUG_LOG_BUF) as *const c_void, len);
+        sys::sceIoClose(fd);
+    }
+    *core::ptr::addr_of_mut!(DEBUG_LOG_LEN) = 0;
+}
+
+unsafe fn debug_log_push(line: &str) {
+    let bytes = line.as_bytes();
+    let cur = *core::ptr::addr_of!(DEBUG_LOG_LEN);
+    if cur + bytes.len() >= 8192 {
+        debug_log_flush();
+    }
+    let cur2 = *core::ptr::addr_of!(DEBUG_LOG_LEN);
+    if cur2 + bytes.len() <= 8192 {
+        let dst = &mut *core::ptr::addr_of_mut!(DEBUG_LOG_BUF);
+        dst[cur2..cur2 + bytes.len()].copy_from_slice(bytes);
+        *core::ptr::addr_of_mut!(DEBUG_LOG_LEN) = cur2 + bytes.len();
+    }
+}
+
+unsafe fn draw_debug_banner_bg(x0: i16, y0: i16, x1: i16, y1: i16, color: u32) {
+    #[repr(C, align(4))]
+    struct BgV { color: u32, x: i16, y: i16, z: i16, _pad: i16 }
+    let v = sys::sceGuGetMemory((2 * core::mem::size_of::<BgV>()) as i32) as *mut BgV;
+    if v.is_null() {
+        return;
+    }
+    v.add(0).write(BgV { color, x: x0, y: y0, z: 0, _pad: 0 });
+    v.add(1).write(BgV { color, x: x1, y: y1, z: 0, _pad: 0 });
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    sys::sceGuDrawArray(
+        GuPrimitive::Sprites,
+        VertexType::COLOR_8888 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_2D,
+        2,
+        ptr::null_mut(),
+        v as *const c_void,
+    );
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::DepthTest);
+}
+
 fn load_controls_bin() -> ControlsConfig {
     let mut raw = [0u8; CONTROLS_BIN_SIZE];
     unsafe {
@@ -714,10 +781,12 @@ unsafe fn psp_main_inner() {
     let mut input_file_ptr: *const InputTick = ptr::null();
     let mut input_file_len: usize = 0;
     let mut ai_stress_mode = false;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1000 * core::mem::size_of::<InputTick>()) {
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, 1000 * core::mem::size_of::<InputTick>());
+    let mut harness_mode = false;
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1800 * core::mem::size_of::<InputTick>()) {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, 1800 * core::mem::size_of::<InputTick>());
         if let Some((n, idx)) = try_load_file(
             &[
+                b"ms0:/PSP/GAME/HALO/harness.inp\0",
                 b"ms0:/PSP/GAME/HALO/ai_stress.inp\0",
                 b"ai_stress.inp\0",
                 b"ms0:/PSP/GAME/HALO/a10_route.inp\0",
@@ -727,9 +796,11 @@ unsafe fn psp_main_inner() {
         ) {
             input_file_len = n / core::mem::size_of::<InputTick>();
             input_file_ptr = buf_ptr as *const InputTick;
-            ai_stress_mode = idx <= 1;
+            harness_mode = idx == 0;
+            ai_stress_mode = idx == 1 || idx == 2;
         }
     }
+    let debug_log_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_log.flag\0");
 
     // Step 4.1 & 4.9: Spawn cooked encounters (or large-fight stress scene)
     let mut loaded_encounters = 0usize;
@@ -750,7 +821,7 @@ unsafe fn psp_main_inner() {
                 if ai_stress_mode {
                     let _ = world.spawn_a10_large_fight();
                 } else if map_tag == "A10" {
-                    let bench_combat = !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+                    let bench_combat = !harness_mode && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
                     if bench_combat || !world.hs_vm.loaded {
                         for e in encs {
                             let nm = e.name_str();
@@ -852,7 +923,7 @@ unsafe fn psp_main_inner() {
     let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
     let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
-    let _bench_combat = map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+    let _bench_combat = !harness_mode && map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
     let _apply_unarmed = !ai_stress_mode && !_bench_combat;
     let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _apply_unarmed);
     let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
@@ -1007,6 +1078,7 @@ unsafe fn psp_main_inner() {
         let mut pending_mission_load: Option<(u8, u16, bool)> = None;
         match menu_act {
             MenuAction::ExitGame => {
+                debug_log_flush();
                 sys::sceKernelExitGame();
                 break;
             }
@@ -2282,7 +2354,7 @@ unsafe fn psp_main_inner() {
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let frame_ceiling = if in_cin { 26_000u32 } else { 22_000u32 };
+                let frame_ceiling = if in_cin { 26_000u32 } else { 21_200u32 };
                 let cap = if in_cin { 16_000u32 } else { 12_000u32 };
                 let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
@@ -2396,36 +2468,86 @@ unsafe fn psp_main_inner() {
         let cpu_list_ms = us_to_ms(elapsed_us(t_list_start, t_list_end));
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
-        #[cfg(feature = "profiler")]
-        if !menu.is_open() && show_debug_overlay {
+        let debug_metrics_on = controls_cfg.debug_overlay || debug_log_flag || show_debug_overlay;
+        let fps_est = if vblanks > 0 { 60.0f32 / (vblanks as f32) } else { 30.0f32 };
+        let active_bipeds_cnt = world.bipeds.iter().filter(|b| b.active && b.health > 0.0).count();
+        let active_proj_cnt = world.projectiles.iter().filter(|pr| pr.active).count();
+        if debug_metrics_on {
             use core::fmt::Write;
-            let mut l1 = halo_prof::StackBuf::<64>::new();
-            let _ = write!(
-                l1,
-                "HALO [{}] 40M:{} VRAM:{}K+{}K T:{}",
-                map_tag,
-                if boot_mem.full_40mb { "OK" } else { "FB" },
-                vram_kb,
-                tex_vram_used_bytes / 1024,
-                world.tick_count
-            );
-            overlay::Profiler::draw_text(4, 4, 0xFF00_FFFF, l1.as_str());
+            let w_short = match sim_w.kind {
+                WeaponKind::AssaultRifle => "AR",
+                WeaponKind::Pistol => "PI",
+                WeaponKind::PlasmaRifle => "PR",
+                WeaponKind::PlasmaPistol => "PP",
+            };
+            if !menu.is_open() {
+                draw_debug_banner_bg(0, 0, 480, 21, 0xB808_1018);
+                let mut l1 = halo_prof::StackBuf::<64>::new();
+                let _ = write!(
+                    l1,
+                    "FPS:{:.1} CPU:{:.1} GE:{:.1} TRI:{} TX:{} NR:{:.2} M:{}K",
+                    fps_est,
+                    cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                    last_ge_ms,
+                    triangles_drawn,
+                    texture_changes,
+                    near_plane,
+                    arena_hw_kb
+                );
+                font::draw_text_msx(4, 2, 0xFF60_FFFF, l1.as_str());
 
-            let mut l2 = halo_prof::StackBuf::<64>::new();
-            let _ = write!(
-                l2,
-                "SIM:{:.2} AI:{:.2} L:{:.2} T:{} TX:{}",
-                cpu_sim_ms, cpu_ai_ms, cpu_list_ms, triangles_drawn, texture_changes
-            );
-            overlay::Profiler::draw_text(4, 14, 0xFFFF_FFFF, l2.as_str());
+                let mut l2 = halo_prof::StackBuf::<64>::new();
+                let _ = write!(
+                    l2,
+                    "P:({:.1},{:.1},{:.1}) VZ:{:.1} G:{} {}:{} C:{:.0}% B:{}",
+                    player.pos[0],
+                    player.pos[1],
+                    player.pos[2],
+                    player.vel[2],
+                    player.on_ground as u8,
+                    w_short,
+                    sim_w.mag_ammo,
+                    (player.plasma_charge.max(player.plasma_heat) * 100.0).min(100.0),
+                    active_bipeds_cnt
+                );
+                font::draw_text_msx(4, 11, 0xFFA8_FFAA, l2.as_str());
+            }
 
-            let mut l3 = halo_prof::StackBuf::<64>::new();
-            let _ = write!(
-                l3,
-                "POS:({:.1},{:.1},{:.1}) GND:{} ARENA:{}K",
-                player.pos[0], player.pos[1], player.pos[2], player.on_ground as u8, arena_hw_kb
+            let mut csv_line = halo_prof::StackBuf::<256>::new();
+            let _ = writeln!(
+                csv_line,
+                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{}",
+                frame_idx,
+                world.tick_count,
+                active_mission_id,
+                streamer.active_bsp,
+                fps_est,
+                cpu_sim_ms,
+                cpu_ai_ms,
+                cpu_list_ms,
+                last_ge_ms,
+                triangles_drawn,
+                texture_changes,
+                near_plane,
+                player.pos[0], player.pos[1], player.pos[2],
+                player.vel[0], player.vel[1], player.vel[2],
+                player.yaw, player.pitch,
+                player.on_ground as u8,
+                player.crouching as u8,
+                player.health, player.shield,
+                w_short,
+                sim_w.mag_ammo,
+                player.plasma_heat,
+                player.plasma_charge,
+                active_bipeds_cnt,
+                active_proj_cnt,
+                arena_hw_kb,
+                hud_mismatches
             );
-            overlay::Profiler::draw_text(4, 24, 0xFFAA_FFAA, l3.as_str());
+            debug_log_push(csv_line.as_str());
+            if (frame_idx % 30) == 29 {
+                debug_log_flush();
+            }
         }
 
         // Tier 3: Kick GE asynchronously so CPU runs next tick's HaloScript/AI/Physics IN PARALLEL with GE rasterization!
@@ -2449,7 +2571,11 @@ unsafe fn psp_main_inner() {
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
             #[cfg(feature = "profiler")]
-            if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < qa_end_frame && is_qa_keyframe) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
+            if record_video && !vid_readback_ptr.is_null() && (
+                (harness_mode && (frame_idx as usize) < input_file_len.min(450) && (frame_idx % 3) == 0)
+                || (!harness_mode && test_cutscene_flag && frame_idx < qa_end_frame && is_qa_keyframe)
+                || (!harness_mode && !test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)
+            ) {
                 let src_fb = if !draw_fb_parity {
                     fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
                 } else {
@@ -2481,6 +2607,8 @@ unsafe fn psp_main_inner() {
                         3325 => 103,
                         _ => (frame_idx / 120) as usize,
                     }
+                } else if harness_mode {
+                    (frame_idx / 3) as usize
                 } else {
                     (frame_idx / 2) as usize
                 };
@@ -2638,5 +2766,10 @@ unsafe fn psp_main_inner() {
         }
 
         frame_idx = frame_idx.wrapping_add(1);
+        if harness_mode && (frame_idx as usize) >= input_file_len {
+            debug_log_flush();
+            sys::sceKernelExitGame();
+            break;
+        }
     }
 }

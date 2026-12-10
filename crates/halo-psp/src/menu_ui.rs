@@ -317,8 +317,8 @@ pub unsafe fn draw_menu(
             draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
             draw_text_small(98, 70, COL_HALO_MUTED, objective);
 
-            let sy = 94 + (menu.cursor as i16) * 23;
-            draw_selection_bar(94, sy - 2, 386, sy + 18);
+            let sy = 90 + (menu.cursor as i16) * 21;
+            draw_selection_bar(94, sy - 2, 386, sy + 17);
 
             let items = [
                 "RESUME GAME",
@@ -331,9 +331,14 @@ pub unsafe fn draw_menu(
                 "CONTROLS & SETTINGS",
                 "CHANGE MISSION",
                 "QUIT TO MAIN MENU",
+                if controls.debug_overlay {
+                    "DEBUG METRICS: < YES >"
+                } else {
+                    "DEBUG METRICS: < NO >"
+                },
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 95 + (i as i16) * 23;
+                let y = 91 + (i as i16) * 21;
                 let col = if i == menu.cursor {
                     COL_HALO_SEL_TEXT
                 } else {
@@ -411,6 +416,13 @@ pub unsafe fn draw_menu(
                         }
                     }
                     15 => {
+                        let _ = write!(
+                            line,
+                            "DEBUG METRICS & LOG: < {} >",
+                            if controls.debug_overlay { "YES" } else { "NO" }
+                        );
+                    }
+                    16 => {
                         let _ = write!(line, "RESET TO PRESET");
                     }
                     _ => {

@@ -204,6 +204,17 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     draw_rect(bx0, by1 + 2, bx1, by1 + 5, 0x8010_1820);
                     draw_rect(bx0, by1 + 2, hx1, by1 + 5, hcol);
                 }
+                if p.plasma_charge > 0.05 {
+                    let cfrac = p.plasma_charge.clamp(0.0, 1.0);
+                    let cx1 = bx0 + (((bx1 - bx0) as f32) * cfrac + 0.5) as i16;
+                    let ccol = if cfrac >= 0.95 && ((world.tick_count >> 1) & 1) == 0 {
+                        0xFFCC_FFAA
+                    } else {
+                        0xFF38_FF60
+                    };
+                    draw_rect(bx0, by1 + 7, bx1, by1 + 11, 0x9008_2410);
+                    draw_rect(bx0, by1 + 7, cx1, by1 + 11, ccol);
+                }
             }
         }
 
@@ -557,9 +568,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
             }
             BANNER_CHECKPOINT => {
-                let help_vis = world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active && !world.hs_vm.help_str().is_empty();
-                let cy_chk = if help_vis { 76 } else if world.fp_weapon.unarmed { 18 } else { 56 };
-                draw_text_hud_compact(14, cy_chk, 0xE880_FFA0, "Checkpoint... Done");
+                let is_mp = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                    || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+                if !is_mp {
+                    let help_vis = world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active && !world.hs_vm.help_str().is_empty();
+                    let cy_chk = if help_vis { 76 } else if world.fp_weapon.unarmed { 18 } else { 56 };
+                    draw_text_hud_compact(14, cy_chk, 0xE880_FFA0, "Checkpoint... Done");
+                }
             }
             BANNER_MISSION_COMPLETE => {
                 let txt = "MISSION COMPLETE";

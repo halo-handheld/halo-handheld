@@ -279,6 +279,20 @@ def cmd_sync_psp(_args):
     shutil.copytree(src_packs, dst_packs, dirs_exist_ok=True)
     print(f"[sync-psp] Synced EBOOT.PBP ({sha256(dst_eboot)[:16]}...) & packs -> {PSP_VOL}")
 
+def cmd_harness(args):
+    check_temp(enforce=True)
+    cmd = [
+        sys.executable,
+        os.path.join(REPO, "tools/harness.py"),
+        args.map,
+        "--scenario", args.scenario,
+        "--duration", str(args.duration),
+        "--splice", str(args.splice),
+        "--out", args.out,
+    ]
+    run(cmd)
+    check_temp(enforce=False)
+
 def cmd_verify(_args):
     check_temp(enforce=True)
     run(["cargo", "test", "--workspace", "--exclude", "halo-psp"])
@@ -324,6 +338,14 @@ def main():
 
     sub.add_parser("clean-ppsspp").set_defaults(fn=lambda _: clean_ppsspp())
     sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
+    p_har = sub.add_parser("harness", help="Run scripted gameplay harness + ffmpeg 2s splicer + Halo CE parity audit")
+    p_har.add_argument("map", choices=["a10", "a30", "bloodgulch", "beavercreek"])
+    p_har.add_argument("--scenario", choices=["full", "move", "combat"], default="full")
+    p_har.add_argument("--duration", type=int, default=9)
+    p_har.add_argument("--splice", type=float, default=2.0)
+    p_har.add_argument("--out", default=os.path.join(REPO, "harness_out"))
+    p_har.set_defaults(fn=cmd_harness)
+
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
 
     args = ap.parse_args()

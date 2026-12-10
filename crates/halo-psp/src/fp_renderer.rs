@@ -390,7 +390,23 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
     };
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadMatrix(&halo_to_psp);
-    let trans = ScePspFVector3 { x: weap.center[0], y: weap.center[1], z: weap.center[2] };
+    let jitter_mag = if weap.weapon_id == 3 && p.plasma_charge > 0.12 {
+        0.0022 * p.plasma_charge
+    } else if weap.weapon_id == 2 && (p.plasma_heat > 0.55 || p.plasma_overheated) {
+        0.0016 * p.plasma_heat
+    } else {
+        0.0
+    };
+    let (js, jc) = if jitter_mag > 0.0 {
+        halo_sim::sim_sin_cos((world.tick_count as f32) * 2.9)
+    } else {
+        (0.0, 0.0)
+    };
+    let trans = ScePspFVector3 {
+        x: weap.center[0],
+        y: weap.center[1] + js * jitter_mag,
+        z: weap.center[2] + jc * jitter_mag,
+    };
     let scl = ScePspFVector3 { x: weap.scale[0], y: weap.scale[1], z: weap.scale[2] };
     sys::sceGumTranslate(&trans);
     sys::sceGumScale(&scl);
@@ -474,7 +490,9 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
     // Real Bungie Xbox FP muzzle flash (`flash h ar fp` / `flash h pistol` / `flash c generic muzzle`)
     // drawn right at the animated 3D `frame gun` barrel tip!
     let flash_thresh = if weap.weapon_id == 1 { 8 } else { 4 };
-    if p.fire_anim_ticks >= flash_thresh {
+    let plasma_charging = weap.weapon_id == 3 && p.plasma_charge > 0.08;
+    let plasma_heating = weap.weapon_id == 2 && p.plasma_heat > 0.12;
+    if p.fire_anim_ticks >= flash_thresh || plasma_charging || plasma_heating {
         let mtex_idx = hdr.muzzle_flash_tex[(weap.weapon_id as usize).min(3)];
         if let Some(td) = textures.get(mtex_idx as usize) {
             let gn = (weap.gun_node as usize).min(ncnt - 1);
@@ -510,13 +528,32 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 sys::sceGuDisable(GuState::CullFace);
 
                 let is_peak = p.fire_anim_ticks > flash_thresh;
-                let base_r = if weap.weapon_id == 0 {
-                    if is_peak { 0.068 } else { 0.048 }
+                let (base_r, col0): (f32, u32) = if plasma_charging && p.fire_anim_ticks < flash_thresh {
+                    // Glowing Halo CE neon-green Plasma Pistol overcharge ball growing at muzzle!
+                    let pulse = 0.88 + 0.16 * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.9).0;
+                    let r = (0.018 + 0.056 * p.plasma_charge) * pulse;
+                    let a = ((110.0 + 140.0 * p.plasma_charge) as u32).min(250);
+                    (r, (a << 24) | 0x0048_FF64)
+                } else if plasma_heating && p.fire_anim_ticks < flash_thresh {
+                    // Intensifying electric-blue Plasma Rifle vent/muzzle glow as trigger is held!
+                    let pulse = if p.plasma_overheated {
+                        0.75 + 0.25 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.4).0
+                    } else {
+                        1.0
+                    };
+                    let r = (0.014 + 0.040 * p.plasma_heat) * pulse;
+                    let a = ((70.0 + 150.0 * p.plasma_heat) as u32).min(230);
+                    (r, (a << 24) | 0x00FF_B038)
+                } else if weap.weapon_id == 0 {
+                    (if is_peak { 0.068 } else { 0.048 }, if is_peak { 0xE8D8_F2FF } else { 0x90A0_D4FF })
+                } else if weap.weapon_id == 2 {
+                    (if is_peak { 0.058 } else { 0.038 }, if is_peak { 0xF0FF_C040 } else { 0xA0FF_9828 })
+                } else if weap.weapon_id == 3 {
+                    (if is_peak { 0.062 } else { 0.040 }, if is_peak { 0xF060_FF80 } else { 0xA038_E850 })
                 } else {
-                    if is_peak { 0.048 } else { 0.034 }
+                    (if is_peak { 0.048 } else { 0.034 }, if is_peak { 0xE8D8_F2FF } else { 0x90A0_D4FF })
                 };
-                let ang0 = (world.tick_count as f32) * 2.13;
-                let col0: u32 = if is_peak { 0xE8D8_F2FF } else { 0x90A0_D4FF };
+                let ang0 = (world.tick_count as f32) * if plasma_charging { -0.55 } else { 2.13 };
 
                 let layers = [(base_r, ang0, col0)];
                 let mut wi = 0usize;
