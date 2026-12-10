@@ -49,7 +49,7 @@ impl Default for CookOptions {
         Self {
             floor_edge_limit: 4.5,
             wall_edge_limit: 4.5,
-            water_edge_limit: 256.0,
+            water_edge_limit: 4.5,
             split_edges: true,
             bake_lightmaps: true,
             cook_textures: true,

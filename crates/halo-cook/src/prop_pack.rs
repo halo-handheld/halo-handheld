@@ -454,7 +454,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 PROP_BLEND_ADDITIVE
             } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
                 PROP_BLEND_ALPHA_BLEND
-            } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear")) {
+            } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear") || slow.contains("sky dusk")) {
                 PROP_BLEND_OPAQUE
             } else if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
                 PROP_BLEND_ALPHA_TEST
@@ -500,7 +500,51 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             } else {
                 None
             };
-            let bm_ref = sky_clear_blue_bm.as_ref().or(sky_stars_bm.as_ref()).or(sh.bitmap.as_ref());
+            // Retail Halo CE `sky\sky_a30\skydusk0\shaders\sky dusk` uses a 64x64 greyscale mask (`a=255`)
+            // modulated by a multi-stage dusk sky + starfield shader. Synthesize authentic Halo CE `a30` twilight sky!
+            let sky_dusk_bm = if is_sky_model && slow.contains("sky dusk") {
+                let (w, h) = (128u32, 128u32);
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    let t = (y as f32) / ((h - 1) as f32);
+                    let r = (18.0 + t * t * 92.0) as u8;
+                    let g = (28.0 + t * 92.0) as u8;
+                    let b = (62.0 + t * 88.0) as u8;
+                    for x in 0..w {
+                        let o = ((y * w + x) * 4) as usize;
+                        let hsh = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)) ^ (x << 7);
+                        let is_star = t < 0.62 && (hsh & 0xFF) == 0x5A;
+                        if is_star {
+                            let sb = (170 + (hsh >> 8) % 85) as u8;
+                            rgba[o] = sb;
+                            rgba[o + 1] = sb;
+                            rgba[o + 2] = 255;
+                        } else {
+                            rgba[o] = r;
+                            rgba[o + 1] = g;
+                            rgba[o + 2] = b;
+                        }
+                        rgba[o + 3] = 255;
+                    }
+                }
+                Some(halo_tags::bitmap::DecodedBitmap { width: w, height: h, rgba })
+            } else if is_sky_model && slow.contains("horizon land") {
+                // `horizon land` is a 256x256 greyscale luminance mask (`a=255`): tint to misty Halo twilight ridges!
+                sh.bitmap.as_ref().map(|bm| {
+                    let mut rgba = bm.rgba.clone();
+                    for px in rgba.chunks_exact_mut(4) {
+                        let lum = px[0] as f32 / 255.0;
+                        px[0] = (lum * 56.0 + 14.0).min(255.0) as u8;
+                        px[1] = (lum * 74.0 + 20.0).min(255.0) as u8;
+                        px[2] = (lum * 68.0 + 26.0).min(255.0) as u8;
+                        px[3] = ((lum * 190.0) as u8).clamp(40, 210);
+                    }
+                    halo_tags::bitmap::DecodedBitmap { width: bm.width, height: bm.height, rgba }
+                })
+            } else {
+                None
+            };
+            let bm_ref = sky_clear_blue_bm.as_ref().or(sky_dusk_bm.as_ref()).or(sky_stars_bm.as_ref()).or(sh.bitmap.as_ref());
             let tidx = if let Some(bm) = bm_ref {
                 // High-fidelity rectangular skyboxes (256x256 / 512x128) & 256x256 hero Master Chief!
                 let (tex_w, tex_h): (u32, u32) = if is_sky_model {

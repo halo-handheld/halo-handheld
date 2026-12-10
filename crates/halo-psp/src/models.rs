@@ -455,9 +455,7 @@ impl SharedAssets {
         world_pos: [f32; 3],
         yaw: f32,
         pitch: f32,
-        cam_pos: [f32; 3],
-        cam_fwd: [f32; 3],
-        clip_z: f32,
+        frustum_planes: &[[f32; 4]; 6],
         bound_tex: &mut u16,
         tex_changes: &mut u32,
     ) -> u32 {
@@ -482,9 +480,7 @@ impl SharedAssets {
                     pitch,
                     model.center,
                     model.scale,
-                    cam_pos,
-                    cam_fwd,
-                    clip_z,
+                    frustum_planes,
                 );
             }
         }
@@ -738,9 +734,9 @@ impl SharedAssets {
                 _ => spirit_m,
             };
             if let Some(m) = vmodel {
-                if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 0.08) {
+                if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                     tris += self.draw_model_clipped(
-                        m, v.pos, v.yaw, v.pitch, cam_pos, cam_fwd, near_plane + 0.015, &mut bound_tex, tex_changes,
+                        m, v.pos, v.yaw, v.pitch, frustum_planes, &mut bound_tex, tex_changes,
                     );
                 } else {
                     sys::sceGumMatrixMode(MatrixMode::Model);

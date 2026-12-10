@@ -342,7 +342,7 @@ def main():
     sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
     p_har = sub.add_parser("harness", help="Run scripted gameplay harness + ffmpeg 2s splicer + Halo CE parity audit")
     p_har.add_argument("map", choices=["a10", "a30", "bloodgulch", "beavercreek"])
-    p_har.add_argument("--scenario", choices=["full", "move", "combat"], default="full")
+    p_har.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
     p_har.add_argument("--duration", type=int, default=9)
     p_har.add_argument("--splice", type=float, default=2.0)
     p_har.add_argument("--replay", default=None, help="Stored or user-recorded .inp replay file")

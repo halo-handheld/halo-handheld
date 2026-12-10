@@ -2,25 +2,20 @@
 """
 Automated Halo CE Gameplay & Parity Test Harness (`tools/harness.py`).
 
+Grades EVERY run across four explicit quality pillars:
+  1. VISUAL BROKENNESS  (floor holes/wedges, pinhole seam dots, blank frames, checkerboard sky)
+  2. STUTTERING         (avg FPS, dropped-frame %, consecutive stutter runs, p95 CPU frame ms)
+  3. GLITCHES           (1-frame A->B->A flicker/flash, same-yaw chunk popping, NaNs, HUD sync, near-plane)
+  4. CHARACTER BEHAVIOR (NPC/bot presence, AI movement speed, combat engagement, player move/aim/jump/respawn)
+
 Supports reusable stored `.inp` movement files (`tools/replays/*.inp`) AND
-recording live user gameplay directly from PPSSPP (`recorded_input.inp`) so you
-can replay exact player movements 1:1 across code changes!
+recording live user gameplay directly from PPSSPP (`recorded_input.inp`).
 
 Usage:
-  # Run using stored reusable replay (`tools/replays/bloodgulch_full.inp`):
   python3 tools/harness.py bloodgulch
-
-  # Replay a specific user-recorded or custom .inp file:
-  python3 tools/harness.py bloodgulch --replay tools/replays/my_run.inp
-
-  # Record YOUR OWN live PPSSPP gameplay into `tools/replays/<name>.inp`:
-  python3 tools/harness.py record bloodgulch --name my_bloodgulch_run
-
-  # Save the latest `recorded_input.inp` captured while DEBUG METRICS was ON:
+  python3 tools/harness.py bloodgulch --replay tools/replays/bloodgulch_full.inp
+  python3 tools/harness.py record bloodgulch --name my_run
   python3 tools/harness.py save-replay my_run
-
-  # Regenerate the default stored `.inp` files in `tools/replays/`:
-  python3 tools/harness.py bloodgulch --regenerate
 """
 import argparse
 import csv
@@ -36,11 +31,11 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPLAYS_DIR = os.path.join(REPO, "tools", "replays")
+CE_REF_DIR = os.path.join(os.path.dirname(REPLAYS_DIR), "halo_ce_ref")
 HALO_DIR = os.path.expanduser("~/.config/ppsspp/PSP/GAME/HALO")
 PERF_DIR = os.path.join(HALO_DIR, "perf")
 PPSSPP = "/Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL"
 
-# Standard PSP button bitmasks (matches halo-sim/src/controls.rs `btn::*`)
 BTN_SELECT   = 0x0000_0001
 BTN_START    = 0x0000_0008
 BTN_UP       = 0x0000_0010  # Jump
@@ -60,6 +55,8 @@ MAP_FLAGS = {
     "bloodgulch": ["map_bloodgulch.flag"],
     "beavercreek": ["map_beavercreek.flag"],
 }
+OUTDOOR_MAPS = {"a30", "bloodgulch", "beavercreek"}
+COMBAT_MAPS = {"a30", "bloodgulch", "beavercreek"}
 
 
 def find_ffmpeg():
@@ -70,7 +67,6 @@ def find_ffmpeg():
 
 
 def build_input_script(scenario: str = "full", duration_s: int = 8) -> list:
-    """Build deterministic 30 Hz list of (buttons, lx, ly) tuples testing core Halo CE gameplay."""
     total_ticks = max(90, min(3600, duration_s * 30))
     ticks = [(0, 128, 128)] * total_ticks
 
@@ -95,24 +91,34 @@ def build_input_script(scenario: str = "full", duration_s: int = 8) -> list:
         fill(180, 184, BTN_L)
         fill(200, 212, BTN_L)
         fill(204, 208, BTN_R)
+    elif scenario == "cutscene":
+        # Wait passively through opening Bumblebee crash cutscene (~32s = 960 ticks),
+        # walk out onto the grassy crash plateau, approach the bridge edge (triggers Covenant patrols & dropship!),
+        # and engage on solid ground without falling into the chasm!
+        fill(960, 1080, BTN_TRIANGLE, 128, 128)         # walk out of crashed Bumblebee onto grassy ridge
+        fill(1080, 1118, BTN_TRIANGLE, 72, 128)         # gentle left turn toward bridge approach
+        fill(1118, 1220, BTN_TRIANGLE, 128, 126)        # walk up to bridge overlook (triggers first_wave/dropship!)
+        fill(1220, 1226, BTN_UP, 128, 128)              # jump check on solid ground
+        fill(1226, 1380, BTN_R, 116, 124)               # scan left/up & fire at patrols/dropship
+        fill(1380, 1520, BTN_CIRCLE, 146, 128)          # strafe right & pan across canyon
+        fill(1520, total_ticks, BTN_R, 134, 126)        # fire & observe combat
     else:
-        # "full" Halo CE gameplay parity script (~8s = 240 ticks)
-        fill(8, 24, 0, 196, 108)                 # Settle & camera pan
-        fill(24, 52, BTN_TRIANGLE, 72, 148)      # Forward + pan
-        fill(52, 66, BTN_CIRCLE, 184, 128)       # Strafe right + pan
-        fill(68, 72, BTN_UP)                     # Jump #1
-        fill(66, 98, BTN_TRIANGLE, 128, 128)     # Airborne forward travel
-        fill(106, 130, BTN_DOWN | BTN_SQUARE, 118, 134)  # Crouch + strafe left
-        fill(118, 140, BTN_R)                    # Fire Assault Rifle burst
-        fill(146, 150, BTN_LEFT)                 # Reload tap
-        fill(164, 168, BTN_RIGHT)                # Swap weapon tap (Pistol)
-        fill(182, 186, BTN_SELECT)               # Scope zoom tap
-        fill(192, 198, BTN_R)                    # Fire Pistol
-        fill(202, 206, BTN_SELECT)               # Unscope
-        fill(212, 216, BTN_UP)                   # Jump #2
-        fill(218, 222, BTN_L)                    # Throw Frag Grenade
-        fill(232, 244, BTN_L)                    # Hold L for melee chord
-        fill(236, 240, BTN_R)                    # L+R Melee
+        fill(8, 24, 0, 196, 108)
+        fill(24, 52, BTN_TRIANGLE, 72, 148)
+        fill(52, 66, BTN_CIRCLE, 184, 128)
+        fill(68, 72, BTN_UP)
+        fill(66, 98, BTN_TRIANGLE, 128, 128)
+        fill(106, 130, BTN_DOWN | BTN_SQUARE, 118, 134)
+        fill(118, 140, BTN_R)
+        fill(146, 150, BTN_LEFT)
+        fill(164, 168, BTN_RIGHT)
+        fill(182, 186, BTN_SELECT)
+        fill(192, 198, BTN_R)
+        fill(202, 206, BTN_SELECT)
+        fill(212, 216, BTN_UP)
+        fill(218, 222, BTN_L)
+        fill(232, 244, BTN_L)
+        fill(236, 240, BTN_R)
         fill(244, total_ticks, BTN_TRIANGLE, 192, 110)
 
     return ticks
@@ -163,7 +169,233 @@ def clean_flags():
             pass
 
 
-def audit_csv(csv_path: str, scenario: str, is_custom_replay: bool = False) -> dict:
+def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
+    """
+    Pure-Python pixel-level audit across all captured 480x272 P6 PPM frames:
+      - Blank / solid-color screen detection
+      - Floor-hole / sky-bleed wedge detection in lower corners (outdoor)
+      - Isolated 1-pixel pinhole seam-dot count on terrain
+      - Checkerboard sky detection (high-contrast pure black/white alternation)
+      - 1-frame A->B->A visual flicker / flash glitch detection
+    """
+    W, H = 480, 272
+    HDR_LEN = 15  # b"P6\n480 272\n255\n"
+    blank_frames = 0
+    floor_hole_frames = 0
+    sky_checker_frames = 0
+    total_seam_dots = 0
+    thumbs = []  # downsampled 60x34 RGB bytes for A->B->A flicker check
+
+    for path in ppms:
+        try:
+            raw = open(path, "rb").read()
+        except OSError:
+            continue
+        if len(raw) < HDR_LEN + W * H * 3:
+            continue
+        pix = memoryview(raw)[HDR_LEN:]
+
+        # 1. Build 60x34 thumbnail (stride 8) & compute luminance spread for blank-screen detection
+        thumb = bytearray()
+        lum_min, lum_max = 255, 0
+        for y in range(4, H, 8):
+            row_off = y * W * 3
+            for x in range(4, W, 8):
+                o = row_off + x * 3
+                r, g, b = pix[o], pix[o + 1], pix[o + 2]
+                thumb.extend((r, g, b))
+                lum = (r * 77 + g * 150 + b * 29) >> 8
+                if lum < lum_min:
+                    lum_min = lum
+                if lum > lum_max:
+                    lum_max = lum
+        thumbs.append(bytes(thumb))
+        if (lum_max - lum_min) < 18:
+            blank_frames += 1
+
+        if is_outdoor:
+            # 2. Floor-hole / sky-bleed wedge detector in bottom-left & bottom-right ground zones
+            #    (avoids radar x<95 and FP weapon x=180..365)
+            sky_bleed_px = 0
+            for y in range(224, 268, 2):
+                row_off = y * W * 3
+                for x in list(range(100, 172, 2)) + list(range(372, 474, 2)):
+                    o = row_off + x * 3
+                    r, g, b = pix[o], pix[o + 1], pix[o + 2]
+                    if b >= 185 and g >= 145 and r >= 115 and (b - r) >= 20:
+                        sky_bleed_px += 1
+            if sky_bleed_px >= 25:
+                floor_hole_frames += 1
+
+            # 3. Isolated 1-pixel pinhole seam-dot detector on lower terrain (sampled every 2nd row for speed)
+            dots = 0
+            for y in range(155, 240, 2):
+                row_off = y * W * 3
+                for x in range(104, 460, 2):
+                    if 195 <= x <= 320 and y >= 175:
+                        continue  # skip FP weapon & reticle
+                    o = row_off + x * 3
+                    r, g, b = pix[o], pix[o + 1], pix[o + 2]
+                    if r >= 175 and g >= 175 and b >= 185:
+                        # Check 2px left & right neighbors are dark terrain
+                        lo = o - 6
+                        ro = o + 6
+                        if (pix[lo] + pix[lo + 1] + pix[lo + 2]) < 360 and (pix[ro] + pix[ro + 1] + pix[ro + 2]) < 360:
+                            dots += 1
+            total_seam_dots += dots
+
+            # 4. Sky checkerboard detector (pure black <15 and pure white >240 both >= 25% of upper sky strip)
+            blk = wht = tot = 0
+            for y in range(24, 56, 4):
+                row_off = y * W * 3
+                for x in range(110, 360, 4):
+                    o = row_off + x * 3
+                    r, g, b = pix[o], pix[o + 1], pix[o + 2]
+                    tot += 1
+                    if r < 18 and g < 18 and b < 18:
+                        blk += 1
+                    elif r > 235 and g > 235 and b > 235:
+                        wht += 1
+            if tot > 0 and (blk / tot) > 0.25 and (wht / tot) > 0.25:
+                sky_checker_frames += 1
+
+    # 5. 1-frame A->B->A visual flicker / flash glitch detector
+    aba_flickers = 0
+    if len(thumbs) >= 3:
+        n_bytes = len(thumbs[0])
+
+        def mad(a, b):
+            return sum(abs(x - y) for x, y in zip(a, b)) / n_bytes
+
+        for i in range(1, len(thumbs) - 1):
+            d_prev = mad(thumbs[i - 1], thumbs[i])
+            if d_prev > 22.0:
+                d_next = mad(thumbs[i], thumbs[i + 1])
+                if d_next > 22.0:
+                    d_skip = mad(thumbs[i - 1], thumbs[i + 1])
+                    if d_skip < 11.0:
+                        aba_flickers += 1
+
+    # 6. Compute Halo CE parity color/luma/composition/letterbox signature across captured frames
+    hist = [0] * 12
+    r_sum = g_sum = b_sum = 0
+    luma_sum = 0.0
+    pix_n = 0
+    sky_top = top_n = 0
+    earth_bot = bot_n = 0
+    lb_frames = 0
+    sample_stride = max(1, len(ppms) // 60)
+    for p in ppms[::sample_stride]:
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        hdr_end = data.find(b"255\n")
+        if hdr_end < 0:
+            continue
+        rgb = data[hdr_end + 4:]
+        if len(rgb) < 480 * 272 * 3:
+            continue
+        tb_dark = tb_n = bb_dark = bb_n = 0
+        for y in range(0, 272, 8):
+            row = y * 480 * 3
+            is_tb = y < 30
+            is_bb = y >= 242
+            is_top40 = 32 <= y < 122
+            is_bot40 = 150 <= y < 240
+            for x in range(0, 480, 8):
+                if y < 24 and 96 <= x <= 372:
+                    continue
+                i3 = row + x * 3
+                r, g, b = rgb[i3], rgb[i3 + 1], rgb[i3 + 2]
+                luma = 0.299 * r + 0.587 * g + 0.114 * b
+                if is_tb:
+                    tb_n += 1
+                    if luma < 18.0:
+                        tb_dark += 1
+                if is_bb:
+                    bb_n += 1
+                    if luma < 18.0:
+                        bb_dark += 1
+                if not (is_tb or is_bb):
+                    hist[r >> 6] += 1
+                    hist[4 + (g >> 6)] += 1
+                    hist[8 + (b >> 6)] += 1
+                    r_sum += r
+                    g_sum += g
+                    b_sum += b
+                    luma_sum += luma
+                    pix_n += 1
+                if is_top40:
+                    top_n += 1
+                    if b > r + 10 and b > 65:
+                        sky_top += 1
+                if is_bot40:
+                    bot_n += 1
+                    if (g >= b or r >= b) and luma > 20.0:
+                        earth_bot += 1
+        if (tb_dark / max(1, tb_n) >= 0.72) and (bb_dark / max(1, bb_n) >= 0.72):
+            lb_frames += 1
+
+    pix_n = max(1, pix_n)
+    nr = sum(hist[0:4]) or 1
+    ng = sum(hist[4:8]) or 1
+    nb = sum(hist[8:12]) or 1
+    hist12 = [round(x / nr, 4) for x in hist[0:4]] + [round(x / ng, 4) for x in hist[4:8]] + [round(x / nb, 4) for x in hist[8:12]]
+    n_frames = max(1, len(thumbs))
+    return {
+        "frames_analyzed": len(thumbs),
+        "blank_frames": blank_frames,
+        "floor_hole_frames": floor_hole_frames,
+        "sky_checker_frames": sky_checker_frames,
+        "avg_seam_dots": round(total_seam_dots / n_frames, 2),
+        "aba_flicker_frames": aba_flickers,
+        "mean_rgb": [round(r_sum / pix_n, 1), round(g_sum / pix_n, 1), round(b_sum / pix_n, 1)],
+        "mean_luma": round(luma_sum / pix_n, 1),
+        "hist12": hist12,
+        "sky_top_ratio": round(sky_top / max(1, top_n), 3),
+        "earth_bot_ratio": round(earth_bot / max(1, bot_n), 3),
+        "letterbox_ratio": round(lb_frames / n_frames, 3),
+    }
+
+
+def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
+    ref_path = os.path.join(CE_REF_DIR, map_name, "ref_signature.json")
+    if not os.path.isfile(ref_path) or not va.get("hist12"):
+        return {"available": False}
+    with open(ref_path, "r") as f:
+        ref = json.load(f)
+    ref_sig = ref["cutscene_avg"] if scenario == "cutscene" else ref["gameplay_avg"]
+    h1, h2 = va["hist12"], ref_sig["hist12"]
+    dot = sum(a * b for a, b in zip(h1, h2))
+    n1 = math.sqrt(sum(a * a for a in h1)) or 1.0
+    n2 = math.sqrt(sum(b * b for b in h2)) or 1.0
+    cos_sim = dot / (n1 * n2)
+    luma_diff = abs(va.get("mean_luma", 0.0) - ref_sig.get("mean_luma", 0.0))
+    sky_diff = abs(va.get("sky_top_ratio", 0.0) - ref_sig.get("sky_top_ratio", 0.0))
+    earth_diff = abs(va.get("earth_bot_ratio", 0.0) - ref_sig.get("earth_bot_ratio", 0.0))
+    lb_diff = abs(va.get("letterbox_ratio", 0.0) - ref_sig.get("letterbox_ratio", 0.0))
+    luma_score = max(0.0, 1.0 - luma_diff / 90.0)
+    comp_score = max(0.0, 1.0 - 0.5 * (sky_diff + earth_diff))
+    parity_pct = round(100.0 * (0.55 * cos_sim + 0.25 * luma_score + 0.20 * comp_score), 1)
+    return {
+        "available": True,
+        "ref_mode": "cutscene" if scenario == "cutscene" else "gameplay",
+        "palette_cosine_sim": round(cos_sim, 3),
+        "psp_luma": va.get("mean_luma", 0.0),
+        "ce_luma": ref_sig.get("mean_luma", 0.0),
+        "luma_diff": round(luma_diff, 1),
+        "psp_sky_earth": [va.get("sky_top_ratio", 0.0), va.get("earth_bot_ratio", 0.0)],
+        "ce_sky_earth": [ref_sig.get("sky_top_ratio", 0.0), ref_sig.get("earth_bot_ratio", 0.0)],
+        "psp_letterbox_ratio": va.get("letterbox_ratio", 0.0),
+        "ce_letterbox_ratio": ref_sig.get("letterbox_ratio", 0.0),
+        "lb_diff": round(lb_diff, 3),
+        "parity_pct": parity_pct,
+    }
+
+
+def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: bool = False, video_audit: dict = None) -> dict:
     rows = []
     with open(csv_path, "r", newline="") as f:
         for r in csv.DictReader(f):
@@ -174,77 +406,160 @@ def audit_csv(csv_path: str, scenario: str, is_custom_replay: bool = False) -> d
 
     fcol = lambda name: [float(r[name]) for r in rows]
     icol = lambda name: [int(r[name]) for r in rows]
+    fcol_opt = lambda name, default=0.0: [float(r.get(name, default)) for r in rows]
+    icol_opt = lambda name, default=0: [int(r.get(name, default)) for r in rows]
 
     px, py, pz = fcol("px"), fcol("py"), fcol("pz")
     vz = fcol("vz")
     yaw, pitch = fcol("yaw"), fcol("pitch")
     fps = fcol("fps")
+    cpu_total = [float(r["cpu_sim_ms"]) + float(r["cpu_ai_ms"]) + float(r["cpu_list_ms"]) for r in rows]
     tris = icol("tris")
     near_p = fcol("near_plane")
     gnd = icol("on_ground")
     crouch = icol("crouching")
+    health = fcol("health")
     ammo = icol("mag_ammo")
     weapons = [r["weapon"] for r in rows]
+    bipeds = icol("active_bipeds")
     proj = icol("active_proj")
     hud_mm = icol("hud_mismatches")
+    ai_combat = icol_opt("ai_combat_cnt", 0)
+    ai_speed = fcol_opt("ai_avg_speed", 0.0)
 
-    horiz_travel = sum(
-        math.hypot(px[i] - px[i - 1], py[i] - py[i - 1])
-        for i in range(1, len(rows))
-    )
+    # Stuttering metrics (ignore tick 0 cold boot frame)
+    fps_steady = fps[1:]
+    cpu_steady = sorted(cpu_total[1:])
+    avg_fps = sum(fps_steady) / len(fps_steady)
+    low_fps_cnt = sum(1 for v in fps_steady if v < 25.0)
+    low_fps_pct = 100.0 * low_fps_cnt / len(fps_steady)
+    max_consec_drop = cur_drop = 0
+    for v in fps_steady:
+        if v < 25.0:
+            cur_drop += 1
+            if cur_drop > max_consec_drop:
+                max_consec_drop = cur_drop
+        else:
+            cur_drop = 0
+    p95_cpu_ms = cpu_steady[int(0.95 * (len(cpu_steady) - 1))]
+    max_cpu_ms = cpu_steady[-1]
+
+    # Glitch metrics: NaNs, same-yaw massive triangle collapse (>60% drop while not turning!)
+    has_nan = any(math.isnan(x) or math.isinf(x) for x in px + py + pz + yaw + pitch + fps)
+    same_yaw_pop_ticks = 0
+    for i in range(2, len(rows)):
+        dyaw = abs(yaw[i] - yaw[i - 1])
+        dpitch = abs(pitch[i] - pitch[i - 1])
+        if dyaw < 0.08 and dpitch < 0.08 and tris[i - 1] > 8000:
+            if tris[i] < int(tris[i - 1] * 0.40):
+                same_yaw_pop_ticks += 1
+
+    # Movement & player/character behavior metrics
+    horiz_travel = sum(math.hypot(px[i] - px[i - 1], py[i] - py[i - 1]) for i in range(1, len(rows)))
     yaw_span = max(yaw) - min(yaw)
     pitch_span = max(pitch) - min(pitch)
     max_vz = max(vz)
     min_pz_gnd = min((pz[i] for i in range(len(rows)) if gnd[i] == 1), default=pz[0])
     jump_rise = max(pz) - min_pz_gnd
     air_ticks = sum(1 for g in gnd if g == 0)
-    gnd_transitions = sum(1 for i in range(1, len(gnd)) if gnd[i] != gnd[i - 1])
     ammo_spent = max(ammo) - min(ammo)
     distinct_weapons = sorted(set(weapons))
-    avg_fps = sum(fps) / len(fps)
     max_tris = max(tris)
-    has_nan = any(math.isnan(x) for x in px + py + pz + yaw + pitch + fps)
+    min_near, max_near = min(near_p[1:]), max(near_p[1:])
+    max_bipeds = max(bipeds)
+    avg_ai_speed = sum(ai_speed) / len(ai_speed)
+    max_ai_combat = max(ai_combat)
 
-    checks = {
-        "no_nans": not has_nan,
-        "hud_sync": max(hud_mm) == 0,
-        "tri_budget": max_tris <= 24000,
-        "fps_target": avg_fps >= 22.0,
+    # Check if player ever died and stayed stuck dead > 120 ticks (4s)
+    stuck_dead = False
+    dead_run = 0
+    for hp in health:
+        if hp <= 0.0:
+            dead_run += 1
+            if dead_run > 120:
+                stuck_dead = True
+        else:
+            dead_run = 0
+
+    va = video_audit or {
+        "frames_analyzed": 0, "blank_frames": 0, "floor_hole_frames": 0,
+        "sky_checker_frames": 0, "avg_seam_dots": 0.0, "aba_flicker_frames": 0,
     }
-    if not is_custom_replay:
-        checks.update({
-            "movement_travel": horiz_travel >= 1.2,
-            "aim_look": yaw_span >= 0.25 or pitch_span >= 0.10,
-            "jump_airborne": (max_vz >= 2.0 and air_ticks >= 5) if scenario in ("full", "move") else True,
-            "crouch_works": (max(crouch) == 1) if scenario == "full" else True,
-            "weapon_fire": (ammo_spent > 0 or max(proj) > 0) if scenario in ("full", "combat") else True,
-            "weapon_swap": (len(distinct_weapons) >= 2) if scenario in ("full", "combat") else True,
-        })
-    else:
-        checks.update({
-            "movement_travel": horiz_travel >= 1.2,
-            "aim_look": yaw_span >= 0.25 or pitch_span >= 0.10,
-        })
+    is_combat = map_name in COMBAT_MAPS
+
+    pillars = {
+        "visual_brokenness": {
+            "no_blank_frames": va["blank_frames"] <= (3 if scenario == "cutscene" else 0),
+            "no_floor_holes": va["floor_hole_frames"] == 0,
+            "no_seam_pinholes": va["avg_seam_dots"] <= 2.5,
+            "no_sky_checkerboard": va["sky_checker_frames"] == 0,
+        },
+        "stuttering": {
+            "avg_fps_ok": avg_fps >= 26.0,
+            "low_fps_ratio_ok": low_fps_pct <= 3.0,
+            "no_consecutive_stutter": max_consec_drop <= 2,
+            "p95_cpu_ok": p95_cpu_ms <= 28.0,
+        },
+        "glitches": {
+            "no_nans": not has_nan,
+            "hud_sync": max(hud_mm) == 0,
+            "tri_budget": max_tris <= 30500,
+            "near_plane_valid": (min_near >= (0.008 if scenario == "cutscene" else 0.14) and max_near <= 0.65),
+            "no_same_yaw_popping": same_yaw_pop_ticks <= (6 if scenario == "cutscene" else 0),
+            "no_1frame_flicker": va["aba_flicker_frames"] == 0,
+        },
+        "character_behavior": {
+            "characters_present": (max_bipeds >= 2) if is_combat else True,
+            "characters_moving": (avg_ai_speed >= 0.25) if (is_combat and "ai_avg_speed" in rows[0]) else True,
+            "characters_fighting": (max_ai_combat >= 1 or max(proj) >= 1) if (is_combat and scenario != "cutscene") else True,
+            "player_movement": horiz_travel >= 1.2,
+            "player_aim": yaw_span >= 0.25 or pitch_span >= 0.10 or scenario == "cutscene",
+            "player_jump": (max_vz >= 2.0 and air_ticks >= 5) if (not is_custom_replay and scenario in ("full", "move")) else True,
+            "player_crouch": (max(crouch) == 1) if (not is_custom_replay and scenario == "full") else True,
+            "player_weapon_fire": (ammo_spent > 0 or max(proj) > 0) if (not is_custom_replay and scenario in ("full", "combat")) else True,
+            "player_weapon_swap": (len(distinct_weapons) >= 2) if (not is_custom_replay and scenario in ("full", "combat")) else True,
+            "player_not_stuck_dead": not stuck_dead,
+        },
+    }
+    ce_parity = compute_ce_parity(map_name, scenario, va)
+    if ce_parity.get("available"):
+        pillars["halo_ce_parity"] = {
+            "palette_similarity_ok": ce_parity["palette_cosine_sim"] >= 0.72,
+            "exposure_luma_ok": ce_parity["luma_diff"] <= 55.0,
+            "parity_index_ok": ce_parity["parity_pct"] >= 68.0,
+        }
+
+    flat_checks = {f"{p}.{k}": v for p, d in pillars.items() for k, v in d.items()}
     return {
-        "passed": all(checks.values()),
+        "passed": all(flat_checks.values()),
         "rows": len(rows),
         "metrics": {
             "avg_fps": round(avg_fps, 2),
+            "low_fps_pct": round(low_fps_pct, 2),
+            "max_consec_drop": max_consec_drop,
+            "p95_cpu_ms": round(p95_cpu_ms, 2),
+            "max_cpu_ms": round(max_cpu_ms, 2),
             "max_tris": max_tris,
-            "near_plane_range": [round(min(near_p), 3), round(max(near_p), 3)],
+            "same_yaw_pop_ticks": same_yaw_pop_ticks,
+            "near_plane_range": [round(min_near, 3), round(max_near, 3)],
             "horiz_travel_wu": round(horiz_travel, 2),
             "yaw_span_rad": round(yaw_span, 2),
             "pitch_span_rad": round(pitch_span, 2),
             "max_vz": round(max_vz, 2),
             "jump_rise_wu": round(jump_rise, 2),
             "air_ticks": air_ticks,
-            "gnd_transitions": gnd_transitions,
             "ammo_spent": ammo_spent,
             "max_projectiles": max(proj),
             "weapons_used": distinct_weapons,
+            "max_bipeds": max_bipeds,
+            "avg_ai_speed": round(avg_ai_speed, 2),
+            "max_ai_combat": max_ai_combat,
             "hud_mismatches": max(hud_mm),
+            "video_audit": va,
+            "halo_ce_parity": ce_parity,
         },
-        "checks": checks,
+        "pillars": pillars,
+        "checks": flat_checks,
     }
 
 
@@ -319,7 +634,8 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         os.remove(csv_src)
 
     shutil.copy2(replay_path, os.path.join(HALO_DIR, "harness.inp"))
-    for fl in MAP_FLAGS[map_name] + ["record_video.flag", "debug_log.flag"]:
+    extra_flags = ["test_cutscene.flag"] if scenario == "cutscene" else []
+    for fl in MAP_FLAGS[map_name] + ["record_video.flag", "debug_log.flag"] + extra_flags:
         open(os.path.join(HALO_DIR, fl), "wb").close()
 
     eboot = os.path.join(HALO_DIR, "EBOOT.PBP")
@@ -359,6 +675,9 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
 
     ppms = sorted(glob.glob(os.path.join(PERF_DIR, "vid_*.ppm")))
     print(f"[harness:{map_name}] Finished in {elapsed:.1f}s | captured {len(ppms)} video frames")
+
+    # Pixel-level visual brokenness & 1-frame flicker audit BEFORE cleaning PPMs!
+    video_audit = analyze_video_frames(ppms, is_outdoor=(map_name in OUTDOOR_MAPS))
 
     mp4_path = os.path.join(out_dir, "gameplay.mp4")
     splices = []
@@ -409,7 +728,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     if os.path.isfile(csv_src):
         dst_csv = os.path.join(out_dir, "debug_metrics.csv")
         shutil.copy2(csv_src, dst_csv)
-        report = audit_csv(dst_csv, scenario, is_custom_replay=is_custom)
+        report = audit_csv(dst_csv, scenario, map_name, is_custom_replay=is_custom, video_audit=video_audit)
     report["map"] = map_name
     report["scenario"] = scenario
     report["replay_file"] = replay_path
@@ -418,22 +737,62 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     report["splices"] = splices
     report["contact_sheet"] = contact_path if os.path.isfile(contact_path) else None
 
+    # Build side-by-side PSP (left) vs Retail Halo CE (right) comparison sheet when tools/halo_ce_ref/<map> exists!
+    ref_cut_dir = os.path.join(CE_REF_DIR, map_name, "cutscene")
+    parity_sheet = os.path.join(out_dir, "parity_vs_ce.png")
+    if os.path.isdir(ref_cut_dir) and splices and ffmpeg_bin:
+        ref_imgs = sorted(glob.glob(os.path.join(ref_cut_dir, "cut_*.png")))
+        pair_dir = os.path.join(out_dir, "_pairs")
+        os.makedirs(pair_dir, exist_ok=True)
+        n_pairs = min(8, len(splices), len(ref_imgs))
+        ref_span = min(len(ref_imgs), max(n_pairs, int(est_s / 4)))
+        for k in range(n_pairs):
+            psp_img = splices[min(len(splices) - 1, int(k * len(splices) / n_pairs))]
+            ref_img = ref_imgs[min(len(ref_imgs) - 1, int(k * ref_span / n_pairs))]
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-loglevel", "error", "-i", psp_img, "-i", ref_img,
+                 "-filter_complex", "[0:v]scale=240:136[a];[1:v]scale=240:136[b];[a][b]hstack=inputs=2",
+                 os.path.join(pair_dir, f"pair_{k+1:02d}.png")],
+                check=False,
+            )
+        if n_pairs > 0:
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-loglevel", "error",
+                 "-i", os.path.join(pair_dir, "pair_%02d.png"),
+                 "-vf", f"tile=2x{math.ceil(n_pairs / 2)}:padding=3:color=black",
+                 parity_sheet],
+                check=False,
+            )
+            shutil.rmtree(pair_dir, ignore_errors=True)
+    report["parity_vs_ce"] = parity_sheet if os.path.isfile(parity_sheet) else None
+
     with open(os.path.join(out_dir, "parity_report.json"), "w") as f:
         json.dump(report, f, indent=2)
 
     clean_flags()
 
-    print(f"=== Halo CE Gameplay Parity Audit ({map_name} / {os.path.basename(replay_path)}) ===")
-    print(f"  STATUS: {'PASS' if report.get('passed') else 'FAIL'}")
+    print(f"=== Halo CE 5-Pillar Quality & Parity Audit ({map_name} / {os.path.basename(replay_path)}) ===")
+    print(f"  OVERALL STATUS: {'PASS' if report.get('passed') else 'FAIL'}")
     if "metrics" in report:
         m = report["metrics"]
-        print(f"  FPS={m['avg_fps']} | MaxTris={m['max_tris']} | Near={m['near_plane_range']} | Travel={m['horiz_travel_wu']}wu | JumpRise={m['jump_rise_wu']}wu (vz={m['max_vz']}, air={m['air_ticks']}t) | AmmoSpent={m['ammo_spent']} | Weapons={m['weapons_used']}")
-        for k, ok in report["checks"].items():
-            print(f"    [{'OK' if ok else 'FAIL'}] {k}")
+        va = m["video_audit"]
+        print(f"  FPS={m['avg_fps']} (drops={m['low_fps_pct']}%, max_consec={m['max_consec_drop']}, p95_cpu={m['p95_cpu_ms']}ms) | MaxTris={m['max_tris']} | Near={m['near_plane_range']}")
+        print(f"  Visual: blanks={va['blank_frames']} floor_holes={va['floor_hole_frames']} seam_dots/f={va['avg_seam_dots']} sky_chk={va['sky_checker_frames']} 1f_flickers={va['aba_flicker_frames']}")
+        print(f"  Chars:  bipeds={m['max_bipeds']} ai_spd={m['avg_ai_speed']}wu/s ai_combat={m['max_ai_combat']} | Player: travel={m['horiz_travel_wu']}wu jump={m['jump_rise_wu']}wu ammo={m['ammo_spent']} weaps={m['weapons_used']}")
+        ce = m.get("halo_ce_parity", {})
+        if ce.get("available"):
+            print(f"  CE Ref: parity={ce['parity_pct']}% (cos={ce['palette_cosine_sim']}, luma={ce['psp_luma']} vs CE {ce['ce_luma']}, sky/gnd={ce['psp_sky_earth']} vs CE {ce['ce_sky_earth']}, lb={ce['psp_letterbox_ratio']} vs CE {ce['ce_letterbox_ratio']})")
+        for pname, pchecks in report["pillars"].items():
+            p_ok = all(pchecks.values())
+            print(f"  [{ 'PASS' if p_ok else 'FAIL' }] {pname.upper().replace('_', ' ')}:")
+            for k, ok in pchecks.items():
+                print(f"      [{'OK' if ok else 'FAIL'}] {k}")
     if splices:
         print(f"  2s Splices ({len(splices)}): {out_dir}/splice_*.png")
     if report["contact_sheet"]:
         print(f"  Contact Sheet: {contact_path}")
+    if report.get("parity_vs_ce"):
+        print(f"  PSP vs CE Ref: {parity_sheet}")
     if report["mp4"]:
         print(f"  Video: {mp4_path}")
     return 0 if report.get("passed") else 1
@@ -450,14 +809,14 @@ def main():
         args = ap.parse_args()
         sys.exit(record_user_run(args.map, args.name))
 
-    ap = argparse.ArgumentParser(description="Halo CE PSP Automated Gameplay & Parity Test Harness")
+    ap = argparse.ArgumentParser(description="Halo CE PSP Automated 4-Pillar Gameplay & Parity Test Harness")
     ap.add_argument("map", choices=list(MAP_FLAGS.keys()), help="Map to test")
-    ap.add_argument("--scenario", choices=["full", "move", "combat"], default="full")
-    ap.add_argument("--duration", type=int, default=8, help="Duration in seconds when generating a new replay (default 8s)")
-    ap.add_argument("--splice", type=float, default=2.0, help="FFmpeg splice interval in seconds (default 2.0s)")
+    ap.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
+    ap.add_argument("--duration", type=int, default=8)
+    ap.add_argument("--splice", type=float, default=2.0)
     ap.add_argument("--replay", default=None, help="Path or name of stored/user-recorded .inp file to replay")
-    ap.add_argument("--regenerate", action="store_true", help="Regenerate stored default tools/replays/<map>_<scenario>.inp")
-    ap.add_argument("--out", default=os.path.join(REPO, "harness_out"), help="Output directory")
+    ap.add_argument("--regenerate", action="store_true")
+    ap.add_argument("--out", default=os.path.join(REPO, "harness_out"))
     args = ap.parse_args()
     tag = os.path.splitext(os.path.basename(args.replay))[0] if args.replay else f"{args.map}_{args.scenario}"
     out_dir = os.path.join(args.out, tag)

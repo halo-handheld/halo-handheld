@@ -1,21 +1,23 @@
-//! CPU Sutherland-Hodgman near-plane triangle clipper for PSP GE.
+//! CPU 5-plane Sutherland-Hodgman frustum clipper (Near + Left + Right + Bottom + Top) for PSP GE.
 //!
-//! The PSP Graphics Engine rejects entire triangles whenever any vertex falls behind
-//! the camera near plane (`z_eye < near_plane`), causing flashing holes in close floors,
-//! walls, and sky domes. We avoid clipping overhead on ~95% of world geometry by testing
-//! each chunk/tile AABB against `near_plane + margin`, and only CPU-clipping the few
-//! chunks that actually cross the near plane (plus the ~200-tri sky model).
+//! The PSP Graphics Engine rejects entire triangles whenever ANY vertex falls behind the near plane
+//! OR projects outside its fixed-point 0..4096 screen guard band (which happens for close ground/wall
+//! triangles with `z < ~1.2 wu` whose off-screen corner projects beyond ±2048 px).
+//!
+//! We test each chunk/tile AABB against `near_plane + 1.2` so ~95% of world geometry stays on the
+//! zero-overhead hardware `VERTEX_16BIT` DMA path, and clip only the 1-4 chunks right around the
+//! camera (plus skybox & close vehicles) in local normalized space under the exact same Model matrix
+//! (`Translate(center) * Scale(scale)`) to keep shared edges bit-identical with zero seam pinholes!
 
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use pack_format::prop_pack::PackPropVert;
 use pack_format::PackVertex;
-use psp::sys::{self, GuPrimitive, MatrixMode, VertexType};
+use psp::sys::{self, GuPrimitive, MatrixMode, ScePspFVector3, VertexType};
 
 const INV_32768: f32 = 1.0 / 32768.0;
 
-/// PSP GE `GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D` (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ClippedVert {
@@ -44,6 +46,8 @@ struct WorkVert {
 }
 
 impl WorkVert {
+    const ZERO: Self = Self { u: 0.0, v: 0.0, r: 255.0, g: 255.0, b: 255.0, x: 0.0, y: 0.0, z: 0.0 };
+
     #[inline(always)]
     fn to_clipped(self) -> ClippedVert {
         let r = (self.r as u32).min(255);
@@ -83,8 +87,6 @@ fn unpack_565(c: u16) -> (f32, f32, f32) {
 }
 
 /// Returns `true` if any corner of `(aabb_min, aabb_max)` has eye-space depth `< near_margin`.
-/// When `false`, 100% of the chunk's vertices are strictly in front of the near plane and can
-/// be drawn directly with zero CPU clipping via hardware `VERTEX_16BIT` DMA.
 #[inline]
 pub fn aabb_crosses_near(
     aabb_min: [f32; 3],
@@ -102,7 +104,7 @@ pub fn aabb_crosses_near(
     min_d < near_margin
 }
 
-const FLUSH_CAP: usize = 258; // 86 triangles per sceGuGetMemory chunk (~6.2 KB)
+const FLUSH_CAP: usize = 264; // 88 triangles per sceGuGetMemory chunk (~6.3 KB)
 static mut CLIP_STAGE: [ClippedVert; FLUSH_CAP] = [ClippedVert::ZERO; FLUSH_CAP];
 
 #[inline]
@@ -130,36 +132,52 @@ unsafe fn flush_stage(cnt: &mut usize) {
     *cnt = 0;
 }
 
+/// Build the 5 active frustum planes `[Near(+0.015), Left, Right, Bottom, Top]` in world space.
+/// The 4 side planes are padded slightly outward (+0.035 wu) so clipped edges land ~1-2px outside
+/// the 480x272 screen (eliminating 1px border slivers) while staying well inside PSP GE's 0..4096 guard band.
+#[inline]
+fn extract_5_world_planes(frustum_planes: &[[f32; 4]; 6], near_nudge: f32) -> [[f32; 4]; 5] {
+    let mut np = frustum_planes[0];
+    np[3] -= near_nudge; // push near plane slightly forward so clipped verts never hit near_plane FP edge
+    let pad = |mut p: [f32; 4]| -> [f32; 4] {
+        p[3] += 0.035;
+        p
+    };
+    [
+        np,
+        pad(frustum_planes[2]),
+        pad(frustum_planes[3]),
+        pad(frustum_planes[4]),
+        pad(frustum_planes[5]),
+    ]
+}
+
+/// Clip triangle `(v0, v1, v2)` against 5 planes (either local or world space) and emit triangle fan.
 #[inline(always)]
-unsafe fn clip_and_emit_tri(
+unsafe fn clip_tri_5planes(
     v0: WorkVert,
     v1: WorkVert,
     v2: WorkVert,
-    cam_pos: [f32; 3],
-    cam_fwd: [f32; 3],
-    clip_z: f32,
+    planes: &[[f32; 4]; 5],
     stage_cnt: &mut usize,
     emitted_tris: &mut u32,
 ) {
-    let d0 = (v0.x - cam_pos[0]) * cam_fwd[0]
-        + (v0.y - cam_pos[1]) * cam_fwd[1]
-        + (v0.z - cam_pos[2]) * cam_fwd[2]
-        - clip_z;
-    let d1 = (v1.x - cam_pos[0]) * cam_fwd[0]
-        + (v1.y - cam_pos[1]) * cam_fwd[1]
-        + (v1.z - cam_pos[2]) * cam_fwd[2]
-        - clip_z;
-    let d2 = (v2.x - cam_pos[0]) * cam_fwd[0]
-        + (v2.y - cam_pos[1]) * cam_fwd[1]
-        + (v2.z - cam_pos[2]) * cam_fwd[2]
-        - clip_z;
-
-    if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
-        return;
+    // Fast trivial-reject / trivial-accept pass across all 5 planes
+    let mut all_in = true;
+    for pl in planes {
+        let d0 = v0.x * pl[0] + v0.y * pl[1] + v0.z * pl[2] + pl[3];
+        let d1 = v1.x * pl[0] + v1.y * pl[1] + v1.z * pl[2] + pl[3];
+        let d2 = v2.x * pl[0] + v2.y * pl[1] + v2.z * pl[2] + pl[3];
+        if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+            return;
+        }
+        if d0 < 0.0 || d1 < 0.0 || d2 < 0.0 {
+            all_in = false;
+        }
     }
 
     let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
-    if d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0 {
+    if all_in {
         if *stage_cnt + 3 > FLUSH_CAP {
             flush_stage(stage_cnt);
         }
@@ -172,170 +190,86 @@ unsafe fn clip_and_emit_tri(
         return;
     }
 
-    // Sutherland-Hodgman 1-plane clip (preserves exact original winding order for all cases)
-    let vin = [v0, v1, v2];
-    let din = [d0, d1, d2];
-    let mut out = [v0; 4];
-    let mut out_n = 0usize;
+    // Sutherland-Hodgman polygon clip against all 5 planes (max 3 + 5 = 8 vertices)
+    let mut poly_a = [WorkVert::ZERO; 10];
+    let mut poly_b = [WorkVert::ZERO; 10];
+    poly_a[0] = v0;
+    poly_a[1] = v1;
+    poly_a[2] = v2;
+    let mut n_in = 3usize;
 
-    for e in 0..3 {
-        let a = vin[e];
-        let b = vin[(e + 1) % 3];
-        let da = din[e];
-        let db = din[(e + 1) % 3];
-        let a_in = da >= 0.0;
-        let b_in = db >= 0.0;
-        if a_in {
-            out[out_n] = a;
-            out_n += 1;
+    for pl in planes {
+        let mut n_out = 0usize;
+        let mut a = poly_a[n_in - 1];
+        let mut da = a.x * pl[0] + a.y * pl[1] + a.z * pl[2] + pl[3];
+        for idx in 0..n_in {
+            let b = poly_a[idx];
+            let db = b.x * pl[0] + b.y * pl[1] + b.z * pl[2] + pl[3];
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+            if a_in != b_in && n_out < 10 {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-7 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
+                poly_b[n_out] = WorkVert::lerp(a, b, t);
+                n_out += 1;
+            }
+            if b_in && n_out < 10 {
+                poly_b[n_out] = b;
+                n_out += 1;
+            }
+            a = b;
+            da = db;
         }
-        if a_in != b_in {
-            let denom = da - db;
-            let t = if denom.abs() > 1e-7 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
-            out[out_n] = WorkVert::lerp(a, b, t);
-            out_n += 1;
+        if n_out < 3 {
+            return;
         }
+        poly_a[..n_out].copy_from_slice(&poly_b[..n_out]);
+        n_in = n_out;
     }
 
-    if out_n == 3 {
+    let c0 = poly_a[0].to_clipped();
+    for k in 1..(n_in - 1) {
         if *stage_cnt + 3 > FLUSH_CAP {
             flush_stage(stage_cnt);
         }
         let i = *stage_cnt;
-        buf[i] = out[0].to_clipped();
-        buf[i + 1] = out[1].to_clipped();
-        buf[i + 2] = out[2].to_clipped();
+        buf[i] = c0;
+        buf[i + 1] = poly_a[k].to_clipped();
+        buf[i + 2] = poly_a[k + 1].to_clipped();
         *stage_cnt = i + 3;
         *emitted_tris += 1;
-    } else if out_n == 4 {
-        if *stage_cnt + 6 > FLUSH_CAP {
-            flush_stage(stage_cnt);
-        }
-        let c0 = out[0].to_clipped();
-        let c1 = out[1].to_clipped();
-        let c2 = out[2].to_clipped();
-        let c3 = out[3].to_clipped();
-        let i = *stage_cnt;
-        buf[i] = c0;
-        buf[i + 1] = c1;
-        buf[i + 2] = c2;
-        buf[i + 3] = c0;
-        buf[i + 4] = c2;
-        buf[i + 5] = c3;
-        *stage_cnt = i + 6;
-        *emitted_tris += 2;
     }
 }
 
-#[inline(always)]
-unsafe fn clip_and_emit_tri_d(
-    v0: WorkVert,
-    v1: WorkVert,
-    v2: WorkVert,
-    d0: f32,
-    d1: f32,
-    d2: f32,
-    stage_cnt: &mut usize,
-    emitted_tris: &mut u32,
-) {
-    if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
-        return;
-    }
-    let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
-    if d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0 {
-        if *stage_cnt + 3 > FLUSH_CAP {
-            flush_stage(stage_cnt);
-        }
-        let i = *stage_cnt;
-        buf[i] = v0.to_clipped();
-        buf[i + 1] = v1.to_clipped();
-        buf[i + 2] = v2.to_clipped();
-        *stage_cnt = i + 3;
-        *emitted_tris += 1;
-        return;
-    }
-    let vin = [v0, v1, v2];
-    let din = [d0, d1, d2];
-    let mut out = [v0; 4];
-    let mut out_n = 0usize;
-    for e in 0..3 {
-        let a = vin[e];
-        let b = vin[(e + 1) % 3];
-        let da = din[e];
-        let db = din[(e + 1) % 3];
-        let a_in = da >= 0.0;
-        let b_in = db >= 0.0;
-        if a_in {
-            out[out_n] = a;
-            out_n += 1;
-        }
-        if a_in != b_in {
-            let denom = da - db;
-            let t = if denom.abs() > 1e-7 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
-            out[out_n] = WorkVert::lerp(a, b, t);
-            out_n += 1;
-        }
-    }
-    if out_n == 3 {
-        if *stage_cnt + 3 > FLUSH_CAP {
-            flush_stage(stage_cnt);
-        }
-        let i = *stage_cnt;
-        buf[i] = out[0].to_clipped();
-        buf[i + 1] = out[1].to_clipped();
-        buf[i + 2] = out[2].to_clipped();
-        *stage_cnt = i + 3;
-        *emitted_tris += 1;
-    } else if out_n == 4 {
-        if *stage_cnt + 6 > FLUSH_CAP {
-            flush_stage(stage_cnt);
-        }
-        let c0 = out[0].to_clipped();
-        let c1 = out[1].to_clipped();
-        let c2 = out[2].to_clipped();
-        let c3 = out[3].to_clipped();
-        let i = *stage_cnt;
-        buf[i] = c0;
-        buf[i + 1] = c1;
-        buf[i + 2] = c2;
-        buf[i + 3] = c0;
-        buf[i + 4] = c2;
-        buf[i + 5] = c3;
-        *stage_cnt = i + 6;
-        *emitted_tris += 2;
-    }
-}
-
-/// CPU-clip quantized BSP/tile `PackVertex` triangles against `clip_z` while keeping the EXACT SAME
-/// `Model = Translate(center) * Scale(scale)` matrix and normalized `[-1, 1]` local coordinates as
-/// unclipped `VERTEX_16BIT` chunks — guarantees bit-identical shared edges with ZERO seam pinholes!
+/// CPU 5-plane frustum clip quantized BSP/tile `PackVertex` triangles in normalized `[-1, 1]`
+/// local space under `Model = Translate(center) * Scale(scale)` — bit-identical to unclipped chunks!
 pub unsafe fn draw_clipped_pack_tris(
     verts: &[PackVertex],
     center: [f32; 3],
     scale: [f32; 3],
-    cam_pos: [f32; 3],
-    cam_fwd: [f32; 3],
-    clip_z: f32,
+    frustum_planes: &[[f32; 4]; 6],
 ) -> u32 {
     if verts.len() < 3 {
         return 0;
     }
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
-    let trans = sys::ScePspFVector3 { x: center[0], y: center[1], z: center[2] };
-    let scl = sys::ScePspFVector3 { x: scale[0], y: scale[1], z: scale[2] };
+    let trans = ScePspFVector3 { x: center[0], y: center[1], z: center[2] };
+    let scl = ScePspFVector3 { x: scale[0], y: scale[1], z: scale[2] };
     sys::sceGumTranslate(&trans);
     sys::sceGumScale(&scl);
 
-    // Precompute linear plane equation directly in normalized local coords:
-    // dot(center + loc * scale - cam_pos, cam_fwd) - clip_z = dot(loc, plane_n) + plane_d
-    let pnx = scale[0] * cam_fwd[0];
-    let pny = scale[1] * cam_fwd[1];
-    let pnz = scale[2] * cam_fwd[2];
-    let pd = (center[0] - cam_pos[0]) * cam_fwd[0]
-        + (center[1] - cam_pos[1]) * cam_fwd[1]
-        + (center[2] - cam_pos[2]) * cam_fwd[2]
-        - clip_z;
+    // Transform the 5 world planes directly into chunk-local normalized [-1, 1] coordinates
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let mut lp = [[0.0f32; 4]; 5];
+    for k in 0..5 {
+        lp[k] = [
+            wp[k][0] * scale[0],
+            wp[k][1] * scale[1],
+            wp[k][2] * scale[2],
+            wp[k][0] * center[0] + wp[k][1] * center[1] + wp[k][2] * center[2] + wp[k][3],
+        ];
+    }
 
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
@@ -344,57 +278,61 @@ pub unsafe fn draw_clipped_pack_tris(
         let pv0 = &verts[i];
         let pv1 = &verts[i + 1];
         let pv2 = &verts[i + 2];
-        let x0 = pv0.x as f32 * INV_32768;
-        let y0 = pv0.y as f32 * INV_32768;
-        let z0 = pv0.z as f32 * INV_32768;
-        let x1 = pv1.x as f32 * INV_32768;
-        let y1 = pv1.y as f32 * INV_32768;
-        let z1 = pv1.z as f32 * INV_32768;
-        let x2 = pv2.x as f32 * INV_32768;
-        let y2 = pv2.y as f32 * INV_32768;
-        let z2 = pv2.z as f32 * INV_32768;
-        let d0 = x0 * pnx + y0 * pny + z0 * pnz + pd;
-        let d1 = x1 * pnx + y1 * pny + z1 * pnz + pd;
-        let d2 = x2 * pnx + y2 * pny + z2 * pnz + pd;
-        if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
-            i += 3;
-            continue;
-        }
         let (r0, g0, b0) = unpack_565(pv0.color565);
         let (r1, g1, b1) = unpack_565(pv1.color565);
         let (r2, g2, b2) = unpack_565(pv2.color565);
-        let v0 = WorkVert { u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768, r: r0, g: g0, b: b0, x: x0, y: y0, z: z0 };
-        let v1 = WorkVert { u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768, r: r1, g: g1, b: b1, x: x1, y: y1, z: z1 };
-        let v2 = WorkVert { u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768, r: r2, g: g2, b: b2, x: x2, y: y2, z: z2 };
-        clip_and_emit_tri_d(v0, v1, v2, d0, d1, d2, &mut stage_cnt, &mut emitted_tris);
+        let v0 = WorkVert {
+            u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+            r: r0, g: g0, b: b0,
+            x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
+        };
+        let v1 = WorkVert {
+            u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+            r: r1, g: g1, b: b1,
+            x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
+        };
+        let v2 = WorkVert {
+            u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+            r: r2, g: g2, b: b2,
+            x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
+        };
+        clip_tri_5planes(v0, v1, v2, &lp, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);
     emitted_tris
 }
 
-/// CPU-clip quantized `PackPropVert` triangles (e.g. skybox dome & Halo ring) against `clip_z`.
-/// Sets the GUM Model matrix to Identity.
+/// CPU 5-plane frustum clip quantized `PackPropVert` triangles (skybox dome & Halo ring).
 pub unsafe fn draw_clipped_prop_tris(
     verts: &[PackPropVert],
     world_center: [f32; 3],
     world_scale: [f32; 3],
-    cam_pos: [f32; 3],
-    cam_fwd: [f32; 3],
-    clip_z: f32,
+    frustum_planes: &[[f32; 4]; 6],
 ) -> u32 {
     if verts.len() < 3 {
         return 0;
     }
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
+    let trans = ScePspFVector3 { x: world_center[0], y: world_center[1], z: world_center[2] };
+    let scl = ScePspFVector3 { x: world_scale[0], y: world_scale[1], z: world_scale[2] };
+    sys::sceGumTranslate(&trans);
+    sys::sceGumScale(&scl);
 
-    let sx = world_scale[0] * INV_32768;
-    let sy = world_scale[1] * INV_32768;
-    let sz = world_scale[2] * INV_32768;
+    let wp = extract_5_world_planes(frustum_planes, 0.02);
+    let mut lp = [[0.0f32; 4]; 5];
+    for k in 0..5 {
+        lp[k] = [
+            wp[k][0] * world_scale[0],
+            wp[k][1] * world_scale[1],
+            wp[k][2] * world_scale[2],
+            wp[k][0] * world_center[0] + wp[k][1] * world_center[1] + wp[k][2] * world_center[2] + wp[k][3],
+        ];
+    }
+
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
-
     let mut i = 0usize;
     while i + 2 < verts.len() {
         let pv0 = &verts[i];
@@ -404,38 +342,28 @@ pub unsafe fn draw_clipped_prop_tris(
         let (r1, g1, b1) = unpack_565(pv1.color);
         let (r2, g2, b2) = unpack_565(pv2.color);
         let v0 = WorkVert {
-            u: pv0.u as f32 * INV_32768,
-            v: pv0.v as f32 * INV_32768,
+            u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
             r: r0, g: g0, b: b0,
-            x: world_center[0] + pv0.x as f32 * sx,
-            y: world_center[1] + pv0.y as f32 * sy,
-            z: world_center[2] + pv0.z as f32 * sz,
+            x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
         };
         let v1 = WorkVert {
-            u: pv1.u as f32 * INV_32768,
-            v: pv1.v as f32 * INV_32768,
+            u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
             r: r1, g: g1, b: b1,
-            x: world_center[0] + pv1.x as f32 * sx,
-            y: world_center[1] + pv1.y as f32 * sy,
-            z: world_center[2] + pv1.z as f32 * sz,
+            x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
         };
         let v2 = WorkVert {
-            u: pv2.u as f32 * INV_32768,
-            v: pv2.v as f32 * INV_32768,
+            u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
             r: r2, g: g2, b: b2,
-            x: world_center[0] + pv2.x as f32 * sx,
-            y: world_center[1] + pv2.y as f32 * sy,
-            z: world_center[2] + pv2.z as f32 * sz,
+            x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
-        clip_and_emit_tri(v0, v1, v2, cam_pos, cam_fwd, clip_z, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &lp, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);
     emitted_tris
 }
 
-/// CPU-clip a translated + yaw/pitch-rotated `PackVertex` model (e.g. close Warthog/Banshee)
-/// against `clip_z` so standing next to a vehicle never drops its hood/turret triangles.
+/// CPU 5-plane frustum clip a translated + yaw/pitch-rotated `PackVertex` model (close Warthog/Banshee).
 pub unsafe fn draw_clipped_model_tris(
     verts: &[PackVertex],
     world_pos: [f32; 3],
@@ -443,9 +371,7 @@ pub unsafe fn draw_clipped_model_tris(
     pitch: f32,
     model_center: [f32; 3],
     model_scale: [f32; 3],
-    cam_pos: [f32; 3],
-    cam_fwd: [f32; 3],
-    clip_z: f32,
+    frustum_planes: &[[f32; 4]; 6],
 ) -> u32 {
     if verts.len() < 3 {
         return 0;
@@ -453,6 +379,7 @@ pub unsafe fn draw_clipped_model_tris(
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
 
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
     let (sy, cy) = halo_sim::sim_sin_cos(yaw);
     let (sp, cp) = halo_sim::sim_sin_cos(-pitch);
     let sx = model_scale[0] * INV_32768;
@@ -463,7 +390,6 @@ pub unsafe fn draw_clipped_model_tris(
         let lx = model_center[0] + pv.x as f32 * sx;
         let ly = model_center[1] + pv.y as f32 * sy_s;
         let lz = model_center[2] + pv.z as f32 * sz;
-        // RotateY(-pitch) then RotateZ(yaw) then Translate(world_pos) — exact match to GUM stack!
         let px = lx * cp + lz * sp;
         let py = ly;
         let pz = -lx * sp + lz * cp;
@@ -471,12 +397,7 @@ pub unsafe fn draw_clipped_model_tris(
         let wy = world_pos[1] + px * sy + py * cy;
         let wz = world_pos[2] + pz;
         let (r, g, b) = unpack_565(pv.color565);
-        WorkVert {
-            u: pv.u as f32 * INV_32768,
-            v: pv.v as f32 * INV_32768,
-            r, g, b,
-            x: wx, y: wy, z: wz,
-        }
+        WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
     };
 
     let mut stage_cnt = 0usize;
@@ -486,7 +407,7 @@ pub unsafe fn draw_clipped_model_tris(
         let v0 = xform(&verts[i]);
         let v1 = xform(&verts[i + 1]);
         let v2 = xform(&verts[i + 2]);
-        clip_and_emit_tri(v0, v1, v2, cam_pos, cam_fwd, clip_z, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &wp, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);

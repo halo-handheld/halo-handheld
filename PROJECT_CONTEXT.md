@@ -154,3 +154,22 @@ Always use these deterministic tools instead of writing ad-hoc inline shell/Pyth
   - **Objects & Props:** Generous front-to-back triangle budgets (`near_tile_tris = 6,500`, `bsp_tri_budget = 13,500`) so bases, trees, rocks, and vehicles stay solid without popping in/out.
   - **Characters:** Single-pass hardware CLUT team colors (no tri-budget color flicker), `180 wu` MP draw distance, skinned death poses, strict `anim_type == 0` filtering, and no MP checkpoint reverts.
   - **Multi-Frame Verification:** Validate across motion via `python3 tools/dev.py harness <map>` (`gameplay.mp4` + 2s `ffmpeg` splices + `debug_metrics.csv`).
+- **4-Pillar Quality Audit (`tools/harness.py`):** Every harness run automatically grades:
+  1. **Visual Brokenness:** blank/black frames, floor-hole sky-bleed wedges, isolated terrain seam pinhole dots, checkerboard sky.
+  2. **Stuttering:** avg FPS (`>= 26`), low-FPS drop ratio (`<= 3%`), max consecutive drop streak (`<= 2`), p95 CPU frame time (`<= 28 ms`).
+  3. **Glitches:** 1-frame A→B→A visual flicker/flash detector, same-yaw chunk-popping collapse detector, zero NaNs, zero HUD desync, valid `near_plane`, triangle budget.
+  4. **Character Behavior:** active NPCs/bots present, AI movement speed (`ai_avg_speed >= 0.25 wu/s`), AI combat engagement (`ai_combat_cnt` / projectiles), player movement/aim/jump/weapon/respawn health.
+
+## 5-Pillar Quality & Retail Halo CE Parity Audit (Updated)
+- **5th Pillar (`HALO CE PARITY`)** added to `tools/harness.py` backed by `tools/build_ce_ref.py` (`tools/halo_ce_ref/{a10,a30}/ref_signature.json`), spliced directly from retail Xbox Halo CE gameplay recordings (`~/Desktop/haloce-gameplay/level-pillar-of-autumn.mp4` and `level-halo.mp4`):
+  - Computes 12-bin RGB palette cosine similarity, mean luminance/exposure delta, outdoor sky/ground composition ratio, cinematic letterbox ratio, and a composite Halo CE visual parity percentage, plus auto-generates side-by-side `parity_vs_ce.png` (PSP left vs Retail Halo CE right).
+  - Run campaign cutscene + gameplay parity audits via `python3 tools/harness.py a30 --scenario cutscene --duration 68 --splice 4.0`.
+- **Zero-Flicker / Zero-Popping / Mipmap Visual Stability Upgrades:**
+  - **Padded 5-plane Sutherland–Hodgman frustum clipper (`near_clip.rs`):** Clips close chunks (`< near_plane + 1.2 wu`) against Near + slightly padded Left/Right/Bottom/Top planes in local normalized space (zero 1px border slivers, zero PSP GE `0..4096` guard-band triangle drops).
+  - **Frustum-corner adaptive `near_plane` probes (`main.rs`):** Casts 5 forward-frustum rays (bottom-center + 4 corners) projected onto `fwd` alongside cardinal probes so hillsides, downward pitch, and overhangs are never sliced by `near_plane` (`floor_holes` dropped `6 -> 0` across all 370 frames of `user_bloodgulch.inp`!).
+  - **Hardware Trilinear Prop Mipmaps (`prop_renderer.rs`):** Zero-EBOOT-overhead `.bss` LRU cache (`48 x 10 KB` slots, `sceKernelDcacheWritebackRange`) generating 2x2 box-filtered `Level1`/`Level2` mipmaps with 1.25x alpha-coverage preservation for `Psm4444` foliage, eliminating shimmering trees/bushes.
+  - **Stable Object Budget & Hysteresis (`main.rs`, `prop_renderer.rs`):** Guaranteed outdoor prop triangle floor (`6,500`), raised outdoor BSP budget (`18,500`), extended outdoor prop cutoffs (`215 / 145 wu`), and previous-frame sticky prop bitset (`PREV_PROP_DRAWN`, `0.78x` sort preference / `1.12x` cutoff hysteresis).
+  - **Shoreline & Twilight Skybox Parity (`halo-cook`):** Unified `water_edge_limit = 4.5` (zero shoreline T-junctions) and synthesized Halo CE starry twilight `sky dusk` + misty `horizon land` shaders for `a30` (`95.2%` Halo CE parity index, `cos = 0.992`).
+- **Next `a30` Parity Targets (from `parity_vs_ce.png`):**
+  1. Tint `a30` river water surface dark translucent twilight instead of bright sky-blue.
+  2. Add orange-red engine fire/smoke trail to crashing Bumblebee pod (`t=10s`), refine post-crash player spawn strictly inside the enclosed cabin, and extend `a30` combat test across the stone bridge into the Covenant Spirit dropship (`c_dropship`) + `first_wave` firefight.

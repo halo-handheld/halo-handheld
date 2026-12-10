@@ -438,7 +438,7 @@ fn discover_installed_missions() -> u16 {
 }
 
 const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
-const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches\n";
+const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed\n";
 static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
 static mut DEBUG_LOG_LEN: usize = 0;
 static mut DEBUG_LOG_INIT: bool = false;
@@ -1621,11 +1621,11 @@ unsafe fn psp_main_inner() {
         // QA fast-capture: when both `test_cutscene.flag` and `record_video.flag` are present, render/swap on capture ticks!
         let is_qa_keyframe = (frame_idx % 120) == 0 || frame_idx == 3180 || frame_idx == 3295 || frame_idx == 3325;
         let qa_end_frame: u32 = if test_a30_lz_flag { 4920 } else { 7680 };
-        if test_cutscene_flag && record_video && frame_idx < qa_end_frame && !is_qa_keyframe {
+        if !harness_mode && test_cutscene_flag && record_video && frame_idx < qa_end_frame && !is_qa_keyframe {
             frame_idx = frame_idx.wrapping_add(1);
             continue;
         }
-        if test_cutscene_flag && record_video && frame_idx >= qa_end_frame {
+        if !harness_mode && test_cutscene_flag && record_video && frame_idx >= qa_end_frame {
             sys::sceKernelExitGame();
             break;
         }
@@ -1814,11 +1814,13 @@ unsafe fn psp_main_inner() {
             [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
         };
         let (right, cam_up) = (right_hs, up_hs);
-        // Adaptive wall-safe near_plane: uses high near_plane (~0.48 wu outdoors -> 3.2x sharper 16-bit Z at 100 wu!)
-        // in open areas, and smoothly tightens down to 0.20 wu (< PLAYER_RADIUS=0.24) when hugging a wall!
+        // Adaptive frustum-safe near_plane: uses high near_plane (~0.48-0.52 wu outdoors -> 3.2x sharper 16-bit Z)
+        // in open flat areas, and probes both cardinal walls AND all 5 forward frustum rays (bottom-center,
+        // bottom-left/right corners, top corners) projecting hit distance onto `fwd` so hillsides, downward pitch,
+        // crouching, and overhangs NEVER get sliced by the near plane!
         if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
-            let mut min_clear = 0.80f32;
-            let probes = [
+            let mut min_z_clear = 0.90f32;
+            let cardinal_probes = [
                 [1.0f32, 0.0, 0.0],
                 [-1.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
@@ -1826,10 +1828,32 @@ unsafe fn psp_main_inner() {
                 [0.0, 0.0, -1.0],
                 fwd,
             ];
-            for dir in probes {
-                if let Some(h) = raycast_world(cam_pos, dir, min_clear, col_world) {
-                    if h.t < min_clear {
-                        min_clear = h.t;
+            for dir in cardinal_probes {
+                if let Some(h) = raycast_world(cam_pos, dir, min_z_clear, col_world) {
+                    if h.t < min_z_clear {
+                        min_z_clear = h.t;
+                    }
+                }
+            }
+            let htx = half_tan_y * (480.0f32 / 272.0f32);
+            let hty = half_tan_y;
+            let frustum_raw = [
+                [fwd[0] - cam_up[0] * hty, fwd[1] - cam_up[1] * hty, fwd[2] - cam_up[2] * hty],
+                [fwd[0] - cam_up[0] * hty - right[0] * htx, fwd[1] - cam_up[1] * hty - right[1] * htx, fwd[2] - cam_up[2] * hty - right[2] * htx],
+                [fwd[0] - cam_up[0] * hty + right[0] * htx, fwd[1] - cam_up[1] * hty + right[1] * htx, fwd[2] - cam_up[2] * hty + right[2] * htx],
+                [fwd[0] + cam_up[0] * hty - right[0] * htx, fwd[1] + cam_up[1] * hty - right[1] * htx, fwd[2] + cam_up[2] * hty - right[2] * htx],
+                [fwd[0] + cam_up[0] * hty + right[0] * htx, fwd[1] + cam_up[1] * hty + right[1] * htx, fwd[2] + cam_up[2] * hty + right[2] * htx],
+            ];
+            for raw in frustum_raw {
+                let len = psp_math::sqrtf_approx(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).max(1e-4);
+                let inv = 1.0f32 / len;
+                let u = [raw[0] * inv, raw[1] * inv, raw[2] * inv];
+                let cos_a = (u[0] * fwd[0] + u[1] * fwd[1] + u[2] * fwd[2]).max(0.25);
+                let max_ray = (min_z_clear / cos_a).min(1.50);
+                if let Some(h) = raycast_world(cam_pos, u, max_ray, col_world) {
+                    let z_hit = h.t * cos_a;
+                    if z_hit < min_z_clear {
+                        min_z_clear = z_hit;
                     }
                 }
             }
@@ -1840,8 +1864,8 @@ unsafe fn psp_main_inner() {
             } else {
                 0.36f32
             };
-            let min_near = if is_outdoor { 0.20f32 } else { 0.18f32 };
-            near_plane = (min_clear * 0.78).clamp(min_near, max_near);
+            let min_near = if is_outdoor { 0.14f32 } else { 0.14f32 };
+            near_plane = (min_z_clear * 0.72).clamp(min_near, max_near);
         }
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
@@ -1904,8 +1928,7 @@ unsafe fn psp_main_inner() {
                     triangles_drawn += prop_renderer::draw_sky_prop(
                         sky_prop_bytes,
                         cam_pos,
-                        fwd,
-                        near_plane,
+                        &frustum.planes,
                         0,
                         (far_plane * 0.72).clamp(24.0, 220.0),
                         &mut texture_changes,
@@ -1936,8 +1959,7 @@ unsafe fn psp_main_inner() {
                     triangles_drawn += prop_renderer::draw_sky_prop(
                         sky_prop_bytes,
                         cam_pos,
-                        fwd,
-                        near_plane,
+                        &frustum.planes,
                         1,
                         1200.0,
                         &mut texture_changes,
@@ -1951,8 +1973,7 @@ unsafe fn psp_main_inner() {
                         triangles_drawn += prop_renderer::draw_sky_prop(
                             sky_prop_bytes,
                             cam_pos,
-                            fwd,
-                            near_plane,
+                            &frustum.planes,
                             1,
                             (far_plane * 0.65).clamp(40.0, 180.0),
                             &mut texture_changes,
@@ -2019,7 +2040,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if is_outdoor { 15_500 } else { 11_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 12_500 } else if is_outdoor { 18_500 } else { 12_500 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2073,9 +2094,9 @@ unsafe fn psp_main_inner() {
                             }
                         } else if let Some(verts) = cluster_vertices(bytes, cl) {
                             sys::sceGuDisable(GuState::Texture2D);
-                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 0.05) {
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                    verts, cl.center, cl.scale, cam_pos, fwd, near_plane + 0.015,
+                                    verts, cl.center, cl.scale, &frustum.planes,
                                 );
                             } else {
                                 sys::sceGumMatrixMode(MatrixMode::Model);
@@ -2155,9 +2176,9 @@ unsafe fn psp_main_inner() {
                             bound_tex = b.texture_index;
                         }
                         if let Some(verts) = batch_vertices(bytes, b) {
-                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 0.05) {
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                    verts, cl.center, cl.scale, cam_pos, fwd, near_plane + 0.015,
+                                    verts, cl.center, cl.scale, &frustum.planes,
                                 );
                                 bound_cluster = u16::MAX;
                             } else {
@@ -2227,7 +2248,7 @@ unsafe fn psp_main_inner() {
                                 tile_is_far[ti] = true;
                             }
 
-                            let force_far = !hs_cam_active && near_tile_tris > 6_500;
+                            let force_far = near_tile_tris > if hs_cam_active { 3_800 } else { 6_500 };
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 {
                                 // Skip steep vertical cliff-spanning heightmap tiles (their real cliffs live in solid BSP!)
                                 if tile.aabb_max[2] - tile.aabb_min[2] <= 10.0 && far_list_len < far_list.len() {
@@ -2236,7 +2257,7 @@ unsafe fn psp_main_inner() {
                                 }
                             } else if let Some(batches) = far_tile_near_batches(bytes, tile) {
                                 let tile_needs_clip = near_clip::aabb_crosses_near(
-                                    tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 0.05,
+                                    tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 1.2,
                                 );
                                 if !tile_needs_clip {
                                     sys::sceGumMatrixMode(MatrixMode::Model);
@@ -2271,7 +2292,7 @@ unsafe fn psp_main_inner() {
                                     if let Some(verts) = batch_vertices(bytes, b) {
                                         let nt = if tile_needs_clip {
                                             near_clip::draw_clipped_pack_tris(
-                                                verts, tile.center, tile.scale, cam_pos, fwd, near_plane + 0.015,
+                                                verts, tile.center, tile.scale, &frustum.planes,
                                             )
                                         } else {
                                             sys::sceGumDrawArray(
@@ -2411,9 +2432,10 @@ unsafe fn psp_main_inner() {
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let frame_ceiling = if in_cin { 26_000u32 } else if is_outdoor { 22_800u32 } else { 21_500u32 };
-                let cap = if in_cin { 16_000u32 } else { 12_000u32 };
-                let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).min(cap);
+                let frame_ceiling = if in_cin { 24_500u32 } else if is_outdoor { 25_800u32 } else { 22_500u32 };
+                let cap = if in_cin { 12_000u32 } else { 12_500u32 };
+                let prop_floor = if in_cin { 5_500u32 } else if is_outdoor { 6_500u32 } else { 4_800u32 };
+                let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).max(prop_floor).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
                     world,
                     script_loader::loaded_script_bytes(),
@@ -2529,6 +2551,19 @@ unsafe fn psp_main_inner() {
         let fps_est = if vblanks > 0 { 60.0f32 / (vblanks as f32) } else { 30.0f32 };
         let active_bipeds_cnt = world.bipeds.iter().filter(|b| b.active && b.health > 0.0).count();
         let active_proj_cnt = world.projectiles.iter().filter(|pr| pr.active).count();
+        let mut ai_combat_cnt = 0u32;
+        let mut ai_speed_sum = 0.0f32;
+        let mut ai_alive_cnt = 0u32;
+        for (bi, b) in world.bipeds.iter().enumerate() {
+            if bi != world.player_index && b.active && b.health > 0.0 {
+                ai_alive_cnt += 1;
+                ai_speed_sum += psp_math::sqrtf_approx(b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]);
+                if world.ai[bi].enabled && world.ai[bi].target_idx >= 0 {
+                    ai_combat_cnt += 1;
+                }
+            }
+        }
+        let ai_avg_speed = if ai_alive_cnt > 0 { ai_speed_sum / (ai_alive_cnt as f32) } else { 0.0 };
         if debug_metrics_on {
             use core::fmt::Write;
             let w_short = match sim_w.kind {
@@ -2568,7 +2603,7 @@ unsafe fn psp_main_inner() {
             let mut csv_line = halo_prof::StackBuf::<256>::new();
             let _ = writeln!(
                 csv_line,
-                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{}",
+                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3}",
                 frame_idx,
                 world.tick_count,
                 active_mission_id,
@@ -2594,7 +2629,9 @@ unsafe fn psp_main_inner() {
                 active_bipeds_cnt,
                 active_proj_cnt,
                 arena_hw_kb,
-                hud_mismatches
+                hud_mismatches,
+                ai_combat_cnt,
+                ai_avg_speed
             );
             debug_log_push(csv_line.as_str());
             if (frame_idx % 30) == 29 {
@@ -2653,7 +2690,7 @@ unsafe fn psp_main_inner() {
                 sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
 
                 let mut ppm_path = [0u8; 64];
-                let vid_idx = if test_cutscene_flag {
+                let vid_idx = if !harness_mode && test_cutscene_flag {
                     match frame_idx {
                         3180 => 101,
                         3295 => 102,

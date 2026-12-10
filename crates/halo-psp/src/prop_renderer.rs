@@ -18,7 +18,7 @@ use pack_format::prop_pack::{
 use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
     IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4,
-    ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat,
+    ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter, TextureLevelMode, TexturePixelFormat,
     VertexType,
 };
 use psp_math::{Mat4, Vec3};
@@ -362,6 +362,105 @@ static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
     slots: [VramSlot { tex_index: u16::MAX, last_used: 0 }; MAX_PROP_VRAM_SLOTS],
 };
 
+/// Hardware Trilinear Mipmap LRU cache for prop textures (Level 1 + Level 2) — eliminates distant
+/// sparkling/shimmering on trees, bushes, foliage, and rocks at zero pack-size cost!
+const MAX_MIP_SLOTS: usize = 48;
+const MIP1_MAX_BYTES: usize = 64 * 64 * 2; // 8192 bytes (Level 1 of 128x128)
+const MIP2_MAX_BYTES: usize = 32 * 32 * 2; // 2048 bytes (Level 2 of 128x128)
+const MIP_SLOT_BYTES: usize = MIP1_MAX_BYTES + MIP2_MAX_BYTES; // 10240 bytes (16-byte aligned)
+
+#[repr(align(16))]
+struct PropMipData {
+    data: [[u8; MIP_SLOT_BYTES]; MAX_MIP_SLOTS],
+}
+
+/// Pure zero-initialized `.bss` buffer (0 bytes in EBOOT.PBP!).
+static mut PROP_MIP_DATA: PropMipData = PropMipData {
+    data: [[0u8; MIP_SLOT_BYTES]; MAX_MIP_SLOTS],
+};
+
+struct PropMipMeta {
+    slots: [VramSlot; MAX_MIP_SLOTS],
+    clock: u32,
+}
+
+static mut PROP_MIP_CACHE: PropMipMeta = PropMipMeta {
+    slots: [VramSlot { tex_index: u16::MAX, last_used: 0 }; MAX_MIP_SLOTS],
+    clock: 0,
+};
+
+/// Sticky previous-frame prop bitset (1024 placements) so borderline distant trees/rocks never pop!
+static mut PREV_PROP_DRAWN: [u64; 16] = [0u64; 16];
+
+#[inline]
+unsafe fn downsample_2x2_565(src: *const u16, sw: usize, sh: usize, dst: *mut u16) {
+    let dw = sw >> 1;
+    let dh = sh >> 1;
+    for y in 0..dh {
+        let r0 = src.add((y * 2) * sw);
+        let r1 = src.add((y * 2 + 1) * sw);
+        let out = dst.add(y * dw);
+        for x in 0..dw {
+            let p0 = *r0.add(x * 2) as u32;
+            let p1 = *r0.add(x * 2 + 1) as u32;
+            let p2 = *r1.add(x * 2) as u32;
+            let p3 = *r1.add(x * 2 + 1) as u32;
+            let r = ((p0 & 0x1F) + (p1 & 0x1F) + (p2 & 0x1F) + (p3 & 0x1F) + 2) >> 2;
+            let g = (((p0 >> 5) & 0x3F) + ((p1 >> 5) & 0x3F) + ((p2 >> 5) & 0x3F) + ((p3 >> 5) & 0x3F) + 2) >> 2;
+            let b = (((p0 >> 11) & 0x1F) + ((p1 >> 11) & 0x1F) + ((p2 >> 11) & 0x1F) + ((p3 >> 11) & 0x1F) + 2) >> 2;
+            *out.add(x) = (r | (g << 5) | (b << 11)) as u16;
+        }
+    }
+}
+
+/// Alpha-weighted 2x2 downsample for Psm4444 foliage textures with 1.25x alpha coverage preservation
+/// so distant tree canopies stay solid & lush instead of sparkling or dissolving!
+#[inline]
+unsafe fn downsample_2x2_4444(src: *const u16, sw: usize, sh: usize, dst: *mut u16) {
+    let dw = sw >> 1;
+    let dh = sh >> 1;
+    for y in 0..dh {
+        let r0 = src.add((y * 2) * sw);
+        let r1 = src.add((y * 2 + 1) * sw);
+        let out = dst.add(y * dw);
+        for x in 0..dw {
+            let ps = [
+                *r0.add(x * 2) as u32,
+                *r0.add(x * 2 + 1) as u32,
+                *r1.add(x * 2) as u32,
+                *r1.add(x * 2 + 1) as u32,
+            ];
+            let mut wr = 0u32;
+            let mut wg = 0u32;
+            let mut wb = 0u32;
+            let mut wa = 0u32;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for p in ps {
+                let r = p & 0xF;
+                let g = (p >> 4) & 0xF;
+                let b = (p >> 8) & 0xF;
+                let a = (p >> 12) & 0xF;
+                sr += r;
+                sg += g;
+                sb += b;
+                wr += r * a;
+                wg += g * a;
+                wb += b * a;
+                wa += a;
+            }
+            let (r, g, b) = if wa > 0 {
+                (((wr + (wa >> 1)) / wa).min(15), ((wg + (wa >> 1)) / wa).min(15), ((wb + (wa >> 1)) / wa).min(15))
+            } else {
+                ((sr + 2) >> 2, (sg + 2) >> 2, (sb + 2) >> 2)
+            };
+            let a = (((wa * 5) + 8) >> 4).min(15);
+            *out.add(x) = (r | (g << 4) | (b << 8) | (a << 12)) as u16;
+        }
+    }
+}
+
 /// Configure (or reset) the spare eDRAM VRAM tail available for caching hot 128x128 prop textures.
 pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
     PROP_VRAM_CACHE.clock = 0;
@@ -369,6 +468,16 @@ pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
     for i in 0..MAX_PROP_VRAM_SLOTS {
         (*sp.add(i)).tex_index = u16::MAX;
         (*sp.add(i)).last_used = 0;
+    }
+    PROP_MIP_CACHE.clock = 0;
+    let mp = &raw mut PROP_MIP_CACHE.slots as *mut VramSlot;
+    for i in 0..MAX_MIP_SLOTS {
+        (*mp.add(i)).tex_index = u16::MAX;
+        (*mp.add(i)).last_used = 0;
+    }
+    let pm = &raw mut PREV_PROP_DRAWN as *mut u64;
+    for i in 0..16 {
+        *pm.add(i) = 0;
     }
     if ptr.is_null() || cap < PROP_VRAM_SLOT_BYTES {
         PROP_VRAM_CACHE.base_ptr = ptr::null_mut();
@@ -387,7 +496,8 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     let Some(px) = prop_texture_pixels(bytes, td) else {
         return;
     };
-    let fmt = if td.fmt == PROP_TEX_RGB565 {
+    let is_565 = td.fmt == PROP_TEX_RGB565;
+    let fmt = if is_565 {
         TexturePixelFormat::Psm5650
     } else {
         TexturePixelFormat::Psm4444
@@ -426,17 +536,65 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
         tex_ptr = PROP_VRAM_CACHE.base_ptr.add(slot_i * PROP_VRAM_SLOT_BYTES) as *const c_void;
     }
 
-    sys::sceGuTexMode(fmt, 0, 0, 0);
-    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
-    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
-    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
-    sys::sceGuTexImage(
-        MipmapLevel::None,
-        td.width as i32,
-        td.height as i32,
-        td.width as i32,
-        tex_ptr,
-    );
+    let w = td.width as usize;
+    let h = td.height as usize;
+    let can_mip = w >= 16 && h >= 16 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
+    if can_mip {
+        PROP_MIP_CACHE.clock = PROP_MIP_CACHE.clock.wrapping_add(1);
+        let mclk = PROP_MIP_CACHE.clock;
+        let mut mhit: Option<usize> = None;
+        let mut mlru = 0usize;
+        let mut mlru_clk = u32::MAX;
+        for i in 0..MAX_MIP_SLOTS {
+            if PROP_MIP_CACHE.slots[i].tex_index == tex_index {
+                mhit = Some(i);
+                break;
+            }
+            if PROP_MIP_CACHE.slots[i].tex_index == u16::MAX {
+                mlru = i;
+                mlru_clk = 0;
+            } else if PROP_MIP_CACHE.slots[i].last_used < mlru_clk {
+                mlru_clk = PROP_MIP_CACHE.slots[i].last_used;
+                mlru = i;
+            }
+        }
+        let mslot = if let Some(hi) = mhit {
+            PROP_MIP_CACHE.slots[hi].last_used = mclk;
+            hi
+        } else {
+            let base = (&raw mut PROP_MIP_DATA.data[mlru]) as *mut u8;
+            let m1 = base as *mut u16;
+            let m2 = base.add(MIP1_MAX_BYTES) as *mut u16;
+            let src0 = px.as_ptr() as *const u16;
+            if is_565 {
+                downsample_2x2_565(src0, w, h, m1);
+                downsample_2x2_565(m1, w >> 1, h >> 1, m2);
+            } else {
+                downsample_2x2_4444(src0, w, h, m1);
+                downsample_2x2_4444(m1, w >> 1, h >> 1, m2);
+            }
+            sys::sceKernelDcacheWritebackRange(base as *const c_void, MIP_SLOT_BYTES as u32);
+            PROP_MIP_CACHE.slots[mlru] = VramSlot { tex_index, last_used: mclk };
+            mlru
+        };
+        let base = (&raw const PROP_MIP_DATA.data[mslot]) as *const u8;
+        let m1_ptr = base as *const c_void;
+        let m2_ptr = base.add(MIP1_MAX_BYTES) as *const c_void;
+        sys::sceGuTexMode(fmt, 2, 0, 0);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexLevelMode(TextureLevelMode::Auto, -0.35);
+        sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
+        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+        sys::sceGuTexImage(MipmapLevel::None, w as i32, h as i32, w as i32, tex_ptr);
+        sys::sceGuTexImage(MipmapLevel::Level1, (w >> 1) as i32, (h >> 1) as i32, (w >> 1) as i32, m1_ptr);
+        sys::sceGuTexImage(MipmapLevel::Level2, (w >> 2) as i32, (h >> 2) as i32, (w >> 2) as i32, m2_ptr);
+    } else {
+        sys::sceGuTexMode(fmt, 0, 0, 0);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+        sys::sceGuTexImage(MipmapLevel::None, td.width as i32, td.height as i32, td.width as i32, tex_ptr);
+    }
 }
 
 /// Tier 3: Compute true 11-bone articulated biped skeleton via VFPU `Mat4::mul`!
@@ -712,6 +870,7 @@ struct DrawInst {
     attached_to: u16,
     attach_marker_hash: u32,
     mouth_aperture: f32,
+    sticky_id: u16,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -743,8 +902,8 @@ pub unsafe fn draw_world_props(
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
     let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 165.0f32 } else { 85.0f32 };
-    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 115.0f32 } else { 52.0f32 };
+    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 215.0f32 } else { 85.0f32 };
+    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 145.0f32 } else { 52.0f32 };
 
     let mut list = [DrawInst {
         model_idx: 0,
@@ -764,6 +923,7 @@ pub unsafe fn draw_world_props(
         attached_to: u16::MAX,
         attach_marker_hash: 0,
         mouth_aperture: 0.0,
+        sticky_id: u16::MAX,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -806,7 +966,7 @@ pub unsafe fn draw_world_props(
 
     // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Keyes, Cortana, Marines, Pelicans)
     let in_cinematic = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    for pl in placements {
+    for (pl_idx, pl) in placements.iter().enumerate() {
         let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
         let is_script_mach = not_auto && pl.kind == pack_format::prop_pack::PROP_KIND_MACHINE;
         if (pl.kind != PROP_KIND_SCENERY && !is_script_mach) || pl.model_index == u16::MAX {
@@ -901,14 +1061,17 @@ pub unsafe fn draw_world_props(
         let is_veh_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
             (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
         });
+        let sid = (pl_idx as u16) & 1023;
+        let was_drawn = (PREV_PROP_DRAWN[(sid >> 6) as usize] & (1u64 << (sid & 63))) != 0;
+        let hyst = if was_drawn { 1.12f32 } else { 1.0f32 };
         let lim = if (not_auto && in_cinematic) || pl.radius >= 15.0 {
             2500.0 + br
         } else if is_veh_mdl {
             260.0 + br
         } else if pl.radius >= 1.2 {
-            max_dist_large + br
+            max_dist_large * hyst + br
         } else {
-            max_dist_small + br
+            max_dist_small * hyst + br
         };
         if d2 > lim * lim {
             continue;
@@ -933,7 +1096,7 @@ pub unsafe fn draw_world_props(
         push_inst(DrawInst {
             model_idx: pl.model_index,
             priority: prio,
-            dist_sq: d2,
+            dist_sq: if was_drawn { d2 * 0.78 } else { d2 },
             pos,
             rot,
             open_pos: ov.map_or(0.0, |o| o.open_pos),
@@ -948,6 +1111,7 @@ pub unsafe fn draw_world_props(
             attached_to: ov.map_or(u16::MAX, |o| o.attached_to),
             attach_marker_hash: ov.map_or(0, |o| o.attach_marker_hash),
             mouth_aperture: ov.map_or(0.0, |o| o.mouth_aperture),
+            sticky_id: sid,
         });
     }
 
@@ -987,6 +1151,7 @@ pub unsafe fn draw_world_props(
             attached_to: u16::MAX,
             attach_marker_hash: 0,
             mouth_aperture: 0.0,
+            sticky_id: u16::MAX,
         });
     }
 
@@ -1025,6 +1190,7 @@ pub unsafe fn draw_world_props(
             attached_to: u16::MAX,
             attach_marker_hash: 0,
             mouth_aperture: 0.0,
+            sticky_id: u16::MAX,
         });
     }
 
@@ -1063,6 +1229,14 @@ pub unsafe fn draw_world_props(
         keep_cnt += 1;
     }
     cnt = keep_cnt;
+    let mut next_mask = [0u64; 16];
+    for i in 0..cnt {
+        let sid = list[i].sticky_id;
+        if sid < 1024 {
+            next_mask[(sid >> 6) as usize] |= 1u64 << (sid & 63);
+        }
+    }
+    PREV_PROP_DRAWN = next_mask;
     if cnt == 0 {
         return 0;
     }
@@ -1240,7 +1414,7 @@ pub unsafe fn draw_world_props(
                     match eff_blend {
                         PROP_BLEND_ALPHA_TEST => {
                             sys::sceGuEnable(GuState::AlphaTest);
-                            sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x60, 0xFF);
+                            sys::sceGuAlphaFunc(AlphaFunc::Greater, 0x48, 0xFF);
                             sys::sceGuDisable(GuState::Blend);
                             sys::sceGuDepthMask(0);
                             sys::sceGuDisable(GuState::CullFace);
@@ -1503,6 +1677,7 @@ pub unsafe fn draw_world_props(
     sys::sceGuDisable(GuState::AlphaTest);
     sys::sceGuEnable(GuState::CullFace);
     sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
     sys::sceGuTexScale(1.0, 1.0);
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
@@ -1514,8 +1689,7 @@ pub unsafe fn draw_world_props(
 pub unsafe fn draw_sky_prop(
     bytes: &[u8],
     cam_pos: [f32; 3],
-    cam_fwd: [f32; 3],
-    near_plane: f32,
+    frustum_planes: &[[f32; 4]; 6],
     preferred_sky_idx: u8,
     target_radius: f32,
     tex_changes: &mut u32,
@@ -1571,7 +1745,6 @@ pub unsafe fn draw_sky_prop(
         model.scale[1] * norm_scale,
         model.scale[2] * norm_scale,
     ];
-    let clip_z = near_plane + 0.02;
 
     let mut tris = 0u32;
     let mut last_tex: u16 = u16::MAX;
@@ -1641,9 +1814,7 @@ pub unsafe fn draw_sky_prop(
                 verts,
                 world_center,
                 world_scale,
-                cam_pos,
-                cam_fwd,
-                clip_z,
+                frustum_planes,
             );
         }
     }
