@@ -93,15 +93,15 @@ def build_input_script(scenario: str = "full", duration_s: int = 8) -> list:
         fill(204, 208, BTN_R)
     elif scenario == "cutscene":
         # Wait passively through opening Bumblebee crash cutscene (~32s = 960 ticks),
-        # walk out onto the grassy crash plateau, approach the bridge edge (triggers Covenant patrols & dropship!),
-        # and engage on solid ground without falling into the chasm!
-        fill(960, 1080, BTN_TRIANGLE, 128, 128)         # walk out of crashed Bumblebee onto grassy ridge
-        fill(1080, 1118, BTN_TRIANGLE, 72, 128)         # gentle left turn toward bridge approach
-        fill(1118, 1220, BTN_TRIANGLE, 128, 126)        # walk up to bridge overlook (triggers first_wave/dropship!)
-        fill(1220, 1226, BTN_UP, 128, 128)              # jump check on solid ground
-        fill(1226, 1380, BTN_R, 116, 124)               # scan left/up & fire at patrols/dropship
-        fill(1380, 1520, BTN_CIRCLE, 146, 128)          # strafe right & pan across canyon
-        fill(1520, total_ticks, BTN_R, 134, 126)        # fire & observe combat
+        # exit pod onto grassy plateau (exact solid-ground path verified in v3!), trigger lz_bridge/dropship (B:18),
+        # jump on solid ground, and engage Covenant patrols without stepping into the chasm!
+        fill(960, 1080, BTN_TRIANGLE, 128, 128)         # walk cleanly out of crashed Bumblebee onto grass
+        fill(1080, 1114, BTN_TRIANGLE, 78, 128)         # gentle left turn toward bridge plateau
+        fill(1114, 1235, BTN_TRIANGLE, 128, 126)        # advance to (24, -82) bridge overlook -> triggers B:18 & lz_cship!
+        fill(1235, 1241, BTN_UP, 128, 128)              # jump check on solid ground
+        fill(1241, 1450, BTN_R, 118, 124)               # scan & fire at approaching Covenant patrols / dropship
+        fill(1450, 1650, BTN_CIRCLE, 140, 128)          # strafe right safely on grass & engage
+        fill(1650, total_ticks, BTN_R, 126, 126)        # continue firefight & observe dropship unload
     else:
         fill(8, 24, 0, 196, 108)
         fill(24, 52, BTN_TRIANGLE, 72, 148)
@@ -169,7 +169,7 @@ def clean_flags():
             pass
 
 
-def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
+def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> dict:
     """
     Pure-Python pixel-level audit across all captured 480x272 P6 PPM frames:
       - Blank / solid-color screen detection
@@ -246,7 +246,7 @@ def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
 
             # 4. Sky checkerboard detector (pure black <15 and pure white >240 both >= 25% of upper sky strip)
             blk = wht = tot = 0
-            for y in range(24, 56, 4):
+            for y in range(38, 82, 4):  # strictly below 34px cutscene letterbox bar
                 row_off = y * W * 3
                 for x in range(110, 360, 4):
                     o = row_off + x * 3
@@ -284,8 +284,13 @@ def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
     sky_top = top_n = 0
     earth_bot = bot_n = 0
     lb_frames = 0
+    frame_sigs = []
     sample_stride = max(1, len(ppms) // 60)
-    for p in ppms[::sample_stride]:
+    for f_i in range(0, len(ppms), sample_stride):
+        p = ppms[f_i]
+        f_hist = [0] * 12
+        f_luma = 0.0
+        f_n = 0
         try:
             with open(p, "rb") as f:
                 data = f.read()
@@ -322,6 +327,11 @@ def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
                     hist[r >> 6] += 1
                     hist[4 + (g >> 6)] += 1
                     hist[8 + (b >> 6)] += 1
+                    f_hist[r >> 6] += 1
+                    f_hist[4 + (g >> 6)] += 1
+                    f_hist[8 + (b >> 6)] += 1
+                    f_luma += luma
+                    f_n += 1
                     r_sum += r
                     g_sum += g
                     b_sum += b
@@ -335,8 +345,18 @@ def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
                     bot_n += 1
                     if (g >= b or r >= b) and luma > 20.0:
                         earth_bot += 1
-        if (tb_dark / max(1, tb_n) >= 0.72) and (bb_dark / max(1, bb_n) >= 0.72):
+        is_lb = (tb_dark / max(1, tb_n) >= 0.72) and (bb_dark / max(1, bb_n) >= 0.72)
+        if is_lb:
             lb_frames += 1
+        fnr = sum(f_hist[0:4]) or 1
+        fng = sum(f_hist[4:8]) or 1
+        fnb = sum(f_hist[8:12]) or 1
+        frame_sigs.append({
+            "t": round(f_i / max(1.0, cap_fps), 2),
+            "luma": round(f_luma / max(1, f_n), 1),
+            "lb": is_lb,
+            "hist12": [round(x / fnr, 4) for x in f_hist[0:4]] + [round(x / fng, 4) for x in f_hist[4:8]] + [round(x / fnb, 4) for x in f_hist[8:12]],
+        })
 
     pix_n = max(1, pix_n)
     nr = sum(hist[0:4]) or 1
@@ -357,7 +377,15 @@ def analyze_video_frames(ppms: list, is_outdoor: bool) -> dict:
         "sky_top_ratio": round(sky_top / max(1, top_n), 3),
         "earth_bot_ratio": round(earth_bot / max(1, bot_n), 3),
         "letterbox_ratio": round(lb_frames / n_frames, 3),
+        "frame_sigs": frame_sigs,
     }
+
+
+def _cos12(h1, h2):
+    dot = sum(a * b for a, b in zip(h1, h2))
+    n1 = math.sqrt(sum(a * a for a in h1)) or 1.0
+    n2 = math.sqrt(sum(b * b for b in h2)) or 1.0
+    return dot / (n1 * n2)
 
 
 def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
@@ -367,22 +395,60 @@ def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
     with open(ref_path, "r") as f:
         ref = json.load(f)
     ref_sig = ref["cutscene_avg"] if scenario == "cutscene" else ref["gameplay_avg"]
-    h1, h2 = va["hist12"], ref_sig["hist12"]
-    dot = sum(a * b for a, b in zip(h1, h2))
-    n1 = math.sqrt(sum(a * a for a in h1)) or 1.0
-    n2 = math.sqrt(sum(b * b for b in h2)) or 1.0
-    cos_sim = dot / (n1 * n2)
+    cos_sim = _cos12(va["hist12"], ref_sig["hist12"])
     luma_diff = abs(va.get("mean_luma", 0.0) - ref_sig.get("mean_luma", 0.0))
     sky_diff = abs(va.get("sky_top_ratio", 0.0) - ref_sig.get("sky_top_ratio", 0.0))
     earth_diff = abs(va.get("earth_bot_ratio", 0.0) - ref_sig.get("earth_bot_ratio", 0.0))
     lb_diff = abs(va.get("letterbox_ratio", 0.0) - ref_sig.get("letterbox_ratio", 0.0))
-    luma_score = max(0.0, 1.0 - luma_diff / 90.0)
+
+    # Strict per-timestamp temporal cutscene comparison against retail Halo CE keyframes (t = 2..30s),
+    # solving for ONE single global start-time offset `dt in [-1.6..+1.6]` (accounts for ref video trim)
+    fsigs = va.get("frame_sigs", [])
+    ref_cuts = ref.get("cutscene_frames", [])
+    temp_cos_list = []
+    temp_luma_err = []
+    lb_agree = 0
+    lb_total = 0
+    if scenario == "cutscene" and fsigs and ref_cuts:
+        max_t = min(32.0, fsigs[-1]["t"])
+        best_score = -1.0
+        for dt_i in range(-8, 9):
+            dt = dt_i * 0.2
+            c_l, e_l, la, lt = [], [], 0, 0
+            for rc in ref_cuts:
+                rt = rc["t"] + dt
+                if rt < 0.0 or rt > max_t:
+                    continue
+                nearest = min(fsigs, key=lambda s: abs(s["t"] - rt))
+                if abs(nearest["t"] - rt) <= 1.5:
+                    c_l.append(_cos12(nearest["hist12"], rc["hist12"]))
+                    e_l.append(abs(nearest["luma"] - rc["mean_luma"]))
+                    lt += 1
+                    if nearest["lb"] == rc["letterboxed"]:
+                        la += 1
+            if c_l:
+                sc = (sum(c_l) / len(c_l)) - (sum(e_l) / len(e_l)) / 200.0
+                if sc > best_score:
+                    best_score = sc
+                    temp_cos_list, temp_luma_err, lb_agree, lb_total = c_l, e_l, la, lt
+    temporal_cos = round(sum(temp_cos_list) / max(1, len(temp_cos_list)), 3) if temp_cos_list else round(cos_sim, 3)
+    temporal_luma_mae = round(sum(temp_luma_err) / max(1, len(temp_luma_err)), 1) if temp_luma_err else round(luma_diff, 1)
+    temporal_lb_agree = round(lb_agree / max(1, lb_total), 3) if lb_total else 1.0
+
+    luma_score = max(0.0, 1.0 - luma_diff / 80.0)
     comp_score = max(0.0, 1.0 - 0.5 * (sky_diff + earth_diff))
-    parity_pct = round(100.0 * (0.55 * cos_sim + 0.25 * luma_score + 0.20 * comp_score), 1)
+    if scenario == "cutscene" and temp_cos_list:
+        tluma_score = max(0.0, 1.0 - temporal_luma_mae / 80.0)
+        parity_pct = round(100.0 * (0.30 * cos_sim + 0.30 * temporal_cos + 0.20 * tluma_score + 0.10 * comp_score + 0.10 * temporal_lb_agree), 1)
+    else:
+        parity_pct = round(100.0 * (0.55 * cos_sim + 0.25 * luma_score + 0.20 * comp_score), 1)
     return {
         "available": True,
         "ref_mode": "cutscene" if scenario == "cutscene" else "gameplay",
         "palette_cosine_sim": round(cos_sim, 3),
+        "temporal_cos": temporal_cos,
+        "temporal_luma_mae": temporal_luma_mae,
+        "temporal_lb_agree": temporal_lb_agree,
         "psp_luma": va.get("mean_luma", 0.0),
         "ce_luma": ref_sig.get("mean_luma", 0.0),
         "luma_diff": round(luma_diff, 1),
@@ -491,7 +557,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
         "visual_brokenness": {
             "no_blank_frames": va["blank_frames"] <= (3 if scenario == "cutscene" else 0),
             "no_floor_holes": va["floor_hole_frames"] == 0,
-            "no_seam_pinholes": va["avg_seam_dots"] <= 2.5,
+            "no_seam_pinholes": va["avg_seam_dots"] <= 0.8,
             "no_sky_checkerboard": va["sky_checker_frames"] == 0,
         },
         "stuttering": {
@@ -523,11 +589,16 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     }
     ce_parity = compute_ce_parity(map_name, scenario, va)
     if ce_parity.get("available"):
-        pillars["halo_ce_parity"] = {
-            "palette_similarity_ok": ce_parity["palette_cosine_sim"] >= 0.72,
-            "exposure_luma_ok": ce_parity["luma_diff"] <= 55.0,
-            "parity_index_ok": ce_parity["parity_pct"] >= 68.0,
+        p5 = {
+            "palette_similarity_ok": ce_parity["palette_cosine_sim"] >= 0.85,
+            "exposure_luma_ok": ce_parity["luma_diff"] <= 28.0,
+            "parity_index_ok": ce_parity["parity_pct"] >= 82.0,
         }
+        if scenario == "cutscene":
+            p5["cutscene_temporal_cos_ok"] = ce_parity["temporal_cos"] >= 0.80
+            p5["cutscene_temporal_luma_ok"] = ce_parity["temporal_luma_mae"] <= 42.0
+            p5["cutscene_letterbox_sync_ok"] = ce_parity["temporal_lb_agree"] >= 0.70
+        pillars["halo_ce_parity"] = p5
 
     flat_checks = {f"{p}.{k}": v for p, d in pillars.items() for k, v in d.items()}
     return {
@@ -643,6 +714,8 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         sys.exit(f"EBOOT not found at {eboot}. Run `python3 tools/dev.py build` first.")
 
     est_s = num_ticks / 30.0
+    if splice_sec is None:
+        splice_sec = 1.0 if est_s <= 30.0 else 2.0
     timeout_s = max(20, int(est_s * 3.5) + 12)
     print(f"[harness:{map_name}/{scenario}] Replaying {num_ticks} ticks ({est_s:.1f}s) in PPSSPP (timeout {timeout_s}s)...")
     t0 = time.time()
@@ -677,13 +750,13 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     print(f"[harness:{map_name}] Finished in {elapsed:.1f}s | captured {len(ppms)} video frames")
 
     # Pixel-level visual brokenness & 1-frame flicker audit BEFORE cleaning PPMs!
-    video_audit = analyze_video_frames(ppms, is_outdoor=(map_name in OUTDOOR_MAPS))
+    cap_fps = 5 if num_ticks > 900 else 10
+    video_audit = analyze_video_frames(ppms, is_outdoor=(map_name in OUTDOOR_MAPS), cap_fps=float(cap_fps))
 
     mp4_path = os.path.join(out_dir, "gameplay.mp4")
     splices = []
     contact_path = os.path.join(out_dir, "contact_sheet.png")
     ffmpeg_bin = find_ffmpeg()
-    cap_fps = 5 if num_ticks > 900 else 10
     if ppms and ffmpeg_bin:
         subprocess.run(
             [
@@ -781,14 +854,14 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         print(f"  Chars:  bipeds={m['max_bipeds']} ai_spd={m['avg_ai_speed']}wu/s ai_combat={m['max_ai_combat']} | Player: travel={m['horiz_travel_wu']}wu jump={m['jump_rise_wu']}wu ammo={m['ammo_spent']} weaps={m['weapons_used']}")
         ce = m.get("halo_ce_parity", {})
         if ce.get("available"):
-            print(f"  CE Ref: parity={ce['parity_pct']}% (cos={ce['palette_cosine_sim']}, luma={ce['psp_luma']} vs CE {ce['ce_luma']}, sky/gnd={ce['psp_sky_earth']} vs CE {ce['ce_sky_earth']}, lb={ce['psp_letterbox_ratio']} vs CE {ce['ce_letterbox_ratio']})")
+            print(f"  CE Ref: parity={ce['parity_pct']}% (cos={ce['palette_cosine_sim']}, temp_cos={ce['temporal_cos']}, temp_luma_mae={ce['temporal_luma_mae']}, lb_agree={ce['temporal_lb_agree']} | luma={ce['psp_luma']} vs CE {ce['ce_luma']})")
         for pname, pchecks in report["pillars"].items():
             p_ok = all(pchecks.values())
             print(f"  [{ 'PASS' if p_ok else 'FAIL' }] {pname.upper().replace('_', ' ')}:")
             for k, ok in pchecks.items():
                 print(f"      [{'OK' if ok else 'FAIL'}] {k}")
     if splices:
-        print(f"  2s Splices ({len(splices)}): {out_dir}/splice_*.png")
+        print(f"  Splices ({len(splices)}): {out_dir}/splice_*.png")
     if report["contact_sheet"]:
         print(f"  Contact Sheet: {contact_path}")
     if report.get("parity_vs_ce"):

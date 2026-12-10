@@ -2248,10 +2248,10 @@ unsafe fn psp_main_inner() {
                                 tile_is_far[ti] = true;
                             }
 
-                            let force_far = near_tile_tris > if hs_cam_active { 3_800 } else { 6_500 };
-                            if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 {
-                                // Skip steep vertical cliff-spanning heightmap tiles (their real cliffs live in solid BSP!)
-                                if tile.aabb_max[2] - tile.aabb_min[2] <= 10.0 && far_list_len < far_list.len() {
+                            let force_far = near_tile_tris > if hs_cam_active { 4_200 } else { 7_200 };
+                            let flat_enough_for_far = (tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0;
+                            if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
+                                if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
                                     far_list_len += 1;
                                 }

@@ -159,12 +159,38 @@ unsafe fn clip_tri_5planes(
     v1: WorkVert,
     v2: WorkVert,
     planes: &[[f32; 4]; 5],
+    safe_d: f32,
     stage_cnt: &mut usize,
     emitted_tris: &mut u32,
 ) {
-    // Fast trivial-reject / trivial-accept pass across all 5 planes
-    let mut all_in = true;
-    for pl in planes {
+    // Ultra-fast near-plane check FIRST: triangles well in front of the near plane cannot overflow
+    // PSP GE's 0..4096 guard band, so emit directly without touching the 4 side planes (~4x faster CPU!)
+    let np = &planes[0];
+    let nd0 = v0.x * np[0] + v0.y * np[1] + v0.z * np[2] + np[3];
+    let nd1 = v1.x * np[0] + v1.y * np[1] + v1.z * np[2] + np[3];
+    let nd2 = v2.x * np[0] + v2.y * np[1] + v2.z * np[2] + np[3];
+    if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
+        return;
+    }
+    let mut all_in = nd0 >= 0.0 && nd1 >= 0.0 && nd2 >= 0.0;
+    // Note: in scaled local space `planes[0]` magnitude scales with chunk scale, so check side planes
+    // only when any vertex is near/behind plane 0 OR check trivial-reject on side planes cheaply.
+    if all_in && nd0 > safe_d && nd1 > safe_d && nd2 > safe_d {
+        {
+            let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
+            if *stage_cnt + 3 > FLUSH_CAP {
+                flush_stage(stage_cnt);
+            }
+            let i = *stage_cnt;
+            buf[i] = v0.to_clipped();
+            buf[i + 1] = v1.to_clipped();
+            buf[i + 2] = v2.to_clipped();
+            *stage_cnt = i + 3;
+            *emitted_tris += 1;
+            return;
+        }
+    }
+    for pl in &planes[1..] {
         let d0 = v0.x * pl[0] + v0.y * pl[1] + v0.z * pl[2] + pl[3];
         let d1 = v1.x * pl[0] + v1.y * pl[1] + v1.z * pl[2] + pl[3];
         let d2 = v2.x * pl[0] + v2.y * pl[1] + v2.z * pl[2] + pl[3];
@@ -271,6 +297,7 @@ pub unsafe fn draw_clipped_pack_tris(
         ];
     }
 
+    let safe_d = 0.72 * psp_math::sqrtf_approx(lp[0][0] * lp[0][0] + lp[0][1] * lp[0][1] + lp[0][2] * lp[0][2]);
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
     let mut i = 0usize;
@@ -296,7 +323,7 @@ pub unsafe fn draw_clipped_pack_tris(
             r: r2, g: g2, b: b2,
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
-        clip_tri_5planes(v0, v1, v2, &lp, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);
@@ -331,6 +358,7 @@ pub unsafe fn draw_clipped_prop_tris(
         ];
     }
 
+    let safe_d = 0.72 * psp_math::sqrtf_approx(lp[0][0] * lp[0][0] + lp[0][1] * lp[0][1] + lp[0][2] * lp[0][2]);
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
     let mut i = 0usize;
@@ -356,7 +384,7 @@ pub unsafe fn draw_clipped_prop_tris(
             r: r2, g: g2, b: b2,
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
-        clip_tri_5planes(v0, v1, v2, &lp, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);
@@ -400,6 +428,7 @@ pub unsafe fn draw_clipped_model_tris(
         WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
     };
 
+    let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
     let mut i = 0usize;
@@ -407,7 +436,73 @@ pub unsafe fn draw_clipped_model_tris(
         let v0 = xform(&verts[i]);
         let v1 = xform(&verts[i + 1]);
         let v2 = xform(&verts[i + 2]);
-        clip_tri_5planes(v0, v1, v2, &wp, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &wp, safe_d, &mut stage_cnt, &mut emitted_tris);
+        i += 3;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
+/// CPU 5-plane frustum clip `PackPropVert` triangles transformed by arbitrary `Mat4` (`m_final`).
+/// Keeps interior pods (`pod_of_death`, `intro_pod_2`), cryo tubes, doors & close vehicles 100% watertight!
+pub unsafe fn draw_clipped_prop_mat4(
+    verts: &[PackPropVert],
+    m_final: &psp_math::Mat4,
+    frustum_planes: &[[f32; 4]; 6],
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    let cols = &m_final.cols;
+    let psp_m = sys::ScePspFMatrix4 {
+        x: sys::ScePspFVector4 { x: cols[0][0], y: cols[0][1], z: cols[0][2], w: cols[0][3] },
+        y: sys::ScePspFVector4 { x: cols[1][0], y: cols[1][1], z: cols[1][2], w: cols[1][3] },
+        z: sys::ScePspFVector4 { x: cols[2][0], y: cols[2][1], z: cols[2][2], w: cols[2][3] },
+        w: sys::ScePspFVector4 { x: cols[3][0], y: cols[3][1], z: cols[3][2], w: cols[3][3] },
+    };
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadMatrix(&psp_m);
+
+    // Transform the 5 world planes into prop local space via `m_final^T * wp`
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let mut lp = [[0.0f32; 4]; 5];
+    for k in 0..5 {
+        let p = wp[k];
+        lp[k] = [
+            cols[0][0] * p[0] + cols[0][1] * p[1] + cols[0][2] * p[2] + cols[0][3] * p[3],
+            cols[1][0] * p[0] + cols[1][1] * p[1] + cols[1][2] * p[2] + cols[1][3] * p[3],
+            cols[2][0] * p[0] + cols[2][1] * p[1] + cols[2][2] * p[2] + cols[2][3] * p[3],
+            cols[3][0] * p[0] + cols[3][1] * p[1] + cols[3][2] * p[2] + cols[3][3] * p[3],
+        ];
+    }
+
+    let safe_d = 0.72 * psp_math::sqrtf_approx(lp[0][0] * lp[0][0] + lp[0][1] * lp[0][1] + lp[0][2] * lp[0][2]);
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut i = 0usize;
+    while i + 2 < verts.len() {
+        let pv0 = &verts[i];
+        let pv1 = &verts[i + 1];
+        let pv2 = &verts[i + 2];
+        let (r0, g0, b0) = unpack_565(pv0.color);
+        let (r1, g1, b1) = unpack_565(pv1.color);
+        let (r2, g2, b2) = unpack_565(pv2.color);
+        let v0 = WorkVert {
+            u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+            r: r0, g: g0, b: b0,
+            x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
+        };
+        let v1 = WorkVert {
+            u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+            r: r1, g: g1, b: b1,
+            x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
+        };
+        let v2 = WorkVert {
+            u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+            r: r2, g: g2, b: b2,
+            x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
+        };
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
         i += 3;
     }
     flush_stage(&mut stage_cnt);

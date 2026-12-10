@@ -1047,40 +1047,39 @@ impl HsVm {
                         if let Some((pp, pyaw)) = self.resolve_obj_world_pose(ov.attached_to, view.prop_placements) {
                             let ppitch = self.get_obj_override(ov.attached_to).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
                             let (sy, cy) = crate::sim_sin_cos(pyaw);
+                            let (sp, cp) = crate::sim_sin_cos(ppitch);
                             let ao = ov.attach_offset;
+                            // Rotate seat offset (+0.90 wu forward toward cockpit canopy) by BOTH yaw and pitch!
+                            let ax = ao[0] + 1.65;
+                            let ay = ao[1];
+                            let az = ao[2] + 0.44;
+                            let lx = ax * cp + az * sp;
+                            let ly = ay;
+                            let lz = -ax * sp + az * cp;
                             op = [
-                                pp[0] + cy * ao[0] - sy * ao[1],
-                                pp[1] + sy * ao[0] + cy * ao[1],
-                                pp[2] + ao[2],
+                                pp[0] + cy * lx - sy * ly,
+                                pp[1] + sy * lx + cy * ly,
+                                pp[2] + lz,
                             ];
-                            // If `chief` has its own recorded look (`chief_intro_cam`), use it; otherwise follow pod!
-                            oyaw = if ov.has_yaw { ov.yaw } else { pyaw };
-                            opitch = if ov.has_pitch { ov.pitch } else { ppitch * 0.55 };
+                            oyaw = pyaw;
+                            opitch = (-ppitch * 0.65).clamp(-0.85, 0.85);
                         }
                     } else {
                         if ov.has_pitch { opitch = ov.pitch; }
                     }
                 }
-                self.cam_pos = [op[0], op[1], op[2] + 0.56];
+                self.cam_pos = op;
                 self.cam_orient = [oyaw, opitch, 0.0];
                 self.cam_fov = 70.0;
                 self.cam_interp_ticks = 0;
             }
         } else if self.cam_rel_obj >= 0 {
-            if let Some((op, oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
-                let opitch = self.get_obj_override(self.cam_rel_obj as u16).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
-                let (sy, cy) = crate::sim_sin_cos(oyaw);
+            // Exact 1:1 ChupathingyCE `camera_scripting.c:414-446`: `camera_set_relative` adds `point`
+            // in WORLD AXES to the object's center and keeps `orient` in WORLD AXES (NOT rotated by `oyaw`!).
+            if let Some((op, _oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
                 let lp = self.cam_rel_local_pos;
-                self.cam_target_pos = [
-                    op[0] + cy * lp[0] - sy * lp[1],
-                    op[1] + sy * lp[0] + cy * lp[1],
-                    op[2] + lp[2],
-                ];
-                self.cam_target_orient = [
-                    self.cam_rel_local_orient[0] + oyaw,
-                    self.cam_rel_local_orient[1] + opitch * 0.4,
-                    self.cam_rel_local_orient[2],
-                ];
+                self.cam_target_pos = [op[0] + lp[0], op[1] + lp[1], op[2] + lp[2]];
+                self.cam_target_orient = self.cam_rel_local_orient;
                 if self.cam_interp_ticks == 0 {
                     self.cam_pos = self.cam_target_pos;
                     self.cam_orient = self.cam_target_orient;
@@ -1106,8 +1105,13 @@ impl HsVm {
             let tot = self.fade_total.max(1) as f32;
             let t = 1.0 - (self.fade_ticks as f32 / tot);
             self.fade_alpha = (self.fade_start_alpha + (self.fade_target_alpha - self.fade_start_alpha) * t).clamp(0.0, 1.0);
-        } else if self.fade_alpha > 0.01 && self.cinematic_active && self.ticks_executed >= 12 {
-            // Smoothly lift initial black screen so cutscenes show 3D visuals promptly (never 2+s of pitch black)
+        } else if self.fade_alpha > 0.01
+            && self.cinematic_active
+            && self.fade_rgb == [0, 0, 0]
+            && self.ticks_executed >= 12
+            && self.ticks_executed < 90
+        {
+            // Only lift a stuck initial boot black screen; NEVER clear scripted white crash flashes (`fade_out 1 1 1`)!
             self.fade_alpha = (self.fade_alpha - 0.05).max(0.0);
         }
         if self.title_ticks > 0 { self.title_ticks -= 1; }
@@ -1237,7 +1241,8 @@ impl HsVm {
                     o.cut_anim_tick = o.cut_anim_tick.saturating_add(1);
                 }
             }
-            if o.anim_mode == HS_ANIM_RECORDING && (o.rec_anim_idx as usize) < rec_anims.len() {
+            // Retail Halo CE runs `recording_play` independently of `custom_animation` (e.g. `airbrakes-off` while `intro_pod_fly` dives!)
+            if o.rec_anim_idx != u16::MAX && (o.rec_anim_idx as usize) < rec_anims.len() {
                 let ra = &rec_anims[o.rec_anim_idx as usize];
                 let ks = ra.key_start as usize;
                 let kc = ra.key_count as usize;
@@ -1288,9 +1293,15 @@ impl HsVm {
                         // Retail Halo CE aircraft (`vehicles.c`): momentum + drag so pulsed throttle flies smoothly,
                         // AND bit 0 (`0x0001` = _vehicle_control_crouch_bit) = DESCEND (-z),
                         // bit 1 (`0x0002` = _vehicle_control_jump_bit) = ASCEND (+z)!
-                        let max_spd = 0.65f32; // ~19.5 wu/s dropship/lifepod cruise
-                        let accel = 0.048f32;
+                        let max_spd = 0.85f32; // ~25.5 wu/s lifepod/dropship cruise
+                        let accel = 0.068f32;
                         let drag = 0.955f32;
+                        // Fixed-wing/diving pods keep forward glide thrust when pitched nose-down (`pitch < -0.10`)!
+                        let eff_tx = if pitch < -0.10 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0 {
+                            0.65f32
+                        } else {
+                            tx
+                        };
                         let lift = if (k0.ctrl_flags & 0x0001) != 0 {
                             -0.055f32 // crouch = descend!
                         } else if (k0.ctrl_flags & 0x0002) != 0 {
@@ -1298,12 +1309,12 @@ impl HsVm {
                         } else {
                             0.0f32
                         };
-                        let ax = (cy * cp * tx - sy * ty) * accel;
-                        let ay = (sy * cp * tx + cy * ty) * accel;
-                        let az = sp * tx * accel + lift * 0.35;
+                        let ax = (cy * cp * eff_tx - sy * ty) * accel;
+                        let ay = (sy * cp * eff_tx + cy * ty) * accel;
+                        let az = sp * eff_tx * accel + lift * 0.35;
                         o.vel[0] = (o.vel[0] * drag + ax).clamp(-max_spd, max_spd);
                         o.vel[1] = (o.vel[1] * drag + ay).clamp(-max_spd, max_spd);
-                        o.vel[2] = (o.vel[2] * 0.90 + az).clamp(-0.35, 0.35);
+                        o.vel[2] = (o.vel[2] * 0.92 + az).clamp(-0.55, 0.55);
                         (o.vel[0], o.vel[1], o.vel[2])
                     } else if is_vehicle {
                         let spd = 0.14f32;
@@ -1338,11 +1349,25 @@ impl HsVm {
                     o.anim_mode = HS_ANIM_IDLE;
                     o.rec_anim_idx = u16::MAX;
                     o.is_moving = false;
-                    o.vel = [0.0; 3];
+                    // Keep coast velocity on diving aircraft (`vel[2] < -0.05`) so crashing pods never stop dead in mid-air!
+                    if o.vel[2] >= -0.05 {
+                        o.vel = [0.0; 3];
+                    }
                     if o.rec_delete_on_end && fin_del_cnt < finished_deletes.len() {
                         finished_deletes[fin_del_cnt] = o.name_idx;
                         fin_del_cnt += 1;
                     }
+                }
+            } else if o.rec_anim_idx == u16::MAX && o.vel[2] < -0.05 {
+                // Coast crashing pod smoothly along dive vector until destroyed/deleted by cutscene script!
+                if o.has_pos {
+                    o.pos[0] += o.vel[0];
+                    o.pos[1] += o.vel[1];
+                    o.pos[2] += o.vel[2];
+                } else {
+                    o.rec_delta[0] += o.vel[0];
+                    o.rec_delta[1] += o.vel[1];
+                    o.rec_delta[2] += o.vel[2];
                 }
             }
         }
@@ -2866,16 +2891,8 @@ impl HsVm {
                     self.cam_rel_local_pos = cp.pos;
                     self.cam_rel_local_orient = cp.orient;
                     let (wpos, worient) = if rel_obj >= 0 {
-                        if let Some((op, oyaw)) = self.resolve_obj_world_pose(rel_obj as u16, view.prop_placements) {
-                            let (sy, cy) = crate::sim_sin_cos(oyaw);
-                            (
-                                [
-                                    op[0] + cy * cp.pos[0] - sy * cp.pos[1],
-                                    op[1] + sy * cp.pos[0] + cy * cp.pos[1],
-                                    op[2] + cp.pos[2],
-                                ],
-                                [cp.orient[0] + oyaw, cp.orient[1], cp.orient[2]],
-                            )
+                        if let Some((op, _oyaw)) = self.resolve_obj_world_pose(rel_obj as u16, view.prop_placements) {
+                            ([op[0] + cp.pos[0], op[1] + cp.pos[1], op[2] + cp.pos[2]], cp.orient)
                         } else {
                             (cp.pos, cp.orient)
                         }

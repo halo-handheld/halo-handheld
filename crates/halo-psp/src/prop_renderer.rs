@@ -957,7 +957,7 @@ pub unsafe fn draw_world_props(
                 pos[1] + sy * md.center[0] + cy * md.center[1],
                 pos[2] + md.center[2],
             ];
-            let br = md.radius.max(fallback_r) + 1.25;
+            let br = md.radius.max(fallback_r) + 2.50;
             (wc, br)
         } else {
             (pos, fallback_r.max(1.0) + 1.25)
@@ -977,6 +977,10 @@ pub unsafe fn draw_world_props(
                 continue;
             }
         } else if pl.name_index >= 0 && world.hs_vm.is_object_destroyed(pl.name_index as u16) {
+            continue;
+        }
+        // Exact Halo CE `_camera_script_mode_first_person`: hide the first-person unit's own model!
+        if world.hs_vm.camera_control && world.hs_vm.cam_fp_obj >= 0 && pl.name_index == world.hs_vm.cam_fp_obj {
             continue;
         }
         let ov = if pl.name_index >= 0 {
@@ -1540,6 +1544,20 @@ pub unsafe fn draw_world_props(
                     } else {
                         m_world.mul(&m_norm)
                     };
+                    let np = frustum_planes[0];
+                    let near_dist = inst.pos[0] * np[0] + inst.pos[1] * np[1] + inst.pos[2] * np[2] + np[3];
+                    let is_inside_or_close = near_dist < (model.radius + 1.25)
+                        && inst.dist_sq <= (model.radius + 3.2) * (model.radius + 3.2);
+                    if is_inside_or_close {
+                        // Interior pods (`pod_of_death`, `intro_pod_2`), cryo tubes, close doors & vehicles:
+                        // disable backface culling when camera is inside the hull & 5-plane CPU clip!
+                        if inst.dist_sq <= (model.radius + 1.5) * (model.radius + 1.5) {
+                            sys::sceGuDisable(GuState::CullFace);
+                            last_blend = 0xFF;
+                        }
+                        tris_drawn += crate::near_clip::draw_clipped_prop_mat4(verts, &m_final, frustum_planes);
+                        continue;
+                    }
                     let psp_m = mat4_to_psp(m_final);
                     sys::sceGumMatrixMode(MatrixMode::Model);
                     sys::sceGumLoadMatrix(&psp_m);
@@ -1600,6 +1618,125 @@ pub unsafe fn draw_world_props(
                     }
                 }
             }
+        }
+    }
+
+    // Draw authentic Halo CE crashing Bumblebee volumetric fire & billowing smoke puffs (14 soft radial octagons!)
+    if in_cinematic {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FVert { color: u32, x: f32, y: f32, z: f32 }
+        // 14 puffs * 8 radial triangles * 3 verts = 336 verts (~5.3 KB in .bss)
+        static mut POD_PUFF_VERTS: [FVert; 336] = [FVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; 336];
+        // Camera right & up vectors extracted from frustum planes for crisp camera-facing billboards
+        let cam_fwd = [frustum_planes[0][0], frustum_planes[0][1], frustum_planes[0][2]];
+        let mut cam_r = [cam_fwd[1], -cam_fwd[0], 0.0f32];
+        let rl = psp_math::sqrtf_approx(cam_r[0] * cam_r[0] + cam_r[1] * cam_r[1]).max(1e-4);
+        cam_r[0] /= rl;
+        cam_r[1] /= rl;
+        let cam_u = [
+            cam_r[1] * cam_fwd[2] - cam_r[2] * cam_fwd[1],
+            cam_r[2] * cam_fwd[0] - cam_r[0] * cam_fwd[2],
+            cam_r[0] * cam_fwd[1] - cam_r[1] * cam_fwd[0],
+        ];
+        const OCT_COS: [f32; 9] = [1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071, 0.0, 0.7071, 1.0];
+        const OCT_SIN: [f32; 9] = [0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071, 0.0];
+
+        for inst in &list[..cnt] {
+            let Some(model) = models.get(inst.model_idx as usize) else { continue };
+            let is_crashing_pod = (model.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0
+                && (inst.anim_mode == halo_sim::hs_vm::HS_ANIM_RECORDING || inst.rot[1].abs() > 0.04)
+                && inst.dist_sq > 2.2 * 2.2
+                && inst.dist_sq < 240.0 * 240.0;
+            if !is_crashing_pod {
+                continue;
+            }
+            let (sy, cy) = halo_sim::sim_sin_cos(inst.rot[0]);
+            let (sp, cp) = halo_sim::sim_sin_cos(inst.rot[1]);
+            // Exhaust vector trailing behind the diving Bumblebee (`rot[1] > 0` = nose-down -> trail goes backward & upward!)
+            let bx = -(cy * cp);
+            let by = -(sy * cp);
+            let bz = sp.abs().max(0.28);
+            let tick_f = world.tick_count as f32;
+            let dst = &raw mut POD_PUFF_VERTS as *mut FVert;
+            let mut vi = 0usize;
+
+            // Emit 8 billowing dark smoke puffs behind/above wings (0..8, alpha-blended)
+            // then 6 blazing orange/yellow engine & underbelly re-entry fireballs (8..14, additive!)
+            for pi in 0..14usize {
+                let is_smoke = pi < 8;
+                let (t_frac, dist_along, z_off, rad, c_center, c_edge) = if is_smoke {
+                    let phase = (tick_f * 0.055 + (pi as f32) * 0.125) % 1.0;
+                    let d = 0.8 + phase * 15.0;
+                    let r = 2.2 + phase * 3.8;
+                    let alpha = ((1.0 - phase) * 165.0) as u32;
+                    let grey = (30.0 + (1.0 - phase) * 36.0) as u32;
+                    let cc = (alpha << 24) | ((grey + 6) << 16) | ((grey + 8) << 8) | (grey + 16);
+                    (phase, d, 0.8 + phase * 2.2, r, cc, cc & 0x00FF_FFFF)
+                } else {
+                    let fi = (pi - 8) as f32;
+                    let phase = (tick_f * 0.13 + fi * 0.166) % 1.0;
+                    // Anchor front fireballs right beneath the scorched belly & stream back along trail!
+                    let d = -1.2 + phase * 9.5;
+                    let r = (1.85 + phase * 1.60) * (1.0 - phase * 0.35);
+                    let alpha = ((1.0 - phase * 0.78) * 245.0) as u32;
+                    let g = (238.0 - phase * 165.0).max(42.0) as u32;
+                    let b = (150.0 - phase * 145.0).max(6.0) as u32;
+                    let cc = (alpha << 24) | (b << 16) | (g << 8) | 0xFF;
+                    (phase, d, -0.75 + phase * 0.9, r, cc, 0x0008_34FF)
+                };
+                let (sw_s, sw_c) = halo_sim::sim_sin_cos(tick_f * 0.20 + (pi as f32) * 1.7);
+                let turb = (0.25 + t_frac * 1.1) * if is_smoke { 1.35 } else { 0.50 };
+                let cx = inst.pos[0] + bx * dist_along + cam_r[0] * (sw_c * turb) + cam_u[0] * (sw_s * turb);
+                let cy_p = inst.pos[1] + by * dist_along + cam_r[1] * (sw_c * turb) + cam_u[1] * (sw_s * turb);
+                let cz = inst.pos[2] + bz * dist_along + z_off + cam_u[2] * (sw_s * turb);
+                let center_v = FVert { color: c_center, x: cx, y: cy_p, z: cz };
+                for s in 0..8usize {
+                    let (c0, s0) = (OCT_COS[s] * rad, OCT_SIN[s] * rad);
+                    let (c1, s1) = (OCT_COS[s + 1] * rad, OCT_SIN[s + 1] * rad);
+                    *dst.add(vi) = center_v;
+                    *dst.add(vi + 1) = FVert {
+                        color: c_edge,
+                        x: cx + cam_r[0] * c0 + cam_u[0] * s0,
+                        y: cy_p + cam_r[1] * c0 + cam_u[1] * s0,
+                        z: cz + cam_u[2] * s0,
+                    };
+                    *dst.add(vi + 2) = FVert {
+                        color: c_edge,
+                        x: cx + cam_r[0] * c1 + cam_u[0] * s1,
+                        y: cy_p + cam_r[1] * c1 + cam_u[1] * s1,
+                        z: cz + cam_u[2] * s1,
+                    };
+                    vi += 3;
+                }
+            }
+
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuDepthMask(1);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            // 1. Soft billowing dark smoke puffs (8 * 24 = 192 verts)
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                192,
+                ptr::null_mut(),
+                &raw const POD_PUFF_VERTS as *const c_void,
+            );
+            // 2. Blazing additive fireballs (6 * 24 = 144 verts)
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                144,
+                ptr::null_mut(),
+                (&raw const POD_PUFF_VERTS as *const FVert).add(192) as *const c_void,
+            );
+            sys::sceGuEnable(GuState::Texture2D);
+            tris_drawn += 112;
         }
     }
 

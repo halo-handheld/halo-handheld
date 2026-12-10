@@ -708,30 +708,33 @@ pub unsafe fn draw_cinematic_overlay(world: &World) {
         crate::font::draw_rect(0, 0, 480, 272, abgr);
     }
 
+    let title = if hs.title_ticks > 0 { hs.title_str() } else { "" };
+
     // 2. Classic 2.35:1 cinema letterbox bars (34 px top & bottom)
     if hs.letterbox {
         crate::font::draw_rect(0, 0, 480, 34, 0xFF00_0000);
         crate::font::draw_rect(0, 238, 480, 272, 0xFF00_0000);
         if hs.skip_active {
-            draw_text_hud_compact(364, 249, 0xD0CC_E6FF, "START: SKIP");
+            // Keep bottom-right free for Bungie's chapter title card (1:1 Halo CE layout!)
+            let sx = if !title.is_empty() { 14 } else { 364 };
+            draw_text_hud_compact(sx, 249, 0xA8AA_C2DC, "START: SKIP");
         }
     }
 
-    // 3. Retail Bungie chapter title card (e.g. "Flawless Cowboy", "Reveille", "Total Carnage")
-    if hs.title_ticks > 0 {
-        let title = hs.title_str();
-        if !title.is_empty() {
-            let alpha_f = if hs.title_ticks < 20 {
-                (hs.title_ticks as f32) / 20.0
-            } else if hs.title_total > hs.title_ticks && (hs.title_total - hs.title_ticks) < 20 {
-                ((hs.title_total - hs.title_ticks) as f32) / 20.0
-            } else {
-                1.0
-            };
-            let a = ((alpha_f.clamp(0.0, 1.0) * 245.0) as u32) << 24;
-            let ty = if hs.letterbox { 214 } else { 204 };
-            draw_text_hud_compact(24, ty, a | 0x00FF_EC98, title);
-        }
+    // 3. Retail Bungie chapter title card (bottom-right inside letterbox bar, e.g. "Flawless Cowboy")
+    if !title.is_empty() {
+        let alpha_f = if hs.title_ticks < 20 {
+            (hs.title_ticks as f32) / 20.0
+        } else if hs.title_total > hs.title_ticks && (hs.title_total - hs.title_ticks) < 20 {
+            ((hs.title_total - hs.title_ticks) as f32) / 20.0
+        } else {
+            1.0
+        };
+        let a = ((alpha_f.clamp(0.0, 1.0) * 245.0) as u32) << 24;
+        let est_w = (title.len() as i16) * 7;
+        let tx = (468 - est_w).max(16);
+        let ty = if hs.letterbox { 248 } else { 224 };
+        draw_text_hud_compact(tx, ty, a | 0x00F4_F2EA, title);
     }
 
     sys::sceGuEnable(GuState::DepthTest);

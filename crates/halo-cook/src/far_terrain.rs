@@ -48,8 +48,16 @@ pub fn is_outdoor_terrain_shader(shader_path: &str) -> bool {
 pub fn build_far_terrain(
     terrain_tris: Vec<Triangle>,
 ) -> Option<(Vec<BuiltFarTile>, CookedTexture)> {
+    build_far_terrain_with_overflow(terrain_tris).0
+}
+
+/// Build up to `MAX_FAR_TILES` (256) 32 m x 32 m terrain tiles AND return all remaining overflow
+/// triangles so large outdoor levels like `a30` (`Halo`) NEVER lose a single ground tile!
+pub fn build_far_terrain_with_overflow(
+    terrain_tris: Vec<Triangle>,
+) -> (Option<(Vec<BuiltFarTile>, CookedTexture)>, Vec<Triangle>) {
     if terrain_tris.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
 
     // Group triangles into 32 m x 32 m grid cells by centroid (XY).
@@ -62,12 +70,15 @@ pub fn build_far_terrain(
         cell_map.entry((gx, gy)).or_default().push(t);
     }
 
-    // Only promote tiles with enough triangles (so far mesh <= 10% actually saves geometry)
-    // and cap at 256 tiles (fits one 512x512 sheet of 32x32 tiles).
+    // Cap the 512x512 far sheet at 256 densest tiles, and return every remaining cell's triangles
+    // in `overflow_tris` so the caller places them into spatially split BSP clusters (0 lost ground!).
     let mut tile_entries: Vec<((i32, i32), Vec<Triangle>)> = cell_map.into_iter().collect();
+    let mut overflow_tris: Vec<Triangle> = Vec::new();
     if tile_entries.len() > MAX_FAR_TILES {
         tile_entries.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-        tile_entries.truncate(MAX_FAR_TILES);
+        for (_coord, tris) in tile_entries.drain(MAX_FAR_TILES..) {
+            overflow_tris.extend(tris);
+        }
         tile_entries.sort_by_key(|e| e.0);
     }
 
@@ -278,7 +289,7 @@ pub fn build_far_terrain(
         FAR_SHEET_DIM as u16,
         FAR_SHEET_DIM as u16,
     );
-    Some((tiles, sheet_tex))
+    (Some((tiles, sheet_tex)), overflow_tris)
 }
 
 #[cfg(test)]

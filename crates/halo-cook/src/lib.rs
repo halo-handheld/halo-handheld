@@ -12,7 +12,7 @@ pub mod hud_pack;
 pub mod ui_pack;
 
 use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
-use far_terrain::{build_far_terrain, is_outdoor_terrain_shader};
+use far_terrain::{build_far_terrain_with_overflow, is_outdoor_terrain_shader};
 use pack_format::{
     quantize_pos, rgb_to_psp5650, set_cluster_visible, COL_FLAG_BREAKABLE, COL_FLAG_CLIMBABLE, PackBatch, PackCluster, PackFarHeader,
     PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackNavNode, PackPathfindingHeader, PackTexture, PackVertex,
@@ -47,9 +47,9 @@ pub struct CookOptions {
 impl Default for CookOptions {
     fn default() -> Self {
         Self {
-            floor_edge_limit: 4.5,
-            wall_edge_limit: 4.5,
-            water_edge_limit: 4.5,
+            floor_edge_limit: 9.0,
+            wall_edge_limit: 9.0,
+            water_edge_limit: 9.0,
             split_edges: true,
             bake_lightmaps: true,
             cook_textures: true,
@@ -137,7 +137,7 @@ pub fn bake_vertex_lightmap(lm: Option<&DecodedBitmap>, lm_uv: [f32; 2], albedo:
 fn fallback_albedo(shader_class: &str, shader_path: &str) -> [u8; 3] {
     let s = shader_path.to_ascii_lowercase();
     if shader_class == "swat" || s.contains("water") {
-        [55, 145, 210]
+        [28, 52, 64]
     } else if s.contains("beach") || s.contains("sand") {
         [230, 210, 165]
     } else if s.contains("grass") || s.contains("foliage") || s.contains("ground") {
@@ -309,6 +309,19 @@ pub fn cook_bsp_with_pathfinding(
                             } else {
                                 &bm.rgba
                             }
+                        } else if preset == SurfacePreset::AlphaBlend as u8
+                            && (st.shader_class == "swat"
+                                || st.shader_path.to_ascii_lowercase().contains("water"))
+                        {
+                            rgba_mod = bm.rgba.clone();
+                            for px in rgba_mod.chunks_exact_mut(4) {
+                                // Authentic Halo CE translucent dark slate-teal water (never opaque sky-blue!)
+                                px[0] = ((px[0] as u16 * 26 / 100) + 14).min(255) as u8;
+                                px[1] = ((px[1] as u16 * 38 / 100) + 22).min(255) as u8;
+                                px[2] = ((px[2] as u16 * 46 / 100) + 30).min(255) as u8;
+                                px[3] = 158;
+                            }
+                            &rgba_mod
                         } else {
                             &bm.rgba
                         };
@@ -536,6 +549,16 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
+    let has_outdoor_terrain = !outdoor_terrain_tris.is_empty();
+    let (far_built, overflow_terrain_tris) = build_far_terrain_with_overflow(outdoor_terrain_tris);
+    if !overflow_terrain_tris.is_empty() {
+        let mut ov_parts = Vec::new();
+        split_quad(overflow_terrain_tris, 3, &mut ov_parts);
+        for p in ov_parts {
+            cluster_tris.push(p);
+        }
+    }
+
     let orig_cluster_count = cluster_tris.len();
     let mut split_clusters: Vec<Vec<Triangle>> = Vec::with_capacity(orig_cluster_count * 2);
     let mut parent_cluster: Vec<usize> = Vec::with_capacity(orig_cluster_count * 2);
@@ -552,20 +575,21 @@ pub fn cook_bsp_with_pathfinding(
     let cluster_count = cluster_tris.len() as u32;
     let row_bytes = ((cluster_count as usize) + 7) / 8;
     let mut vis_table = vec![0u8; cluster_count as usize * row_bytes];
-    let pvs_row = if orig_cluster_count > 0 && !bsp.cluster_pvs.is_empty() {
-        bsp.cluster_pvs.len() / orig_cluster_count
+    let bsp_orig_clusters = bsp.clusters.len();
+    let pvs_row = if bsp_orig_clusters > 0 && !bsp.cluster_pvs.is_empty() {
+        bsp.cluster_pvs.len() / bsp_orig_clusters
     } else {
         0
     };
-    let orig_row_bytes = (orig_cluster_count + 7) / 8;
+    let orig_row_bytes = (bsp_orig_clusters + 7) / 8;
     for from in 0..cluster_count {
         let p_from = parent_cluster[from as usize];
         set_cluster_visible(&mut vis_table, cluster_count, from, from);
-        if pvs_row >= orig_row_bytes {
+        if pvs_row >= orig_row_bytes && p_from < bsp_orig_clusters {
             let src_row = &bsp.cluster_pvs[p_from * pvs_row..];
             for to in 0..cluster_count {
                 let p_to = parent_cluster[to as usize];
-                if p_from == p_to || (src_row[p_to / 8] & (1 << (p_to % 8))) != 0 {
+                if p_to >= bsp_orig_clusters || p_from == p_to || (src_row[p_to / 8] & (1 << (p_to % 8))) != 0 {
                     set_cluster_visible(&mut vis_table, cluster_count, from, to);
                 }
             }
@@ -580,8 +604,8 @@ pub fn cook_bsp_with_pathfinding(
     // For dense interior BSPs (no distant terrain, > 25,000 tris like a10a Cryo Bay),
     // weld vertices on a fine 0.075 wu (~22 cm) spatial grid per cluster & drop collapsed micro-bevels
     // so the 20-enemy Phase 3 scene stays comfortably within the 15,000-triangle PSP GE budget!
-    let is_dense_cutscene_room = outdoor_terrain_tris.is_empty() && orig_cluster_count <= 24 && output_triangles > 12_000;
-    if outdoor_terrain_tris.is_empty() && (output_triangles > 25_000 || is_dense_cutscene_room) {
+    let is_dense_cutscene_room = !has_outdoor_terrain && orig_cluster_count <= 24 && output_triangles > 12_000;
+    if !has_outdoor_terrain && (output_triangles > 25_000 || is_dense_cutscene_room) {
         let cell = if is_dense_cutscene_room && output_triangles <= 25_000 { 0.48f32 } else { 0.13f32 };
         let inv = 1.0 / cell;
         let mut new_total = 0usize;
@@ -618,7 +642,6 @@ pub fn cook_bsp_with_pathfinding(
         output_triangles = new_total;
     }
 
-    let far_built = build_far_terrain(outdoor_terrain_tris);
     let far_sheet_tex_index = if let Some((_tiles, sheet_tex)) = &far_built {
         let idx = cooked_textures.len() as u32;
         cooked_textures.push((sheet_tex.clone(), SurfacePreset::Opaque as u8));
