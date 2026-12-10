@@ -1279,17 +1279,23 @@ impl World {
             let t_eye = self.bipeds[ti].eye_pos();
             let t_vel = self.bipeds[ti].vel;
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
-                2 => (5u8, 4u8, 22u8, 11.5f32, 0.055f32),
-                3 => (3u8, 6u8, 28u8, 9.5f32, 0.070f32),
-                0 => (6u8, 3u8, 18u8, 20.0f32, 0.050f32),
-                1 => (3u8, 7u8, 20u8, 22.0f32, 0.032f32),
-                _ => (3u8, 6u8, 24u8, 16.0f32, 0.055f32),
+                2 => (4u8, 5u8, 38u8, 11.0f32, 0.145f32),
+                3 => (2u8, 8u8, 42u8, 9.2f32, 0.165f32),
+                0 => (5u8, 4u8, 34u8, 19.0f32, 0.155f32),
+                1 => (2u8, 9u8, 36u8, 21.0f32, 0.115f32),
+                _ => (3u8, 7u8, 38u8, 15.0f32, 0.145f32),
+            };
+            let diff_lead = match self.difficulty {
+                pack_format::campaign::Difficulty::Easy => 0.35f32,
+                pack_format::campaign::Difficulty::Normal => 0.55f32,
+                pack_format::campaign::Difficulty::Heroic => 0.80f32,
+                pack_format::campaign::Difficulty::Legendary => 1.00f32,
             };
             let lead_skill = match actor_kind {
-                7 => 0.85,
-                2 => 0.78,
-                0 | 5 | 6 => 0.65,
-                _ => 0.40,
+                7 => 0.85 * diff_lead,
+                2 => 0.78 * diff_lead,
+                0 | 5 | 6 => 0.65 * diff_lead,
+                _ => 0.40 * diff_lead,
             };
             let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
             let aim_x = t_eye[0] + t_vel[0] * lead_t;
@@ -1306,8 +1312,8 @@ impl World {
 
             if new_behavior == AiBehavior::Attack {
                 if (actor_kind == 2 || actor_kind == 7) && dist <= 1.45 && self.ai[idx].melee_cd == 0 {
-                    self.ai[idx].melee_cd = 42;
-                    let dmg = 30.0 * self.difficulty.enemy_damage_scale().clamp(0.7, 1.5);
+                    self.ai[idx].melee_cd = 66;
+                    let dmg = 20.0 * self.difficulty.enemy_damage_scale().clamp(0.65, 1.8);
                     let ps = self.bipeds[ti].shield;
                     let ph = self.bipeds[ti].health;
                     self.bipeds[ti].apply_damage(dmg);
@@ -1326,13 +1332,13 @@ impl World {
 
                 if self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
-                    && dist >= 2.4
+                    && dist >= 2.0
                     && dist <= 10.5
                 {
                     let roll = self.next_rand_u32() % 100;
                     if roll < 45 {
                         self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = 270;
+                        self.ai[idx].grenade_cd = 360;
                         let inv_d = 1.0 / dist.max(0.1);
                         let speed = (dist * 1.15).clamp(4.8, 8.6);
                         let gpos = [
@@ -1356,18 +1362,18 @@ impl World {
                         stats.grenades_thrown += 1;
                         return;
                     } else {
-                        self.ai[idx].grenade_cd = 16;
+                        self.ai[idx].grenade_cd = 10;
                     }
                 }
 
                 if self.ai[idx].fire_cd == 0 && dyaw.abs() < 0.65 {
                     let diff_scale = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 1.35f32,
+                        pack_format::campaign::Difficulty::Easy => 1.45f32,
                         pack_format::campaign::Difficulty::Normal => 1.00f32,
-                        pack_format::campaign::Difficulty::Heroic => 0.78f32,
-                        pack_format::campaign::Difficulty::Legendary => 0.58f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.68f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.45f32,
                     };
-                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(10.0, 38.0) as u8;
+                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(12.0, 64.0) as u8;
                     if self.ai[idx].burst_rem == 0 {
                         self.ai[idx].burst_rem = burst_len;
                     }

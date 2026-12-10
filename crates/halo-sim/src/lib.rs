@@ -1739,10 +1739,15 @@ impl World {
                     }
 
                     if let Some((bi, ht)) = hit_b {
-                        let mut dmg = if p.kind == ProjectileKind::PlasmaBolt { 8.5 } else { 6.5 };
-                        if owner_team == TEAM_COVENANT && bi == self.player_index {
-                            dmg *= self.difficulty.enemy_damage_scale();
-                        }
+                        let dmg = if bi == self.player_index && owner_idx != self.player_index {
+                            // Authentic Halo CE Normal enemy projectile damage (scales with Easy/Heroic/Legendary!)
+                            let base = if p.kind == ProjectileKind::PlasmaBolt { 4.8 } else { 3.6 };
+                            base * self.difficulty.enemy_damage_scale()
+                        } else if p.kind == ProjectileKind::PlasmaBolt {
+                            8.5
+                        } else {
+                            6.5
+                        };
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
                         self.bipeds[bi].apply_damage(dmg);
