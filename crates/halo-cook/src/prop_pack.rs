@@ -419,6 +419,23 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         };
         // Cook shader textures for this model
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
+        if is_sky_model {
+            println!("  [SKY] {} (tris={}, shaders={}, center={:?}, scale={:?})", key, mode.triangles.len(), mode.shaders.len(), center, scale);
+            for (si, sh) in mode.shaders.iter().enumerate() {
+                let (bw, bh, r0, g0, b0, a0, amin, amax) = if let Some(bm) = &sh.bitmap {
+                    let n = (bm.rgba.len() / 4).max(1);
+                    let mut rs = 0u64; let mut gs = 0u64; let mut bs = 0u64; let mut as_ = 0u64;
+                    let mut mn = 255u8; let mut mx = 0u8;
+                    for px in bm.rgba.chunks_exact(4) {
+                        rs += px[0] as u64; gs += px[1] as u64; bs += px[2] as u64; as_ += px[3] as u64;
+                        if px[3] < mn { mn = px[3]; }
+                        if px[3] > mx { mx = px[3]; }
+                    }
+                    (bm.width, bm.height, rs/n as u64, gs/n as u64, bs/n as u64, as_/n as u64, mn, mx)
+                } else { (0, 0, 0, 0, 0, 0, 0, 0) };
+                println!("    sky_sh[{}] kind={:?} bm={}x{} avg=({},{},{},{}) a=[{}..{}] path={}", si, sh.surface_kind, bw, bh, r0, g0, b0, a0, amin, amax, sh.path);
+            }
+        }
         for sh in &mode.shaders {
             let slow = sh.path.to_ascii_lowercase();
             let is_spec_mat = !is_sky_model
@@ -437,7 +454,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 PROP_BLEND_ADDITIVE
             } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
                 PROP_BLEND_ALPHA_BLEND
-            } else if is_sky_model && slow.contains("space") {
+            } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear")) {
                 PROP_BLEND_OPAQUE
             } else if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
                 PROP_BLEND_ALPHA_TEST
@@ -457,7 +474,33 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             } else {
                 None
             };
-            let bm_ref = sky_stars_bm.as_ref().or(sh.bitmap.as_ref());
+            // Retail Halo CE `sky\clear afternoon\shaders\sky clear blue` is a constant/gradient sotr shader
+            // whose dummy 32x32 greyscale bitmap would otherwise draw as huge black-and-white blocks!
+            let sky_clear_blue_bm = if is_sky_model
+                && slow.contains("sky clear")
+                && sh.bitmap.as_ref().map_or(true, |b| b.width <= 32 && b.height <= 32)
+            {
+                let (w, h) = (64u32, 64u32);
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    let t = (y as f32) / ((h - 1) as f32);
+                    // Smooth Halo CE Clear Afternoon sky gradient: rich cobalt zenith -> warm pale horizon
+                    let r = (54.0 + t * 92.0) as u8;
+                    let g = (108.0 + t * 82.0) as u8;
+                    let b = (198.0 + t * 38.0) as u8;
+                    for x in 0..w {
+                        let o = ((y * w + x) * 4) as usize;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = 255;
+                    }
+                }
+                Some(halo_tags::bitmap::DecodedBitmap { width: w, height: h, rgba })
+            } else {
+                None
+            };
+            let bm_ref = sky_clear_blue_bm.as_ref().or(sky_stars_bm.as_ref()).or(sh.bitmap.as_ref());
             let tidx = if let Some(bm) = bm_ref {
                 // High-fidelity rectangular skyboxes (256x256 / 512x128) & 256x256 hero Master Chief!
                 let (tex_w, tex_h): (u32, u32) = if is_sky_model {
@@ -874,12 +917,16 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let sh6 = ((shade as u16) >> 2).min(63);
                 let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
 
+                let uv_shift_u = ((t.verts[0].uv[0] + t.verts[1].uv[0] + t.verts[2].uv[0]) / 3.0).floor();
+                let uv_shift_v = ((t.verts[0].uv[1] + t.verts[1].uv[1] + t.verts[2].uv[1]) / 3.0).floor();
                 for v in &t.verts {
                     let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                     let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                     let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    let qu = (v.uv[0].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                    let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let su = (v.uv[0] - uv_shift_u).clamp(-15.9, 15.9);
+                    let sv = (v.uv[1] - uv_shift_v).clamp(-15.9, 15.9);
+                    let qu = (su * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let qv = (sv * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                     verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
                     if is_biped {
                         let mut l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;

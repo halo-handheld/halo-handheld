@@ -159,54 +159,95 @@ pub fn split_triangle_to_limit(
     bake: bool,
     out: &mut Vec<Triangle>,
 ) {
+    // Symmetric edge-only subdivision: any two neighboring triangles sharing an edge AB
+    // ALWAYS decide to split AB identically and compute the bit-identical midpoint from sorted (lo, hi)!
+    let mid_edge = |p0: [f32; 3], uv0: [f32; 2], lm0: [f32; 2], c0: [u8; 3],
+                    p1: [f32; 3], uv1: [f32; 2], lm1: [f32; 2], c1: [u8; 3]| {
+        // Order endpoints canonically so (A,B) and (B,A) produce bit-identical IEEE-754 sums!
+        let swap = (p0[0], p0[1], p0[2]) > (p1[0], p1[1], p1[2]);
+        let (ap, auv, alm, ac, bp, buv, blm, bc) = if swap {
+            (p1, uv1, lm1, c1, p0, uv0, lm0, c0)
+        } else {
+            (p0, uv0, lm0, c0, p1, uv1, lm1, c1)
+        };
+        let mp = [(ap[0] + bp[0]) * 0.5, (ap[1] + bp[1]) * 0.5, (ap[2] + bp[2]) * 0.5];
+        let muv = [(auv[0] + buv[0]) * 0.5, (auv[1] + buv[1]) * 0.5];
+        let mlm = [(alm[0] + blm[0]) * 0.5, (alm[1] + blm[1]) * 0.5];
+        let mc = if bake && lm.is_some() {
+            bake_vertex_lightmap(lm, mlm, albedo)
+        } else {
+            [
+                ((ac[0] as u16 + bc[0] as u16) / 2) as u8,
+                ((ac[1] as u16 + bc[1] as u16) / 2) as u8,
+                ((ac[2] as u16 + bc[2] as u16) / 2) as u8,
+            ]
+        };
+        (mp, muv, mlm, mc)
+    };
+
     let mut stack = vec![tri];
     while let Some(t) = stack.pop() {
-        let d01 = edge_len(t.p[0], t.p[1]);
-        let d12 = edge_len(t.p[1], t.p[2]);
-        let d20 = edge_len(t.p[2], t.p[0]);
-        let max_d = d01.max(d12).max(d20);
-        if max_d <= limit + 1e-4 {
+        let s01 = edge_len(t.p[0], t.p[1]) > limit + 1e-4;
+        let s12 = edge_len(t.p[1], t.p[2]) > limit + 1e-4;
+        let s20 = edge_len(t.p[2], t.p[0]) > limit + 1e-4;
+        let mask = (s01 as u8) | ((s12 as u8) << 1) | ((s20 as u8) << 2);
+        if mask == 0 {
             out.push(t);
             continue;
         }
-        let mid3 = |a: [f32; 3], b: [f32; 3]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
-        let mid2 = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        let midc = |a: [u8; 3], b: [u8; 3], mlm: [f32; 2]| -> [u8; 3] {
-            if bake && lm.is_some() {
-                bake_vertex_lightmap(lm, mlm, albedo)
-            } else {
-                [
-                    ((a[0] as u16 + b[0] as u16) / 2) as u8,
-                    ((a[1] as u16 + b[1] as u16) / 2) as u8,
-                    ((a[2] as u16 + b[2] as u16) / 2) as u8,
-                ]
+        match mask {
+            0b111 => {
+                // Split all 3 edges -> 4 conforming sub-triangles (zero T-junctions!)
+                let (p01, u01, l01, c01) = mid_edge(t.p[0], t.uv[0], t.lm_uv[0], t.color[0], t.p[1], t.uv[1], t.lm_uv[1], t.color[1]);
+                let (p12, u12, l12, c12) = mid_edge(t.p[1], t.uv[1], t.lm_uv[1], t.color[1], t.p[2], t.uv[2], t.lm_uv[2], t.color[2]);
+                let (p20, u20, l20, c20) = mid_edge(t.p[2], t.uv[2], t.lm_uv[2], t.color[2], t.p[0], t.uv[0], t.lm_uv[0], t.color[0]);
+                stack.push(Triangle { p: [t.p[0], p01, p20], uv: [t.uv[0], u01, u20], lm_uv: [t.lm_uv[0], l01, l20], color: [t.color[0], c01, c20], ..t });
+                stack.push(Triangle { p: [p01, t.p[1], p12], uv: [u01, t.uv[1], u12], lm_uv: [l01, t.lm_uv[1], l12], color: [c01, t.color[1], c12], ..t });
+                stack.push(Triangle { p: [p20, p12, t.p[2]], uv: [u20, u12, t.uv[2]], lm_uv: [l20, l12, t.lm_uv[2]], color: [c20, c12, t.color[2]], ..t });
+                stack.push(Triangle { p: [p01, p12, p20], uv: [u01, u12, u20], lm_uv: [l01, l12, l20], color: [c01, c12, c20], ..t });
             }
-        };
-        if d01 >= d12 && d01 >= d20 {
-            let mp = mid3(t.p[0], t.p[1]);
-            let muv = mid2(t.uv[0], t.uv[1]);
-            let mlm = mid2(t.lm_uv[0], t.lm_uv[1]);
-            let mc = midc(t.color[0], t.color[1], mlm);
-            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
-            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
-        } else if d12 >= d01 && d12 >= d20 {
-            let mp = mid3(t.p[1], t.p[2]);
-            let muv = mid2(t.uv[1], t.uv[2]);
-            let mlm = mid2(t.lm_uv[1], t.lm_uv[2]);
-            let mc = midc(t.color[1], t.color[2], mlm);
-            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc], ..t });
-            stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], muv, t.uv[2]], lm_uv: [t.lm_uv[0], mlm, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
-        } else {
-            let mp = mid3(t.p[2], t.p[0]);
-            let muv = mid2(t.uv[2], t.uv[0]);
-            let mlm = mid2(t.lm_uv[2], t.lm_uv[0]);
-            let mc = midc(t.color[2], t.color[0], mlm);
-            stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], muv], lm_uv: [t.lm_uv[0], t.lm_uv[1], mlm], color: [t.color[0], t.color[1], mc], ..t });
-            stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [muv, t.uv[1], t.uv[2]], lm_uv: [mlm, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
+            0b001 => {
+                let (mp, mu, ml, mc) = mid_edge(t.p[0], t.uv[0], t.lm_uv[0], t.color[0], t.p[1], t.uv[1], t.lm_uv[1], t.color[1]);
+                stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], mu, t.uv[2]], lm_uv: [t.lm_uv[0], ml, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
+                stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [mu, t.uv[1], t.uv[2]], lm_uv: [ml, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
+            }
+            0b010 => {
+                let (mp, mu, ml, mc) = mid_edge(t.p[1], t.uv[1], t.lm_uv[1], t.color[1], t.p[2], t.uv[2], t.lm_uv[2], t.color[2]);
+                stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], mu], lm_uv: [t.lm_uv[0], t.lm_uv[1], ml], color: [t.color[0], t.color[1], mc], ..t });
+                stack.push(Triangle { p: [t.p[0], mp, t.p[2]], uv: [t.uv[0], mu, t.uv[2]], lm_uv: [t.lm_uv[0], ml, t.lm_uv[2]], color: [t.color[0], mc, t.color[2]], ..t });
+            }
+            0b100 => {
+                let (mp, mu, ml, mc) = mid_edge(t.p[2], t.uv[2], t.lm_uv[2], t.color[2], t.p[0], t.uv[0], t.lm_uv[0], t.color[0]);
+                stack.push(Triangle { p: [t.p[0], t.p[1], mp], uv: [t.uv[0], t.uv[1], mu], lm_uv: [t.lm_uv[0], t.lm_uv[1], ml], color: [t.color[0], t.color[1], mc], ..t });
+                stack.push(Triangle { p: [mp, t.p[1], t.p[2]], uv: [mu, t.uv[1], t.uv[2]], lm_uv: [ml, t.lm_uv[1], t.lm_uv[2]], color: [mc, t.color[1], t.color[2]], ..t });
+            }
+            0b011 => {
+                // Edges 01 & 12 split -> 3 conforming sub-triangles
+                let (p01, u01, l01, c01) = mid_edge(t.p[0], t.uv[0], t.lm_uv[0], t.color[0], t.p[1], t.uv[1], t.lm_uv[1], t.color[1]);
+                let (p12, u12, l12, c12) = mid_edge(t.p[1], t.uv[1], t.lm_uv[1], t.color[1], t.p[2], t.uv[2], t.lm_uv[2], t.color[2]);
+                stack.push(Triangle { p: [p01, t.p[1], p12], uv: [u01, t.uv[1], u12], lm_uv: [l01, t.lm_uv[1], l12], color: [c01, t.color[1], c12], ..t });
+                stack.push(Triangle { p: [t.p[0], p01, p12], uv: [t.uv[0], u01, u12], lm_uv: [t.lm_uv[0], l01, l12], color: [t.color[0], c01, c12], ..t });
+                stack.push(Triangle { p: [t.p[0], p12, t.p[2]], uv: [t.uv[0], u12, t.uv[2]], lm_uv: [t.lm_uv[0], l12, t.lm_uv[2]], color: [t.color[0], c12, t.color[2]], ..t });
+            }
+            0b110 => {
+                // Edges 12 & 20 split -> 3 conforming sub-triangles
+                let (p12, u12, l12, c12) = mid_edge(t.p[1], t.uv[1], t.lm_uv[1], t.color[1], t.p[2], t.uv[2], t.lm_uv[2], t.color[2]);
+                let (p20, u20, l20, c20) = mid_edge(t.p[2], t.uv[2], t.lm_uv[2], t.color[2], t.p[0], t.uv[0], t.lm_uv[0], t.color[0]);
+                stack.push(Triangle { p: [p20, p12, t.p[2]], uv: [u20, u12, t.uv[2]], lm_uv: [l20, l12, t.lm_uv[2]], color: [c20, c12, t.color[2]], ..t });
+                stack.push(Triangle { p: [t.p[0], t.p[1], p12], uv: [t.uv[0], t.uv[1], u12], lm_uv: [t.lm_uv[0], t.lm_uv[1], l12], color: [t.color[0], t.color[1], c12], ..t });
+                stack.push(Triangle { p: [t.p[0], p12, p20], uv: [t.uv[0], u12, u20], lm_uv: [t.lm_uv[0], l12, l20], color: [t.color[0], c12, c20], ..t });
+            }
+            _ => {
+                // 0b101: Edges 20 & 01 split -> 3 conforming sub-triangles
+                let (p01, u01, l01, c01) = mid_edge(t.p[0], t.uv[0], t.lm_uv[0], t.color[0], t.p[1], t.uv[1], t.lm_uv[1], t.color[1]);
+                let (p20, u20, l20, c20) = mid_edge(t.p[2], t.uv[2], t.lm_uv[2], t.color[2], t.p[0], t.uv[0], t.lm_uv[0], t.color[0]);
+                stack.push(Triangle { p: [t.p[0], p01, p20], uv: [t.uv[0], u01, u20], lm_uv: [t.lm_uv[0], l01, l20], color: [t.color[0], c01, c20], ..t });
+                stack.push(Triangle { p: [p01, t.p[1], t.p[2]], uv: [u01, t.uv[1], t.uv[2]], lm_uv: [l01, t.lm_uv[1], t.lm_uv[2]], color: [c01, t.color[1], t.color[2]], ..t });
+                stack.push(Triangle { p: [p20, p01, t.p[2]], uv: [u20, u01, t.uv[2]], lm_uv: [l20, l01, t.lm_uv[2]], color: [c20, c01, t.color[2]], ..t });
+            }
         }
     }
 }
-
 fn align16(buf: &mut Vec<u8>) {
     while buf.len() % 16 != 0 {
         buf.push(0);

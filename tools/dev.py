@@ -56,7 +56,8 @@ def check_temp(enforce=True):
     if not os.path.exists(CHECK_TEMP):
         print("[temp] check_temp.py not found; skipping")
         return True
-    out = subprocess.check_output([sys.executable, CHECK_TEMP], text=True).strip()
+    res = subprocess.run([sys.executable, CHECK_TEMP], capture_output=True, text=True)
+    out = (res.stdout + res.stderr).strip()
     print(f"[temp] {out}")
     if enforce and "soc_avg=" in out:
         try:
@@ -64,7 +65,7 @@ def check_temp(enforce=True):
             if avg >= 56.0:
                 print(f"[temp] WARNING: soc_avg={avg:.1f}C >= 56.0C — pausing 60s to cool down...")
                 time.sleep(60)
-                out2 = subprocess.check_output([sys.executable, CHECK_TEMP], text=True).strip()
+                out2 = subprocess.run([sys.executable, CHECK_TEMP], capture_output=True, text=True).stdout.strip()
                 print(f"[temp] post-cooldown: {out2}")
         except ValueError:
             pass

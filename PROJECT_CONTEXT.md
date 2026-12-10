@@ -113,3 +113,26 @@ Guided by `<HOME>/Desktop/halo-psp-plan/research/halo-ce-gameplay-reference.md`,
 - [x] **Phase 10D — Placed Map Objects, Animated Doors & Tag Dump (DONE & VERIFIED):** 100% data-driven `packs/<map>/props.hpak` (`a10` = `1.29 MB`, `41` models, `537` placements, `245` machines, `61` pickups, `379` script object names; `a30` = `681 KB`, `19` models, `726` placements, pine trees, granite boulders, crashed Bumblebee escape pod, Beam Emitters, Torpedo Bridge), `halo-cook --dump-gameplay` rev2 tag extractor (`matg`, `bipd`/`coll`, `weap`, `jpt!`, `player_starting_profiles`), animated split-leaf & lift doors with dynamic collision + `device_set_position`/`device_get_position`, non-regenerating health + Health Packs + Overshield + 2-weapon Hold-LEFT swap + enemy weapon/grenade drops (`a10`/`a30` 30 fps `0`-missed-frame perf gates `PASS` in `perf/baselines/10d/`).
 - [ ] **Phase 10E — Real HaloScript Bytecode VM, Cutscenes & Full `a10`/`a30`:** Real `script_syntax_data` AST interpreter, `cinematic_start`/`camera_set`/`recording_play` cutscenes, real `a10` Cryo Bay tutorial → Bridge/Keyes Pistol → all 7 BSPs → `a30` Warthog & Marine rescues (zero mission-specific Rust code!).
 - [ ] **Phase 10F — Explosions, Camera Shake & OpenCE §9 Parity:** Real `effe`/`jpt!` explosion timings & hull shakes, breakable glass, C1–C5 checkpoint safety, 92-tick death camera + revert, headshots, plasma overheat/battery, off-screen corpse physics.
+
+---
+
+## 5. Project Dev, Cook, Capture & QA Tools Reference (MANDATORY FOR ALL AGENTS)
+
+Always use these deterministic tools instead of writing ad-hoc inline shell/Python scripts:
+
+| Tool / Path | Purpose | Exact Command |
+|---|---|---|
+| **`tools/dev.py`** | Unified deterministic CLI (`CARGO_BUILD_JOBS=1`, thermal guard, budget checks, PPM->PNG, SHA-256) | `python3 tools/dev.py <cmd>` (see subcommands below) |
+| `tools/dev.py verify` | Full CI gate: thermal check + host tests + `MEMSIZE=1` EBOOT build + PPSSPP staging + SHA-256 + cleanup | `python3 tools/dev.py verify` |
+| `tools/dev.py cook` | Cook retail `.map` packs to `~/.config/ppsspp/PSP/GAME/HALO/packs/<map>/` + assert `shared<=4MB`, `bsp<=9MB` | `python3 tools/dev.py cook <map> [--bsp 0 \| --shared \| --props \| --scripts \| --all]` |
+| `tools/dev.py capture` | Launch PPSSPP, capture frames -> PNG (+ optional `ffmpeg` `.mp4`), auto-clean `.flag`/`.ppm` | `python3 tools/dev.py capture <map> --frames 1,12,60 [--out <dir>] [--mp4]` |
+| `tools/dev.py inspect` | Inspect cooked pack sizes, texture table headroom (`N/256`), and detect `0 anims` T-pose models | `python3 tools/dev.py inspect <map>` |
+| `tools/dev.py test` | Run host workspace unit & parity trace tests | `python3 tools/dev.py test [filter] [--nocapture]` |
+| `tools/dev.py build` | Thermal-guarded `EBOOT.PBP` build + stage + SHA-256 verification | `python3 tools/dev.py build` |
+| `tools/dev.py sync-psp` | Sync `EBOOT.PBP` + `packs/` to mounted `/Volumes/PSP/PSP/GAME/HALO/` with SHA-256 verification | `python3 tools/dev.py sync-psp` |
+| `tools/dev.py temp` / `clean-ppsspp` | Check Apple Silicon SoC thermals / remove leftover `.flag` & `vid_*.ppm` files | `python3 tools/dev.py temp` |
+| **`tools/build-eboot.sh`** | Builds MIPS PSP release `EBOOT.PBP` and patches `MEMSIZE=1` via `tools/patch-sfo-memsize.py` | `CARGO_BUILD_JOBS=1 ./tools/build-eboot.sh` |
+| **`tools/ppsspp_pc_controls.ini`** | Reference PC keyboard mapping for PPSSPP (`WASD` move, Arrows/`IJKL` look, `R` action/exit cryo, `Q`/`Tab` cancel/invert) | Reference file |
+| **`check_temp.py`** | Apple Silicon SoC thermal monitor (pause 60s if `soc_avg >= 56.0°C`) | `python3 <HOME>/.gemini/antigravity/scratch/check_temp.py` |
+| **Retail Xbox v5 `.map` Files** | Source assets for `halo-cook` (`a10`, `a30`, `bloodgulch`, `beavercreek`, `ui`, etc.) | `<HOME>/Desktop/halo-psp-plan/extracted-rev2/maps/` |
+| **ChupathingyCE Blam! C Source** | Ground-truth 1:1 Halo CE C reference (`source/hs/`, `source/ai/`, `source/units/`, `source/shaders/`) | `<HOME>/Desktop/test-work/sierra-tools/cache/engine-chupa-d98982b8e92c1bf2c96cf9953b9b890b2a421616/source/` |

@@ -1563,8 +1563,8 @@ unsafe fn psp_main_inner() {
             // Retail Halo CE interior close-up near plane (`0.015 wu`) so Cortana & over-the-shoulder shots never clip!
             (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
-            // Tier 3 expanded outdoor view distance: full Halo valley, mountains, Warthogs & ring cleanly visible!
-            (0.22f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
+            // 16-bit PSP depth precision fix: near_plane=0.55 gives 2.5x better distant hill precision (FP weapon uses separate depth pass!)
+            (0.55f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
         } else {
             // Tier 3 zero indoor distance fog: wall-to-wall crisp corridors via Bungie portal/cluster PVS!
             (0.22f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
@@ -1851,7 +1851,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if view_cfg.distant_terrain != 0 { 9_000 } else { 11_000 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if view_cfg.distant_terrain != 0 || mission_by_id(active_mission_id).is_outdoor { 13_500 } else { 11_500 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
