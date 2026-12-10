@@ -120,6 +120,24 @@ Cook and verify every pack for `<map>` with platform-appropriate PSP budgets tha
 
 ---
 
+## Visual Stability & Zero-Flicker / Zero-Popping Standard (All Levels)
+Every ported mission and multiplayer map MUST maintain **minimal flickering and zero phasing in/out** across **objects, skybox, terrain, characters, and level geometry**:
+- **Terrain & Level Geometry (Zero Floor Wedges / Wall Holes / Seam Lines):**
+  - Cook all BSPs with conforming symmetric edge subdivision (`wall_edge_limit = 4.5 wu`, `floor_edge_limit = 4.5 wu`) so neighbouring triangles never produce T-junction dotted floor lines.
+  - Route all near-camera BSP clusters and `far_tile_near_batches` crossing `near_plane + 0.05` through CPU Sutherland–Hodgman near-plane trimming (`crates/halo-psp/src/near_clip.rs`) so the PSP GE never drops close ground or wall triangles whole.
+  - Maintain crisp 16-bit depth precision via adaptive wall-safe `near_plane` (`~0.48–0.52 wu` outdoors in the open, smoothly tightening to `0.20 wu` when hugging a wall) plus tight per-map `far_plane` and depth-biased coarse `far_list` tiles (`sceGuDepthRange(65480, 0)`) to prevent distant cliff Z-fighting.
+- **Skybox (Zero Checkerboard / Zero Missing Frames):**
+  - Always clip `draw_sky_prop` triangles through `near_clip::draw_clipped_prop_tris` so large sky dome & Halo ring triangles never drop out when a vertex rotates behind the camera.
+  - Replace dummy clear-sky bitmaps cleanly on `sky_layer = 0` and integer-shift per-triangle UVs to stay within `[-16, 16]` without clamping stretch.
+- **Objects & Props (Zero Popping / Phasing In & Out):**
+  - Size `bsp_tri_budget`, `near_tile_tris` (`>= 6,500`), and `prop_budget` so visible rocks, bases, trees, vehicles, and crates stay consistently drawn across camera pans without popping in/out frame-to-frame.
+  - Sort clusters front-to-back and never drop foreground geometry or objects abruptly under minor camera movement.
+- **Characters (Zero Color Flicker / Disappearing / Animation Glitches):**
+  - Use single-pass pre-baked hardware CLUT swaps (`TEAM_RED_CLUTS` / `TEAM_BLUE_CLUTS`) for Multiplayer Spartan armor — never budget-gated 2nd additive passes that flicker colors.
+  - Reject `anim_type != 0` delta overlays in `extract_character_anims_styled`, render dead bodies with skinned `ANIM_CLIP_DIE`, and keep character draw distance generous (`180 wu` in MP) with zero spurious campaign checkpoint reverts during Multiplayer.
+- **Temporal Verification (Not Just Single Screenshots):**
+  - Always verify visual stability across consecutive frames using `python3 tools/dev.py harness <map>` (8s+ scripted/user replay, `ffmpeg` 2-second splices + `gameplay.mp4` + `contact_sheet.png`) so flickering, popping, and phasing bugs are caught before shipping.
+
 ## Phase 6 — Mandatory Verification Gates (Do Not Declare Done Until All 4 Pass)
 
 ### Fast Deterministic CLI (`tools/dev.py` — Use for All Repeated Tasks)

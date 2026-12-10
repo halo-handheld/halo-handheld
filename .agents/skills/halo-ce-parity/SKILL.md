@@ -90,3 +90,11 @@ Every item MUST be verified both via **host `cargo test` parity traces** AND **4
 - **Cook Packs:** Re-cook `a10` & `a30` packs (`--shared-only`, `--props`, `--scripts`) whenever `pack-format` or `halo-cook` changes, and copy to `~/.config/ppsspp/PSP/GAME/HALO/packs/<map>/`.
 - **PSP EBOOT Build:** `./tools/build-eboot.sh` (verifies `MEMSIZE=1`, `EBOOT.PBP <= 4 MB`).
 - **Visual Gate:** Never claim a visual/cutscene/character fix is done without inspecting actual 480×272 PPSSPP screenshots of the exact scene.
+
+## Visual Stability & Zero-Flicker Mandate
+- Enforce **minimal flickering and zero phasing in/out** for **objects, skybox, terrain, characters, and levels**:
+  - CPU Sutherland–Hodgman near-plane clipping (`crates/halo-psp/src/near_clip.rs`) on near BSP chunks, `far_tile_near_batches`, and `draw_sky_prop`.
+  - Adaptive wall-safe `near_plane` + tight `far_plane` + `far_list` depth bias for 16-bit depth stability on distant cliffs.
+  - Conforming symmetric `4.5 wu` edge-splitting (`halo-cook`) to eliminate T-junction floor seams.
+  - Single-pass pre-baked hardware CLUT palettes for Multiplayer Spartans (zero color flicker) and generous draw budgets so objects/characters never pop in and out.
+  - Always verify temporal stability with `python3 tools/dev.py harness <map>` (stored/user `.inp` replays + `ffmpeg` 2-second splices + `debug_metrics.csv`).

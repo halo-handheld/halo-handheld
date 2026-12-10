@@ -146,3 +146,11 @@ Always use these deterministic tools instead of writing ad-hoc inline shell/Pyth
   - While `DEBUG METRICS: YES` (or `record_input.flag`) is active during live gameplay, `halo-psp` automatically records every live gameplay `InputTick` to `ms0:/PSP/GAME/HALO/recorded_input.inp` (reset cleanly on mission start).
   - Record a custom user session directly: `python3 tools/harness.py record <map> --name <my_run>` (or save the latest run with `python3 tools/harness.py save-replay <my_run>`).
   - Replay exact recorded user movements 1:1: `python3 tools/harness.py <map> --replay tools/replays/<my_run>.inp` (or `python3 tools/dev.py harness <map> --replay <my_run>`).
+
+### Visual Stability & Zero-Flicker Mandate (Objects, Skybox, Terrain, Characters, Levels)
+- **Minimal flickering and phasing in/out is a hard quality bar** across all rendered layers:
+  - **Terrain & Levels:** Conforming symmetric `4.5 wu` edge subdivision (no T-junction dots), CPU near-plane triangle clipping (`crates/halo-psp/src/near_clip.rs`) on near BSP clusters & ground tiles (no flashing floor wedges or close see-through walls), adaptive wall-safe `near_plane` (`0.48–0.52 wu` outdoors -> `0.20 wu` near walls) + tight per-map `far_plane` + `far_list` depth bias (no distant cliff Z-fighting).
+  - **Skybox:** CPU near-plane clipped `draw_sky_prop` so clouds/ring never drop on turning frames; integer UV wrap shift; clean clear-sky fallback.
+  - **Objects & Props:** Generous front-to-back triangle budgets (`near_tile_tris = 6,500`, `bsp_tri_budget = 13,500`) so bases, trees, rocks, and vehicles stay solid without popping in/out.
+  - **Characters:** Single-pass hardware CLUT team colors (no tri-budget color flicker), `180 wu` MP draw distance, skinned death poses, strict `anim_type == 0` filtering, and no MP checkpoint reverts.
+  - **Multi-Frame Verification:** Validate across motion via `python3 tools/dev.py harness <map>` (`gameplay.mp4` + 2s `ffmpeg` splices + `debug_metrics.csv`).
