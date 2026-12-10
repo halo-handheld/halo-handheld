@@ -290,6 +290,8 @@ def cmd_harness(args):
         "--splice", str(args.splice),
         "--out", args.out,
     ]
+    if args.replay:
+        cmd += ["--replay", args.replay]
     run(cmd)
     check_temp(enforce=False)
 
@@ -343,6 +345,7 @@ def main():
     p_har.add_argument("--scenario", choices=["full", "move", "combat"], default="full")
     p_har.add_argument("--duration", type=int, default=9)
     p_har.add_argument("--splice", type=float, default=2.0)
+    p_har.add_argument("--replay", default=None, help="Stored or user-recorded .inp replay file")
     p_har.add_argument("--out", default=os.path.join(REPO, "harness_out"))
     p_har.set_defaults(fn=cmd_harness)
 

@@ -480,6 +480,50 @@ unsafe fn debug_log_push(line: &str) {
     }
 }
 
+const REC_INP_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/recorded_input.inp\0";
+static mut REC_INP_BUF: [InputTick; 256] = [InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }; 256];
+static mut REC_INP_LEN: usize = 0;
+static mut REC_INP_INIT: bool = false;
+
+unsafe fn rec_inp_reset() {
+    *core::ptr::addr_of_mut!(REC_INP_LEN) = 0;
+    *core::ptr::addr_of_mut!(REC_INP_INIT) = false;
+}
+
+unsafe fn rec_inp_flush() {
+    let len = *core::ptr::addr_of!(REC_INP_LEN);
+    if len == 0 {
+        return;
+    }
+    let init = *core::ptr::addr_of!(REC_INP_INIT);
+    let flags = if !init {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+    } else {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+    };
+    let fd = sys::sceIoOpen(REC_INP_PATH.as_ptr(), flags, 0o777);
+    if fd.0 >= 0 {
+        let byte_len = len * core::mem::size_of::<InputTick>();
+        sys::sceIoWrite(fd, core::ptr::addr_of!(REC_INP_BUF) as *const c_void, byte_len);
+        sys::sceIoClose(fd);
+        *core::ptr::addr_of_mut!(REC_INP_INIT) = true;
+    }
+    *core::ptr::addr_of_mut!(REC_INP_LEN) = 0;
+}
+
+unsafe fn rec_inp_push(tick: InputTick) {
+    let cur = *core::ptr::addr_of!(REC_INP_LEN);
+    if cur >= 256 {
+        rec_inp_flush();
+    }
+    let cur2 = *core::ptr::addr_of!(REC_INP_LEN);
+    if cur2 < 256 {
+        let dst = &mut *core::ptr::addr_of_mut!(REC_INP_BUF);
+        dst[cur2] = tick;
+        *core::ptr::addr_of_mut!(REC_INP_LEN) = cur2 + 1;
+    }
+}
+
 unsafe fn draw_debug_banner_bg(x0: i16, y0: i16, x1: i16, y1: i16, color: u32) {
     #[repr(C, align(4))]
     struct BgV { color: u32, x: i16, y: i16, z: i16, _pad: i16 }
@@ -782,8 +826,8 @@ unsafe fn psp_main_inner() {
     let mut input_file_len: usize = 0;
     let mut ai_stress_mode = false;
     let mut harness_mode = false;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(1800 * core::mem::size_of::<InputTick>()) {
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, 1800 * core::mem::size_of::<InputTick>());
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(3600 * core::mem::size_of::<InputTick>()) {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, 3600 * core::mem::size_of::<InputTick>());
         if let Some((n, idx)) = try_load_file(
             &[
                 b"ms0:/PSP/GAME/HALO/harness.inp\0",
@@ -801,6 +845,7 @@ unsafe fn psp_main_inner() {
         }
     }
     let debug_log_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_log.flag\0");
+    let record_input_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/record_input.flag\0");
 
     // Step 4.1 & 4.9: Spawn cooked encounters (or large-fight stress scene)
     let mut loaded_encounters = 0usize;
@@ -1079,6 +1124,7 @@ unsafe fn psp_main_inner() {
         match menu_act {
             MenuAction::ExitGame => {
                 debug_log_flush();
+                rec_inp_flush();
                 sys::sceKernelExitGame();
                 break;
             }
@@ -1308,6 +1354,12 @@ unsafe fn psp_main_inner() {
             prop_renderer::loaded_prop_placements(),
         );
         if !cutscene_freezes_game {
+            if !harness_mode && !menu.is_open() && (controls_cfg.debug_overlay || record_input_flag) {
+                rec_inp_push(pad_tick);
+                if (frame_idx % 60) == 59 {
+                    rec_inp_flush();
+                }
+            }
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer();
             // 1:1 Halo CE Tutorial Action Helpers:
@@ -1498,6 +1550,8 @@ unsafe fn psp_main_inner() {
                     let _ = load_checkpoint(world, cbuf);
                     apply_controls_to_world(world, &controls_cfg);
                 } else {
+                    rec_inp_flush();
+                    rec_inp_reset();
                     *world = World::new(sp, sf);
                     world.difficulty = menu.selected_difficulty;
                     world.script_vm.mission_id = active_mission_id;
@@ -2571,8 +2625,9 @@ unsafe fn psp_main_inner() {
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
             #[cfg(feature = "profiler")]
+            let harness_stride: u32 = if input_file_len > 900 { 6 } else { 3 };
             if record_video && !vid_readback_ptr.is_null() && (
-                (harness_mode && (frame_idx as usize) < input_file_len.min(450) && (frame_idx % 3) == 0)
+                (harness_mode && (frame_idx as usize) < input_file_len.min(3600) && (frame_idx % harness_stride) == 0)
                 || (!harness_mode && test_cutscene_flag && frame_idx < qa_end_frame && is_qa_keyframe)
                 || (!harness_mode && !test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)
             ) {
@@ -2608,7 +2663,7 @@ unsafe fn psp_main_inner() {
                         _ => (frame_idx / 120) as usize,
                     }
                 } else if harness_mode {
-                    (frame_idx / 3) as usize
+                    (frame_idx / harness_stride) as usize
                 } else {
                     (frame_idx / 2) as usize
                 };
