@@ -291,6 +291,7 @@ impl HaloMap {
                         || pl.contains("_mask")
                         || pl.ends_with(" mask")
                         || pl.contains(" mask\\")
+                        || pl.contains("reflection")
                 })
                 .unwrap_or(false)
         };
@@ -360,7 +361,23 @@ impl HaloMap {
                 (ShaderSurfaceKind::AlphaBlend, tid)
             }
             "swat" => {
-                let tid = read_ref_id(0x04C).or_else(|| read_ref_id(0x09C));
+                // Halo CE `swat` base_map (+0x04C) is often a flat A8 `water mask` (e.g. b30)!
+                // Prefer the map's real 2D water ripple/detail bitmap (e.g. `waves water detail`) when
+                // base_map is missing or an auxiliary mask, so the ocean has real Bungie wave swells!
+                let base = read_ref_id(0x04C);
+                let tid = base
+                    .filter(|&id| !is_aux_map(id))
+                    .or_else(|| {
+                        self.tags
+                            .iter()
+                            .find(|t| {
+                                t.class == *b"mtib"
+                                    && t.path.to_ascii_lowercase().contains("water detail")
+                            })
+                            .map(|t| t.id)
+                    })
+                    .or(base)
+                    .or_else(|| read_ref_id(0x09C));
                 (ShaderSurfaceKind::AlphaBlend, tid)
             }
             "spla" | "smet" => {
@@ -638,7 +655,38 @@ impl HaloMap {
                         (shader_textures[ti].surface_kind, Some(ti))
                     } else {
                         let (kind, bitm_tid) = self.classify_shader(&shader_class, sh_tid);
-                        let bitmap = bitm_tid.and_then(|id| self.decode_first_bitmap(id));
+                        let mut bitmap = bitm_tid.and_then(|id| self.decode_first_bitmap(id));
+                        // Bake Halo CE `senv` primary_detail_map (+0x0B8, e.g. `detail sand`) into beach terrain at cook time!
+                        if shader_class == "senv" && shader_path.to_ascii_lowercase().contains("beach") {
+                            if let (Some(ref mut bm), Some(sh_tag)) =
+                                (&mut bitmap, self.tags.iter().find(|t| t.id == sh_tid))
+                            {
+                                let sh_off = sh_tag.data_va.wrapping_sub(self.magic_delta) as usize;
+                                if self.data.get(sh_off + 0x0B8..sh_off + 0x0BC) == Some(b"mtib") {
+                                    if let Ok(dtid) = read_u32(&self.data, sh_off + 0x0B8 + 12) {
+                                        if let Some(det) = self.decode_first_bitmap(dtid) {
+                                            let bw = bm.width as usize;
+                                            let bh = bm.height as usize;
+                                            let dw = det.width.max(1) as usize;
+                                            let dh = det.height.max(1) as usize;
+                                            for y in 0..bh {
+                                                let dy = (y * 4) % dh;
+                                                for x in 0..bw {
+                                                    let dx = (x * 4) % dw;
+                                                    let bi = (y * bw + x) * 4;
+                                                    let di = (dy * dw + dx) * 4;
+                                                    for c in 0..3 {
+                                                        // Double-biased detail blend (0.62..1.38x) preserves sand hue while adding Bungie sand ripples
+                                                        let mult = 158u32 + ((det.rgba[di + c] as u32 * 194) >> 8);
+                                                        bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let ti = shader_textures.len();
                         shader_textures.push(BspShaderTexture {
                             shader_class: shader_class.clone(),

@@ -731,8 +731,9 @@ pub unsafe fn draw_cinematic_overlay(world: &World) {
             1.0
         };
         let a = ((alpha_f.clamp(0.0, 1.0) * 245.0) as u32) << 24;
-        let est_w = (title.len() as i16) * 7;
-        let tx = (468 - est_w).max(16);
+        // Exact rendered width of `draw_text_hud_compact` (proportional glyphs at 78% scale -> flush against right margin!)
+        let est_w = ((crate::font::measure_text(title, false) as i32 * 78) / 100) as i16;
+        let tx = (470 - est_w).max(16);
         let ty = if hs.letterbox { 248 } else { 224 };
         draw_text_hud_compact(tx, ty, a | 0x00F4_F2EA, title);
     }

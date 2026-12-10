@@ -225,8 +225,8 @@ pub unsafe fn find_named_prop_marker_world(world: &World, name_idx: i16, marker_
         } else if is_aircraft {
             // Exact retail Bungie `vehicles\pelican\pelican.mode` world-space `camera p-riderlf`:
             // `frame hull (0, 0, +1.405)` + local `(+0.510, +0.575, -0.344)` = `(+0.510, +0.575, +1.060)`!
-            // Seated on port troop-bay bench looking aft out the open rear ramp (1:1 retail CE: ~20% right bulkhead, ~80% open doorway framing Bravo 022 & Marines!)
-            look_yaw = live_yaw + 2.98f32;
+            // Seated on port troop-bay bench looking aft out the open rear ramp (1:1 retail CE: right bulkhead framing right edge, Bravo 022 bottom-right beside AR!)
+            look_yaw = live_yaw + 3.46f32;
             [0.510f32, 0.575f32, 1.060f32]
         } else {
             [0.0f32, 0.0f32, 0.62f32]
@@ -609,7 +609,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
         let m2_ptr = base.add(MIP1_MAX_BYTES) as *const c_void;
         sys::sceGuTexMode(fmt, 2, 0, 0);
         sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
-        sys::sceGuTexLevelMode(TextureLevelMode::Auto, -0.35);
+        sys::sceGuTexLevelMode(TextureLevelMode::Auto, 0.55);
         sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
         sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
         sys::sceGuTexImage(MipmapLevel::None, w as i32, h as i32, w as i32, tex_ptr);

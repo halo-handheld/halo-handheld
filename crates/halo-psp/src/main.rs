@@ -1417,7 +1417,7 @@ unsafe fn psp_main_inner() {
                 pl.on_ground = true;
                 if world.hs_vm.cinematic_active {
                     pl.yaw = tyaw;
-                    pl.pitch = -0.04;
+                    pl.pitch = if active_mission_id == 3 { -0.14 } else { -0.04 };
                     if active_mission_id == 3 {
                         let cur_w = pl.weapons[pl.active_weapon as usize].kind;
                         world.fp_weapon.step(cur_w, false);
@@ -2203,7 +2203,17 @@ unsafe fn psp_main_inner() {
                         let b = &batches[cmd.batch_idx as usize];
 
                         if b.preset != bound_preset {
-                            apply_surface_preset(SurfacePreset::from_u8(b.preset), sky_abgr);
+                            let sp = SurfacePreset::from_u8(b.preset);
+                            apply_surface_preset(sp, sky_abgr);
+                            // Zero-CPU-cost hardware UV scroll for outdoor ocean swells & beach surf (b30 & a30)!
+                            if is_outdoor && sp == SurfacePreset::AlphaBlend {
+                                let t_sec = (world.tick_count as f32) * (1.0 / 30.0);
+                                let u_off = (t_sec * 0.06) % 1.0;
+                                let v_off = (t_sec * 0.04) % 1.0;
+                                sys::sceGuTexOffset(u_off, v_off);
+                            } else {
+                                sys::sceGuTexOffset(0.0, 0.0);
+                            }
                             bound_preset = b.preset;
                         }
                         if b.texture_index != bound_tex {
@@ -2265,6 +2275,7 @@ unsafe fn psp_main_inner() {
                         }
                     }
 
+                    sys::sceGuTexOffset(0.0, 0.0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
                         let sw_out = 95.0f32;

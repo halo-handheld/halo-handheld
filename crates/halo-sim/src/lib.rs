@@ -2162,17 +2162,19 @@ impl World {
         // Exact retail `vehicles\pelican\pelican.mode` `p-rider*` troop-bay benches (starboard opposite Chief first!)
         // Retail Pelican troop bay: +X = cockpit/nose, -X = open rear ramp (`cargo = -1.66`).
         // Place Marines along the starboard/port benches aft of Chief (+0.51, +0.57) facing inward by the open ramp!
-        // Keep center of open rear ramp clear for unobstructed Bravo 022 view while bracing Marines
-        // solidly on the interior starboard & port troop-bay decks (z = +0.72, y = +-0.72) 1:1 with retail CE!
+        // Retail Pelican troop bay: +X = forward cabin, -X = open rear ramp.
+        // Place Marines cleanly along the interior forward/side benches (+0.15..+1.55, y = +-0.82)
+        // with a per-vehicle seat counter so Echo 419 & Bravo 022 never collide AND the open rear ramp
+        // stays 100% clear (unobstructed ocean & Bravo 022 view, 1:1 with retail Halo CE)!
         const PELICAN_SEATS: [([f32; 3], f32); 6] = [
-            ([-0.65, -0.74, 0.72],  1.50), // starboard mid Marine braced against left-of-view bulkhead
-            ([-0.15, -0.74, 0.72],  1.40), // starboard front Marine
-            ([-1.05, -0.74, 0.72],  1.65), // starboard rear Marine by ramp edge (exact retail CE spot!)
-            ([-0.45,  0.74, 0.72], -1.50), // port mid Marine beside Chief
-            ([-0.95,  0.74, 0.72], -1.65), // port rear Marine
-            ([ 0.25, -0.72, 0.72],  1.45), // forward starboard bench Marine
+            ([ 0.35, -0.82, 0.68],  1.57), // starboard mid bench (out of open ramp sightline)
+            ([ 0.90, -0.82, 0.68],  1.57), // starboard forward bench
+            ([ 1.45, -0.82, 0.68],  1.57), // starboard front bench
+            ([ 0.90,  0.82, 0.68], -1.57), // port forward bench beside Chief
+            ([ 1.45,  0.82, 0.68], -1.57), // port front bench
+            ([-0.15, -0.84, 0.68],  1.40), // starboard aft bench tucked against wall
         ];
-        let mut seat_ord = 0usize;
+        let mut veh_seat_counts: [(i16, u8); 4] = [(-1, 0); 4];
         for bi in 0..MAX_BIPEDS {
             if bi == self.player_index || !self.bipeds[bi].active {
                 continue;
@@ -2180,8 +2182,20 @@ impl World {
             let ridx = self.bipeds[bi].riding_obj_name_idx;
             if ridx >= 0 {
                 if let Some((dp, dyaw)) = self.hs_vm.resolve_obj_world_pose(ridx as u16, placements) {
+                    let mut seat_ord = 0usize;
+                    for slot in &mut veh_seat_counts {
+                        if slot.0 == ridx {
+                            seat_ord = slot.1 as usize;
+                            slot.1 = slot.1.saturating_add(1);
+                            break;
+                        } else if slot.0 < 0 {
+                            slot.0 = ridx;
+                            slot.1 = 1;
+                            seat_ord = 0;
+                            break;
+                        }
+                    }
                     let (so, yaw_off) = PELICAN_SEATS[seat_ord % PELICAN_SEATS.len()];
-                    seat_ord += 1;
                     let (sy, cy) = sim_sin_cos(dyaw);
                     let wx = dp[0] + cy * so[0] - sy * so[1];
                     let wy = dp[1] + sy * so[0] + cy * so[1];

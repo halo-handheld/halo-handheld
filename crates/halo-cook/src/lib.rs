@@ -89,7 +89,7 @@ pub fn map_shader_preset(kind: ShaderSurfaceKind) -> SurfacePreset {
 
 fn is_large_floor_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
-    s.contains("beach") || s.contains("sand") || s.contains("grass") || s.contains("ground") || s.contains("cliff")
+    s.contains("beach") || s.contains("sand") || s.contains("grass") || s.contains("ground") || s.contains("cliff") || s.contains("water") || s.contains("waves")
 }
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -317,6 +317,17 @@ pub fn cook_bsp_with_pathfinding(
                             } else {
                                 &bm.rgba
                             }
+                        } else if sp_low.contains("waves") {
+                            // Sunlit translucent white ocean surf foam lapping onto b30 beach (handles BOTH AlphaBlend & Additive wave materials!)
+                            rgba_mod = bm.rgba.clone();
+                            for px in rgba_mod.chunks_exact_mut(4) {
+                                let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                px[0] = ((lum * 78 / 100) + 54).min(255) as u8;
+                                px[1] = ((lum * 84 / 100) + 60).min(255) as u8;
+                                px[2] = ((lum * 90 / 100) + 66).min(255) as u8;
+                                px[3] = ((lum * 78 / 100).min(210)) as u8;
+                            }
+                            &rgba_mod
                         } else if preset == SurfacePreset::Additive as u8 {
                             let is_light_pin = sp_low.contains("light pin") || sp_low.contains("light dim");
                             let avg_a: u32 = bm.rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
@@ -337,12 +348,15 @@ pub fn cook_bsp_with_pathfinding(
                         {
                             rgba_mod = bm.rgba.clone();
                             if sp_low.contains("b30") {
-                                // Authentic Halo CE Silent Cartographer misty slate-steel ocean water (matched to retail CE)!
+                                // Preserve Bungie's ocean wave/ripple texture contrast (~62% contrast + sunlit crest highlights)
+                                // so animated UV scrolling shows real rolling swells instead of flat grey-blue!
                                 for px in rgba_mod.chunks_exact_mut(4) {
-                                    px[0] = ((px[0] as u16 * 22 / 100) + 28).min(255) as u8;
-                                    px[1] = ((px[1] as u16 * 28 / 100) + 52).min(255) as u8;
-                                    px[2] = ((px[2] as u16 * 34 / 100) + 74).min(255) as u8;
-                                    px[3] = 216;
+                                    let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                    let crest = lum.saturating_sub(155) / 3;
+                                    px[0] = ((px[0] as u16 * 26 / 100) + 22 + crest).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 36 / 100) + 38 + crest).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 42 / 100) + 48 + crest).min(255) as u8;
+                                    px[3] = (196 + (crest / 2)).min(232) as u8;
                                 }
                             } else {
                                 // Authentic Halo CE a30 translucent dark twilight slate-teal river
@@ -352,17 +366,6 @@ pub fn cook_bsp_with_pathfinding(
                                     px[2] = ((px[2] as u16 * 46 / 100) + 30).min(255) as u8;
                                     px[3] = 158;
                                 }
-                            }
-                            &rgba_mod
-                        } else if preset == SurfacePreset::AlphaBlend as u8 && sp_low.contains("waves") {
-                            // Sunlit translucent white ocean surf foam lapping onto b30 beach
-                            rgba_mod = bm.rgba.clone();
-                            for px in rgba_mod.chunks_exact_mut(4) {
-                                let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
-                                px[0] = ((lum * 75 / 100) + 56).min(255) as u8;
-                                px[1] = ((lum * 82 / 100) + 62).min(255) as u8;
-                                px[2] = ((lum * 88 / 100) + 68).min(255) as u8;
-                                px[3] = ((lum * 72 / 100).min(190)) as u8;
                             }
                             &rgba_mod
                         } else {
@@ -521,9 +524,22 @@ pub fn cook_bsp_with_pathfinding(
                 });
             }
         }
+        let is_b30_ocean = mat.shader_class == "swat"
+            && mat.shader_path.to_ascii_lowercase().contains("b30");
+        let tri_uv = if is_b30_ocean {
+            // Bungie's b30 water BSP UVs map the island-wide `water mask` [0..1]; use world-space planar
+            // tiling (1 ripple tile per ~7.1 wu) so `waves water detail` shows crisp rolling ocean swells!
+            [
+                [p[0][0] * 0.048, p[0][1] * 0.048],
+                [p[1][0] * 0.048, p[1][1] * 0.048],
+                [p[2][0] * 0.048, p[2][1] * 0.048],
+            ]
+        } else {
+            [v0.uv, v1.uv, v2.uv]
+        };
         let tri = Triangle {
             p,
-            uv: [v0.uv, v1.uv, v2.uv],
+            uv: tri_uv,
             lm_uv: [v0.lm_uv, v1.lm_uv, v2.lm_uv],
             color,
             texture_index: pack_tex,
@@ -846,10 +862,21 @@ pub fn cook_bsp_with_pathfinding(
             align16(&mut buf);
             let v_off = buf.len() as u32;
             for t in &group {
+                // Shift out-of-range UVs by a whole integer per triangle so tiled water/terrain never clamps!
+                let du = if t.uv.iter().any(|uv| uv[0].abs() > 30.0) {
+                    ((t.uv[0][0] + t.uv[1][0] + t.uv[2][0]) * (1.0 / 3.0)).floor()
+                } else {
+                    0.0
+                };
+                let dv = if t.uv.iter().any(|uv| uv[1].abs() > 30.0) {
+                    ((t.uv[0][1] + t.uv[1][1] + t.uv[2][1]) * (1.0 / 3.0)).floor()
+                } else {
+                    0.0
+                };
                 for vi in 0..3 {
                     let q = quantize_pos(t.p[vi], center, scale);
-                    let u = (t.uv[vi][0].clamp(-31.9, 31.9) * 1024.0) as i16;
-                    let v = (t.uv[vi][1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                    let u = ((t.uv[vi][0] - du).clamp(-31.9, 31.9) * 1024.0) as i16;
+                    let v = ((t.uv[vi][1] - dv).clamp(-31.9, 31.9) * 1024.0) as i16;
                     let c = t.color[vi];
                     let pv = PackVertex {
                         u,

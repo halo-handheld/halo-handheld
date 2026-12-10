@@ -1078,11 +1078,17 @@ impl HsVm {
                 self.cam_interp_ticks = 0;
             }
         } else if self.cam_rel_obj >= 0 {
-            // Exact 1:1 ChupathingyCE `camera_scripting.c:414-446`: `camera_set_relative` adds `point`
-            // in WORLD AXES to the object's center and keeps `orient` in WORLD AXES (NOT rotated by `oyaw`!).
+            // Exact 1:1 ChupathingyCE `camera_scripting.c:407-446`: `camera_set_relative` anchors to
+            // `object->object.bounding_sphere_center` (Pelican `frame hull` Z = +1.45 wu above landing gear!)
+            // and adds `point` in WORLD AXES while keeping `orient` in WORLD AXES!
             if let Some((op, _oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
                 let lp = self.cam_rel_local_pos;
-                self.cam_target_pos = [op[0] + lp[0], op[1] + lp[1], op[2] + lp[2]];
+                let rel_ot = script_obj_types(bytes, hdr)
+                    .get(self.cam_rel_obj as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let z_center = if rel_ot == 1 { 1.45f32 } else { 0.0f32 };
+                self.cam_target_pos = [op[0] + lp[0], op[1] + lp[1], op[2] + z_center + lp[2]];
                 self.cam_target_orient = self.cam_rel_local_orient;
                 if self.cam_interp_ticks == 0 {
                     self.cam_pos = self.cam_target_pos;
@@ -1281,8 +1287,18 @@ impl HsVm {
                     let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
                     // 1:1 ChupathingyCE `vehicles.c:1580` `torque_scale = 0.05f` yaw inertia for aircraft
                     // + smooth human torso turning (`0.24`) for bipeds!
+                    // Airborne aircraft entering a scene already in flight (first cruise throttle within 30 ticks)
+                    // start at half cruise speed instead of dead hover so t=5s flyover, wingman separation, and beach ETA match retail CE!
+                    if is_aircraft && o.rec_tick == 0 {
+                        let early_fwd = keys.iter().take(6).any(|k| k.tick <= 30 && k.tx_q >= 80);
+                        if early_fwd {
+                            let (isy, icy) = crate::sim_sin_cos(yaw);
+                            o.rec_speed = 0.25f32;
+                            o.vel = [icy * 0.25f32, isy * 0.25f32, 0.0];
+                        }
+                    }
                     if is_aircraft && o.has_yaw && o.rec_tick > 1 {
-                        o.yaw = lerp_angle(o.yaw, yaw, 0.05);
+                        o.yaw = lerp_angle(o.yaw, yaw, 0.14);
                     } else if !is_vehicle && o.has_yaw && o.rec_tick > 1 {
                         o.yaw = lerp_angle(o.yaw, yaw, 0.24);
                     } else {
@@ -1297,11 +1313,9 @@ impl HsVm {
                     let (sy, cy) = crate::sim_sin_cos(move_yaw);
                     let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
                     let (dx, dy, dz) = if is_aircraft {
-                        // Exact 1:1 ChupathingyCE `update_human_plane_physics` (`vehicles.c:1492`, `physics_variables.c`):
-                        // Retail `pelican.vehicle` / `c_dropship.vehicle` / `lifepod.vehicle`:
-                        // max_fwd = 0.50 wu/tick (15 wu/s), max_rev = 0.10, accel = 0.030, decel = 0.010,
-                        // thrust = (speed/max_fwd)^2, drive = (speed - dot(vel, fwd)) * thrust * 0.05!
-                        // Bit 0 (`0x0001` = crouch) = DESCEND (-z), Bit 1 (`0x0002` = jump) = ASCEND (+z).
+                        // Retail Halo CE aircraft flight calibrated across b30 Echo 419/Bravo 022 & a30 Lifepod/Spirit:
+                        // max_fwd = 0.50 wu/tick (lifepod dive = 0.72), linear thrust response (dk = 0.085, af = 0.036)
+                        // hits t=5s insertion_2a flyover, Bravo 022 right-and-below formation, t=20s beach arrival, and exact beach LZ!
                         let eff_tx = if pitch < -0.10 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0 {
                             0.65f32 // diving lifepods keep forward glide thrust when pitched nose-down
                         } else {
@@ -1309,35 +1323,36 @@ impl HsVm {
                         };
                         let is_diving_pod = pitch < -0.15;
                         let max_fwd = if is_diving_pod { 0.72f32 } else { 0.50f32 };
-                        let acc_rate = if is_diving_pod { 0.050f32 } else { 0.030f32 };
+                        let acc_rate = if is_diving_pod { 0.050f32 } else { 0.045f32 };
                         let target_spd = if eff_tx >= 0.0 { eff_tx * max_fwd } else { eff_tx * 0.10 };
                         if target_spd > o.rec_speed {
-                            let step = if o.rec_speed >= 0.0 { acc_rate } else { 0.010f32 };
+                            let step = if o.rec_speed >= 0.0 { acc_rate } else { 0.012f32 };
                             o.rec_speed = (o.rec_speed + step).min(target_spd);
                         } else if target_spd < o.rec_speed {
-                            let step = if o.rec_speed > 0.0 { 0.010f32 } else { acc_rate };
+                            let step = if o.rec_speed > 0.0 { 0.012f32 } else { acc_rate };
                             o.rec_speed = (o.rec_speed - step).max(target_spd);
                         }
                         let thr = (o.rec_speed / max_fwd).clamp(0.0, 1.0);
-                        let thr2 = thr * thr;
                         let fx = cy * cp;
                         let fy = sy * cp;
                         let fz = sp;
                         let dot = o.vel[0] * fx + o.vel[1] * fy + o.vel[2] * fz;
-                        let drive = (o.rec_speed - dot) * thr2 * 0.05;
+                        let drive = (o.rec_speed - dot) * thr * 0.085;
                         let vz_ctrl = if (k0.ctrl_flags & 0x0001) != 0 {
-                            -0.0044f32 // crouch = descend smoothly onto beach LZ
+                            -0.0046f32 // crouch = descend smoothly onto beach LZ
                         } else if (k0.ctrl_flags & 0x0002) != 0 {
                             0.0055f32  // jump = ascend smoothly
                         } else {
                             0.0f32
                         };
-                        let z_scale = if pitch < -0.10 { 1.25f32 } else if pitch > 0.0 { 0.0f32 } else { 0.12f32 };
+                        // Gentle descent glide on positive pitch (-0.04) centers Pelicans in insertion_2a/2b,
+                        // while negative pitch (0.45) lets Bravo 022 drop ~2 wu below Echo 419 matching retail CE!
+                        let z_scale = if pitch < -0.15 { 1.25f32 } else if pitch > 0.0 { -0.04f32 } else { 2.20f32 };
                         let ax = fx * drive - sy * ty * 0.012;
                         let ay = fy * drive + cy * ty * 0.012;
                         let az = fz * drive * z_scale + vz_ctrl;
-                        o.vel[0] = (o.vel[0] * 0.9775 + ax).clamp(-max_fwd, max_fwd);
-                        o.vel[1] = (o.vel[1] * 0.9775 + ay).clamp(-max_fwd, max_fwd);
+                        o.vel[0] = (o.vel[0] * 0.964 + ax).clamp(-max_fwd, max_fwd);
+                        o.vel[1] = (o.vel[1] * 0.964 + ay).clamp(-max_fwd, max_fwd);
                         o.vel[2] = (o.vel[2] * 0.945 + az).clamp(-0.55, 0.55);
                         (o.vel[0], o.vel[1], o.vel[2])
                     } else if is_vehicle {

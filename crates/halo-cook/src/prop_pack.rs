@@ -452,7 +452,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     || slow.contains("helmet")
                     || slow.contains("chrome")
                     || slow.contains("metal")
-                    || slow.contains("steel"));
+                    || slow.contains("steel")
+                    || (key.contains("pelican") && slow.contains("hull")));
             let is_cortana = key.contains("characters\\cortana") && !key.contains("cortana_chip");
             let is_cortana_fx = key.contains("cortana effects");
             let blend = if is_cortana {
@@ -644,11 +645,27 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[3] = (px[3] as u16 * 14 / 100) as u8;
                     }
                 } else if key.contains("pelican") && is_opaque_tex && (slow.contains("hull") || slow.contains("bay") || slow.contains("cockpit")) {
-                    // Retail Halo CE UNSC Pelican dark military olive-charcoal hull & interior troop bay (matches level-sielnt-cartagropher.mp4!)
+                    // Retail Halo CE UNSC Pelican cool metallic steel-grey exterior & dark gunmetal troop bay (not dark green-olive!)
+                    let is_ext_hull = slow.contains("hull");
                     for px in rgba.chunks_exact_mut(4) {
-                        px[0] = (px[0] as u16 * 64 / 100) as u8;
-                        px[1] = (px[1] as u16 * 68 / 100) as u8;
-                        px[2] = (px[2] as u16 * 64 / 100) as u8;
+                        let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                        if is_ext_hull {
+                            // Cool UNSC metallic titanium-grey exterior (matches retail Halo CE b30, zero olive/green shift)
+                            let r = (px[0] as u16 * 35 + lum * 65) / 100;
+                            let g = (px[1] as u16 * 35 + lum * 65) / 100;
+                            let b = (px[2] as u16 * 35 + lum * 65) / 100;
+                            px[0] = ((r * 74 / 100) + 4).min(255) as u8;
+                            px[1] = ((g * 76 / 100) + 5).min(255) as u8;
+                            px[2] = ((b * 82 / 100) + 7).min(255) as u8;
+                        } else {
+                            // Shadowed dark charcoal troop-bay interior (matches retail Halo CE cabin bulkheads)
+                            let r = (px[0] as u16 * 35 + lum * 65) / 100;
+                            let g = (px[1] as u16 * 35 + lum * 65) / 100;
+                            let b = (px[2] as u16 * 35 + lum * 65) / 100;
+                            px[0] = ((r * 36 / 100) + 2).min(255) as u8;
+                            px[1] = ((g * 38 / 100) + 2).min(255) as u8;
+                            px[2] = ((b * 42 / 100) + 3).min(255) as u8;
+                        }
                     }
                 } else if is_sky_model && slow.contains("space") {
                     for px in rgba.chunks_exact_mut(4) {
