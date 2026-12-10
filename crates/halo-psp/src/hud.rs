@@ -539,6 +539,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let bkind = world.script_vm.banner_kind;
     if bkind != 0 && world.script_vm.banner_ticks > 0 {
         let m = mission_by_id(world.script_vm.mission_id);
+        if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            let mut sbuf = StackBuf::<48>::new();
+            let _ = write!(&mut sbuf, "SLAYER  RED {}  -  {} BLUE", world.mp_kills, world.mp_deaths);
+            let stxt = sbuf.as_str();
+            let sw = measure_text(stxt, false);
+            let sx = ((480 - sw) / 2).max(120);
+            draw_rect(sx - 6, 6, sx + sw + 6, 18, 0x9030_1808);
+            draw_text_hud_compact(sx, 8, 0xF0FF_E890, stxt);
+        }
         match bkind {
             BANNER_CHAPTER => {
                 draw_text_hud_compact(14, 192, 0xE4FF_EC98, m.title);

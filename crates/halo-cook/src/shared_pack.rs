@@ -6,7 +6,7 @@ use crate::map_shader_preset;
 use crate::texture::cook_texture_clut8;
 use halo_tags::{
     ai::{fnv1a_32, ScenarioEncounters},
-    anim::extract_character_anims,
+    anim::extract_character_anims_styled,
     model::{ExtractedModel, ModelTriangle},
     script::ScenarioScripts,
     HaloMap,
@@ -295,11 +295,12 @@ pub fn cook_shared_pack(
             ModelId::Cyborg => Some(r"characters\cyborg\cyborg"),
             _ => None,
         };
+        let prefer_unarmed = matches!(*id, ModelId::Crewman | ModelId::Captain);
         let mut anim_clips = antr_path
-            .map(|ap| extract_character_anims(map, ap, m.nodes.len()))
+            .map(|ap| extract_character_anims_styled(map, ap, m.nodes.len(), prefer_unarmed))
             .unwrap_or_default();
         if anim_clips.is_empty() && matches!(*id, ModelId::Crewman | ModelId::Marine | ModelId::MarineUnarmored) {
-            anim_clips = extract_character_anims(map, r"characters\marine\marine", m.nodes.len());
+            anim_clips = extract_character_anims_styled(map, r"characters\marine\marine", m.nodes.len(), prefer_unarmed);
         }
         let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
 

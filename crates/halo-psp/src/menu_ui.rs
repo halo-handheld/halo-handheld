@@ -115,13 +115,14 @@ pub unsafe fn draw_menu(
             }
 
             // Authentic lower-left translucent blue menu list (leaves right half open to admire Ringworld!)
-            draw_halo_panel(20, 106, 276, 238);
-            let sy = 116 + (menu.cursor as i16) * 23;
-            draw_selection_bar(26, sy - 2, 270, sy + 19);
+            draw_halo_panel(20, 104, 290, 242);
+            let sy = 112 + (menu.cursor as i16) * 20;
+            draw_selection_bar(26, sy - 2, 284, sy + 17);
 
             let items = [
                 "CAMPAIGN",
                 "MISSION SELECT",
+                "MULTIPLAYER (BOTS)",
                 "CONTROLS & SETTINGS",
                 if menu.has_checkpoint {
                     "LOAD CHECKPOINT"
@@ -131,7 +132,7 @@ pub unsafe fn draw_menu(
                 "EXIT",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 117 + (i as i16) * 23;
+                let y = 113 + (i as i16) * 20;
                 let col = if i == menu.cursor {
                     COL_HALO_SEL_TEXT
                 } else {

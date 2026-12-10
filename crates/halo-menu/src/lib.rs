@@ -182,7 +182,7 @@ impl MenuState {
     pub fn row_count(&self) -> usize {
         match self.screen {
             MenuScreen::None => 0,
-            MenuScreen::MainMenu => 5,
+            MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => 6,
@@ -330,12 +330,25 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         2 => {
+                            let bg_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+                            if (self.installed_missions_mask & (1u16 << bg_id)) != 0 {
+                                self.pending_mission_id = bg_id;
+                                self.difficulty_return_screen = MenuScreen::MainMenu;
+                                self.screen = MenuScreen::DifficultySelect;
+                                self.cursor = self.selected_difficulty as usize;
+                                self.last_sfx = MenuSfx::Forward;
+                            } else {
+                                self.set_status("BLOOD GULCH PACK MISSING");
+                                self.last_sfx = MenuSfx::Error;
+                            }
+                        }
+                        3 => {
                             self.return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::ControlsMenu;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Forward;
                         }
-                        3 => {
+                        4 => {
                             if self.has_checkpoint {
                                 self.screen = MenuScreen::None;
                                 self.last_sfx = MenuSfx::Forward;

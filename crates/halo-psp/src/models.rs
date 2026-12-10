@@ -676,6 +676,7 @@ impl SharedAssets {
                 11 => jackal_m.or(grunt_m).or(elite_m),
                 12 => captain_m.or(crewman_m).or(marine_m),
                 13 => marine_unarm_m.or(marine_m),
+                14 => cyborg_m.or(marine_m).or(elite_m),
                 _ => elite_m.or(grunt_m),
             };
             if let Some(m) = model {
@@ -693,7 +694,10 @@ impl SharedAssets {
                 } else {
                     0
                 };
-                if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
+                if b.model_id == 14 {
+                    // Blood Gulch Multiplayer Spartan Bots: distinct Cobalt Blue (team 1) vs Crimson Red (team 0) armor!
+                    btint = if b.team == 1 { 0x00D8_5814 } else { 0x0018_22D0 };
+                } else if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
                     btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
                 }
                 tris += self.draw_skinned_model(

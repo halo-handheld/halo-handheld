@@ -256,6 +256,15 @@ pub fn extract_character_anims(
     antr_path: &str,
     expected_nodes: usize,
 ) -> Vec<ExtractedAnimClip> {
+    extract_character_anims_styled(map, antr_path, expected_nodes, false)
+}
+
+pub fn extract_character_anims_styled(
+    map: &HaloMap,
+    antr_path: &str,
+    expected_nodes: usize,
+    prefer_unarmed: bool,
+) -> Vec<ExtractedAnimClip> {
     let Some(tag) = map
         .tags
         .iter()
@@ -286,13 +295,23 @@ pub fn extract_character_anims(
         names.push((ai, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
     }
 
-    let queries: [(u8, bool, usize, &[&str]); 4] = [
-        // (clip_kind, looping, max_keyframes, ordered substring patterns)
-        (0, true, 10, &["stand unarmed idle", "alert unarmed idle", "stand pistol idle", "stand rifle idle", "alert pistol idle", "alert rifle idle", "stand idle", "idle"]),
-        (1, true, 12, &["stand unarmed move-front", "alert unarmed move-front", "stand pistol move-front", "alert rifle move-front", "alert pistol move-front", "flee pistol move-front", "move-front"]),
-        (2, false, 8, &["stand pistol pp fire-1", "stand pistol hp fire-1", "stand rifle ar fire-1", "fire-1"]),
-        (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
-    ];
+    let queries: [(u8, bool, usize, &[&str]); 4] = if prefer_unarmed {
+        // Relaxed unarmed NPCs (Cryo Bay Crewmen Sam & Tech Officer, Captain): NEVER aim/point a pistol at the player!
+        [
+            (0, true, 10, &["stand unarmed idle", "alert unarmed idle", "stand talk", "alert pistol idle", "stand idle", "idle"]),
+            (1, true, 12, &["stand unarmed move-front", "alert unarmed move-front", "alert pistol move-front", "alert rifle move-front", "move-front"]),
+            (2, false, 8, &["stand talk", "alert pistol idle", "fire-1"]),
+            (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
+        ]
+    } else {
+        // Combat bipeds (Elites, Grunts, Jackals, Marines, Spartan Bots)
+        [
+            (0, true, 10, &["stand rifle idle", "alert rifle idle", "stand pistol idle", "alert pistol idle", "stand unarmed idle", "idle"]),
+            (1, true, 12, &["stand rifle move-front", "alert rifle move-front", "stand pistol move-front", "alert pistol move-front", "flee pistol move-front", "move-front"]),
+            (2, false, 8, &["stand rifle ar fire-1", "stand pistol pp fire-1", "stand pistol hp fire-1", "fire-1"]),
+            (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
+        ]
+    };
 
     let mut out = Vec::new();
     for (kind, looping, max_kf, pats) in queries {

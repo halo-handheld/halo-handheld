@@ -448,6 +448,10 @@ pub struct World {
     /// Indices of shattered `COL_FLAG_BREAKABLE` glass collision triangles.
     pub broken_glass: [u32; 48],
     pub broken_glass_count: u8,
+    /// Multiplayer Slayer scoreboard & bot respawn timers (Blood Gulch `mission_id == 10`).
+    pub mp_kills: u16,
+    pub mp_deaths: u16,
+    pub mp_bot_respawn: [u16; MAX_BIPEDS],
 }
 
 impl World {
@@ -497,6 +501,9 @@ impl World {
             pending_death_revert: false,
             broken_glass: [u32::MAX; 48],
             broken_glass_count: 0,
+            mp_kills: 0,
+            mp_deaths: 0,
+            mp_bot_respawn: [0; MAX_BIPEDS],
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -1775,6 +1782,152 @@ impl World {
     ///    `z = -0.40` to `z = 0.00`, Sgt. Johnson pacing the hangar) onto the actual BSP floor.
     /// 2. Keeps AI bipeds loaded into a Covenant Spirit Dropship (`vehicle_load_magic`) locked
     ///    to the dropship's live world position until `vehicle_unload`.
+
+    /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
+    /// Uses exact retail Xbox `bloodgulch.map` Red Base (`team 0`) & Blue Base (`team 1`) coordinates.
+    pub fn spawn_bloodgulch_bots(&mut self) -> usize {
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.fp_weapon.unarmed = false;
+
+        // Retail Halo CE Multiplayer starting loadout (AR 60/540 + M6D Pistol 12/108 + 4 Frag Grenades)
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = [95.0, -157.5, 1.75];
+            p.yaw = 2.15;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = 0; // Red Team
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 4;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+        }
+        self.spawn_pos = [95.0, -157.5, 1.75];
+        self.spawn_facing = 2.15;
+
+        // 2 Drivable Warthogs outside Red Base & Blue Base (exact retail Blood Gulch positions!)
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [87.5, -148.0, 0.45], 2.20);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
+
+        let mut count = 0usize;
+        // 3 Red Team Ally Spartan Bots (advancing from Red Base)
+        let red_spawns: [([f32; 3], f32, u8); 3] = [
+            ([91.8, -152.0, 0.55], 2.15, 0),
+            ([84.2, -144.0, 0.40], 2.10, 1),
+            ([98.5, -147.0, 0.45], 2.25, 0),
+        ];
+        for &(pos, yaw, weap) in &red_spawns {
+            if let Ok(bi) = self.spawn_ai_actor(7, 0, weap, pos, yaw, 0, 0) {
+                self.ai[bi].alert_ticks = 900;
+                count += 1;
+            }
+        }
+        // 5 Blue Team Enemy Spartan Bots (mid-canyon skirmishers + Blue Base defenders!)
+        let blue_spawns: [([f32; 3], f32, u8); 5] = [
+            ([76.5, -132.0, 0.65], -0.95, 0),
+            ([69.0, -121.0, 0.55], -0.95, 1),
+            ([60.5, -112.0, 0.55], -0.90, 0),
+            ([50.0, -96.5, 0.45], -1.00, 0),
+            ([43.9, -80.7, 1.75], -1.05, 1),
+        ];
+        for &(pos, yaw, weap) in &blue_spawns {
+            if let Ok(bi) = self.spawn_ai_actor(7, 1, weap, pos, yaw, 0, 0) {
+                self.ai[bi].alert_ticks = 900;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// 30 Hz Slayer Bot Match manager for Blood Gulch (`mission_id == 10`):
+    /// tracks kills/deaths, respawns defeated Red/Blue Spartan bots after 3s (`90` ticks),
+    /// and respawns the player cleanly at Red Base after death cam.
+    pub fn step_bloodgulch_slayer(&mut self) {
+        if self.script_vm.mission_id != pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            return;
+        }
+        const RED_RESPAWNS: [[f32; 3]; 4] = [
+            [98.49, -157.64, 1.75],
+            [94.42, -156.70, 1.75],
+            [91.89, -157.78, 1.75],
+            [86.75, -157.66, 0.35],
+        ];
+        const BLUE_RESPAWNS: [[f32; 3]; 4] = [
+            [43.91, -80.68, 1.75],
+            [41.54, -82.79, 1.75],
+            [39.59, -89.48, 0.35],
+            [44.15, -77.48, 1.75],
+        ];
+
+        // Player respawn at Red Base once death cam finishes
+        let pi = self.player_index;
+        if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks == 1 {
+            self.mp_deaths = self.mp_deaths.saturating_add(1);
+        }
+        if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks >= 90 {
+            let sp = RED_RESPAWNS[(self.tick_count as usize) % RED_RESPAWNS.len()];
+            let p = &mut self.bipeds[pi];
+            p.pos = sp;
+            p.vel = [0.0; 3];
+            p.yaw = 2.15;
+            p.pitch = 0.0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 4;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            self.death_cam_ticks = 0;
+            self.pending_death_revert = false;
+        }
+
+        // Bot kill tracking + 3-second (90-tick) respawn loop
+        for bi in 0..MAX_BIPEDS {
+            if bi == pi {
+                continue;
+            }
+            if !self.bipeds[bi].active && self.mp_bot_respawn[bi] == 0 {
+                continue;
+            }
+            if self.bipeds[bi].active && self.bipeds[bi].health <= 0.0 {
+                if self.mp_bot_respawn[bi] == 0 {
+                    if self.bipeds[bi].team == 1 {
+                        self.mp_kills = self.mp_kills.saturating_add(1);
+                    }
+                    self.mp_bot_respawn[bi] = 90;
+                }
+            }
+            if self.mp_bot_respawn[bi] > 0 {
+                self.mp_bot_respawn[bi] -= 1;
+                if self.mp_bot_respawn[bi] == 0 {
+                    let team = self.bipeds[bi].team;
+                    let idx = ((self.tick_count as usize) + bi) % 4;
+                    let (sp, yaw) = if team == 0 {
+                        (RED_RESPAWNS[idx], 2.15)
+                    } else {
+                        (BLUE_RESPAWNS[idx], -1.00)
+                    };
+                    let b = &mut self.bipeds[bi];
+                    b.active = true;
+                    b.pos = sp;
+                    b.vel = [0.0; 3];
+                    b.yaw = yaw;
+                    b.health = b.max_health.max(75.0);
+                    b.shield = b.max_shield.max(75.0);
+                    b.grenades = 2;
+                    b.wake();
+                    self.ai[bi].enabled = true;
+                    self.ai[bi].home_pos = sp;
+                    self.ai[bi].alert_ticks = 300;
+                }
+            }
+        }
+    }
+
     pub fn snap_hs_bipeds_and_riders(
         &mut self,
         col_world: &collision::CollisionWorld<'_>,
@@ -4344,6 +4497,38 @@ mod tier2_opence_parity_tests {
         wi.bipeds[0].vel[2] = -12.5;
         wi.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
         assert!(wi.death_cam_ticks > 0 && wi.player().health <= 0.0, "Lethal impact landing (-12.5 wu/s) must kill player immediately!");
+    }
+
+    #[test]
+    fn bloodgulch_multiplayer_slayer_bots_and_respawn() {
+        extern crate std;
+        let bg_bsp = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bg_bsp) else { return };
+        let bhdr = pack_format::parse_header(&bsp_bytes).expect("bg bsp hdr");
+        let col = if let Some((chdr, cells, tris)) = pack_format::pack_collision(&bsp_bytes, bhdr) {
+            CollisionWorld::from_pack(chdr, cells, tris)
+        } else {
+            CollisionWorld::EMPTY
+        };
+
+        let mut w = World::new([95.0, -157.5, 1.75], 2.15);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let spawned = w.spawn_bloodgulch_bots();
+        assert_eq!(spawned, 8, "Expected 3 Red + 5 Blue Spartan bots");
+        assert!(!w.fp_weapon.unarmed);
+        assert_eq!(w.player().weapons[0].mag_ammo, 60);
+        assert_eq!(w.vehicles.iter().filter(|v| v.active).count(), 2, "Expected 2 Warthogs");
+
+        let blue_idx = w.bipeds.iter().position(|b| b.active && !b.is_player && b.team == 1 && b.model_id == 14).expect("blue bot");
+        w.bipeds[blue_idx].health = 0.0;
+        for _ in 0..95 {
+            w.tick_controls_world(crate::controls::ControlValues::default(), col);
+            let view = crate::ai::AiViewParams::from_player(&w);
+            w.step_ai(col, &[], &[], view, false);
+            w.step_bloodgulch_slayer();
+        }
+        assert_eq!(w.mp_kills, 1, "Killing Blue Spartan bot must increment Red score!");
+        assert!(w.bipeds[blue_idx].active && w.bipeds[blue_idx].health >= 75.0, "Blue bot must respawn with full health!");
     }
 
 }

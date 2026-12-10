@@ -410,10 +410,11 @@ impl World {
             4 => 11,        // Jackal
             5 => 12,        // Captain Keyes
             6 => 13,        // Unarmored Marine
+            7 => 14,        // Spartan Bot (Cyborg MJOLNIR MP)
             _ => 5,         // Armored Marine
         };
         match actor_kind {
-            2 => {
+            2 | 7 => {
                 b.health = 75.0;
                 b.max_health = 75.0;
                 b.shield = 75.0;

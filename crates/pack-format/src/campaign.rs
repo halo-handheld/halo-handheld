@@ -6,7 +6,8 @@
 
 use crate::ViewConfig;
 
-pub const CAMPAIGN_MISSION_COUNT: usize = 10;
+pub const BLOOD_GULCH_MISSION_ID: u8 = 10;
+pub const CAMPAIGN_MISSION_COUNT: usize = 11;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -191,6 +192,23 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         is_outdoor: false,
         has_vehicles: true,
         default_view: ViewConfig::PILLAR_OF_AUTUMN,
+        next_mission_id: None,
+    },
+    MissionDef {
+        id: 10,
+        code: "bloodgulch",
+        title: "BLOOD GULCH (BOTS)",
+        subtitle: "MULTIPLAYER SLAYER - RED VS BLUE BOTS",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE CANYON & WARTHOGS",
+            "DEFEND RED BASE",
+            "DOMINATE BLOOD GULCH SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: true,
+        default_view: ViewConfig::HALO_OUTDOOR,
         next_mission_id: None,
     },
 ];
