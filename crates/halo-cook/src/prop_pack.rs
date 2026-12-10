@@ -493,10 +493,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let mut rgba = vec![0u8; (w * h * 4) as usize];
                 for y in 0..h {
                     let t = (y as f32) / ((h - 1) as f32);
-                    // Smooth Halo CE Clear Afternoon sky gradient: rich cobalt zenith -> warm pale horizon
-                    let r = (54.0 + t * 92.0) as u8;
-                    let g = (108.0 + t * 82.0) as u8;
-                    let b = (198.0 + t * 38.0) as u8;
+                    // Smooth retail Halo CE Clear Afternoon sky gradient (matched to level-sielnt-cartagropher.mp4)
+                    let r = (54.0 + t * 78.0) as u8;
+                    let g = (88.0 + t * 76.0) as u8;
+                    let b = (168.0 + t * 48.0) as u8;
                     for x in 0..w {
                         let o = ((y * w + x) * 4) as usize;
                         rgba[o] = r;
@@ -557,10 +557,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let mut rgba = vec![0u8; 64 * 64 * 4];
                 for y in 0..64u32 {
                     let t = (y as f32) / 63.0;
-                    // Smooth retail Halo CE Silent Cartographer ocean gradient (deep horizon blue -> rich sapphire sea)
-                    let r = (84.0 * (1.0 - t) + 22.0 * t) as u8;
-                    let g = (128.0 * (1.0 - t) + 70.0 * t) as u8;
-                    let b = (168.0 * (1.0 - t) + 132.0 * t) as u8;
+                    // Smooth retail Halo CE Silent Cartographer ocean gradient (misty slate-steel horizon -> deep steel sea)
+                    let r = (106.0 * (1.0 - t) + 38.0 * t) as u8;
+                    let g = (126.0 * (1.0 - t) + 64.0 * t) as u8;
+                    let b = (146.0 * (1.0 - t) + 92.0 * t) as u8;
                     for x in 0..64u32 {
                         let i = ((y * 64 + x) * 4) as usize;
                         rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
@@ -633,6 +633,22 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                                 px[3] = ((lum.saturating_sub(115) * 2).min(205)) as u8;
                             }
                         }
+                    }
+                } else if key.contains("pelican") && (slow.contains("thruster") || slow.contains("lights")) {
+                    // Retail Halo CE Pelican hover/jet thrusters scale with hover thrust (~0 during cruise);
+                    // attenuate to subtle translucent blue-white glow so no solid white cone blocks Echo 419's rear doorway!
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[0] = (px[0] as u16 * 10 / 100) as u8;
+                        px[1] = (px[1] as u16 * 14 / 100) as u8;
+                        px[2] = (px[2] as u16 * 20 / 100) as u8;
+                        px[3] = (px[3] as u16 * 14 / 100) as u8;
+                    }
+                } else if key.contains("pelican") && is_opaque_tex && (slow.contains("hull") || slow.contains("bay") || slow.contains("cockpit")) {
+                    // Retail Halo CE UNSC Pelican dark military olive-charcoal hull & interior troop bay (matches level-sielnt-cartagropher.mp4!)
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[0] = (px[0] as u16 * 64 / 100) as u8;
+                        px[1] = (px[1] as u16 * 68 / 100) as u8;
+                        px[2] = (px[2] as u16 * 64 / 100) as u8;
                     }
                 } else if is_sky_model && slow.contains("space") {
                     for px in rgba.chunks_exact_mut(4) {

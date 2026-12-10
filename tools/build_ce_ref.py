@@ -15,6 +15,7 @@ DEFAULT_SRC_DIR = Path.home() / "Desktop" / "haloce-gameplay"
 LEVEL_VIDEOS = {
     "a10": "level-pillar-of-autumn.mp4",
     "a30": "level-halo.mp4",
+    "b30": "level-sielnt-cartagropher.mp4",
 }
 
 
@@ -194,10 +195,10 @@ def build_level_ref(level: str, src_dir: Path, cut_secs: int = 120, cut_step: in
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("levels", nargs="*", default=["a30", "a10"])
+    ap.add_argument("levels", nargs="*", default=["a30", "a10", "b30"])
     ap.add_argument("--src-dir", default=str(DEFAULT_SRC_DIR))
     args = ap.parse_args()
     for lv in args.levels:
-        cut_s = 120 if lv == "a30" else 180
-        cut_st = 4 if lv == "a30" else 6
+        cut_s = 120 if lv in ("a30", "b30") else 180
+        cut_st = 4 if lv in ("a30", "b30") else 6
         build_level_ref(lv, Path(args.src_dir), cut_secs=cut_s, cut_step=cut_st, gp_samples=24)

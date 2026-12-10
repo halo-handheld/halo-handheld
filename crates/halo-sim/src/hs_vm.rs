@@ -1326,13 +1326,13 @@ impl HsVm {
                         let dot = o.vel[0] * fx + o.vel[1] * fy + o.vel[2] * fz;
                         let drive = (o.rec_speed - dot) * thr2 * 0.05;
                         let vz_ctrl = if (k0.ctrl_flags & 0x0001) != 0 {
-                            -0.0056f32 // crouch = descend smoothly onto beach LZ
+                            -0.0044f32 // crouch = descend smoothly onto beach LZ
                         } else if (k0.ctrl_flags & 0x0002) != 0 {
                             0.0055f32  // jump = ascend smoothly
                         } else {
                             0.0f32
                         };
-                        let z_scale = if pitch < -0.10 { 1.25f32 } else { 0.35f32 };
+                        let z_scale = if pitch < -0.10 { 1.25f32 } else if pitch > 0.0 { 0.0f32 } else { 0.12f32 };
                         let ax = fx * drive - sy * ty * 0.012;
                         let ay = fy * drive + cy * ty * 0.012;
                         let az = fz * drive * z_scale + vz_ctrl;

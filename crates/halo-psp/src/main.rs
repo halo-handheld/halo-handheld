@@ -1417,7 +1417,11 @@ unsafe fn psp_main_inner() {
                 pl.on_ground = true;
                 if world.hs_vm.cinematic_active {
                     pl.yaw = tyaw;
-                    pl.pitch = -0.06;
+                    pl.pitch = -0.04;
+                    if active_mission_id == 3 {
+                        let cur_w = pl.weapons[pl.active_weapon as usize].kind;
+                        world.fp_weapon.step(cur_w, false);
+                    }
                 } else {
                     let mut dy = pl.yaw - tyaw;
                     while dy > core::f32::consts::PI { dy -= 2.0 * core::f32::consts::PI; }
@@ -2465,8 +2469,10 @@ unsafe fn psp_main_inner() {
             let active_dyn_lights = &dyn_lights[..dyn_light_cnt];
 
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
-            // Hide gameplay Cryo Bay / valley combat entities during HaloScript cutscenes!
-            if !(hs_cam_active || world.hs_vm.cinematic_active) {
+            // Retail Halo CE b30: while seated inside Echo 419 (`player_in_cryotube && !hs_cam_active`),
+            // render armored Marines riding across from Chief in the troop bay + his FP Assault Rifle!
+            let show_pelican_fp = active_mission_id == 3 && world.hs_vm.player_in_cryotube && !hs_cam_active;
+            if show_pelican_fp || !(hs_cam_active || world.hs_vm.cinematic_active) {
                 let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
                     world,
                     &frustum.planes,
@@ -2507,7 +2513,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube {
+            if !show_pelican_fp && (player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;

@@ -337,12 +337,12 @@ pub fn cook_bsp_with_pathfinding(
                         {
                             rgba_mod = bm.rgba.clone();
                             if sp_low.contains("b30") {
-                                // Authentic Halo CE Silent Cartographer deep sapphire-teal ocean water!
+                                // Authentic Halo CE Silent Cartographer misty slate-steel ocean water (matched to retail CE)!
                                 for px in rgba_mod.chunks_exact_mut(4) {
-                                    px[0] = ((px[0] as u16 * 18 / 100) + 14).min(255) as u8;
-                                    px[1] = ((px[1] as u16 * 32 / 100) + 46).min(255) as u8;
-                                    px[2] = ((px[2] as u16 * 46 / 100) + 86).min(255) as u8;
-                                    px[3] = 212;
+                                    px[0] = ((px[0] as u16 * 22 / 100) + 28).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 28 / 100) + 52).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 34 / 100) + 74).min(255) as u8;
+                                    px[3] = 216;
                                 }
                             } else {
                                 // Authentic Halo CE a30 translucent dark twilight slate-teal river

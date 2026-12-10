@@ -2157,8 +2157,22 @@ impl World {
             }
         }
 
-        // 2. Keep AI bipeds riding in scripted dropships locked to the dropship's live world position,
+        // 2. Keep AI bipeds riding in scripted dropships locked to authentic Bungie Pelican/Dropship seat markers,
         //    and snap newly-unloaded AI bipeds cleanly onto the BSP floor if below terrain!
+        // Exact retail `vehicles\pelican\pelican.mode` `p-rider*` troop-bay benches (starboard opposite Chief first!)
+        // Retail Pelican troop bay: +X = cockpit/nose, -X = open rear ramp (`cargo = -1.66`).
+        // Place Marines along the starboard/port benches aft of Chief (+0.51, +0.57) facing inward by the open ramp!
+        // Keep center of open rear ramp clear for unobstructed Bravo 022 view while bracing Marines
+        // solidly on the interior starboard & port troop-bay decks (z = +0.72, y = +-0.72) 1:1 with retail CE!
+        const PELICAN_SEATS: [([f32; 3], f32); 6] = [
+            ([-0.65, -0.74, 0.72],  1.50), // starboard mid Marine braced against left-of-view bulkhead
+            ([-0.15, -0.74, 0.72],  1.40), // starboard front Marine
+            ([-1.05, -0.74, 0.72],  1.65), // starboard rear Marine by ramp edge (exact retail CE spot!)
+            ([-0.45,  0.74, 0.72], -1.50), // port mid Marine beside Chief
+            ([-0.95,  0.74, 0.72], -1.65), // port rear Marine
+            ([ 0.25, -0.72, 0.72],  1.45), // forward starboard bench Marine
+        ];
+        let mut seat_ord = 0usize;
         for bi in 0..MAX_BIPEDS {
             if bi == self.player_index || !self.bipeds[bi].active {
                 continue;
@@ -2166,9 +2180,15 @@ impl World {
             let ridx = self.bipeds[bi].riding_obj_name_idx;
             if ridx >= 0 {
                 if let Some((dp, dyaw)) = self.hs_vm.resolve_obj_world_pose(ridx as u16, placements) {
+                    let (so, yaw_off) = PELICAN_SEATS[seat_ord % PELICAN_SEATS.len()];
+                    seat_ord += 1;
+                    let (sy, cy) = sim_sin_cos(dyaw);
+                    let wx = dp[0] + cy * so[0] - sy * so[1];
+                    let wy = dp[1] + sy * so[0] + cy * so[1];
+                    let wz = dp[2] + so[2];
                     let b = &mut self.bipeds[bi];
-                    b.pos = [dp[0], dp[1], dp[2] + 0.35];
-                    b.yaw = dyaw;
+                    b.pos = [wx, wy, wz];
+                    b.yaw = dyaw + yaw_off;
                     b.vel = [0.0; 3];
                 }
             } else if !col_world.tris.is_empty() && !self.bipeds[bi].on_ground {

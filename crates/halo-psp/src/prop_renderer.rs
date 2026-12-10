@@ -225,8 +225,8 @@ pub unsafe fn find_named_prop_marker_world(world: &World, name_idx: i16, marker_
         } else if is_aircraft {
             // Exact retail Bungie `vehicles\pelican\pelican.mode` world-space `camera p-riderlf`:
             // `frame hull (0, 0, +1.405)` + local `(+0.510, +0.575, -0.344)` = `(+0.510, +0.575, +1.060)`!
-            // Seated on port troop-bay bench looking diagonally inward & aft across the bay out the open rear ramp!
-            look_yaw = live_yaw - 2.25f32;
+            // Seated on port troop-bay bench looking aft out the open rear ramp (1:1 retail CE: ~20% right bulkhead, ~80% open doorway framing Bravo 022 & Marines!)
+            look_yaw = live_yaw + 2.98f32;
             [0.510f32, 0.575f32, 1.060f32]
         } else {
             [0.0f32, 0.0f32, 0.62f32]
