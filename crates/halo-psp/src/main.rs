@@ -1991,8 +1991,8 @@ unsafe fn psp_main_inner() {
                         let ny = cam_pos[1].clamp(cl.aabb_min[1], cl.aabb_max[1]) - cam_pos[1];
                         let nz = cam_pos[2].clamp(cl.aabb_min[2], cl.aabb_max[2]) - cam_pos[2];
                         let dist_sq = nx * nx + ny * ny + nz * nz;
-                        // Union PVS across all overlapping camera clusters + never PVS-cull touching doorway (< 2.5 wu)!
-                        if !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
+                        // Indoor portal PVS only (open outdoor canyons use frustum culling alone so jumping/turning never pops cliffs or bases!)
+                        if !is_outdoor && !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
                             let mut any_vis = false;
                             for k in 0..cam_cl_cnt {
                                 if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
@@ -2019,7 +2019,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if view_cfg.distant_terrain != 0 || mission_by_id(active_mission_id).is_outdoor { 13_500 } else { 11_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 14_000 } else if is_outdoor { 15_500 } else { 11_500 };
                     let mut vis_clusters = [0usize; 256];
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2394,6 +2394,9 @@ unsafe fn psp_main_inner() {
                 let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
                     world,
                     &frustum.planes,
+                    cam_pos,
+                    fwd,
+                    near_plane,
                     right,
                     cam_up,
                     sky_abgr,
@@ -2408,7 +2411,7 @@ unsafe fn psp_main_inner() {
             {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let fp_reserve = if player_in_veh.is_some() || player.scoped || in_cin { 0u32 } else { 3_620u32 };
-                let frame_ceiling = if in_cin { 26_000u32 } else { 21_200u32 };
+                let frame_ceiling = if in_cin { 26_000u32 } else if is_outdoor { 22_800u32 } else { 21_500u32 };
                 let cap = if in_cin { 16_000u32 } else { 12_000u32 };
                 let prop_budget = frame_ceiling.saturating_sub(triangles_drawn + fp_reserve).min(cap);
                 let p_tris = prop_renderer::draw_world_props(
@@ -2535,36 +2538,31 @@ unsafe fn psp_main_inner() {
                 WeaponKind::PlasmaPistol => "PP",
             };
             if !menu.is_open() {
-                draw_debug_banner_bg(0, 0, 480, 21, 0xB808_1018);
-                let mut l1 = halo_prof::StackBuf::<64>::new();
+                draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);
+                let mut l1 = halo_prof::StackBuf::<48>::new();
                 let _ = write!(
                     l1,
-                    "FPS:{:.1} CPU:{:.1} GE:{:.1} TRI:{} TX:{} NR:{:.2} M:{}K",
+                    "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
                     fps_est,
                     cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
-                    last_ge_ms,
                     triangles_drawn,
-                    texture_changes,
-                    near_plane,
-                    arena_hw_kb
+                    near_plane
                 );
-                font::draw_text_msx(4, 2, 0xFF60_FFFF, l1.as_str());
+                font::draw_text_msx(106, 1, 0xFF60_FFFF, l1.as_str());
 
-                let mut l2 = halo_prof::StackBuf::<64>::new();
+                let mut l2 = halo_prof::StackBuf::<48>::new();
                 let _ = write!(
                     l2,
-                    "P:({:.1},{:.1},{:.1}) VZ:{:.1} G:{} {}:{} C:{:.0}% B:{}",
+                    "({:.0},{:.0},{:.1}) G:{} {}:{} B:{}",
                     player.pos[0],
                     player.pos[1],
                     player.pos[2],
-                    player.vel[2],
                     player.on_ground as u8,
                     w_short,
                     sim_w.mag_ammo,
-                    (player.plasma_charge.max(player.plasma_heat) * 100.0).min(100.0),
                     active_bipeds_cnt
                 );
-                font::draw_text_msx(4, 11, 0xFFA8_FFAA, l2.as_str());
+                font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
             let mut csv_line = halo_prof::StackBuf::<256>::new();

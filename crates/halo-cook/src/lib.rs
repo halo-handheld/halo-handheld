@@ -687,6 +687,43 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
+    // Compute ONE shared level-wide quantization frame across ALL clusters & far_tiles so adjacent
+    // chunk/tile border vertices round to bit-identical 16-bit coordinates (zero white pinhole cracks!).
+    let mut g_min = [f32::INFINITY; 3];
+    let mut g_max = [f32::NEG_INFINITY; 3];
+    for tris in &cluster_tris {
+        for t in tris {
+            for p in &t.p {
+                for k in 0..3 {
+                    if p[k] < g_min[k] { g_min[k] = p[k]; }
+                    if p[k] > g_max[k] { g_max[k] = p[k]; }
+                }
+            }
+        }
+    }
+    if let Some((ref built_tiles, _)) = far_built {
+        for bt in built_tiles {
+            for k in 0..3 {
+                if bt.aabb_min[k] < g_min[k] { g_min[k] = bt.aabb_min[k]; }
+                if bt.aabb_max[k] > g_max[k] { g_max[k] = bt.aabb_max[k]; }
+            }
+        }
+    }
+    if !g_min[0].is_finite() {
+        g_min = [0.0; 3];
+        g_max = [0.0; 3];
+    }
+    let level_center = [
+        (g_min[0] + g_max[0]) * 0.5,
+        (g_min[1] + g_max[1]) * 0.5,
+        (g_min[2] + g_max[2]) * 0.5,
+    ];
+    let level_scale = [
+        ((g_max[0] - g_min[0]) * 0.5).max(1e-3),
+        ((g_max[1] - g_min[1]) * 0.5).max(1e-3),
+        ((g_max[2] - g_min[2]) * 0.5).max(1e-3),
+    ];
+
     // Emit clusters grouped by (preset, texture_index) -> sorted Opaque -> AlphaTest -> Additive -> AlphaBlend!
     for (ci, tris) in cluster_tris.iter().enumerate() {
         align16(&mut buf);
@@ -704,16 +741,8 @@ pub fn cook_bsp_with_pathfinding(
             aabb_min = [0.0; 3];
             aabb_max = [0.0; 3];
         }
-        let center = [
-            (aabb_min[0] + aabb_max[0]) * 0.5,
-            (aabb_min[1] + aabb_max[1]) * 0.5,
-            (aabb_min[2] + aabb_max[2]) * 0.5,
-        ];
-        let scale = [
-            ((aabb_max[0] - aabb_min[0]) * 0.5).max(1e-3),
-            ((aabb_max[1] - aabb_min[1]) * 0.5).max(1e-3),
-            ((aabb_max[2] - aabb_min[2]) * 0.5).max(1e-3),
-        ];
+        let center = level_center;
+        let scale = level_scale;
 
         // Group triangles by (preset, texture_index) so texture changes are minimized & draw order is exact
         let mut grouped: BTreeMap<(u8, u16), Vec<&Triangle>> = BTreeMap::new();
@@ -794,16 +823,8 @@ pub fn cook_bsp_with_pathfinding(
 
             let far_data_start = buf.len();
             for (ti, bt) in built_tiles.iter().enumerate() {
-                let center = [
-                    (bt.aabb_min[0] + bt.aabb_max[0]) * 0.5,
-                    (bt.aabb_min[1] + bt.aabb_max[1]) * 0.5,
-                    (bt.aabb_min[2] + bt.aabb_max[2]) * 0.5,
-                ];
-                let scale = [
-                    ((bt.aabb_max[0] - bt.aabb_min[0]) * 0.5).max(1e-3),
-                    ((bt.aabb_max[1] - bt.aabb_min[1]) * 0.5).max(1e-3),
-                    ((bt.aabb_max[2] - bt.aabb_min[2]) * 0.5).max(1e-3),
-                ];
+                let center = level_center;
+                let scale = level_scale;
 
                 // Near batches grouped by (preset, texture_index)
                 let mut grouped: BTreeMap<(u8, u16), Vec<&Triangle>> = BTreeMap::new();

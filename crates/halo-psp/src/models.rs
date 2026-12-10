@@ -448,6 +448,50 @@ impl SharedAssets {
         tris
     }
 
+    /// Draw one `PackModel` with CPU near-plane clipping (for close vehicles touching near_plane).
+    pub unsafe fn draw_model_clipped(
+        &self,
+        model: &PackModel,
+        world_pos: [f32; 3],
+        yaw: f32,
+        pitch: f32,
+        cam_pos: [f32; 3],
+        cam_fwd: [f32; 3],
+        clip_z: f32,
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(hdr) = parse_shared_header(bytes) else { return 0 };
+        let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
+        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        let mut tris = 0u32;
+        for part in parts {
+            if part.preset >= SurfacePreset::Additive as u8 {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+            }
+            self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
+            if let Some(verts) = model_part_vertices(bytes, part) {
+                tris += crate::near_clip::draw_clipped_model_tris(
+                    verts,
+                    world_pos,
+                    yaw,
+                    pitch,
+                    model.center,
+                    model.scale,
+                    cam_pos,
+                    cam_fwd,
+                    clip_z,
+                );
+            }
+        }
+        sys::sceGuDisable(GuState::Blend);
+        tris
+    }
+
     /// Draw a hardware 8-bone skinned character model evaluated from its real cooked Halo CE `antr` clip!
     pub unsafe fn draw_skinned_model(
         &self,
@@ -634,6 +678,9 @@ impl SharedAssets {
         &self,
         world: &World,
         frustum_planes: &[[f32; 4]; 6],
+        cam_pos: [f32; 3],
+        cam_fwd: [f32; 3],
+        near_plane: f32,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         fog_abgr: u32,
@@ -691,13 +738,19 @@ impl SharedAssets {
                 _ => spirit_m,
             };
             if let Some(m) = vmodel {
-                sys::sceGumMatrixMode(MatrixMode::Model);
-                sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: v.pos[0], y: v.pos[1], z: v.pos[2] };
-                sys::sceGumTranslate(&pos);
-                sys::sceGumRotateZ(v.yaw);
-                sys::sceGumRotateY(-v.pitch);
-                tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 0.08) {
+                    tris += self.draw_model_clipped(
+                        m, v.pos, v.yaw, v.pitch, cam_pos, cam_fwd, near_plane + 0.015, &mut bound_tex, tex_changes,
+                    );
+                } else {
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadIdentity();
+                    let pos = ScePspFVector3 { x: v.pos[0], y: v.pos[1], z: v.pos[2] };
+                    sys::sceGumTranslate(&pos);
+                    sys::sceGumRotateZ(v.yaw);
+                    sys::sceGumRotateY(-v.pitch);
+                    tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                }
 
                 // Scaled round blob shadow underneath vehicle (Phase 6 model rule)
                 sys::sceGuDisable(GuState::Texture2D);

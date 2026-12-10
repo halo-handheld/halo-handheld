@@ -743,8 +743,8 @@ pub unsafe fn draw_world_props(
 
     let bsp_bit = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
     let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 115.0f32 } else { 85.0f32 };
-    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 58.0f32 } else { 52.0f32 };
+    let max_dist_large = if in_cin { 260.0f32 } else if is_outdoor { 165.0f32 } else { 85.0f32 };
+    let max_dist_small = if in_cin { 180.0f32 } else if is_outdoor { 115.0f32 } else { 52.0f32 };
 
     let mut list = [DrawInst {
         model_idx: 0,
