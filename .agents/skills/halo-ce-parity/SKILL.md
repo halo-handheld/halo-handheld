@@ -81,7 +81,7 @@ Every item MUST be verified both via **host `cargo test` parity traces** AND **4
 | 17 | `a10` | Invert-look prompt & PC/PSP key mapping clarity | Exposed `[D-Right]`/`[Circle]` (`Q`/`Tab`/`D` on PPSSPP) cancel/invert toggle & `[D-Up]`/`[Cross]` (`Space`/`S`) accept during prompts |
 | 18 | `a10`/`a30` | Standard Halo CE fall damage & death animation | Ported `ChupathingyCE` `biped_falling_damage` (`<-14.5 wu/s` / `z < -45` instant death, `7.2..11.8 wu/s` scaled impact) + 22-tick 3rd-person collapsing `ModelId::Cyborg` death body & orbiting death camera |
 
-*See `.agents/skills/game-porting/SKILL.md` for the full cross-layer porting lessons table.*
+*See `MISSION_PORTING_PLAN.md` for the default end-to-end mission porting playbook (Phases 0–6 + Verification Gates) and `.agents/skills/game-porting/SKILL.md` for the full cross-layer porting lessons table.*
 
 ## 4. Build, Cook & Thermal Verification Protocol
 

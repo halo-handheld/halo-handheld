@@ -30,6 +30,7 @@
   16. [x] Non-overlapping, non-truncated HUD (`PackHudMessage.text = [u8; 128]`, accurate PSP button prompts, separated `Checkpoint... Done` row)
   17. [x] Invert-look prompt accept/cancel buttons (`[D-Up]`/`[Cross]` & `[D-Right]`/`[Circle]`) + PC PPSSPP keymap documentation
   18. [x] Standard Halo CE fall damage (`ChupathingyCE` `biped_falling_damage`) + 3rd-person collapsing `ModelId::Cyborg` death animation & death camera
+- **Default Mission Porting Plan:** Follow `MISSION_PORTING_PLAN.md` (Phases 0–6: Recon -> Cooking -> HaloScript/Cutscenes -> Gameplay/Physics -> AI/Vehicles -> HUD/Controls -> 4 Verification Gates) for every mission ported to full Halo CE parity.
 - **Porting Institutional Knowledge:** See `.agents/skills/game-porting/SKILL.md` for all cross-layer parity requirements, difficulties encountered, and proven solutions from this port.
 
 ---
