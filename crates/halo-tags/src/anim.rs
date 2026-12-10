@@ -1272,3 +1272,194 @@ pub fn extract_biped_sit_pose(
     let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2)?;
     Some((clip.limb_quats[0], clip.limb_dpos[0]))
 }
+
+
+/// Extract exact rest-pose `frame jawbone` pivot and full-open (`mouth_aperture = 1.0`)
+/// model-space delta quaternion `[i8; 4]` + translation `[i16; 3]` (mm) from the biped's
+/// retail `.antr` `_unit_seat_animation_mouth_aperture` (`stand talk`) overlay clip!
+pub fn extract_biped_jaw_talk_pose(
+    map: &HaloMap,
+    mode_path: &str,
+    mode_nodes: &[crate::model::ModelNode],
+) -> Option<([f32; 3], [i8; 4], [i16; 3])> {
+    if mode_nodes.is_empty() {
+        return None;
+    }
+    let jaw_ni = mode_nodes.iter().position(|n| {
+        let nl = n.name.to_ascii_lowercase();
+        nl.contains("jawbone") || nl.contains("jaw")
+    })?;
+
+    // Compute exact model-space rest-pose position & orientation of `jaw_ni`
+    let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
+    let q_mul = |a: [f32; 4], b: [f32; 4]| [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ];
+    let q_rot = |q: [f32; 4], v: [f32; 3]| {
+        let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+        let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+        let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+        [
+            v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+            v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+            v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+        ]
+    };
+    let mut n_pos = vec![[0.0f32; 3]; mode_nodes.len()];
+    let mut n_rot = vec![[0.0f32, 0.0, 0.0, 1.0]; mode_nodes.len()];
+    for (ni, nd) in mode_nodes.iter().enumerate() {
+        let lq = q_conj(nd.rot);
+        if nd.parent >= 0 && (nd.parent as usize) < ni {
+            let pi = nd.parent as usize;
+            let rp = q_rot(n_rot[pi], nd.pos);
+            n_pos[ni] = [n_pos[pi][0] + rp[0], n_pos[pi][1] + rp[1], n_pos[pi][2] + rp[2]];
+            n_rot[ni] = q_mul(n_rot[pi], lq);
+        } else {
+            n_pos[ni] = nd.pos;
+            n_rot[ni] = lq;
+        }
+    }
+    let jaw_pivot = n_pos[jaw_ni];
+    let r_jaw = n_rot[jaw_ni];
+
+    // Find the biped's retail `.antr` tag (data-driven `bipd` -> `antr`, then path fallback)
+    let mode_tid = map
+        .tags
+        .iter()
+        .find(|t| t.class == *b"edom" && t.path.eq_ignore_ascii_case(mode_path))
+        .map(|t| t.id);
+    let mut antr_path: Option<String> = None;
+    if let Some(mtid) = mode_tid {
+        for t in &map.tags {
+            if t.class != *b"dpib" || t.data_va < map.magic_delta { continue; }
+            let off = (t.data_va - map.magic_delta) as usize;
+            if r_u32(&map.data, off + 0x34) == Some(mtid) {
+                if let Some(atid) = r_u32(&map.data, off + 0x44) {
+                    if let Some(atag) = map.tags.iter().find(|x| x.id == atid && x.class == *b"rtna") {
+                        antr_path = Some(atag.path.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if antr_path.is_none() {
+        if let Some(atag) = map.tags.iter().find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(mode_path)) {
+            antr_path = Some(atag.path.clone());
+        }
+    }
+
+    // Default anatomically accurate Halo CE jaw-open fallback (~20 deg downward hinge) if no `stand talk` clip
+    let mut dq_model: [f32; 4] = [0.0, 0.1736, 0.0, 0.9848];
+    let mut dpos_model: [f32; 3] = [0.0, 0.0, -0.004];
+
+    if let Some(ap) = antr_path {
+        if let Some(atag) = map.tags.iter().find(|t| t.class == *b"rtna" && t.path.eq_ignore_ascii_case(&ap)) {
+            if atag.data_va >= map.magic_delta {
+                let aoff = (atag.data_va - map.magic_delta) as usize;
+                let anim_cnt = r_u32(&map.data, aoff + 0x74).unwrap_or(0) as usize;
+                let anim_va = r_u32(&map.data, aoff + 0x78).unwrap_or(0);
+                if anim_cnt > 0 && anim_va >= map.magic_delta {
+                    let abase = (anim_va - map.magic_delta) as usize;
+                    // Prefer `_unit_seat_animation_mouth_aperture` (index 10 in unit_seat.animations), else `"stand talk"`
+                    let mut talk_ai: Option<usize> = None;
+                    let ucnt = r_u32(&map.data, aoff + 0x0C).unwrap_or(0) as usize;
+                    let uva = r_u32(&map.data, aoff + 0x10).unwrap_or(0);
+                    if ucnt > 0 && uva >= map.magic_delta {
+                        let ubase = (uva - map.magic_delta) as usize;
+                        for ui in 0..ucnt {
+                            let uo = ubase + ui * 100;
+                            let sacnt = r_u32(&map.data, uo + 64).unwrap_or(0) as usize;
+                            let sava = r_u32(&map.data, uo + 68).unwrap_or(0);
+                            if sacnt > 10 && sava >= map.magic_delta {
+                                let sab = (sava - map.magic_delta) as usize;
+                                let idx = i16::from_le_bytes([map.data[sab + 20], map.data[sab + 21]]);
+                                if idx >= 0 && (idx as usize) < anim_cnt {
+                                    talk_ai = Some(idx as usize);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if talk_ai.is_none() {
+                        for ai in 0..anim_cnt {
+                            let ao = abase + ai * 180;
+                            if ao + 180 > map.data.len() { break; }
+                            let raw = &map.data[ao..ao + 32];
+                            let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
+                            let nm = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                            if nm.contains("talk") || nm.contains("mouth") {
+                                talk_ai = Some(ai);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ai) = talk_ai {
+                        let ao = abase + ai * 180;
+                        let flags = r_u16(&map.data, ao + 0x3A).unwrap_or(0);
+                        let tfl = [
+                            r_u32(&map.data, ao + 0x5C).unwrap_or(0),
+                            r_u32(&map.data, ao + 0x60).unwrap_or(0),
+                        ];
+                        let rfl = [
+                            r_u32(&map.data, ao + 0x6C).unwrap_or(0),
+                            r_u32(&map.data, ao + 0x70).unwrap_or(0),
+                        ];
+                        let jaw_has_t = bit_set(tfl, jaw_ni);
+                        let jaw_has_r = bit_set(rfl, jaw_ni);
+                        let clip = if (flags & 1) != 0 {
+                            decode_compressed_antr_clip(map, ao, mode_nodes.len(), 2, None)
+                        } else {
+                            decode_antr_clip(map, ao, 0, false, mode_nodes.len(), 2, None)
+                        };
+                        if let Some(cl) = clip {
+                            if let Some(bp) = cl.poses.get(jaw_ni) {
+                                // ChupathingyCE `model_animations.c:1233`: ONLY apply rotation/translation
+                                // when the overlay animation's node bitmask (`rfl`/`tfl`) enables it!
+                                // Never leak `default_data` rest-pose bone offset as an overlay translation!
+                                if jaw_has_r {
+                                    let q_ov = [
+                                        -(bp.rot[0] as f32) / 32767.0,
+                                        -(bp.rot[1] as f32) / 32767.0,
+                                        -(bp.rot[2] as f32) / 32767.0,
+                                        (bp.rot[3] as f32) / 32767.0,
+                                    ];
+                                    let len = (q_ov[0]*q_ov[0] + q_ov[1]*q_ov[1] + q_ov[2]*q_ov[2] + q_ov[3]*q_ov[3]).sqrt();
+                                    if len > 0.1 {
+                                        let qn = [q_ov[0]/len, q_ov[1]/len, q_ov[2]/len, q_ov[3]/len];
+                                        let qm = q_mul(q_mul(r_jaw, qn), q_conj(r_jaw));
+                                        let mlen = (qm[0]*qm[0] + qm[1]*qm[1] + qm[2]*qm[2] + qm[3]*qm[3]).sqrt().max(1e-6);
+                                        let sgn = if qm[3] < 0.0 { -1.0 } else { 1.0 };
+                                        dq_model = [qm[0]/mlen*sgn, qm[1]/mlen*sgn, qm[2]/mlen*sgn, qm[3]/mlen*sgn];
+                                    }
+                                }
+                                if jaw_has_t {
+                                    let tmag = (bp.pos[0]*bp.pos[0] + bp.pos[1]*bp.pos[1] + bp.pos[2]*bp.pos[2]).sqrt();
+                                    dpos_model = if tmag < 0.04 { q_rot(r_jaw, bp.pos) } else { [0.0; 3] };
+                                } else {
+                                    dpos_model = [0.0; 3];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let q_i8 = [
+        (dq_model[0] * 127.0).round().clamp(-127.0, 127.0) as i8,
+        (dq_model[1] * 127.0).round().clamp(-127.0, 127.0) as i8,
+        (dq_model[2] * 127.0).round().clamp(-127.0, 127.0) as i8,
+        (dq_model[3] * 127.0).round().clamp(-127.0, 127.0) as i8,
+    ];
+    let dp_i16 = [
+        (dpos_model[0] * 1000.0).round().clamp(-32767.0, 32767.0) as i16,
+        (dpos_model[1] * 1000.0).round().clamp(-32767.0, 32767.0) as i16,
+        (dpos_model[2] * 1000.0).round().clamp(-32767.0, 32767.0) as i16,
+    ];
+    Some((jaw_pivot, q_i8, dp_i16))
+}

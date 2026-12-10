@@ -6,6 +6,22 @@
 
 ---
 
+## 0. Strict 1:1 Halo CE Parity Mandate (NON-NEGOTIABLE)
+> **See `.agents/skills/halo-ce-parity/SKILL.md` and `AGENTS.md` (always-on rules).**
+- **Perfect 1:1 Parity Standard:** Every cutscene, animation, lip-sync movement, character model/permutation, vehicle/seat attachment, AI encounter, HaloScript opcode, and camera shot MUST match retail Xbox **Halo: Combat Evolved** (build `01.10.12.2276`), verified directly against the decompiled Blam! C source (`ChupathingyCE` at `<HOME>/Desktop/test-work/sierra-tools/cache/engine-chupa-d98982b8e92c1bf2c96cf9953b9b890b2a421616/source/`) and retail `.map` tags.
+- **Zero Shortcuts:** Never use fake spawns (`spawn_a30_vehicles`), fallback character models (`marine_armored` for `crewman`/`jackal`), silently stubbed HS opcodes (`camera_set_first_person`, `cinematic_set_near_clip_distance`), or approximated status codes (`ai_conversation_status`).
+- **Completed P0 Real-Hardware Parity Audit (8/8 Host + PPSSPP Visually Verified):**
+  1. [x] `a10` Captain Keyes mouth lip-sync (`snd!` `mouth_data` + `frame jawbone` + `stand talk` `rfl`/`tfl` bitmask) & bridge movement/floor-snapping
+  2. [x] `a10` Cortana bridge hologram visibility (`cinematic_set_near_clip_distance 0.01`, luminous translucent violet-cyan `PROP_BLEND_ALPHA_BLEND` hologram, `x10`/`x20` lip-sync)
+  3. [x] `a10` Sgt. Johnson cutscene movement (23-event Blam! `recorded_animations`, `alert` walk velocity, yaw-wrap, floor-snapping)
+  4. [x] `a30` Enemies spawning & fighting (`ai_conversation_status` finished=`6`, `BEGIN_RANDOM` Fisher-Yates full execution, 8-seat dropship capacity + floor-safe unloading)
+  5. [x] `a30` Covenant Spirit Dropship (`lz_cship` et al.) flight/descent (`crouch` bit 0 = descend, BSP hover cushion `+1.8 wu`, `unit_open` bay doors, zero fake LZ vehicles)
+  6. [x] `a30` Opening lifepod crash cutscene (`camera_set_first_person chief` cockpit tracking, `camera_set_relative`, `near_plane = 0.01`, `intro_pod_fly`/`intro_pod_fly_2`)
+  7. [x] `a10` Tutorial Cryo Bay characters (`characters\crewman\crewman` for Sam & Tech Officer, plus `jackal`/`captain`/`marine` in `shared.hpak`)
+  8. [x] `a10` Cryo Tube status & player positioning (`unit_enter_vehicle` seat camera/lock, translucent frosted `cryotube_1` glass, full-clearance `1.15 wu` animated door on `unit_open`/`unit_close`)
+
+---
+
 ## 1. Active Scope & Constraints
 - **Campaign Focus (for now):** First two campaign missions only:
   1. **The Pillar of Autumn (`a10.map`)** — 7 gameplay BSP sections (`a10a`..`a10g`)

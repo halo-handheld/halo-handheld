@@ -424,6 +424,12 @@ pub struct ExtractedAiConv {
 }
 
 #[derive(Clone, Debug)]
+pub struct ExtractedMouthClip {
+    pub sound_path: String,
+    pub mouth_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ExtractedScriptPack {
     pub nodes: Vec<ExtractedHsNode>,
     pub string_data: Vec<u8>,
@@ -439,6 +445,7 @@ pub struct ExtractedScriptPack {
     pub obj_name_types: Vec<u8>,
     pub cmd_lists: Vec<ExtractedCmdList>,
     pub ai_convs: Vec<ExtractedAiConv>,
+    pub mouth_clips: Vec<ExtractedMouthClip>,
 }
 
 fn r_i16(buf: &[u8], off: usize) -> Option<i16> {
@@ -524,10 +531,11 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
             if o + 96 > map.data.len() { break; }
             trigger_volumes.push(ExtractedTriggerVolume {
                 name: read_cstr32(&map.data, o + 4),
-                forward: [r_f32(&map.data, o + 40).unwrap_or(1.0), r_f32(&map.data, o + 44).unwrap_or(0.0), r_f32(&map.data, o + 48).unwrap_or(0.0)],
-                up: [r_f32(&map.data, o + 52).unwrap_or(0.0), r_f32(&map.data, o + 56).unwrap_or(0.0), r_f32(&map.data, o + 60).unwrap_or(1.0)],
-                pos: [r_f32(&map.data, o + 64).unwrap_or(0.0), r_f32(&map.data, o + 68).unwrap_or(0.0), r_f32(&map.data, o + 72).unwrap_or(0.0)],
-                extents: [r_f32(&map.data, o + 76).unwrap_or(1.0), r_f32(&map.data, o + 80).unwrap_or(1.0), r_f32(&map.data, o + 84).unwrap_or(1.0)],
+                // Exact ChupathingyCE `scenario_definitions.h:159` (`unused[0xC]` at +36..+48):
+                forward: [r_f32(&map.data, o + 48).unwrap_or(1.0), r_f32(&map.data, o + 52).unwrap_or(0.0), r_f32(&map.data, o + 56).unwrap_or(0.0)],
+                up: [r_f32(&map.data, o + 60).unwrap_or(0.0), r_f32(&map.data, o + 64).unwrap_or(0.0), r_f32(&map.data, o + 68).unwrap_or(1.0)],
+                pos: [r_f32(&map.data, o + 72).unwrap_or(0.0), r_f32(&map.data, o + 76).unwrap_or(0.0), r_f32(&map.data, o + 80).unwrap_or(0.0)],
+                extents: [r_f32(&map.data, o + 84).unwrap_or(1.0), r_f32(&map.data, o + 88).unwrap_or(1.0), r_f32(&map.data, o + 92).unwrap_or(1.0)],
             });
         }
     }
@@ -830,7 +838,8 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
                     while pos < buf.len() {
                         let op = buf[pos];
                         pos += 1;
-                        let kind = op & 0xFC;
+                        // Exact ChupathingyCE `recorded_animation_playback.c` 23-event decoder!
+                        let ev = op >> 2;
                         let dt_m = op & 0x03;
                         let dt: u32 = match dt_m {
                             0 => 0,
@@ -850,26 +859,30 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
                         };
                         t = t.saturating_add(dt);
                         let mut force_key = false;
-                        match kind {
-                            0x04 => {
-                                // End of stream
+                        match ev {
+                            1 => {
+                                // _playback_end
                                 break;
                             }
-                            0x08 | 0x0C => {
+                            2 | 3 => {
+                                // _playback_animation_state_set, _playback_aiming_speed_set (1 byte)
                                 if pos + 1 > buf.len() { break; }
                                 pos += 1;
                             }
-                            0x10 => {
+                            4 => {
+                                // _playback_control_flags_set (2 bytes)
                                 if pos + 2 > buf.len() { break; }
                                 ctrl_flags = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
                                 pos += 2;
                                 force_key = true;
                             }
-                            0x14 => {
+                            5 => {
+                                // _playback_weapon_index_set (2 bytes)
                                 if pos + 2 > buf.len() { break; }
                                 pos += 2;
                             }
-                            0x18 => {
+                            6 => {
+                                // _playback_throttle_set (real_vector2d: forward, left)
                                 if pos + 8 > buf.len() { break; }
                                 let fx = f32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
                                 let fy = f32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
@@ -878,27 +891,41 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
                                 ty_q = (fy.clamp(-1.0, 1.0) * 127.0).round() as i8;
                                 force_key = true;
                             }
-                            0x38 => {
+                            7..=14 => {
+                                // _playback_vector_char_difference_set (bit0=facing, bit1=aiming, bit2=looking)
                                 if pos + 2 > buf.len() { break; }
                                 let dy = buf[pos] as i8 as i32;
                                 let dp = buf[pos + 1] as i8 as i32;
                                 pos += 2;
-                                yaw_q += dy;
-                                pitch_q += dp;
-                                max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                                if ((ev - 7) & 1) != 0 {
+                                    yaw_q += dy;
+                                    while yaw_q > 1000 { yaw_q -= 2000; }
+                                    while yaw_q < -1000 { yaw_q += 2000; }
+                                    pitch_q += dp;
+                                    max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                                }
                             }
-                            0x58 => {
+                            15..=22 => {
+                                // _playback_vector_short_difference_set (bit0=facing, bit1=aiming, bit2=looking)
                                 if pos + 4 > buf.len() { break; }
                                 let dy = i16::from_le_bytes([buf[pos], buf[pos + 1]]) as i32;
                                 let dp = i16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as i32;
                                 pos += 4;
-                                yaw_q += dy;
-                                pitch_q += dp;
-                                max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                                if ((ev - 15) & 1) != 0 {
+                                    yaw_q += dy;
+                                    while yaw_q > 1000 { yaw_q -= 2000; }
+                                    while yaw_q < -1000 { yaw_q += 2000; }
+                                    pitch_q += dp;
+                                    max_abs_pitch = max_abs_pitch.max(pitch_q.abs());
+                                    // Do not force a key on pure +-1000..+-2000 1-tick wrap toggles unless dt > 2
+                                    if dy.abs() < 1500 || dt > 2 {
+                                        force_key = true;
+                                    }
+                                }
                             }
                             _ => break,
                         }
-                        if force_key || t >= last_key_t + 6 {
+                        if force_key || t >= last_key_t + 4 {
                             let cur_t = t.min(u16::MAX as u32) as u16;
                             if let Some(last) = keys.last_mut() {
                                 if last.tick == cur_t {
@@ -1060,6 +1087,38 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         }
     }
 
+    // 14. Retail Xbox `snd!` per-tick `mouth_data` (ChupathingyCE `sound_definitions.c:90`) for 1:1 lip-sync!
+    let mut mouth_clips: Vec<ExtractedMouthClip> = Vec::new();
+    for tag in &map.tags {
+        if tag.class != *b"!dns" || tag.data_va < map.magic_delta {
+            continue;
+        }
+        let so2 = (tag.data_va - map.magic_delta) as usize;
+        let pr_cnt = r_u32(&map.data, so2 + 0x98).unwrap_or(0) as usize;
+        let pr_va = r_u32(&map.data, so2 + 0x9C).unwrap_or(0);
+        if pr_cnt == 0 || pr_va < map.magic_delta {
+            continue;
+        }
+        let pr_base = (pr_va - map.magic_delta) as usize;
+        let pm_cnt = r_u32(&map.data, pr_base + 60).unwrap_or(0) as usize;
+        let pm_va = r_u32(&map.data, pr_base + 64).unwrap_or(0);
+        if pm_cnt == 0 || pm_va < map.magic_delta {
+            continue;
+        }
+        let pm_base = (pm_va - map.magic_delta) as usize;
+        let m_sz = r_u32(&map.data, pm_base + 84).unwrap_or(0) as usize;
+        let m_va = r_u32(&map.data, pm_base + 84 + 12).unwrap_or(0);
+        if m_sz > 0 && m_sz <= 4096 && m_va >= map.magic_delta {
+            let mo = (m_va - map.magic_delta) as usize;
+            if mo + m_sz <= map.data.len() {
+                mouth_clips.push(ExtractedMouthClip {
+                    sound_path: tag.path.clone(),
+                    mouth_bytes: map.data[mo..mo + m_sz].to_vec(),
+                });
+            }
+        }
+    }
+
     Ok(ExtractedScriptPack {
         nodes,
         string_data,
@@ -1075,5 +1134,6 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
         obj_name_types,
         cmd_lists,
         ai_convs,
+        mouth_clips,
     })
 }

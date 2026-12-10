@@ -404,9 +404,13 @@ impl World {
         let b = &mut self.bipeds[idx];
         b.team = team;
         b.model_id = match actor_kind {
+            1 => 10,        // Crewman (UNSC Cryo Tech / Sam / Bridge Crew)
             2 => 3,         // Elite
-            3 | 4 => 4,     // Grunt / Jackal
-            _ => 5,         // Marine / Crewman
+            3 => 4,         // Grunt
+            4 => 11,        // Jackal
+            5 => 12,        // Captain Keyes
+            6 => 13,        // Unarmored Marine
+            _ => 5,         // Armored Marine
         };
         match actor_kind {
             2 => {

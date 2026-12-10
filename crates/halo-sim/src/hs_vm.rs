@@ -11,9 +11,9 @@
 
 use pack_format::script_pack::*;
 
-pub const MAX_HS_THREADS: usize = 128;
+pub const MAX_HS_THREADS: usize = 192;
 pub const MAX_HS_GLOBALS: usize = 128;
-pub const MAX_HS_FRAMES: usize = 12;
+pub const MAX_HS_FRAMES: usize = 24;
 pub const SLEEP_FOREVER: i32 = -1;
 const MAX_STEPS_PER_THREAD: usize = 192;
 const MAX_EVAL_DEPTH: usize = 20;
@@ -214,6 +214,17 @@ pub struct HsObjOverride {
     pub cut_anim_idx: u16,
     pub cut_anim_tick: u16,
     pub cut_anim_total: u16,
+    /// `0=stand, 1=alert, 2=crouch` (set by `unit_set_seat`)
+    pub seat_state: u8,
+    /// 1:1 Halo CE `unit->unit.mouth_aperture` (`0.0..=1.0`, driven by `snd!` `mouth_data`!)
+    pub mouth_aperture: f32,
+    pub speak_sound_hash: u32,
+    pub speak_tick: u16,
+    /// Scripted vehicle door open position (`0.0..=1.0`, e.g. `cryotube_1`, `c_dropship`)
+    pub open_pos: f32,
+    pub open_target: f32,
+    /// Smooth momentum velocity (wu/tick) for recorded aircraft flight (`c_dropship`, `intro_pod`)
+    pub vel: [f32; 3],
 }
 
 impl HsObjOverride {
@@ -242,6 +253,13 @@ impl HsObjOverride {
         cut_anim_idx: u16::MAX,
         cut_anim_tick: 0,
         cut_anim_total: 0,
+        seat_state: 0,
+        mouth_aperture: 0.0,
+        speak_sound_hash: 0,
+        speak_tick: 0,
+        open_pos: 0.0,
+        open_target: 0.0,
+        vel: [0.0; 3],
     };
 }
 
@@ -261,6 +279,8 @@ pub enum HsAiCmdKind {
     SetVitality { hp_frac: f32, sh_frac: f32 },
     AssignCommandList(i16),
     AdvanceCommandList,
+    LoadIntoDropship { obj_name_idx: u16 },
+    UnloadFromDropship { obj_name_idx: u16, pos: [f32; 3] },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -464,6 +484,13 @@ pub struct HsVm {
     pub cam_rel_obj: i16,
     pub cam_rel_local_pos: [f32; 3],
     pub cam_rel_local_orient: [f32; 3],
+    /// Scripted first-person camera object (`(camera_set_first_person <unit>)`, `-1` if none).
+    pub cam_fp_obj: i16,
+    /// Scripted near clip distance (`(cinematic_set_near_clip_distance <d>)`, `0.0` = default).
+    pub near_clip_override: f32,
+    /// Completed AI conversation indices (`ai_conversation_status` returns `6` = finished, matching ChupathingyCE!).
+    pub finished_convs: [i16; 32],
+    pub finished_conv_cnt: u8,
 
     pub fade_rgb: [u8; 3],
     pub fade_alpha: f32,
@@ -561,6 +588,10 @@ impl HsVm {
         cam_rel_obj: -1,
         cam_rel_local_pos: [0.0; 3],
         cam_rel_local_orient: [0.0; 3],
+        cam_fp_obj: -1,
+        near_clip_override: 0.0,
+        finished_convs: [-1; 32],
+        finished_conv_cnt: 0,
         fade_rgb: [0, 0, 0],
         fade_alpha: 0.0,
         fade_start_alpha: 0.0,
@@ -730,6 +761,12 @@ impl HsVm {
             self.script_created_names[i >> 6] &= !(1u64 << (i & 63));
             self.script_destroyed_names[i >> 6] |= 1u64 << (i & 63);
         }
+        for o in &mut self.obj_overrides {
+            if o.name_idx == name_idx {
+                *o = HsObjOverride::EMPTY;
+                break;
+            }
+        }
     }
 
     #[inline]
@@ -836,6 +873,27 @@ impl HsVm {
         slot
     }
 
+    pub fn mark_conv_finished(&mut self, conv_idx: i16) {
+        if conv_idx < 0 { return; }
+        let c = self.finished_conv_cnt as usize;
+        for i in 0..c.min(32) {
+            if self.finished_convs[i] == conv_idx { return; }
+        }
+        let slot = (self.finished_conv_cnt as usize) % 32;
+        self.finished_convs[slot] = conv_idx;
+        if self.finished_conv_cnt < 32 {
+            self.finished_conv_cnt += 1;
+        }
+    }
+
+    pub fn is_conv_finished(&self, conv_idx: i16) -> bool {
+        if conv_idx < 0 { return true; }
+        for i in 0..(self.finished_conv_cnt as usize).min(32) {
+            if self.finished_convs[i] == conv_idx { return true; }
+        }
+        false
+    }
+
     pub fn start_obj_recording(&mut self, name_idx: u16, rec_idx: u16, total_ticks: u16, delete_on_end: bool) {
         self.mark_object_created(name_idx);
         if let Some(i) = self.find_or_alloc_override(name_idx) {
@@ -851,6 +909,7 @@ impl HsVm {
             o.cut_anim_tick = 0;
             o.cut_anim_total = 0;
             o.is_moving = false;
+            o.vel = [0.0; 3];
         }
     }
 
@@ -865,7 +924,7 @@ impl HsVm {
         }
     }
 
-    fn resolve_obj_world_pose(&self, name_idx: u16, placements: &[pack_format::prop_pack::PackPropPlacement]) -> Option<([f32; 3], f32)> {
+    pub fn resolve_obj_world_pose(&self, name_idx: u16, placements: &[pack_format::prop_pack::PackPropPlacement]) -> Option<([f32; 3], f32)> {
         if let Some(ov) = self.get_obj_override(name_idx) {
             if ov.has_pos {
                 return Some((ov.pos, ov.yaw));
@@ -977,8 +1036,39 @@ impl HsVm {
         let scripts = script_entries(bytes, hdr);
 
         // 1. Advance camera interpolation, screen fade, title timer, and pacing timers
-        if self.cam_rel_obj >= 0 {
+        if self.cam_fp_obj >= 0 {
+            // Exact ChupathingyCE `_camera_script_mode_first_person` (`camera_scripting.c:488`):
+            // locks scripted camera to `<unit>`'s eye (e.g. `chief` inside crashing `intro_pod_2` in `a30`)!
+            let uidx = self.cam_fp_obj as u16;
+            if let Some((mut op, mut oyaw)) = self.resolve_obj_world_pose(uidx, view.prop_placements) {
+                let mut opitch = 0.0f32;
+                if let Some(ov) = self.get_obj_override(uidx) {
+                    if ov.attached_to != u16::MAX {
+                        if let Some((pp, pyaw)) = self.resolve_obj_world_pose(ov.attached_to, view.prop_placements) {
+                            let ppitch = self.get_obj_override(ov.attached_to).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
+                            let (sy, cy) = crate::sim_sin_cos(pyaw);
+                            let ao = ov.attach_offset;
+                            op = [
+                                pp[0] + cy * ao[0] - sy * ao[1],
+                                pp[1] + sy * ao[0] + cy * ao[1],
+                                pp[2] + ao[2],
+                            ];
+                            // If `chief` has its own recorded look (`chief_intro_cam`), use it; otherwise follow pod!
+                            oyaw = if ov.has_yaw { ov.yaw } else { pyaw };
+                            opitch = if ov.has_pitch { ov.pitch } else { ppitch * 0.55 };
+                        }
+                    } else {
+                        if ov.has_pitch { opitch = ov.pitch; }
+                    }
+                }
+                self.cam_pos = [op[0], op[1], op[2] + 0.56];
+                self.cam_orient = [oyaw, opitch, 0.0];
+                self.cam_fov = 70.0;
+                self.cam_interp_ticks = 0;
+            }
+        } else if self.cam_rel_obj >= 0 {
             if let Some((op, oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
+                let opitch = self.get_obj_override(self.cam_rel_obj as u16).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
                 let (sy, cy) = crate::sim_sin_cos(oyaw);
                 let lp = self.cam_rel_local_pos;
                 self.cam_target_pos = [
@@ -988,7 +1078,7 @@ impl HsVm {
                 ];
                 self.cam_target_orient = [
                     self.cam_rel_local_orient[0] + oyaw,
-                    self.cam_rel_local_orient[1],
+                    self.cam_rel_local_orient[1] + opitch * 0.4,
                     self.cam_rel_local_orient[2],
                 ];
                 if self.cam_interp_ticks == 0 {
@@ -1047,13 +1137,19 @@ impl HsVm {
                             }
                             self.active_conv_ticks = dur;
                         } else {
+                            let done_ci = self.active_conv_idx;
                             self.active_conv_idx = -1;
+                            self.mark_conv_finished(done_ci);
                         }
                     } else {
+                        let done_ci = self.active_conv_idx;
                         self.active_conv_idx = -1;
+                        self.mark_conv_finished(done_ci);
                     }
                 } else {
+                    let done_ci = self.active_conv_idx;
                     self.active_conv_idx = -1;
+                    self.mark_conv_finished(done_ci);
                 }
             }
         }
@@ -1088,6 +1184,8 @@ impl HsVm {
         let rec_anims = script_rec_anims(bytes, hdr);
         let rec_keys = script_rec_keys(bytes, hdr);
         let obj_types = script_obj_types(bytes, hdr);
+        let mouth_clips = script_mouth_clips(bytes, hdr);
+        let mouth_bytes = script_mouth_bytes(bytes, hdr);
         let mut finished_deletes = [u16::MAX; 8];
         let mut fin_del_cnt = 0usize;
         for o in &mut self.obj_overrides {
@@ -1095,6 +1193,45 @@ impl HsVm {
                 continue;
             }
             o.anim_tick = o.anim_tick.wrapping_add(1);
+            // Smooth scripted vehicle door opening (`cryotube_1`, `c_dropship` bay doors)
+            if (o.open_pos - o.open_target).abs() > 0.001 {
+                let step = 1.0f32 / 45.0; // ~1.5s retail open/close transition
+                if o.open_pos < o.open_target {
+                    o.open_pos = (o.open_pos + step).min(o.open_target);
+                } else {
+                    o.open_pos = (o.open_pos - step).max(o.open_target);
+                }
+            }
+            // 1:1 ChupathingyCE lip-sync (`units.c:2683` & `6052`, `sound_definitions.c:189`)!
+            if o.speak_sound_hash != 0 {
+                let mut found_mouth = false;
+                for mc in mouth_clips {
+                    if mc.sound_hash == o.speak_sound_hash {
+                        let ti = o.speak_tick as usize;
+                        if ti < mc.byte_len as usize {
+                            let bo = (mc.byte_off as usize) + ti;
+                            if bo < mouth_bytes.len() {
+                                let target = (mouth_bytes[bo] as f32) * (1.0 / 255.0);
+                                let delta = (target - o.mouth_aperture).clamp(-0.3, 0.3);
+                                o.mouth_aperture = (o.mouth_aperture + delta).clamp(0.0, 1.0);
+                                o.speak_tick = o.speak_tick.saturating_add(1);
+                                found_mouth = true;
+                            }
+                        } else {
+                            o.speak_sound_hash = 0;
+                        }
+                        break;
+                    }
+                }
+                if !found_mouth {
+                    // Decay toward 0.0 cleanly (ChupathingyCE `units.c:6052`: `interpolate_scalar(&mouth, 0, 0.1f)`)
+                    o.mouth_aperture *= 0.9;
+                    if o.mouth_aperture < 0.01 { o.mouth_aperture = 0.0; }
+                }
+            } else if o.mouth_aperture > 0.0 {
+                o.mouth_aperture *= 0.9;
+                if o.mouth_aperture < 0.01 { o.mouth_aperture = 0.0; }
+            }
             if o.anim_mode == HS_ANIM_CUSTOM && o.cut_anim_idx != u16::MAX {
                 if o.cut_anim_tick < o.cut_anim_total {
                     o.cut_anim_tick = o.cut_anim_tick.saturating_add(1);
@@ -1133,29 +1270,49 @@ impl HsVm {
                     o.has_yaw = true;
                     let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
                     let is_vehicle = ot == 1;
-                    let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.09);
-                    if is_aircraft {
-                        o.pitch = -pitch;
+                    // Vehicles with flight pitch or crouch/jump hover flags are aircraft (Pelican, Dropship, Lifepod)!
+                    let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
+                    if is_aircraft || (o.attached_to != u16::MAX) {
+                        o.pitch = if is_aircraft { -pitch } else { pitch };
                         o.has_pitch = true;
                     }
-                    let speed_per_tick = if is_aircraft {
-                        0.32f32 // ~9.6 wu/s Pelican/Longsword flight
-                    } else if is_vehicle {
-                        0.15f32 // ~4.5 wu/s Warthog/Scorpion drive
-                    } else if (k0.ctrl_flags & 0x0202) != 0 {
-                        0.020f32 // ~0.60 wu/s retail Halo CE biped walk (calibrated against Bungie Bridge flags!)
-                    } else {
-                        0.042f32 // ~1.26 wu/s retail Halo CE biped run/jog
-                    };
                     let (sy, cy) = crate::sim_sin_cos(yaw);
                     let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
-                    let dx = (cy * cp * tx + sy * ty) * speed_per_tick;
-                    let dy = (sy * cp * tx - cy * ty) * speed_per_tick;
-                    let dz = if is_aircraft {
-                        let lift = if (k0.ctrl_flags & 0x0001) != 0 { 0.08 } else if (k0.ctrl_flags & 0x0002) != 0 { -0.08 } else { 0.0 };
-                        sp * tx * speed_per_tick + lift
+                    let (dx, dy, dz) = if is_aircraft {
+                        // Retail Halo CE aircraft (`vehicles.c`): momentum + drag so pulsed throttle flies smoothly,
+                        // AND bit 0 (`0x0001` = _vehicle_control_crouch_bit) = DESCEND (-z),
+                        // bit 1 (`0x0002` = _vehicle_control_jump_bit) = ASCEND (+z)!
+                        let max_spd = 0.65f32; // ~19.5 wu/s dropship/lifepod cruise
+                        let accel = 0.048f32;
+                        let drag = 0.955f32;
+                        let lift = if (k0.ctrl_flags & 0x0001) != 0 {
+                            -0.055f32 // crouch = descend!
+                        } else if (k0.ctrl_flags & 0x0002) != 0 {
+                            0.055f32  // jump = ascend!
+                        } else {
+                            0.0f32
+                        };
+                        let ax = (cy * cp * tx - sy * ty) * accel;
+                        let ay = (sy * cp * tx + cy * ty) * accel;
+                        let az = sp * tx * accel + lift * 0.35;
+                        o.vel[0] = (o.vel[0] * drag + ax).clamp(-max_spd, max_spd);
+                        o.vel[1] = (o.vel[1] * drag + ay).clamp(-max_spd, max_spd);
+                        o.vel[2] = (o.vel[2] * 0.90 + az).clamp(-0.35, 0.35);
+                        (o.vel[0], o.vel[1], o.vel[2])
+                    } else if is_vehicle {
+                        let spd = 0.14f32;
+                        ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
                     } else {
-                        0.0
+                        // Retail Halo CE biped movement speed calibrated against `keyes_walk_1/2` & `johnson_enter/pep_5a`!
+                        // When in `alert` seat (`unit_set_seat ... alert`, seat_state == 1) or crouch/walk flag (`0x0202`),
+                        // Halo CE plays `alert unarmed move-front` (~0.44 wu/s = 0.0147 wu/tick), NOT combat run!
+                        let spd = if o.seat_state == 1 || (k0.ctrl_flags & 0x0202) != 0 {
+                            0.0155f32 // ~0.465 wu/s authentic Bungie alert/cutscene walk!
+                        } else {
+                            0.032f32  // ~0.96 wu/s standard biped jog
+                        };
+                        // Halo CE local basis: forward=(cy, sy), left=(-sy, cy)!
+                        ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
                     };
                     if o.has_pos {
                         o.pos[0] += dx;
@@ -1172,6 +1329,7 @@ impl HsVm {
                     o.anim_mode = HS_ANIM_IDLE;
                     o.rec_anim_idx = u16::MAX;
                     o.is_moving = false;
+                    o.vel = [0.0; 3];
                     if o.rec_delete_on_end && fin_del_cnt < finished_deletes.len() {
                         finished_deletes[fin_del_cnt] = o.name_idx;
                         fin_del_cnt += 1;
@@ -1329,22 +1487,22 @@ impl HsVm {
                 }
             }
             hs_op::BEGIN_RANDOM => {
-                // Pick one child uniformly at random
-                let mut count = 0u32;
+                // Exact ChupathingyCE `hs_runtime.c`: execute ALL child expressions in randomized order!
+                let mut children = [HS_NODE_NONE; 16];
+                let mut count = 0usize;
                 let mut cur = first_arg;
-                while cur != HS_NODE_NONE && count < 32 {
+                while cur != HS_NODE_NONE && count < children.len() {
+                    children[count] = cur;
                     count += 1;
                     cur = nodes.get(cur as usize).map_or(HS_NODE_NONE, |c| c.next_node);
                 }
-                if count > 0 {
-                    let pick = self.next_rand() % count;
-                    let mut cur = first_arg;
-                    for _ in 0..pick {
-                        cur = nodes.get(cur as usize).map_or(HS_NODE_NONE, |c| c.next_node);
-                    }
-                    if cur != HS_NODE_NONE {
-                        self.threads[ti].push(cur, FRAME_EXPR);
-                    }
+                for i in (1..count).rev() {
+                    let j = (self.next_rand() as usize) % (i + 1);
+                    children.swap(i, j);
+                }
+                // Push in reverse so children[0] executes first, then children[1], ..., children[count-1]
+                for i in (0..count).rev() {
+                    self.threads[ti].push(children[i], FRAME_EXPR);
                 }
             }
             hs_op::IF => {
@@ -1933,10 +2091,10 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::OBJECT_CREATE_CONTAINING | hs_op::OBJECT_CREATE_ANEW_CONTAINING | hs_op::OBJECT_DESTROY_CONTAINING => {
-                if let Some(n) = nodes.get(a0 as usize) {
-                    let needle = hs_str(bytes, hdr, n.str_off).as_bytes();
+                let destroy = n.opcode == hs_op::OBJECT_DESTROY_CONTAINING;
+                if let Some(an) = nodes.get(a0 as usize) {
+                    let needle = hs_str(bytes, hdr, an.str_off).as_bytes();
                     if !needle.is_empty() {
-                        let destroy = n.opcode == hs_op::OBJECT_DESTROY_CONTAINING;
                         for (ni, on) in view.object_names.iter().enumerate() {
                             if ni >= 512 { break; }
                             let hay_len = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
@@ -1977,10 +2135,15 @@ impl HsVm {
             }
             hs_op::PLAYER0_JOYSTICK_SET_IS_NORMAL => HsVal::bool(true),
             hs_op::UNIT_OPEN | hs_op::UNIT_CLOSE => {
-                if let Some(n) = nodes.get(a0 as usize) {
-                    let nidx = (n.data & 0xFFFF) as i16;
+                let tgt = if n.opcode == hs_op::UNIT_OPEN { 1.0f32 } else { 0.0f32 };
+                if let Some(an) = nodes.get(a0 as usize) {
+                    let nidx = (an.data & 0xFFFF) as i16;
+                    if nidx >= 0 && (nidx as usize) < 512 {
+                        if let Some(i) = self.find_or_alloc_override(nidx as u16) {
+                            self.obj_overrides[i].open_target = tgt;
+                        }
+                    }
                     if acts.device_pos_count < acts.device_pos_cmds.len() {
-                        let tgt = if n.opcode == hs_op::UNIT_OPEN { 1.0 } else { 0.0 };
                         acts.device_pos_cmds[acts.device_pos_count] = (nidx, tgt, false);
                         acts.device_pos_count += 1;
                     }
@@ -2116,6 +2279,54 @@ impl HsVm {
                                 };
                                 self.attach_obj(uidx, vidx, pack_format::prop_pack::fnv1a_lower(seat.as_bytes()), off, true);
                             }
+                        } else {
+                            // `(vehicle_load_magic lz_cship passenger (ai_actors lz_search/cship_toon))`
+                            let target = self.eval_pure(a2, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                            if vidx < 512 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                                if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
+                                    let (enc, sq) = unpack_ai_list(target);
+                                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                                        enc_idx: enc, squad_idx: sq, biped_idx: -1,
+                                        kind: HsAiCmdKind::LoadIntoDropship { obj_name_idx: vidx },
+                                    };
+                                    acts.ai_cmd_count += 1;
+                                } else if (target & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
+                                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                                        enc_idx: -1, squad_idx: -1, biped_idx: (target & 0xFFFF) as i16,
+                                        kind: HsAiCmdKind::LoadIntoDropship { obj_name_idx: vidx },
+                                    };
+                                    acts.ai_cmd_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::VEHICLE_UNLOAD => {
+                if let Some(vn) = nodes.get(a0 as usize) {
+                    let vidx = (vn.data & 0xFFFF) as u16;
+                    if vidx < 512 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                        let drop_pos = self
+                            .resolve_obj_world_pose(vidx, view.prop_placements)
+                            .map(|(p, _)| p)
+                            .unwrap_or(view.player_pos);
+                        acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                            enc_idx: -1, squad_idx: -1, biped_idx: -1,
+                            kind: HsAiCmdKind::UnloadFromDropship { obj_name_idx: vidx, pos: drop_pos },
+                        };
+                        acts.ai_cmd_count += 1;
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::VEHICLE_HOVER => {
+                if let Some(vn) = nodes.get(a0 as usize) {
+                    let vidx = (vn.data & 0xFFFF) as u16;
+                    let hov = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
+                    if vidx < 512 && hov {
+                        if let Some(i) = self.find_or_alloc_override(vidx) {
+                            self.obj_overrides[i].vel = [0.0; 3];
                         }
                     }
                 }
@@ -2132,8 +2343,11 @@ impl HsVm {
                     if (un.flags & HS_FLAG_PRIMITIVE) != 0 && (vn.flags & HS_FLAG_PRIMITIVE) != 0 {
                         let uidx = (un.data & 0xFFFF) as u16;
                         let vidx = (vn.data & 0xFFFF) as u16;
+                        let seat = nodes.get(a2 as usize).map(|sn| hs_str(bytes, hdr, sn.str_off)).unwrap_or("");
                         if uidx < 512 && vidx < 512 {
-                            self.attach_obj(uidx, vidx, 0, [0.0, 0.0, 0.08], true);
+                            let mh = if !seat.is_empty() { pack_format::prop_pack::fnv1a_lower(seat.as_bytes()) } else { 0 };
+                            let seated_flag = !seat.eq_ignore_ascii_case("stand");
+                            self.attach_obj(uidx, vidx, mh, [0.0, 0.0, 0.12], seated_flag);
                         }
                     }
                 }
@@ -2165,7 +2379,28 @@ impl HsVm {
                 }
                 HsVal::VOID
             }
-            hs_op::UNIT_SET_SEAT | hs_op::UNIT_SET_EMOTION | hs_op::UNIT_DOESNT_DROP_ITEMS
+            hs_op::UNIT_SET_SEAT => {
+                if let (Some(un), Some(sn)) = (nodes.get(a0 as usize), nodes.get(a1 as usize)) {
+                    if (un.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let uidx = (un.data & 0xFFFF) as u16;
+                        if uidx < 512 {
+                            let s = hs_str(bytes, hdr, sn.str_off);
+                            let st = if s.eq_ignore_ascii_case("alert") {
+                                1u8
+                            } else if s.eq_ignore_ascii_case("crouch") {
+                                2u8
+                            } else {
+                                0u8
+                            };
+                            if let Some(i) = self.find_or_alloc_override(uidx) {
+                                self.obj_overrides[i].seat_state = st;
+                            }
+                        }
+                    }
+                }
+                HsVal::VOID
+            }
+            hs_op::UNIT_SET_EMOTION | hs_op::UNIT_DOESNT_DROP_ITEMS
             | hs_op::OBJECT_BEAUTIFY | hs_op::OBJECT_PVS_ACTIVATE | hs_op::OBJECT_PVS_SET_CAMERA => HsVal::VOID,
             hs_op::PLAYER_ENABLE_INPUT => {
                 self.input_enabled = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
@@ -2475,13 +2710,23 @@ impl HsVm {
                 HsVal::bool(true)
             }
             hs_op::AI_CONVERSATION_STATUS => {
-                // 4 = finished in Halo CE, 2 = active/speaking
-                HsVal::int(if self.active_conv_ticks == 0 && self.active_conv_idx < 0 { 4 } else { 2 })
+                // Exact ChupathingyCE `ai_communication.c:2576-2635`:
+                // 0=none/unstarted, 3=speaking, 5=unable_to_begin, 6=finished_successfully!
+                let cidx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32() as i16;
+                if self.active_conv_idx == cidx && self.active_conv_ticks > 0 {
+                    HsVal::int(3)
+                } else if self.is_conv_finished(cidx) || (self.active_conv_ticks == 0 && self.active_conv_idx < 0) {
+                    HsVal::int(6)
+                } else {
+                    HsVal::int(3)
+                }
             }
             hs_op::AI_CONVERSATION_STOP => {
+                let done_ci = self.active_conv_idx;
                 self.active_conv_idx = -1;
                 self.active_conv_line = 0;
                 self.active_conv_ticks = 0;
+                self.mark_conv_finished(done_ci);
                 HsVal::VOID
             }
             hs_op::AI_COMMAND_LIST_STATUS => {
@@ -2525,6 +2770,9 @@ impl HsVm {
                 self.cinematic_active = false;
                 self.letterbox = false;
                 self.camera_control = false;
+                self.cam_fp_obj = -1;
+                self.cam_rel_obj = -1;
+                self.near_clip_override = 0.0;
                 self.input_enabled = true;
                 self.show_hud = true;
                 self.hud_show_health = true;
@@ -2577,6 +2825,15 @@ impl HsVm {
                     self.cam_target_fov = self.cam_fov;
                 }
                 self.camera_control = on;
+                if !on {
+                    self.cam_fp_obj = -1;
+                    self.cam_rel_obj = -1;
+                }
+                HsVal::VOID
+            }
+            hs_op::CINEMATIC_SET_NEAR_CLIP_DISTANCE => {
+                let d = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_f32();
+                self.near_clip_override = if d > 0.001 { d.clamp(0.008, 2.0) } else { 0.0 };
                 HsVal::VOID
             }
             hs_op::CAMERA_SET | hs_op::CAMERA_SET_RELATIVE => {
@@ -2595,6 +2852,7 @@ impl HsVm {
                 let cps = script_cam_points(bytes, hdr);
                 if cp_idx >= 0 && (cp_idx as usize) < cps.len() {
                     let cp = &cps[cp_idx as usize];
+                    self.cam_fp_obj = -1;
                     self.cam_rel_obj = rel_obj;
                     self.cam_rel_local_pos = cp.pos;
                     self.cam_rel_local_orient = cp.orient;
@@ -2641,6 +2899,21 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::CAMERA_SET_FIRST_PERSON => {
+                // Exact ChupathingyCE `camera_scripting.c:488` (`_camera_script_mode_first_person`):
+                // Keeps `camera_control = true` and tracks the target unit's eye (e.g. `chief` inside crashing `intro_pod_2` in `a30`)!
+                if let Some(un) = nodes.get(a0 as usize) {
+                    if (un.flags & HS_FLAG_PRIMITIVE) != 0 {
+                        let uidx = (un.data & 0xFFFF) as i16;
+                        if uidx >= 0 && uidx < 512 {
+                            self.cam_fp_obj = uidx;
+                            self.cam_rel_obj = -1;
+                            self.cam_interp_ticks = 0;
+                            self.camera_control = true;
+                            return HsVal::VOID;
+                        }
+                    }
+                }
+                self.cam_fp_obj = -1;
                 self.camera_control = false;
                 HsVal::VOID
             }
@@ -2907,6 +3180,21 @@ impl HsVm {
                             acts.play_dialog_count += 1;
                         }
                         self.last_sound_hash = h;
+                        // Bind retail `mouth_data` lip-sync to the speaking unit (`a1`, e.g. `keyes_x10`, `cortana_x10`, `johnson`)!
+                        if let Some(on) = nodes.get(a1 as usize) {
+                            if (on.flags & HS_FLAG_PRIMITIVE) != 0 {
+                                let sp_obj = hs_str(bytes, hdr, on.str_off);
+                                if !sp_obj.eq_ignore_ascii_case("none") {
+                                    let nidx = (on.data & 0xFFFF) as u16;
+                                    if nidx < 512 {
+                                        if let Some(oi) = self.find_or_alloc_override(nidx) {
+                                            self.obj_overrides[oi].speak_sound_hash = h;
+                                            self.obj_overrides[oi].speak_tick = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for e in view.script_audio {
                             if e.name_hash == h {
                                 dur = e.duration_ticks.max(15);

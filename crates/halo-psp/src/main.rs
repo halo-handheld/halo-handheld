@@ -522,23 +522,13 @@ fn read_checkpoint_bin(scratch: &mut [u8]) -> Option<usize> {
 
 fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai_stress_mode: bool) -> usize {
     let mut loaded_encounters = 0usize;
-    let m = mission_by_id(mission_id);
+    let _m = mission_by_id(mission_id);
     if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
         if let Some((encs, squads, spawns, fps)) = shared_encounters(sh_bytes, sh_hdr) {
             loaded_encounters = encs.len();
             if ai_stress_mode {
                 let _ = world.spawn_a10_large_fight();
-            } else if !m.is_outdoor {
-                // Spawn only peaceful Cryo Bay crew (`cryo_tech`) on mission start; HaloScript `ai_place` spawns Covenant later!
-                for enc in encs {
-                    if enc.name_str() == "cryo_tech" {
-                        let _ = world.spawn_encounter(enc, squads, spawns, fps);
-                    }
-                }
-                // When retail HaloScript (`scripts.hpak`) is loaded, let `ai_place` spawn Cryo Techs peacefully
-                // and Covenant encounters when triggered (don't drop Elites inside Cryo Bay at frame 0!).
-                let _ = &world.hs_vm;
-            } else {
+            } else if !world.hs_vm.loaded {
                 for enc in encs {
                     if enc.bsp_index == 0 && enc.total_actors > 0 && enc.total_actors <= 12 {
                         let _ = world.spawn_encounter(enc, squads, spawns, fps);
@@ -546,10 +536,6 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
                             break;
                         }
                     }
-                }
-                if m.has_vehicles {
-                    world.spawn_a30_vehicles();
-                    let _ = world.spawn_ai_actor(0, 0, 0, [33.5, -96.5, 58.6], 1.55, 0, 0);
                 }
             }
         }
@@ -731,42 +717,38 @@ unsafe fn psp_main_inner() {
                 if ai_stress_mode {
                     let _ = world.spawn_a10_large_fight();
                 } else if map_tag == "A10" {
-                    // Spawn authentic a10a Cryo Bay + hallway encounters (Marines + Covenant with real sightlines,
-                    // without spawning a point-blank Elite 1.8 m from the Cryo Tube on tick 0!)
                     let bench_combat = !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
-                    for e in encs {
-                        let nm = e.name_str();
-                        if nm == "cryo_tech"
-                            || (bench_combat
-                                && (nm == "containment_1"
-                                    || nm == "containment_1_anti"
-                                    || nm == "first_contact"
-                                    || nm == "first_contact_anti"))
-                        {
-                            let _ = world.spawn_encounter(e, squads, spawns, fps);
+                    if bench_combat || !world.hs_vm.loaded {
+                        for e in encs {
+                            let nm = e.name_str();
+                            if nm == "cryo_tech"
+                                || (bench_combat
+                                    && (nm == "containment_1"
+                                        || nm == "containment_1_anti"
+                                        || nm == "first_contact"
+                                        || nm == "first_contact_anti"))
+                            {
+                                let _ = world.spawn_encounter(e, squads, spawns, fps);
+                            }
                         }
                     }
                     if bench_combat {
-                        // Combat perf benchmark actors only for automated stress/perf runs
                         let _ = world.spawn_ai_actor(0, 0, 0, [-53.0, 1.6, 0.05], 0.0, 0, 0);
                         let _ = world.spawn_ai_actor(2, 1, 2, [-48.8, -0.9, 0.05], core::f32::consts::PI, 0, 0);
                         let _ = world.spawn_ai_actor(3, 1, 3, [-48.6, 1.1, 0.05], core::f32::consts::PI, 0, 0);
                     }
-                } else if map_tag == "A30" {
-                    // Spawn Halo landing zone encounters + Phase 6 Warthog, Banshee, Pelican & Marine Gunner!
+                } else if map_tag == "A30" && !world.hs_vm.loaded {
                     for e in encs {
                         let nm = e.name_str();
                         if nm == "the_last_stand" || nm == "first_marine" {
                             let _ = world.spawn_encounter(e, squads, spawns, fps);
                         }
                     }
-                    world.spawn_a30_vehicles();
-                    let _ = world.spawn_ai_actor(0, 0, 0, [33.5, -96.5, 58.6], 1.55, 0, 0);
                 }
             }
         }
     }
-    if map_tag == "A10" && world.bipeds.iter().filter(|b| b.active).count() <= 1 {
+    if map_tag == "A10" && !world.hs_vm.loaded && world.bipeds.iter().filter(|b| b.active).count() <= 1 {
         let _ = world.spawn_a10_large_fight();
     }
 
@@ -832,6 +814,18 @@ unsafe fn psp_main_inner() {
     let _unarmed_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/unarmed_start.flag\0");
     let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _unarmed_flag);
     let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
+    let _bench_combat = map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+    if _scripts_loaded && !ai_stress_mode && !_bench_combat {
+        for bi in 0..halo_sim::MAX_BIPEDS {
+            if bi != world.player_index {
+                world.bipeds[bi].active = false;
+                world.ai[bi].enabled = false;
+            }
+        }
+        for v in &mut world.vehicles {
+            v.active = false;
+        }
+    }
     let _ui_audio_ok = audio::init_ui_audio();
     let mut audio_info = audio::init_mission_audio(&mut boot_mem.mission_arena, audio_map_dir);
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
@@ -840,6 +834,8 @@ unsafe fn psp_main_inner() {
     let show_debug_overlay = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_overlay.flag\0");
     let test_bsp_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0");
     let test_cutscene_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0");
+    let test_a30_lz_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_a30_lz.flag\0");
+    let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint.bin\0");
     let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30;
@@ -1186,8 +1182,30 @@ unsafe fn psp_main_inner() {
         let cpu_ai_ms = us_to_ms(elapsed_us(t_ai_start, t_ai_end));
 
         let t_sim_only_start = sys::sceKernelGetSystemTimeLow();
+        world.snap_hs_bipeds_and_riders(
+            &col_world,
+            script_loader::loaded_script_bytes(),
+            prop_renderer::loaded_prop_placements(),
+        );
         if !cutscene_freezes_game {
             world.tick_pad(pad_tick, col_world);
+            // 1:1 Halo CE Cryo Tube seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver`):
+            // locks Master Chief inside `cryotube_1` looking out through the glass window until `unit_exit_vehicle`!
+            if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
+                if let Some((tpos, tyaw, cam_mk)) =
+                    prop_renderer::find_named_prop_marker_world(world.hs_vm.cryotube_name_idx, "camera")
+                {
+                    let pi = world.player_index; let pl = &mut world.bipeds[pi];
+                    pl.pos = [cam_mk[0], cam_mk[1], tpos[2]];
+                    pl.vel = [0.0; 3];
+                    pl.on_ground = true;
+                    let mut dy = pl.yaw - tyaw;
+                    while dy > core::f32::consts::PI { dy -= 2.0 * core::f32::consts::PI; }
+                    while dy < -core::f32::consts::PI { dy += 2.0 * core::f32::consts::PI; }
+                    pl.yaw = tyaw + dy.clamp(-0.90, 0.90);
+                    pl.pitch = pl.pitch.clamp(-0.65, 0.65);
+                }
+            }
         }
         let t_sim_end = sys::sceKernelGetSystemTimeLow();
         let cpu_sim_ms = us_to_ms(elapsed_us(t_sim_only_start, t_sim_end));
@@ -1389,12 +1407,21 @@ unsafe fn psp_main_inner() {
             let _ = ge_in_flight;
         }
 
-        // QA fast-capture: when both `test_cutscene.flag` and `record_video.flag` are present, only render/swap on capture ticks (`% 120 == 0`)!
-        if test_cutscene_flag && record_video && frame_idx < 6480 && (frame_idx % 120) != 0 {
+        if test_a30_lz_flag && active_mission_id == 1 && !a30_lz_walked && !world.hs_vm.cinematic_active && !world.hs_vm.camera_control && frame_idx > 200 {
+            a30_lz_walked = true;
+            let pi = world.player_index;
+            world.bipeds[pi].pos = [12.0, -98.0, 58.2];
+            world.bipeds[pi].yaw = 2.65;
+            world.bipeds[pi].pitch = 0.08;
+        }
+        // QA fast-capture: when both `test_cutscene.flag` and `record_video.flag` are present, render/swap on capture ticks!
+        let is_qa_keyframe = (frame_idx % 120) == 0 || frame_idx == 3180 || frame_idx == 3295 || frame_idx == 3325;
+        let qa_end_frame: u32 = if test_a30_lz_flag { 4920 } else { 7680 };
+        if test_cutscene_flag && record_video && frame_idx < qa_end_frame && !is_qa_keyframe {
             frame_idx = frame_idx.wrapping_add(1);
             continue;
         }
-        if test_cutscene_flag && record_video && frame_idx >= 6480 {
+        if test_cutscene_flag && record_video && frame_idx >= qa_end_frame {
             sys::sceKernelExitGame();
             break;
         }
@@ -1453,13 +1480,13 @@ unsafe fn psp_main_inner() {
         let zoom_mul = if player.scoped { 1.5f32 } else { 1.0f32 };
         // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog — rely purely on Bungie portal/cluster PVS!
         let disable_cutscene_fog = !is_outdoor || in_space_cutscene || hs_cam_active;
-        let (near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
+        let (mut near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if hs_cam_active && is_outdoor {
-            (0.75f32, 140.0f32, 280.0f32, 360.0f32)
+            (0.04f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
-            // Retail Halo CE interior close-up near plane (`0.10 wu` = 30cm) so over-the-shoulder shots never slice characters!
-            (0.020f32, 95.0f32, 100.0f32, 100.0f32)
+            // Retail Halo CE interior close-up near plane (`0.015 wu`) so Cortana & over-the-shoulder shots never clip!
+            (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
             // Tier 3 expanded outdoor view distance: full Halo valley, mountains, Warthogs & ring cleanly visible!
             (0.22f32, 68.0f32 * zoom_mul, 155.0f32 * zoom_mul, 175.0f32 * zoom_mul)
@@ -1467,6 +1494,9 @@ unsafe fn psp_main_inner() {
             // Tier 3 zero indoor distance fog: wall-to-wall crisp corridors via Bungie portal/cluster PVS!
             (0.22f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
+        if hs_cam_active && world.hs_vm.near_clip_override > 0.001 {
+            near_plane = world.hs_vm.near_clip_override.clamp(0.008, 2.0);
+        }
         let fov_deg = if hs_cam_active {
             world.hs_vm.cam_fov.clamp(38.0, 88.0)
         } else if player.scoped {
@@ -1565,6 +1595,15 @@ unsafe fn psp_main_inner() {
                 pivot[1] + back_dir[1] * actual_d + sh_off[1],
                 pivot[2] + back_dir[2] * actual_d + sh_off[2],
             ]
+        } else if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
+            if let Some((_tpos, _tyaw, cam_mk)) =
+                prop_renderer::find_named_prop_marker_world(world.hs_vm.cryotube_name_idx, "camera")
+            {
+                [cam_mk[0] + sh_off[0], cam_mk[1] + sh_off[1], cam_mk[2] + sh_off[2]]
+            } else {
+                let ep = player.eye_pos();
+                [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
+            }
         } else {
             let ep = player.eye_pos();
             [ep[0] + sh_off[0], ep[1] + sh_off[1], ep[2] + sh_off[2]]
@@ -2118,7 +2157,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam {
+            if player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;
@@ -2266,7 +2305,7 @@ unsafe fn psp_main_inner() {
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
             #[cfg(feature = "profiler")]
-            if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < 6480 && (frame_idx % 120) == 0) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
+            if record_video && !vid_readback_ptr.is_null() && ((test_cutscene_flag && frame_idx < qa_end_frame && is_qa_keyframe) || (!test_cutscene_flag && frame_idx < 72 && (frame_idx & 1) == 0)) {
                 let src_fb = if !draw_fb_parity {
                     fbp0.as_mut_ptr_direct_to_vram() as *mut c_void
                 } else {
@@ -2291,7 +2330,16 @@ unsafe fn psp_main_inner() {
                 sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
 
                 let mut ppm_path = [0u8; 64];
-                let vid_idx = if test_cutscene_flag { (frame_idx / 120) as usize } else { (frame_idx / 2) as usize };
+                let vid_idx = if test_cutscene_flag {
+                    match frame_idx {
+                        3180 => 101,
+                        3295 => 102,
+                        3325 => 103,
+                        _ => (frame_idx / 120) as usize,
+                    }
+                } else {
+                    (frame_idx / 2) as usize
+                };
                 let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
                 ppm_path[..base.len()].copy_from_slice(base);
                 ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;

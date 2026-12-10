@@ -110,6 +110,10 @@ pub fn cook_shared_pack(
         (ModelId::Banshee, "vehicles\\banshee\\banshee", false),
         (ModelId::Pelican, "vehicles\\pelican\\pelican", false),
         (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false),
+        (ModelId::Crewman, "characters\\crewman\\crewman", false),
+        (ModelId::Jackal, "characters\\jackal\\jackal", false),
+        (ModelId::Captain, "characters\\captain\\captain", false),
+        (ModelId::MarineUnarmored, "characters\\marine\\marine", false),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
@@ -254,7 +258,10 @@ pub fn cook_shared_pack(
         let antr_path = match *id {
             ModelId::Elite => Some(r"characters\elite\elite"),
             ModelId::Grunt => Some(r"characters\grunt\grunt"),
-            ModelId::Marine => Some(r"characters\marine\marine"),
+            ModelId::Marine | ModelId::MarineUnarmored => Some(r"characters\marine\marine"),
+            ModelId::Crewman => Some(r"characters\crewman\crewman"),
+            ModelId::Jackal => Some(r"characters\jackal\jackal"),
+            ModelId::Captain => Some(r"characters\captain\captain"),
             _ => None,
         };
         let anim_clips = antr_path

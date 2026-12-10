@@ -423,7 +423,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     || slow.contains("steel"));
             let is_cortana = key.contains("cortana") || slow.contains("cortana");
             let blend = if is_cortana {
-                PROP_BLEND_ADDITIVE
+                PROP_BLEND_ALPHA_BLEND
             } else if is_sky_model && slow.contains("galaxy") {
                 PROP_BLEND_ADDITIVE
             } else if is_sky_model && (slow.contains("threshold") || slow.contains("basis")) {
@@ -467,18 +467,49 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[3] = 255;
                     }
                 } else if is_cortana {
-                    // Authentic Xbox Halo CE Cortana glowing violet-cyan hologram!
+                    // Authentic Xbox Halo CE Cortana luminous violet-cyan hologram preserving face, eyes, mouth & circuitry!
                     for px in rgba.chunks_exact_mut(4) {
-                        let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3).max(48);
-                        px[0] = ((l * 160) / 255 + 45).min(255) as u8;
-                        px[1] = ((l * 195) / 255 + 35).min(255) as u8;
-                        px[2] = ((l * 255) / 255 + 60).min(255) as u8;
-                        px[3] = ((l * 235) / 255 + 40).min(255) as u8;
+                        let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                        px[0] = ((px[0] as u16 * 165) / 255 + 26).min(230) as u8;
+                        px[1] = ((px[1] as u16 * 115) / 255 + 14).min(205) as u8;
+                        px[2] = ((px[2] as u16 * 215) / 255 + 48).min(255) as u8;
+                        px[3] = ((lum * 105) / 255 + 135).min(225) as u8;
                     }
                 } else if blend == PROP_BLEND_ADDITIVE {
                     for px in rgba.chunks_exact_mut(4) {
                         let luma = px[0].max(px[1]).max(px[2]);
                         px[3] = luma;
+                    }
+                } else if blend == PROP_BLEND_ALPHA_BLEND && !is_sky_model {
+                    // Retail Halo CE `shader_transparent_glass` (`sGLA`) stores 255 alpha in its bitmap and
+                    // computes Fresnel/tint translucency in the pixel shader. Lower opaque glass bitmaps to
+                    // authentic translucent glass so cryo tube doors & vehicle windshields are see-through!
+                    let is_glass = slow.contains("glass")
+                        || slow.contains("window")
+                        || slow.contains("canopy")
+                        || slow.contains("windshield")
+                        || key.contains("cryotube");
+                    if is_glass {
+                        let avg_a: u32 = rgba.chunks_exact(4).map(|px| px[3] as u32).sum::<u32>()
+                            / (rgba.len() / 4).max(1) as u32;
+                        if avg_a >= 220 {
+                            let is_cryo = key.contains("cryotube");
+                            for px in rgba.chunks_exact_mut(4) {
+                                if is_cryo {
+                                    // Frosted pale icy cyan-white cryo tube glass (~25% opacity)
+                                    px[0] = ((px[0] as u16 / 2) + 84).min(255) as u8;
+                                    px[1] = ((px[1] as u16 / 2) + 110).min(255) as u8;
+                                    px[2] = ((px[2] as u16 / 2) + 122).min(255) as u8;
+                                    px[3] = 64;
+                                } else {
+                                    // Tinted translucent vehicle/scenery glass (~34% opacity)
+                                    px[0] = ((px[0] as u16 * 3 / 4) + 32).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 3 / 4) + 40).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 3 / 4) + 48).min(255) as u8;
+                                    px[3] = 88;
+                                }
+                            }
+                        }
                     }
                 }
                 let tkey = format!("p{}_{}_{}", tex_dim, blend, sh.path.to_ascii_lowercase());
@@ -526,6 +557,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         let mut has_sit_pose: u8 = 0;
         let mut markers: [PackPropMarker; 8] = [PackPropMarker::default(); 8];
         let mut marker_count: u8 = 0;
+        let mut jaw_pivot: [f32; 3] = [center[0], center[1], z_min + h_span * 0.82];
+        let mut jaw_open_quat: [i8; 4] = [0, 0, 0, 127];
+        let mut jaw_open_dpos: [i16; 3] = [0; 3];
+        let mut has_jaw: u8 = 0;
         if is_biped {
             // Tier 3: Walk exact Xbox `mode.nodes` parent hierarchy for all 11 articulated limb pivots & `r_hand` marker!
             let q_conj = |q: [f32; 4]| [-q[0], -q[1], -q[2], q[3]];
@@ -578,6 +613,12 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 idle_quat = iq;
                 idle_dpos = idp;
             }
+            if let Some((jp, jq, jdp)) = halo_tags::anim::extract_biped_jaw_talk_pose(map, model_path, &mode.nodes) {
+                jaw_pivot = jp;
+                jaw_open_quat = jq;
+                jaw_open_dpos = jdp;
+                has_jaw = 1;
+            }
             if let Some((sq, sdp)) = halo_tags::anim::extract_biped_sit_pose(map, model_path, &mode.nodes) {
                 sit_quat = sq;
                 sit_dpos = sdp;
@@ -591,6 +632,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let mut guard = 0;
                 while cur >= 0 && (cur as usize) < mode.nodes.len() && guard < 16 {
                     let nl = mode.nodes[cur as usize].name.to_ascii_lowercase();
+                    if nl.contains("jaw") || nl.contains("lip lower") { grp = 21; break; }
                     if nl.contains("head") || nl.contains("neck") { grp = 12; break; }
                     if nl.contains("l forearm") || nl.contains("l hand") { grp = 14; break; }
                     if nl.contains("l upperarm") { grp = 13; break; }
@@ -617,6 +659,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 door_slide_axis = if slide_axis_idx == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
                 door_slide_dist = (scale[slide_axis_idx] * 0.92).clamp(0.45, 1.4);
             }
+        } else if key.contains("cryotube") {
+            // Retail `cryotube` has node 1 = `frame cryo tube door` which slides open on `(unit_open cryotube_1)`!
+            door_flags |= PROP_MODEL_LIFT_DOOR;
+            door_slide_axis = [0.0, 0.0, 1.0];
+            door_slide_dist = 1.15;
         }
 
         // Cook up to 8 named Xbox `mode.markers` (model-space rest positions + limb index)
@@ -658,7 +705,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let ml = mk.name.to_ascii_lowercase();
                 if ml.contains("hand") || ml.contains("pipe") || ml.contains("mouth") || ml.contains("driver")
                     || ml.contains("gunner") || ml.contains("passenger") || ml.contains("rider") || ml.contains("head")
-                    || ml.contains("seat") || ml.contains("body")
+                    || ml.contains("seat") || ml.contains("body") || ml.contains("camera")
                 {
                     0u8
                 } else {
@@ -716,6 +763,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         / 3.0;
                     if c < center[slide_axis_idx] { -1 } else { 1 }
                 }
+            } else if key.contains("cryotube") {
+                if tri.verts[0].node0 == 1 || tri.verts[1].node0 == 1 || tri.verts[2].node0 == 1 { 1 } else { 0 }
             } else {
                 0
             };
@@ -768,8 +817,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                     verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
                     if is_biped {
-                        let l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 10) as u8;
-                        let l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 10) as u8;
+                        let l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
+                        let l1 = (node_limb.get(v.node1 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
                         let w0 = (v.weight0 * 255.0).round().clamp(0.0, 255.0) as u8;
                         skins.push(PackPropSkin {
                             limbs: (l0 & 0x0F) | ((l1 & 0x0F) << 4),
@@ -835,6 +884,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             sit_dpos,
             _pad_sit: 0,
             markers,
+            jaw_pivot,
+            jaw_open_quat,
+            jaw_open_dpos,
+            has_jaw,
+            _pad_jaw: 0,
         });
         model_keys.push(cache_key);
         Some(midx)

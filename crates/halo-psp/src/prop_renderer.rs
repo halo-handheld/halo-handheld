@@ -36,8 +36,8 @@ struct BipedBlendSlot {
     last_clip_key: u32,
     last_tick: u32,
     blend_rem: u8,
-    prev_mats: [Mat4; 11],
-    last_mats: [Mat4; 11],
+    prev_mats: [Mat4; 12],
+    last_mats: [Mat4; 12],
 }
 
 static mut BLEND_SLOTS: [BipedBlendSlot; MAX_BLEND_SLOTS] = [BipedBlendSlot {
@@ -45,8 +45,8 @@ static mut BLEND_SLOTS: [BipedBlendSlot; MAX_BLEND_SLOTS] = [BipedBlendSlot {
     last_clip_key: 0,
     last_tick: 0,
     blend_rem: 0,
-    prev_mats: [Mat4::IDENTITY; 11],
-    last_mats: [Mat4::IDENTITY; 11],
+    prev_mats: [Mat4::IDENTITY; 12],
+    last_mats: [Mat4::IDENTITY; 12],
 }; MAX_BLEND_SLOTS];
 
 fn blend_mat4_ortho(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
@@ -74,7 +74,7 @@ fn blend_mat4_ortho(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
     Mat4 { cols: c }
 }
 
-unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cur_mats: [Mat4; 11]) -> [Mat4; 11] {
+unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cur_mats: [Mat4; 12]) -> [Mat4; 12] {
     if name_idx < 0 {
         return cur_mats;
     }
@@ -112,8 +112,8 @@ unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cu
     }
     let out = if sl.blend_rem > 0 {
         let t = 1.0 - (sl.blend_rem as f32 / (BLEND_TICKS as f32 + 1.0));
-        let mut blended = [Mat4::IDENTITY; 11];
-        for li in 0..11 {
+        let mut blended = [Mat4::IDENTITY; 12];
+        for li in 0..12 {
             blended[li] = blend_mat4_ortho(&sl.prev_mats[li], &cur_mats[li], t);
         }
         if cur_tick != sl.last_tick {
@@ -181,6 +181,34 @@ pub unsafe fn loaded_prop_placements() -> &'static [pack_format::prop_pack::Pack
     } else {
         &[]
     }
+}
+
+/// Resolve a named placed prop's world position, yaw, and optional named marker world position
+/// (used for 1:1 Halo CE `unit_enter_vehicle (player0) cryotube_1 ct-driver` `camera`/`driver` markers!).
+pub unsafe fn find_named_prop_marker_world(name_idx: i16, marker_name: &str) -> Option<([f32; 3], f32, [f32; 3])> {
+    if name_idx < 0 { return None; }
+    let bytes = loaded_prop_bytes();
+    let hdr = parse_prop_header(bytes)?;
+    let models = prop_models(bytes, hdr);
+    let placements = prop_placements(bytes, hdr);
+    let pl = placements.iter().find(|p| p.name_index == name_idx && p.kind != PROP_KIND_SKY)?;
+    let mut mk_world = [pl.pos[0], pl.pos[1], pl.pos[2] + 0.62];
+    if let Some(md) = models.get(pl.model_index as usize) {
+        let mh = pack_format::prop_pack::fnv1a_lower(marker_name.as_bytes());
+        let mc = (md.marker_count as usize).min(8);
+        let (sy, cy) = halo_sim::sim_sin_cos(pl.rot[0]);
+        for mk in &md.markers[..mc] {
+            if mk.name_hash == mh {
+                mk_world = [
+                    pl.pos[0] + cy * mk.pos[0] - sy * mk.pos[1],
+                    pl.pos[1] + sy * mk.pos[0] + cy * mk.pos[1],
+                    pl.pos[2] + mk.pos[2],
+                ];
+                break;
+            }
+        }
+    }
+    Some((pl.pos, pl.rot[0], mk_world))
 }
 
 /// Allocate the reusable `1,536 KB` prop pack buffer once at boot inside `mission_arena`.
@@ -417,12 +445,53 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
 /// Uses exact Bungie `PackCutAnimFrame` deltas when in `custom_animation`, and layers natural
 /// idle/walk/seated articulation ON TOP of each biped's cooked `.antr` `idle_quat`/`idle_dpos`
 /// so no character on any mission ever reverts to horizontal bind T-pose!
+/// Compute exact 1:1 Halo CE jaw matrix (`limb 11`) from `model.jaw_pivot`, `jaw_open_quat`, `jaw_open_dpos`
+/// scaled by `mouth_aperture` (`0.0..=1.0`, driven by retail Xbox `snd!` `mouth_data`).
+#[inline]
+fn eval_jaw_bone(head_mat: &Mat4, model: &PackPropModel, mouth_aperture: f32) -> Mat4 {
+    if model.has_jaw == 0 || mouth_aperture <= 0.005 {
+        return *head_mat;
+    }
+    let a = mouth_aperture.clamp(0.0, 1.0);
+    let inv127 = 1.0f32 / 127.0;
+    let tq = [
+        model.jaw_open_quat[0] as f32 * inv127,
+        model.jaw_open_quat[1] as f32 * inv127,
+        model.jaw_open_quat[2] as f32 * inv127,
+        model.jaw_open_quat[3] as f32 * inv127,
+    ];
+    let sgn = if tq[3] < 0.0 { -1.0 } else { 1.0 };
+    let mut q = [
+        tq[0] * sgn * a,
+        tq[1] * sgn * a,
+        tq[2] * sgn * a,
+        1.0 + (tq[3] * sgn - 1.0) * a,
+    ];
+    let lsq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if lsq > 1e-6 {
+        let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+        q[0] *= inv; q[1] *= inv; q[2] *= inv; q[3] *= inv;
+    } else {
+        q = [0.0, 0.0, 0.0, 1.0];
+    }
+    let dp = [
+        model.jaw_open_dpos[0] as f32 * 0.001 * a,
+        model.jaw_open_dpos[1] as f32 * 0.001 * a,
+        model.jaw_open_dpos[2] as f32 * 0.001 * a,
+    ];
+    let jp = model.jaw_pivot;
+    let m_jaw = Mat4::from_translation(Vec3::new(jp[0] + dp[0], jp[1] + dp[1], jp[2] + dp[2]))
+        .mul(&Mat4::from_quat(q))
+        .mul(&Mat4::from_translation(Vec3::new(-jp[0], -jp[1], -jp[2])));
+    head_mat.mul(&m_jaw)
+}
+
 fn eval_biped_hierarchy(
     world: &World,
     script_bytes: &[u8],
     model: &PackPropModel,
     inst: &DrawInst,
-) -> [Mat4; 11] {
+) -> [Mat4; 12] {
     let piv = &model.limb_pivots;
     let inv127 = 1.0f32 / 127.0;
 
@@ -452,7 +521,7 @@ fn eval_biped_hierarchy(
                     let m_root = Mat4::from_translation(Vec3::new(rpx, rpy, rpz))
                         .mul(&Mat4::from_rotation_z(ryaw));
 
-                    let mut out = [Mat4::IDENTITY; 11];
+                    let mut out = [Mat4::IDENTITY; 12];
                     for li in 0..11 {
                         let q0 = [
                             fr0.limb_quat[li][0] as f32 * inv127,
@@ -493,6 +562,7 @@ fn eval_biped_hierarchy(
                             .mul(&Mat4::from_translation(Vec3::new(-bp[0], -bp[1], -bp[2])));
                         out[li] = m_root.mul(&m_local);
                     }
+                    out[11] = eval_jaw_bone(&out[2], model, inst.mouth_aperture);
                     return out;
                 }
             }
@@ -602,10 +672,11 @@ fn eval_biped_hierarchy(
         m_pelvis, m_torso, m_head, m_l_uarm, m_l_farm, m_r_uarm, m_r_farm,
         m_l_thigh, m_l_calf, m_r_thigh, m_r_calf,
     ];
-    let mut out = [Mat4::IDENTITY; 11];
+    let mut out = [Mat4::IDENTITY; 12];
     for li in 0..11 {
         out[li] = anim[li].mul(&base[li]);
     }
+    out[11] = eval_jaw_bone(&out[2], model, inst.mouth_aperture);
     out
 }
 #[inline]
@@ -636,6 +707,7 @@ struct DrawInst {
     cut_anim_tick: u16,
     attached_to: u16,
     attach_marker_hash: u32,
+    mouth_aperture: f32,
 }
 
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
@@ -687,6 +759,7 @@ pub unsafe fn draw_world_props(
         cut_anim_tick: 0,
         attached_to: u16::MAX,
         attach_marker_hash: 0,
+        mouth_aperture: 0.0,
     }; MAX_VISIBLE_PROPS];
     let mut cnt = 0usize;
 
@@ -821,8 +894,13 @@ pub unsafe fn draw_world_props(
         let dy = wc[1] - cam_pos[1];
         let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
+        let is_veh_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
+            (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
+        });
         let lim = if (not_auto && in_cinematic) || pl.radius >= 15.0 {
             2500.0 + br
+        } else if is_veh_mdl {
+            260.0 + br
         } else if pl.radius >= 1.2 {
             max_dist_large + br
         } else {
@@ -841,7 +919,7 @@ pub unsafe fn draw_world_props(
         let is_hero_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
             (m.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE)) != 0
         });
-        let prio = if in_cinematic && is_hero_mdl {
+        let prio = if is_veh_mdl || (in_cinematic && is_hero_mdl) {
             0u8
         } else if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 {
             1u8
@@ -854,7 +932,7 @@ pub unsafe fn draw_world_props(
             dist_sq: d2,
             pos,
             rot,
-            open_pos: 0.0,
+            open_pos: ov.map_or(0.0, |o| o.open_pos),
             scale: obj_scale,
             anim_mode,
             anim_tick,
@@ -865,6 +943,7 @@ pub unsafe fn draw_world_props(
             cut_anim_tick: ov.map_or(0, |o| o.cut_anim_tick),
             attached_to: ov.map_or(u16::MAX, |o| o.attached_to),
             attach_marker_hash: ov.map_or(0, |o| o.attach_marker_hash),
+            mouth_aperture: ov.map_or(0.0, |o| o.mouth_aperture),
         });
     }
 
@@ -903,6 +982,7 @@ pub unsafe fn draw_world_props(
             cut_anim_tick: 0,
             attached_to: u16::MAX,
             attach_marker_hash: 0,
+            mouth_aperture: 0.0,
         });
     }
 
@@ -940,6 +1020,7 @@ pub unsafe fn draw_world_props(
             cut_anim_tick: 0,
             attached_to: u16::MAX,
             attach_marker_hash: 0,
+            mouth_aperture: 0.0,
         });
     }
 
@@ -997,7 +1078,7 @@ pub unsafe fn draw_world_props(
 
     // Option A: Pre-evaluate VFPU hierarchical skeletal matrices (with 6-tick smooth cross-clip blending)
     // and cache parent transforms + models for exact named-marker `objects_attach` / `vehicle_load_magic`!
-    let mut biped_bones = [[Mat4::IDENTITY; 11]; 48];
+    let mut biped_bones = [[Mat4::IDENTITY; 12]; 48];
     let mut inst_biped_slot = [u8::MAX; MAX_VISIBLE_PROPS];
     let mut biped_slot_cnt = 0usize;
     // `(name_idx, model_idx, biped_slot, m_world)`
@@ -1072,7 +1153,7 @@ pub unsafe fn draw_world_props(
                                 let mc = (pmodel.marker_count as usize).min(8);
                                 for mk in &pmodel.markers[..mc] {
                                     if mk.name_hash == inst.attach_marker_hash {
-                                        let m_attach = if pbslot != u8::MAX && (mk.limb_idx as usize) < 11 {
+                                        let m_attach = if pbslot != u8::MAX && (mk.limb_idx as usize) < 12 {
                                             pmw.mul(&biped_bones[pbslot as usize][mk.limb_idx as usize])
                                                 .mul(&Mat4::from_translation(Vec3::new(mk.pos[0], mk.pos[1], mk.pos[2])))
                                         } else {
@@ -1200,8 +1281,8 @@ pub unsafe fn draw_world_props(
                         let px = cx + (pv.x as f32) * sx;
                         let py = cy + (pv.y as f32) * sy;
                         let pz = cz + (pv.z as f32) * sz;
-                        let l0 = ((sk.limbs & 0x0F) as usize).min(10);
-                        let l1 = ((sk.limbs >> 4) as usize).min(10);
+                        let l0 = ((sk.limbs & 0x0F) as usize).min(11);
+                        let l1 = ((sk.limbs >> 4) as usize).min(11);
                         let m0 = &bones[l0].cols;
                         let x0 = m0[0][0] * px + m0[1][0] * py + m0[2][0] * pz + m0[3][0];
                         let y0 = m0[0][1] * px + m0[1][1] * py + m0[2][1] * pz + m0[3][1];

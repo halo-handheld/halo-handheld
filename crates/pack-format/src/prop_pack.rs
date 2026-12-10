@@ -268,6 +268,14 @@ pub struct PackPropModel {
     pub _pad_sit: u16,
     /// Up to 8 hashed named Xbox `mode.markers` for exact `objects_attach` / `vehicle_load_magic` placement.
     pub markers: [PackPropMarker; 8],
+    /// Exact rest-pose `frame jawbone` pivot in model space for 1:1 Halo CE lip-sync (limb 11).
+    pub jaw_pivot: [f32; 3],
+    /// Quantized full-open (`mouth_aperture = 1.0`) jaw delta quaternion `[x, y, z, w]` (`[-127..127]`) from `antr` `stand talk`.
+    pub jaw_open_quat: [i8; 4],
+    /// Full-open jaw delta translation `[dx, dy, dz]` in mm from `antr` `stand talk`.
+    pub jaw_open_dpos: [i16; 3],
+    pub has_jaw: u8,
+    pub _pad_jaw: u8,
 }
 
 #[repr(C)]

@@ -403,6 +403,27 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
     }
     pad4(&mut buf);
 
+    let mut mouth_clips: Vec<PackMouthClip> = Vec::with_capacity(ext.mouth_clips.len());
+    let mut mouth_blob: Vec<u8> = Vec::new();
+    for mc in &ext.mouth_clips {
+        let byte_off = mouth_blob.len() as u32;
+        mouth_blob.extend_from_slice(&mc.mouth_bytes);
+        mouth_clips.push(PackMouthClip {
+            sound_hash: pack_format::prop_pack::fnv1a_lower(mc.sound_path.as_bytes()),
+            byte_off,
+            byte_len: mc.mouth_bytes.len().min(u16::MAX as usize) as u16,
+            _pad: 0,
+        });
+    }
+    let mouth_clips_off = buf.len() as u32;
+    for mc in &mouth_clips {
+        push_struct(&mut buf, mc);
+    }
+    pad4(&mut buf);
+    let mouth_bytes_off = buf.len() as u32;
+    buf.extend_from_slice(&mouth_blob);
+    pad4(&mut buf);
+
     let hdr = ScriptPackHeader {
         magic: SCRIPT_PACK_MAGIC,
         version: SCRIPT_PACK_VERSION,
@@ -446,6 +467,10 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
         cut_anims_off,
         cut_frame_count: cut_frames.len() as u32,
         cut_frames_off,
+        mouth_clip_count: mouth_clips.len() as u32,
+        mouth_clips_off,
+        mouth_bytes_len: mouth_blob.len() as u32,
+        mouth_bytes_off,
     };
     let hb = unsafe { core::slice::from_raw_parts(&hdr as *const _ as *const u8, hdr_size) };
     buf[..hdr_size].copy_from_slice(hb);

@@ -571,6 +571,10 @@ pub enum ModelId {
     Banshee = 7,
     Pelican = 8,
     CovenantDropship = 9,
+    Crewman = 10,
+    Jackal = 11,
+    Captain = 12,
+    MarineUnarmored = 13,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).

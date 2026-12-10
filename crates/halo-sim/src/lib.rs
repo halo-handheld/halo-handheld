@@ -183,6 +183,8 @@ pub struct Biped {
     pub plasma_charge: f32,
     pub was_firing_plasma: bool,
     pub recent_damage_ticks: u16,
+    /// Named scripted vehicle (e.g. `lz_cship`) this AI biped is currently riding inside (`-1` if on foot).
+    pub riding_obj_name_idx: i16,
 }
 
 impl Biped {
@@ -244,6 +246,7 @@ impl Biped {
         plasma_charge: 0.0,
         was_firing_plasma: false,
         recent_damage_ticks: 0,
+        riding_obj_name_idx: -1,
     };
 
     pub fn wake(&mut self) {
@@ -1735,6 +1738,116 @@ impl World {
     }
 }
 
+impl World {
+    /// 1:1 Halo CE parity helper:
+    /// 1. Snaps walking cutscene bipeds (e.g. Captain Keyes walking UP the bridge stairs from
+    ///    `z = -0.40` to `z = 0.00`, Sgt. Johnson pacing the hangar) onto the actual BSP floor.
+    /// 2. Keeps AI bipeds loaded into a Covenant Spirit Dropship (`vehicle_load_magic`) locked
+    ///    to the dropship's live world position until `vehicle_unload`.
+    pub fn snap_hs_bipeds_and_riders(
+        &mut self,
+        col_world: &collision::CollisionWorld<'_>,
+        script_bytes: &[u8],
+        placements: &[pack_format::prop_pack::PackPropPlacement],
+    ) {
+        if !self.hs_vm.loaded {
+            return;
+        }
+        let obj_types = pack_format::script_pack::parse_script_header(script_bytes)
+            .map(|h| pack_format::script_pack::script_obj_types(script_bytes, h))
+            .unwrap_or(&[]);
+
+        // 1. Floor-snap walking cutscene bipeds onto BSP collision
+        if !col_world.tris.is_empty() {
+            for o in &mut self.hs_vm.obj_overrides {
+                if o.name_idx == u16::MAX || o.attached_to != u16::MAX || !o.is_moving {
+                    continue;
+                }
+                let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
+                if ot == 1 {
+                    // Dropship / aircraft terrain hover cushion (`ChupathingyCE` hover height ~2.2 wu above BSP ground):
+                    // prevents Covenant Spirit dropships from sinking underground and dropping troops below the terrain!
+                    let cur_pos = if o.has_pos {
+                        o.pos
+                    } else if let Some(pl) = placements.iter().find(|p| p.name_index == o.name_idx as i16) {
+                        [pl.pos[0] + o.rec_delta[0], pl.pos[1] + o.rec_delta[1], pl.pos[2] + o.rec_delta[2]]
+                    } else {
+                        continue;
+                    };
+                    let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 2.0];
+                    if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 20.0, *col_world) {
+                        let min_z = (origin[2] - hit.t) + 1.8;
+                        if cur_pos[2] < min_z {
+                            if o.has_pos {
+                                o.pos[2] = min_z;
+                            } else {
+                                o.pos = [cur_pos[0], cur_pos[1], min_z];
+                                o.has_pos = true;
+                                o.rec_delta = [0.0; 3];
+                            }
+                            if o.vel[2] < 0.0 {
+                                o.vel[2] = 0.0;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let cur_pos = if o.has_pos {
+                    o.pos
+                } else if let Some(pl) = placements.iter().find(|p| p.name_index == o.name_idx as i16) {
+                    [pl.pos[0] + o.rec_delta[0], pl.pos[1] + o.rec_delta[1], pl.pos[2] + o.rec_delta[2]]
+                } else {
+                    continue;
+                };
+                // Raycast downward from waist height (`z + 0.55`) up to `1.4 wu` down
+                let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 0.55];
+                if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 1.4, *col_world) {
+                    let floor_z = origin[2] - hit.t;
+                    if (floor_z - cur_pos[2]).abs() <= 0.65 {
+                        // Smooth step up/down stairs (`<= 0.08 wu/tick`)
+                        let nz = cur_pos[2] + (floor_z - cur_pos[2]).clamp(-0.08, 0.08);
+                        if o.has_pos {
+                            o.pos[2] = nz;
+                        } else {
+                            o.pos = [cur_pos[0], cur_pos[1], nz];
+                            o.has_pos = true;
+                            o.rec_delta = [0.0; 3];
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Keep AI bipeds riding in scripted dropships locked to the dropship's live world position,
+        //    and snap newly-unloaded AI bipeds cleanly onto the BSP floor if below terrain!
+        for bi in 0..MAX_BIPEDS {
+            if bi == self.player_index || !self.bipeds[bi].active {
+                continue;
+            }
+            let ridx = self.bipeds[bi].riding_obj_name_idx;
+            if ridx >= 0 {
+                if let Some((dp, dyaw)) = self.hs_vm.resolve_obj_world_pose(ridx as u16, placements) {
+                    let b = &mut self.bipeds[bi];
+                    b.pos = [dp[0], dp[1], dp[2] + 0.35];
+                    b.yaw = dyaw;
+                    b.vel = [0.0; 3];
+                }
+            } else if !col_world.tris.is_empty() && !self.bipeds[bi].on_ground {
+                let bp = self.bipeds[bi].pos;
+                let origin = [bp[0], bp[1], bp[2] + 6.0];
+                if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 14.0, *col_world) {
+                    let fz = origin[2] - hit.t;
+                    if bp[2] < fz - 0.1 {
+                        self.bipeds[bi].pos[2] = fz + 0.05;
+                        self.bipeds[bi].vel[2] = 0.0;
+                        self.bipeds[bi].on_ground = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2912,6 +3025,41 @@ impl World {
                             b.cmd_status = 3;
                         }
                     }
+                    hs_vm::HsAiCmdKind::LoadIntoDropship { obj_name_idx } => {
+                        let cur_riders = self
+                            .bipeds
+                            .iter()
+                            .filter(|x| x.active && x.riding_obj_name_idx == obj_name_idx as i16)
+                            .count();
+                        if cur_riders < 8 {
+                            let b = &mut self.bipeds[bi];
+                            b.riding_obj_name_idx = obj_name_idx as i16;
+                            b.braindead = true;
+                            b.vel = [0.0; 3];
+                        }
+                    }
+                    hs_vm::HsAiCmdKind::UnloadFromDropship { .. } => {}
+                }
+            }
+            // Handle `vehicle_unload <cship> <seat>`: drop one riding AI biped per seat unload call!
+            if let hs_vm::HsAiCmdKind::UnloadFromDropship { obj_name_idx, pos } = cmd.kind {
+                for bi in 0..MAX_BIPEDS {
+                    if bi == self.player_index || !self.bipeds[bi].active {
+                        continue;
+                    }
+                    if self.bipeds[bi].riding_obj_name_idx == obj_name_idx as i16 {
+                        let b = &mut self.bipeds[bi];
+                        b.riding_obj_name_idx = -1;
+                        b.braindead = false;
+                        // Fan troops cleanly under the dropship's side bays
+                        let side = if (bi & 1) == 0 { 1.4f32 } else { -1.4f32 };
+                        let fwd = ((bi % 4) as f32 - 1.5) * 0.7;
+                        b.pos = [pos[0] + fwd, pos[1] + side, pos[2] - 0.6];
+                        b.vel = [0.0, 0.0, -0.05];
+                        self.ai[bi].enabled = true;
+                        self.ai[bi].alert_ticks = 300;
+                        break;
+                    }
                 }
             }
         }
@@ -3871,4 +4019,174 @@ mod tier2_opence_parity_tests {
             }
         }
     }
+    #[test]
+    fn parity_8_bugs_a10_and_a30_verification() {
+        extern crate std;
+        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+
+        // ---- PART A: a10 (Bugs 1, 2, 3, 7, 8) ----
+        let a10_sc = std::fs::read(std::format!("{}/a10/scripts.hpak", base)).expect("a10 scripts.hpak");
+        let a10_pr = std::fs::read(std::format!("{}/a10/props.hpak", base)).expect("a10 props.hpak");
+        let a10_sh = std::fs::read(std::format!("{}/a10/shared.hpak", base)).expect("a10 shared.hpak");
+        let a10_sa = std::fs::read(std::format!("{}/a10/script_audio.hpak", base)).expect("a10 script_audio.hpak");
+
+        let phdr = pack_format::prop_pack::parse_prop_header(&a10_pr).expect("a10 prop hdr");
+        let obj_names = pack_format::prop_pack::prop_names(&a10_pr, phdr);
+        let prop_pls = pack_format::prop_pack::prop_placements(&a10_pr, phdr);
+        let prop_mdls = pack_format::prop_pack::prop_models(&a10_pr, phdr);
+        let shdr = pack_format::parse_shared_header(&a10_sh).expect("a10 shared hdr");
+        let (encs, squads, spawns, fps) = pack_format::shared_encounters(&a10_sh, shdr).expect("a10 encs");
+        let sa_entries = pack_format::parse_script_audio_header(&a10_sa).map(|(_, e)| e).unwrap_or(&[]);
+
+        // Verify mouth_data cooked into a10 scripts.hpak + jaw cooked into captain & cortana models!
+        let sc_hdr = pack_format::script_pack::parse_script_header(&a10_sc).expect("a10 sc hdr");
+        let mclips = pack_format::script_pack::script_mouth_clips(&a10_sc, sc_hdr);
+        assert!(mclips.len() >= 20, "Expected retail snd! mouth_data clips in a10 scripts.hpak, got {}", mclips.len());
+
+        let find_name = |names: &[pack_format::prop_pack::PackObjectName], want: &str| -> u16 {
+            for (i, on) in names.iter().enumerate() {
+                let end = on.name.iter().position(|&b| b == 0).unwrap_or(on.name.len());
+                if core::str::from_utf8(&on.name[..end]).unwrap_or("").eq_ignore_ascii_case(want) {
+                    return i as u16;
+                }
+            }
+            panic!("missing object_name {}", want);
+        };
+        let id_keyes = find_name(obj_names, "keyes_x10");
+        let id_cortana = find_name(obj_names, "cortana_x10");
+        let id_johnson = find_name(obj_names, "johnson");
+        let id_cryo1 = find_name(obj_names, "cryotube_1");
+
+        // Check captain & cortana have has_jaw == 1
+        let keyes_pl = prop_pls.iter().find(|p| p.name_index == id_keyes as i16).expect("keyes_x10 pl");
+        assert_eq!(prop_mdls[keyes_pl.model_index as usize].has_jaw, 1, "Keyes model must have cooked jawbone!");
+        let cort_pl = prop_pls.iter().find(|p| p.name_index == id_cortana as i16).expect("cortana_x10 pl");
+        assert_eq!(prop_mdls[cort_pl.model_index as usize].has_jaw, 1, "Cortana model must have cooked jawbone!");
+
+        let mut w = World::new([-55.43, 0.80, 0.0], 0.01);
+        assert!(w.load_script_pack(&a10_sc));
+        let mut max_keyes_mouth = 0.0f32;
+        let mut max_cortana_mouth = 0.0f32;
+        let mut max_near_clip_override_seen = false;
+        let mut saw_cortana = false;
+        let mut saw_cryotube_seated = false;
+        let mut saw_cryotube_opened = false;
+        let mut saw_crewman_model = false;
+        let mut johnson_max_dist = 0.0f32;
+
+        for t in 0..9500u32 {
+            let _acts = w.step_hs_vm_with_assets(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            if let Some(ko) = w.hs_vm.get_obj_override(id_keyes) {
+                if ko.mouth_aperture > max_keyes_mouth { max_keyes_mouth = ko.mouth_aperture; }
+            }
+            if w.hs_vm.is_object_created(id_cortana) {
+                saw_cortana = true;
+                if let Some(co) = w.hs_vm.get_obj_override(id_cortana) {
+                    if co.mouth_aperture > max_cortana_mouth { max_cortana_mouth = co.mouth_aperture; }
+                }
+            }
+            if w.hs_vm.near_clip_override > 0.0 && w.hs_vm.near_clip_override <= 0.02 {
+                max_near_clip_override_seen = true;
+            }
+            if let Some(jo) = w.hs_vm.get_obj_override(id_johnson) {
+                if jo.has_pos {
+                    let dx = jo.pos[0] - (-23.64);
+                    let dy = jo.pos[1] - 2.46;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d > johnson_max_dist { johnson_max_dist = d; }
+                }
+            }
+            if w.hs_vm.player_in_cryotube && w.hs_vm.cryotube_name_idx == id_cryo1 as i16 {
+                if !saw_cryotube_seated { std::println!("  t={} cryo_seated=true!", t); }
+                saw_cryotube_seated = true;
+            }
+            if let Some(co) = w.hs_vm.get_obj_override(id_cryo1) {
+                if co.open_target > 0.5 { saw_cryotube_opened = true; }
+            }
+            for b in &w.bipeds {
+                if b.active && !b.is_player && b.model_id == 10 {
+                    saw_crewman_model = true;
+                }
+            }
+            if saw_cryotube_opened && saw_crewman_model && t > 6700 {
+                break;
+            }
+        }
+        std::println!(
+            "A10 PARITY: mouth_clips={} keyes_mouth={:.2} cortana_seen={} cortana_mouth={:.2} near_clip={} johnson_max_d={:.2} cryo_seated={} cryo_open={} crewman_model={}",
+            mclips.len(), max_keyes_mouth, saw_cortana, max_cortana_mouth, max_near_clip_override_seen,
+            johnson_max_dist, saw_cryotube_seated, saw_cryotube_opened, saw_crewman_model
+        );
+        assert!(max_keyes_mouth > 0.35, "Bug 1: Keyes mouth_aperture never moved! ({})", max_keyes_mouth);
+        assert!(saw_cortana && max_cortana_mouth > 0.35, "Bug 2: Cortana not created or silent!");
+        assert!(max_near_clip_override_seen, "Bug 2: cinematic_set_near_clip_distance 0.01 not applied!");
+        assert!(johnson_max_dist < 8.5, "Bug 3: Johnson rocketed too far ({:.2} wu)!", johnson_max_dist);
+        assert!(saw_crewman_model, "Bug 7: Cryo Bay tutorial techs did not spawn with Crewman model (id 10)!");
+        assert!(saw_cryotube_seated && saw_cryotube_opened, "Bug 8: Player not seated in cryotube_1 or door never opened!");
+
+        // ---- PART B: a30 (Bugs 4, 5, 6) ----
+        let a30_sc = std::fs::read(std::format!("{}/a30/scripts.hpak", base)).expect("a30 scripts.hpak");
+        let a30_pr = std::fs::read(std::format!("{}/a30/props.hpak", base)).expect("a30 props.hpak");
+        let a30_sh = std::fs::read(std::format!("{}/a30/shared.hpak", base)).expect("a30 shared.hpak");
+        let a30_sa = std::fs::read(std::format!("{}/a30/script_audio.hpak", base)).expect("a30 script_audio.hpak");
+
+        let phdr30 = pack_format::prop_pack::parse_prop_header(&a30_pr).expect("a30 prop hdr");
+        let names30 = pack_format::prop_pack::prop_names(&a30_pr, phdr30);
+        let pls30 = pack_format::prop_pack::prop_placements(&a30_pr, phdr30);
+        let shdr30 = pack_format::parse_shared_header(&a30_sh).expect("a30 shared hdr");
+        let (encs30, squads30, spawns30, fps30) = pack_format::shared_encounters(&a30_sh, shdr30).expect("a30 encs");
+        let sa30 = pack_format::parse_script_audio_header(&a30_sa).map(|(_, e)| e).unwrap_or(&[]);
+
+        let id_lz_cship = find_name(names30, "lz_cship");
+        let id_chief30 = find_name(names30, "chief");
+
+        let mut w30 = World::new([31.65, -103.46, 58.71], 1.655);
+        assert!(w30.load_script_pack(&a30_sc));
+        let mut saw_fp_chief = false;
+        let mut saw_lz_cship = false;
+        let mut saw_cship_open = false;
+        let mut saw_cship_descend = false;
+        let mut cship_z_max = -999.0f32;
+        let mut cship_z_min = 999.0f32;
+        let mut max_a30_enemies = 0usize;
+        let mut walked_out = false;
+
+        for _t in 0..5500u32 {
+            // Once cutscene ends, walk Master Chief out of lz_lifeboat across lz_bridge so retail mission_lz triggers!
+            if !w30.hs_vm.cinematic_active && !w30.hs_vm.camera_control && !walked_out {
+                walked_out = true;
+                let pi = w30.player_index; w30.bipeds[pi].pos = [12.0, -98.0, 58.0];
+            }
+            let _acts = w30.step_hs_vm_with_assets(&a30_sc, encs30, squads30, spawns30, fps30, names30, pls30, sa30, 16, false);
+            if w30.hs_vm.cam_fp_obj == id_chief30 as i16 && w30.hs_vm.camera_control {
+                saw_fp_chief = true;
+            }
+            if w30.hs_vm.is_object_created(id_lz_cship) {
+                saw_lz_cship = true;
+                if let Some((p, _)) = w30.hs_vm.resolve_obj_world_pose(id_lz_cship, pls30) {
+                    if p[2] > cship_z_max { cship_z_max = p[2]; }
+                    if p[2] < cship_z_min { cship_z_min = p[2]; }
+                }
+                if let Some(co) = w30.hs_vm.get_obj_override(id_lz_cship) {
+                    if co.open_target > 0.5 { saw_cship_open = true; }
+                    if co.vel[2] < -0.01 { saw_cship_descend = true; }
+                }
+            }
+            let en = w30.bipeds.iter().filter(|b| b.active && !b.is_player && b.team == 1 && b.riding_obj_name_idx < 0).count();
+            if en > max_a30_enemies { max_a30_enemies = en; }
+            if saw_fp_chief && saw_lz_cship && saw_cship_open && max_a30_enemies >= 4 {
+                break;
+            }
+        }
+        std::println!(
+            "A30 PARITY: fp_chief={} lz_cship={} cship_open={} cship_descend={} cship_z=[{:.1}..{:.1}] unloaded_enemies={}",
+            saw_fp_chief, saw_lz_cship, saw_cship_open, saw_cship_descend, cship_z_min, cship_z_max, max_a30_enemies
+        );
+        assert!(saw_fp_chief, "Bug 6: a30 intro cutscene never entered camera_set_first_person chief!");
+        assert!(saw_lz_cship, "Bug 5: a30 lz_cship never spawned!");
+        assert!(saw_cship_descend, "Bug 5: a30 lz_cship never descended!");
+        assert!(saw_cship_open, "Bug 5: a30 lz_cship bay doors never opened!");
+        assert!(max_a30_enemies >= 4, "Bug 4: a30 Covenant enemies never unloaded/spawned! (got {})", max_a30_enemies);
+    }
+
 }

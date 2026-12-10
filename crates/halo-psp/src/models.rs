@@ -547,6 +547,10 @@ impl SharedAssets {
         let elite_m = self.find_model(ModelId::Elite);
         let grunt_m = self.find_model(ModelId::Grunt);
         let marine_m = self.find_model(ModelId::Marine);
+        let crewman_m = self.find_model(ModelId::Crewman);
+        let jackal_m = self.find_model(ModelId::Jackal);
+        let captain_m = self.find_model(ModelId::Captain);
+        let marine_unarm_m = self.find_model(ModelId::MarineUnarmored);
         let gren_m = self.find_model(ModelId::FragGrenade);
         let hog_m = self.find_model(ModelId::Warthog);
         let banshee_m = self.find_model(ModelId::Banshee);
@@ -645,7 +649,11 @@ impl SharedAssets {
             }
             let model = match b.model_id {
                 4 => grunt_m.or(elite_m),
-                5 => marine_m.or(elite_m),
+                5 => marine_m.or(marine_unarm_m).or(elite_m),
+                10 => crewman_m.or(marine_unarm_m).or(marine_m),
+                11 => jackal_m.or(grunt_m).or(elite_m),
+                12 => captain_m.or(crewman_m).or(marine_m),
+                13 => marine_unarm_m.or(marine_m),
                 _ => elite_m.or(grunt_m),
             };
             if let Some(m) = model {
@@ -663,7 +671,7 @@ impl SharedAssets {
                 } else {
                     0
                 };
-                if btint == 0 && b.model_id != 4 && b.model_id != 5 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
+                if btint == 0 && b.model_id == 3 && b.shield > 0.0 && edx * edx + edy * edy + edz * edz <= 12.0 * 12.0 {
                     btint = 0x0044_2418; // subtle Elite covenant shield/armor metallic sheen
                 }
                 tris += self.draw_skinned_model(

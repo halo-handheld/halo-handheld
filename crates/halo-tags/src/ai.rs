@@ -8,6 +8,8 @@ pub const ACTOR_CREWMAN: u8 = 1;
 pub const ACTOR_ELITE: u8 = 2;
 pub const ACTOR_GRUNT: u8 = 3;
 pub const ACTOR_JACKAL: u8 = 4;
+pub const ACTOR_CAPTAIN: u8 = 5;
+pub const ACTOR_MARINE_UNARMORED: u8 = 6;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
@@ -134,8 +136,12 @@ fn classify_actor_path(path: &str) -> (u8, u8, u8) {
         (ACTOR_GRUNT, TEAM_COVENANT, weapon)
     } else if low.contains("jackal") {
         (ACTOR_JACKAL, TEAM_COVENANT, weapon)
-    } else if low.contains("marine") {
+    } else if low.contains("captain") || low.contains("keyes") {
+        (ACTOR_CAPTAIN, TEAM_HUMAN, weapon)
+    } else if low.contains("marine_armored") {
         (ACTOR_MARINE, TEAM_HUMAN, weapon)
+    } else if low.contains("marine") {
+        (ACTOR_MARINE_UNARMORED, TEAM_HUMAN, weapon)
     } else {
         (ACTOR_CREWMAN, TEAM_HUMAN, weapon)
     }

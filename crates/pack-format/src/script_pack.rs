@@ -259,6 +259,7 @@ pub mod hs_op {
     pub const UNIT_ENTER_VEHICLE: u16 = 209;
     pub const UNIT_EXIT_VEHICLE: u16 = 210;
     pub const UNIT_SET_SEAT: u16 = 211;
+    pub const CINEMATIC_SET_NEAR_CLIP_DISTANCE: u16 = 242;
     pub const UNIT_STOP_CUSTOM_ANIMATION: u16 = 212;
     pub const UNIT_SET_EMOTION: u16 = 213;
     pub const UNIT_DOESNT_DROP_ITEMS: u16 = 214;
@@ -470,6 +471,7 @@ pub mod hs_op {
             "unit_enter_vehicle" => UNIT_ENTER_VEHICLE,
             "unit_exit_vehicle" => UNIT_EXIT_VEHICLE,
             "unit_set_seat" => UNIT_SET_SEAT,
+            "cinematic_set_near_clip_distance" => CINEMATIC_SET_NEAR_CLIP_DISTANCE,
             "unit_stop_custom_animation" => UNIT_STOP_CUSTOM_ANIMATION,
             "unit_set_emotion" => UNIT_SET_EMOTION,
             "unit_doesnt_drop_items" => UNIT_DOESNT_DROP_ITEMS,
@@ -790,6 +792,20 @@ pub struct ScriptPackHeader {
     pub cut_anims_off: u32,
     pub cut_frame_count: u32,
     pub cut_frames_off: u32,
+    pub mouth_clip_count: u32,
+    pub mouth_clips_off: u32,
+    pub mouth_bytes_len: u32,
+    pub mouth_bytes_off: u32,
+}
+
+/// Retail Xbox `snd!` per-tick `mouth_data` index entry for 1:1 Halo CE lip-sync (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackMouthClip {
+    pub sound_hash: u32,
+    pub byte_off: u32,
+    pub byte_len: u16,
+    pub _pad: u16,
 }
 
 pub fn parse_script_header(bytes: &[u8]) -> Option<&ScriptPackHeader> {
@@ -933,10 +949,29 @@ mod tests {
         assert_eq!(size_of::<PackCutsceneFlag>(), 24);
         assert_eq!(size_of::<PackCutsceneTitle>(), 44);
         assert_eq!(size_of::<PackHudMessage>(), 68);
-        assert_eq!(size_of::<ScriptPackHeader>(), 168);
+        assert_eq!(size_of::<ScriptPackHeader>(), 184);
         assert_eq!(hs_op::from_name("sleep_until"), hs_op::SLEEP_UNTIL);
         assert_eq!(hs_op::from_name("camera_set"), hs_op::CAMERA_SET);
         assert_eq!(hs_op::from_name("volume_test_objects"), hs_op::VOLUME_TEST_OBJECTS);
         assert_eq!(hs_op::from_name("device_set_position"), hs_op::DEVICE_SET_POSITION);
     }
+}
+
+pub fn script_mouth_clips<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [PackMouthClip] {
+    let off = hdr.mouth_clips_off as usize;
+    let cnt = hdr.mouth_clip_count as usize;
+    let sz = core::mem::size_of::<PackMouthClip>();
+    if cnt == 0 || off.checked_add(cnt * sz).map_or(true, |e| e > bytes.len()) {
+        return &[];
+    }
+    unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(off) as *const PackMouthClip, cnt) }
+}
+
+pub fn script_mouth_bytes<'a>(bytes: &'a [u8], hdr: &ScriptPackHeader) -> &'a [u8] {
+    let off = hdr.mouth_bytes_off as usize;
+    let len = hdr.mouth_bytes_len as usize;
+    if len == 0 || off.checked_add(len).map_or(true, |e| e > bytes.len()) {
+        return &[];
+    }
+    &bytes[off..off + len]
 }
