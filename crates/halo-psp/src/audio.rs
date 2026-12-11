@@ -384,7 +384,7 @@ pub fn init_mission_audio(
                 b"halo_aud_mix\0".as_ptr(),
                 audio_mixer_thread,
                 mix_prio,
-                24 * 1024,
+                32 * 1024,
                 ThreadAttributes::USER,
                 core::ptr::null_mut(),
             );

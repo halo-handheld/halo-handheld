@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use halo_prof::{elapsed_us, us_to_ms};
-use psp::sys::{self, IoOpenFlags, SceUid, ThreadAttributes};
+use psp::sys::{self, IoOpenFlags, IoWhence, SceUid, ThreadAttributes};
 
 const STATE_IDLE: u8 = 0;
 const STATE_LOADING: u8 = 1;
@@ -26,7 +26,7 @@ struct StreamShared {
     loaded_bsp: AtomicU32,
     loaded_bytes: AtomicU32,
     last_load_us: AtomicU32,
-    map_dir: [u8; 4], // e.g. *b"a10\0" or *b"a30\0"
+    map_dir: [u8; 16], // e.g. a10, a30, b30, bloodgulch, beavercreek
     slot_ptrs: [*mut u8; 2],
     slot_caps: [usize; 2],
 }
@@ -39,7 +39,7 @@ static mut STREAM: StreamShared = StreamShared {
     loaded_bsp: AtomicU32::new(u32::MAX),
     loaded_bytes: AtomicU32::new(0),
     last_load_us: AtomicU32::new(0),
-    map_dir: *b"a10\0",
+    map_dir: *b"a10\0\0\0\0\0\0\0\0\0\0\0\0\0",
     slot_ptrs: [ptr::null_mut(), ptr::null_mut()],
     slot_caps: [0, 0],
 };
@@ -96,9 +96,18 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
             continue;
         }
 
+        let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
+        sys::sceIoLseek(fd, 0, IoWhence::Set);
+        if fsize <= 40 || (fsize as usize) > cap {
+            sys::sceIoClose(fd);
+            sh.loaded_bytes.store(0, Ordering::Relaxed);
+            sh.state.store(STATE_ERROR, Ordering::Release);
+            continue;
+        }
+        let target_sz = fsize as usize;
         let mut total = 0usize;
-        while total < cap {
-            let chunk = (cap - total).min(READ_CHUNK_BYTES);
+        while total < target_sz {
+            let chunk = (target_sz - total).min(READ_CHUNK_BYTES);
             let n = sys::sceIoRead(fd, dst.add(total) as *mut c_void, chunk as u32);
             if n <= 0 {
                 break;
@@ -109,7 +118,7 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
         }
         sys::sceIoClose(fd);
 
-        if total > 40 {
+        if total == target_sz && total > 40 {
             sys::sceKernelDcacheWritebackRange(dst as *const c_void, total as u32);
             let t1 = sys::sceKernelGetSystemTimeLow();
             sh.last_load_us.store(elapsed_us(t0, t1), Ordering::Relaxed);
@@ -143,12 +152,15 @@ impl BspStreamer {
         slot_b_cap: usize,
         initial_len: usize,
     ) -> Self {
-        let mut dir = *b"a10\0";
-        if map_tag == "A30" {
-            dir = *b"a30\0";
+        let mut dir = [0u8; 16];
+        let src_dir: &[u8] = if map_tag == "A30" {
+            b"a30"
         } else if map_tag == "B30" {
-            dir = *b"b30\0";
-        }
+            b"b30"
+        } else {
+            b"a10"
+        };
+        dir[..src_dir.len()].copy_from_slice(src_dir);
         let sema = sys::sceKernelCreateSema(b"halo_stream_s\0".as_ptr(), 0, 0, 1, ptr::null_mut());
         let sh = &mut *(&raw mut STREAM);
         sh.sema = sema;
@@ -230,7 +242,8 @@ impl BspStreamer {
         self.request_prefetch(target_bsp);
         let sh = &*(&raw const STREAM);
         if blocking {
-            for _ in 0..400 {
+            // Up to 5.0 s wait so 6.4 MB BSPs (e.g. a10/bsp5) never time out on slower real PSP microSD cards
+            for _ in 0..2500 {
                 let st = sh.state.load(Ordering::Acquire);
                 if st == STATE_READY || st == STATE_ERROR {
                     break;
@@ -276,13 +289,19 @@ impl BspStreamer {
     pub fn reset_for_mission(&mut self, map_code: &str, bsp_len: usize, active_bsp: u16) {
         unsafe {
             let sh = &mut *(&raw mut STREAM);
+            // Wait for any in-flight background read to finish before changing map_dir/slots!
+            for _ in 0..2500 {
+                if sh.state.load(Ordering::Acquire) != STATE_LOADING {
+                    break;
+                }
+                sys::sceKernelDelayThread(2_000);
+            }
             let mb = map_code.as_bytes();
-            sh.map_dir = [
-                mb.first().copied().unwrap_or(b'a').to_ascii_lowercase(),
-                mb.get(1).copied().unwrap_or(b'1').to_ascii_lowercase(),
-                mb.get(2).copied().unwrap_or(b'0').to_ascii_lowercase(),
-                0,
-            ];
+            let mut dir = [0u8; 16];
+            for i in 0..mb.len().min(15) {
+                dir[i] = mb[i].to_ascii_lowercase();
+            }
+            sh.map_dir = dir;
             sh.state.store(STATE_IDLE, Ordering::Release);
             sh.loaded_bsp.store(u32::MAX, Ordering::Release);
             sh.loaded_bytes.store(0, Ordering::Release);

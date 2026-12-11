@@ -2161,12 +2161,13 @@ unsafe fn psp_main_inner() {
                         &[]
                     };
                     let use_b30_pvs = active_mission_id == 3 && is_outdoor && !vis_table.is_empty();
+                    let use_indoor_pvs = !is_outdoor && !in_space_cutscene && !vis_table.is_empty();
                     let (cam_cls, cam_cl_cnt) = if use_b30_pvs {
                         find_camera_clusters_pvs(clusters, vis_table, hdr.cluster_count, cam_pos)
                     } else {
                         find_camera_clusters(clusters, cam_pos)
                     };
-                    if use_b30_pvs && cam_cl_cnt > 0 {
+                    if (use_b30_pvs || use_indoor_pvs) && cam_cl_cnt > 0 {
                         let cl_n = (hdr.cluster_count as usize).min(256);
                         for j in 0..cl_n {
                             let mut vis = false;
@@ -2204,21 +2205,16 @@ unsafe fn psp_main_inner() {
                         if dist_sq > far_lim * far_lim {
                             continue;
                         }
-                        // Portal PVS for indoor levels AND Silent Cartographer (culls 38+ buried interior Forerunner rooms on b30!)
+                        // Portal PVS for indoor levels (including indoor cutscenes like a10 Bridge!) AND Silent Cartographer
+                        let indoor_guard_sq = if hs_cam_active { 4.5 * 4.5 } else { 2.5 * 2.5 };
                         if use_b30_pvs && b30_vis_mask_valid && dist_sq > 4.0 * 4.0 {
                             let in_mask = ci < 256 && ((b30_vis_mask[ci >> 6] >> (ci & 63)) & 1) != 0;
                             if !in_mask && !cluster_pvs_is_catchall(vis_table, hdr.cluster_count, ci as u32) {
                                 continue;
                             }
-                        } else if !is_outdoor && !hs_cam_active && cam_cl_cnt > 0 && !vis_table.is_empty() && dist_sq > 2.5 * 2.5 {
-                            let mut any_vis = false;
-                            for k in 0..cam_cl_cnt {
-                                if cluster_visible(vis_table, hdr.cluster_count, cam_cls[k], ci as u32) {
-                                    any_vis = true;
-                                    break;
-                                }
-                            }
-                            if !any_vis {
+                        } else if use_indoor_pvs && b30_vis_mask_valid && dist_sq > indoor_guard_sq {
+                            let in_mask = ci < 256 && ((b30_vis_mask[ci >> 6] >> (ci & 63)) & 1) != 0;
+                            if !in_mask {
                                 continue;
                             }
                         }

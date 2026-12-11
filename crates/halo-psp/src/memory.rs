@@ -78,13 +78,12 @@ impl BootMemory {
     /// Reserve the 40 MB PLAN.md boot map (19 MB mission + 3 MB display + 2x 9 MB section slots).
     /// Falls back cleanly to a smaller 14 MB map if MEMSIZE=1 (64 MB mode) is not active.
     pub fn reserve() -> Option<Self> {
-        let try_full = (
+        if let (Some(m), Some(a), Some(b), Some(d)) = (
             MemBlock::alloc(b"halo_mission\0", MISSION_ARENA_BYTES),
             MemBlock::alloc(b"halo_slot_a\0", SECTION_SLOT_BYTES),
             MemBlock::alloc(b"halo_slot_b\0", SECTION_SLOT_BYTES),
             MemBlock::alloc(b"halo_dlist\0", DISPLAY_BLOCK_BYTES),
-        );
-        if let (Some(m), Some(a), Some(b), Some(d)) = try_full {
+        ) {
             let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
             return Some(Self {
                 full_40mb: true,

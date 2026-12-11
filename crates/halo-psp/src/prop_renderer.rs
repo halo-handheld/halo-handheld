@@ -948,6 +948,8 @@ const EMPTY_DRAW_INST: DrawInst = DrawInst {
 static mut PROP_DRAW_LIST: [DrawInst; MAX_VISIBLE_PROPS] = [EMPTY_DRAW_INST; MAX_VISIBLE_PROPS];
 static mut PROP_DRAW_ORDER: [(u32, u16); MAX_VISIBLE_PROPS] = [(0, 0); MAX_VISIBLE_PROPS];
 static mut PROP_INST_BIPED_SLOT: [u8; MAX_VISIBLE_PROPS] = [u8::MAX; MAX_VISIBLE_PROPS];
+static mut PROP_BIPED_BONES: [[Mat4; 12]; 48] = [[Mat4::IDENTITY; 12]; 48];
+static mut PROP_PARENT_CACHE: [(u16, u16, u8, Mat4); 48] = [(u16::MAX, u16::MAX, u8::MAX, Mat4::IDENTITY); 48];
 
 // Strictly-interior BSP cluster assignment per static prop placement (cached lazily per BSP+PropPack).
 // `-1` = outdoor or near outdoor cluster boundary (always drawn within fog_end -> 0% pop risk).
@@ -1017,11 +1019,41 @@ unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_b
             }
         }
     }
-    if !found_ocean {
-        return;
-    }
     let Some(phdr) = parse_prop_header(prop_bytes) else { return };
     let placements = prop_placements(prop_bytes, phdr);
+    if !found_ocean {
+        // Indoor ship BSPs (e.g. a10 Pillar of Autumn Bridge/Hallways): conservatively assign ONLY
+        // props strictly inside ONE single non-catchall cluster (doorway/boundary props stay -1 -> zero pops!).
+        for (pi, pl) in placements.iter().enumerate().take(1024) {
+            let pos = pl.pos;
+            let pad = pl.radius.clamp(0.3, 1.5) + 0.35;
+            let mut touch_cnt = 0u32;
+            let mut single_cl: i16 = -1;
+            let mut touches_catchall = false;
+            for ci in 0..cl_cnt {
+                let cl = &clusters[ci];
+                if pos[0] < cl.aabb_min[0] - pad || pos[0] > cl.aabb_max[0] + pad
+                    || pos[1] < cl.aabb_min[1] - pad || pos[1] > cl.aabb_max[1] + pad
+                    || pos[2] < cl.aabb_min[2] - pad || pos[2] > cl.aabb_max[2] + pad
+                {
+                    continue;
+                }
+                if cluster_bit_set(&catchall_mask, ci) {
+                    touches_catchall = true;
+                    break;
+                }
+                touch_cnt += 1;
+                single_cl = ci as i16;
+                if touch_cnt > 1 {
+                    break;
+                }
+            }
+            if !touches_catchall && touch_cnt == 1 && single_cl >= 0 {
+                tbl[pi] = single_cl;
+            }
+        }
+        return;
+    }
     for (pi, pl) in placements.iter().enumerate().take(1024) {
         let pos = pl.pos;
         let pad = pl.radius.clamp(0.5, 4.0) + 1.5;
@@ -1098,7 +1130,7 @@ pub unsafe fn draw_world_props(
         ensure_prop_interior_pvs(bsp_bytes, bytes, world.script_vm.current_bsp as u8);
     }
     let interior_cl = &*(&raw const PROP_INTERIOR_CL);
-    let _ = is_outdoor;
+
 
     let list = &mut *(&raw mut PROP_DRAW_LIST);
     let mut cnt = 0usize;
@@ -1233,19 +1265,19 @@ pub unsafe fn draw_world_props(
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
         let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
         let anim_tick = ov.map_or(0u16, |o| o.anim_tick);
+        let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
+        let dx = wc[0] - cam_pos[0];
+        let dy = wc[1] - cam_pos[1];
+        let dz = wc[2] - cam_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
         if let Some(vmask) = vis_cluster_mask {
-            if pl_idx < 1024 && ov.map_or(true, |o| !o.has_pos) {
+            if pl_idx < 1024 && d2 > 6.0 * 6.0 && ov.map_or(true, |o| !o.has_pos) {
                 let icl = interior_cl[pl_idx];
                 if icl >= 0 && !cluster_bit_set(vmask, icl as usize) {
                     continue;
                 }
             }
         }
-        let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
-        let dx = wc[0] - cam_pos[0];
-        let dy = wc[1] - cam_pos[1];
-        let dz = wc[2] - cam_pos[2];
-        let d2 = dx * dx + dy * dy + dz * dz;
         let is_veh_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
             (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
         });
@@ -1257,7 +1289,8 @@ pub unsafe fn draw_world_props(
         if track_id != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
             crate::persist::mark_visible(track_id as usize);
         }
-        let lim = if !is_outdoor && ((not_auto && in_cinematic) || pl.radius >= 15.0) {
+        let is_space_scale = fog_end > 500.0;
+        let lim = if is_space_scale && ((not_auto && in_cinematic) || pl.radius >= 15.0) {
             2500.0 + br
         } else {
             fog_lim
@@ -1265,7 +1298,7 @@ pub unsafe fn draw_world_props(
         if d2 > lim * lim {
             continue;
         }
-        if !(!is_outdoor && not_auto && in_cinematic && pl.radius >= 8.0) && !in_view {
+        if !(is_space_scale && not_auto && in_cinematic && pl.radius >= 8.0) && !in_view {
             continue;
         }
         let Some(md) = models.get(pl.model_index as usize) else { continue };
@@ -1313,7 +1346,7 @@ pub unsafe fn draw_world_props(
         if !m.active || m.model_index == u16::MAX || (m.bsp_mask & bsp_bit) == 0 {
             continue;
         }
-        if vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && m.pos[2] + m.radius < -4.0 {
+        if is_outdoor && vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && m.pos[2] + m.radius < -4.0 {
             continue;
         }
         let (wc, br) = world_bound(m.pos, m.rot, m.model_index, m.radius);
@@ -1365,7 +1398,7 @@ pub unsafe fn draw_world_props(
         if !pk.active || pk.model_index == u16::MAX || (pk.bsp_mask & bsp_bit) == 0 {
             continue;
         }
-        if vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && pk.pos[2] < -4.5 {
+        if is_outdoor && vis_cluster_mask.is_some() && cam_pos[2] > -2.0 && pk.pos[2] < -4.5 {
             continue;
         }
         let dx = pk.pos[0] - cam_pos[0];
@@ -1494,14 +1527,14 @@ pub unsafe fn draw_world_props(
 
     // Option A: Pre-evaluate VFPU hierarchical skeletal matrices (with 6-tick smooth cross-clip blending)
     // and cache parent transforms + models for exact named-marker `objects_attach` / `vehicle_load_magic`!
-    let mut biped_bones = [[Mat4::IDENTITY; 12]; 48];
+    let biped_bones = &mut *(&raw mut PROP_BIPED_BONES);
     let inst_biped_slot = &mut *(&raw mut PROP_INST_BIPED_SLOT);
     for s in inst_biped_slot[..cnt].iter_mut() {
         *s = u8::MAX;
     }
     let mut biped_slot_cnt = 0usize;
     // `(name_idx, model_idx, biped_slot, m_world)`
-    let mut parent_cache = [(u16::MAX, u16::MAX, u8::MAX, Mat4::IDENTITY); 48];
+    let parent_cache = &mut *(&raw mut PROP_PARENT_CACHE);
     let mut parent_cache_cnt = 0usize;
     let cur_tick = world.hs_vm.ticks_executed;
 
