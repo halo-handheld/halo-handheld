@@ -124,6 +124,19 @@ static FP_WEAPON_VERTS: [ColorVert; 36] = [
 
 const SKY_SEGS: usize = 16;
 const SKY_VERTS_COUNT: usize = SKY_SEGS * 15;
+#[derive(Clone, Copy)]
+struct DrawCmd {
+    sort_key: u32,
+    cluster_idx: u16,
+    batch_idx: u16,
+}
+
+static mut BSP_DRAW_CMDS: [DrawCmd; 2048] = [DrawCmd { sort_key: 0, cluster_idx: 0, batch_idx: 0 }; 2048];
+static mut BSP_VIS_PAIRS: [(usize, f32); 256] = [(0, 0.0); 256];
+static mut BSP_VIS_CLUSTERS: [usize; 256] = [0; 256];
+static mut BSP_FT_ORDER: [(usize, f32); 256] = [(0, 0.0); 256];
+static mut BSP_FAR_LIST: [usize; 256] = [0; 256];
+
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
 const SPACE_STAR_COUNT: usize = 128;
@@ -218,11 +231,26 @@ fn try_load_file(candidates: &[&[u8]], dst: &mut [u8]) -> Option<(usize, usize)>
             if fd.0 < 0 {
                 continue;
             }
-            let n = sys::sceIoRead(fd, dst.as_mut_ptr() as *mut c_void, dst.len() as u32);
+            let fsize = sys::sceIoLseek(fd, 0, sys::IoWhence::End);
+            let _ = sys::sceIoLseek(fd, 0, sys::IoWhence::Set);
+            if fsize <= 0 || (fsize as usize) > dst.len() {
+                sys::sceIoClose(fd);
+                continue;
+            }
+            let want = fsize as usize;
+            let mut got = 0usize;
+            while got < want {
+                let chunk = (want - got).min(256 * 1024);
+                let n = sys::sceIoRead(fd, dst.as_mut_ptr().add(got) as *mut c_void, chunk as u32);
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
             sys::sceIoClose(fd);
-            if n > 0 {
-                sys::sceKernelDcacheWritebackRange(dst.as_ptr() as *const c_void, n as u32);
-                return Some((n as usize, ci));
+            if got == want {
+                sys::sceKernelDcacheWritebackRange(dst.as_ptr() as *const c_void, got as u32);
+                return Some((got, ci));
             }
         }
     }
@@ -864,14 +892,14 @@ unsafe fn psp_main_inner() {
     }
 
     // Initialize World in mission arena (no stack blowup!)
-    world_ptr.write(World::new(spawn_pos, spawn_facing));
+    World::init_in_place(world_ptr, spawn_pos, spawn_facing);
     let world: &mut World = &mut *world_ptr;
 
     // Step 3.1 & 4.1: Load mission shared.hpak (models + cooked encounters/squads/firing positions)
     let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
-    const SHARED_PACK_CAP: usize = 4 * 1024 * 1024;
+    const SHARED_PACK_CAP: usize = 3584 * 1024;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
@@ -1017,7 +1045,7 @@ unsafe fn psp_main_inner() {
     let mut controls_cfg = load_controls_bin();
     apply_controls_to_world(world, &controls_cfg);
 
-    let audio_bank_cap = 1024 * 1024;
+    let audio_bank_cap = 640 * 1024;
     let audio_bank_ptr = boot_mem
         .mission_arena
         .alloc_aligned(audio_bank_cap, 16)
@@ -1129,7 +1157,7 @@ unsafe fn psp_main_inner() {
     init_sky_dome(last_sky_dome_abgr);
 
     let dl_ptr0 = boot_mem.display_block.ptr as *mut c_void;
-    let dl_ptr1 = boot_mem.display_block.ptr.add(1024 * 1024) as *mut c_void;
+    let dl_ptr1 = boot_mem.display_block.ptr.add(boot_mem.display_block.len / 2) as *mut c_void;
     let dlists = [dl_ptr0, dl_ptr1];
 
     sys::sceGuInit();
@@ -1658,7 +1686,7 @@ unsafe fn psp_main_inner() {
                 } else {
                     rec_inp_flush();
                     rec_inp_reset();
-                    *world = World::new(sp, sf);
+                    world.reset_in_place(sp, sf);
                     world.difficulty = menu.selected_difficulty;
                     world.script_vm.mission_id = active_mission_id;
                     world.script_vm.current_bsp = target_bsp;
@@ -2155,7 +2183,7 @@ unsafe fn psp_main_inner() {
                         b30_vis_mask_valid = true;
                     }
 
-                    let mut vis_pairs = [(0usize, 0.0f32); 256];
+                    let vis_pairs = &mut *(&raw mut BSP_VIS_PAIRS);
                     let mut vis_count = 0usize;
                     for (ci, cl) in clusters.iter().enumerate() {
                         if cl.vertex_count == 0 {
@@ -2210,7 +2238,7 @@ unsafe fn psp_main_inner() {
                         vis_pairs[j] = key;
                     }
                     let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
-                    let mut vis_clusters = [0usize; 256];
+                    let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
                     // Change 5: Draw EVERY visible map chunk (never skip a chunk or leave a gap!).
@@ -2231,13 +2259,7 @@ unsafe fn psp_main_inner() {
 
                     // Collect visible batches and sort by (preset, texture_index, cluster) so each
                     // texture binds AT MOST ONCE per frame per pass (~19 changes instead of ~195!).
-                    #[derive(Clone, Copy)]
-                    struct DrawCmd {
-                        sort_key: u32, // (preset << 24) | (tex_idx << 8) | (cluster_idx & 0xFF)
-                        cluster_idx: u16,
-                        batch_idx: u16,
-                    }
-                    let mut cmds = [DrawCmd { sort_key: 0, cluster_idx: 0, batch_idx: 0 }; 2048];
+                    let cmds = &mut *(&raw mut BSP_DRAW_CMDS);
                     let mut cmd_count = 0usize;
 
                     for &ci in &vis_clusters[..vis_count] {
@@ -2393,7 +2415,7 @@ unsafe fn psp_main_inner() {
                         let mut near_tile_tris = 0u32;
                         apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
 
-                        let mut ft_order = [(0usize, 0.0f32); 256];
+                        let ft_order = &mut *(&raw mut BSP_FT_ORDER);
                         let mut ft_cnt = 0usize;
                         for (ti, tile) in far_tiles.iter().enumerate().take(256) {
                             if !frustum.intersects_aabb(tile.aabb_min, tile.aabb_max) {
@@ -2418,7 +2440,7 @@ unsafe fn psp_main_inner() {
                             }
                             ft_order[j] = key;
                         }
-                        let mut far_list = [0usize; 256];
+                        let far_list = &mut *(&raw mut BSP_FAR_LIST);
                         let mut far_list_len = 0usize;
                         for &(ti, depth) in &ft_order[..ft_cnt] {
                             let tile = &far_tiles[ti];
@@ -2845,6 +2867,7 @@ unsafe fn psp_main_inner() {
         }
 
         // Tier 3: Kick GE asynchronously so CPU runs next tick's HaloScript/AI/Physics IN PARALLEL with GE rasterization!
+        sys::sceKernelDcacheWritebackAll();
         ge_kick_us = sys::sceKernelGetSystemTimeLow();
         sys::sceGuFinish();
         let sync_now = record_video || frame_idx == 0;

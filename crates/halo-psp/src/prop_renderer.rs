@@ -24,10 +24,10 @@ use psp::sys::{
 };
 use psp_math::{Mat4, Vec3};
 
-const PROP_PACK_CAP: usize = 12 * 1024 * 1024;
+const PROP_PACK_CAP: usize = 9216 * 1024;
 const MAX_VISIBLE_PROPS: usize = 1024;
 /// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 36,864 x 20 B = 1.44 MB`).
-const SKIN_VERTS_PER_FRAME: usize = 81_920;
+const SKIN_VERTS_PER_FRAME: usize = 36_864;
 const MAX_BLEND_SLOTS: usize = 64;
 const BLEND_TICKS: u8 = 6;
 
@@ -291,11 +291,20 @@ pub unsafe fn load_map_props(
         sys::sceIoClose(fd);
         return (0, 0);
     }
-    let got = sys::sceIoRead(fd, PROP_PACK.buf_ptr as *mut c_void, sz as u32);
+    let mut got = 0usize;
+    while got < sz {
+        let chunk = (sz - got).min(256 * 1024);
+        let n = sys::sceIoRead(fd, PROP_PACK.buf_ptr.add(got) as *mut c_void, chunk as u32);
+        if n <= 0 {
+            break;
+        }
+        got += n as usize;
+    }
     sys::sceIoClose(fd);
-    if got <= 0 || got as usize != sz {
+    if got != sz {
         return (0, 0);
     }
+    sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
     if parse_prop_header(slice).is_none() {
         return (0, 0);
@@ -976,27 +985,34 @@ unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_b
     }
     let cl_cnt = (hdr.cluster_count as usize).min(clusters.len()).min(256);
 
+    // Precompute synthetic catchall cluster mask ONCE (O(C^2) = ~11k ops instead of 10.6M ops on PSP 333 MHz!)
+    let mut catchall_mask = [0u64; 4];
+    for ci in 0..cl_cnt {
+        let mut vis_n = 0usize;
+        for j in 0..cl_cnt {
+            if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
+                vis_n += 1;
+            }
+        }
+        if vis_n * 100 >= cl_cnt * 95 {
+            catchall_mask[ci >> 6] |= 1u64 << (ci & 63);
+        }
+    }
     // Identify ocean/open-sky clusters (wide >200 wu outdoor ocean planes, e.g. b30 clusters 9,12,15,18)
     let mut outdoor_vis = [0u64; 4];
     let mut found_ocean = false;
     for ci in 0..cl_cnt {
+        if cluster_bit_set(&catchall_mask, ci) {
+            continue;
+        }
         let cl = &clusters[ci];
         let span_x = cl.aabb_max[0] - cl.aabb_min[0];
         let span_y = cl.aabb_max[1] - cl.aabb_min[1];
         if span_x > 200.0 && span_y > 200.0 {
-            // Exclude synthetic catchall clusters that mark >=95% visible
-            let mut vis_n = 0usize;
+            found_ocean = true;
             for j in 0..cl_cnt {
                 if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
-                    vis_n += 1;
-                }
-            }
-            if vis_n < (cl_cnt * 95) / 100 {
-                found_ocean = true;
-                for j in 0..cl_cnt {
-                    if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
-                        outdoor_vis[j >> 6] |= 1u64 << (j & 63);
-                    }
+                    outdoor_vis[j >> 6] |= 1u64 << (j & 63);
                 }
             }
         }
@@ -1009,11 +1025,14 @@ unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_b
     for (pi, pl) in placements.iter().enumerate().take(1024) {
         let pos = pl.pos;
         let pad = pl.radius.clamp(0.5, 4.0) + 1.5;
-        // If expanded sphere touches ANY outdoor-visible cluster (excluding catchall), keep outdoor (-1)
+        // If expanded sphere touches ANY non-catchall outdoor-visible cluster, keep outdoor (-1)
         let mut touches_outdoor = false;
         let mut best_int: i16 = -1;
         let mut best_vol = f32::MAX;
         for ci in 0..cl_cnt {
+            if cluster_bit_set(&catchall_mask, ci) {
+                continue;
+            }
             let cl = &clusters[ci];
             if pos[0] < cl.aabb_min[0] - pad || pos[0] > cl.aabb_max[0] + pad
                 || pos[1] < cl.aabb_min[1] - pad || pos[1] > cl.aabb_max[1] + pad
@@ -1022,17 +1041,8 @@ unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_b
                 continue;
             }
             if cluster_bit_set(&outdoor_vis, ci) {
-                // Ignore catchall cluster (e.g. b30 cluster 105)
-                let mut vis_n = 0usize;
-                for j in 0..cl_cnt {
-                    if pack_format::cluster_visible(vis_table, hdr.cluster_count, ci as u32, j as u32) {
-                        vis_n += 1;
-                    }
-                }
-                if vis_n < (cl_cnt * 95) / 100 {
-                    touches_outdoor = true;
-                    break;
-                }
+                touches_outdoor = true;
+                break;
             } else if pos[0] >= cl.aabb_min[0] && pos[0] <= cl.aabb_max[0]
                 && pos[1] >= cl.aabb_min[1] && pos[1] <= cl.aabb_max[1]
                 && pos[2] >= cl.aabb_min[2] && pos[2] <= cl.aabb_max[2]

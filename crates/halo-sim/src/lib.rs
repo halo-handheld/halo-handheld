@@ -457,6 +457,70 @@ pub struct World {
 }
 
 impl World {
+    /// Zero-stack in-place initializer for real PSP-3000 (avoids allocating an 83 KB `World` temporary on the 256 KB MIPS stack!).
+    pub unsafe fn init_in_place(dst: *mut Self, spawn_pos: [f32; 3], spawn_facing: f32) {
+        core::ptr::write_bytes(dst as *mut u8, 0, core::mem::size_of::<Self>());
+        let w = &mut *dst;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        w.sleeping_enabled = true;
+        w.psp_aim_assist_override = true;
+        w.aim_assist_mode = controls::AimAssistMode::Psp;
+        w.look_sensitivity = 1.0;
+        w.controls = BindingTable::stick_aims_preset();
+        for b in &mut w.bipeds {
+            *b = Biped::EMPTY;
+        }
+        for p in &mut w.projectiles {
+            *p = Projectile::EMPTY;
+        }
+        for pt in &mut w.particles {
+            *pt = Particle::EMPTY;
+        }
+        for d in &mut w.decals {
+            *d = Decal::EMPTY;
+        }
+        w.next_decal_id = 1;
+        for a in &mut w.ai {
+            *a = AiState::EMPTY;
+        }
+        for se in &mut w.sounds {
+            *se = SoundEvent::EMPTY;
+        }
+        w.rng_state = 0x1357_9BDF;
+        w.script_vm = ScriptVm::EMPTY;
+        w.spawn_pos = spawn_pos;
+        w.spawn_facing = spawn_facing;
+        for v in &mut w.vehicles {
+            *v = Vehicle::EMPTY;
+        }
+        w.audio_queue = audio::AudioQueue::new();
+        w.fp_weapon = fp_weapon::FpWeaponController::new(WeaponKind::AssaultRifle);
+        w.gameplay = pack_format::prop_pack::PackGameplayGlobals::default();
+        w.starting_profile = pack_format::prop_pack::PackStartingProfile::default();
+        for m in &mut w.machines {
+            *m = props::SimMachine::EMPTY;
+        }
+        for pk in &mut w.pickups {
+            *pk = props::SimPickup::EMPTY;
+        }
+        w.pickup_hud = props::PickupHudState::EMPTY;
+        w.pickup_model_idx = [u16::MAX; 9];
+        w.hs_vm = hs_vm::HsVm::EMPTY;
+        w.broken_glass = [u32::MAX; 48];
+        let mut player = Biped::EMPTY;
+        player.active = true;
+        player.sleeping = false;
+        player.is_player = true;
+        player.team = TEAM_HUMAN;
+        player.pos = spawn_pos;
+        player.yaw = spawn_facing;
+        w.bipeds[0] = player;
+    }
+
+    pub fn reset_in_place(&mut self, spawn_pos: [f32; 3], spawn_facing: f32) {
+        unsafe { Self::init_in_place(self as *mut Self, spawn_pos, spawn_facing) }
+    }
+
     pub fn new(spawn_pos: [f32; 3], spawn_facing: f32) -> Self {
         let mut w = Self {
             tick_count: 0,

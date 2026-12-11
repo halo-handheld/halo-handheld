@@ -5,9 +5,13 @@ use halo_prof::Arena;
 use psp::sys::{self, SceSysMemBlockTypes, SceSysMemPartitionId, SceUid};
 
 pub const MB: usize = 1024 * 1024;
-pub const MISSION_ARENA_BYTES: usize = 28 * MB;
-pub const SECTION_SLOT_BYTES: usize = 8 * MB;
-pub const DISPLAY_BLOCK_BYTES: usize = 3 * MB;
+pub const KB: usize = 1024;
+/// Real PSP-3000 (`MEMSIZE=1`) safe boot map: 20 + 7 + 7 + 2 = 36 MB total
+/// (leaves ~10 MB free in user partition even under ARK-4 CFW + plugins, while comfortably
+/// fitting every mission arena allocation ~18.4 MB and largest BSP `a10/bsp5` 6.40 MB / `b30/bsp0` 6.25 MB!).
+pub const MISSION_ARENA_BYTES: usize = 20 * MB;
+pub const SECTION_SLOT_BYTES: usize = 7 * MB;
+pub const DISPLAY_BLOCK_BYTES: usize = 2 * MB;
 
 #[allow(dead_code)]
 pub struct MemBlock {
@@ -91,12 +95,12 @@ impl BootMemory {
                 display_block: d,
             });
         }
-        // Intermediate PSP-3000 fallback (41 MB total) if kernel free block is slightly under 47 MB
+        // Intermediate PSP-3000 fallback (33.5 MB total) if heavy CFW plugins fragment user RAM
         if let (Some(m), Some(a), Some(b), Some(d)) = (
-            MemBlock::alloc(b"halo_m_22\0", 22 * MB),
-            MemBlock::alloc(b"halo_a_8\0", 8 * MB),
-            MemBlock::alloc(b"halo_b_8\0", 8 * MB),
-            MemBlock::alloc(b"halo_d_3\0", 3 * MB),
+            MemBlock::alloc(b"halo_m_20\0", 20 * MB),
+            MemBlock::alloc(b"halo_a_65\0", 6656 * KB),
+            MemBlock::alloc(b"halo_b_65\0", 6656 * KB),
+            MemBlock::alloc(b"halo_d_15\0", 1536 * KB),
         ) {
             let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
             return Some(Self {
@@ -108,11 +112,11 @@ impl BootMemory {
                 display_block: d,
             });
         }
-        // Fallback for 32 MB mode (without MEMSIZE=1)
-        let m = MemBlock::alloc(b"halo_m_fb\0", 4 * MB)?;
-        let a = MemBlock::alloc(b"halo_a_fb\0", 5 * MB)?;
-        let b = MemBlock::alloc(b"halo_b_fb\0", 2 * MB)?;
-        let d = MemBlock::alloc(b"halo_d_fb\0", 2 * MB)?;
+        // Fallback for 32 MB PSP-1000 mode (without MEMSIZE=1): still fits 6.25 MB b30/bsp0 without truncating!
+        let m = MemBlock::alloc(b"halo_m_fb\0", 10 * MB)?;
+        let a = MemBlock::alloc(b"halo_a_fb\0", 6656 * KB)?;
+        let b = MemBlock::alloc(b"halo_b_fb\0", 1536 * KB)?;
+        let d = MemBlock::alloc(b"halo_d_fb\0", 1 * MB)?;
         let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
         Some(Self {
             full_40mb: false,

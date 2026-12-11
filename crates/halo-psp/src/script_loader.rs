@@ -7,7 +7,7 @@ use halo_prof::Arena;
 use halo_sim::World;
 use psp::sys::{self, IoOpenFlags, IoWhence};
 
-const SCRIPT_PACK_CAP: usize = 2048 * 1024;
+const SCRIPT_PACK_CAP: usize = 1024 * 1024;
 
 struct ScriptPackSlot {
     buf_ptr: *mut u8,
@@ -69,11 +69,20 @@ pub unsafe fn load_map_scripts(world: &mut World, map_dir: &str) -> bool {
         sys::sceIoClose(fd);
         return false;
     }
-    let read = sys::sceIoRead(fd, SCRIPT_PACK.buf_ptr as *mut c_void, sz as u32) as usize;
+    let mut read = 0usize;
+    while read < sz {
+        let chunk = (sz - read).min(256 * 1024);
+        let n = sys::sceIoRead(fd, SCRIPT_PACK.buf_ptr.add(read) as *mut c_void, chunk as u32);
+        if n <= 0 {
+            break;
+        }
+        read += n as usize;
+    }
     sys::sceIoClose(fd);
-    if read < 80 {
+    if read != sz || read < 80 {
         return false;
     }
+    sys::sceKernelDcacheWritebackRange(SCRIPT_PACK.buf_ptr as *const c_void, read as u32);
     SCRIPT_PACK.len = read;
     let bytes = core::slice::from_raw_parts(SCRIPT_PACK.buf_ptr, read);
     world.load_script_pack(bytes)
