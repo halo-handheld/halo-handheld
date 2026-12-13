@@ -91,6 +91,15 @@ impl FpWeaponController {
             (WeaponKind::PlasmaPistol, FpAnimState::ThrowGrenade) => 37,
             (WeaponKind::PlasmaPistol, FpAnimState::Posing) => 119,
 
+            (WeaponKind::SniperRifle, FpAnimState::Firing) => 16,
+            (WeaponKind::SniperRifle, FpAnimState::ReloadFull) => 72,
+            (WeaponKind::SniperRifle, FpAnimState::ReloadEmpty) => 90,
+            (WeaponKind::SniperRifle, FpAnimState::Ready) => 32,
+            (WeaponKind::SniperRifle, FpAnimState::PutAway) => 11,
+            (WeaponKind::SniperRifle, FpAnimState::Melee) => 36,
+            (WeaponKind::SniperRifle, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::SniperRifle, FpAnimState::Posing) => 110,
+
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,

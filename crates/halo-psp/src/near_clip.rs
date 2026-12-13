@@ -116,7 +116,16 @@ pub fn aabb_crosses_near(
 }
 
 const FLUSH_CAP: usize = 264; // 88 triangles per sceGuGetMemory chunk (~6.3 KB)
+/// Real PSP-3000 safety guard: cap per-frame dynamic `sceGuGetMemory` clipped vertex bytes well below
+/// the 1 MB display list ceiling so a heavy indoor frame can NEVER overflow the display list!
+const MAX_CLIP_BYTES_PER_FRAME: usize = 480 * 1024;
 static mut CLIP_STAGE: [ClippedVert; FLUSH_CAP] = [ClippedVert::ZERO; FLUSH_CAP];
+static mut CLIP_FRAME_BYTES: usize = 0;
+
+#[inline]
+pub unsafe fn begin_frame() {
+    CLIP_FRAME_BYTES = 0;
+}
 
 #[inline]
 unsafe fn flush_stage(cnt: &mut usize) {
@@ -125,7 +134,13 @@ unsafe fn flush_stage(cnt: &mut usize) {
         *cnt = 0;
         return;
     }
-    let bytes = (n * size_of::<ClippedVert>()) as i32;
+    let bytes_u = n * size_of::<ClippedVert>();
+    if CLIP_FRAME_BYTES + bytes_u > MAX_CLIP_BYTES_PER_FRAME {
+        *cnt = 0;
+        return;
+    }
+    CLIP_FRAME_BYTES += bytes_u;
+    let bytes = bytes_u as i32;
     let dst = sys::sceGuGetMemory(bytes) as *mut ClippedVert;
     if !dst.is_null() {
         ptr::copy_nonoverlapping(core::ptr::addr_of!(CLIP_STAGE) as *const ClippedVert, dst, n);

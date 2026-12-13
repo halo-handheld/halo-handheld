@@ -102,6 +102,10 @@ pub struct AiState {
     pub stuck_ticks: u8,
     /// Map-control waypoint cursor for multiplayer bot roaming (Blood Gulch / Battle Creek).
     pub patrol_wp: u8,
+    /// Human-like target acquisition delay before opening fire on a newly spotted target.
+    pub react_ticks: u8,
+    /// Tactical strafe-jump cooldown so bots jump naturally during duels without bunny-hop spam.
+    pub jump_cd: u8,
     pub prev_pos: [f32; 3],
 }
 
@@ -136,6 +140,8 @@ impl AiState {
         melee_cd: 0,
         stuck_ticks: 0,
         patrol_wp: 0,
+        react_ticks: 0,
+        jump_cd: 45,
         prev_pos: [0.0; 3],
     };
 }
@@ -364,7 +370,7 @@ fn actor_sight_range_wu(actor_kind: u8) -> f32 {
 
 fn actor_move_speed_wu(actor_kind: u8, behavior: AiBehavior, evading: bool) -> f32 {
     let base = match actor_kind {
-        7 => 2.15,     // Spartan Bot (matches Master Chief sprint speed!)
+        7 => 1.85,     // Spartan Bot (agile tactical stride, not hyper-sprint tanking)
         2 => 1.80,     // Elite (agile Covenant warrior)
         0 | 1 | 5 | 6 => 1.55, // Marine
         _ => 1.25,     // Grunt / Jackal
@@ -508,7 +514,7 @@ impl World {
                 b.grenades = 1;
             }
         }
-        if team == TEAM_COVENANT {
+        if team == TEAM_COVENANT && actor_kind != 7 {
             let vscale = self.difficulty.enemy_vitality_scale();
             b.health *= vscale;
             b.max_health *= vscale;
@@ -831,6 +837,8 @@ impl World {
         self.ai[idx].strafe_ticks = self.ai[idx].strafe_ticks.saturating_sub(dt_scale as u8);
         self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.saturating_sub(dt_scale as u8);
         self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_scale as u8);
+        self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_scale as u8);
+        self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_scale as u8);
 
         let (sy, cy) = sim_sin_cos(my_yaw);
         let fwd_xy = [cy, sy];
@@ -920,9 +928,22 @@ impl World {
         self.ai[idx].heard_target = heard_pos.is_some();
 
         if let Some((ti, _dist, tpos)) = best_seen {
+            let switched_tgt = self.ai[idx].target_idx != ti as i16;
+            if switched_tgt && !self.ai[idx].seen_target {
+                // Human-like target acquisition reaction delay (prevents 0-frame aimbot snapping!)
+                let base_react = match self.difficulty {
+                    pack_format::campaign::Difficulty::Easy => 18u8,
+                    pack_format::campaign::Difficulty::Normal => 13u8,
+                    pack_format::campaign::Difficulty::Heroic => 7u8,
+                    pack_format::campaign::Difficulty::Legendary => 3u8,
+                };
+                self.ai[idx].react_ticks = base_react + ((self.next_rand_u32() % 8) as u8);
+            }
             self.ai[idx].target_idx = ti as i16;
             self.ai[idx].last_known_pos = tpos;
             self.ai[idx].alert_ticks = 240;
+            // Squad alert (only notify nearby UNENGAGED allies within 8 wu so MP teams don't 5v1 dogpile the player!)
+            let comm_r2 = if is_mp_bot { 7.5 * 7.5 } else { 11.0 * 11.0 };
             for ai_i in 0..MAX_BIPEDS {
                 if ai_i == idx || ai_i == self.player_index {
                     continue;
@@ -932,15 +953,14 @@ impl World {
                     && self.bipeds[ai_i].team == my_team
                     && self.ai[ai_i].enabled
                     && !self.ai[ai_i].seen_target
-                    && dist_sq_3(my_pos, self.bipeds[ai_i].pos) <= 12.0 * 12.0
+                    && self.ai[ai_i].target_idx < 0
+                    && dist_sq_3(my_pos, self.bipeds[ai_i].pos) <= comm_r2
                 {
                     self.ai[ai_i].last_known_pos = tpos;
-                    if self.ai[ai_i].alert_ticks < 180 {
-                        self.ai[ai_i].alert_ticks = 180;
+                    if self.ai[ai_i].alert_ticks < 150 {
+                        self.ai[ai_i].alert_ticks = 150;
                     }
-                    if self.ai[ai_i].target_idx < 0 {
-                        self.ai[ai_i].target_idx = ti as i16;
-                    }
+                    self.ai[ai_i].target_idx = ti as i16;
                 }
             }
         } else if let Some(hpos) = heard_pos {
@@ -1014,7 +1034,7 @@ impl World {
             AiBehavior::Idle
         } else if actor_kind == 3 && (my_health < 20.0 || nearby_dead_elite) {
             AiBehavior::Flee
-        } else if my_max_shield > 0.0 && my_shield < 18.0 {
+        } else if my_max_shield > 0.0 && my_shield < (my_max_shield * 0.36) {
             if prev_behavior != AiBehavior::TakeCover && (actor_kind == 2 || actor_kind == 7) {
                 self.ai[idx].evade_ticks = 14;
                 self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
@@ -1022,7 +1042,7 @@ impl World {
             AiBehavior::TakeCover
         } else if prev_behavior == AiBehavior::TakeCover
             && my_max_shield > 0.0
-            && my_shield < (my_max_shield * 0.65)
+            && my_shield < (my_max_shield * 0.78)
         {
             AiBehavior::TakeCover
         } else if best_seen.is_some() {
@@ -1158,22 +1178,51 @@ impl World {
                         let side = self.ai[idx].strafe_dir as f32;
                         let nx = dx / dist;
                         let ny = dy / dist;
-                        let (push, strafe_w) = if (actor_kind == 2 || actor_kind == 7) && dist < 2.3 && self.ai[idx].melee_cd == 0 {
-                            (1.0, 0.20)
-                        } else if self.ai[idx].evade_ticks > 0 {
-                            (-0.15, 1.15)
-                        } else if dist > 9.5 {
-                            (0.85, 0.45)
-                        } else if dist > 5.0 {
-                            (0.45, 0.85)
-                        } else if dist < 1.9 {
-                            (-0.50, 0.90)
-                        } else {
-                            (0.05, 0.95)
+                        // Weapon-specific Halo CE tactical engagement ranges (NO more suicidal W-key forward tanking!):
+                        // - Sniper (4): holds high-ground 18..50 wu, backs off to cover if rushed (<14 wu)!
+                        // - Pistol (1): mid-range marksman 9..22 wu, heavy lateral strafing!
+                        // - AR / Plasma Rifle (0/2): flanks at 6..15 wu (45-75 deg arc) instead of nose-rushing!
+                        let (ideal_min, ideal_max) = match weapon_kind {
+                            4 => (16.0f32, 46.0f32),
+                            1 => (9.0f32, 20.0f32),
+                            _ => (5.8f32, 13.5f32),
                         };
+                        let (push, strafe_w) = if (actor_kind == 2 || actor_kind == 7)
+                            && weapon_kind != 4
+                            && dist < 1.75
+                            && self.ai[idx].melee_cd == 0
+                        {
+                            (0.85, 0.35)
+                        } else if self.ai[idx].evade_ticks > 0 {
+                            (-0.25, 1.15)
+                        } else if dist > ideal_max + 8.0 {
+                            // Advance at a flanking diagonal, never straight down the enemy's sights
+                            (0.55, 0.78)
+                        } else if dist > ideal_max {
+                            (0.28, 0.95)
+                        } else if dist < ideal_min {
+                            // Backpedal & strafe to preserve tactical distance!
+                            (-0.58, 0.92)
+                        } else {
+                            // Inside optimal range: pure lateral strafe + subtle weaving
+                            (0.0, 1.0)
+                        };
+                        // Occasional natural Halo CE combat strafe-jump for Spartan bots in open duels
+                        if actor_kind == 7
+                            && weapon_kind != 4
+                            && self.bipeds[idx].on_ground
+                            && self.ai[idx].jump_cd == 0
+                            && dist > 3.5
+                            && dist < 16.0
+                            && (self.next_rand_u32() % 100) < 6
+                        {
+                            self.bipeds[idx].vel[2] = 2.95;
+                            self.bipeds[idx].on_ground = false;
+                            self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
+                        }
                         Some([
-                            my_pos[0] + (nx * push - ny * side * strafe_w) * 2.2,
-                            my_pos[1] + (ny * push + nx * side * strafe_w) * 2.2,
+                            my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
+                            my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
                             my_pos[2],
                         ])
                     }
@@ -1225,11 +1274,12 @@ impl World {
                     let ox = my_pos[0] - self.bipeds[oi].pos[0];
                     let oy = my_pos[1] - self.bipeds[oi].pos[1];
                     let od2 = ox * ox + oy * oy;
-                    if od2 > 1e-4 && od2 < 0.95 * 0.95 {
+                    let sep_r = if self.bipeds[oi].team == my_team && is_mp_bot { 2.25f32 } else { 0.95f32 };
+                    if od2 > 1e-4 && od2 < sep_r * sep_r {
                         let od = sqrtf_approx(od2);
-                        let push = (0.95 - od) / 0.95;
-                        sep_x += (ox / od) * push * 1.4;
-                        sep_y += (oy / od) * push * 1.4;
+                        let push = (sep_r - od) / sep_r;
+                        sep_x += (ox / od) * push * 1.35;
+                        sep_y += (oy / od) * push * 1.35;
                     }
                 }
                 dx = dx / d + sep_x;
@@ -1288,23 +1338,24 @@ impl World {
             let t_eye = self.bipeds[ti].eye_pos();
             let t_vel = self.bipeds[ti].vel;
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
-                2 => (4u8, 5u8, 38u8, 11.0f32, 0.145f32),
-                3 => (2u8, 8u8, 42u8, 9.2f32, 0.165f32),
-                0 => (5u8, 4u8, 34u8, 19.0f32, 0.155f32),
-                1 => (2u8, 9u8, 36u8, 21.0f32, 0.115f32),
-                _ => (3u8, 7u8, 38u8, 15.0f32, 0.145f32),
+                4 => (1u8, 18u8, 62u8, 42.0f32, 0.085f32), // Sniper Rifle: deliberate single shots, dodgeable cadence!
+                2 => (3u8, 6u8, 46u8, 10.5f32, 0.175f32),  // Plasma Rifle
+                3 => (2u8, 9u8, 48u8, 9.0f32, 0.185f32),   // Plasma Pistol
+                0 => (4u8, 5u8, 46u8, 17.5f32, 0.185f32),  // Assault Rifle: controlled 4-rd bursts w/ breathing pause
+                1 => (2u8, 11u8, 48u8, 19.5f32, 0.145f32), // M6D Pistol: rhythmic 2-shot taps
+                _ => (3u8, 7u8, 44u8, 15.0f32, 0.165f32),
             };
             let diff_lead = match self.difficulty {
-                pack_format::campaign::Difficulty::Easy => 0.35f32,
-                pack_format::campaign::Difficulty::Normal => 0.55f32,
-                pack_format::campaign::Difficulty::Heroic => 0.80f32,
-                pack_format::campaign::Difficulty::Legendary => 1.00f32,
+                pack_format::campaign::Difficulty::Easy => 0.25f32,
+                pack_format::campaign::Difficulty::Normal => 0.42f32,
+                pack_format::campaign::Difficulty::Heroic => 0.72f32,
+                pack_format::campaign::Difficulty::Legendary => 0.95f32,
             };
             let lead_skill = match actor_kind {
-                7 => 0.85 * diff_lead,
-                2 => 0.78 * diff_lead,
-                0 | 5 | 6 => 0.65 * diff_lead,
-                _ => 0.40 * diff_lead,
+                7 => 0.75 * diff_lead,
+                2 => 0.72 * diff_lead,
+                0 | 5 | 6 => 0.60 * diff_lead,
+                _ => 0.38 * diff_lead,
             };
             let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
             let aim_x = t_eye[0] + t_vel[0] * lead_t;
@@ -1339,15 +1390,17 @@ impl World {
                     return;
                 }
 
+                let gren_chance = if is_mp_bot { 15u32 } else { 32u32 };
                 if self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
-                    && dist >= 2.0
+                    && (self.ai[idx].react_ticks == 0 || !is_mp_bot)
+                    && dist >= 2.5
                     && dist <= 10.5
                 {
                     let roll = self.next_rand_u32() % 100;
-                    if roll < 45 {
+                    if roll < gren_chance {
                         self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = 360;
+                        self.ai[idx].grenade_cd = if is_mp_bot { 540 } else { 360 };
                         let inv_d = 1.0 / dist.max(0.1);
                         let speed = (dist * 1.15).clamp(4.8, 8.6);
                         let gpos = [
@@ -1371,18 +1424,18 @@ impl World {
                         stats.grenades_thrown += 1;
                         return;
                     } else {
-                        self.ai[idx].grenade_cd = 10;
+                        self.ai[idx].grenade_cd = if is_mp_bot { 45 } else { 15 };
                     }
                 }
 
-                if self.ai[idx].fire_cd == 0 && dyaw.abs() < 0.65 {
+                if self.ai[idx].fire_cd == 0 && self.ai[idx].react_ticks == 0 && dyaw.abs() < 0.55 {
                     let diff_scale = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 1.45f32,
-                        pack_format::campaign::Difficulty::Normal => 1.00f32,
-                        pack_format::campaign::Difficulty::Heroic => 0.68f32,
-                        pack_format::campaign::Difficulty::Legendary => 0.45f32,
+                        pack_format::campaign::Difficulty::Easy => 1.50f32,
+                        pack_format::campaign::Difficulty::Normal => 1.22f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.85f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.58f32,
                     };
-                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(12.0, 64.0) as u8;
+                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(14.0, 88.0) as u8;
                     if self.ai[idx].burst_rem == 0 {
                         self.ai[idx].burst_rem = burst_len;
                     }
@@ -1403,18 +1456,32 @@ impl World {
                         my_eye[1] + dir[1] * 0.35,
                         my_eye[2] + dir[2] * 0.35 - 0.08,
                     ];
-                    let pkind = if weapon_kind >= 2 {
+                    let pkind = if weapon_kind == 2 || weapon_kind == 3 {
                         ProjectileKind::PlasmaBolt
                     } else {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let life_ticks: u16 = if is_mp_bot { 65 } else { 48 };
+                    let life_ticks: u16 = if weapon_kind == 4 { 80 } else if is_mp_bot { 65 } else { 48 };
                     let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, life_ticks);
+                    if weapon_kind == 4 {
+                        // Visible white-cyan sniper vapor trail so players can spot & counter-snipe!
+                        for si in 1..=5usize {
+                            let d_s = (si as f32) * 3.0;
+                            self.spawn_particle(
+                                [muzzle[0] + dir[0] * d_s, muzzle[1] + dir[1] * d_s, muzzle[2] + dir[2] * d_s],
+                                [0.0, 0.0, 0.1],
+                                0xD0FF_F4DC,
+                                0.045,
+                                14,
+                            );
+                        }
+                    }
                     self.bipeds[idx].fire_anim_ticks = 8;
                     let asid = match weapon_kind {
+                        4 => pack_format::SoundId::SniperFire,
                         2 => pack_format::SoundId::PlasmaRifleFire,
-                        3 | 4 => pack_format::SoundId::PlasmaPistolFire,
+                        3 => pack_format::SoundId::PlasmaPistolFire,
                         1 => pack_format::SoundId::PistolFire,
                         _ => pack_format::SoundId::AssaultRifleFire,
                     };

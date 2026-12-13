@@ -27,7 +27,7 @@ use psp_math::{Mat4, Vec3};
 const PROP_PACK_CAP: usize = 9216 * 1024;
 const MAX_VISIBLE_PROPS: usize = 1024;
 /// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 36,864 x 20 B = 1.44 MB`).
-const SKIN_VERTS_PER_FRAME: usize = 36_864;
+const SKIN_VERTS_PER_FRAME: usize = 45_056;
 const MAX_BLEND_SLOTS: usize = 64;
 const BLEND_TICKS: u8 = 6;
 
@@ -546,7 +546,9 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     // on a same-frame miss, read that frame's texture directly from main memory (`px.as_ptr()`) and still draw!
     let cur_frame = crate::persist::frame_number();
     let mut tex_ptr = px.as_ptr() as *const c_void;
-    let sc = PROP_VRAM_CACHE.slot_count;
+    // Real PSP-3000 (`real-hw-gotchas.md` §1a): never copy textures into cached VRAM mid-frame
+    // (causes GE read/write freeze hazard with 0 FPS win); GE samples 16B-aligned main RAM + mip cache cleanly!
+    let sc = 0usize;
     if sc > 0 && px.len() <= PROP_VRAM_SLOT_BYTES && !PROP_VRAM_CACHE.base_ptr.is_null() {
         PROP_VRAM_CACHE.clock = PROP_VRAM_CACHE.clock.wrapping_add(1);
         let clk = PROP_VRAM_CACHE.clock;
@@ -581,7 +583,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
 
     let w = td.width as usize;
     let h = td.height as usize;
-    let can_mip = w >= 16 && h >= 16 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
+    let can_mip = w >= 32 && h >= 32 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
     let mut chosen_mslot: Option<usize> = None;
     if can_mip {
         PROP_MIP_CACHE.clock = PROP_MIP_CACHE.clock.wrapping_add(1);
@@ -630,7 +632,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
         let m2_ptr = base.add(MIP1_MAX_BYTES) as *const c_void;
         sys::sceGuTexMode(fmt, 2, 0, 0);
         sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
-        sys::sceGuTexLevelMode(TextureLevelMode::Auto, 0.55);
+        sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.8);
         sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
         sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
         sys::sceGuTexImage(MipmapLevel::None, w as i32, h as i32, w as i32, tex_ptr);
@@ -1310,7 +1312,7 @@ pub unsafe fn draw_world_props(
         } else {
             2u8
         };
-        let screen_px = if in_cinematic && is_hero_mdl && (!is_outdoor || d2 <= 38.0 * 38.0) {
+        let screen_px = if in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 38.0 * 38.0 } else { d2 <= 12.0 * 12.0 }) {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
@@ -1571,6 +1573,55 @@ pub unsafe fn draw_world_props(
         ptr::null_mut()
     };
     let mut skin_cursor: usize = 0;
+
+    // 0% T-Pose Guarantee: tally total skinned vertex count for all visible bipeds; while it exceeds
+    // `SKIN_VERTS_PER_FRAME`, downgrade the FARTHEST biped down one skinned LOD until every single
+    // visible character fits cleanly inside the skinning buffer!
+    {
+        let count_biped_skin_verts = |list_ref: &[DrawInst], ii: usize| -> usize {
+            let inst = &list_ref[order[ii].1 as usize];
+            if inst_biped_slot[ii] == u8::MAX { return 0; }
+            let Some(m) = models.get(inst.model_idx as usize) else { return 0 };
+            let pts = prop_lod_parts(bytes, m, inst.lod_level as usize);
+            let mut sum = 0usize;
+            for pt in pts {
+                if pt.skin_off != 0 {
+                    sum += pt.vert_count as usize;
+                }
+            }
+            sum
+        };
+        let mut total_skin_v = 0usize;
+        for ii in 0..cnt {
+            total_skin_v += count_biped_skin_verts(list, ii);
+        }
+        while total_skin_v > SKIN_VERTS_PER_FRAME {
+            let mut best_ii: Option<(usize, f32)> = None;
+            for ii in 0..cnt {
+                if inst_biped_slot[ii] == u8::MAX { continue; }
+                let idx = order[ii].1 as usize;
+                let Some(m) = models.get(list[idx].model_idx as usize) else { continue };
+                let max_lod = (m.lod_count as usize).saturating_sub(1);
+                if (list[idx].lod_level as usize) < max_lod {
+                    let d2 = list[idx].dist_sq;
+                    if best_ii.map_or(true, |(_, bd)| d2 > bd) {
+                        best_ii = Some((ii, d2));
+                    }
+                }
+            }
+            let Some((ii, _)) = best_ii else { break };
+            let before = count_biped_skin_verts(list, ii);
+            let idx = order[ii].1 as usize;
+            list[idx].lod_level += 1;
+            let after = count_biped_skin_verts(list, ii);
+            total_skin_v = total_skin_v.saturating_sub(before.saturating_sub(after));
+            if after >= before {
+                let Some(m) = models.get(list[idx].model_idx as usize) else { break };
+                let max_lod = (m.lod_count as usize).saturating_sub(1) as u8;
+                if list[idx].lod_level >= max_lod { break; }
+            }
+        }
+    }
 
     // Option A: Strict 2-pass transparency sorting with ZERO mid-model cutoffs!
     // Every instance accepted in Step 2 (`planned_tris`) draws 100% watertight across both passes.

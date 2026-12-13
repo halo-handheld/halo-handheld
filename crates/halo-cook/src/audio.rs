@@ -75,6 +75,7 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::MusicLoop => (&[r"sound\music\haloperc\loops", r"sound\music\strnglp2\loops"], true, true),
         SoundId::DialogIntro => (&[r"sound\dialog\a10\a10_080_cryotech", r"sound\dialog\a30\a30_040_cortana"], false, false),
         SoundId::DialogCombat => (&[r"sound\dialog\a10\a10_682_cortana", r"sound\dialog\a30\a30_060_cortana"], false, false),
+        SoundId::SniperFire => (&[r"sound\sfx\weapons\sniper rifle\fire", r"sound\sfx\weapons\pistol\fire"], false, false),
     }
 }
 

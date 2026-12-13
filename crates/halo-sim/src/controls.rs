@@ -135,14 +135,14 @@ impl BindingTable {
                 Binding { primary: btn::CIRCLE, secondary: 0, trigger: TriggerKind::Continuous },     // MoveRight
                 Binding { primary: 0, secondary: 0, trigger: TriggerKind::AnalogStick },              // LookAim
                 Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::Continuous },          // Fire
-                Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::TapOnRelease },        // ThrowGrenade
-                Binding { primary: btn::L, secondary: btn::R, trigger: TriggerKind::Chord },          // Melee (L held + R)
+                Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::TapOnRelease },        // ThrowGrenade (L tap)
+                Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::Press },            // Melee (Left D-Pad default!)
                 Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Press },              // Jump
                 Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous },       // Crouch
-                Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::TapOnRelease },     // Reload
-                Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::HoldThreshold },    // Use
-                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::TapOnRelease },    // ChangeWeapon
-                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::HoldThreshold },   // ChangeGrenade
+                Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::HoldThreshold },       // Reload (L hold)
+                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::HoldThreshold },   // Use / Pick Up (D-Right hold)
+                Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::TapOnRelease },    // ChangeWeapon (D-Right tap)
+                Binding { primary: btn::L, secondary: btn::RIGHT, trigger: TriggerKind::Chord },      // ChangeGrenade (L + D-Right)
                 Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::TapOnRelease },   // ScopeZoom
                 Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::HoldThreshold },  // Flashlight
                 Binding { primary: btn::START, secondary: 0, trigger: TriggerKind::Press },           // Pause
@@ -260,28 +260,61 @@ impl BindingTable {
             if (cur & b_left) != 0 { cv.move_right -= 1.0; }
         }
 
-        // L + R Melee chord vs R immediate Fire vs L tap-on-release Grenade
+        // Melee (default: instant Left D-Pad Press; also supports remapped 2-button Chord!)
+        // Fire (R immediate Continuous), Grenade (L tap < 9 ticks), Reload (L hold >= 9 ticks)
         let b_melee = self.bindings[Action::Melee as usize];
         let b_fire = self.bindings[Action::Fire as usize].primary;
         let b_gren = self.bindings[Action::ThrowGrenade as usize].primary;
+        let b_reload = self.bindings[Action::Reload as usize];
+        let b_use = self.bindings[Action::Use as usize];
+        let b_chwep = self.bindings[Action::ChangeWeapon as usize];
+        let b_chgren = self.bindings[Action::ChangeGrenade as usize];
+
         let l_down = (cur & b_gren) != 0;
         let r_down = (cur & b_fire) != 0;
         let r_pressed = (pressed & b_fire) != 0;
 
-        if l_down && (cur & b_melee.primary) != 0 && (pressed & b_melee.secondary) != 0 {
+        let melee_is_lr_chord = b_melee.secondary != 0
+            && b_melee.primary == b_gren
+            && b_melee.secondary == b_fire;
+        if b_melee.secondary != 0 {
+            if (cur & b_melee.primary) != 0 && (pressed & b_melee.secondary) != 0 {
+                cv.melee = true;
+                if b_melee.primary == b_gren {
+                    self.l_chord_used = true;
+                }
+            }
+        } else if b_melee.primary != 0 && (pressed & b_melee.primary) != 0 {
             cv.melee = true;
-            self.l_chord_used = true;
-        } else if r_down && !l_down {
-            // R alone fires on the exact same tick with zero delay
-            cv.fire = true;
-        } else if r_pressed && !l_down {
+        }
+
+        if melee_is_lr_chord {
+            if !cv.melee && (r_down || r_pressed) && !l_down {
+                cv.fire = true;
+            }
+        } else if r_down || r_pressed {
+            // Dedicated single-button Melee -> R fires immediately with zero delay even while holding L!
             cv.fire = true;
         }
 
+        // L + D-Right chord for ChangeGrenade (when bound as a chord)
+        if b_chgren.secondary != 0 && (cur & b_chgren.primary) != 0 && (pressed & b_chgren.secondary) != 0 {
+            cv.change_grenade = true;
+            if b_chgren.primary == b_gren {
+                self.l_chord_used = true;
+            }
+        }
+
+        // L button: tap-on-release ThrowGrenade; hold >= HOLD_TICKS = Reload (if Reload shares L!)
+        let reload_on_l = b_reload.primary == b_gren && b_reload.primary != 0;
         if l_down {
             self.hold_l = self.hold_l.saturating_add(1);
+            if reload_on_l && self.hold_l >= HOLD_TICKS && !self.l_chord_used {
+                cv.reload = true;
+                self.l_chord_used = true;
+            }
         } else {
-            if (released & b_gren) != 0 && !self.l_chord_used && self.hold_l < HOLD_TICKS {
+            if (released & b_gren) != 0 && !self.l_chord_used && self.hold_l > 0 && self.hold_l < HOLD_TICKS {
                 cv.throw_grenade = true;
             }
             self.hold_l = 0;
@@ -301,10 +334,15 @@ impl BindingTable {
             cv.crouch = (cur & b_crouch) != 0;
         }
 
-        // Tap vs Hold helper for D-pad Left (Reload/Use), D-pad Right (ChangeWeapon/ChangeGrenade), Select (Zoom/Flashlight)
+        // Tap vs Hold helper for paired button bindings (D-Right: ChangeWeapon/Use, Select: Zoom/Flashlight, custom remaps)
         let eval_tap_hold = |mask: u32, hold_cnt: &mut u8, fired_hold: &mut bool| -> (bool, bool) {
             let mut tap = false;
             let mut hold = false;
+            if mask == 0 {
+                *hold_cnt = 0;
+                *fired_hold = false;
+                return (false, false);
+            }
             if (cur & mask) != 0 {
                 *hold_cnt = hold_cnt.saturating_add(1);
                 if *hold_cnt >= HOLD_TICKS && !*fired_hold {
@@ -321,21 +359,45 @@ impl BindingTable {
             (tap, hold)
         };
 
-        let (reload, use_act) = eval_tap_hold(
-            self.bindings[Action::Reload as usize].primary,
-            &mut self.hold_dleft,
-            &mut self.dleft_fired_hold,
-        );
-        cv.reload = reload;
-        cv.use_action = use_act;
+        // If user remapped Reload away from L, evaluate Reload (+ paired Use if same button)
+        if !reload_on_l && b_reload.primary != 0 {
+            let (rel_tap, rel_hold) = eval_tap_hold(
+                b_reload.primary,
+                &mut self.hold_dleft,
+                &mut self.dleft_fired_hold,
+            );
+            cv.reload = if b_reload.trigger == TriggerKind::Press {
+                (pressed & b_reload.primary) != 0
+            } else {
+                rel_tap
+            };
+            if b_use.primary == b_reload.primary {
+                cv.use_action = rel_hold;
+            }
+        }
 
-        let (ch_wep, ch_gren) = eval_tap_hold(
-            self.bindings[Action::ChangeWeapon as usize].primary,
-            &mut self.hold_dright,
-            &mut self.dright_fired_hold,
-        );
-        cv.change_weapon = ch_wep;
-        cv.change_grenade = ch_gren;
+        // D-pad Right: Tap = ChangeWeapon, Hold = Use (or ChangeGrenade if remapped to same button)
+        let suppress_dright = cv.change_grenade || (b_chgren.secondary != 0 && (cur & b_chgren.primary) != 0 && (cur & b_chgren.secondary) != 0);
+        if suppress_dright {
+            self.hold_dright = 0;
+            self.dright_fired_hold = true;
+        } else {
+            let (ch_wep, right_hold) = eval_tap_hold(
+                b_chwep.primary,
+                &mut self.hold_dright,
+                &mut self.dright_fired_hold,
+            );
+            cv.change_weapon = ch_wep;
+            if b_use.primary == b_chwep.primary {
+                cv.use_action = right_hold;
+            } else if b_chgren.secondary == 0 && b_chgren.primary == b_chwep.primary {
+                cv.change_grenade = right_hold;
+            }
+        }
+        // Standalone Use binding if remapped to its own button
+        if b_use.primary != 0 && b_use.primary != b_chwep.primary && b_use.primary != b_reload.primary {
+            cv.use_action = (pressed & b_use.primary) != 0;
+        }
 
         let (zoom, flash) = eval_tap_hold(
             self.bindings[Action::ScopeZoom as usize].primary,
@@ -388,40 +450,41 @@ mod tests {
         let rel = t.update(neutral());
         assert!(rel.throw_grenade && !rel.melee);
 
-        // 8: L held then R -> Melee and NO grenade on release
-        t.update(InputTick { buttons: btn::L, ..neutral() });
-        let mel = t.update(InputTick { buttons: btn::L | btn::R, ..neutral() });
-        assert!(mel.melee && !mel.fire);
-        let after_mel = t.update(neutral());
-        assert!(!after_mel.throw_grenade);
+        // 8: Left D-pad press -> instant Melee!
+        assert!(t.update(InputTick { buttons: btn::LEFT, ..neutral() }).melee);
+        t.update(neutral());
 
         // 9-10: Jump & Crouch
         assert!(t.update(InputTick { buttons: btn::UP, ..neutral() }).jump);
         assert!(t.update(InputTick { buttons: btn::DOWN, ..neutral() }).crouch);
+        t.update(neutral());
 
-        // 11-12: D-pad Left tap = Reload, hold (>= 9 ticks) = Use
-        t.update(InputTick { buttons: btn::LEFT, ..neutral() });
-        assert!(t.update(neutral()).reload);
+        // 11: L hold (>= 9 ticks) = Reload (and NO grenade on release!)
+        let mut saw_reload = false;
+        for _ in 0..HOLD_TICKS {
+            if t.update(InputTick { buttons: btn::L, ..neutral() }).reload {
+                saw_reload = true;
+            }
+        }
+        assert!(saw_reload);
+        assert!(!t.update(neutral()).throw_grenade);
+
+        // 12-13: D-pad Right tap = ChangeWeapon, hold (>= 9 ticks) = Use
+        t.update(InputTick { buttons: btn::RIGHT, ..neutral() });
+        assert!(t.update(neutral()).change_weapon);
         let mut saw_use = false;
         for _ in 0..HOLD_TICKS {
-            if t.update(InputTick { buttons: btn::LEFT, ..neutral() }).use_action {
+            if t.update(InputTick { buttons: btn::RIGHT, ..neutral() }).use_action {
                 saw_use = true;
             }
         }
         assert!(saw_use);
-        assert!(!t.update(neutral()).reload);
-
-        // 13-14: D-pad Right tap = ChangeWeapon, hold = ChangeGrenade
-        t.update(InputTick { buttons: btn::RIGHT, ..neutral() });
-        assert!(t.update(neutral()).change_weapon);
-        let mut saw_chg_gren = false;
-        for _ in 0..HOLD_TICKS {
-            if t.update(InputTick { buttons: btn::RIGHT, ..neutral() }).change_grenade {
-                saw_chg_gren = true;
-            }
-        }
-        assert!(saw_chg_gren);
         assert!(!t.update(neutral()).change_weapon);
+
+        // 14: L + D-pad Right = ChangeGrenade (and NO grenade on release!)
+        t.update(InputTick { buttons: btn::L, ..neutral() });
+        assert!(t.update(InputTick { buttons: btn::L | btn::RIGHT, ..neutral() }).change_grenade);
+        assert!(!t.update(neutral()).throw_grenade);
 
         // 15-16: Select tap = ScopeZoom, hold = Flashlight
         t.update(InputTick { buttons: btn::SELECT, ..neutral() });
@@ -598,9 +661,10 @@ impl BindingTable {
                 t.bindings[Action::Crouch as usize] = Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous };
             }
             ControlPreset::Southpaw => {
-                // Swap Fire (L) and Grenade (R)
+                // Swap Fire (L) and Grenade/Reload (R)
                 t.bindings[Action::Fire as usize] = Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::Continuous };
                 t.bindings[Action::ThrowGrenade as usize] = Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::TapOnRelease };
+                t.bindings[Action::Reload as usize] = Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::HoldThreshold };
             }
         }
         t
@@ -723,6 +787,16 @@ impl ControlsConfig {
             && cfg.table.bindings[Action::Jump as usize].primary == btn::CROSS
         {
             cfg.table.bindings[Action::Jump as usize].primary = btn::UP;
+        }
+        // Auto-migrate legacy L+R Chord Melee + D-Left Reload to new Left D-Pad Melee default!
+        if cfg.table.bindings[Action::Melee as usize].trigger == TriggerKind::Chord
+            && cfg.table.bindings[Action::Reload as usize].primary == btn::LEFT
+        {
+            let def = BindingTable::from_preset(cfg.preset);
+            cfg.table.bindings[Action::Melee as usize] = def.bindings[Action::Melee as usize];
+            cfg.table.bindings[Action::Reload as usize] = def.bindings[Action::Reload as usize];
+            cfg.table.bindings[Action::Use as usize] = def.bindings[Action::Use as usize];
+            cfg.table.bindings[Action::ChangeGrenade as usize] = def.bindings[Action::ChangeGrenade as usize];
         }
         (cfg, true)
     }

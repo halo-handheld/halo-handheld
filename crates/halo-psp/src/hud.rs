@@ -102,12 +102,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_sprite(HudSpriteId::IconBullet, 52, 10, 78, 18, visor_tint);
         }
 
-        // Slanted grenade box right beside it (`x: 97..136, y: 7..21`, matching 14px height!)
-        let g_tint = if p.grenades == 0 { HALO_CYAN_DIM } else { HALO_CYAN_BRIGHT };
+        // Slanted grenade box right beside it (`x: 97..136, y: 7..21`): supports Frag & Plasma Grenades!
+        let show_plasma_g = p.selected_grenade == 1 && p.plasma_grenades > 0;
+        let g_cnt = if show_plasma_g { p.plasma_grenades } else { p.grenades };
+        let g_tint = if g_cnt == 0 {
+            HALO_CYAN_DIM
+        } else if show_plasma_g {
+            0xFFFF_D840 // Glowing Covenant Plasma Blue-Cyan
+        } else {
+            HALO_CYAN_BRIGHT
+        };
         draw_sprite(HudSpriteId::GrenadeBg, 97, 7, 136, 21, HALO_CYAN_BG);
-        draw_sprite(HudSpriteId::GrenadeOutline, 97, 7, 136, 21, HALO_CYAN_BRIGHT);
+        draw_sprite(HudSpriteId::GrenadeOutline, 97, 7, 136, 21, g_tint);
         draw_sprite(HudSpriteId::IconFragGrenade, 104, 9, 115, 19, g_tint);
-        draw_hud_number(118, 10, 10, 8, p.grenades as u32, 1, g_tint);
+        draw_hud_number(118, 10, 10, 8, g_cnt as u32, 1, g_tint);
 
         // Individual Bungie slanted magazine bullets directly beneath (`x: 11..96`)
         match w.kind {
@@ -167,6 +175,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         visor_tint,
                     );
                 }
+            }
+            WeaponKind::SniperRifle => {
+                // Iconic Halo CE SRS99C-S2 AM 4-round tall sniper cartridge counter
+                sys::sceGuDisable(GuState::Texture2D);
+                let bx0 = 12i16;
+                let by0 = 24i16;
+                let by1 = 38i16;
+                for slot in 0..4u16 {
+                    let sx = bx0 + (slot as i16) * 15;
+                    let col = if slot < w.mag_ammo { visor_tint } else { HALO_CYAN_DIM };
+                    draw_rect(sx, by0 + 3, sx + 9, by1, col);
+                    draw_rect(sx + 2, by0, sx + 7, by0 + 3, col);
+                }
+                sys::sceGuEnable(GuState::Texture2D);
             }
             WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => {
                 let bx0 = 11i16;
@@ -411,6 +433,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::Pistol => (HudSpriteId::ReticlePistol, if p.scoped { 14i16 } else { 12i16 }),
                 WeaponKind::PlasmaRifle => (HudSpriteId::ReticlePlasmaRifle, 18i16),
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
+                WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
             }
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
@@ -473,7 +496,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     // ---------------------------------------------------------------------
     // 8. Razor-Sharp Crystal-Clear 2x M6D Pistol Tactical Scope (NO blur, NO box seams!)
     // ---------------------------------------------------------------------
-    if p.scoped {
+    if p.scoped || p.zoom_level > 0 {
         sys::sceGuDisable(GuState::DepthTest);
         sys::sceGuDisable(GuState::CullFace);
         sys::sceGuDisable(GuState::Texture2D);
@@ -485,29 +508,62 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             0,
             0,
         );
-        let sc = 0xE0FF_D25C;
-        let st = 0x88FF_C44C;
-        // Symmetrical crisp cyan corner brackets centered strictly around (240, 136)
-        draw_rect(144, 62, 174, 64, sc);
-        draw_rect(144, 62, 146, 86, sc);
-        draw_rect(306, 62, 336, 64, sc);
-        draw_rect(334, 62, 336, 86, sc);
-        draw_rect(144, 208, 174, 210, sc);
-        draw_rect(144, 186, 146, 210, sc);
-        draw_rect(306, 208, 336, 210, sc);
-        draw_rect(334, 186, 336, 210, sc);
-        // Fine centered horizontal & vertical stadia lines
-        draw_rect(158, 136, 218, 137, st);
-        draw_rect(262, 136, 322, 137, st);
-        draw_rect(240, 74, 241, 114, st);
-        draw_rect(240, 158, 241, 198, st);
-        for off in [-32i16, -22, 22, 32] {
-            draw_rect(236, 136 + off, 245, 137 + off, st);
+        let sc = 0xE8FF_D860;
+        let st = 0x98FF_C44C;
+        if w.kind == WeaponKind::SniperRifle {
+            // Iconic Halo CE SRS99C-S2 AM Optical Sniper Scope (`2X` / `10X` double zoom!)
+            let mask = 0xC80C_0804;
+            draw_rect(0, 0, 480, 32, mask);
+            draw_rect(0, 240, 480, 272, mask);
+            draw_rect(0, 32, 64, 240, mask);
+            draw_rect(416, 32, 480, 240, mask);
+            // Outer optical frame & diagonal corner brackets
+            draw_rect(64, 32, 416, 34, sc);
+            draw_rect(64, 238, 416, 240, sc);
+            draw_rect(64, 32, 66, 240, sc);
+            draw_rect(414, 32, 416, 240, sc);
+            // Precision mil-dot crosshairs & elevation stadia ticks
+            draw_rect(72, 136, 226, 137, st);
+            draw_rect(254, 136, 408, 137, st);
+            draw_rect(240, 40, 241, 122, st);
+            draw_rect(240, 150, 241, 232, st);
+            for off in [-64i16, -44, -24, 24, 44, 64] {
+                draw_rect(234, 136 + off, 247, 137 + off, st);
+            }
+            for off in [-96i16, -64, -32, 32, 64, 96] {
+                draw_rect(240 + off, 131, 241 + off, 142, st);
+            }
+            // Precision center red/cyan optical target dot
+            let dot_col = if world.aim_assist_active { HALO_RED_ALERT } else { 0xFF60_FFFF };
+            draw_rect(239, 135, 242, 138, dot_col);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::DepthTest);
+            sys::sceGuEnable(GuState::CullFace);
+            let ztxt = if p.zoom_level >= 2 { "10X" } else { "2X" };
+            draw_text_hud_compact(378, 40, HALO_CYAN_BRIGHT, ztxt);
+            draw_text_hud_compact(74, 40, HALO_CYAN_BRIGHT, "SRS99C-S2 AM");
+        } else {
+            // Razor-sharp 2x M6D Pistol Tactical Scope
+            draw_rect(144, 62, 174, 64, sc);
+            draw_rect(144, 62, 146, 86, sc);
+            draw_rect(306, 62, 336, 64, sc);
+            draw_rect(334, 62, 336, 86, sc);
+            draw_rect(144, 208, 174, 210, sc);
+            draw_rect(144, 186, 146, 210, sc);
+            draw_rect(306, 208, 336, 210, sc);
+            draw_rect(334, 186, 336, 210, sc);
+            draw_rect(158, 136, 218, 137, st);
+            draw_rect(262, 136, 322, 137, st);
+            draw_rect(240, 74, 241, 114, st);
+            draw_rect(240, 158, 241, 198, st);
+            for off in [-32i16, -22, 22, 32] {
+                draw_rect(236, 136 + off, 245, 137 + off, st);
+            }
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::DepthTest);
+            sys::sceGuEnable(GuState::CullFace);
+            draw_text_hud_compact(312, 67, HALO_CYAN_BRIGHT, "2X");
         }
-        sys::sceGuDisable(GuState::Blend);
-        sys::sceGuEnable(GuState::DepthTest);
-        sys::sceGuEnable(GuState::CullFace);
-        draw_text_hud_compact(312, 67, HALO_CYAN_BRIGHT, "2X");
     }
 
     // ---------------------------------------------------------------------
@@ -532,6 +588,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let vname = match v.kind {
             halo_sim::vehicle::VehicleKind::Warthog => "WARTHOG",
             halo_sim::vehicle::VehicleKind::Banshee => "BANSHEE",
+            halo_sim::vehicle::VehicleKind::Ghost => "GHOST",
             _ => "VEHICLE",
         };
         let sname = match seat {
@@ -550,15 +607,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let bkind = world.script_vm.banner_kind;
     if bkind != 0 && world.script_vm.banner_ticks > 0 {
         let m = mission_by_id(world.script_vm.mission_id);
-        if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
-            let mut sbuf = StackBuf::<48>::new();
-            let _ = write!(&mut sbuf, "SLAYER  RED {}  -  {} BLUE", world.mp_kills, world.mp_deaths);
-            let stxt = sbuf.as_str();
-            let sw = measure_text(stxt, false);
-            let sx = ((480 - sw) / 2).max(120);
-            draw_rect(sx - 6, 6, sx + sw + 6, 18, 0x9030_1808);
-            draw_text_hud_compact(sx, 8, 0xF0FF_E890, stxt);
-        }
+
         match bkind {
             BANNER_CHAPTER => {
                 draw_text_hud_compact(14, 192, 0xE4FF_EC98, m.title);
@@ -596,6 +645,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 1 => "Picked up Pistol",
                 2 => "Picked up Plasma Rifle",
                 3 => "Picked up Plasma Pistol",
+                4 => "Picked up Sniper Rifle",
                 _ => "Picked up Assault Rifle",
             },
             _ => "",
@@ -605,10 +655,11 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     } else if world.pickup_hud.prompt_active && p.health > 0.0 {
         let pmsg = match world.pickup_hud.prompt_weapon_sub {
-            1 => "Hold [LEFT] to pick up Pistol",
-            2 => "Hold [LEFT] to pick up Plasma Rifle",
-            3 => "Hold [LEFT] to pick up Plasma Pistol",
-            _ => "Hold [LEFT] to pick up Assault Rifle",
+            1 => "Hold [D-RIGHT] to pick up Pistol",
+            2 => "Hold [D-RIGHT] to pick up Plasma Rifle",
+            3 => "Hold [D-RIGHT] to pick up Plasma Pistol",
+            4 => "Hold [D-RIGHT] to pick up Sniper Rifle",
+            _ => "Hold [D-RIGHT] to pick up Assault Rifle",
         };
         draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pmsg);
     }
@@ -621,17 +672,17 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         draw_text_hud_compact(240 - tw / 2, 122, HALO_RED_ALERT, txt);
     } else if in_veh.is_none() {
         for v in &world.vehicles {
-            if !v.active || v.model_id() >= 8 {
+            if !v.active || v.kind == halo_sim::vehicle::VehicleKind::Pelican || v.kind == halo_sim::vehicle::VehicleKind::CovenantDropship {
                 continue;
             }
             let dx = v.pos[0] - p.pos[0];
             let dy = v.pos[1] - p.pos[1];
             let dz = v.pos[2] - p.pos[2];
             if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
-                let msg = if v.model_id() == 6 {
-                    "Hold [LEFT] to drive Warthog"
-                } else {
-                    "Hold [LEFT] to pilot Banshee"
+                let msg = match v.kind {
+                    halo_sim::vehicle::VehicleKind::Warthog => "Hold [D-RIGHT] to drive Warthog",
+                    halo_sim::vehicle::VehicleKind::Ghost => "Hold [D-RIGHT] to pilot Ghost",
+                    _ => "Hold [D-RIGHT] to pilot Banshee",
                 };
                 let tw = ((measure_text(msg, false) as f32) * 0.78) as i16;
                 draw_text_hud_compact(240 - tw / 2, 232, HALO_CYAN_BRIGHT, msg);
@@ -664,6 +715,35 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     draw_text_hud_compact(14, hy + 13, col, l2);
                 }
             }
+        }
+    }
+
+    // Always-visible sleek MP Team/FFA Score Ticker at top-center + [HOLD SELECT] Scoreboard hint!
+    if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) {
+        let cfg = world.mp_config;
+        let mut sbuf = StackBuf::<56>::new();
+        if cfg.mode == pack_format::campaign::MpMode::TeamSlayer {
+            let c1 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team1_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+            let c2 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team2_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+            let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+        } else {
+            let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
+        }
+        let stxt = sbuf.as_str();
+        let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
+        let sx = (240 - sw / 2).max(142);
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuDisable(GuState::CullFace);
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::CullFace);
+        draw_text_hud_compact(sx, 256, 0xF0FF_EA96, stxt);
+        if world.mp_winner >= 0 {
+            draw_mp_scoreboard(world);
         }
     }
 
@@ -748,6 +828,123 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
     match w.kind {
         WeaponKind::AssaultRifle => w.mag_ammo <= 10,
         WeaponKind::Pistol => w.mag_ammo <= 2,
+        WeaponKind::SniperRifle => w.mag_ammo <= 1,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
+}
+
+/// Halo CE PC-style Multiplayer Leaderboard / Scoreboard Overlay
+/// (displayed when holding `SELECT` in MP, via Pause Menu -> `SCOREBOARD`, or on match victory!).
+pub unsafe fn draw_mp_scoreboard(world: &World) {
+    use pack_format::campaign::{MP_BOT_NAMES, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, MpMode};
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+
+    // Translucent classic Halo CE deep-blue scoreboard frame (`x: 34..446, y: 24..250`)
+    draw_rect(34, 24, 446, 250, 0xD838_1808);
+    draw_rect(34, 24, 446, 26, HALO_CYAN_BRIGHT);
+    draw_rect(34, 248, 446, 250, HALO_CYAN_BRIGHT);
+    draw_rect(34, 24, 36, 250, HALO_CYAN_BRIGHT);
+    draw_rect(444, 24, 446, 250, HALO_CYAN_BRIGHT);
+    draw_rect(38, 48, 442, 49, 0xA0FF_C850);
+
+    // Collect & sort active MP combatants by kills descending, then deaths ascending
+    let mut rows = [0usize; 16];
+    let mut rcnt = 0usize;
+    for i in 0..halo_sim::MAX_BIPEDS {
+        if world.bipeds[i].active && rcnt < rows.len() {
+            rows[rcnt] = i;
+            rcnt += 1;
+        }
+    }
+    for a in 1..rcnt {
+        let key = rows[a];
+        let kk = world.bipeds[key].kills;
+        let kd = world.bipeds[key].deaths;
+        let mut j = a;
+        while j > 0 {
+            let prev = rows[j - 1];
+            let pk = world.bipeds[prev].kills;
+            let pd = world.bipeds[prev].deaths;
+            if pk < kk || (pk == kk && pd > kd) {
+                rows[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        rows[j] = key;
+    }
+
+    // Highlight player row & draw color swatches
+    let max_vis = rcnt.min(11);
+    for r in 0..max_vis {
+        let bi = rows[r];
+        let y0 = 66 + (r as i16) * 15;
+        let bg = if bi == world.player_index {
+            0x9488_5014
+        } else if (r & 1) == 0 {
+            0x4424_1004
+        } else {
+            0x2818_0A02
+        };
+        draw_rect(40, y0, 440, y0 + 13, bg);
+        let cidx = (world.bipeds[bi].armor_color as usize) % MP_COLOR_COUNT;
+        draw_rect(44, y0 + 2, 52, y0 + 11, MP_COLOR_ABGR[cidx]);
+    }
+
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
+
+    let cfg = world.mp_config;
+    let mut hdr = StackBuf::<64>::new();
+    if cfg.mode == MpMode::TeamSlayer {
+        let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
+        let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
+        if world.mp_winner >= 0 {
+            let wname = if world.mp_winner == 0 { c1 } else { c2 };
+            let _ = write!(hdr, "{} TEAM WINS!   {} {} - {} {}", wname, c1, world.mp_scores[0], world.mp_scores[1], c2);
+        } else {
+            let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+        }
+    } else if world.mp_winner >= 0 {
+        let wn = MP_BOT_NAMES[(world.bipeds[world.mp_winner as usize].name_id as usize) % MP_BOT_NAMES.len()];
+        let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
+    } else {
+        let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
+    }
+    draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
+    draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
+    draw_text_hud_compact(218, 53, HALO_CYAN_BRIGHT, "TEAM");
+    draw_text_hud_compact(314, 53, HALO_CYAN_BRIGHT, "KILLS");
+    draw_text_hud_compact(364, 53, HALO_CYAN_BRIGHT, "DEATHS");
+    draw_text_hud_compact(414, 53, HALO_CYAN_BRIGHT, "+/-");
+
+    for r in 0..max_vis {
+        let bi = rows[r];
+        let b = &world.bipeds[bi];
+        let y = 68 + (r as i16) * 15;
+        let tcol = if bi == world.player_index { 0xFF40_EEFF } else { 0xF0FF_ECE0 };
+        let pname = MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()];
+        let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
+        let tname = MP_COLOR_NAMES[cidx];
+        draw_text_hud_compact(58, y, tcol, pname);
+        draw_text_hud_compact(218, y, MP_COLOR_ABGR[cidx], tname);
+        let mut kb = StackBuf::<8>::new();
+        let _ = write!(kb, "{}", b.kills);
+        draw_text_hud_compact(322, y, tcol, kb.as_str());
+        let mut db = StackBuf::<8>::new();
+        let _ = write!(db, "{}", b.deaths);
+        draw_text_hud_compact(376, y, tcol, db.as_str());
+        let diff = (b.kills as i32) - (b.deaths as i32);
+        let mut sb = StackBuf::<8>::new();
+        let _ = write!(sb, "{:+}", diff);
+        let scol = if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol };
+        draw_text_hud_compact(414, y, scol, sb.as_str());
+    }
+    draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
 }

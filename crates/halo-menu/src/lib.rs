@@ -10,7 +10,7 @@
 use halo_sim::controls::{
     action_name, btn, Action, AimAssistMode, Binding, ControlPreset, ControlsConfig, RemapError,
 };
-use pack_format::campaign::{Difficulty, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT};
+use pack_format::campaign::{Difficulty, MpMatchConfig, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT, MP_COLOR_COUNT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuScreen {
@@ -18,9 +18,11 @@ pub enum MenuScreen {
     MainMenu,
     MissionSelect,
     MultiplayerSelect,
+    MultiplayerSetup,
     DifficultySelect,
     PauseMenu,
     ControlsMenu,
+    Scoreboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct MenuState {
     pub active_mission_id: u8,
     pub pending_mission_id: u8,
     pub selected_difficulty: Difficulty,
+    pub mp_config: MpMatchConfig,
     pub has_checkpoint: bool,
     pub awaiting_remap: Option<Action>,
     pub last_sfx: MenuSfx,
@@ -99,6 +102,7 @@ impl MenuState {
             active_mission_id: 0,
             pending_mission_id: 0,
             selected_difficulty: Difficulty::Normal,
+            mp_config: MpMatchConfig::DEFAULT,
             has_checkpoint,
             awaiting_remap: None,
             last_sfx: MenuSfx::None,
@@ -119,11 +123,14 @@ impl MenuState {
     /// or Controls opened from Main Menu) where the 3D Halo Ringworld & title theme are active.
     pub fn is_frontend(&self) -> bool {
         match self.screen {
-            MenuScreen::MainMenu | MenuScreen::MultiplayerSelect | MenuScreen::DifficultySelect => true,
+            MenuScreen::MainMenu
+            | MenuScreen::MultiplayerSelect
+            | MenuScreen::MultiplayerSetup
+            | MenuScreen::DifficultySelect => true,
             MenuScreen::MissionSelect | MenuScreen::ControlsMenu => {
                 self.return_screen != MenuScreen::PauseMenu
             }
-            MenuScreen::None | MenuScreen::PauseMenu => false,
+            MenuScreen::None | MenuScreen::PauseMenu | MenuScreen::Scoreboard => false,
         }
     }
 
@@ -186,9 +193,11 @@ impl MenuState {
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerSelect => 3,                      // Blood Gulch, Battle Creek, BACK
+            MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => 7,
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
+            MenuScreen::Scoreboard => 1,
         }
     }
 
@@ -397,9 +406,8 @@ impl MenuState {
                             };
                             if (self.installed_missions_mask & (1u16 << mid)) != 0 {
                                 self.pending_mission_id = mid;
-                                self.difficulty_return_screen = MenuScreen::MultiplayerSelect;
-                                self.screen = MenuScreen::DifficultySelect;
-                                self.cursor = self.selected_difficulty as usize;
+                                self.screen = MenuScreen::MultiplayerSetup;
+                                self.cursor = 8; // Highlight START MATCH while all options above are directly editable!
                                 self.last_sfx = MenuSfx::Forward;
                             } else {
                                 self.set_status("MAP PACK NOT INSTALLED");
@@ -412,6 +420,75 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Back;
                         }
                     }
+                }
+            }
+            MenuScreen::MultiplayerSetup => {
+                if back {
+                    self.screen = MenuScreen::MultiplayerSelect;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
+                } else {
+                    let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
+                    match self.cursor {
+                        0 if delta != 0 || confirm => {
+                            self.mp_config.mode = self.mp_config.mode.toggle();
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        1 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            let opts = [15u16, 25, 50];
+                            let cur = opts.iter().position(|&v| v == self.mp_config.score_limit).unwrap_or(1) as i32;
+                            self.mp_config.score_limit = opts[(cur + step).rem_euclid(3) as usize];
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        2 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            let d = ((self.selected_difficulty as i32) + step).rem_euclid(4) as u8;
+                            self.selected_difficulty = Difficulty::from_u8(d);
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        3 if delta != 0 => {
+                            self.mp_config.team1_bots = (self.mp_config.team1_bots as i32 + delta).clamp(0, 8) as u8;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        4 if delta != 0 => {
+                            self.mp_config.team2_bots = (self.mp_config.team2_bots as i32 + delta).clamp(0, 8) as u8;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        5 if delta != 0 || confirm => {
+                            self.mp_config.player_team ^= 1;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        6 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            self.mp_config.team1_color = ((self.mp_config.team1_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        7 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            self.mp_config.team2_color = ((self.mp_config.team2_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        8 if confirm => {
+                            self.active_mission_id = self.pending_mission_id;
+                            self.screen = MenuScreen::None;
+                            self.last_sfx = MenuSfx::Forward;
+                            return MenuAction::StartMission(self.pending_mission_id, self.selected_difficulty);
+                        }
+                        9 if confirm => {
+                            self.screen = MenuScreen::MultiplayerSelect;
+                            self.cursor = 0;
+                            self.last_sfx = MenuSfx::Back;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MenuScreen::Scoreboard => {
+                if back || confirm || (pressed & (btn::START | btn::SELECT)) != 0 {
+                    self.screen = MenuScreen::PauseMenu;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
                 }
             }
             MenuScreen::DifficultySelect => {
@@ -448,11 +525,17 @@ impl MenuState {
                             return MenuAction::ResumeGame;
                         }
                         1 => {
-                            self.has_checkpoint = true;
-                            self.set_status("CHECKPOINT SAVED");
-                            self.screen = MenuScreen::None;
-                            self.last_sfx = MenuSfx::Forward;
-                            return MenuAction::SaveCheckpoint;
+                            if MpMatchConfig::is_mp_mission(self.active_mission_id) {
+                                self.screen = MenuScreen::Scoreboard;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Forward;
+                            } else {
+                                self.has_checkpoint = true;
+                                self.set_status("CHECKPOINT SAVED");
+                                self.screen = MenuScreen::None;
+                                self.last_sfx = MenuSfx::Forward;
+                                return MenuAction::SaveCheckpoint;
+                            }
                         }
                         2 => {
                             if self.has_checkpoint {

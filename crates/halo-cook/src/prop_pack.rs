@@ -18,7 +18,7 @@ use pack_format::prop_pack::{
     fnv1a_lower, PackGameplayGlobals, PackObjectName, PackPropModel, PackPropPart,
     PackPropPlacement, PackPropTex, PackPropVert, PackStartingProfile, PackWeaponGlobals,
     PropPackHeader, EQIP_SUB_AR_AMMO, EQIP_SUB_FRAG_GRENADE, EQIP_SUB_HEALTH_PACK,
-    EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
+    EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, EQIP_SUB_SNIPER_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
     MACH_SUB_DECOR, MACH_SUB_DOOR_AUTO, MACH_SUB_DOOR_SCRIPTED, MACH_SUB_LOOK_LIGHT,
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
@@ -118,6 +118,8 @@ fn classify_equipment_path(path: &str) -> u8 {
         EQIP_SUB_OVERSHIELD
     } else if low.contains("grenade") {
         EQIP_SUB_FRAG_GRENADE
+    } else if low.contains("sniper") {
+        EQIP_SUB_SNIPER_AMMO
     } else if low.contains("pistol") {
         EQIP_SUB_PISTOL_AMMO
     } else {

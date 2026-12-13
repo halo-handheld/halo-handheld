@@ -46,7 +46,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-debug = 1 # keep symbols for the on-device profiler
+debug = 0
+strip = "debuginfo"
 
 # When the halo-menu crate exists, add:
 [profile.release.package.halo-menu]

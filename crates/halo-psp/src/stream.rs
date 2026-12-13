@@ -45,6 +45,7 @@ static mut STREAM: StreamShared = StreamShared {
 };
 
 unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i32 {
+    crate::clear_fpu_traps();
     loop {
         let sema = (&raw const STREAM).read().sema;
         if sys::sceKernelWaitSema(sema, 1, ptr::null_mut()) < 0 {

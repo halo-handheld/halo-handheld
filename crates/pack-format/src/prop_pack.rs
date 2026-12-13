@@ -41,6 +41,7 @@ pub const EQIP_SUB_OVERSHIELD: u8 = 1;
 pub const EQIP_SUB_FRAG_GRENADE: u8 = 2;
 pub const EQIP_SUB_AR_AMMO: u8 = 3;
 pub const EQIP_SUB_PISTOL_AMMO: u8 = 4;
+pub const EQIP_SUB_SNIPER_AMMO: u8 = 5;
 
 pub const PROP_BLEND_OPAQUE: u8 = 0;
 pub const PROP_BLEND_ALPHA_TEST: u8 = 1;

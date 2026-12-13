@@ -253,6 +253,82 @@ pub unsafe fn draw_menu(
             }
             draw_text_small(48, 250, COL_HALO_MUTED, "[X] SELECT MAP   [O] BACK");
         }
+        MenuScreen::MultiplayerSetup => {
+            use pack_format::campaign::{MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, MpMode};
+            let pm = mission_by_id(menu.pending_mission_id);
+            let cfg = menu.mp_config;
+            draw_screen_header("MULTIPLAYER MATCH SETUP");
+            draw_halo_panel(26, 44, 454, 240);
+
+            let mut hdr = StackBuf::<48>::new();
+            let _ = write!(hdr, "MAP: {}", pm.title);
+            draw_text_small(38, 50, COL_HALO_GOLD, hdr.as_str());
+
+            let sy = 67 + (menu.cursor as i16) * 17;
+            draw_selection_bar(34, sy - 2, 446, sy + 14);
+
+            let c1_idx = (cfg.team1_color as usize) % MP_COLOR_COUNT;
+            let c2_idx = (cfg.team2_color as usize) % MP_COLOR_COUNT;
+            let is_ffa = cfg.mode == MpMode::SlayerFfa;
+
+            // Color preview swatches on rows 6 & 7
+            begin_2d();
+            draw_rect(352, 67 + 6 * 17 + 1, 368, 67 + 6 * 17 + 11, MP_COLOR_ABGR[c1_idx]);
+            draw_rect(352, 67 + 7 * 17 + 1, 368, 67 + 7 * 17 + 11, MP_COLOR_ABGR[c2_idx]);
+            end_2d();
+
+            let mut r0 = StackBuf::<40>::new();
+            let _ = write!(r0, "GAME MODE:      < {} >", cfg.mode.name());
+            let mut r1 = StackBuf::<40>::new();
+            let _ = write!(r1, "SCORE LIMIT:    < {} KILLS >", cfg.score_limit);
+            let mut r2 = StackBuf::<40>::new();
+            let _ = write!(r2, "BOT SKILL:      < {} >", menu.selected_difficulty.name());
+            let mut r3 = StackBuf::<44>::new();
+            if is_ffa {
+                let _ = write!(r3, "FFA BOTS A:     < {} >", cfg.team1_bots);
+            } else {
+                let _ = write!(r3, "TEAM 1 BOTS:    < {} >", cfg.team1_bots);
+            }
+            let mut r4 = StackBuf::<44>::new();
+            if is_ffa {
+                let _ = write!(r4, "FFA BOTS B:     < {} >", cfg.team2_bots);
+            } else {
+                let _ = write!(r4, "TEAM 2 BOTS:    < {} >", cfg.team2_bots);
+            }
+            let mut r5 = StackBuf::<44>::new();
+            let yt = if cfg.player_team == 0 { MP_COLOR_NAMES[c1_idx] } else { MP_COLOR_NAMES[c2_idx] };
+            let _ = write!(r5, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
+            let mut r6 = StackBuf::<40>::new();
+            let _ = write!(r6, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
+            let mut r7 = StackBuf::<40>::new();
+            let _ = write!(r7, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
+
+            let labels = [
+                r0.as_str(),
+                r1.as_str(),
+                r2.as_str(),
+                r3.as_str(),
+                r4.as_str(),
+                r5.as_str(),
+                r6.as_str(),
+                r7.as_str(),
+                "START MATCH",
+                "BACK",
+            ];
+            for (i, txt) in labels.iter().enumerate() {
+                let y = 67 + (i as i16) * 17;
+                let col = if i == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else if i == 8 {
+                    COL_HALO_GOLD
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_small(44, y, col, txt);
+            }
+            draw_text_small(30, 250, COL_HALO_MUTED, "[L/R] ADJUST   [X] START MATCH   [O] BACK");
+        }
+        MenuScreen::Scoreboard => {}
         MenuScreen::DifficultySelect => {
             let pm = mission_by_id(menu.pending_mission_id);
             draw_screen_header("CHOOSE DIFFICULTY");
@@ -322,7 +398,7 @@ pub unsafe fn draw_menu(
 
             let items = [
                 "RESUME GAME",
-                "SAVE CHECKPOINT",
+                if pack_format::campaign::MpMatchConfig::is_mp_mission(menu.active_mission_id) { "SCOREBOARD" } else { "SAVE CHECKPOINT" },
                 if menu.has_checkpoint {
                     "REVERT TO LAST CHECKPOINT"
                 } else {

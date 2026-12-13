@@ -615,6 +615,97 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
         }
     }
 
+    // Extract multiplayer weapon & powerup spawns from `scnr.netgame_equipment` (`0x384`, stride `0x90` = 144 B):
+    // Blood Gulch & Battle Creek place Sniper Rifles, Plasma Rifles, Pistols, Overshields, Health Packs & Ammo here!
+    if let (Some(ncnt), Some(nva)) = (r_u32(&map.data, so + 0x384), r_u32(&map.data, so + 0x388)) {
+        if ncnt > 0 && nva >= map.magic_delta {
+            let nbase = (nva - map.magic_delta) as usize;
+            let mut seen_ng: Vec<(String, i32, i32, i32)> = Vec::new();
+            for i in 0..(ncnt as usize) {
+                let eo = nbase + i * 0x90;
+                if eo + 0x60 > map.data.len() {
+                    break;
+                }
+                // Check game_type[0..4] (+0x04..+0x0C): include Slayer(2), All(7), AllExceptCtf(8), AllExceptRaceCtf(9), or None(all 0)
+                let mut gt_ok = false;
+                let mut any_gt = false;
+                for g in 0..4 {
+                    let gv = r_i16(&map.data, eo + 4 + g * 2).unwrap_or(0);
+                    if gv != 0 { any_gt = true; }
+                    if matches!(gv, 2 | 7 | 8 | 9 | 12 | 13 | 14) { gt_ok = true; }
+                }
+                if any_gt && !gt_ok {
+                    continue;
+                }
+                let pos = [
+                    r_f32(&map.data, eo + 0x40).unwrap_or(0.0),
+                    r_f32(&map.data, eo + 0x44).unwrap_or(0.0),
+                    r_f32(&map.data, eo + 0x48).unwrap_or(0.0),
+                ];
+                let facing = r_f32(&map.data, eo + 0x4C).unwrap_or(0.0);
+                // item_collection tag_reference at +0x50 (tag_id at +0x5C)
+                let Some(itmc_tid) = r_u32(&map.data, eo + 0x5C) else { continue };
+                let Some(itmc_tag) = map.tags.iter().find(|t| t.id == itmc_tid) else { continue };
+                if itmc_tag.data_va < map.magic_delta { continue; }
+                let io = (itmc_tag.data_va - map.magic_delta) as usize;
+                // itmc.permutations tag_block at +0x00 (count @ +0, va @ +4), stride 84 (0x54), item tag_ref @ +0x24
+                let pcnt = r_u32(&map.data, io).unwrap_or(0);
+                let pva = r_u32(&map.data, io + 4).unwrap_or(0);
+                if pcnt == 0 || pva < map.magic_delta { continue; }
+                let pbase = (pva - map.magic_delta) as usize;
+                if pbase + 0x34 > map.data.len() { continue; }
+                let Some(item_tid) = r_u32(&map.data, pbase + 0x30) else { continue };
+                let Some(item_tag) = map.tags.iter().find(|t| t.id == item_tid) else { continue };
+                let kind = if item_tag.class == *b"paew" {
+                    PlacedObjectKind::Weapon
+                } else if item_tag.class == *b"piqe" {
+                    PlacedObjectKind::Equipment
+                } else {
+                    continue;
+                };
+                // Deduplicate overlapping identical netgame spawns (within 0.5 wu)
+                let dkey = (
+                    item_tag.path.to_ascii_lowercase(),
+                    (pos[0] * 2.0).round() as i32,
+                    (pos[1] * 2.0).round() as i32,
+                    (pos[2] * 2.0).round() as i32,
+                );
+                if seen_ng.contains(&dkey) {
+                    continue;
+                }
+                seen_ng.push(dkey);
+                if item_tag.data_va < map.magic_delta { continue; }
+                let ito = (item_tag.data_va - map.magic_delta) as usize;
+                // obje.bounding_radius @ +0x04, obje.model tag_ref @ +0x28 (tag_id @ +0x34)
+                let brad = r_f32(&map.data, ito + 0x04).unwrap_or(0.5).clamp(0.25, 2.0);
+                let mpath = read_tag_ref_path(map, ito + 0x28);
+                if mpath.is_none() {
+                    continue;
+                }
+                out.push(ExtractedPlacedObject {
+                    kind,
+                    tag_path: item_tag.path.clone(),
+                    model_path: mpath,
+                    antr_path: None,
+                    name_index: -1,
+                    variant_number: 0,
+                    pos,
+                    rot: [facing, 0.0, 0.0],
+                    bounding_radius: brad,
+                    not_placed_auto: false,
+                    on_bsp_flags: 0,
+                    position_transition_secs: 0.0,
+                    door_open_secs: 0.0,
+                    machine_type: 0,
+                    device_flags: 0,
+                    machine_flags: 0,
+                    power_group: -1,
+                    pos_group: -1,
+                });
+            }
+        }
+    }
+
     out
 }
 

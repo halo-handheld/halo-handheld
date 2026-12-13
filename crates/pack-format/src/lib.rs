@@ -1195,10 +1195,11 @@ pub enum SoundId {
     MusicLoop = 28,
     DialogIntro = 29,
     DialogCombat = 30,
+    SniperFire = 31,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 31;
+    pub const COUNT: usize = 32;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1233,6 +1234,7 @@ impl SoundId {
             28 => Some(Self::MusicLoop),
             29 => Some(Self::DialogIntro),
             30 => Some(Self::DialogCombat),
+            31 => Some(Self::SniperFire),
             _ => None,
         }
     }
@@ -1248,7 +1250,8 @@ impl SoundId {
             | Self::PistolFire
             | Self::PistolReload
             | Self::FragThrow
-            | Self::WarthogChaingun => SoundClass::PlayerWeapon,
+            | Self::WarthogChaingun
+            | Self::SniperFire => SoundClass::PlayerWeapon,
             Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
                 SoundClass::UiShield
             }
@@ -1276,6 +1279,7 @@ impl SoundId {
                 (0.0, 0.0)
             }
             Self::FragExplode => (6.0, 55.0),
+            Self::SniperFire => (5.0, 95.0),
             Self::PelicanEngine => (15.0, 75.0),
             Self::BansheeEngine => (5.0, 45.0),
             Self::WarthogEngine => (4.0, 35.0),

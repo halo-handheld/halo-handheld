@@ -67,6 +67,9 @@ impl<T> SyncCell<T> {
 
 static AUDIO_LOCK: AtomicBool = AtomicBool::new(false);
 static AUDIO_RUNNING: AtomicBool = AtomicBool::new(false);
+static AUDIO_PAUSED: AtomicBool = AtomicBool::new(false);
+static MIXER_IN_MIX: AtomicBool = AtomicBool::new(false);
+static STREAM_IN_IO: AtomicBool = AtomicBool::new(false);
 static MIX_CPU_US_ACCUM: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_VOICES_ATOM: AtomicU32 = AtomicU32::new(0);
 static UNDERRUNS_ATOM: AtomicU32 = AtomicU32::new(0);
@@ -298,7 +301,7 @@ pub struct AudioInitInfo {
 
 /// Load `sounds.hbnk` into `mission_arena` (Step 7.11) and start the PSP audio mixer & stream reader threads.
 pub fn init_mission_audio(
-    arena: &mut halo_prof::Arena,
+    bank_buf: &mut [u8],
     map_dir: &str,
 ) -> AudioInitInfo {
     let mut bank_path = [0u8; 96];
@@ -325,10 +328,10 @@ pub fn init_mission_audio(
         if fd.0 >= 0 {
             let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
             sys::sceIoLseek(fd, 0, IoWhence::Set);
-            if fsize > 0 && (fsize as usize) <= 4 * 1024 * 1024 {
+            if fsize > 0 && (fsize as usize) <= bank_buf.len() {
                 let sz = fsize as usize;
-                if let Ok(raw_ptr) = arena.alloc_aligned(sz, 16) {
-                    let buf = core::slice::from_raw_parts_mut(raw_ptr, sz);
+                {
+                    let buf = &mut bank_buf[..sz];
                     let mut read_off = 0usize;
                     while read_off < sz {
                         let chunk = (sz - read_off).min(65536);
@@ -421,6 +424,16 @@ pub fn init_mission_audio(
 
 /// Reload a new mission's `sounds.hbnk` into a fixed pre-allocated buffer (zero RAM drift on mission switch!).
 pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo {
+    // Pause both audio worker threads cleanly & wait until neither touches bank_buf or ms0: fds!
+    AUDIO_PAUSED.store(true, Ordering::Release);
+    signal_vblank_window();
+    for _ in 0..100 {
+        if !MIXER_IN_MIX.load(Ordering::Acquire) && !STREAM_IN_IO.load(Ordering::Acquire) {
+            break;
+        }
+        unsafe { let _ = sys::sceKernelDelayThread(2_000); }
+    }
+    let mut fds_to_close = [SceUid(-1), SceUid(-1)];
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
@@ -430,6 +443,8 @@ pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo
             push_cmd_locked(VoiceCmd { slot: i as u8, stop: true, ..VoiceCmd::EMPTY });
         }
         for s in 0..2 {
+            fds_to_close[s] = a.streams[s].fd;
+            a.streams[s].fd = SceUid(-1);
             a.streams[s].active = false;
             a.streams[s].eof = true;
             a.streams[s].pending_open = false;
@@ -440,7 +455,12 @@ pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo
         a.entry_present = [false; SoundId::COUNT];
     }
     spin_unlock();
-    unsafe { let _ = sys::sceKernelDelayThread(40_000); }
+    // Real PSP-3000 allows only ~9 open ms0: file handles: always close old stream fds cleanly!
+    for fd in fds_to_close {
+        if fd.0 >= 0 {
+            unsafe { sys::sceIoClose(fd); }
+        }
+    }
 
     let mut bank_path = [0u8; 96];
     let mut plen = 0usize;
@@ -502,6 +522,7 @@ pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo
         }
     }
 
+    AUDIO_PAUSED.store(false, Ordering::Release);
     AudioInitInfo {
         bank_kb,
         stream_buf_kb: ((STREAM_RING_BUF_BYTES * 2) / 1024) as u32,
@@ -838,13 +859,15 @@ fn load_script_audio_index(map_dir: &str) {
         if fd.0 < 0 {
             return;
         }
-        let mut hdr_buf = [0u8; 16 + MAX_SCRIPT_AUDIO_ENTRIES * 16];
-        let n = sys::sceIoRead(fd, hdr_buf.as_mut_ptr() as *mut c_void, hdr_buf.len() as u32);
+        #[repr(align(16))]
+        struct AlignedHdrBuf([u8; 16 + MAX_SCRIPT_AUDIO_ENTRIES * 16]);
+        let mut hdr_buf = AlignedHdrBuf([0u8; 16 + MAX_SCRIPT_AUDIO_ENTRIES * 16]);
+        let n = sys::sceIoRead(fd, hdr_buf.0.as_mut_ptr() as *mut c_void, hdr_buf.0.len() as u32);
         sys::sceIoClose(fd);
         if n <= 16 {
             return;
         }
-        if let Some((_hdr, entries)) = parse_script_audio_header(&hdr_buf[..n as usize]) {
+        if let Some((_hdr, entries)) = parse_script_audio_header(&hdr_buf.0[..n as usize]) {
             let cnt = entries.len().min(MAX_SCRIPT_AUDIO_ENTRIES);
             for i in 0..cnt {
                 SCRIPT_AUDIO_ENTRIES[i] = entries[i];
@@ -979,11 +1002,18 @@ pub fn take_frame_audio_stats() -> (f32, u32, u32) {
 
 /// Background Memory Stick ADPCM stream reader thread (Step 7.8 & 7.9).
 extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
+    crate::clear_fpu_traps();
     let mut read_tmp = [0u8; 4032];
     loop {
         if !AUDIO_RUNNING.load(Ordering::Acquire) {
             break;
         }
+        if AUDIO_PAUSED.load(Ordering::Acquire) {
+            STREAM_IN_IO.store(false, Ordering::Release);
+            unsafe { let _ = sys::sceKernelDelayThread(4_000); }
+            continue;
+        }
+        STREAM_IN_IO.store(true, Ordering::Release);
         let mut did_work = false;
         for slot in 0..2 {
             let mut open_path = [0u8; 96];
@@ -1160,6 +1190,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
             }
         }
 
+        STREAM_IN_IO.store(false, Ordering::Release);
         if !did_work {
             unsafe { let _ = sys::sceKernelDelayThread(14_000); }
         } else {
@@ -1243,6 +1274,7 @@ unsafe fn refill_voice_block(v: &mut MixerVoice, bank_ptr: *const u8) -> bool {
 
 /// Dedicated 16-Voice Integer Q15 PSP Audio Mixer Thread (ZERO lock hold during decode & mix!).
 extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
+    crate::clear_fpu_traps();
     let use_src = unsafe {
         sys::sceAudioSRCChReserve(MIX_SAMPLES_22K as i32, AudioOutputFrequency::Khz22_05, 2) >= 0
     };
@@ -1280,6 +1312,12 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                 unsafe { let _ = sys::sceKernelWaitSema(SceUid(sema_raw), 1, &mut timeout2); }
             }
         }
+        if AUDIO_PAUSED.load(Ordering::Acquire) {
+            MIXER_IN_MIX.store(false, Ordering::Release);
+            unsafe { let _ = sys::sceKernelDelayThread(4_000); }
+            continue;
+        }
+        MIXER_IN_MIX.store(true, Ordering::Release);
         let t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
 
         // 1. Drain pending commands (< 3 us lock hold!)
@@ -1440,6 +1478,7 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
             ACTIVE_VOICES_ATOM.store(active_cnt, Ordering::Relaxed);
             MIX_BUFFERS_DONE.fetch_add(1, Ordering::Relaxed);
 
+            MIXER_IN_MIX.store(false, Ordering::Release);
             let ptr = out_ptr as *mut c_void;
             if use_src {
                 let _ = sys::sceAudioSRCOutputBlocking(AUDIO_VOLUME_MAX as i32, ptr);

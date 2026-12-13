@@ -29,6 +29,11 @@ pub const MAX_BIPEDS: usize = 64;
 pub const MAX_PROJECTILES: usize = 128;
 pub const MAX_PARTICLES: usize = 256; // PLAN.md particle budget
 pub const MAX_DECALS: usize = 32;     // PLAN.md bullet-hole decal budget (Step 3.11)
+pub const MAX_BLOOD_DECALS: usize = 48; // Persistent ground blood & scorch stains
+pub const DECAL_BULLET: u8 = 0;
+pub const DECAL_BLOOD_RED: u8 = 1;
+pub const DECAL_BLOOD_ALIEN: u8 = 2;
+pub const DECAL_SCORCH: u8 = 3;
 
 // Halo CE biped dimensions in Halo world units (1 wu = 3.048 m)
 pub const PLAYER_RADIUS: f32 = 0.24;
@@ -50,6 +55,7 @@ pub enum WeaponKind {
     Pistol = 1,
     PlasmaRifle = 2,
     PlasmaPistol = 3,
+    SniperRifle = 4,
 }
 
 impl WeaponKind {
@@ -116,6 +122,17 @@ pub const WEAPON_PLASMA_PISTOL: WeaponSpec = WeaponSpec {
     psp_aim_assist_rad: 0.095,
 };
 
+pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::SniperRifle,
+    mag_size: 4,
+    fire_cooldown_ticks: 16, // ~0.53s semi-auto cadence at 30 Hz
+    reload_ticks: 72,
+    damage: 75.0,            // 1-shot strips full Spartan shield; headshot 3.0x = instant kill!
+    range_wu: 220.0,         // Cross-canyon Blood Gulch hitscan reach
+    tag_aim_assist_rad: 0.036,
+    psp_aim_assist_rad: 0.068,
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct WeaponSlot {
     pub kind: WeaponKind,
@@ -148,6 +165,8 @@ pub struct Biped {
     pub reload_timer: u8,
     pub melee_cooldown: u8,
     pub scoped: bool,
+    /// Multi-stage Halo CE scope zoom: `0 = 1x`, `1 = 2x` (Pistol/Sniper), `2 = 10x` (Sniper Rifle).
+    pub zoom_level: u8,
     pub flashlight: bool,
     /// ModelId for rendering (`3 = Elite`, `4 = Grunt`, `5 = Marine`).
     pub model_id: u8,
@@ -185,6 +204,16 @@ pub struct Biped {
     pub recent_damage_ticks: u16,
     /// Named scripted vehicle (e.g. `lz_cship`) this AI biped is currently riding inside (`-1` if on foot).
     pub riding_obj_name_idx: i16,
+    /// Plasma grenade inventory (`0..=4`) and active grenade type (`0 = Frag`, `1 = Plasma`).
+    pub plasma_grenades: u8,
+    pub selected_grenade: u8,
+    pub grenade_cd: u8,
+    /// Multiplayer scoreboard counters & bot name index (`pack_format::campaign::MP_BOT_NAMES`).
+    pub kills: u16,
+    pub deaths: u16,
+    pub name_id: u8,
+    /// Per-biped armor color index (`0..8`, used for MP team/FFA colors).
+    pub armor_color: u8,
 }
 
 impl Biped {
@@ -215,6 +244,7 @@ impl Biped {
         reload_timer: 0,
         melee_cooldown: 0,
         scoped: false,
+        zoom_level: 0,
         flashlight: false,
         model_id: 3,
         anim_phase: 0.0,
@@ -247,6 +277,13 @@ impl Biped {
         was_firing_plasma: false,
         recent_damage_ticks: 0,
         riding_obj_name_idx: -1,
+        plasma_grenades: 0,
+        selected_grenade: 0,
+        grenade_cd: 0,
+        kills: 0,
+        deaths: 0,
+        name_id: 0,
+        armor_color: 0,
     };
 
     pub fn wake(&mut self) {
@@ -259,7 +296,24 @@ impl Biped {
             WeaponKind::Pistol => &WEAPON_PISTOL,
             WeaponKind::PlasmaRifle => &WEAPON_PLASMA_RIFLE,
             WeaponKind::PlasmaPistol => &WEAPON_PLASMA_PISTOL,
+            WeaponKind::SniperRifle => &WEAPON_SNIPER,
         }
+    }
+
+    /// True for Covenant aliens (Elites, Grunts, Jackals, Hunters) who bleed iconic Halo CE blueish-purple blood.
+    /// Humans & Spartans (Master Chief, Marines, Crewmen, Captain, MP Spartans) bleed red blood.
+    #[inline]
+    pub fn has_alien_blood(&self) -> bool {
+        matches!(self.model_id, 3 | 4 | 11 | 15)
+    }
+
+    #[inline]
+    pub fn is_shield_recharging(&self) -> bool {
+        self.active
+            && self.health > 0.0
+            && self.max_shield > 0.0
+            && self.shield_delay_ticks == 0
+            && self.shield < self.max_shield - 0.5
     }
 
     pub fn eye_pos(&self) -> [f32; 3] {
@@ -294,6 +348,7 @@ pub enum ProjectileKind {
     FragGrenade = 0,
     Bullet = 1,
     PlasmaBolt = 2,
+    PlasmaGrenade = 3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -306,6 +361,9 @@ pub struct Projectile {
     pub vel: [f32; 3],
     pub fuse_ticks: u16,
     pub bounced: bool,
+    /// For sticky Plasma Grenades: stuck biped index (`-1` = unstuck, `-2` = stuck to static world geometry).
+    pub stuck_biped: i16,
+    pub stuck_offset: [f32; 3],
 }
 
 impl Projectile {
@@ -318,6 +376,8 @@ impl Projectile {
         vel: [0.0; 3],
         fuse_ticks: 0,
         bounced: false,
+        stuck_biped: -1,
+        stuck_offset: [0.0; 3],
     };
 }
 
@@ -390,6 +450,9 @@ pub struct Decal {
     pub id: u32,
     pub pos: [f32; 3],
     pub normal: [f32; 3],
+    pub kind: u8,
+    pub radius: f32,
+    pub angle: f32,
 }
 
 impl Decal {
@@ -398,6 +461,9 @@ impl Decal {
         id: 0,
         pos: [0.0; 3],
         normal: [0.0, 0.0, 1.0],
+        kind: DECAL_BULLET,
+        radius: 0.09,
+        angle: 0.0,
     };
 }
 
@@ -450,7 +516,13 @@ pub struct World {
     /// Indices of shattered `COL_FLAG_BREAKABLE` glass collision triangles.
     pub broken_glass: [u32; 48],
     pub broken_glass_count: u8,
-    /// Multiplayer Slayer scoreboard & bot respawn timers (Blood Gulch `mission_id == 10`).
+    /// Persistent ground blood & scorch stains (red for humans/Spartans, blueish-purple for aliens).
+    pub blood_decals: [Decal; MAX_BLOOD_DECALS],
+    pub blood_decal_cursor: usize,
+    /// Multiplayer Slayer setup, team scores, winner state & bot respawn timers.
+    pub mp_config: pack_format::campaign::MpMatchConfig,
+    pub mp_scores: [u16; 2],
+    pub mp_winner: i8,
     pub mp_kills: u16,
     pub mp_deaths: u16,
     pub mp_bot_respawn: [u16; MAX_BIPEDS],
@@ -507,6 +579,12 @@ impl World {
         w.pickup_model_idx = [u16::MAX; 9];
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
+        for bd in &mut w.blood_decals {
+            *bd = Decal::EMPTY;
+        }
+        w.mp_config = pack_format::campaign::MpMatchConfig::DEFAULT;
+        w.mp_scores = [0; 2];
+        w.mp_winner = -1;
         let mut player = Biped::EMPTY;
         player.active = true;
         player.sleeping = false;
@@ -569,6 +647,11 @@ impl World {
             pending_death_revert: false,
             broken_glass: [u32::MAX; 48],
             broken_glass_count: 0,
+            blood_decals: [Decal::EMPTY; MAX_BLOOD_DECALS],
+            blood_decal_cursor: 0,
+            mp_config: pack_format::campaign::MpMatchConfig::DEFAULT,
+            mp_scores: [0; 2],
+            mp_winner: -1,
             mp_kills: 0,
             mp_deaths: 0,
             mp_bot_respawn: [0; MAX_BIPEDS],
@@ -618,6 +701,8 @@ impl World {
                     vel,
                     fuse_ticks,
                     bounced: false,
+                    stuck_biped: -1,
+                    stuck_offset: [0.0; 3],
                 };
                 return Ok(i);
             }
@@ -633,8 +718,95 @@ impl World {
         self.decal_cursor = self.decal_cursor.wrapping_add(1);
         let id = self.next_decal_id;
         self.next_decal_id = self.next_decal_id.wrapping_add(1);
-        self.decals[idx] = Decal { active: true, id, pos, normal };
+        self.decals[idx] = Decal { active: true, id, pos, normal, kind: DECAL_BULLET, radius: 0.08, angle: 0.0 };
         id
+    }
+
+    /// Add a persistent ground blood stain or explosion scorch mark (`MAX_BLOOD_DECALS = 48`).
+    pub fn add_blood_or_scorch_decal(&mut self, pos: [f32; 3], normal: [f32; 3], kind: u8, radius: f32) {
+        let idx = self.blood_decal_cursor % MAX_BLOOD_DECALS;
+        self.blood_decal_cursor = self.blood_decal_cursor.wrapping_add(1);
+        let id = self.next_decal_id;
+        self.next_decal_id = self.next_decal_id.wrapping_add(1);
+        let ang = self.next_rand_f32() * core::f32::consts::TAU;
+        self.blood_decals[idx] = Decal { active: true, id, pos, normal, kind, radius, angle: ang };
+    }
+
+    /// Spawn authentic Halo CE blood mist particles + ground blood stain decals
+    /// (red for Humans/Spartans, glowing blueish-purple for Covenant aliens).
+    pub fn spawn_blood_splatter(&mut self, hit_pos: [f32; 3], is_alien: bool, lethal: bool, col: CollisionWorld<'_>) {
+        let (decal_kind, p_col) = if is_alien {
+            (DECAL_BLOOD_ALIEN, 0xFFE8_4496u32) // Blueish-purple Covenant blood (ABGR)
+        } else {
+            (DECAL_BLOOD_RED, 0xFF14_18B8u32)   // Rich crimson Human/Spartan blood (ABGR)
+        };
+        let p_cnt = if lethal { 7 } else { 3 };
+        for k in 0..p_cnt {
+            let a = (k as f32) * (core::f32::consts::TAU / p_cnt as f32) + self.next_rand_f32() * 0.5;
+            let (sa, ca) = sim_sin_cos(a);
+            let spd = if lethal { 1.45 } else { 0.95 };
+            self.spawn_particle(
+                hit_pos,
+                [ca * spd, sa * spd, if lethal { 1.15 } else { 0.55 }],
+                p_col,
+                if lethal { 0.085 } else { 0.055 },
+                if lethal { 14 } else { 9 },
+            );
+        }
+        // Project blood droplets onto floor below victim for persistent Halo CE ground stains!
+        let probe = [hit_pos[0], hit_pos[1], hit_pos[2] + 0.35];
+        let (base_p, base_n) = if let Some(fh) = self.raycast_all(probe, [0.0, 0.0, -1.0], 3.0, col) {
+            (fh.point, fh.normal)
+        } else {
+            ([hit_pos[0], hit_pos[1], hit_pos[2] - 0.42], [0.0, 0.0, 1.0])
+        };
+        let stains = if lethal { 3 } else { 1 };
+        for s in 0..stains {
+            let off_r = if s == 0 { 0.0 } else { 0.20 + self.next_rand_f32() * 0.32 };
+            let ang = self.next_rand_f32() * core::f32::consts::TAU;
+            let (sa, ca) = sim_sin_cos(ang);
+            let sp = [base_p[0] + ca * off_r, base_p[1] + sa * off_r, base_p[2]];
+            let rad = if lethal {
+                if s == 0 { 0.52 } else { 0.28 + self.next_rand_f32() * 0.22 }
+            } else {
+                0.22 + self.next_rand_f32() * 0.14
+            };
+            self.add_blood_or_scorch_decal(sp, base_n, decal_kind, rad);
+        }
+    }
+
+    /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, and ground blood pool!
+    pub fn record_kill_and_blood(&mut self, killer_idx: usize, victim_idx: usize, col: CollisionWorld<'_>) {
+        if victim_idx >= MAX_BIPEDS {
+            return;
+        }
+        let vpos = self.bipeds[victim_idx].pos;
+        let is_alien = self.bipeds[victim_idx].has_alien_blood();
+        self.spawn_blood_splatter([vpos[0], vpos[1], vpos[2] + 0.40], is_alien, true, col);
+
+        self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        let victim_team = self.bipeds[victim_idx].team;
+        if killer_idx < MAX_BIPEDS && killer_idx != victim_idx {
+            let killer_team = self.bipeds[killer_idx].team;
+            if killer_team != victim_team {
+                self.bipeds[killer_idx].kills = self.bipeds[killer_idx].kills.saturating_add(1);
+                if killer_idx == self.player_index {
+                    self.mp_kills = self.mp_kills.saturating_add(1);
+                }
+                if is_mp && self.mp_winner < 0 {
+                    if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
+                        let ts = (killer_team as usize).min(1);
+                        self.mp_scores[ts] = self.mp_scores[ts].saturating_add(1);
+                        if self.mp_scores[ts] >= self.mp_config.score_limit {
+                            self.mp_winner = ts as i8;
+                        }
+                    } else if self.bipeds[killer_idx].kills >= self.mp_config.score_limit {
+                        self.mp_winner = killer_idx as i8;
+                    }
+                }
+            }
+        }
     }
 
     pub fn active_decal_count(&self) -> usize {
@@ -804,7 +976,7 @@ impl World {
         }
         // Check active grenades within 4.5 wu
         for pr in &self.projectiles {
-            if !pr.active || pr.kind != ProjectileKind::FragGrenade {
+            if !pr.active || !matches!(pr.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade) {
                 continue;
             }
             let dx = pr.pos[0] - p.pos[0];
@@ -1016,6 +1188,8 @@ impl World {
         let pi = self.player_index;
         if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
             self.bipeds[pi].scoped = false;
+                self.bipeds[pi].zoom_level = 0;
+            self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].vel[0] *= 0.6;
             self.bipeds[pi].vel[1] *= 0.6;
             if self.death_cam_ticks == 0 {
@@ -1055,7 +1229,7 @@ impl World {
             let b = &mut self.bipeds[pi];
             b.wake();
 
-            let look_scale = if b.scoped { 0.030 } else { 0.068 };
+            let look_scale = match b.zoom_level { 2 => 0.011, 1 => 0.030, _ => 0.068 };
             let dyaw = cv.look_yaw * look_scale;
             let dpitch = cv.look_pitch * look_scale * 0.85 * if self.hs_vm.invert_pitch { -1.0 } else { 1.0 };
             b.yaw += dyaw;
@@ -1079,14 +1253,27 @@ impl World {
                 let new_k = b.weapons[b.active_weapon as usize].kind;
                 b.reload_timer = 0;
                 b.scoped = false; // un-scope when switching weapons
+                b.zoom_level = 0;
                 swapped_weapons = Some((old_k, new_k));
             }
-            // Authentic Halo CE: M6D Pistol has 2x scope zoom; MA5B Assault Rifle does not scope
+            // Authentic Halo CE multi-stage scope zoom:
+            // - SRS99C-S2 AM Sniper Rifle: 1x (0) -> 2x (1) -> 10x (2) -> 1x (0)
+            // - M6D Pistol: 1x (0) -> 2x (1) -> 1x (0)
+            // - Assault Rifle / Plasma Rifle / Plasma Pistol: no scope
             if cv.scope_zoom {
-                if b.weapons[b.active_weapon as usize].kind == WeaponKind::Pistol {
-                    b.scoped = !b.scoped;
-                } else {
-                    b.scoped = false;
+                match b.weapons[b.active_weapon as usize].kind {
+                    WeaponKind::SniperRifle => {
+                        b.zoom_level = (b.zoom_level + 1) % 3;
+                        b.scoped = b.zoom_level > 0;
+                    }
+                    WeaponKind::Pistol => {
+                        b.zoom_level = if b.zoom_level == 0 { 1 } else { 0 };
+                        b.scoped = b.zoom_level > 0;
+                    }
+                    _ => {
+                        b.zoom_level = 0;
+                        b.scoped = false;
+                    }
                 }
             }
             if cv.flashlight {
@@ -1155,7 +1342,15 @@ impl World {
             let mut started_reload: Option<(WeaponKind, bool)> = None;
             if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
                 let was_empty = wslot.mag_ammo == 0;
-                b.reload_timer = if was_empty && wslot.kind == WeaponKind::Pistol { 67 } else { spec.reload_ticks };
+                b.reload_timer = if was_empty && wslot.kind == WeaponKind::Pistol {
+                    67
+                } else if was_empty && wslot.kind == WeaponKind::SniperRifle {
+                    90
+                } else {
+                    spec.reload_ticks
+                };
+                b.zoom_level = 0;
+                b.scoped = false;
                 started_reload = Some((wslot.kind, was_empty));
             }
             if b.reload_timer > 0 {
@@ -1178,6 +1373,7 @@ impl World {
             let dryfire_now = cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.weapons[b.active_weapon as usize].mag_ammo == 0 && b.weapons[b.active_weapon as usize].reserve_ammo == 0;
 
             // Step 2.9: Aim assist pull toward nearest non-player biped inside weapon cone
+            let wkind = b.weapons[b.active_weapon as usize].kind;
             let eye = b.eye_pos();
             let player_team = b.team;
             let (sp, cp) = sim_sin_cos(b.pitch);
@@ -1193,27 +1389,43 @@ impl World {
                     }
                 }
             };
-            let min_cos = 1.0 - 0.5 * max_angle * max_angle;
+            let eff_angle = match b.zoom_level {
+                2 => max_angle * 0.42,
+                1 => max_angle * 0.72,
+                _ => max_angle,
+            };
+            let min_cos = 1.0 - 0.5 * eff_angle * eff_angle;
             let mut best_target: Option<(usize, [f32; 3], f32)> = None;
             if max_angle > 0.0 {
                 for (ti, tb) in self.bipeds.iter().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
                         continue;
                     }
-                    let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
-                    let dx = tcenter[0] - eye[0];
-                    let dy = tcenter[1] - eye[1];
-                    let dz = tcenter[2] - eye[2];
-                    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                    if dist < 0.1 || dist > spec.range_wu {
-                        continue;
-                    }
-                    let dir = [dx / dist, dy / dist, dz / dist];
-                    let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                    if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
-                        // Wall occlusion check: don't highlight or magnetize enemies behind walls!
-                        if !collision::raycast_blocked_world(eye, dir, dist - 0.25, col) {
-                            best_target = Some((ti, dir, d));
+                    // Precision headshot weapons (Sniper Rifle & M6D Pistol) check BOTH head (+0.58) and chest (+0.42)
+                    // so aiming at an enemy's head NEVER gets pulled down into a chest shot!
+                    let head_off = if tb.crouching { 0.38f32 } else { 0.58f32 };
+                    let z_offs: [f32; 2] = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) {
+                        [head_off, 0.42]
+                    } else {
+                        [0.42, 0.42]
+                    };
+                    let n_pts = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) { 2 } else { 1 };
+                    for zi in 0..n_pts {
+                        let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + z_offs[zi]];
+                        let dx = tcenter[0] - eye[0];
+                        let dy = tcenter[1] - eye[1];
+                        let dz = tcenter[2] - eye[2];
+                        let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        if dist < 0.1 || dist > spec.range_wu {
+                            continue;
+                        }
+                        let dir = [dx / dist, dy / dist, dz / dist];
+                        let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
+                        if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
+                            // Wall occlusion check: don't highlight or magnetize enemies behind walls!
+                            if !collision::raycast_blocked_world(eye, dir, dist - 0.25, col) {
+                                best_target = Some((ti, dir, d));
+                            }
                         }
                     }
                 }
@@ -1348,6 +1560,7 @@ impl World {
                     WeaponKind::Pistol => pack_format::SoundId::PistolFire,
                     WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
                     WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
+                    WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
                     WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
                 };
                 self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
@@ -1371,6 +1584,21 @@ impl World {
                     let perp_sq = (oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2]) - proj * proj;
                     if perp_sq <= 0.35 * 0.35 && hit_biped.map_or(true, |(_, bt)| proj < bt) {
                         hit_biped = Some((ti, proj));
+                    }
+                }
+                // Iconic Halo CE SRS99C-S2 AM Sniper Rifle vapor contrail streaking from barrel to target!
+                if wkind == WeaponKind::SniperRifle {
+                    let trail_end = hit_biped.map(|(_, t)| t).unwrap_or(world_hit_t).min(95.0);
+                    let steps = 8usize;
+                    for si in 1..=steps {
+                        let frac = (si as f32) / (steps as f32);
+                        let dist_s = (0.8 + frac * (trail_end - 0.8)).max(0.8);
+                        let tp = [
+                            eye[0] + aim_dir[0] * dist_s,
+                            eye[1] + aim_dir[1] * dist_s,
+                            eye[2] + aim_dir[2] * dist_s - 0.04,
+                        ];
+                        self.spawn_particle(tp, [0.0, 0.0, 0.12], 0xD8FF_F4DC, 0.045, 16);
                     }
                 }
                 // FP muzzle flash is rendered in 3D camera space using real Bungie `flash h ar fp` / `flash h pistol` bitmaps.
@@ -1427,6 +1655,9 @@ impl World {
                                     dmg * 3.0
                                 };
                             }
+                        } else if wkind == WeaponKind::SniperRifle && is_headshot {
+                            // 1:1 Halo CE SRS99C-S2 AM Sniper Rifle headshot: 1-shot lethal kill even through full shields!
+                            dmg = (dmg * 3.0).max(self.bipeds[ti].shield + self.bipeds[ti].health + 5.0);
                         } else if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
                             // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
                             dmg = (dmg * 4.0).max(self.bipeds[ti].health + 1.0);
@@ -1443,8 +1674,22 @@ impl World {
                             pack_format::SoundId::BulletImpact
                         };
                         self.audio_queue.push_3d(imp_sid, hp, 0.65);
-                        let pcol = if is_headshot && wkind == WeaponKind::Pistol { 0xFF40_40FF } else { 0xFF80_FF40 };
+                        let pcol = if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) { 0xFF40_40FF } else { 0xFF80_FF40 };
                         self.spawn_particle(hp, [0.0, 0.0, 0.8], pcol, 0.055, 6);
+                        if prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0 {
+                            // Iconic Halo CE golden-cyan shield pop burst!
+                            for k in 0..5 {
+                                let a = (k as f32) * 1.2566;
+                                let (sa, ca) = sim_sin_cos(a);
+                                self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
+                            }
+                        }
+                        if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            self.record_kill_and_blood(pi, ti, col);
+                        } else if self.bipeds[ti].shield <= 0.0 {
+                            let is_al = self.bipeds[ti].has_alien_blood();
+                            self.spawn_blood_splatter(hp, is_al, false, col);
+                        }
                     }
                 } else if let Some(wh) = world_hit {
                     if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
@@ -1456,47 +1701,163 @@ impl World {
                 }
             }
 
-            // Step 2.8: Frag Grenade throw (L tap)
-            if cv.throw_grenade && self.bipeds[pi].grenades > 0 {
-                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                self.bipeds[pi].grenades -= 1;
-                self.bipeds[pi].throw_anim_ticks = 14;
-                self.fp_weapon.on_throw_grenade(wkind);
-                let gpos = [eye[0] + aim_dir[0] * 0.35, eye[1] + aim_dir[1] * 0.35, eye[2] + aim_dir[2] * 0.35];
-                let gvel = [
-                    aim_dir[0] * 7.5 + self.bipeds[pi].vel[0] * 0.3,
-                    aim_dir[1] * 7.5 + self.bipeds[pi].vel[1] * 0.3,
-                    aim_dir[2] * 7.5 + 1.5,
-                ];
-                let _ = self.spawn_projectile(ProjectileKind::FragGrenade, pi as u16, gpos, gvel, 75);
-                self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.85);
+            if self.bipeds[pi].grenade_cd > 0 {
+                self.bipeds[pi].grenade_cd -= 1;
+            }
+            // Switch Grenade Type (L + D-Right): toggle Frag <-> Plasma
+            if cv.change_grenade {
+                if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].plasma_grenades > 0 {
+                    self.bipeds[pi].selected_grenade = 1;
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].grenades > 0 {
+                    self.bipeds[pi].selected_grenade = 0;
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                }
+            }
+            if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].grenades == 0 && self.bipeds[pi].plasma_grenades > 0 {
+                self.bipeds[pi].selected_grenade = 1;
+            } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades == 0 && self.bipeds[pi].grenades > 0 {
+                self.bipeds[pi].selected_grenade = 0;
             }
 
-            // Melee hit check (L + R)
-            if cv.melee && self.bipeds[pi].melee_cooldown == 0 {
+            // Authentic Halo CE Frag & Sticky Plasma Grenade throw (L tap)
+            if cv.throw_grenade && self.bipeds[pi].grenade_cd == 0 && !self.fp_weapon.unarmed {
+                let use_plasma = self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades > 0;
+                let can_throw = if use_plasma { self.bipeds[pi].plasma_grenades > 0 } else { self.bipeds[pi].grenades > 0 };
+                if can_throw {
+                    let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+                    if use_plasma {
+                        self.bipeds[pi].plasma_grenades -= 1;
+                    } else {
+                        self.bipeds[pi].grenades -= 1;
+                    }
+                    self.bipeds[pi].grenade_cd = 18;
+                    self.bipeds[pi].throw_anim_ticks = 14;
+                    self.bipeds[pi].reload_timer = 0;
+                    self.fp_weapon.on_throw_grenade(wkind);
+                    let spawn_t = self.raycast_all(eye, aim_dir, 0.36, col)
+                        .map_or(0.32f32, |h| (h.t - 0.08).max(0.06));
+                    let gpos = [
+                        eye[0] + aim_dir[0] * spawn_t,
+                        eye[1] + aim_dir[1] * spawn_t,
+                        eye[2] + aim_dir[2] * spawn_t,
+                    ];
+                    let throw_spd = if use_plasma { 8.2f32 } else { 8.8f32 };
+                    let gvel = [
+                        aim_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
+                        aim_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
+                        aim_dir[2] * throw_spd + 1.45,
+                    ];
+                    let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let fuse = if use_plasma { 95 } else { 90 };
+                    let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
+                    self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                }
+            }
+
+            // Authentic 1:1 Halo CE Melee (default Left D-Pad):
+            // - Un-scopes and cancels any active reload immediately
+            // - Forward directional cone (2.10 wu reach, LOS-checked, picks closest/most-centered enemy in front)
+            // - Subtle melee lunge magnetism toward enemy in front within 0.7..2.25 wu
+            // - Weapon-authentic damage + instant 1-hit Back-Smack assassination from behind + knockback!
+            if cv.melee && self.bipeds[pi].melee_cooldown == 0 && !self.fp_weapon.unarmed {
                 let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                self.bipeds[pi].melee_cooldown = 18;
+                self.bipeds[pi].melee_cooldown = 20;
+                self.bipeds[pi].reload_timer = 0;
+                self.bipeds[pi].zoom_level = 0;
+                self.bipeds[pi].scoped = false;
                 self.fp_weapon.on_melee(wkind);
-                let mut melee_hit: Option<(usize, f32, f32)> = None;
-                for (ti, tb) in self.bipeds.iter_mut().enumerate() {
-                    if ti == pi || !tb.active || tb.health <= 0.0 {
+
+                let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
+                for (ti, tb) in self.bipeds.iter().enumerate() {
+                    if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
                         continue;
                     }
-                    let dx = tb.pos[0] - eye[0];
-                    let dy = tb.pos[1] - eye[1];
-                    let dz = (tb.pos[2] + 0.42) - eye[2];
-                    if dx * dx + dy * dy + dz * dz <= 1.2 * 1.2 {
-                        let ps = tb.shield;
-                        let ph = tb.health;
-                        tb.apply_damage(45.0);
-                        melee_hit = Some((ti, ps, ph));
-                        self.last_shot_hit = true;
-                        break;
+                    let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
+                    let dx = tc[0] - eye[0];
+                    let dy = tc[1] - eye[1];
+                    let dz = tc[2] - eye[2];
+                    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if dist > 2.25 || dz.abs() > 1.35 {
+                        continue;
+                    }
+                    let inv_d = 1.0 / dist.max(0.05);
+                    let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+                    let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
+                    if fwd_dot < 0.40 && dist > 0.75 {
+                        continue;
+                    }
+                    if dist > 0.45 && collision::raycast_blocked_world(eye, dir, (dist - 0.25).max(0.1), col) {
+                        continue;
+                    }
+                    let score = dist - fwd_dot * 0.65;
+                    if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
+                        best_m = Some((ti, dist, dir, score));
                     }
                 }
-                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, if melee_hit.is_some() { 0.95 } else { 0.5 });
+
+                let mut melee_hit: Option<(usize, f32, f32)> = None;
+                if let Some((ti, dist, dir, _)) = best_m {
+                    if dist >= 0.70 {
+                        let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                        self.bipeds[pi].vel[0] += (dir[0] / hlen) * 3.4;
+                        self.bipeds[pi].vel[1] += (dir[1] / hlen) * 3.4;
+                    }
+                    if dist <= 2.10 {
+                        let ps = self.bipeds[ti].shield;
+                        let ph = self.bipeds[ti].health;
+                        let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
+                        let back_dot = dir[0] * tcy + dir[1] * tsy;
+                        let base_dmg = match wkind {
+                            WeaponKind::SniperRifle => 55.0,
+                            WeaponKind::Pistol | WeaponKind::PlasmaRifle => 50.0,
+                            _ => 45.0,
+                        };
+                        let dmg = if back_dot > 0.35 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
+                            (ps + ph + 25.0).max(250.0)
+                        } else {
+                            base_dmg
+                        };
+                        self.bipeds[ti].apply_damage(dmg);
+                        self.bipeds[ti].hit_flash_ticks = 8;
+                        let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                        self.bipeds[ti].vel[0] += (dir[0] / hlen) * 3.2;
+                        self.bipeds[ti].vel[1] += (dir[1] / hlen) * 3.2;
+                        self.bipeds[ti].vel[2] += 0.85;
+                        self.bipeds[ti].on_ground = false;
+                        if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
+                            self.ai[ti].alert_ticks = 300;
+                            self.ai[ti].target_idx = pi as i16;
+                            self.ai[ti].last_known_pos = self.bipeds[pi].pos;
+                        }
+                        let hp = [
+                            self.bipeds[ti].pos[0],
+                            self.bipeds[ti].pos[1],
+                            self.bipeds[ti].pos[2] + 0.48,
+                        ];
+                        self.spawn_particle(hp, [0.0, 0.0, 1.0], if back_dot > 0.35 { 0xFF30_D0FF } else { 0xFF60_F0FF }, 0.09, 8);
+                        if ps > 0.0 && self.bipeds[ti].shield <= 0.0 {
+                            for k in 0..5 {
+                                let a = (k as f32) * 1.2566;
+                                let (sa, ca) = sim_sin_cos(a);
+                                self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
+                            }
+                        }
+                        self.hs_vm.add_explosion_shake(0.18);
+                        melee_hit = Some((ti, ps, ph));
+                        self.last_shot_hit = true;
+                    }
+                }
+                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, if melee_hit.is_some() { 0.95 } else { 0.38 });
                 if let Some((ti, ps, ph)) = melee_hit {
                     self.emit_damage_audio(ti, ps, ph);
+                    if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                        self.record_kill_and_blood(pi, ti, col);
+                    } else if self.bipeds[ti].shield <= 0.0 {
+                        let is_al = self.bipeds[ti].has_alien_blood();
+                        let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
+                        self.spawn_blood_splatter(hp, is_al, false, col);
+                    }
                 }
             }
         }
@@ -1512,6 +1873,8 @@ impl World {
             }
         }
         let ppos_snap = self.bipeds[self.player_index].pos;
+        let mut shield_fx_pts: [([f32; 3], u32); 16] = [([0.0; 3], 0); 16];
+        let mut shield_fx_cnt = 0usize;
         for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
             if (seated_mask & (1u64 << bi_idx)) != 0 {
                 continue;
@@ -1569,18 +1932,49 @@ impl World {
                     b.anim_phase -= 1000.0;
                 }
             }
-            // Shield recharge (respects per-archetype max_shield)
+            // Shield recharge (authentic Halo CE: player + bots + Elites recharge with iconic golden-yellow hue & hum!)
+            let mut emit_bot_charge_fx: Option<[f32; 3]> = None;
+            let mut emit_bot_depleted_spark: Option<[f32; 3]> = None;
+            let is_mp_map = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
             if b.shield_delay_ticks > 0 {
+                if is_mp_map && b.shield_delay_ticks > 150 {
+                    b.shield_delay_ticks = 150;
+                }
                 b.shield_delay_ticks -= 1;
-                if b.is_player && b.shield_delay_ticks == 0 && b.shield < b.max_shield && b.health > 0.0 {
-                    self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
+                if b.shield_delay_ticks == 0 && b.shield < b.max_shield && b.health > 0.0 {
+                    if b.is_player {
+                        self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
+                    } else if b.max_shield > 0.0 {
+                        self.audio_queue.push_3d(pack_format::SoundId::ShieldCharge, b.pos, 0.55);
+                    }
+                } else if !b.is_player && b.max_shield > 0.0 && b.shield <= 0.5 && b.health > 0.0
+                    && ((self.tick_count.wrapping_add(bi_idx as u32 * 5)) % 9) == 0
+                {
+                    emit_bot_depleted_spark = Some(b.pos);
                 }
             } else if b.max_shield > 0.0 && b.shield < b.max_shield && b.health > 0.0 {
-                let rate = b.max_shield / ((self.gameplay.shield_recharge_ticks as f32).max(30.0) * DT);
+                let rech_ticks = if is_mp_map { 90.0 } else { (self.gameplay.shield_recharge_ticks as f32).max(30.0) };
+                let rate = b.max_shield / (rech_ticks * DT);
                 b.shield = (b.shield + rate * DT).min(b.max_shield);
+                if !b.is_player && ((self.tick_count.wrapping_add(bi_idx as u32 * 3)) % 4) == 0 {
+                    emit_bot_charge_fx = Some(b.pos);
+                }
             } else if b.is_player && b.shield > b.max_shield && b.health > 0.0 {
                 // Authentic Halo CE Overshield decay back toward 1.0x shield
                 b.shield = (b.shield - 2.4 * DT).max(b.max_shield);
+            }
+            if let Some(bp) = emit_bot_charge_fx {
+                if shield_fx_cnt < shield_fx_pts.len() {
+                    // Bright golden-yellow Halo CE shield recharge energy mote (ABGR: R=255, G=224, B=56)
+                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.35], 0xFF38_E0FF);
+                    shield_fx_cnt += 1;
+                }
+            } else if let Some(bp) = emit_bot_depleted_spark {
+                if shield_fx_cnt < shield_fx_pts.len() {
+                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.45], 0xFF60_F0FF);
+                    shield_fx_cnt += 1;
+                }
             }
             if b.is_player && b.health > 0.0 && b.shield < 18.0 {
                 if self.audio_queue.shield_low_timer == 0 {
@@ -1686,6 +2080,19 @@ impl World {
             }
         }
 
+        for k in 0..shield_fx_cnt {
+            let (sp, col_abgr) = shield_fx_pts[k];
+            let ang = ((self.tick_count.wrapping_add(k as u32 * 13)) as f32) * 0.9;
+            let (sa, ca) = sim_sin_cos(ang);
+            self.spawn_particle(
+                [sp[0] + ca * 0.24, sp[1] + sa * 0.24, sp[2]],
+                [ca * 0.25, sa * 0.25, 0.95],
+                col_abgr,
+                0.055,
+                9,
+            );
+        }
+
         // 3. Integrate active projectiles (grenades bounce & detonate; plasma bolts & bullets fly straight)
         for i in 0..MAX_PROJECTILES {
             if !self.projectiles[i].active {
@@ -1699,67 +2106,171 @@ impl World {
                 TEAM_HUMAN
             };
 
-            if p.kind == ProjectileKind::FragGrenade {
-                p.vel[2] += GRAVITY * DT;
-                let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
-                let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
-                if step_len > 1e-5 {
-                    let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                    if let Some(hit) = self.raycast_all(p.pos, dir, step_len + 0.05, col) {
-                        let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
-                        p.pos = [
-                            hit.point[0] + hit.normal[0] * 0.04,
-                            hit.point[1] + hit.normal[1] * 0.04,
-                            hit.point[2] + hit.normal[2] * 0.04,
-                        ];
-                        p.vel[0] = (p.vel[0] - 1.45 * vn * hit.normal[0]) * 0.7;
-                        p.vel[1] = (p.vel[1] - 1.45 * vn * hit.normal[1]) * 0.7;
-                        p.vel[2] = (p.vel[2] - 1.45 * vn * hit.normal[2]) * 0.7;
-                        if !p.bounced {
-                            p.bounced = true;
-                            // OpenCE frag grenade: detonation timer arms on first bounce (33 ticks = 1.1s)
-                            if p.fuse_ticks > 33 {
-                                p.fuse_ticks = 33;
-                            }
-                        }
-                        if vn.abs() > 0.8 {
-                            self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, 0.7);
-                        }
-                    } else {
-                        p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+            if matches!(p.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade) {
+                let is_plasma = p.kind == ProjectileKind::PlasmaGrenade;
+                if is_plasma && p.stuck_biped >= 0 && (p.stuck_biped as usize) < MAX_BIPEDS && self.bipeds[p.stuck_biped as usize].active {
+                    let sb = &self.bipeds[p.stuck_biped as usize];
+                    p.pos = [sb.pos[0] + p.stuck_offset[0], sb.pos[1] + p.stuck_offset[1], sb.pos[2] + p.stuck_offset[2]];
+                    p.vel = [0.0; 3];
+                    if (self.tick_count & 1) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.85], 0xFFFF_D840, 0.075, 6);
+                    }
+                } else if is_plasma && p.stuck_biped == -2 {
+                    p.vel = [0.0; 3];
+                    if (self.tick_count & 1) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.6], 0xFFFF_D030, 0.065, 5);
                     }
                 } else {
-                    p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                    p.vel[2] += GRAVITY * DT;
+                    let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
+                    let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+                    if (self.tick_count & 1) == 0 {
+                        let tcol = if is_plasma { 0xFFFF_C830 } else { 0xB0C8_DCE8 };
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.12], tcol, if is_plasma { 0.055 } else { 0.035 }, 5);
+                    }
+                    let mut stuck_now = false;
+                    if is_plasma && step_len > 1e-4 {
+                        let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                        for bi in 0..MAX_BIPEDS {
+                            if bi == owner_idx || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                                continue;
+                            }
+                            let tc = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42];
+                            let oc = [tc[0] - p.pos[0], tc[1] - p.pos[1], tc[2] - p.pos[2]];
+                            let proj = (oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2]).clamp(0.0, step_len + 0.12);
+                            let dx = p.pos[0] + dir[0] * proj - tc[0];
+                            let dy = p.pos[1] + dir[1] * proj - tc[1];
+                            let dz = p.pos[2] + dir[2] * proj - tc[2];
+                            if dx * dx + dy * dy + dz * dz <= 0.42 * 0.42 {
+                                p.stuck_biped = bi as i16;
+                                p.stuck_offset = [
+                                    (p.pos[0] + dir[0] * proj - self.bipeds[bi].pos[0]).clamp(-0.22, 0.22),
+                                    (p.pos[1] + dir[1] * proj - self.bipeds[bi].pos[1]).clamp(-0.22, 0.22),
+                                    (p.pos[2] + dir[2] * proj - self.bipeds[bi].pos[2]).clamp(0.18, 0.62),
+                                ];
+                                p.pos = [
+                                    self.bipeds[bi].pos[0] + p.stuck_offset[0],
+                                    self.bipeds[bi].pos[1] + p.stuck_offset[1],
+                                    self.bipeds[bi].pos[2] + p.stuck_offset[2],
+                                ];
+                                p.vel = [0.0; 3];
+                                p.bounced = true;
+                                p.fuse_ticks = p.fuse_ticks.min(45);
+                                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, p.pos, 0.95);
+                                if owner_idx == self.player_index {
+                                    self.last_shot_hit = true;
+                                }
+                                stuck_now = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !stuck_now && step_len > 1e-5 {
+                        let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                        if let Some(hit) = self.raycast_all(p.pos, dir, step_len + 0.018, col) {
+                            let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
+                            p.pos = [
+                                hit.point[0] + hit.normal[0] * 0.055,
+                                hit.point[1] + hit.normal[1] * 0.055,
+                                hit.point[2] + hit.normal[2] * 0.055,
+                            ];
+                            if is_plasma {
+                                p.stuck_biped = -2;
+                                p.vel = [0.0; 3];
+                                p.bounced = true;
+                                p.fuse_ticks = p.fuse_ticks.min(45);
+                                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hit.point, 0.72);
+                            } else if vn < 0.0 {
+                                let vn_x = vn * hit.normal[0];
+                                let vn_y = vn * hit.normal[1];
+                                let vn_z = vn * hit.normal[2];
+                                let vt_x = p.vel[0] - vn_x;
+                                let vt_y = p.vel[1] - vn_y;
+                                let vt_z = p.vel[2] - vn_z;
+                                let bounce_e = if vn.abs() > 0.65 { 0.48 } else { 0.0 };
+                                let fric = if vn.abs() > 0.65 { 0.76 } else { 0.86 };
+                                p.vel[0] = vt_x * fric - vn_x * bounce_e;
+                                p.vel[1] = vt_y * fric - vn_y * bounce_e;
+                                p.vel[2] = vt_z * fric - vn_z * bounce_e;
+                                if !p.bounced {
+                                    p.bounced = true;
+                                    p.fuse_ticks = p.fuse_ticks.min(33);
+                                }
+                                if vn.abs() > 0.75 {
+                                    self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, 0.75);
+                                }
+                            }
+                        } else {
+                            p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                        }
+                    } else if !stuck_now {
+                        p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                    }
                 }
 
                 if p.fuse_ticks > 0 {
                     p.fuse_ticks -= 1;
                     self.projectiles[i] = p;
                 } else {
-                    // Detonate: splash damage within 2.5 wu (~7.6 m)
-                    let blast_r = 2.5f32;
-                    for b in self.bipeds.iter_mut() {
-                        if !b.active || b.health <= 0.0 {
+                    let blast_r = if is_plasma { 2.85f32 } else { 2.65f32 };
+                    let base_dmg = if is_plasma { 155.0f32 } else { 135.0f32 };
+                    for bi in 0..MAX_BIPEDS {
+                        if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                             continue;
                         }
-                        let dx = b.pos[0] - p.pos[0];
-                        let dy = b.pos[1] - p.pos[1];
-                        let dz = (b.pos[2] + 0.35) - p.pos[2];
+                        let dx = self.bipeds[bi].pos[0] - p.pos[0];
+                        let dy = self.bipeds[bi].pos[1] - p.pos[1];
+                        let dz = (self.bipeds[bi].pos[2] + 0.35) - p.pos[2];
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if d < blast_r {
-                            let falloff = 1.0 - d / blast_r;
-                            let dmg = 120.0 * falloff;
-                            b.apply_damage(dmg);
-                            // OpenCE blast impulse with upward Z lift (+0.45)
+                        let direct_stick = is_plasma && p.stuck_biped == bi as i16;
+                        if direct_stick || d < blast_r {
+                            let falloff = if direct_stick { 1.0 } else { (1.0 - d / blast_r).max(0.15) };
+                            let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
+                            let ps = self.bipeds[bi].shield;
+                            let ph = self.bipeds[bi].health;
+                            self.bipeds[bi].apply_damage(dmg);
                             let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
-                            let imp = 4.2 * falloff;
-                            b.vel[0] += dx * inv_d * imp;
-                            b.vel[1] += dy * inv_d * imp;
-                            b.vel[2] += (dz * inv_d + 0.45) * imp;
-                            b.on_ground = false;
+                            let imp = 4.6 * falloff;
+                            self.bipeds[bi].vel[0] += dx * inv_d * imp;
+                            self.bipeds[bi].vel[1] += dy * inv_d * imp;
+                            self.bipeds[bi].vel[2] += (dz * inv_d + 0.48) * imp;
+                            self.bipeds[bi].on_ground = false;
+                            self.emit_damage_audio(bi, ps, ph);
+                            if owner_idx == self.player_index && bi != self.player_index {
+                                self.last_shot_hit = true;
+                            }
+                            if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                self.record_kill_and_blood(owner_idx, bi, col);
+                            } else if self.bipeds[bi].shield <= 0.0 {
+                                let is_al = self.bipeds[bi].has_alien_blood();
+                                self.spawn_blood_splatter(
+                                    [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42],
+                                    is_al,
+                                    false,
+                                    col,
+                                );
+                            }
                         }
                     }
-                    // Camera shake scaled by proximity to player + shatter nearby breakable glass!
+                    for vi in 0..vehicle::MAX_VEHICLES {
+                        if !self.vehicles[vi].active { continue; }
+                        let dx = self.vehicles[vi].pos[0] - p.pos[0];
+                        let dy = self.vehicles[vi].pos[1] - p.pos[1];
+                        let dz = self.vehicles[vi].pos[2] - p.pos[2];
+                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        if d < blast_r * 1.4 {
+                            let f = 1.0 - d / (blast_r * 1.4);
+                            let inv_d = if d > 0.08 { 1.0 / d } else { 0.0 };
+                            self.vehicles[vi].vel[0] += dx * inv_d * 5.2 * f;
+                            self.vehicles[vi].vel[1] += dy * inv_d * 5.2 * f;
+                            self.vehicles[vi].vel[2] += 3.2 * f;
+                            self.vehicles[vi].on_ground = false;
+                        }
+                    }
+                    let sprobe = [p.pos[0], p.pos[1], p.pos[2] + 0.35];
+                    if let Some(sh) = self.raycast_all(sprobe, [0.0, 0.0, -1.0], 2.5, col) {
+                        self.add_blood_or_scorch_decal(sh.point, sh.normal, DECAL_SCORCH, 0.65);
+                    }
                     {
                         let pp = self.bipeds[self.player_index].pos;
                         let pdx = pp[0] - p.pos[0];
@@ -1767,16 +2278,17 @@ impl World {
                         let pdz = pp[2] - p.pos[2];
                         let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
                         if pd < 9.0 {
-                            self.hs_vm.add_explosion_shake((1.0 - pd / 9.0) * 1.1);
+                            self.hs_vm.add_explosion_shake((1.0 - pd / 9.0) * 1.15);
                         }
                     }
                     self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
                     self.emit_sound(p.pos, 16.0, owner_team);
                     self.audio_queue.push_3d(pack_format::SoundId::FragExplode, p.pos, 1.0);
-                    for k in 0..8 {
-                        let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+                    let exp_col = if is_plasma { 0xFFFF_D840 } else { 0xFF30_90FF };
+                    for k in 0..10 {
+                        let ang = (k as f32) * (core::f32::consts::TAU / 10.0);
                         let (sa, ca) = sim_sin_cos(ang);
-                        self.spawn_particle(p.pos, [ca * 2.5, sa * 2.5, 2.2], 0xFF30_90FF, 0.16, 14);
+                        self.spawn_particle(p.pos, [ca * 2.8, sa * 2.8, 2.3], exp_col, 0.20, 15);
                     }
                     self.projectiles[i].active = false;
                 }
@@ -1815,8 +2327,15 @@ impl World {
 
                     if let Some((bi, ht)) = hit_b {
                         let dmg = if bi == self.player_index && owner_idx != self.player_index {
-                            // Authentic Halo CE Normal enemy projectile damage (scales with Easy/Heroic/Legendary!)
-                            let base = if p.kind == ProjectileKind::PlasmaBolt { 4.8 } else { 3.6 };
+                            // Fair, balanced Halo CE Normal enemy projectile damage (scales with Easy/Heroic/Legendary!)
+                            let is_sniper_shot = owner_idx < MAX_BIPEDS && self.ai[owner_idx].weapon_kind == 4;
+                            let base = if is_sniper_shot {
+                                18.0
+                            } else if p.kind == ProjectileKind::PlasmaBolt {
+                                3.8
+                            } else {
+                                2.8
+                            };
                             base * self.difficulty.enemy_damage_scale()
                         } else if p.kind == ProjectileKind::PlasmaBolt {
                             8.5
@@ -1846,6 +2365,12 @@ impl World {
                         }
                         self.emit_damage_audio(bi, ps, ph);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
+                        if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                            self.record_kill_and_blood(owner_idx, bi, col);
+                        } else if self.bipeds[bi].shield <= 0.0 {
+                            let is_al = self.bipeds[bi].has_alien_blood();
+                            self.spawn_blood_splatter(hp, is_al, false, col);
+                        }
                         let hsid = if p.kind == ProjectileKind::PlasmaBolt {
                             pack_format::SoundId::PlasmaRifleHit
                         } else {
@@ -1913,59 +2438,105 @@ impl World {
     ///    to the dropship's live world position until `vehicle_unload`.
 
     /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
-    /// Uses exact retail Xbox `bloodgulch.map` Red Base (`team 0`) & Blue Base (`team 1`) coordinates.
+    /// Honors `self.mp_config` (Team Slayer / FFA, configurable bot counts per team, custom team armor colors)
+    /// and spawns drivable retail Blood Gulch Warthogs AND Ghosts!
     pub fn spawn_bloodgulch_bots(&mut self) -> usize {
         self.mp_kills = 0;
         self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
         self.fp_weapon.unarmed = false;
 
-        // Retail Halo CE Multiplayer starting loadout (AR 60/540 + M6D Pistol 12/108 + 4 Frag Grenades)
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = [95.0, -157.5, 1.75];
-            p.yaw = 2.15;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = 0; // Red Team
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 4;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
-        }
-        self.spawn_pos = [95.0, -157.5, 1.75];
-        self.spawn_facing = 2.15;
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
-        // 2 Drivable Warthogs outside Red Base & Blue Base (exact retail Blood Gulch positions!)
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 0.45], 2.20);
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
-
-        let mut count = 0usize;
-        // 3 Red Team Ally Spartan Bots (advancing from Red Base)
-        let red_spawns: [([f32; 3], f32, u8); 3] = [
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
             ([91.8, -152.0, 0.55], 2.15, 0),
             ([84.2, -144.0, 0.40], 2.10, 1),
-            ([98.5, -147.0, 0.45], 2.25, 0),
+            ([98.5, -147.0, 0.45], 2.25, 4),
+            ([96.5, -162.0, 0.60], 2.10, 2),
+            ([89.0, -159.0, 0.55], 2.15, 0),
+            ([82.0, -151.0, 0.45], 2.05, 1),
+            ([101.0, -154.0, 0.55], 2.20, 0),
+            ([86.5, -138.0, 0.50], 2.10, 2),
         ];
-        for &(pos, yaw, weap) in &red_spawns {
-            if let Ok(bi) = self.spawn_ai_actor(7, 0, weap, pos, yaw, 0, 0) {
-                self.ai[bi].alert_ticks = 900;
-                count += 1;
-            }
-        }
-        // 5 Blue Team Enemy Spartan Bots (mid-canyon skirmishers + Blue Base defenders!)
-        let blue_spawns: [([f32; 3], f32, u8); 5] = [
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
             ([76.5, -132.0, 0.65], -0.95, 0),
             ([69.0, -121.0, 0.55], -0.95, 1),
             ([60.5, -112.0, 0.55], -0.90, 0),
             ([50.0, -96.5, 0.45], -1.00, 0),
-            ([43.9, -80.7, 1.75], -1.05, 1),
+            ([43.9, -80.7, 1.75], -1.05, 4),
+            ([46.5, -88.0, 0.50], -0.95, 2),
+            ([54.0, -92.0, 0.50], -0.90, 1),
+            ([39.5, -85.0, 0.55], -1.00, 0),
         ];
-        for &(pos, yaw, weap) in &blue_spawns {
-            if let Ok(bi) = self.spawn_ai_actor(7, 1, weap, pos, yaw, 0, 0) {
+
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([95.0, -157.5, 1.75], 2.15)
+        } else {
+            ([44.5, -84.0, 1.75], -1.00)
+        };
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = p_pos;
+            p.yaw = p_yaw;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
+            p.zoom_level = 0;
+            p.scoped = false;
+        }
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
+
+        // 2 Drivable Warthogs + 2 Drivable Ghosts (exact retail Blood Gulch Red Base & Blue Base positions!)
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 0.45], 2.20);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54);
+
+        let mut count = 0usize;
+        let mut next_name: u8 = 1;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        for i in 0..t1_n {
+            let (pos, yaw, weap) = t1_spawns[i];
+            let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
+            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
+                self.bipeds[bi].name_id = next_name % 16;
+                next_name = next_name.wrapping_add(1);
+                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 900;
+                count += 1;
+            }
+        }
+        for i in 0..t2_n {
+            let (pos, yaw, weap) = t2_spawns[i];
+            let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
+            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
+                self.bipeds[bi].name_id = next_name % 16;
+                next_name = next_name.wrapping_add(1);
+                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
                 self.ai[bi].alert_ticks = 900;
                 count += 1;
             }
@@ -1974,55 +2545,98 @@ impl World {
     }
 
     /// Battle Creek Multiplayer Slayer vs. Spartan Combat Bots (`beavercreek.map`, mission_id == 11).
-    /// Uses exact retail Xbox `beavercreek.map` Red Base (`x ~ 22..30`) & Blue Base (`x ~ -2..6`) spawns!
+    /// Honors `self.mp_config` (Team Slayer / FFA, bot counts, team colors).
     pub fn spawn_battlecreek_bots(&mut self) -> usize {
         self.mp_kills = 0;
         self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
         self.last_damage_ticks = 0;
         self.fp_weapon.unarmed = false;
 
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([22.50, 13.71, -0.18], core::f32::consts::PI)
+        } else {
+            ([6.70, 15.43, -0.18], 0.0)
+        };
         let pi = self.player_index;
         {
             let p = &mut self.bipeds[pi];
-            p.pos = [22.50, 13.71, -0.18];
-            p.yaw = core::f32::consts::PI; // facing -X across the creek toward Blue Base!
+            p.pos = p_pos;
+            p.yaw = p_yaw;
             p.pitch = 0.0;
             p.vel = [0.0; 3];
-            p.team = 0;
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
             p.health = p.max_health;
             p.shield = p.max_shield;
-            p.grenades = 4;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
             p.active_weapon = 0;
             p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
             p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.zoom_level = 0;
+            p.scoped = false;
         }
-        self.spawn_pos = [22.50, 13.71, -0.18];
-        self.spawn_facing = core::f32::consts::PI;
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
 
-        let mut count = 0usize;
-        // 3 Red Team Ally Spartan Bots (exact retail beavercreek team=0 spawns)
-        let red_spawns: [([f32; 3], f32, u8); 3] = [
-            ([24.97, 17.00, -0.18], core::f32::consts::PI, 0),
-            ([24.83, 10.47, -0.18], core::f32::consts::PI, 1),
-            ([21.42, 11.43, -0.18], -3.05, 0),
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+            ([25.56, 17.57, -0.12], core::f32::consts::PI, 0),
+            ([22.90, 11.49, -0.12], core::f32::consts::PI, 1),
+            ([29.93, 15.54, -0.18], core::f32::consts::PI, 2),
+            ([24.20, 14.50, -0.15], core::f32::consts::PI, 0),
+            ([27.10, 12.60, -0.12], core::f32::consts::PI, 1),
+            ([26.00, 19.00, -0.12], core::f32::consts::PI, 0),
+            ([21.50, 15.80, -0.12], core::f32::consts::PI, 2),
+            ([28.20, 16.90, -0.12], core::f32::consts::PI, 0),
         ];
-        for &(pos, yaw, weap) in &red_spawns {
-            if let Ok(bi) = self.spawn_ai_actor(7, 0, weap, pos, yaw, 0, 0) {
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+            ([6.70, 15.43, -0.18], 0.0, 0),
+            ([3.03, 10.55, -0.12], 0.0, 1),
+            ([5.76, 17.05, -0.12], 0.0, 0),
+            ([1.27, 15.65, -0.18], 0.0, 2),
+            ([14.12, 13.80, -0.05], 0.0, 0),
+            ([4.50, 13.20, -0.12], 0.0, 1),
+            ([8.20, 14.10, -0.12], 0.0, 0),
+            ([2.40, 12.80, -0.12], 0.0, 2),
+        ];
+        let mut count = 0usize;
+        let mut next_name: u8 = 1;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        for i in 0..t1_n {
+            let (pos, yaw, weap) = t1_spawns[i];
+            let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
+            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
+                self.bipeds[bi].name_id = next_name % 16;
+                next_name = next_name.wrapping_add(1);
+                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
                 self.ai[bi].alert_ticks = 900;
                 count += 1;
             }
         }
-        // 5 Blue Team Enemy Spartan Bots (exact retail beavercreek team=1 spawns & mid-creek)
-        let blue_spawns: [([f32; 3], f32, u8); 5] = [
-            ([11.38, 18.55, -0.18], 0.0, 0),
-            ([11.28, 8.58, -0.18], 0.0, 1),
-            ([6.70, 15.43, -0.18], 0.0, 0),
-            ([5.74, 10.53, -0.12], 0.0, 0),
-            ([2.35, 19.38, -0.18], 0.0, 1),
-        ];
-        for &(pos, yaw, weap) in &blue_spawns {
-            if let Ok(bi) = self.spawn_ai_actor(7, 1, weap, pos, yaw, 0, 0) {
+        for i in 0..t2_n {
+            let (pos, yaw, weap) = t2_spawns[i];
+            let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
+            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
+                self.bipeds[bi].name_id = next_name % 16;
+                next_name = next_name.wrapping_add(1);
+                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
                 self.ai[bi].alert_ticks = 900;
                 count += 1;
             }
@@ -2030,13 +2644,9 @@ impl World {
         count
     }
 
-    pub fn step_bloodgulch_slayer(&mut self) {
-        self.step_multiplayer_slayer();
-    }
-
     /// 30 Hz Slayer Bot Match manager for Blood Gulch (`10`) & Battle Creek (`11`):
-    /// tracks kills/deaths, respawns defeated Red/Blue Spartan bots after 3s (`90` ticks),
-    /// and respawns the player cleanly at Red Base after death cam.
+    /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
+    /// and respawns the player cleanly at their team base after death cam.
     pub fn step_multiplayer_slayer(&mut self) {
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
@@ -2045,25 +2655,25 @@ impl World {
             return;
         }
         const BG_RED: [[f32; 3]; 4] = [
-            [98.49, -157.64, 1.75],
-            [94.42, -156.70, 1.75],
-            [91.89, -157.78, 1.75],
-            [86.75, -157.66, 0.35],
+            [95.0, -157.5, 1.75],
+            [91.8, -152.0, 0.55],
+            [98.5, -147.0, 0.45],
+            [86.5, -146.5, 0.45],
         ];
         const BG_BLUE: [[f32; 3]; 4] = [
-            [43.91, -80.68, 1.75],
-            [41.54, -82.79, 1.75],
-            [39.59, -89.48, 0.35],
-            [44.15, -77.48, 1.75],
+            [49.5, -95.0, 0.45],
+            [43.9, -80.7, 1.75],
+            [56.0, -104.0, 0.55],
+            [45.0, -88.0, 0.50],
         ];
         const BC_RED: [[f32; 3]; 4] = [
             [22.50, 13.71, -0.18],
-            [24.97, 17.00, -0.18],
-            [24.83, 10.47, -0.18],
-            [27.04, 18.03, -0.18],
+            [25.56, 17.57, -0.12],
+            [22.90, 11.49, -0.12],
+            [29.93, 15.54, -0.18],
         ];
         const BC_BLUE: [[f32; 3]; 4] = [
-            [2.35, 19.38, -0.18],
+            [1.27, 15.65, -0.18],
             [6.70, 15.43, -0.18],
             [3.03, 10.55, -0.12],
             [5.76, 17.05, -0.12],
@@ -2074,31 +2684,41 @@ impl World {
             (&BC_RED, &BC_BLUE, core::f32::consts::PI, 0.0f32)
         };
 
-        // Player respawn at Red Base once death cam finishes
         let pi = self.player_index;
         if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks == 1 {
             self.mp_deaths = self.mp_deaths.saturating_add(1);
         }
         if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks >= 90 {
-            let sp = red_sp[(self.tick_count as usize) % red_sp.len()];
+            let pteam = self.bipeds[pi].team;
+            let sidx = (self.tick_count as usize) % 4;
+            let (sp, syaw) = if pteam == 1 { (blue_sp[sidx], blue_yaw) } else { (red_sp[sidx], red_yaw) };
             let p = &mut self.bipeds[pi];
             p.pos = sp;
             p.vel = [0.0; 3];
-            p.yaw = red_yaw;
+            p.yaw = syaw;
             p.pitch = 0.0;
             p.health = p.max_health;
             p.shield = p.max_shield;
             p.death_ticks = 0;
             p.anim_clip = 0;
-            p.grenades = 4;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
             p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.weapons[1] = if is_bg {
+                WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 }
+            } else {
+                WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 }
+            };
+            p.active_weapon = 0;
+            p.zoom_level = 0;
+            p.scoped = false;
+            self.fp_weapon.visual_weapon = WeaponKind::AssaultRifle;
             self.death_cam_ticks = 0;
             self.last_damage_ticks = 0;
             self.pending_death_revert = false;
         }
 
-        // Bot kill tracking + 3-second (90-tick) respawn loop
         for bi in 0..MAX_BIPEDS {
             if bi == pi {
                 continue;
@@ -2108,9 +2728,6 @@ impl World {
             }
             if self.bipeds[bi].active && self.bipeds[bi].health <= 0.0 {
                 if self.mp_bot_respawn[bi] == 0 {
-                    if self.bipeds[bi].team == 1 {
-                        self.mp_kills = self.mp_kills.saturating_add(1);
-                    }
                     self.mp_bot_respawn[bi] = 90;
                 }
             }
@@ -2119,7 +2736,7 @@ impl World {
                 if self.mp_bot_respawn[bi] == 0 {
                     let team = self.bipeds[bi].team;
                     let idx = ((self.tick_count as usize) + bi) % 4;
-                    let (sp, yaw) = if team == 0 {
+                    let (sp, yaw) = if (team & 1) == 0 {
                         (red_sp[idx], red_yaw)
                     } else {
                         (blue_sp[idx], blue_yaw)
@@ -2142,6 +2759,11 @@ impl World {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub fn step_bloodgulch_slayer(&mut self) {
+        self.step_multiplayer_slayer();
     }
 
     pub fn snap_hs_bipeds_and_riders(
@@ -2934,13 +3556,18 @@ impl World {
             {
                 let is_weapon = pl.kind == PROP_KIND_WEAPON;
                 let (loaded, reserve) = if is_weapon {
-                    let wi = (pl.subtype as usize).min(3);
-                    let wg = self.gameplay.weapons[wi];
-                    (wg.mag_max, wg.mag_max.saturating_mul(2).min(wg.reserve_max))
+                    if pl.subtype == WEAP_SUB_SNIPER {
+                        (4, 16)
+                    } else {
+                        let wi = (pl.subtype as usize).min(3);
+                        let wg = self.gameplay.weapons[wi];
+                        (wg.mag_max, wg.mag_max.saturating_mul(2).min(wg.reserve_max))
+                    }
                 } else {
                     match pl.subtype {
                         EQIP_SUB_AR_AMMO => (0, 60),
                         EQIP_SUB_PISTOL_AMMO => (0, 24),
+                        EQIP_SUB_SNIPER_AMMO => (0, 8),
                         EQIP_SUB_FRAG_GRENADE => (0, 1),
                         _ => (0, 0),
                     }
@@ -3706,13 +4333,17 @@ impl World {
                             self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
                         }
                     }
-                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO => {
-                        let want_k = if pk.subtype == EQIP_SUB_AR_AMMO {
-                            WeaponKind::AssaultRifle
-                        } else {
-                            WeaponKind::Pistol
+                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO => {
+                        let want_k = match pk.subtype {
+                            EQIP_SUB_AR_AMMO => WeaponKind::AssaultRifle,
+                            EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
+                            _ => WeaponKind::Pistol,
                         };
-                        let max_res = self.gameplay.weapons[want_k as usize].reserve_max;
+                        let max_res = if want_k == WeaponKind::SniperRifle {
+                            24
+                        } else {
+                            self.gameplay.weapons[want_k as usize].reserve_max
+                        };
                         for w in &mut self.bipeds[pi].weapons {
                             if w.kind == want_k && w.reserve_ammo < max_res {
                                 let add = pk.ammo_reserve.max(24);
@@ -3732,7 +4363,7 @@ impl World {
                 for w in &mut self.bipeds[pi].weapons {
                     if w.kind == wk {
                         carried = true;
-                        let max_res = self.gameplay.weapons[wk as usize].reserve_max;
+                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else { self.gameplay.weapons[wk as usize].reserve_max };
                         let avail = pk.ammo_loaded.saturating_add(pk.ammo_reserve);
                         if d2 <= 0.95 * 0.95 && max_res > 0 && w.reserve_ammo < max_res && avail > 0 {
                             let take = (max_res - w.reserve_ammo).min(avail);
@@ -3750,7 +4381,7 @@ impl World {
                         break;
                     }
                 }
-                if !carried && pk.subtype <= WEAP_SUB_PLASMA_PISTOL {
+                if !carried && pk.subtype <= WEAP_SUB_SNIPER {
                     if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
                         best_swap = Some((idx, pk.subtype, d2));
                     }
@@ -3808,6 +4439,7 @@ fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
         1 => WeaponKind::Pistol,
         2 => WeaponKind::PlasmaRifle,
         3 => WeaponKind::PlasmaPistol,
+        4 => WeaponKind::SniperRifle,
         _ => WeaponKind::AssaultRifle,
     }
 }
@@ -3929,9 +4561,9 @@ mod phase10d_props_tests {
         };
         w.tick_pad(idle, CollisionWorld::from_flat(&floor));
         assert!(w.pickup_hud.prompt_active, "Standing near uncarried Plasma Rifle must show pickup prompt");
-        let hold_left = InputTick { buttons: controls::btn::LEFT, lx: 128, ly: 128, _pad: [0; 2] };
+        let hold_use = InputTick { buttons: controls::btn::RIGHT, lx: 128, ly: 128, _pad: [0; 2] };
         for _ in 0..15 {
-            w.tick_pad(hold_left, CollisionWorld::from_flat(&floor));
+            w.tick_pad(hold_use, CollisionWorld::from_flat(&floor));
         }
         assert_eq!(w.bipeds[0].weapons[0].kind, WeaponKind::PlasmaRifle, "Hold-Use must swap into Plasma Rifle");
         assert!(w.pickups[2].active && w.pickups[2].subtype == WEAP_SUB_AR, "Swapped-out AR must drop onto floor");
@@ -4779,13 +5411,14 @@ mod tier2_opence_parity_tests {
         let mut w = World::new([95.0, -157.5, 1.75], 2.15);
         w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let spawned = w.spawn_bloodgulch_bots();
-        assert_eq!(spawned, 8, "Expected 3 Red + 5 Blue Spartan bots");
+        assert_eq!(spawned, 7, "Expected 3 Red allies + 4 Blue enemies (4v4 default)");
         assert!(!w.fp_weapon.unarmed);
         assert_eq!(w.player().weapons[0].mag_ammo, 60);
-        assert_eq!(w.vehicles.iter().filter(|v| v.active).count(), 2, "Expected 2 Warthogs");
+        assert_eq!(w.vehicles.iter().filter(|v| v.active).count(), 4, "Expected 2 Warthogs + 2 Ghosts");
 
         let blue_idx = w.bipeds.iter().position(|b| b.active && !b.is_player && b.team == 1 && b.model_id == 14).expect("blue bot");
         w.bipeds[blue_idx].health = 0.0;
+        w.record_kill_and_blood(0, blue_idx, col);
         for _ in 0..95 {
             w.tick_controls_world(crate::controls::ControlValues::default(), col);
             let view = crate::ai::AiViewParams::from_player(&w);
@@ -4887,13 +5520,142 @@ mod tier2_opence_parity_tests {
         let mut w = World::new([22.5, 13.7, -0.18], core::f32::consts::PI);
         w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         let n = w.spawn_battlecreek_bots();
-        assert_eq!(n, 8, "Battle Creek must spawn 3 Red + 5 Blue Spartan bots");
+        assert_eq!(n, 7, "Battle Creek default 4v4 must spawn 3 Red allies + 4 Blue enemies");
         w.last_damage_ticks = 24;
         for _ in 0..30 {
             w.tick_controls_world(crate::controls::ControlValues::default(), CollisionWorld::EMPTY);
             w.step_multiplayer_slayer();
         }
         assert_eq!(w.last_damage_ticks, 0, "Red damage indicator must decay to 0 and never stay stuck!");
+    }
+
+
+
+    #[test]
+    fn grenades_blood_ghost_turret_dismount_and_mp_setup() {
+        use pack_format::campaign::{MpMatchConfig, MpMode};
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.mp_config = MpMatchConfig {
+            mode: MpMode::TeamSlayer,
+            score_limit: 15,
+            team1_bots: 2,
+            team2_bots: 3,
+            player_team: 0,
+            team1_color: 2, // Green
+            team2_color: 4, // Purple
+        };
+        let spawned = w.spawn_bloodgulch_bots();
+        assert_eq!(spawned, 5);
+        assert_eq!(w.bipeds[0].armor_color, 2);
+        // Verify 2 Warthogs + 2 drivable Ghosts spawned!
+        let ghosts = w.vehicles.iter().filter(|v| v.active && v.kind == vehicle::VehicleKind::Ghost).count();
+        assert_eq!(ghosts, 2, "Blood Gulch must spawn 2 drivable Ghosts!");
+
+        // Test Ghost driving & hover
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        let gi = w2.spawn_vehicle(vehicle::VehicleKind::Ghost, [1.2, 0.0, 0.0], 0.0).unwrap();
+        assert!(w2.enter_nearest_vehicle(0));
+        assert_eq!(w2.biped_vehicle(0), Some((gi, vehicle::SeatRole::Driver)));
+        let mut cv = ControlValues::default();
+        cv.move_forward = 1.0;
+        cv.fire = true;
+        for _ in 0..10 {
+            w2.tick_controls(cv, &[]);
+        }
+        assert!(w2.vehicles[gi].pos[0] > 1.5, "Ghost must hover and accelerate forward!");
+        assert!(w2.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::PlasmaBolt), "Ghost twin plasma cannons must fire!");
+
+        // Test AI Warthog turret auto-dismount (no longer stuck forever when driver leaves!)
+        let mut w3 = World::new([0.0, 0.0, 0.0], 0.0);
+        w3.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let wi = w3.spawn_vehicle(vehicle::VehicleKind::Warthog, [0.0, 0.0, 0.0], 0.0).unwrap();
+        let ally = w3.spawn_ai_actor(7, 0, 0, [1.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w3.vehicles[wi].seats[1] = ally as i16; // AI in turret, no driver!
+        for _ in 0..45 {
+            w3.tick_controls(ControlValues::default(), &[]);
+        }
+        assert_eq!(w3.vehicles[wi].seats[1], -1, "AI must auto-dismount parked Warthog turret!");
+
+        // Test Sticky Plasma Grenade + Kill credit + Red vs Alien Purple ground blood stains!
+        let mut w4 = World::new([0.0, 0.0, 0.0], 0.0);
+        let human_bot = w4.spawn_ai_actor(7, 1, 0, [3.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let alien_bot = w4.spawn_ai_actor(2, 1, 2, [0.0, 3.0, 0.0], 0.0, 0, 0).unwrap();
+        assert!(!w4.bipeds[human_bot].has_alien_blood());
+        assert!(w4.bipeds[alien_bot].has_alien_blood());
+        w4.bipeds[0].plasma_grenades = 2;
+        w4.bipeds[0].selected_grenade = 1;
+        let mut throw_cv = ControlValues::default();
+        throw_cv.throw_grenade = true;
+        w4.tick_controls(throw_cv, &[]);
+        assert_eq!(w4.bipeds[0].plasma_grenades, 1);
+        for _ in 0..75 {
+            w4.tick_controls(ControlValues::default(), &[]);
+        }
+        assert!(w4.bipeds[human_bot].health <= 0.0, "Plasma grenade must kill enemy bot!");
+        assert!(w4.blood_decals.iter().any(|d| d.active && d.kind == DECAL_BLOOD_RED), "Human/Spartan death must leave RED ground blood!");
+        // Kill alien and verify purple blood stain!
+        w4.record_kill_and_blood(0, alien_bot, collision::CollisionWorld::EMPTY);
+        assert!(w4.blood_decals.iter().any(|d| d.active && d.kind == DECAL_BLOOD_ALIEN), "Alien death must leave PURPLE ground blood!");
+    }
+
+    #[test]
+    fn sniper_double_zoom_left_dpad_melee_backsmack_and_bot_shield_recharge() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.spawn_bloodgulch_bots();
+        assert_eq!(w.player().weapons[1].kind, WeaponKind::SniperRifle, "Blood Gulch secondary must be Sniper Rifle");
+
+        // Switch to Sniper Rifle & cycle 1x -> 2x -> 10x -> 1x double zoom!
+        let mut cv = ControlValues::default();
+        cv.change_weapon = true;
+        w.tick_controls(cv, &[]);
+        assert_eq!(w.player().weapons[w.player().active_weapon as usize].kind, WeaponKind::SniperRifle);
+        assert_eq!(w.player().zoom_level, 0);
+
+        let mut cz = ControlValues::default();
+        cz.scope_zoom = true;
+        w.tick_controls(cz, &[]);
+        assert_eq!(w.player().zoom_level, 1, "First zoom must be 2x");
+        assert!(w.player().scoped);
+        w.tick_controls(cz, &[]);
+        assert_eq!(w.player().zoom_level, 2, "Second zoom must be 10x");
+        assert!(w.player().scoped);
+        w.tick_controls(cz, &[]);
+        assert_eq!(w.player().zoom_level, 0, "Third zoom must un-scope to 1x");
+        assert!(!w.player().scoped);
+
+        // Sniper 1-shot headshot through FULL shields!
+        let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
+        ws.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 16 };
+        ws.bipeds[0].active_weapon = 0;
+        let ei = ws.spawn_ai_actor(7, 1, 0, [15.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        ws.bipeds[0].pitch = -0.004; // aim right at head z ~ 0.56
+        let mut cf = ControlValues::default();
+        cf.fire = true;
+        ws.tick_controls(cf, &[]);
+        assert!(ws.bipeds[ei].health <= 0.0, "Sniper Rifle headshot must 1-shot kill through full shields!");
+
+        // Left D-Pad default Melee: misses enemy BEHIND player, hits enemy in front, and 1-hit back-smacks!
+        let mut wm = World::new([0.0, 0.0, 0.0], 0.0);
+        let behind = wm.spawn_ai_actor(7, 1, 0, [-1.1, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        let front_back = wm.spawn_ai_actor(7, 1, 0, [1.65, 0.0, 0.0], 0.0, 0, 0).unwrap(); // facing AWAY (+X)!
+        let left_tick = InputTick { buttons: controls::btn::LEFT, lx: 128, ly: 128, _pad: [0; 2] };
+        wm.tick_pad(left_tick, CollisionWorld::EMPTY);
+        assert_eq!(wm.bipeds[behind].shield, wm.bipeds[behind].max_shield, "Melee must NOT hit enemy behind player!");
+        assert!(wm.bipeds[front_back].health <= 0.0, "Melee from behind in cone must 1-hit Back-Smack kill!");
+
+        // Bot shield recharge: after shield delay expires, bot enters recharging state and refills shields
+        let mut wr = World::new([0.0, 0.0, 0.0], 0.0);
+        wr.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let bi = wr.spawn_ai_actor(7, 1, 4, [20.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        wr.bipeds[bi].apply_damage(50.0);
+        assert_eq!(wr.bipeds[bi].shield, 25.0);
+        wr.bipeds[bi].shield_delay_ticks = 1;
+        wr.tick_controls(ControlValues::default(), &[]);
+        wr.tick_controls(ControlValues::default(), &[]);
+        assert!(wr.bipeds[bi].is_shield_recharging(), "Bot must be recharging shields after delay!");
+        assert!(wr.bipeds[bi].shield > 25.0, "Bot shield must rise while recharging!");
     }
 
     #[test]

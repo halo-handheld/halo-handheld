@@ -237,7 +237,7 @@ unsafe fn bind_fp_tex(bytes: &[u8], td: &FpTexDesc) {
 pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option<u32> {
     let p = world.player();
     // Hidden while scoped (2x Pistol zoom) or Unarmed (Cryo Bay tutorial!)
-    if p.scoped || world.fp_weapon.state == FpAnimState::Unarmed {
+    if p.scoped || p.zoom_level > 0 || world.biped_vehicle(world.player_index).is_some() || world.fp_weapon.state == FpAnimState::Unarmed {
         return Some(0);
     }
 
@@ -457,6 +457,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 sys::sceGuDisable(GuState::CullFace);
             }
             _ => {
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuDepthMask(0);
                 if part.special != FP_SPECIAL_NONE {

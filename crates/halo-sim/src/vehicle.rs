@@ -19,6 +19,7 @@ pub enum VehicleKind {
     Banshee = 1,
     Pelican = 2,
     CovenantDropship = 3,
+    Ghost = 4,
 }
 
 #[repr(u8)]
@@ -53,6 +54,8 @@ pub struct Vehicle {
     pub hover_center: [f32; 3],
     pub orbit_phase: f32,
     pub unloaded_troops: bool,
+    /// Ticks an AI Warthog gunner has sat idle with no driver / no target (Halo CE auto-dismount!).
+    pub gunner_idle_ticks: u16,
 }
 
 impl Vehicle {
@@ -77,6 +80,7 @@ impl Vehicle {
         hover_center: [0.0; 3],
         orbit_phase: 0.0,
         unloaded_troops: false,
+        gunner_idle_ticks: 0,
     };
 
     pub fn model_id(&self) -> u8 {
@@ -85,13 +89,14 @@ impl Vehicle {
             VehicleKind::Banshee => 7,
             VehicleKind::Pelican => 8,
             VehicleKind::CovenantDropship => 9,
+            VehicleKind::Ghost => 16,
         }
     }
 
     pub fn max_seats(&self) -> usize {
         match self.kind {
             VehicleKind::Warthog => 3,
-            VehicleKind::Banshee => 1,
+            VehicleKind::Banshee | VehicleKind::Ghost => 1,
             VehicleKind::Pelican | VehicleKind::CovenantDropship => 1,
         }
     }
@@ -101,6 +106,7 @@ impl Vehicle {
         match self.kind {
             VehicleKind::Warthog => ([0.01, 0.0, 0.51], [0.96, 0.48, 0.52]),
             VehicleKind::Banshee => ([-0.16, 0.0, 0.80], [0.89, 1.09, 0.75]),
+            VehicleKind::Ghost => ([0.0, 0.0, 0.36], [0.82, 0.72, 0.36]),
             VehicleKind::Pelican => ([-0.28, 0.0, 1.57], [5.30, 3.84, 1.67]),
             VehicleKind::CovenantDropship => ([0.07, 0.0, 1.94], [4.57, 2.95, 1.73]),
         }
@@ -134,7 +140,7 @@ impl World {
                 nv.kind = kind;
                 nv.team = match kind {
                     VehicleKind::Warthog | VehicleKind::Pelican => TEAM_HUMAN,
-                    VehicleKind::Banshee | VehicleKind::CovenantDropship => TEAM_COVENANT,
+                    VehicleKind::Banshee | VehicleKind::CovenantDropship | VehicleKind::Ghost => TEAM_COVENANT,
                 };
                 nv.pos = pos;
                 nv.yaw = yaw;
@@ -202,10 +208,29 @@ impl World {
         }
         if let Some((vi, _)) = best {
             let max_s = self.vehicles[vi].max_seats();
-            for s in 0..max_s {
-                if self.vehicles[vi].seats[s] < 0 {
+            let pref: [usize; 3] = if self.vehicles[vi].kind == VehicleKind::Warthog {
+                let v = self.vehicles[vi];
+                let (sy, cy) = sim_sin_cos(v.yaw);
+                let rx = bpos[0] - v.pos[0];
+                let ry = bpos[1] - v.pos[1];
+                let fwd_d = rx * cy + ry * sy;
+                let right_d = rx * sy - ry * cy;
+                if v.seats[0] >= 0 && fwd_d < -0.55 {
+                    [1, 0, 2] // Strictly behind rear turret -> Gunner first
+                } else if right_d > 0.35 && v.seats[0] >= 0 {
+                    [2, 0, 1] // Right side while driver occupied -> Passenger
+                } else {
+                    [0, 1, 2] // Default -> Driver first
+                }
+            } else {
+                [0, 1, 2]
+            };
+            for &s in &pref {
+                if s < max_s && self.vehicles[vi].seats[s] < 0 {
                     self.vehicles[vi].seats[s] = bi as i16;
+                    self.vehicles[vi].gunner_idle_ticks = 0;
                     self.bipeds[bi].scoped = false;
+                    self.bipeds[bi].zoom_level = 0;
                     self.bipeds[bi].vel = [0.0; 3];
                     return true;
                 }
@@ -253,36 +278,94 @@ impl World {
 
         // Handle player enter/exit (Reload/Use tap) and Warthog seat cycling (Switch Weapon tap)
         let in_veh = self.biped_vehicle(pi);
-        if cv.reload {
+        if cv.use_action || cv.reload {
             if in_veh.is_some() {
                 self.exit_vehicle(pi);
-            } else {
-                self.enter_nearest_vehicle(pi);
+            } else if self.enter_nearest_vehicle(pi) {
+                // Entered vehicle!
             }
         } else if cv.change_weapon && in_veh.is_some() {
             self.cycle_vehicle_seat(pi);
         }
 
-        // Step 6.13: Allied Marines near a player-driven Warthog automatically board the Gunner seat!
+        // Step 6.13: Allied Marines/teammates near an actively driven Warthog board the Gunner seat,
+        // AND dismount cleanly (just like Halo CE!) if the driver exits, dies, or combat moves out of range!
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         for vi in 0..MAX_VEHICLES {
             if !self.vehicles[vi].active || self.vehicles[vi].kind != VehicleKind::Warthog {
                 continue;
             }
-            if self.vehicles[vi].seats[0] == pi as i16 && self.vehicles[vi].seats[1] < 0 {
+            let drv = self.vehicles[vi].seats[0];
+            let gun = self.vehicles[vi].seats[1];
+            // Check dead/invalid occupants in any seat and eject immediately!
+            for s in 0..3 {
+                let occ = self.vehicles[vi].seats[s];
+                if occ >= 0 {
+                    let oi = occ as usize;
+                    if oi >= MAX_BIPEDS || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                        self.vehicles[vi].seats[s] = -1;
+                    }
+                }
+            }
+            // Auto-board allied gunner only when player is driving and moving/ready
+            if drv == pi as i16 && self.vehicles[vi].seats[1] < 0 {
                 let vp = self.vehicles[vi].pos;
+                let pteam = self.bipeds[pi].team;
+                let board_r = if is_mp { 2.8f32 } else { 4.2f32 };
                 for bi in 0..MAX_BIPEDS {
                     if bi == pi || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                         continue;
                     }
-                    if self.bipeds[bi].team == TEAM_HUMAN && self.biped_vehicle(bi).is_none() {
+                    if self.bipeds[bi].team == pteam && self.biped_vehicle(bi).is_none() {
                         let dx = self.bipeds[bi].pos[0] - vp[0];
                         let dy = self.bipeds[bi].pos[1] - vp[1];
                         let dz = self.bipeds[bi].pos[2] - vp[2];
-                        if dx * dx + dy * dy + dz * dz < 4.5 * 4.5 {
+                        if dx * dx + dy * dy + dz * dz < board_r * board_r {
                             self.vehicles[vi].seats[1] = bi as i16;
+                            self.vehicles[vi].gunner_idle_ticks = 0;
                             break;
                         }
                     }
+                }
+            }
+            // Authentic Halo CE AI gunner dismount: never get stuck in a parked Warthog turret!
+            if gun >= 0 && gun != pi as i16 {
+                let gi = gun as usize;
+                let gteam = self.bipeds[gi].team;
+                let vp = self.vehicles[vi].pos;
+                let mut enemy_in_range = false;
+                let check_r2 = if is_mp { 18.0 * 18.0 } else { 24.0 * 24.0 };
+                for ti in 0..MAX_BIPEDS {
+                    let tb = &self.bipeds[ti];
+                    if !tb.active || tb.health <= 0.0 || tb.team == gteam {
+                        continue;
+                    }
+                    let dx = tb.pos[0] - vp[0];
+                    let dy = tb.pos[1] - vp[1];
+                    let dz = tb.pos[2] - vp[2];
+                    if dx * dx + dy * dy + dz * dz < check_r2 {
+                        enemy_in_range = true;
+                        break;
+                    }
+                }
+                let no_driver = self.vehicles[vi].seats[0] < 0;
+                if no_driver || !enemy_in_range {
+                    self.vehicles[vi].gunner_idle_ticks = self.vehicles[vi].gunner_idle_ticks.saturating_add(1);
+                } else {
+                    self.vehicles[vi].gunner_idle_ticks = 0;
+                }
+                let limit: u16 = if is_mp {
+                    if no_driver { 35 } else { 180 } // ~1.2s after driver exits in MP!
+                } else if no_driver && !enemy_in_range {
+                    60 // 2.0s in Campaign when alone & quiet
+                } else if no_driver {
+                    150 // 5.0s if defending parked Warthog without driver
+                } else {
+                    u16::MAX // stay on turret while player is driving in Campaign!
+                };
+                if self.vehicles[vi].gunner_idle_ticks >= limit {
+                    self.vehicles[vi].gunner_idle_ticks = 0;
+                    self.exit_vehicle(gi);
                 }
             }
         }
@@ -363,20 +446,31 @@ impl World {
                 VehicleKind::Banshee => {
                     self.step_banshee(vi, player_driving, cv, col);
                 }
+                VehicleKind::Ghost => {
+                    self.step_ghost(vi, player_driving, cv, col);
+                }
                 VehicleKind::Pelican | VehicleKind::CovenantDropship => {
                     self.step_dropship(vi);
                 }
             }
 
-            // Lock seated bipeds to their vehicle seat anchors
+            // Lock seated bipeds to exact Halo CE vehicle seat anchors!
             let vpos = self.vehicles[vi].pos;
             let vyaw = self.vehicles[vi].yaw;
             let (sy, cy) = sim_sin_cos(vyaw);
-            let seat_offsets = [
-                [0.15 * cy + 0.25 * sy, 0.15 * sy - 0.25 * cy, 0.28], // Driver
-                [-0.55 * cy, -0.55 * sy, 0.55],                       // Gunner (rear turret)
-                [0.15 * cy - 0.25 * sy, 0.15 * sy + 0.25 * cy, 0.28], // Passenger
-            ];
+            let seat_offsets: [[f32; 3]; 3] = match kind {
+                VehicleKind::Ghost => [
+                    [-0.28 * cy, -0.28 * sy, 0.28],
+                    [0.0, 0.0, 0.28],
+                    [0.0, 0.0, 0.28],
+                ],
+                _ => [
+                    // Warthog Driver (front-left), Gunner (rear turret), Passenger (front-right)
+                    [0.18 * cy - 0.30 * sy, 0.18 * sy + 0.30 * cy, 0.28],
+                    [-0.68 * cy, -0.68 * sy, 0.52],
+                    [0.18 * cy + 0.30 * sy, 0.18 * sy - 0.30 * cy, 0.28],
+                ],
+            };
             for s in 0..3 {
                 let bi = self.vehicles[vi].seats[s];
                 if bi >= 0 && (bi as usize) < MAX_BIPEDS {
@@ -388,6 +482,9 @@ impl World {
                     ];
                     b.vel = self.vehicles[vi].vel;
                     b.on_ground = true;
+                    if s == 0 && bi as usize != pi {
+                        b.yaw = vyaw;
+                    }
                 }
             }
         }
@@ -495,7 +592,12 @@ impl World {
                 let dy = self.bipeds[bi].pos[1] - v.pos[1];
                 let dz = self.bipeds[bi].pos[2] - v.pos[2];
                 if dx * dx + dy * dy + dz * dz < 1.05 * 1.05 {
+                    let was_alive = self.bipeds[bi].health > 0.0;
                     self.bipeds[bi].apply_damage(150.0);
+                    if was_alive && self.bipeds[bi].health <= 0.0 {
+                        let drv = if v.seats[0] >= 0 { v.seats[0] as usize } else { self.player_index };
+                        self.record_kill_and_blood(drv, bi, col);
+                    }
                     self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.5], 0xFF40_40FF, 0.08, 8);
                 }
             }
@@ -516,6 +618,126 @@ impl World {
         self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, muzzle, 0.95);
         self.spawn_particle(muzzle, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
         self.emit_sound(muzzle, 14.0, TEAM_HUMAN);
+    }
+
+    fn step_ghost(
+        &mut self,
+        vi: usize,
+        player_driving: bool,
+        cv: ControlValues,
+        col: CollisionWorld<'_>,
+    ) {
+        let mut v = self.vehicles[vi];
+        let mut target_pitch = 0.0f32;
+        let mut target_roll = 0.0f32;
+        if player_driving {
+            // Halo CE Ghost: fast omnidirectional hover craft steering smoothly toward camera look yaw!
+            let want_yaw = self.bipeds[self.player_index].yaw;
+            let diff = wrap_angle(want_yaw - v.yaw);
+            v.yaw = wrap_angle(v.yaw + diff.clamp(-0.11, 0.11));
+            let (sy, cy) = sim_sin_cos(v.yaw);
+            let fwd = [cy, sy];
+            let right = [sy, -cy];
+            let max_spd = 6.4f32;
+            let accel = 13.0 * DT;
+            v.vel[0] += (fwd[0] * cv.move_forward + right[0] * cv.move_right * 0.85) * accel;
+            v.vel[1] += (fwd[1] * cv.move_forward + right[1] * cv.move_right * 0.85) * accel;
+            v.vel[0] *= 0.93;
+            v.vel[1] *= 0.93;
+            let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+            if spd > max_spd {
+                let s = max_spd / spd;
+                v.vel[0] *= s;
+                v.vel[1] *= s;
+            }
+            target_pitch = (cv.move_forward * 0.09).clamp(-0.12, 0.12);
+            target_roll = (-cv.move_right * 0.18 - diff.clamp(-0.5, 0.5) * 0.35).clamp(-0.28, 0.28);
+
+            // Twin rapid-fire Ghost Plasma Cannons!
+            if cv.fire && v.fire_cooldown == 0 {
+                v.fire_cooldown = 5;
+                let (sp, cp) = sim_sin_cos(self.bipeds[self.player_index].pitch.clamp(-0.45, 0.45));
+                let dir = [cy * cp, sy * cp, sp];
+                for side in [-0.36f32, 0.36f32] {
+                    let m = [
+                        v.pos[0] + fwd[0] * 0.78 + right[0] * side,
+                        v.pos[1] + fwd[1] * 0.78 + right[1] * side,
+                        v.pos[2] + 0.36,
+                    ];
+                    let _ = self.spawn_projectile(
+                        ProjectileKind::PlasmaBolt,
+                        self.player_index as u16,
+                        m,
+                        [dir[0] * 14.5, dir[1] * 14.5, dir[2] * 14.5],
+                        45,
+                    );
+                    self.spawn_particle(m, [0.0, 0.0, 0.12], 0xFFFF_E850, 0.06, 2);
+                }
+                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, v.pos, 0.90);
+                self.emit_sound(v.pos, 14.0, self.bipeds[self.player_index].team);
+            }
+        } else {
+            v.vel[0] *= 0.86;
+            v.vel[1] *= 0.86;
+        }
+        v.pitch += (target_pitch - v.pitch) * 0.18;
+        v.roll += (target_roll - v.roll) * 0.18;
+
+        // Smooth hover cushion above terrain (`~0.36 wu` hover height)
+        let probe = [v.pos[0], v.pos[1], v.pos[2] + 1.2];
+        if let Some(gh) = self.raycast_all(probe, [0.0, 0.0, -1.0], 4.5, col) {
+            let want_z = gh.point[2] + 0.36;
+            let dz = want_z - v.pos[2];
+            v.vel[2] = (v.vel[2] + dz * 24.0 * DT) * 0.78;
+            v.on_ground = dz.abs() < 0.55;
+        } else {
+            v.vel[2] += GRAVITY * DT;
+            v.on_ground = false;
+        }
+
+        let next_pos = [
+            v.pos[0] + v.vel[0] * DT,
+            v.pos[1] + v.vel[1] * DT,
+            v.pos[2] + v.vel[2] * DT,
+        ];
+        if !col.tris.is_empty() {
+            let res = resolve_biped_collision_world(next_pos, v.vel, 0.72, 0.75, 2, col);
+            v.pos[0] = res.pos[0];
+            v.pos[1] = res.pos[1];
+            v.pos[2] = res.pos[2].max(next_pos[2] - 0.15);
+            v.vel[0] = res.vel[0];
+            v.vel[1] = res.vel[1];
+        } else {
+            v.pos = next_pos;
+            if v.pos[2] < 0.36 {
+                v.pos[2] = 0.36;
+                v.vel[2] = 0.0;
+                v.on_ground = true;
+            }
+        }
+
+        // Ghost splatter at high speed!
+        let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+        if spd > 3.6 {
+            for bi in 0..MAX_BIPEDS {
+                if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                    continue;
+                }
+                let dx = self.bipeds[bi].pos[0] - v.pos[0];
+                let dy = self.bipeds[bi].pos[1] - v.pos[1];
+                let dz = self.bipeds[bi].pos[2] - v.pos[2];
+                if dx * dx + dy * dy + dz * dz < 0.95 * 0.95 {
+                    let was_alive = self.bipeds[bi].health > 0.0;
+                    self.bipeds[bi].apply_damage(150.0);
+                    if was_alive && self.bipeds[bi].health <= 0.0 {
+                        let drv = if v.seats[0] >= 0 { v.seats[0] as usize } else { self.player_index };
+                        self.record_kill_and_blood(drv, bi, col);
+                    }
+                    self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.4], 0xFF40_40FF, 0.08, 8);
+                }
+            }
+        }
+        self.vehicles[vi] = v;
     }
 
     fn step_banshee(

@@ -331,3 +331,107 @@ impl Difficulty {
         }
     }
 }
+
+/// Multiplayer match mode (Halo CE PC parity).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpMode {
+    TeamSlayer = 0,
+    SlayerFfa = 1,
+}
+
+impl MpMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TeamSlayer => "TEAM SLAYER",
+            Self::SlayerFfa => "SLAYER (FFA)",
+        }
+    }
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::TeamSlayer => Self::SlayerFfa,
+            Self::SlayerFfa => Self::TeamSlayer,
+        }
+    }
+}
+
+/// 8 classic Halo CE PC Spartan armor team colors (`0..8`).
+pub const MP_COLOR_COUNT: usize = 8;
+pub const MP_COLOR_NAMES: [&str; MP_COLOR_COUNT] = [
+    "RED", "BLUE", "GREEN", "GOLD", "PURPLE", "CYAN", "ORANGE", "WHITE",
+];
+/// RGB float tint multipliers `(r, g, b)` applied to Spartan olive armor CLUT palettes.
+pub const MP_COLOR_RGB: [[f32; 3]; MP_COLOR_COUNT] = [
+    [1.00, 0.14, 0.12], // 0: Red
+    [0.14, 0.38, 1.00], // 1: Blue
+    [0.18, 0.82, 0.24], // 2: Green
+    [0.98, 0.78, 0.14], // 3: Gold
+    [0.64, 0.20, 0.94], // 4: Purple
+    [0.12, 0.86, 0.92], // 5: Cyan
+    [1.00, 0.48, 0.08], // 6: Orange
+    [0.92, 0.94, 0.98], // 7: White
+];
+/// PSP `0xAABBGGRR` UI badge colors for HUD/Scoreboard/Menu swatches.
+pub const MP_COLOR_ABGR: [u32; MP_COLOR_COUNT] = [
+    0xFF38_38EE, // Red
+    0xFFEE_7830, // Blue
+    0xFF42_CC42, // Green
+    0xFF28_CCF4, // Gold
+    0xFFEA_48A4, // Purple
+    0xFFEA_DA2C, // Cyan
+    0xFF20_84F8, // Orange
+    0xFFF0_ECF0, // White
+];
+
+/// Customizable Halo CE PC Multiplayer match setup (shared by `halo-menu`, `halo-sim`, `halo-psp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MpMatchConfig {
+    pub mode: MpMode,
+    /// Score limit to win (`15`, `25`, `50`).
+    pub score_limit: u16,
+    /// Number of AI bots on Team 1 (`0..=8`; in Team Slayer, excludes player if player is on Team 1).
+    pub team1_bots: u8,
+    /// Number of AI bots on Team 2 (`0..=8`; in FFA, total bots = `team1_bots + team2_bots`, capped at 12).
+    pub team2_bots: u8,
+    /// Player's team (`0` = Team 1, `1` = Team 2).
+    pub player_team: u8,
+    /// Team 1 armor color index (`0..8`, default `0` = Red).
+    pub team1_color: u8,
+    /// Team 2 armor color index (`0..8`, default `1` = Blue).
+    pub team2_color: u8,
+}
+
+impl MpMatchConfig {
+    pub const DEFAULT: Self = Self {
+        mode: MpMode::TeamSlayer,
+        score_limit: 25,
+        team1_bots: 3,
+        team2_bots: 4,
+        player_team: 0,
+        team1_color: 0, // Red
+        team2_color: 1, // Blue
+    };
+
+    pub fn is_mp_mission(mission_id: u8) -> bool {
+        mission_id == BLOOD_GULCH_MISSION_ID || mission_id == BATTLE_CREEK_MISSION_ID
+    }
+}
+
+pub const MP_BOT_NAMES: [&str; 16] = [
+    "MASTER CHIEF",
+    "SARGE",
+    "GRIF",
+    "SIMMONS",
+    "DONUT",
+    "LOPEZ",
+    "CHURCH",
+    "TUCKER",
+    "CABOOSE",
+    "TEX",
+    "DOC",
+    "WASH",
+    "CAROLINA",
+    "MAINE",
+    "YORK",
+    "WYOMING",
+];

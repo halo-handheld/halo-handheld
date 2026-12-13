@@ -353,12 +353,13 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         }
     }
 
-    // Cook all 4 iconic Halo CE FP weapons merged with Master Chief's hands!
-    let specs: [(u8, &str, &str); 4] = [
+    // Cook all 5 iconic Halo CE FP weapons merged with Master Chief's hands (incl. SRS99C-S2 AM Sniper Rifle)!
+    let specs: [(u8, &str, &str); 5] = [
         (0, "AssaultRifle", "weapons\\assault rifle\\fp\\fp"),
         (1, "Pistol", "weapons\\pistol\\fp\\fp"),
         (2, "PlasmaRifle", "weapons\\plasma rifle\\fp\\fp"),
         (3, "PlasmaPistol", "weapons\\plasma pistol\\fp\\fp"),
+        (4, "SniperRifle", "weapons\\sniper rifle\\fp\\fp"),
     ];
 
     let mut weapon_entries: Vec<FpWeaponEntry> = Vec::new();
@@ -425,7 +426,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             }
             let (tw, th, fmt, blend, special) = if low.contains("compass") || low.contains("ar data") || low.contains("icons") {
                 (64u32, 64u32, FP_FMT_RGBA4444, FP_BLEND_ADDITIVE, FP_SPECIAL_EMISSIVE_CYAN)
-            } else if low.contains("display") || low.contains("gauge") {
+            } else if low.contains("display") || low.contains("gauge") || low.contains("screen") {
                 (64u32, 64u32, FP_FMT_RGB565, FP_BLEND_OPAQUE, FP_SPECIAL_EMISSIVE_CYAN)
             } else if low.contains("luminous") {
                 (64u32, 64u32, FP_FMT_RGB565, FP_BLEND_OPAQUE, FP_SPECIAL_EMISSIVE_CYAN)
