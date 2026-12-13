@@ -118,10 +118,10 @@ pub unsafe fn draw_menu(
 
     match menu.screen {
         MenuScreen::MainMenu => {
-            // Iconic Bungie HALO: COMBAT EVOLVED Logo centered at top (auto-cropped `halo_logo`)
-            if !draw_ui_sprite(UiSpriteId::HaloLogo, 92, 10, 388, 94, 0xFFFF_FFFF) {
+            // Iconic metallic HALO HANDHELD title logo centered cleanly above the main menu
+            if !ui_assets::draw_halo_handheld_logo(76, 8, 404, 90, 0xFFFF_FFFF) {
                 draw_halo_panel(48, 16, 432, 62);
-                draw_text_large(118, 28, COL_HALO_HEADER, "HALO: COMBAT EVOLVED");
+                draw_text_large(146, 28, COL_HALO_HEADER, "HALO HANDHELD");
             }
 
             // Authentic lower-left translucent blue menu list (leaves right half open to admire Ringworld!)

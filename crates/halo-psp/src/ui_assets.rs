@@ -18,10 +18,17 @@ use pack_format::ui_pack::{
     UI_MESH_SKY,
 };
 use psp::sys::{
-    self, BlendFactor, BlendOp, GuPrimitive, GuState, IoOpenFlags, IoWhence, MatrixMode,
-    MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
+    self, BlendFactor, BlendOp, ClutPixelFormat, GuPrimitive, GuState, IoOpenFlags, IoWhence,
+    MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
     TextureEffect, TextureFilter, TexturePixelFormat, GuTexWrapMode, VertexType,
 };
+
+#[repr(C, align(16))]
+struct AlignedHaloHandheldLogo([u8; 66560]);
+
+/// 512x128 PsmT8 + 256-entry ABGR8888 CLUT transparent metallic "HALO HANDHELD" main menu logo.
+static HALO_HANDHELD_LOGO: AlignedHaloHandheldLogo =
+    AlignedHaloHandheldLogo(*include_bytes!("../assets/halo_handheld_logo.bin"));
 
 static mut UI_PACK_PTR: *const u8 = ptr::null();
 static mut UI_PACK_LEN: usize = 0;
@@ -199,6 +206,89 @@ pub unsafe fn draw_ui_sprite(
         verts.add(s * 2 + 1).write(TexSpriteVert {
             u: u1,
             v: th,
+            color: tint_abgr,
+            x: sx1 as i16,
+            y: y1,
+            z: 0,
+            _pad: 0,
+        });
+    }
+    sys::sceGuDrawArray(
+        GuPrimitive::Sprites,
+        VertexType::TEXTURE_16BIT
+            | VertexType::COLOR_8888
+            | VertexType::VERTEX_16BIT
+            | VertexType::TRANSFORM_2D,
+        (strips * 2) as i32,
+        ptr::null(),
+        verts as *const c_void,
+    );
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
+    true
+}
+
+/// Draw the embedded metallic transparent "HALO HANDHELD" title logo cleanly over the 3D Halo Ringworld.
+pub unsafe fn draw_halo_handheld_logo(
+    x0: i16,
+    y0: i16,
+    x1: i16,
+    y1: i16,
+    tint_abgr: u32,
+) -> bool {
+    let dst_w = (x1 - x0) as i32;
+    if dst_w <= 0 || y1 <= y0 {
+        return false;
+    }
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(
+        BlendOp::Add,
+        BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha,
+        0,
+        0,
+    );
+
+    let base = HALO_HANDHELD_LOGO.0.as_ptr();
+    let clut_ptr = base as *const c_void;
+    let pix_ptr = base.add(1024) as *const c_void;
+    sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
+    sys::sceGuClutLoad(32, clut_ptr);
+    sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 0);
+    sys::sceGuTexImage(MipmapLevel::None, 512, 128, 512, pix_ptr);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+
+    let strips = ((dst_w + 63) / 64).max(1) as usize;
+    let verts = sys::sceGuGetMemory((strips * 2 * core::mem::size_of::<TexSpriteVert>()) as i32)
+        as *mut TexSpriteVert;
+    if verts.is_null() {
+        return false;
+    }
+    for s in 0..strips {
+        let sx0 = x0 as i32 + (s as i32) * 64;
+        let sx1 = (sx0 + 64).min(x1 as i32);
+        let u0 = (((sx0 - x0 as i32) * 512) / dst_w) as i16;
+        let u1 = (((sx1 - x0 as i32) * 512) / dst_w) as i16;
+        verts.add(s * 2).write(TexSpriteVert {
+            u: u0,
+            v: 0,
+            color: tint_abgr,
+            x: sx0 as i16,
+            y: y0,
+            z: 0,
+            _pad: 0,
+        });
+        verts.add(s * 2 + 1).write(TexSpriteVert {
+            u: u1,
+            v: 128,
             color: tint_abgr,
             x: sx1 as i16,
             y: y1,

@@ -1409,18 +1409,24 @@ impl SharedAssets {
                 if let Some(gm) = gren_m {
                     sys::sceGumMatrixMode(MatrixMode::Model);
                     sys::sceGumLoadIdentity();
-                    let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
+                    let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] + 0.015 };
                     sys::sceGumTranslate(&pos);
-                    let scl = ScePspFVector3 { x: 1.65, y: 1.65, z: 1.65 };
+                    let scl = ScePspFVector3 { x: 2.35, y: 2.35, z: 2.35 };
                     sys::sceGumScale(&scl);
-                    let spin = (p.fuse_ticks as f32) * 0.25;
-                    sys::sceGumRotateZ(spin);
-                    sys::sceGumRotateX(spin * 0.7);
+                    let v2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+                    if v2 > 0.16 {
+                        let spin = (world.tick_count as f32) * 0.34;
+                        sys::sceGumRotateZ(spin);
+                        sys::sceGumRotateX(spin * 0.72);
+                    } else {
+                        // Settled on ground: rest cleanly without spinning in place
+                        sys::sceGumRotateX(1.35);
+                    }
                     tris += self.draw_model(gm, &mut bound_tex, tex_changes);
                 } else {
                     unmodeled_projectiles += 1;
+                    bolt_cnt += 1; // Fallback only if FragGrenade 3D mesh is absent from shared.hpak
                 }
-                bolt_cnt += 1; // Also emit subtle tracking glint so Frag is clearly visible on 480x272!
             } else if p.kind == ProjectileKind::PlasmaGrenade {
                 bolt_cnt += 1; // Drawn as iconic glowing pulsing blue-cyan Covenant plasma orb!
             } else {
@@ -1463,8 +1469,11 @@ impl SharedAssets {
                         wi += 6;
                         continue;
                     } else if p.kind == ProjectileKind::FragGrenade {
-                        let w = 0.048f32;
-                        let c = if p.bounced && (p.fuse_ticks & 3) < 2 { 0xCC30_60FF } else { 0x8090_C8D8 };
+                        if gren_m.is_some() {
+                            continue; // Drawn cleanly as authentic 3D Bungie frag mesh + circular smoke trail!
+                        }
+                        let w = 0.042f32;
+                        let c = 0xCC70_8C70;
                         let rx = cam_right[0] * w;
                         let ry = cam_right[1] * w;
                         let rz = cam_right[2] * w;

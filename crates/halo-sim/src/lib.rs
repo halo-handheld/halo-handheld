@@ -2063,20 +2063,20 @@ impl World {
                     self.bipeds[pi].reload_timer = 0;
                     self.fp_weapon.on_throw_grenade(wkind);
                     let spawn_t = self.raycast_all(eye, aim_dir, 0.36, col)
-                        .map_or(0.32f32, |h| (h.t - 0.08).max(0.06));
+                        .map_or(0.30f32, |h| (h.t - 0.09).max(0.05));
                     let gpos = [
                         eye[0] + aim_dir[0] * spawn_t,
                         eye[1] + aim_dir[1] * spawn_t,
-                        eye[2] + aim_dir[2] * spawn_t,
+                        eye[2] + aim_dir[2] * spawn_t - 0.04,
                     ];
-                    let throw_spd = if use_plasma { 8.2f32 } else { 8.8f32 };
+                    let throw_spd = if use_plasma { 7.1f32 } else { 7.4f32 };
                     let gvel = [
                         aim_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
                         aim_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
-                        aim_dir[2] * throw_spd + 1.45,
+                        aim_dir[2] * throw_spd + 1.40,
                     ];
                     let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
-                    let fuse = if use_plasma { 95 } else { 90 };
+                    let fuse = if use_plasma { 95 } else { 105 };
                     let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
                     self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
                 }
@@ -2200,6 +2200,12 @@ impl World {
             }
         }
         let ppos_snap = self.bipeds[self.player_index].pos;
+        let mut mp_resp_mask: u64 = 0;
+        for bi_m in 0..MAX_BIPEDS {
+            if self.mp_bot_respawn[bi_m] > 0 {
+                mp_resp_mask |= 1u64 << bi_m;
+            }
+        }
         let mut shield_fx_pts: [([f32; 3], u32); 16] = [([0.0; 3], 0); 16];
         let mut shield_fx_cnt = 0usize;
         for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
@@ -2209,7 +2215,7 @@ impl World {
             if !b.active {
                 continue;
             }
-            if self.sleeping_enabled && b.sleeping {
+            if self.sleeping_enabled && b.sleeping && b.health > 0.0 {
                 continue;
             }
             if b.hit_flash_ticks > 0 {
@@ -2234,6 +2240,13 @@ impl World {
                 }
                 b.death_ticks = b.death_ticks.saturating_add(1);
                 b.anim_phase += DT;
+                b.sleeping = false;
+                // Despawn dead bodies cleanly after 8s (240 ticks), preserving pending MP bot respawns (90 ticks).
+                if !b.is_player && b.death_ticks > 240 && (mp_resp_mask & (1u64 << bi_idx)) == 0 {
+                    b.active = false;
+                    b.vel = [0.0; 3];
+                    continue;
+                }
             } else {
                 let spd_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
                 let desired_clip = if b.fire_anim_ticks > 0 {
@@ -2325,7 +2338,38 @@ impl World {
             let prev_pos = b.pos;
             // The transport supplies the passenger transform. Independent ground
             // collision and gravity would pull them off the seat each tick.
-            if b.riding_obj_name_idx >= 0 { continue; }
+            if b.riding_obj_name_idx >= 0 {
+                if b.health > 0.0 {
+                    continue;
+                }
+                b.riding_obj_name_idx = -1;
+            }
+            // Dead bodies (both Covenant & Human) must NEVER drift across the map:
+            // - Once grounded (or after brief airborne fall settle), lock vel = 0 and stay completely static until despawn.
+            // - If briefly airborne when killed (jump/explosion), rapidly damp XY velocity so the corpse drops straight onto the floor.
+            if b.health <= 0.0 {
+                if b.on_ground {
+                    b.vel = [0.0; 3];
+                    continue;
+                }
+                if b.death_ticks >= 12 {
+                    b.vel[0] = 0.0;
+                    b.vel[1] = 0.0;
+                } else {
+                    b.vel[0] *= 0.50;
+                    b.vel[1] *= 0.50;
+                    let vxy2 = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                    if vxy2 > 2.2 * 2.2 {
+                        let inv = 2.2 / sqrtf_approx(vxy2);
+                        b.vel[0] *= inv;
+                        b.vel[1] *= inv;
+                    }
+                    if vxy2 < 0.01 {
+                        b.vel[0] = 0.0;
+                        b.vel[1] = 0.0;
+                    }
+                }
+            }
             // Step 3.5-3.7: Patrol waypoint walking & animation phase update for non-player bipeds
             if !b.is_player && b.health > 0.0 {
                 if b.has_patrol {
@@ -2414,6 +2458,9 @@ impl World {
                     b.on_ground = true;
                 }
             }
+            if b.health <= 0.0 && b.on_ground {
+                b.vel = [0.0; 3];
+            }
 
             // 1:1 ChupathingyCE `biped_falling_damage` (`units/bipeds.c:790-845`):
             // Lethal mid-air terminal fall velocity (`<-14.5 wu/s` or abyss `z < -45`) + scaled landing impact damage (`7.2..11.8 wu/s`)!
@@ -2441,9 +2488,10 @@ impl World {
                 }
             }
 
-            // Put non-player biped to sleep ONLY when idle & not running an active HaloScript command list
+            // Put non-player biped to sleep ONLY when alive, idle & not running an active HaloScript command list
             if self.sleeping_enabled
                 && !b.is_player
+                && b.health > 0.0
                 && b.cmd_status < 2
                 && b.on_ground
                 && b.shield >= b.max_shield
@@ -2575,90 +2623,212 @@ impl World {
                         self.spawn_particle(p.pos, [0.0, 0.0, 0.6], 0xFFFF_D030, 0.065, 5);
                     }
                 } else {
-                    p.vel[2] += GRAVITY * DT;
-                    let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
-                    let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
-                    if (self.tick_count & 1) == 0 {
-                        let tcol = if is_plasma { 0xFFFF_C830 } else { 0xB0C8_DCE8 };
-                        self.spawn_particle(p.pos, [0.0, 0.0, 0.12], tcol, if is_plasma { 0.055 } else { 0.035 }, 5);
-                    }
-                    let mut stuck_now = false;
-                    if is_plasma && step_len > 1e-4 {
-                        let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                        for bi in 0..MAX_BIPEDS {
-                            if bi == owner_idx || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
-                                continue;
-                            }
-                            let tc = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42];
-                            let oc = [tc[0] - p.pos[0], tc[1] - p.pos[1], tc[2] - p.pos[2]];
-                            let proj = (oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2]).clamp(0.0, step_len + 0.12);
-                            let dx = p.pos[0] + dir[0] * proj - tc[0];
-                            let dy = p.pos[1] + dir[1] * proj - tc[1];
-                            let dz = p.pos[2] + dir[2] * proj - tc[2];
-                            if dx * dx + dy * dy + dz * dz <= 0.42 * 0.42 {
-                                p.stuck_biped = bi as i16;
-                                p.stuck_offset = [
-                                    (p.pos[0] + dir[0] * proj - self.bipeds[bi].pos[0]).clamp(-0.22, 0.22),
-                                    (p.pos[1] + dir[1] * proj - self.bipeds[bi].pos[1]).clamp(-0.22, 0.22),
-                                    (p.pos[2] + dir[2] * proj - self.bipeds[bi].pos[2]).clamp(0.18, 0.62),
-                                ];
-                                p.pos = [
-                                    self.bipeds[bi].pos[0] + p.stuck_offset[0],
-                                    self.bipeds[bi].pos[1] + p.stuck_offset[1],
-                                    self.bipeds[bi].pos[2] + p.stuck_offset[2],
-                                ];
+                    const GREN_R: f32 = 0.065;
+                    let gren_grav = if is_plasma { GRAVITY } else { GRAVITY * 1.15 };
+                    let pre_spd2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+
+                    // Resting check: settled frag grenade sits rock-solid on the floor without jittering or clipping!
+                    let mut resting = false;
+                    if !is_plasma && p.bounced && pre_spd2 < 0.08 {
+                        if let Some(fh) = self.raycast_all(p.pos, [0.0, 0.0, -1.0], GREN_R + 0.05, col) {
+                            let fn_z = fh.normal[2].abs();
+                            if fn_z >= 0.55 {
+                                p.pos[2] = fh.point[2] + GREN_R;
                                 p.vel = [0.0; 3];
-                                p.bounced = true;
-                                p.fuse_ticks = p.fuse_ticks.min(45);
-                                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, p.pos, 0.95);
-                                if owner_idx == self.player_index {
-                                    self.last_shot_hit = true;
-                                }
-                                stuck_now = true;
-                                break;
+                                resting = true;
                             }
                         }
                     }
-                    if !stuck_now && step_len > 1e-5 {
-                        let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                        if let Some(hit) = self.raycast_all(p.pos, dir, step_len + 0.018, col) {
-                            let vn = p.vel[0] * hit.normal[0] + p.vel[1] * hit.normal[1] + p.vel[2] * hit.normal[2];
-                            p.pos = [
-                                hit.point[0] + hit.normal[0] * 0.055,
-                                hit.point[1] + hit.normal[1] * 0.055,
-                                hit.point[2] + hit.normal[2] * 0.055,
-                            ];
-                            if is_plasma {
-                                p.stuck_biped = -2;
-                                p.vel = [0.0; 3];
-                                p.bounced = true;
-                                p.fuse_ticks = p.fuse_ticks.min(45);
-                                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hit.point, 0.72);
-                            } else if vn < 0.0 {
-                                let vn_x = vn * hit.normal[0];
-                                let vn_y = vn * hit.normal[1];
-                                let vn_z = vn * hit.normal[2];
-                                let vt_x = p.vel[0] - vn_x;
-                                let vt_y = p.vel[1] - vn_y;
-                                let vt_z = p.vel[2] - vn_z;
-                                let bounce_e = if vn.abs() > 0.65 { 0.48 } else { 0.0 };
-                                let fric = if vn.abs() > 0.65 { 0.76 } else { 0.86 };
-                                p.vel[0] = vt_x * fric - vn_x * bounce_e;
-                                p.vel[1] = vt_y * fric - vn_y * bounce_e;
-                                p.vel[2] = vt_z * fric - vn_z * bounce_e;
-                                if !p.bounced {
-                                    p.bounced = true;
-                                    p.fuse_ticks = p.fuse_ticks.min(33);
-                                }
-                                if vn.abs() > 0.75 {
-                                    self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, 0.75);
+
+                    if !resting {
+                        p.vel[2] += gren_grav * DT;
+                        if is_plasma {
+                            if (self.tick_count & 1) == 0 {
+                                self.spawn_particle(p.pos, [0.0, 0.0, 0.12], 0xFFFF_C830, 0.055, 5);
+                            }
+                        } else if pre_spd2 > 0.45 {
+                            // Classic Halo CE pale grey-white frag smoke trail so arc & bounces read clearly at 480x272!
+                            self.spawn_particle(p.pos, [0.0, 0.0, 0.16], 0xB8DC_E4EC, 0.052, 9);
+                        }
+
+                        let mut stuck_now = false;
+                        if is_plasma {
+                            let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
+                            let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+                            if step_len > 1e-4 {
+                                let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                                for bi in 0..MAX_BIPEDS {
+                                    if bi == owner_idx || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                                        continue;
+                                    }
+                                    let tc = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42];
+                                    let oc = [tc[0] - p.pos[0], tc[1] - p.pos[1], tc[2] - p.pos[2]];
+                                    let proj = (oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2]).clamp(0.0, step_len + 0.12);
+                                    let dx = p.pos[0] + dir[0] * proj - tc[0];
+                                    let dy = p.pos[1] + dir[1] * proj - tc[1];
+                                    let dz = p.pos[2] + dir[2] * proj - tc[2];
+                                    if dx * dx + dy * dy + dz * dz <= 0.42 * 0.42 {
+                                        p.stuck_biped = bi as i16;
+                                        p.stuck_offset = [
+                                            (p.pos[0] + dir[0] * proj - self.bipeds[bi].pos[0]).clamp(-0.22, 0.22),
+                                            (p.pos[1] + dir[1] * proj - self.bipeds[bi].pos[1]).clamp(-0.22, 0.22),
+                                            (p.pos[2] + dir[2] * proj - self.bipeds[bi].pos[2]).clamp(0.18, 0.62),
+                                        ];
+                                        p.pos = [
+                                            self.bipeds[bi].pos[0] + p.stuck_offset[0],
+                                            self.bipeds[bi].pos[1] + p.stuck_offset[1],
+                                            self.bipeds[bi].pos[2] + p.stuck_offset[2],
+                                        ];
+                                        p.vel = [0.0; 3];
+                                        p.bounced = true;
+                                        p.fuse_ticks = p.fuse_ticks.min(45);
+                                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, p.pos, 0.95);
+                                        if owner_idx == self.player_index {
+                                            self.last_shot_hit = true;
+                                        }
+                                        stuck_now = true;
+                                        break;
+                                    }
                                 }
                             }
-                        } else {
-                            p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                         }
-                    } else if !stuck_now {
-                        p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+
+                        // Swept multi-bounce solver (up to 3 rebounds/tick): immune to inverted BSP normals & floor tunneling!
+                        if !stuck_now {
+                            let mut rem_dt = DT;
+                            for _bounce_iter in 0..3 {
+                                if rem_dt <= 1e-4 {
+                                    break;
+                                }
+                                let step = [p.vel[0] * rem_dt, p.vel[1] * rem_dt, p.vel[2] * rem_dt];
+                                let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+                                if step_len <= 1e-5 {
+                                    break;
+                                }
+                                let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
+                                if let Some(hit) = self.raycast_all(p.pos, dir, step_len + GREN_R, col) {
+                                    // Always orient surface normal strictly against incoming motion (handles inverted CW BSP faces!)
+                                    let raw_dn = dir[0] * hit.normal[0] + dir[1] * hit.normal[1] + dir[2] * hit.normal[2];
+                                    let n = if raw_dn > 0.0 {
+                                        [-hit.normal[0], -hit.normal[1], -hit.normal[2]]
+                                    } else {
+                                        hit.normal
+                                    };
+                                    p.pos = [
+                                        hit.point[0] + n[0] * GREN_R,
+                                        hit.point[1] + n[1] * GREN_R,
+                                        hit.point[2] + n[2] * GREN_R,
+                                    ];
+                                    let used = ((hit.t - GREN_R).max(0.0) / step_len).clamp(0.0, 1.0);
+                                    rem_dt *= (1.0 - used).max(0.0);
+
+                                    if is_plasma {
+                                        p.stuck_biped = -2;
+                                        p.vel = [0.0; 3];
+                                        p.bounced = true;
+                                        p.fuse_ticks = p.fuse_ticks.min(45);
+                                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hit.point, 0.72);
+                                        break;
+                                    } else {
+                                        let vn = (p.vel[0] * n[0] + p.vel[1] * n[1] + p.vel[2] * n[2]).min(0.0);
+                                        let impact_spd = -vn;
+                                        let vn_x = vn * n[0];
+                                        let vn_y = vn * n[1];
+                                        let vn_z = vn * n[2];
+                                        let vt_x = p.vel[0] - vn_x;
+                                        let vt_y = p.vel[1] - vn_y;
+                                        let vt_z = p.vel[2] - vn_z;
+                                        let is_floor = n[2] >= 0.55;
+                                        let (bounce_e, fric) = if !is_floor {
+                                            // Crisp Halo CE wall/corner bank shot!
+                                            (0.56f32, 0.84f32)
+                                        } else if impact_spd > 0.90 {
+                                            // Lively Halo CE ground bounce!
+                                            (0.54f32, 0.78f32)
+                                        } else if impact_spd > 0.35 {
+                                            // Secondary smaller hop before roll!
+                                            (0.34f32, 0.74f32)
+                                        } else {
+                                            // Rolling smoothly along floor!
+                                            (0.0f32, 0.78f32)
+                                        };
+                                        p.vel[0] = vt_x * fric - vn_x * bounce_e;
+                                        p.vel[1] = vt_y * fric - vn_y * bounce_e;
+                                        p.vel[2] = vt_z * fric - vn_z * bounce_e;
+                                        if !p.bounced {
+                                            p.bounced = true;
+                                            p.fuse_ticks = p.fuse_ticks.min(36);
+                                        }
+                                        if impact_spd > 0.55 {
+                                            let vol = (impact_spd * 0.22).clamp(0.45, 0.92);
+                                            self.audio_queue.push_3d(pack_format::SoundId::FragBounce, hit.point, vol);
+                                            // Subtle ground bounce dust/spark puffs so impacts read cleanly on PSP!
+                                            let bpt = [
+                                                hit.point[0] + n[0] * 0.03,
+                                                hit.point[1] + n[1] * 0.03,
+                                                hit.point[2] + n[2] * 0.03,
+                                            ];
+                                            self.spawn_particle(bpt, [n[0] * 0.9 + 0.45, n[1] * 0.9 - 0.35, n[2] * 1.1 + 0.4], 0xD0A8_D0E4, 0.068, 8);
+                                            self.spawn_particle(bpt, [n[0] * 0.9 - 0.45, n[1] * 0.9 + 0.35, n[2] * 1.0 + 0.3], 0xB898_BCC8, 0.060, 7);
+                                            self.spawn_particle(bpt, [n[0] * 1.2, n[1] * 1.2, n[2] * 1.4 + 0.5], 0xE8B8_E8FF, 0.048, 5);
+                                        }
+                                        if bounce_e == 0.0 {
+                                            // Advance remaining rolling fraction safely along floor tangent
+                                            if rem_dt > 1e-4 {
+                                                let rstep = [p.vel[0] * rem_dt, p.vel[1] * rem_dt, p.vel[2] * rem_dt];
+                                                let rlen = sqrtf_approx(rstep[0] * rstep[0] + rstep[1] * rstep[1] + rstep[2] * rstep[2]);
+                                                if rlen > 1e-5 {
+                                                    let rdir = [rstep[0] / rlen, rstep[1] / rlen, rstep[2] / rlen];
+                                                    if self.raycast_all(p.pos, rdir, rlen + GREN_R, col).is_none() {
+                                                        p.pos[0] += rstep[0];
+                                                        p.pos[1] += rstep[1];
+                                                        p.pos[2] += rstep[2];
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                                    break;
+                                }
+                            }
+                            // Sphere-radius floor clearance check for shallow grazing trajectories (prevents sinking < GREN_R before ray hits!)
+                            if !is_plasma {
+                                let probe_orig = [p.pos[0], p.pos[1], p.pos[2] + GREN_R];
+                                if let Some(fh) = self.raycast_all(probe_orig, [0.0, 0.0, -1.0], GREN_R * 2.05, col) {
+                                    let floor_z = fh.point[2];
+                                    if fh.normal[2].abs() >= 0.55 && p.pos[2] < floor_z + GREN_R {
+                                        p.pos[2] = floor_z + GREN_R;
+                                        if p.vel[2] < 0.0 {
+                                            let impact_spd = -p.vel[2];
+                                            let (bounce_e, fric) = if impact_spd > 0.90 {
+                                                (0.54f32, 0.78f32)
+                                            } else if impact_spd > 0.35 {
+                                                (0.34f32, 0.74f32)
+                                            } else {
+                                                (0.0f32, 0.80f32)
+                                            };
+                                            p.vel[0] *= fric;
+                                            p.vel[1] *= fric;
+                                            p.vel[2] = impact_spd * bounce_e;
+                                            if !p.bounced {
+                                                p.bounced = true;
+                                                p.fuse_ticks = p.fuse_ticks.min(36);
+                                            }
+                                            if impact_spd > 0.55 {
+                                                let vol = (impact_spd * 0.22).clamp(0.45, 0.92);
+                                                self.audio_queue.push_3d(pack_format::SoundId::FragBounce, fh.point, vol);
+                                                let bpt = [fh.point[0], fh.point[1], floor_z + 0.03];
+                                                self.spawn_particle(bpt, [0.45, -0.35, 1.3], 0xD0A8_D0E4, 0.068, 8);
+                                                self.spawn_particle(bpt, [-0.45, 0.35, 1.1], 0xB898_BCC8, 0.060, 7);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -6600,6 +6770,96 @@ mod tier2_opence_parity_tests {
             wn.audio_queue.events[..wn.audio_queue.count].iter().any(|e| e.sound_id == pack_format::SoundId::NeedlerFire),
             "Player Needler fire must emit SoundId::NeedlerFire"
         );
+    }
+
+    #[test]
+    fn dead_bodies_stay_static_without_drifting_and_despawn() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // Spawn a moving Covenant Elite (grounded) and a moving Human Marine (knocked slightly airborne)
+        let elite = w.spawn_enemy(3, [5.0, 2.0, 0.0], 0.0, None).unwrap();
+        w.bipeds[elite].team = TEAM_COVENANT;
+        w.bipeds[elite].on_ground = true;
+        w.bipeds[elite].vel = [2.4, -1.8, 0.0];
+        w.bipeds[elite].health = 0.0;
+
+        let marine = w.spawn_enemy(5, [7.0, -2.0, 0.45], 0.0, None).unwrap();
+        w.bipeds[marine].team = TEAM_HUMAN;
+        w.bipeds[marine].on_ground = false;
+        w.bipeds[marine].vel = [-2.5, 2.0, 1.2];
+        w.bipeds[marine].health = 0.0;
+
+        let elite_death_pos = w.bipeds[elite].pos;
+        let mut marine_settled_pos = [0.0f32; 3];
+        for tick in 0..235 {
+            w.tick_controls_world(ControlValues::default(), col);
+            assert!(w.bipeds[elite].active, "Elite corpse should still be present at tick {tick}");
+            assert!(w.bipeds[marine].active, "Marine corpse should still be present at tick {tick}");
+            // Grounded Elite must NEVER drift even 1 millimeter after death!
+            let ed = (w.bipeds[elite].pos[0] - elite_death_pos[0]).abs()
+                + (w.bipeds[elite].pos[1] - elite_death_pos[1]).abs();
+            assert!(ed < 1e-4, "Dead Covenant Elite drifted by {ed} at tick {tick}!");
+            if tick == 20 {
+                assert!(w.bipeds[marine].on_ground, "Airborne Marine corpse must land by tick 20");
+                marine_settled_pos = w.bipeds[marine].pos;
+            } else if tick > 20 {
+                let md = (w.bipeds[marine].pos[0] - marine_settled_pos[0]).abs()
+                    + (w.bipeds[marine].pos[1] - marine_settled_pos[1]).abs()
+                    + (w.bipeds[marine].pos[2] - marine_settled_pos[2]).abs();
+                assert!(md < 1e-4, "Dead Human Marine drifted by {md} after settling at tick {tick}!");
+            }
+        }
+        // Step past 240 death_ticks -> both bodies must cleanly despawn!
+        for _ in 0..15 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(!w.bipeds[elite].active, "Dead Covenant Elite must despawn after 240 ticks");
+        assert!(!w.bipeds[marine].active, "Dead Human Marine must despawn after 240 ticks");
+    }
+
+    #[test]
+    fn frag_grenade_bounces_cleanly_even_on_inverted_floor_normals() {
+        // Deliberately use CW inverted floor triangles (`normal = [0, 0, -1]`) matching 91% of Blood Gulch BSP!
+        let inverted_floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [30.0, -30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [-30.0, 30.0, 0.0], [30.0, 30.0, 0.0]),
+        ];
+        assert!(inverted_floor[0].normal[2] < -0.9, "Test setup requires downward-pointing floor normal");
+        let col = collision::CollisionWorld::from_flat(&inverted_floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let pi = w.spawn_projectile(ProjectileKind::FragGrenade, 0, [0.0, 0.0, 0.65], [6.8, 0.0, -1.2], 105).unwrap();
+
+        let mut upward_bounces = 0u32;
+        let mut prev_vz = -1.2f32;
+        let mut bounce_sounds = 0u32;
+        let mut detonated = false;
+
+        for tick in 0..90 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for k in 0..w.audio_queue.count {
+                if w.audio_queue.events[k].sound_id == pack_format::SoundId::FragBounce {
+                    bounce_sounds += 1;
+                }
+            }
+            if !w.projectiles[pi].active {
+                detonated = true;
+                assert!(tick >= 36, "Frag detonated too early at tick {tick}");
+                break;
+            }
+            let p = w.projectiles[pi];
+            assert!(p.pos[2] >= 0.05, "Frag clipped into/below inverted floor at tick {tick}: z={}", p.pos[2]);
+            if prev_vz < -0.4 && p.vel[2] > 0.4 {
+                upward_bounces += 1;
+            }
+            prev_vz = p.vel[2];
+        }
+        assert!(upward_bounces >= 2, "Expected >= 2 visible ground bounces, got {upward_bounces}");
+        assert!(bounce_sounds >= 2, "Expected >= 2 FragBounce audio events, got {bounce_sounds}");
+        assert!(detonated, "Frag grenade must detonate cleanly after post-bounce fuse expires");
     }
 
 }

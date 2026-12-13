@@ -75,7 +75,11 @@ pub fn raycast(
         let t = dot(e2, qvec) * inv_det;
         if t > 1e-4 && t < best_t {
             best_t = t;
-            best_normal = tri.normal;
+            best_normal = if dot(dir, tri.normal) > 0.0 {
+                [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
+            } else {
+                tri.normal
+            };
             best_flags = tri.flags;
             best_idx = ti as u32;
             hit = true;
@@ -821,6 +825,11 @@ fn test_tri_slice(
         let t = dot(e2, q) * inv_det;
         if t > 1e-4 && t < *best_t {
             *best_t = t;
+            let normal = if dot(dir, tri.normal) > 0.0 {
+                [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
+            } else {
+                tri.normal
+            };
             *best_hit = Some(RayHit {
                 t,
                 point: [
@@ -828,7 +837,7 @@ fn test_tri_slice(
                     origin[1] + dir[1] * t,
                     origin[2] + dir[2] * t,
                 ],
-                normal: tri.normal,
+                normal,
                 flags: tri.flags,
                 tri_idx: abs_ti,
             });
