@@ -3009,22 +3009,29 @@ impl World {
                                 jackal_blocked = true;
                             }
                         }
+                        let shooter_wk = if owner_idx < MAX_BIPEDS { self.ai[owner_idx].weapon_kind } else { 0 };
                         let dmg = if is_needle {
-                            if bi == self.player_index { 2.4 * self.enemy_damage_multiplier() } else { 5.0 }
+                            if bi == self.player_index { 2.6 * self.enemy_damage_multiplier() } else { 6.5 }
                         } else if bi == self.player_index && owner_idx != self.player_index {
-                            let is_sniper_shot = owner_idx < MAX_BIPEDS && self.ai[owner_idx].weapon_kind == 4;
-                            let base = if is_sniper_shot {
-                                15.0
-                            } else if p.kind == ProjectileKind::PlasmaBolt {
-                                2.6
-                            } else {
-                                2.0
+                            let base = match shooter_wk {
+                                4 => 18.0, // Sniper Rifle
+                                1 => 3.2,  // M6D Pistol
+                                _ if p.kind == ProjectileKind::PlasmaBolt => 3.0,
+                                _ => 2.5,  // Assault Rifle
                             };
                             base * self.enemy_damage_multiplier()
+                        } else if owner_idx != self.player_index {
+                            // Weapon-authentic bot-vs-bot / AI-vs-AI damage so firefights produce brisk realistic kills!
+                            match shooter_wk {
+                                4 => 45.0, // Sniper Rifle: 2-3 shot kills between bots
+                                1 => 15.0, // M6D Pistol
+                                2 | 3 => 11.5, // Plasma Rifle / Pistol
+                                _ => 9.5,  // Assault Rifle
+                            }
                         } else if p.kind == ProjectileKind::PlasmaBolt {
-                            8.5
+                            10.0
                         } else {
-                            6.5
+                            8.0
                         };
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
@@ -3229,7 +3236,9 @@ impl World {
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
                 self.bipeds[bi].kills = 0;
                 self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 900;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
                 count += 1;
             }
         }
@@ -3242,7 +3251,9 @@ impl World {
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
                 self.bipeds[bi].kills = 0;
                 self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 900;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
                 count += 1;
             }
         }
@@ -3329,7 +3340,9 @@ impl World {
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
                 self.bipeds[bi].kills = 0;
                 self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 900;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
                 count += 1;
             }
         }
@@ -3342,7 +3355,9 @@ impl World {
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
                 self.bipeds[bi].kills = 0;
                 self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 900;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
                 count += 1;
             }
         }
@@ -3460,7 +3475,11 @@ impl World {
                     b.wake();
                     self.ai[bi].enabled = true;
                     self.ai[bi].home_pos = sp;
-                    self.ai[bi].alert_ticks = 900;
+                    self.ai[bi].last_known_pos = sp;
+                    self.ai[bi].target_idx = -1;
+                    self.ai[bi].seen_target = false;
+                    self.ai[bi].alert_ticks = 0;
+                    self.ai[bi].patrol_wp = (1 + ((bi + (self.tick_count as usize)) % 5)) as u8;
                 }
             }
         }
@@ -6860,6 +6879,102 @@ mod tier2_opence_parity_tests {
         assert!(upward_bounces >= 2, "Expected >= 2 visible ground bounces, got {upward_bounces}");
         assert!(bounce_sounds >= 2, "Expected >= 2 FragBounce audio events, got {bounce_sounds}");
         assert!(detonated, "Frag grenade must detonate cleanly after post-bounce fuse expires");
+    }
+
+    #[test]
+    fn mp_bots_actively_engage_and_score_kills_without_player_help() {
+        let floor = [
+            make_collision_tri([20.0, -180.0, 0.45], [120.0, -180.0, 0.45], [120.0, -60.0, 0.45]),
+            make_collision_tri([20.0, -180.0, 0.45], [120.0, -60.0, 0.45], [20.0, -60.0, 0.45]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([95.0, -157.5, 1.75], 2.15);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.mp_config.team1_bots = 3;
+        w.mp_config.team2_bots = 4;
+        w.mp_config.score_limit = 25;
+        let spawned = w.spawn_bloodgulch_bots();
+        assert_eq!(spawned, 7);
+
+        let pi = w.player_index;
+        w.bipeds[pi].pos = [98.0, -162.0, 0.45];
+
+        let view = ai::AiViewParams::from_player(&w);
+        for _tick in 0..900 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, &[], &[], view, true);
+            w.step_multiplayer_slayer();
+        }
+        let mut bot_kills = 0u16;
+        let mut scorers = 0usize;
+        for (bi, b) in w.bipeds.iter().enumerate() {
+            if bi == pi || !b.active {
+                continue;
+            }
+            assert!(
+                b.pos[0] > 30.0 && b.pos[0] < 115.0 && b.pos[1] < -65.0 && b.pos[1] > -175.0,
+                "Bot {bi} wandered out of Blood Gulch bounds to {:?}", b.pos
+            );
+            if b.kills > 0 {
+                bot_kills += b.kills;
+                scorers += 1;
+            }
+        }
+        assert!(
+            bot_kills >= 4 && scorers >= 2,
+            "Expected dynamic bot-vs-bot kills without player help (>=4 kills, >=2 distinct scorers), got kills={bot_kills}, scorers={scorers}, scores={:?}",
+            w.mp_scores
+        );
+    }
+
+    #[test]
+    fn ai_rushes_and_melees_close_target_and_records_melee_kills() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        let enemy = w.spawn_ai_actor(7, 1, 0, [3.1, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[w.player_index].team = 0;
+
+        let mut melee_sfx = 0u32;
+        let mut min_dist = 999.0f32;
+        let view = ai::AiViewParams::from_player(&w);
+        for _ in 0..75 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, &[], &[], view, false);
+            let dx = w.bipeds[enemy].pos[0] - w.bipeds[0].pos[0];
+            let dy = w.bipeds[enemy].pos[1] - w.bipeds[0].pos[1];
+            let d = sqrtf_approx(dx * dx + dy * dy);
+            if d < min_dist { min_dist = d; }
+            for k in 0..w.audio_queue.count {
+                if w.audio_queue.events[k].sound_id == pack_format::SoundId::MeleeImpact {
+                    melee_sfx += 1;
+                }
+            }
+        }
+        assert!(min_dist <= 2.10, "Enemy bot must rush into melee range (<=2.10 wu), min_dist={min_dist}");
+        assert!(melee_sfx >= 1, "Enemy bot must execute MeleeImpact strike when close!");
+
+        let ally = w.spawn_ai_actor(7, 0, 0, [10.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        let victim = w.spawn_ai_actor(7, 1, 0, [11.4, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[victim].shield = 0.0;
+        w.bipeds[victim].health = 25.0;
+        w.ai[ally].melee_cd = 0;
+        for _ in 0..10 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, &[], &[], view, false);
+            if w.bipeds[victim].health <= 0.0 {
+                break;
+            }
+        }
+        assert!(w.bipeds[victim].health <= 0.0, "Ally bot melee should finish wounded enemy");
+        assert_eq!(w.bipeds[ally].kills, 1, "AI melee kill must credit kills on scoreboard!");
     }
 
 }

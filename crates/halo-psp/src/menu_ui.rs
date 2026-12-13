@@ -389,49 +389,82 @@ pub unsafe fn draw_menu(
         }
 
         MenuScreen::PauseMenu => {
-            draw_screen_header("PAUSED");
+            let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(menu.active_mission_id);
+            draw_screen_header(if is_mp { "MATCH PAUSED" } else { "PAUSED" });
 
-            draw_halo_panel(86, 46, 394, 238);
+            let panel_bottom = if is_mp { 206 } else { 238 };
+            draw_halo_panel(86, 46, 394, panel_bottom);
             let m = mission_by_id(menu.active_mission_id);
             let mut mline = StackBuf::<48>::new();
-            let _ = write!(
-                mline,
-                "{} ({}) - {}s",
-                m.title,
-                menu.selected_difficulty.name(),
-                mission_ticks / 30
-            );
-            draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
-            draw_text_small(98, 70, COL_HALO_MUTED, objective);
+            if is_mp {
+                let _ = write!(
+                    mline,
+                    "{} - {} ({}s)",
+                    m.title,
+                    menu.mp_config.mode.name(),
+                    mission_ticks / 30
+                );
+                draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
+                let mut sline = StackBuf::<48>::new();
+                let _ = write!(
+                    sline,
+                    "SCORE LIMIT: {}   BOT SKILL: {}",
+                    menu.mp_config.score_limit,
+                    menu.selected_difficulty.name()
+                );
+                draw_text_small(98, 70, COL_HALO_MUTED, sline.as_str());
+            } else {
+                let _ = write!(
+                    mline,
+                    "{} ({}) - {}s",
+                    m.title,
+                    menu.selected_difficulty.name(),
+                    mission_ticks / 30
+                );
+                draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
+                draw_text_small(98, 70, COL_HALO_MUTED, objective);
+            }
 
             let sy = 90 + (menu.cursor as i16) * 21;
             draw_selection_bar(94, sy - 2, 386, sy + 17);
 
-            let items = [
-                "RESUME GAME",
-                if pack_format::campaign::MpMatchConfig::is_mp_mission(menu.active_mission_id) { "SCOREBOARD" } else { "SAVE CHECKPOINT" },
-                if menu.has_checkpoint {
-                    "REVERT TO LAST CHECKPOINT"
-                } else {
-                    "REVERT TO CHECKPOINT (NONE)"
-                },
-                "CONTROLS & SETTINGS",
-                "CHANGE MISSION",
-                "QUIT TO MAIN MENU",
-                if controls.debug_overlay {
-                    "DEBUG METRICS: < YES >"
-                } else {
-                    "DEBUG METRICS: < NO >"
-                },
-            ];
-            for (i, label) in items.iter().enumerate() {
-                let y = 91 + (i as i16) * 21;
-                let col = if i == menu.cursor {
-                    COL_HALO_SEL_TEXT
-                } else {
-                    COL_HALO_TEXT
-                };
-                draw_text_large(106, y, col, label);
+            let dbg_label = if controls.debug_overlay {
+                "DEBUG METRICS: < YES >"
+            } else {
+                "DEBUG METRICS: < NO >"
+            };
+            if is_mp {
+                let mp_items = [
+                    "RESUME MATCH",
+                    "SCOREBOARD",
+                    "CONTROLS & SETTINGS",
+                    dbg_label,
+                    "QUIT TO MAIN MENU",
+                ];
+                for (i, label) in mp_items.iter().enumerate() {
+                    let y = 91 + (i as i16) * 21;
+                    let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                    draw_text_large(106, y, col, label);
+                }
+            } else {
+                let sp_items = [
+                    "RESUME GAME",
+                    "SAVE CHECKPOINT",
+                    if menu.has_checkpoint {
+                        "REVERT TO LAST CHECKPOINT"
+                    } else {
+                        "REVERT TO CHECKPOINT (NONE)"
+                    },
+                    "CONTROLS & SETTINGS",
+                    "CHANGE MISSION",
+                    "QUIT TO MAIN MENU",
+                    dbg_label,
+                ];
+                for (i, label) in sp_items.iter().enumerate() {
+                    let y = 91 + (i as i16) * 21;
+                    let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                    draw_text_large(106, y, col, label);
+                }
             }
 
             let st = menu.status_str();

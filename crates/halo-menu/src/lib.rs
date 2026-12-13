@@ -203,7 +203,13 @@ impl MenuState {
             MenuScreen::MultiplayerSelect => 3,                      // Blood Gulch, Battle Creek, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
-            MenuScreen::PauseMenu => 7,
+            MenuScreen::PauseMenu => {
+                if MpMatchConfig::is_mp_mission(self.active_mission_id) {
+                    5
+                } else {
+                    7
+                }
+            }
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
             MenuScreen::Scoreboard => 1,
         }
@@ -527,7 +533,53 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Back;
                     return MenuAction::ResumeGame;
                 }
-                if confirm {
+                let is_mp = MpMatchConfig::is_mp_mission(self.active_mission_id);
+                if is_mp {
+                    if confirm {
+                        match self.cursor {
+                            0 => {
+                                self.screen = MenuScreen::None;
+                                self.last_sfx = MenuSfx::Forward;
+                                return MenuAction::ResumeGame;
+                            }
+                            1 => {
+                                self.screen = MenuScreen::Scoreboard;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Forward;
+                            }
+                            2 => {
+                                self.return_screen = MenuScreen::PauseMenu;
+                                self.screen = MenuScreen::ControlsMenu;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Forward;
+                            }
+                            3 => {
+                                controls.debug_overlay = !controls.debug_overlay;
+                                self.set_status(if controls.debug_overlay {
+                                    "DEBUG METRICS + LOG: YES"
+                                } else {
+                                    "DEBUG METRICS + LOG: NO"
+                                });
+                                self.last_sfx = MenuSfx::Cursor;
+                                return MenuAction::SaveControls;
+                            }
+                            _ => {
+                                self.screen = MenuScreen::MainMenu;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Back;
+                            }
+                        }
+                    } else if self.cursor == 3 && (left || right) {
+                        controls.debug_overlay = !controls.debug_overlay;
+                        self.set_status(if controls.debug_overlay {
+                            "DEBUG METRICS + LOG: YES"
+                        } else {
+                            "DEBUG METRICS + LOG: NO"
+                        });
+                        self.last_sfx = MenuSfx::Cursor;
+                        return MenuAction::SaveControls;
+                    }
+                } else if confirm {
                     match self.cursor {
                         0 => {
                             self.screen = MenuScreen::None;
@@ -535,17 +587,11 @@ impl MenuState {
                             return MenuAction::ResumeGame;
                         }
                         1 => {
-                            if MpMatchConfig::is_mp_mission(self.active_mission_id) {
-                                self.screen = MenuScreen::Scoreboard;
-                                self.cursor = 0;
-                                self.last_sfx = MenuSfx::Forward;
-                            } else {
-                                self.has_checkpoint = true;
-                                self.set_status("CHECKPOINT SAVED");
-                                self.screen = MenuScreen::None;
-                                self.last_sfx = MenuSfx::Forward;
-                                return MenuAction::SaveCheckpoint;
-                            }
+                            self.has_checkpoint = true;
+                            self.set_status("CHECKPOINT SAVED");
+                            self.screen = MenuScreen::None;
+                            self.last_sfx = MenuSfx::Forward;
+                            return MenuAction::SaveCheckpoint;
                         }
                         2 => {
                             if self.has_checkpoint {
@@ -776,5 +822,43 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::CROSS, false);
         tap(&mut m, &mut cfg, btn::CIRCLE, false);
         assert_eq!(cfg.table.bindings[Action::Jump as usize].primary, btn::CIRCLE);
+    }
+
+    #[test]
+    fn mp_pause_menu_hides_campaign_checkpoints_and_mission_select() {
+        let mut cfg = ControlsConfig::default_config();
+        let mut m = MenuState::new(MenuScreen::None, 0xFFFF, true);
+        m.active_mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+
+        assert_eq!(tap(&mut m, &mut cfg, btn::START, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::PauseMenu);
+        assert_eq!(m.row_count(), 5, "MP PauseMenu must have only 5 rows (no checkpoints / no change mission)");
+
+        // Row 1 -> Scoreboard
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::Scoreboard);
+        tap(&mut m, &mut cfg, btn::CIRCLE, false);
+        assert_eq!(m.screen, MenuScreen::PauseMenu);
+
+        // Row 2 -> Controls & Settings (NEVER Revert Checkpoint)
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::ControlsMenu);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CIRCLE, false), MenuAction::SaveControls);
+        assert_eq!(m.screen, MenuScreen::PauseMenu);
+
+        // Row 3 -> Debug Metrics toggle (NEVER MissionSelect)
+        for _ in 0..3 { tap(&mut m, &mut cfg, btn::DOWN, false); }
+        let before = cfg.debug_overlay;
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::SaveControls);
+        assert_eq!(cfg.debug_overlay, !before);
+        assert_eq!(m.screen, MenuScreen::PauseMenu);
+
+        // Row 4 -> Quit to Main Menu
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::MainMenu);
     }
 }
