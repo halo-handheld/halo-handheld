@@ -1,4 +1,4 @@
-//! Phase 9 Step 9.3: Deterministic `game_save` / Checkpoint serialization (`checkpoint.bin`).
+//! Phase 9 Step 9.3: Deterministic `game_save` / Checkpoint serialization (`checkpoint-v2.bin`).
 //!
 //! Pure `#![no_std]`, zero `alloc`. Writes a CRC32-verified snapshot of `World` plus mission/BSP ID
 //! into a caller-supplied buffer (zero heap allocation, zero arena drift!).
@@ -7,7 +7,7 @@ use crate::controls::crc32_ieee;
 use crate::World;
 
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"HCHK";
-pub const CHECKPOINT_VERSION: u16 = 1;
+pub const CHECKPOINT_VERSION: u16 = 2;
 pub const CHECKPOINT_HEADER_BYTES: usize = 20;
 pub const CHECKPOINT_MAX_BYTES: usize = CHECKPOINT_HEADER_BYTES + core::mem::size_of::<World>() + 4;
 

@@ -141,18 +141,7 @@ pub const OBJ_TAG_BIPED: i32 = 0x1000_0000;
 pub const OBJ_TAG_NAMED: i32 = 0x2000_0000;
 pub const OBJ_TAG_AI_LIST: i32 = 0x4000_0000;
 
-/// Decode Halo CE `HS_TYPE_AI` packed 32-bit value -> `(encounter_idx, squad_idx_or_neg1)`.
-#[inline]
-pub fn decode_hs_ai(raw: i32) -> (i16, i16) {
-    let u = raw as u32;
-    let enc = (u & 0xFFFF) as i16;
-    let sq = if (u & 0x8000_0000) != 0 {
-        ((u >> 16) & 0x7FFF) as i16
-    } else {
-        -1
-    };
-    (enc, sq)
-}
+pub use crate::groups::decode_hs_ai;
 
 #[inline]
 fn pack_ai_list(enc: i16, sq: i16) -> i32 {
@@ -168,19 +157,7 @@ fn unpack_ai_list(v: i32) -> (i16, i16) {
     (enc, sq)
 }
 
-#[inline]
-fn biped_matches_ai(b: &crate::Biped, enc: i16, sq: i16) -> bool {
-    if !b.active || b.is_player {
-        return false;
-    }
-    if enc >= 0 && b.encounter_idx != enc {
-        return false;
-    }
-    if sq >= 0 && b.squad_idx != sq {
-        return false;
-    }
-    true
-}
+
 
 /// Dynamic per-object transform override set by HaloScript (`object_teleport`, `recording_play`, `objects_attach`).
 pub const HS_ANIM_IDLE: u8 = 0;
@@ -206,6 +183,7 @@ pub struct HsObjOverride {
     pub rec_tick: u16,
     pub rec_total: u16,
     pub rec_delete_on_end: bool,
+    pub rec_hover_on_end: bool,
     /// 1:1 Halo CE `vehicle->vehicle.speed` (`vehicles.c:2576` `physics_variable_speed_update_seek`).
     pub rec_speed: f32,
     pub attached_to: u16,
@@ -247,6 +225,7 @@ impl HsObjOverride {
         rec_tick: 0,
         rec_total: 0,
         rec_delete_on_end: false,
+        rec_hover_on_end: false,
         rec_speed: 0.0,
         attached_to: u16::MAX,
         attach_marker_hash: 0,
@@ -269,6 +248,7 @@ impl HsObjOverride {
 #[derive(Clone, Copy, Debug)]
 pub enum HsAiCmdKind {
     None,
+    Place,
     Erase,
     Kill,
     Migrate { dst_enc: i16, dst_sq: i16 },
@@ -290,7 +270,7 @@ pub enum HsAiCmdKind {
 pub struct HsAiCmd {
     /// Target encounter (`-1` if targeting a single biped).
     pub enc_idx: i16,
-    /// Target squad (`-1` = whole encounter).
+    /// Squad or platoon selector (`-1` = whole encounter).
     pub squad_idx: i16,
     /// Target specific biped index (`-1` if encounter/squad).
     pub biped_idx: i16,
@@ -304,10 +284,8 @@ impl HsAiCmd {
 /// Action events emitted by one 30 Hz tick of `HsVm` for `World` to apply cleanly.
 #[derive(Clone, Copy, Debug)]
 pub struct HsStepActions {
-    /// `(encounter_idx, squad_idx)` where `squad_idx == -1` spawns the whole encounter.
-    pub ai_places: [(i16, i16); 8],
-    pub ai_place_count: usize,
-    pub ai_cmds: [HsAiCmd; 12],
+    /// Preserve execution order for placement, migration, boarding and erasure.
+    pub ai_cmds: [HsAiCmd; 20],
     pub ai_cmd_count: usize,
     pub device_pos_cmds: [(i16, f32, bool); 8], // (name_idx, target_pos, immediate)
     pub device_pos_count: usize,
@@ -343,9 +321,7 @@ pub struct HsStepActions {
 impl Default for HsStepActions {
     fn default() -> Self {
         Self {
-            ai_places: [(-1, -1); 8],
-            ai_place_count: 0,
-            ai_cmds: [HsAiCmd::EMPTY; 12],
+            ai_cmds: [HsAiCmd::EMPTY; 20],
             ai_cmd_count: 0,
             device_pos_cmds: [(-1, 0.0, false); 8],
             device_pos_count: 0,
@@ -394,11 +370,12 @@ pub struct HsWorldView<'a> {
     pub current_bsp: u16,
     pub difficulty: u8,
     pub game_ticks: u32,
-    pub total_living_enemies: i32,
     pub spawn_pos: [f32; 3],
     pub spawn_facing: f32,
     pub machines: &'a [crate::props::SimMachine],
     pub bipeds: &'a [crate::Biped],
+    pub groups: crate::groups::AiGroups<'a>,
+    pub original_counts: &'a [u16],
     pub object_names: &'a [pack_format::prop_pack::PackObjectName],
     pub prop_placements: &'a [pack_format::prop_pack::PackPropPlacement],
     pub script_audio: &'a [pack_format::ScriptAudioEntry],
@@ -897,7 +874,7 @@ impl HsVm {
         false
     }
 
-    pub fn start_obj_recording(&mut self, name_idx: u16, rec_idx: u16, total_ticks: u16, delete_on_end: bool) {
+    pub fn start_obj_recording(&mut self, name_idx: u16, rec_idx: u16, total_ticks: u16, delete_on_end: bool, hover_on_end: bool) {
         self.mark_object_created(name_idx);
         if let Some(i) = self.find_or_alloc_override(name_idx) {
             let o = &mut self.obj_overrides[i];
@@ -907,6 +884,7 @@ impl HsVm {
             o.rec_tick = 0;
             o.rec_total = total_ticks.max(1);
             o.rec_delete_on_end = delete_on_end;
+            o.rec_hover_on_end = hover_on_end;
             o.rec_delta = [0.0; 3];
             o.rec_speed = 0.0;
             o.cut_anim_idx = u16::MAX;
@@ -1389,7 +1367,9 @@ impl HsVm {
                     o.rec_anim_idx = u16::MAX;
                     o.is_moving = false;
                     // Keep coast velocity on diving aircraft (`vel[2] < -0.05`) so crashing pods never stop dead in mid-air!
-                    if o.vel[2] >= -0.05 {
+                    // recorded_animations.c sets hover on completion, even during a dive.
+                    if o.rec_hover_on_end || o.vel[2] >= -0.05 {
+                        o.rec_speed = 0.0;
                         o.vel = [0.0; 3];
                     }
                     if o.rec_delete_on_end && fin_del_cnt < finished_deletes.len() {
@@ -1960,7 +1940,7 @@ impl HsVm {
                     let (enc, sq) = unpack_ai_list(lst);
                     let mut c = 0i32;
                     for b in view.bipeds {
-                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) { c += 1; }
+                        if b.health > 0.0 && view.groups.matches(b, enc, sq) { c += 1; }
                     }
                     HsVal::int(c)
                 } else if (lst & OBJ_TAG_MASK) == OBJ_TAG_BIPED {
@@ -1978,7 +1958,7 @@ impl HsVm {
                     let (enc, sq) = unpack_ai_list(lst);
                     let mut seen = 0i32;
                     for (bi, b) in view.bipeds.iter().enumerate() {
-                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                        if b.health > 0.0 && view.groups.matches(b, enc, sq) {
                             if seen == idx {
                                 return HsVal::obj(OBJ_TAG_BIPED | (bi as i32));
                             }
@@ -2007,7 +1987,7 @@ impl HsVm {
                         let mut found = false;
                         let mut all_ok = true;
                         for b in view.bipeds {
-                            if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                            if b.health > 0.0 && view.groups.matches(b, enc, sq) {
                                 found = true;
                                 if hs_volume_contains(vol, b.pos) {
                                     if !need_all { return HsVal::bool(true); }
@@ -2119,7 +2099,7 @@ impl HsVm {
                         } else if (tobj & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
                             let (enc, sq) = unpack_ai_list(tobj);
                             for b in view.bipeds {
-                                if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                                if b.health > 0.0 && view.groups.matches(b, enc, sq) {
                                     target_pos = Some([b.pos[0], b.pos[1], b.pos[2] + 0.55]);
                                     break;
                                 }
@@ -2587,9 +2567,11 @@ impl HsVm {
             hs_op::AI_PLACE => {
                 let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let (enc_idx, sq_idx) = decode_hs_ai(raw);
-                if enc_idx >= 0 && acts.ai_place_count < acts.ai_places.len() {
-                    acts.ai_places[acts.ai_place_count] = (enc_idx, sq_idx);
-                    acts.ai_place_count += 1;
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1, kind: HsAiCmdKind::Place,
+                    };
+                    acts.ai_cmd_count += 1;
                 }
                 HsVal::VOID
             }
@@ -2608,25 +2590,21 @@ impl HsVm {
                 if enc_idx >= 0 {
                     let mut cnt = 0i32;
                     for b in view.bipeds {
-                        if b.health > 0.0 && biped_matches_ai(b, enc_idx, sq_idx) {
+                        if b.health > 0.0 && view.groups.matches(b, enc_idx, sq_idx) {
                             cnt += 1;
                         }
                     }
                     HsVal::int(cnt)
                 } else {
-                    HsVal::int(view.total_living_enemies)
+                    HsVal::int(0)
                 }
             }
             hs_op::AI_LIVING_FRACTION | hs_op::AI_STRENGTH => {
                 let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let (enc_idx, sq_idx) = decode_hs_ai(raw);
-                let mut cnt = 0i32;
-                for b in view.bipeds {
-                    if b.health > 0.0 && (enc_idx < 0 || biped_matches_ai(b, enc_idx, sq_idx)) {
-                        cnt += 1;
-                    }
-                }
-                HsVal::real(if cnt > 0 { (cnt as f32 / 4.0).min(1.0) } else { 0.0 })
+                HsVal::real(view.groups.fraction(
+                    enc_idx, sq_idx, view.original_counts, view.bipeds, n.opcode == hs_op::AI_STRENGTH,
+                ))
             }
             hs_op::AI_ERASE | hs_op::AI_KILL | hs_op::AI_FREE => {
                 let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
@@ -2819,7 +2797,7 @@ impl HsVm {
                 } else if (target & OBJ_TAG_MASK) == OBJ_TAG_AI_LIST {
                     let (enc, sq) = unpack_ai_list(target);
                     for b in view.bipeds {
-                        if b.health > 0.0 && biped_matches_ai(b, enc, sq) {
+                        if b.health > 0.0 && view.groups.matches(b, enc, sq) {
                             found = true;
                             if b.cmd_status > best {
                                 best = b.cmd_status;
@@ -3033,7 +3011,8 @@ impl HsVm {
                     if nidx < 512 {
                         let del = n.opcode == hs_op::RECORDING_PLAY_AND_DELETE;
                         if rec_idx >= 0 && (rec_idx as usize) < rec_anims.len() {
-                            self.start_obj_recording(nidx, rec_idx as u16, total_ticks, del);
+                            self.start_obj_recording(nidx, rec_idx as u16, total_ticks, del,
+                                n.opcode == hs_op::RECORDING_PLAY_AND_HOVER);
                         } else {
                             self.set_obj_anim(nidx, HS_ANIM_RECORDING);
                         }

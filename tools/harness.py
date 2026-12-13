@@ -483,7 +483,36 @@ def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
     }
 
 
-def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: bool = False, video_audit: dict = None, expected_ticks: int = None) -> dict:
+def audit_bridge_unload(rows):
+    """Normal a30_bridge_unload crosses lz_bridge and waits for lz_search platoon 0."""
+    required = {"frame", "active_bipeds", "ai_riders", "ai_paused", "ai_grounded",
+                "ai_avg_speed", "ai_combat_cnt", "active_proj"}
+    if not rows or not required.issubset(rows[0]):
+        return {"rider_telemetry": False}, {}
+    riders = [int(r["ai_riders"]) for r in rows]
+    drops = [i for i in range(1, len(rows)) if riders[i] < riders[i - 1]]
+    aboard = [r for r, n in zip(rows, riders) if n == 7]
+    after = rows[drops[-1]:] if drops and riders[drops[-1]] == 0 else []
+    ticks = [int(rows[i]["frame"]) for i in drops]
+    speed = sum(float(r["ai_avg_speed"]) for r in after) / max(1, len(after))
+    checks = {
+        "platoon_only": max(riders) == 7 and bool(aboard)
+            and all(int(r["active_bipeds"]) == 8 and int(r["ai_paused"]) == 7 for r in aboard),
+        "seven_releases": [riders[i] for i in drops] == list(range(6, -1, -1)),
+        "six_tick_spacing": len(ticks) == 7 and all(b - a == 6 for a, b in zip(ticks, ticks[1:])),
+        "ground_contact": any(int(r["ai_grounded"]) > 0 for r in after),
+        "movement_after_release": len(after) >= 30 and speed >= 0.25,
+        "engagement_after_release": any(int(r["ai_combat_cnt"]) > 0 and int(r["active_proj"]) > 0 for r in after),
+    }
+    return checks, {
+        "release_frames": ticks,
+        "post_release_ticks": len(after),
+        "post_release_avg_speed": round(speed, 3),
+        "max_grounded": max((int(r["ai_grounded"]) for r in after), default=0),
+    }
+
+
+def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: bool = False, video_audit: dict = None, expected_ticks: int = None, replay_name: str = "") -> dict:
     rows = []
     with open(csv_path, "r", newline="") as f:
         for r in csv.DictReader(f):
@@ -641,6 +670,10 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             p5["cutscene_letterbox_sync_ok"] = ce_parity["temporal_lb_agree"] >= 0.70
         pillars["halo_ce_parity"] = p5
 
+    transport = {}
+    if map_name == "a30" and replay_name == "a30_bridge_unload.inp":
+        pillars["bridge_unload"], transport = audit_bridge_unload(rows)
+
     flat_checks = {f"{p}.{k}": v for p, d in pillars.items() for k, v in d.items()}
     return {
         "passed": all(flat_checks.values()),
@@ -670,6 +703,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "max_bipeds": max_bipeds,
             "avg_ai_speed": round(avg_ai_speed, 2),
             "max_ai_combat": max_ai_combat,
+            "bridge_unload": transport,
             "hud_mismatches": max(hud_mm),
             "video_audit": va,
             "halo_ce_parity": ce_parity,
@@ -846,7 +880,8 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     if os.path.isfile(csv_src):
         dst_csv = os.path.join(out_dir, "debug_metrics.csv")
         shutil.copy2(csv_src, dst_csv)
-        report = audit_csv(dst_csv, scenario, map_name, is_custom_replay=is_custom, video_audit=video_audit, expected_ticks=num_ticks)
+        report = audit_csv(dst_csv, scenario, map_name, is_custom_replay=is_custom, video_audit=video_audit, expected_ticks=num_ticks,
+                           replay_name=os.path.basename(replay_path))
     report["map"] = map_name
     report["scenario"] = scenario
     report["replay_file"] = replay_path

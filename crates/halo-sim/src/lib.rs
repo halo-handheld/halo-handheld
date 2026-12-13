@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod collision;
 pub mod controls;
 pub mod fp_weapon;
+pub mod groups;
 pub mod hs_vm;
 pub mod props;
 pub mod script;
@@ -1037,8 +1038,147 @@ impl World {
         &self.bipeds[self.player_index]
     }
 
+    fn apply_ai_commands(
+        &mut self,
+        commands: &[hs_vm::HsAiCmd],
+        groups: groups::AiGroups<'_>,
+        spawns: &[pack_format::PackSpawnPoint],
+        fps: &[pack_format::PackFiringPos],
+    ) {
+        for &cmd in commands {
+            if matches!(cmd.kind, hs_vm::HsAiCmdKind::Place) {
+                if let Some(e) = groups.encounters.get(cmd.enc_idx as usize) {
+                    self.spawn_encounter_squad(cmd.enc_idx, cmd.squad_idx, e, groups.squads, spawns, fps);
+                }
+                continue;
+            }
+            for bi in 0..MAX_BIPEDS {
+                if bi == self.player_index || !self.bipeds[bi].active {
+                    continue;
+                }
+                let matches = if cmd.biped_idx >= 0 {
+                    bi == cmd.biped_idx as usize
+                } else {
+                    groups.matches(&self.bipeds[bi], cmd.enc_idx, cmd.squad_idx)
+                };
+                if !matches { continue; }
+                match cmd.kind {
+                    hs_vm::HsAiCmdKind::None | hs_vm::HsAiCmdKind::Place => {}
+                    hs_vm::HsAiCmdKind::Erase => {
+                        self.leave_squad(bi, groups);
+                        self.bipeds[bi].active = false;
+                        self.bipeds[bi].health = 0.0;
+                        self.ai[bi].enabled = false;
+                    }
+                    hs_vm::HsAiCmdKind::Kill => {
+                        self.bipeds[bi].invulnerable = false;
+                        self.bipeds[bi].playfight = false;
+                        self.bipeds[bi].shield = 0.0;
+                        self.bipeds[bi].health = 0.0;
+                        self.bipeds[bi].death_ticks = 1;
+                    }
+                    hs_vm::HsAiCmdKind::Migrate { dst_enc, dst_sq } => {
+                        self.migrate_actor(bi, groups, dst_enc, dst_sq);
+                    }
+                    hs_vm::HsAiCmdKind::Braindead(v) => { self.bipeds[bi].braindead = v; }
+                    hs_vm::HsAiCmdKind::Berserk(v) => { self.bipeds[bi].berserk = v; }
+                    hs_vm::HsAiCmdKind::Retreat(v) => { self.bipeds[bi].retreating = v; }
+                    hs_vm::HsAiCmdKind::Playfight(v) => { self.bipeds[bi].playfight = v; }
+                    hs_vm::HsAiCmdKind::FollowPlayer(v) => { self.bipeds[bi].follow_player = v; }
+                    hs_vm::HsAiCmdKind::Alert => { self.ai[bi].alert_ticks = 180; }
+                    hs_vm::HsAiCmdKind::SetInvulnerable(v) => { self.bipeds[bi].invulnerable = v; }
+                    hs_vm::HsAiCmdKind::SetVitality { hp_frac, sh_frac } => {
+                        let b = &mut self.bipeds[bi];
+                        b.health = (b.max_health * hp_frac).clamp(0.0, b.max_health);
+                        b.shield = (b.max_shield * sh_frac).clamp(0.0, b.max_shield * 2.0);
+                    }
+                    hs_vm::HsAiCmdKind::AssignCommandList(cl_idx) => {
+                        let b = &mut self.bipeds[bi];
+                        b.cmd_list_idx = cl_idx;
+                        b.cmd_step = 0;
+                        b.cmd_wait_ticks = 0;
+                        b.cmd_status = 3; // running
+                        b.cmd_radius = 0.65;
+                    }
+                    hs_vm::HsAiCmdKind::AdvanceCommandList => {
+                        let b = &mut self.bipeds[bi];
+                        if b.cmd_status == 2 {
+                            b.cmd_step = b.cmd_step.saturating_add(1);
+                            b.cmd_status = 3;
+                        }
+                    }
+                    hs_vm::HsAiCmdKind::LoadIntoDropship { obj_name_idx } => {
+                        let cur_riders = self
+                            .bipeds
+                            .iter()
+                            .filter(|x| x.active && x.riding_obj_name_idx == obj_name_idx as i16)
+                            .count();
+                        if cur_riders < 8 {
+                            let b = &mut self.bipeds[bi];
+                            b.riding_obj_name_idx = obj_name_idx as i16;
+                            b.on_ground = false;
+                            b.braindead = true;
+                            b.vel = [0.0; 3];
+                        }
+                    }
+                    hs_vm::HsAiCmdKind::UnloadFromDropship { .. } => {}
+                }
+            }
+            // Handle `vehicle_unload <cship> <seat>`: drop one riding AI biped per seat unload call!
+            if let hs_vm::HsAiCmdKind::UnloadFromDropship { obj_name_idx, pos } = cmd.kind {
+                for bi in 0..MAX_BIPEDS {
+                    if bi == self.player_index || !self.bipeds[bi].active {
+                        continue;
+                    }
+                    if self.bipeds[bi].riding_obj_name_idx == obj_name_idx as i16 {
+                        let b = &mut self.bipeds[bi];
+                        b.riding_obj_name_idx = -1;
+                        b.on_ground = false;
+                        b.wake();
+                        b.braindead = false;
+                        // Fan troops cleanly under the dropship's side bays
+                        let side = if (bi & 1) == 0 { 1.4f32 } else { -1.4f32 };
+                        let fwd = ((bi % 4) as f32 - 1.5) * 0.7;
+                        b.pos = [pos[0] + fwd, pos[1] + side, pos[2] - 0.6];
+                        b.vel = [0.0, 0.0, -0.05];
+                        self.ai[bi].enabled = true;
+                        self.ai[bi].alert_ticks = 300;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn leave_squad(&mut self, bi: usize, groups: groups::AiGroups<'_>) {
+        let b = &self.bipeds[bi];
+        if b.health > 0.0 {
+            if let Some(n) = groups.global_index(b.encounter_idx, b.squad_idx)
+                .and_then(|i| self.script_vm.original_counts.get_mut(i))
+            {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+
+    fn migrate_actor(&mut self, bi: usize, groups: groups::AiGroups<'_>, enc: i16, selector: i16) {
+        let b = &self.bipeds[bi];
+        if b.health <= 0.0 { return; }
+        let Some(sq) = groups.destination(b, enc, selector) else { return };
+        let Some(i) = groups.global_index(enc, sq) else { return };
+        if i >= self.script_vm.original_counts.len() { return; }
+        self.leave_squad(bi, groups);
+        let count = &mut self.script_vm.original_counts[i];
+        *count = count.saturating_add(1);
+        self.bipeds[bi].encounter_idx = enc;
+        self.bipeds[bi].squad_idx = sq;
+        let e = &groups.encounters[enc as usize];
+        self.ai[bi].fp_slice_start = e.firing_pos_offset;
+        self.ai[bi].fp_slice_count = e.firing_pos_count;
+    }
+
     /// Clear distant non-player AI from a previous BSP on `switch_bsp` so new encounters spawn cleanly.
-    pub fn despawn_distant_ai(&mut self, max_dist_wu: f32) {
+    pub fn despawn_distant_ai(&mut self, max_dist_wu: f32, groups: groups::AiGroups<'_>) {
         let p = self.bipeds[self.player_index].pos;
         let max_d2 = max_dist_wu * max_dist_wu;
         for i in 0..MAX_BIPEDS {
@@ -1050,6 +1190,7 @@ impl World {
             let dy = b.pos[1] - p[1];
             let dz = b.pos[2] - p[2];
             if dx * dx + dy * dy + dz * dz > max_d2 || b.health <= 0.0 {
+                self.leave_squad(i, groups);
                 self.bipeds[i].active = false;
                 self.ai[i].enabled = false;
             }
@@ -1072,11 +1213,16 @@ impl World {
         }
 
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for count in &self.script_vm.original_counts {
+            mix(&mut h, &count.to_le_bytes());
+        }
         for (i, b) in self.bipeds.iter().enumerate() {
             if !b.active {
                 continue;
             }
             mix(&mut h, &(i as u32).to_le_bytes());
+            mix(&mut h, &b.encounter_idx.to_le_bytes());
+            mix(&mut h, &b.squad_idx.to_le_bytes());
             for k in 0..3 { mix_f32(&mut h, b.pos[k]); }
             for k in 0..3 { mix_f32(&mut h, b.vel[k]); }
             mix_f32(&mut h, b.yaw);
@@ -1994,6 +2140,9 @@ impl World {
             }
 
             let prev_pos = b.pos;
+            // The transport supplies the passenger transform. Independent ground
+            // collision and gravity would pull them off the seat each tick.
+            if b.riding_obj_name_idx >= 0 { continue; }
             // Step 3.5-3.7: Patrol waypoint walking & animation phase update for non-player bipeds
             if !b.is_player && b.health > 0.0 {
                 if b.has_patrol {
@@ -2790,13 +2939,19 @@ impl World {
         // 1. Floor-snap walking cutscene bipeds onto BSP collision
         if !col_world.tris.is_empty() {
             for o in &mut self.hs_vm.obj_overrides {
-                if o.name_idx == u16::MAX || o.attached_to != u16::MAX || !o.is_moving {
+                if o.name_idx == u16::MAX || o.attached_to != u16::MAX {
                     continue;
                 }
                 let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
+                // A transport can descend under inertia with no horizontal stick input.
+                // The motion flag only tracks the pilot's stick, not actual velocity.
+                if !o.is_moving && !(ot == 1 && o.rec_hover_on_end && o.vel[2] < 0.0) {
+                    continue;
+                }
                 if ot == 1 {
-                    // Dropship / aircraft terrain hover cushion (`ChupathingyCE` hover height ~2.2 wu above BSP ground):
-                    // prevents Covenant Spirit dropships from sinking underground and dropping troops below the terrain!
+                    // Keep the existing clearance above level collision. A loaded
+                    // transport approaching a hover can pass beyond the cooked BSP
+                    // edge. Hold altitude across that gap until terrain resumes.
                     let cur_pos = if o.has_pos {
                         o.pos
                     } else if let Some(pl) = placements.iter().find(|p| p.name_index == o.name_idx as i16) {
@@ -2805,6 +2960,8 @@ impl World {
                         continue;
                     };
                     let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 2.0];
+                    let occupied_descent = o.rec_hover_on_end && o.vel[2] < 0.0
+                        && self.bipeds.iter().any(|b| b.active && b.riding_obj_name_idx == o.name_idx as i16);
                     if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 20.0, *col_world) {
                         let min_z = (origin[2] - hit.t) + 1.8;
                         if cur_pos[2] < min_z {
@@ -2819,6 +2976,13 @@ impl World {
                                 o.vel[2] = 0.0;
                             }
                         }
+                    } else if occupied_descent {
+                        if o.has_pos {
+                            o.pos[2] -= o.vel[2];
+                        } else {
+                            o.rec_delta[2] -= o.vel[2];
+                        }
+                        o.vel[2] = 0.0;
                     }
                     continue;
                 }
@@ -3854,12 +4018,6 @@ impl World {
     pub fn load_script_pack(&mut self, bytes: &[u8]) -> bool {
         let in_veh = self.biped_vehicle(self.player_index).is_some();
         let p = &self.bipeds[self.player_index];
-        let mut living_enemies = 0i32;
-        for (i, b) in self.bipeds.iter().enumerate() {
-            if i != self.player_index && b.active && b.health > 0.0 && b.team != p.team {
-                living_enemies += 1;
-            }
-        }
         let view = hs_vm::HsWorldView {
             player_pos: p.pos,
             player_yaw: p.yaw,
@@ -3873,11 +4031,12 @@ impl World {
             current_bsp: self.script_vm.current_bsp,
             difficulty: self.difficulty as u8,
             game_ticks: self.tick_count,
-            total_living_enemies: living_enemies,
             spawn_pos: self.spawn_pos,
             spawn_facing: self.spawn_facing,
             machines: &self.machines,
             bipeds: &self.bipeds,
+            groups: groups::AiGroups::default(),
+            original_counts: &self.script_vm.original_counts,
             object_names: &[],
             prop_placements: &[],
             script_audio: &[],
@@ -3942,12 +4101,6 @@ impl World {
         }
         let in_veh = self.biped_vehicle(self.player_index).is_some();
         let p = &self.bipeds[self.player_index];
-        let mut living_enemies = 0i32;
-        for (i, b) in self.bipeds.iter().enumerate() {
-            if i != self.player_index && b.active && b.health > 0.0 && b.team != p.team {
-                living_enemies += 1;
-            }
-        }
         let view = hs_vm::HsWorldView {
             player_pos: p.pos,
             player_yaw: p.yaw,
@@ -3961,11 +4114,12 @@ impl World {
             current_bsp: self.script_vm.current_bsp,
             difficulty: self.difficulty as u8,
             game_ticks: self.tick_count,
-            total_living_enemies: living_enemies,
             spawn_pos: self.spawn_pos,
             spawn_facing: self.spawn_facing,
             machines: &self.machines,
             bipeds: &self.bipeds,
+            groups: groups::AiGroups { encounters, squads },
+            original_counts: &self.script_vm.original_counts,
             object_names,
             prop_placements,
             script_audio,
@@ -4019,136 +4173,12 @@ impl World {
             }
         }
 
-        // Apply per-squad AI encounter placements from real cooked `shared.hpak` encounters
-        for i in 0..acts.ai_place_count {
-            let (eidx, sq_idx) = acts.ai_places[i];
-            if eidx >= 0 && (eidx as usize) < encounters.len() {
-                let enc = &encounters[eidx as usize];
-                if sq_idx >= 0 {
-                    let global_sq = (enc.squad_offset as usize).saturating_add(sq_idx as usize);
-                    let already = if global_sq < 256 {
-                        (self.script_vm.spawned_squads_mask[global_sq >> 6] & (1u64 << (global_sq & 63))) != 0
-                    } else { false };
-                    if !already {
-                        let spawned = self.spawn_encounter_squad(eidx, sq_idx, enc, squads, spawns, fps);
-                        if spawned > 0 && global_sq < 256 {
-                            self.script_vm.spawned_squads_mask[global_sq >> 6] |= 1u64 << (global_sq & 63);
-                        }
-                    }
-                } else {
-                    let mask_bit = if (eidx as usize) < 64 { 1u64 << (eidx as usize) } else { 0 };
-                    if mask_bit == 0 || (self.script_vm.spawned_encounters_mask & mask_bit) == 0 {
-                        let spawned = self.spawn_encounter_squad(eidx, -1, enc, squads, spawns, fps);
-                        if spawned > 0 {
-                            self.script_vm.spawned_encounters_mask |= mask_bit;
-                            let sq_s = enc.squad_offset as usize;
-                            let sq_e = (sq_s + enc.squad_count as usize).min(256);
-                            for gsq in sq_s..sq_e {
-                                self.script_vm.spawned_squads_mask[gsq >> 6] |= 1u64 << (gsq & 63);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Apply AI lifecycle & behavior commands (`ai_erase`, `ai_kill`, `ai_migrate`, `ai_braindead`, etc.)
-        for i in 0..acts.ai_cmd_count {
-            let cmd = acts.ai_cmds[i];
-            for bi in 0..MAX_BIPEDS {
-                if bi == self.player_index || !self.bipeds[bi].active {
-                    continue;
-                }
-                let matches = if cmd.biped_idx >= 0 {
-                    bi == cmd.biped_idx as usize
-                } else {
-                    (cmd.enc_idx < 0 || self.bipeds[bi].encounter_idx == cmd.enc_idx)
-                        && (cmd.squad_idx < 0 || self.bipeds[bi].squad_idx == cmd.squad_idx)
-                };
-                if !matches { continue; }
-                match cmd.kind {
-                    hs_vm::HsAiCmdKind::None => {}
-                    hs_vm::HsAiCmdKind::Erase => {
-                        self.bipeds[bi].active = false;
-                        self.bipeds[bi].health = 0.0;
-                        self.ai[bi].enabled = false;
-                    }
-                    hs_vm::HsAiCmdKind::Kill => {
-                        self.bipeds[bi].invulnerable = false;
-                        self.bipeds[bi].playfight = false;
-                        self.bipeds[bi].shield = 0.0;
-                        self.bipeds[bi].health = 0.0;
-                        self.bipeds[bi].death_ticks = 1;
-                    }
-                    hs_vm::HsAiCmdKind::Migrate { dst_enc, dst_sq } => {
-                        self.bipeds[bi].encounter_idx = dst_enc;
-                        if dst_sq >= 0 { self.bipeds[bi].squad_idx = dst_sq; }
-                    }
-                    hs_vm::HsAiCmdKind::Braindead(v) => { self.bipeds[bi].braindead = v; }
-                    hs_vm::HsAiCmdKind::Berserk(v) => { self.bipeds[bi].berserk = v; }
-                    hs_vm::HsAiCmdKind::Retreat(v) => { self.bipeds[bi].retreating = v; }
-                    hs_vm::HsAiCmdKind::Playfight(v) => { self.bipeds[bi].playfight = v; }
-                    hs_vm::HsAiCmdKind::FollowPlayer(v) => { self.bipeds[bi].follow_player = v; }
-                    hs_vm::HsAiCmdKind::Alert => { self.ai[bi].alert_ticks = 180; }
-                    hs_vm::HsAiCmdKind::SetInvulnerable(v) => { self.bipeds[bi].invulnerable = v; }
-                    hs_vm::HsAiCmdKind::SetVitality { hp_frac, sh_frac } => {
-                        let b = &mut self.bipeds[bi];
-                        b.health = (b.max_health * hp_frac).clamp(0.0, b.max_health);
-                        b.shield = (b.max_shield * sh_frac).clamp(0.0, b.max_shield * 2.0);
-                    }
-                    hs_vm::HsAiCmdKind::AssignCommandList(cl_idx) => {
-                        let b = &mut self.bipeds[bi];
-                        b.cmd_list_idx = cl_idx;
-                        b.cmd_step = 0;
-                        b.cmd_wait_ticks = 0;
-                        b.cmd_status = 3; // running
-                        b.cmd_radius = 0.65;
-                    }
-                    hs_vm::HsAiCmdKind::AdvanceCommandList => {
-                        let b = &mut self.bipeds[bi];
-                        if b.cmd_status == 2 {
-                            b.cmd_step = b.cmd_step.saturating_add(1);
-                            b.cmd_status = 3;
-                        }
-                    }
-                    hs_vm::HsAiCmdKind::LoadIntoDropship { obj_name_idx } => {
-                        let cur_riders = self
-                            .bipeds
-                            .iter()
-                            .filter(|x| x.active && x.riding_obj_name_idx == obj_name_idx as i16)
-                            .count();
-                        if cur_riders < 8 {
-                            let b = &mut self.bipeds[bi];
-                            b.riding_obj_name_idx = obj_name_idx as i16;
-                            b.braindead = true;
-                            b.vel = [0.0; 3];
-                        }
-                    }
-                    hs_vm::HsAiCmdKind::UnloadFromDropship { .. } => {}
-                }
-            }
-            // Handle `vehicle_unload <cship> <seat>`: drop one riding AI biped per seat unload call!
-            if let hs_vm::HsAiCmdKind::UnloadFromDropship { obj_name_idx, pos } = cmd.kind {
-                for bi in 0..MAX_BIPEDS {
-                    if bi == self.player_index || !self.bipeds[bi].active {
-                        continue;
-                    }
-                    if self.bipeds[bi].riding_obj_name_idx == obj_name_idx as i16 {
-                        let b = &mut self.bipeds[bi];
-                        b.riding_obj_name_idx = -1;
-                        b.braindead = false;
-                        // Fan troops cleanly under the dropship's side bays
-                        let side = if (bi & 1) == 0 { 1.4f32 } else { -1.4f32 };
-                        let fwd = ((bi % 4) as f32 - 1.5) * 0.7;
-                        b.pos = [pos[0] + fwd, pos[1] + side, pos[2] - 0.6];
-                        b.vel = [0.0, 0.0, -0.05];
-                        self.ai[bi].enabled = true;
-                        self.ai[bi].alert_ticks = 300;
-                        break;
-                    }
-                }
-            }
-        }
+        self.apply_ai_commands(
+            &acts.ai_cmds[..acts.ai_cmd_count],
+            groups::AiGroups { encounters, squads },
+            spawns,
+            fps,
+        );
 
         // Apply player teleport & facing
         let pi = self.player_index;
@@ -4746,7 +4776,8 @@ mod phase10d_props_tests {
             if w.hs_vm.cinematic_active {
                 // Tutorial help text & gameplay AI placement must NEVER fire while x10 cutscene is running!
                 assert!(!w.hs_vm.show_help_text, "Cryo tutorial help leaked during x10 at tick {}", t);
-                assert_eq!(acts.ai_place_count, 0, "Gameplay AI spawned during x10 at tick {}", t);
+                assert!(!acts.ai_cmds[..acts.ai_cmd_count].iter().any(|cmd|
+                    matches!(cmd.kind, hs_vm::HsAiCmdKind::Place)), "Gameplay AI spawned during x10 at tick {}", t);
             } else if w.hs_vm.help_str().contains("look") {
                 saw_look_help = true;
             }
@@ -5128,7 +5159,9 @@ mod tier2_opence_parity_tests {
     #[test]
     fn parity_8_bugs_a10_and_a30_verification() {
         extern crate std;
-        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+        let base = std::env::var("HALO_TEST_PACKS").unwrap_or_else(|_| {
+            std::format!("{}/.config/ppsspp/PSP/GAME/HALO/packs", std::env::var("HOME").unwrap())
+        });
 
         // ---- PART A: a10 (Bugs 1, 2, 3, 7, 8) ----
         let a10_sc = std::fs::read(std::format!("{}/a10/scripts.hpak", base)).expect("a10 scripts.hpak");
@@ -5255,6 +5288,11 @@ mod tier2_opence_parity_tests {
         let mut cship_z_max = -999.0f32;
         let mut cship_z_min = 999.0f32;
         let mut max_a30_enemies = 0usize;
+        let mut peak_riders = 0;
+        let mut unloads = 0;
+        let bsp = std::fs::read(std::format!("{base}/a30/bsp0.hpak")).unwrap();
+        let (ch, cells, ground) = pack_format::pack_collision(&bsp, pack_format::validate_bsp(&bsp).unwrap()).unwrap();
+        let collision = collision::CollisionWorld::from_pack(ch, cells, ground).with_props(&a30_pr, 1);
         let mut walked_out = false;
 
         for _t in 0..5500u32 {
@@ -5264,6 +5302,23 @@ mod tier2_opence_parity_tests {
                 let pi = w30.player_index; w30.bipeds[pi].pos = [12.0, -98.0, 58.0];
             }
             let _acts = w30.step_hs_vm_with_assets(&a30_sc, encs30, squads30, spawns30, fps30, names30, pls30, sa30, 16, false);
+            w30.snap_hs_bipeds_and_riders(&collision, &a30_sc, pls30);
+            let riders = w30.bipeds.iter().filter(|b|
+                b.active && b.riding_obj_name_idx == id_lz_cship as i16
+            ).count();
+            peak_riders = peak_riders.max(riders);
+            for cmd in &_acts.ai_cmds[.._acts.ai_cmd_count] {
+                if let hs_vm::HsAiCmdKind::UnloadFromDropship { obj_name_idx, pos } = cmd.kind {
+                    if obj_name_idx != id_lz_cship { continue; }
+                    if unloads == 0 {
+                        let floor = collision::raycast([pos[0], pos[1], 100.0], [0.0, 0.0, -1.0], 120.0, ground)
+                            .map(|hit| 100.0 - hit.t).expect("landing over a gap in the BSP");
+                        std::println!("a30 first unload t={_t} pos={pos:?} floor={floor} peak_riders={peak_riders}");
+                        assert!(pos[2] > floor, "landing must not release passengers below the cliff");
+                    }
+                    unloads += 1;
+                }
+            }
             if w30.hs_vm.cam_fp_obj == id_chief30 as i16 && w30.hs_vm.camera_control {
                 saw_fp_chief = true;
             }
@@ -5292,6 +5347,10 @@ mod tier2_opence_parity_tests {
         assert!(saw_lz_cship, "Bug 5: a30 lz_cship never spawned!");
         assert!(saw_cship_descend, "Bug 5: a30 lz_cship never descended!");
         assert!(saw_cship_open, "Bug 5: a30 lz_cship bay doors never opened!");
+        if squads30.iter().all(|s| s.has_group_data == 1) {
+            assert_eq!(peak_riders, 7, "Normal lz_search platoon 0 has seven passengers");
+            assert!(unloads >= 4, "Actors outside the requested platoon must not count as unloaded riders");
+        }
         assert!(max_a30_enemies >= 4, "Bug 4: a30 Covenant enemies never unloaded/spawned! (got {})", max_a30_enemies);
     }
 

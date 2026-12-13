@@ -598,7 +598,10 @@ pub fn cook_shared_pack(
                         start_offset,
                         start_count: s.starts.len().min(u16::MAX as usize) as u16,
                         actor_palette_idx: s.actor_palette_idx,
-                        _pad: [0; 3],
+                        platoon_index: s.platoon_index,
+                        max_count: s.max_count,
+                        has_group_data: 1,
+                        _pad: 0,
                     });
                 }
                 let fp_offset = p_fps.len() as u16;

@@ -9,6 +9,12 @@ fn validate_checkpoint_before_map_change() {
     assert_eq!(checkpoint_meta(&bytes[..n]).unwrap().map_id, 1);
     assert!(checkpoint_meta(&bytes).is_none());
     assert!(checkpoint_meta(&bytes[..n - 1]).is_none());
+    // Reject a v1 save even with a valid checksum and the v2 byte length.
+    bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let crc = halo_sim::controls::crc32_ieee(&bytes[..n - 4]);
+    bytes[n - 4..n].copy_from_slice(&crc.to_le_bytes());
+    assert!(checkpoint_meta(&bytes[..n]).is_none());
+    save_checkpoint(&w, 1, 1, &mut bytes).unwrap();
     bytes[6] ^= 1;
     assert!(checkpoint_meta(&bytes[..n]).is_none());
     for (map, bsp) in [(BLOOD_GULCH_MISSION_ID, 0), (255, 0), (1, 16)] {

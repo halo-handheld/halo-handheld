@@ -232,6 +232,87 @@ pub fn parse_header(bytes: &[u8]) -> Option<&PackHeader> {
     Some(hdr)
 }
 
+/// Check the ranges consumed by the GE and collision loop once, before publishing
+/// a slot. Several draw paths pass pointers directly to the PSP GPU.
+pub fn validate_bsp(bytes: &[u8]) -> Result<&PackHeader, &'static str> {
+    let h = parse_header(bytes).ok_or("INVALID BSP HEADER")?;
+    let textures = pack_textures(bytes, h).ok_or("INVALID BSP TEXTURES")?;
+    if textures.len() != h.texture_count as usize {
+        return Err("INVALID BSP TEXTURES");
+    }
+    for t in textures {
+        let compressed = t.mip_count == TEX_FMT_DXT1;
+        let size = (t.width as u32 * t.height as u32) / if compressed { 2 } else { 1 };
+        let in_range = |offset: u32, length: u32| {
+            offset != 0 && offset.is_multiple_of(16)
+                && offset.checked_add(length).is_some_and(|end| end as usize <= bytes.len())
+        };
+        if !t.width.is_power_of_two() || !t.height.is_power_of_two()
+            || t.width > 512 || t.height > 512 || t.pixel_bytes < size
+            || !in_range(t.pixels_offset, t.pixel_bytes)
+            || (!compressed && !in_range(t.palette_offset, 1024))
+        {
+            return Err("INVALID BSP TEXELS");
+        }
+    }
+    let check_batches = |batches: Option<&[PackBatch]>, count: u32| {
+        batches.is_some_and(|bs| bs.len() == count as usize && bs.iter().all(|b| {
+            (b.texture_index == u16::MAX || (b.texture_index as usize) < textures.len())
+                && (b.vertex_count == 0 || b.vertices_offset != 0)
+                && batch_vertices(bytes, b).is_some()
+        }))
+    };
+    for c in pack_clusters(bytes, h).ok_or("INVALID BSP CLUSTERS")? {
+        if !check_batches(cluster_batches(bytes, c), c.batch_count)
+            || (c.batch_count == 0 && c.vertex_count > 0 &&
+                (c.vertices_offset == 0 || cluster_vertices(bytes, c).is_none()))
+        {
+            return Err("INVALID BSP MESH");
+        }
+    }
+    if h.far_tiles_offset != 0 {
+        let (far, tiles) = pack_far_tiles(bytes, h).ok_or("INVALID BSP TILES")?;
+        if textures.get(far.far_sheet_tex_index as usize).is_some_and(|t| t.mip_count == TEX_FMT_DXT1) {
+            return Err("INVALID FAR TEXTURE");
+        }
+        for t in tiles {
+            if !check_batches(far_tile_near_batches(bytes, t), t.near_batch_count)
+                || far_tile_far_vertices(bytes, t).is_none_or(|v| v.len() != t.far_vertex_count as usize)
+            {
+                return Err("INVALID BSP TILE MESH");
+            }
+        }
+    }
+    {
+        let (_, cells, tris) = pack_collision(bytes, h).ok_or("INVALID BSP COLLISION")?;
+        for c in cells {
+            if c.start.checked_add(c.count).is_none_or(|n| n as usize > tris.len()) {
+                return Err("INVALID BSP CELL");
+            }
+        }
+    }
+    if h.pathfinding_offset != 0 && pack_pathfinding(bytes, h).is_none() {
+        return Err("INVALID BSP NAVIGATION");
+    }
+    Ok(h)
+}
+
+/// Load-time only. Keep the per-tick shared_encounters lookup constant time.
+pub fn valid_scenario_groups(bytes: &[u8], h: &SharedPackHeader, capacity: usize) -> bool {
+    let Some((encounters, squads, spawns, positions)) = shared_encounters(bytes, h) else {
+        return false;
+    };
+    squads.len() <= capacity
+        && encounters.iter().all(|e| {
+            e.squad_offset as usize + e.squad_count as usize <= squads.len()
+                && e.firing_pos_offset as usize + e.firing_pos_count as usize <= positions.len()
+        })
+        && squads.iter().all(|s| {
+            s.has_group_data <= 1
+                && s.start_offset as usize + s.start_count as usize <= spawns.len()
+        })
+}
+
 pub fn pack_clusters<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<&'a [PackCluster]> {
     let start = hdr.clusters_offset as usize;
     let count = hdr.cluster_count as usize;
@@ -401,7 +482,7 @@ pub fn pack_far_tiles<'a>(bytes: &'a [u8], hdr: &PackHeader) -> Option<(&'a Pack
     }
     let off = hdr.far_tiles_offset as usize;
     let fhdr_sz = core::mem::size_of::<PackFarHeader>();
-    if off + fhdr_sz > bytes.len() {
+    if off.checked_add(fhdr_sz)? > bytes.len() {
         return None;
     }
     let fhdr: &PackFarHeader = bytemuck::try_from_bytes(&bytes[off..off + fhdr_sz]).ok()?;
@@ -421,7 +502,7 @@ pub fn far_tile_near_batches<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<
     }
     let start = tile.near_batches_offset as usize;
     let len = (tile.near_batch_count as usize).checked_mul(core::mem::size_of::<PackBatch>())?;
-    if start + len > bytes.len() {
+    if start.checked_add(len)? > bytes.len() {
         return None;
     }
     bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
@@ -433,7 +514,7 @@ pub fn far_tile_far_vertices<'a>(bytes: &'a [u8], tile: &PackFarTile) -> Option<
     }
     let start = tile.far_vertices_offset as usize;
     let len = (tile.far_vertex_count as usize).checked_mul(core::mem::size_of::<PackVertex>())?;
-    if start + len > bytes.len() {
+    if start.checked_add(len)? > bytes.len() {
         return None;
     }
     bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
@@ -521,7 +602,7 @@ pub fn pack_collision<'a>(
     }
     let off = hdr.collision_offset as usize;
     let chdr_sz = core::mem::size_of::<PackCollisionHeader>();
-    if off + chdr_sz > bytes.len() {
+    if off.checked_add(chdr_sz)? > bytes.len() {
         return None;
     }
     let chdr: &PackCollisionHeader = bytemuck::try_from_bytes(&bytes[off..off + chdr_sz]).ok()?;
@@ -880,7 +961,25 @@ pub struct PackSquad {
     pub start_offset: u16,
     pub start_count: u16,
     pub actor_palette_idx: i16,
-    pub _pad: [u16; 3],
+    // Previously six zero padding bytes. Old packs retain the Normal count.
+    pub platoon_index: i16,
+    pub max_count: u8,
+    pub has_group_data: u8,
+    pub _pad: u16,
+}
+
+impl PackSquad {
+    pub fn population(&self, difficulty: campaign::Difficulty) -> usize {
+        let min = self.normal_count as usize;
+        if self.has_group_data == 0 {
+            return min;
+        }
+        match difficulty {
+            campaign::Difficulty::Easy | campaign::Difficulty::Normal => min,
+            campaign::Difficulty::Heroic => (min + self.max_count as usize) / 2,
+            campaign::Difficulty::Legendary => self.max_count as usize,
+        }
+    }
 }
 
 /// One squad starting location (16 bytes).

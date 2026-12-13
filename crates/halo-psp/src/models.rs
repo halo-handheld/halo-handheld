@@ -48,7 +48,9 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
 };
 
 
-const MAX_SKEL_NODES: usize = 32;
+// The supplied a10 Captain mesh references global nodes 32 and 33.
+// Individual GE draws still select at most eight bones.
+const MAX_SKEL_NODES: usize = 34;
 
 #[derive(Clone, Copy)]
 struct RigidPose {

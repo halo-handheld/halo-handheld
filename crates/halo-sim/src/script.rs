@@ -106,7 +106,7 @@ pub struct ScriptVm {
     pub threads: [ScriptThread; MAX_SCRIPT_THREADS],
     /// Bitmask of already-spawned encounters (up to 64 encounters per mission).
     pub spawned_encounters_mask: u64,
-    pub spawned_squads_mask: [u64; 4],
+    pub original_counts: [u16; crate::groups::MAX_SQUADS],
     /// Bitmask of BSP indices whose startup encounter rules have run.
     pub visited_bsps_mask: u32,
     pub cutscene: CutsceneState,
@@ -140,7 +140,7 @@ impl ScriptVm {
         globals: [0; MAX_SCRIPT_GLOBALS],
         threads: [ScriptThread::EMPTY; MAX_SCRIPT_THREADS],
         spawned_encounters_mask: 0,
-        spawned_squads_mask: [0u64; 4],
+        original_counts: [0; crate::groups::MAX_SQUADS],
         visited_bsps_mask: 0,
         cutscene: CutsceneState {
             active: false,

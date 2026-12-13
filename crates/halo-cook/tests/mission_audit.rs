@@ -94,3 +94,31 @@ fn mission_audit_retail_inventory() {
         assert!(!p.scripts.is_empty() && !ai.encounters.is_empty());
     }
 }
+
+/// Run alongside the inventory with HALO_TEST_PACKS pointing at newly cooked packs.
+#[test]
+fn mission_audit_squad_roundtrip() {
+    let (Some(maps), Some(packs)) = (std::env::var_os("HALO_AUDIT_MAPS"), std::env::var_os("HALO_TEST_PACKS")) else {
+        return;
+    };
+    use pack_format::{campaign::Difficulty::*, parse_shared_header, shared_encounters};
+    for m in ["a10", "a30", "b30"] {
+        let map = HaloMap::open(PathBuf::from(&maps).join(format!("{m}.map"))).unwrap();
+        let sources = extract_encounters(&map, &map.extract_bsps().unwrap()).unwrap();
+        let bytes = std::fs::read(PathBuf::from(&packs).join(m).join("shared.hpak")).unwrap();
+        let (encs, squads, _, _) = shared_encounters(&bytes, parse_shared_header(&bytes).unwrap()).unwrap();
+        assert_eq!(sources.encounters.len(), encs.len());
+        for (e, src) in encs.iter().zip(&sources.encounters) {
+            assert_eq!(e.squad_count as usize, src.squads.len());
+            for (i, raw) in src.squads.iter().enumerate() {
+                let s = squads[e.squad_offset as usize + i];
+                assert_eq!(s.has_group_data, 1);
+                assert_eq!((s.platoon_index, s.normal_count, s.max_count), (raw.platoon_index, raw.normal_count, raw.max_count));
+            }
+        }
+        let totals = [Easy, Normal, Heroic, Legendary].map(|d| squads.iter().map(|s| s.population(d)).sum::<usize>());
+        println!("SQUAD_TOTALS {m} squads={} grouped={} varying={} counts={totals:?}", squads.len(),
+            squads.iter().filter(|s| s.platoon_index >= 0).count(),
+            squads.iter().filter(|s| s.normal_count != s.max_count).count());
+    }
+}

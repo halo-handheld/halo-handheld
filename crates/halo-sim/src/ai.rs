@@ -568,17 +568,18 @@ impl World {
         let fp_start = enc.firing_pos_offset;
         let fp_count = enc.firing_pos_count;
 
-        for (local_sq, sq) in squads[sq_start..sq_end].iter().enumerate() {
-            if squad_idx >= 0 && local_sq as i16 != squad_idx {
+        let Some(members) = squads.get(sq_start..sq_end) else { return 0 };
+        for (local_sq, sq) in members.iter().enumerate() {
+            if !crate::groups::selected(squad_idx, local_sq, sq) {
                 continue;
             }
-            let want = sq.normal_count as usize;
+            let want = sq.population(self.difficulty);
             if want == 0 {
                 continue;
             }
             let sp_start = sq.start_offset as usize;
             let sp_end = (sp_start + sq.start_count as usize).min(spawns.len());
-            let sp_slice = &spawns[sp_start..sp_end];
+            let Some(sp_slice) = spawns.get(sp_start..sp_end) else { continue };
 
             for k in 0..want {
                 let (pos, yaw) = if !sp_slice.is_empty() {
@@ -591,7 +592,7 @@ impl World {
                     };
                     ([s.pos[0] + jitter[0], s.pos[1] + jitter[1], s.pos[2] + 0.05], s.yaw)
                 } else if (fp_start as usize) < fps.len() && fp_count > 0 {
-                    let f = &fps[(fp_start as usize) + (k % fp_count as usize)];
+                    let Some(f) = fps.get(fp_start as usize + k % fp_count as usize) else { continue };
                     ([f.pos[0], f.pos[1], f.pos[2] + 0.05], 0.0)
                 } else {
                     continue;
@@ -601,6 +602,9 @@ impl World {
                     if enc_idx >= 0 {
                         self.bipeds[bi].encounter_idx = enc_idx;
                         self.bipeds[bi].squad_idx = local_sq as i16;
+                        if let Some(n) = self.script_vm.original_counts.get_mut(sq_start + local_sq) {
+                            *n = n.saturating_add(1);
+                        }
                     }
                     spawned += 1;
                 }
@@ -609,59 +613,6 @@ impl World {
         spawned
     }
 
-    #[allow(dead_code)]
-    fn _unused_spawn_encounter_placeholder(
-        &mut self,
-        enc: &PackEncounter,
-        squads: &[PackSquad],
-        spawns: &[PackSpawnPoint],
-        fps: &[PackFiringPos],
-    ) -> usize {
-        let mut spawned = 0usize;
-        let sq_start = enc.squad_offset as usize;
-        let sq_end = (sq_start + enc.squad_count as usize).min(squads.len());
-        let fp_start = enc.firing_pos_offset;
-        let fp_count = enc.firing_pos_count;
-
-        for sq in &squads[sq_start..sq_end] {
-            let want = sq.normal_count as usize;
-            if want == 0 {
-                continue;
-            }
-            let sp_start = sq.start_offset as usize;
-            let sp_end = (sp_start + sq.start_count as usize).min(spawns.len());
-            let sp_slice = &spawns[sp_start..sp_end];
-
-            for k in 0..want {
-                let (pos, yaw) = if !sp_slice.is_empty() {
-                    let s = &sp_slice[k % sp_slice.len()];
-                    let jitter = if k >= sp_slice.len() {
-                        let ring = (k / sp_slice.len()) as f32 * 0.45;
-                        [ring, -ring * 0.5, 0.0]
-                    } else {
-                        [0.0; 3]
-                    };
-                    ([s.pos[0] + jitter[0], s.pos[1] + jitter[1], s.pos[2] + 0.05], s.yaw)
-                } else if (fp_start as usize) < fps.len() && fp_count > 0 {
-                    let f = &fps[(fp_start as usize) + (k % fp_count as usize)];
-                    ([f.pos[0], f.pos[1], f.pos[2] + 0.05], 0.0)
-                } else {
-                    continue;
-                };
-
-                if self
-                    .spawn_ai_actor(sq.actor_kind, sq.team, sq.weapon_kind, pos, yaw, fp_start, fp_count)
-                    .is_ok()
-                {
-                    spawned += 1;
-                }
-            }
-        }
-        spawned
-    }
-
-    /// Step 4.9: Spawn the Large-Fight Scene in `a10a` (20 active combat AI: 16 Covenant + 4 Marines,
-    /// with >= 17 within 15 m of the player so the Step 4.7 30 Hz 16-actor cap is actively exercised).
     pub fn spawn_a10_large_fight(&mut self) -> usize {
         let mut count = 0usize;
         // 4 Allied Marines near the Cryo Bay entrance facing forward toward the Covenant
@@ -717,7 +668,7 @@ impl World {
                 continue;
             }
             let b = &self.bipeds[i];
-            if !b.active || b.health <= 0.0 || b.braindead || b.cmd_status >= 2 || !self.ai[i].enabled {
+            if !b.active || b.health <= 0.0 || b.braindead || b.riding_obj_name_idx >= 0 || b.cmd_status >= 2 || !self.ai[i].enabled {
                 continue;
             }
             let d2 = dist_sq_3(b.pos, player_pos);

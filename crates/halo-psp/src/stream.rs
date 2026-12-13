@@ -99,8 +99,7 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
         }
 
         let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
-        sys::sceIoLseek(fd, 0, IoWhence::Set);
-        if fsize <= 40 || (fsize as usize) > cap {
+        if fsize <= 40 || fsize > cap as i64 || sys::sceIoLseek(fd, 0, IoWhence::Set) != 0 {
             sys::sceIoClose(fd);
             sh.loaded_bytes.store(0, Ordering::Relaxed);
             sh.state.store(STATE_ERROR, Ordering::Release);
@@ -120,7 +119,7 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
         }
         sys::sceIoClose(fd);
 
-        if total == target_sz && total > 40 {
+        if total == target_sz && pack_format::validate_bsp(core::slice::from_raw_parts(dst, total)).is_ok() {
             sys::sceKernelDcacheWritebackRange(dst as *const c_void, total as u32);
             let t1 = sys::sceKernelGetSystemTimeLow();
             sh.last_load_us.store(elapsed_us(t0, t1), Ordering::Relaxed);
@@ -246,8 +245,16 @@ impl BspStreamer {
             self.last_stream_mbps = 0.0;
             return Some(self.slot_lens[inactive]);
         }
+        // A speculative read may occupy the only spare slot. Submit the actual
+        // switch after it finishes, even when the prediction was wrong.
+        if !self.thread_started || (blocking
+            && sh.state.load(Ordering::Acquire) == STATE_LOADING
+            && sh.req_bsp.load(Ordering::Relaxed) != target_bsp as u32
+            && !self.drain_for_reload())
+        {
+            return None;
+        }
         self.request_prefetch(target_bsp);
-        let sh = &*(&raw const STREAM);
         if blocking {
             // Up to 5.0 s wait so 6.4 MB BSPs (e.g. a10/bsp5) never time out on slower real PSP microSD cards
             for _ in 0..2500 {

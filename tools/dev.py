@@ -33,6 +33,7 @@ PPSSPP = "/Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL"
 CHECK_TEMP = "<HOME>/.gemini/antigravity/scratch/check_temp.py"
 DEFAULT_CAP_ROOT = "<HOME>/.gemini/antigravity/brain/<SESSION_ID>/scratch/captures"
 
+MAX_SKEL_NODES = 34  # halo-psp/src/models.rs
 SHARED_PACK_CAP_BYTES = 3200 * 1024
 BSP_PACK_CAP_BYTES = 7 * 1024 * 1024
 EBOOT_CAP_BYTES = 4 * 1024 * 1024
@@ -272,7 +273,7 @@ def cmd_inspect(args):
         for i in range(mcnt):
             mid, pcnt, poff, ncnt, noff, tris, cx, cy, cz, sx, sy, sz, u0, u1, acnt, aoff = struct.unpack_from("<6I8f2I", b, moff + i * 80)
             warn = " [WARN: 0 ANIMS!]" if (mid in (3, 4, 5, 10, 11, 12, 13, 14) and acnt == 0) else ""
-            if ncnt > 32:
+            if ncnt > MAX_SKEL_NODES:
                 # Match models.rs MAX_SKEL_NODES and PackModelPart's 8-entry palette.
                 bones = set()
                 lod_count, lod_offset = struct.unpack_from("<II", b, moff + i * 80 + 64)
@@ -283,7 +284,7 @@ def cmd_inspect(args):
                         base = offset + j * 32
                         if struct.unpack_from("<I", b, base + 20)[0] & 1:
                             bones.update(b[base + 4:base + 4 + min(b[base + 3], 8)])
-                warn += f" [skeleton >32, clamped palette indices={sorted(k for k in bones if k >= 32)}]"
+                warn += f" [skeleton >{MAX_SKEL_NODES}, clamped palette indices={sorted(k for k in bones if k >= MAX_SKEL_NODES)}]"
             print(f"    mdl[{i:2}] id={mid:2} parts={pcnt:2} nodes={ncnt:2} tris={tris:4} anims={acnt}{warn}")
 
 def cmd_sync_psp(_args):

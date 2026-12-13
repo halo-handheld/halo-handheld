@@ -35,6 +35,8 @@ pub struct ExtractedSquad {
     pub team: u8,
     pub weapon_kind: u8,
     pub normal_count: u8,
+    pub max_count: u8,
+    pub platoon_index: i16,
     pub starts: Vec<ExtractedSpawnPoint>,
 }
 
@@ -242,6 +244,9 @@ pub fn extract_encounters(map: &HaloMap, bsps: &[BspSection]) -> Result<Scenario
                     team,
                     weapon_kind,
                     normal_count: norm_cnt,
+                    // Rev 2 squad_definition: actor palette, platoon, then difficulty bounds at 0x7c.
+                    max_count: r_i16(&map.data, sqb + 0x7E).unwrap_or(0).clamp(0, 255) as u8,
+                    platoon_index: r_i16(&map.data, sqb + 0x22).unwrap_or(-1),
                     starts,
                 });
             }

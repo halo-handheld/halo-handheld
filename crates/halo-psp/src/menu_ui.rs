@@ -84,6 +84,16 @@ unsafe fn draw_screen_header(title: &str) {
     draw_text_large(tx.max(28), 16, COL_HALO_HEADER, title);
 }
 
+/// Held on screen while the single-threaded mission initialization runs.
+pub unsafe fn draw_loading(mid: u8, difficulty: Difficulty) {
+    draw_halo_panel(22, 177, 458, 247);
+    draw_text_small(37, 185, COL_HALO_HEADER, "LOADING");
+    let title = mission_by_id(mid).title;
+    draw_text_large(36, 207, COL_HALO_SEL_TEXT, title);
+    let name = difficulty.name();
+    draw_text_small(443 - measure_text(name, false), 185, COL_HALO_TEXT, name);
+}
+
 /// Render the active `halo-menu` screen cleanly at 480x272.
 pub unsafe fn draw_menu(
     menu: &MenuState,
