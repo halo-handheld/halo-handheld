@@ -8,6 +8,7 @@ members = [
     "crates/halo-tags",
     "crates/halo-cook",
     "crates/halo-menu",
+    "crates/halo-trace",
     "crates/halo-psp",
     "tools/perf-report",
 ]
@@ -19,6 +20,7 @@ default-members = [
     "crates/halo-tags",
     "crates/halo-cook",
     "crates/halo-menu",
+    "crates/halo-trace",
     "tools/perf-report",
 ]
 

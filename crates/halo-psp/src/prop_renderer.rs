@@ -1352,7 +1352,9 @@ pub unsafe fn draw_world_props(
         // Outdoors: keep all props inside 24 wu & cutscene heroes crisp LOD0, and NEVER turn foliage into billboards inside 85 wu!
         let force_lod0 = (!is_outdoor && (md.lods[0].tri_count < 1500 || d2 <= 28.0 * 28.0))
             || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
-        let screen_px = if force_lod0 {
+        // Request LOD0 smoothly via select_prop_lod starting at 30 wu (10 wu = 4.4s walk margin > 3.0s dwell
+        // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
+        let screen_px = if force_lod0 || d2 <= 30.0 * 30.0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);

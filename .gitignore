@@ -6,3 +6,4 @@
 *.xiso
 .DS_Store
 harness_out/
+.oracle/

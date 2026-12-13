@@ -740,6 +740,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     hs_cinematic = icol_opt("hs_cinematic", 0)
     hs_cryo = icol_opt("hs_cryo", 0)
     hs_input = icol_opt("hs_input", 1)
+    wall_crossings = icol_opt("wall_crossings", 0)
 
     total_lod_changes = sum(lod_changes)
     total_lod_oscillations = sum(lod_oscillations)
@@ -748,6 +749,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     max_audio_underruns = max(audio_underruns) if audio_underruns else 0
     peak_audio_gap_ms = max(audio_max_gap_ms) if audio_max_gap_ms else 0
     max_music_restarts = max(music_restarts) if music_restarts else 0
+    max_wall_crossings = max(wall_crossings) if wall_crossings else 0
 
     # Stuttering metrics (ignore tick 0 cold boot frame)
     fps_steady = fps[1:]
@@ -831,6 +833,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "no_1frame_flicker": va["aba_flicker_frames"] == 0,
             "zero_obj_pops": total_obj_pops == 0,
             "zero_lod_flickers": total_lod_flickers == 0,
+            "no_wall_clipping": max_wall_crossings == 0,
         },
         "character_behavior": {
             "characters_present": (max_bipeds >= 2) if (is_combat and not (map_name == "a30" and replay_name != "a30_bridge_unload.inp")) else True,
@@ -843,6 +846,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "player_weapon_fire": (ammo_spent > 0 or max(proj) > 0) if (not is_custom_replay and is_combat and scenario in ("full", "combat")) else (ammo_spent == 0 if map_name == "a10" else True),
             "player_weapon_swap": (len(distinct_weapons) >= 2) if (not is_custom_replay and is_combat and scenario in ("full", "combat")) else True,
             "player_not_stuck_dead": not stuck_dead,
+            "no_wall_clipping": max_wall_crossings == 0,
         },
     }
     if expected_ticks is not None:
@@ -918,6 +922,7 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "total_lod_flickers": total_lod_flickers,
             "total_lod_changes": total_lod_changes,
             "total_lod_oscillations": total_lod_oscillations,
+            "wall_crossings": max_wall_crossings,
             "total_near_lod_downgrades": total_near_lod_downgrades,
             "total_near_billboards": total_near_billboards,
             "audio_underruns": max_audio_underruns,
@@ -1167,6 +1172,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         va = m["video_audit"]
         print(f"  FPS={m['avg_fps']} (drops={m['low_fps_pct']}%, max_consec={m['max_consec_drop']}, p95_cpu={m['p95_cpu_ms']}ms) | MaxTris={m['max_tris']} | Near={m['near_plane_range']}")
         print(f"  Visual: blanks={va['blank_frames']} floor_holes={va['floor_hole_frames']} seam_dots/f={va['avg_seam_dots']} sky_chk={va['sky_checker_frames']} 1f_flickers={va['aba_flicker_frames']}")
+        print(f"  Collision: wall_crossings={m.get('wall_crossings',0)} (target 0)")
         print(f"  LOD/Pop: pops={m['total_obj_pops']} skipped={m['total_obj_skipped']} flickers={m['total_lod_flickers']} changes={m.get('total_lod_changes',0)} osc={m.get('total_lod_oscillations',0)} near_lod={m.get('total_near_lod_downgrades',0)} near_bb={m.get('total_near_billboards',0)}")
         print(f"  Audio:  underruns={m.get('audio_underruns',0)} max_gap_ms={m.get('audio_max_gap_ms',0)} music_restarts={m.get('music_restarts',0)}")
         print(f"  Chars:  bipeds={m['max_bipeds']} ai_spd={m['avg_ai_speed']}wu/s ai_combat={m['max_ai_combat']} | Player: travel={m['horiz_travel_wu']}wu jump={m['jump_rise_wu']}wu ammo={m['ammo_spent']} weaps={m['weapons_used']}")

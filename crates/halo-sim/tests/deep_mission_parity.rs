@@ -287,6 +287,7 @@ fn deep_a10_full_tutorial_and_bridge_progression() {
     assert!(reached_cryo_door_open, "cryo_explosion_door_3 never opened after tutorial!");
     assert!(reached_bridge_x20, "Bridge x20 cutscene never completed!");
     assert!(reached_pistol_handoff, "Keyes Bridge Pistol handoff / mission_shoot never fired!");
+    assert_eq!(w.wall_crossings, 0, "Zero players or NPCs may EVER cross solid BSP walls during a10 tutorial!");
 }
 
 #[test]
@@ -387,4 +388,55 @@ fn deep_prop_lod_and_foliage_thresholds_parity() {
             }
         }
     }
+}
+
+#[test]
+fn deep_zero_wall_clipping_for_player_and_npcs() {
+    use pack_format::PackCollisionTri;
+    // Thin interior bulkhead wall at x = 2.0 (spanning y in [-4, 4], z in [0, 3]) + floor at z = 0
+    // + orthogonal corner wall at y = 2.0 (spanning x in [-4, 4], z in [0, 3])
+    let tris = [
+        // Floor
+        PackCollisionTri { v0: [-6.0, -6.0, 0.0], v1: [6.0, -6.0, 0.0], v2: [6.0, 6.0, 0.0], normal: [0.0, 0.0, 1.0], d: 0.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+        PackCollisionTri { v0: [-6.0, -6.0, 0.0], v1: [6.0, 6.0, 0.0], v2: [-6.0, 6.0, 0.0], normal: [0.0, 0.0, 1.0], d: 0.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+        // Thin vertical wall at x = 2.0 (facing -X)
+        PackCollisionTri { v0: [2.0, -4.0, 0.0], v1: [2.0, 4.0, 0.0], v2: [2.0, 4.0, 3.0], normal: [-1.0, 0.0, 0.0], d: 2.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+        PackCollisionTri { v0: [2.0, -4.0, 0.0], v1: [2.0, 4.0, 3.0], v2: [2.0, -4.0, 3.0], normal: [-1.0, 0.0, 0.0], d: 2.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+        // Corner wall at y = 2.0 (facing -Y)
+        PackCollisionTri { v0: [-4.0, 2.0, 0.0], v1: [4.0, 2.0, 3.0], v2: [4.0, 2.0, 0.0], normal: [0.0, -1.0, 0.0], d: 2.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+        PackCollisionTri { v0: [-4.0, 2.0, 0.0], v1: [-4.0, 2.0, 3.0], v2: [4.0, 2.0, 3.0], normal: [0.0, -1.0, 0.0], d: 2.0, flags: 0, _p1: 0.0, _p2: 0.0 },
+    ];
+    let col = halo_sim::collision::CollisionWorld::from_flat(&tris);
+    let mut w = World::new([1.2, 1.2, 0.0], 0.0);
+    // Spawn an NPC running straight into the 90-degree corner at high speed (6 wu/s!)
+    let npc = w.spawn_ai_actor(0, 0, 0, [1.4, 1.4, 0.0], 0.785, 0, 0).expect("spawn npc");
+    w.bipeds[npc].sleeping = false;
+    w.ai[npc].enabled = false;
+
+    for _ in 0..90 {
+        w.bipeds[npc].vel[0] = 6.0;
+        w.bipeds[npc].vel[1] = 6.0;
+        let mut cv = ControlValues::default();
+        cv.move_forward = 1.0;
+        cv.move_right = 1.0;
+        w.tick_controls_world(cv, col);
+        assert!(w.player().pos[0] < 1.85 && w.player().pos[1] < 1.85, "Player clipped through corner wall: {:?}", w.player().pos);
+        assert!(w.bipeds[npc].pos[0] < 1.85 && w.bipeds[npc].pos[1] < 1.85, "NPC clipped through corner wall: {:?}", w.bipeds[npc].pos);
+    }
+    assert_eq!(w.wall_crossings, 0, "Zero wall crossings allowed for Player or NPC!");
+}
+
+#[test]
+fn deep_blam_prng_matches_chupathingyce() {
+    // Exact ChupathingyCE `source/math/random_math.c:198`: `*seed = *seed * 1664525 + 1013904223; return *seed >> 16;`
+    let mut seed = 0x1357_9BDFu32;
+    let r0 = halo_sim::blam_seed_random(&mut seed);
+    let expect_s0 = 0x1357_9BDFu32.wrapping_mul(1664525).wrapping_add(1013904223);
+    assert_eq!(seed, expect_s0);
+    assert_eq!(r0, (expect_s0 >> 16) as u16);
+
+    let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+    w.rng_state = 0x1357_9BDF;
+    assert_eq!(w.next_rand_u32(), r0 as u32);
+    assert_eq!(w.rng_state, expect_s0);
 }

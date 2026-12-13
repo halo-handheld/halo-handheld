@@ -93,3 +93,32 @@ All **105 host unit & integration tests** pass (`cargo test --workspace --exclud
 - **Navmesh Vertical Ledge Guard (`halo-sim/src/ai.rs`):** Blocked A* nav edges with `step_dz > 0.65 wu` (e.g., Cryo Bay `node[86] -> node[275]` climbing the `0.70 wu` cryo-tube pedestal), so the Cryo Tech walks cleanly around the Cryo Bay floor walkway (`90 -> 32 -> 61 -> 30 -> 58 -> 53`).
 - **Keyes Bridge Pistol Handoff Unarmed Reset (`halo-sim/src/lib.rs`):** `PLAYER_ADD_EQUIPMENT` (`acts.give_pistol_unloaded`) now calls `self.fp_weapon.set_unarmed(false, WeaponKind::Pistol)` so Master Chief actually equips the M6D Pistol on the Bridge instead of staying permanently unarmed.
 - **Zero-Oscillation LOD Dwell (`halo-psp/src/persist.rs`, `prop_renderer.rs`):** Removed the `2.20×` `LOD_HOLD` bypass and outdoor `22 wu` `force_lod0` boundary override that ping-ponged against the budget downgrader, dropping `lod_oscillations` from `312 -> 0` on `a30` and `303 -> 0` on `b30` while cutting `b30` peak triangles `109,745 -> 56,559`.
+
+
+---
+
+## 5. OpenCE Host Oracle, Zero-Wall-Clipping & Structural Visual Parity
+
+To move beyond coarse video histograms and catch every subtle script, timing, collision, and framing divergence with **zero PSP runtime overhead**, we implemented the full 3-option Mac Reference Oracle architecture and generalized it into the reusable `game-port-parity-oracle` skill (`.agents/skills/game-port-parity-oracle/SKILL.md` and `~/.gemini/config/skills/game-port-parity-oracle/SKILL.md`):
+
+### A. Option 1 — Tick-by-Tick Lockstep Oracle Diff (`tools/oracle_diff.py` + `crates/halo-trace`)
+- Built native macOS ARM64 **OpenCE (`ChupathingyCE`)** cleanly out-of-tree in `.oracle/opence/` (gitignored; zero changes to `sierra-tools`/`sierra-iii` and zero PSP binary bloat), instrumented with env-gated per-tick JSONL state export (`HALO_ORACLE_TRACE`, `HALO_ORACLE_MAP`, `HALO_ORACLE_SEED`, `HALO_ORACLE_REPLAY`, `HALO_ORACLE_FAST=1` fixed-step headless mode running ~1,000 ticks/sec).
+- Added matching host-only Rust CLI **`crates/halo-trace`** (`target/release/halo-trace`) executing real `halo-sim` with identical `.inp` replays, Blam! PRNG (`1664525 * s + 1013904223`, separate `local_rng_state` for camera shake), and dynamic `bsp0..N` switching.
+- Built **`tools/oracle_diff.py`** reporting the exact first diverging tick per subsystem (`bsp`, `cin`, `lb`, `inp`, `rng`, `player`, `camera`, `globals`, `bipeds`, `wall_crossings`) with automatic Option 2 C source function hints.
+
+### B. Option 2 — Source-First Fixes Surfaced Immediately by the Oracle
+1. **Exact OpenCE `hs_evaluate_sleep` wake-on-zero semantics (`crates/halo-sim/src/hs_vm.rs`):** Fixed `+1 tick per (sleep N)` off-by-one and `(sleep 0)` spurious yield directly from `source/hs/hs_runtime.c:2678`. Brought **`a10` `x10` opening cutscene (Space -> Bridge) into exact 0-tick lockstep across 1,801 ticks** (`t=60`, `t=690`, `t=1305` BSP 7->1, `t=1310` Bridge: **100.0% BSP lockstep, 100.0% cinematic sync, 0/84 HS global divergences**).
+2. **Default Camera FOV & Long Camera Sweeps (`crates/halo-sim/src/hs_vm.rs`):** Fixed `CAMERA_CONTROL` initial FOV `65.0° -> 70.0°` (`camera_scripting.c:292` `1.22173047 rad`, cutting `a10` FOV error `5.0° -> 0.0°`) and raised camera transition clamp from `600` ticks to `3600` ticks.
+3. **Concurrent `sound_impulse_time` Ring (`crates/halo-sim/src/hs_vm.rs`):** Replaced single `last_sound_hash` with an 8-slot `playing_sounds` tracker matching `source/sound/game_sound.c:585` so overlapping foley never clobbers speaking voice timers.
+
+### C. Zero-Wall-Clipping Collision Overhaul (`crates/halo-sim/src/{collision.rs,lib.rs,ai.rs}`)
+Eliminated all 4 root causes of player/NPC/cutscene wall-walking:
+1. **`sweep_and_resolve_biped_world`** casts waist + shin horizontal swept wall rays (`|nz| < 0.55`) with tangential corner re-sweep and `>= 2` capsule resolution passes for **BOTH player AND all NPCs/AI**, plus post-step anti-tunneling revert + `world.wall_crossings` counter.
+2. **`resolve_door_collisions`** verifies closing-door pushouts cannot shove bipeds through adjacent bulkhead walls.
+3. **`snap_hs_bipeds_and_riders`** checks solid BSP walls on walking cutscene actors (`ot == 0`).
+4. **`compute_nav_waypoint_with_doors_col`** verifies `check_wall_segment` LOS before taking the `< 1.5 wu` straight-line shortcut.
+- Enforced **`wall_crossings == 0`** as a hard gate in `crates/halo-sim/tests/deep_mission_parity.rs` (`deep_zero_wall_clipping_for_player_and_npcs`), `tools/oracle_diff.py`, and `tools/harness.py` (`debug_metrics.csv` column `wall_crossings`).
+
+### D. Option 3 — Structural Same-Camera-Pose Visual Comparator (`tools/visual_pose_compare.py`)
+- Built zero-dependency (stdlib + `ffmpeg`) 5-metric structural comparator (`Multi-scale SSIM`, `8×6 Spatial NCC`, `Sobel Edge Overlap`, `3×2 Regional Chroma`, `Vertical Horizon Profile`) auto-cropping letterbox bars and generating 3-panel `[Reference | PSP Port | 3× Amplified Diff]` sheets.
+- Verified headlessly against OpenCE Metal 4.1 GPU captures (`HALO_SCREENSHOT_DIR`) on `a30` opening canyon bridge (`Composite 64.6%`, `8×6 NCC 0.840`, `Sobel Edge 0.573`, `3×2 Chroma 0.968`, `Horizon 0.781`), immediately pinpointing the green quad artifact under the `a30` Forerunner bridge and letterbox-vs-HUD crop offset for next visual polish.

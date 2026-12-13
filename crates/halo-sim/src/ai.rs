@@ -226,11 +226,26 @@ pub fn compute_nav_waypoint_with_doors(
     machines: &[crate::props::SimMachine],
     cached_node: &mut i16,
 ) -> [f32; 3] {
+    compute_nav_waypoint_with_doors_col(from_pos, goal_pos, nav_nodes, machines, cached_node, CollisionWorld::EMPTY)
+}
+
+pub fn compute_nav_waypoint_with_doors_col(
+    from_pos: [f32; 3],
+    goal_pos: [f32; 3],
+    nav_nodes: &[PackNavNode],
+    machines: &[crate::props::SimMachine],
+    cached_node: &mut i16,
+    col: CollisionWorld<'_>,
+) -> [f32; 3] {
     if nav_nodes.is_empty() {
         return goal_pos;
     }
     let direct_d2 = dist_sq_3(from_pos, goal_pos);
-    if direct_d2 < 2.25 && (from_pos[2] - goal_pos[2]).abs() < 1.2 {
+    // Only take the direct straight-line shortcut if NO solid BSP wall separates from_pos and goal_pos!
+    if direct_d2 < 2.25
+        && (from_pos[2] - goal_pos[2]).abs() < 1.2
+        && crate::collision::check_wall_segment(from_pos, goal_pos, col.without_props()).is_none()
+    {
         return goal_pos;
     }
 
@@ -451,20 +466,14 @@ impl World {
     }
 
     /// Deterministic xorshift32 PRNG stored inside `World` (included in `world_state_hash`).
+    /// Exact Bungie Blam! LCG (`source/math/random_math.c:198`: `*seed = *seed * 1664525 + 1013904223`).
     pub fn next_rand_u32(&mut self) -> u32 {
-        let mut x = self.rng_state;
-        if x == 0 {
-            x = 0x9E37_79B9;
-        }
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng_state = x;
-        x
+        crate::blam_seed_random(&mut self.rng_state) as u32
     }
 
+    /// Exact Bungie Blam! `real_seed_random` (`(*seed >> 16) / 65535.0f`).
     pub fn next_rand_f32(&mut self) -> f32 {
-        (self.next_rand_u32() & 0x00FF_FFFF) as f32 / 16_777_216.0
+        crate::blam_real_seed_random(&mut self.rng_state)
     }
 
     /// Spawn one AI actor with full archetype stats (Step 4.1).
@@ -1198,7 +1207,7 @@ impl World {
                 && dist_sq_3(my_pos, gp) > 2.5 * 2.5
                 && !nav_nodes.is_empty()
             {
-                compute_nav_waypoint_with_doors(my_pos, gp, nav_nodes, &self.machines, &mut nav_node)
+                compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
             } else {
                 gp
             };

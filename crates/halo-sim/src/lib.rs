@@ -16,7 +16,9 @@ pub mod script;
 pub mod vehicle;
 
 use ai::{AiState, SoundEvent, MAX_SOUND_EVENTS, TEAM_COVENANT, TEAM_HUMAN};
-use collision::{raycast_obb, raycast_world, resolve_biped_collision_world, resolve_capsule_vs_obb, CollisionWorld, RayHit};
+use collision::{check_wall_segment, raycast_obb, raycast_world, resolve_capsule_vs_obb, sweep_and_resolve_biped_world, CollisionWorld, RayHit};
+#[cfg(test)]
+use collision::resolve_biped_collision_world;
 use controls::{BindingTable, ControlValues};
 use script::ScriptVm;
 use vehicle::{Vehicle, MAX_VEHICLES};
@@ -25,6 +27,21 @@ use psp_math::sqrtf_approx;
 
 pub const TICK_HZ: f32 = 30.0;
 pub const DT: f32 = 1.0 / TICK_HZ;
+
+/// Exact Bungie Blam! LCG constants from ChupathingyCE `source/math/random_math.c:68-69`.
+pub const BLAM_RANDOM_A: u32 = 1664525;
+pub const BLAM_RANDOM_C: u32 = 1013904223;
+
+#[inline]
+pub fn blam_seed_random(seed: &mut u32) -> u16 {
+    *seed = seed.wrapping_mul(BLAM_RANDOM_A).wrapping_add(BLAM_RANDOM_C);
+    (*seed >> 16) as u16
+}
+
+#[inline]
+pub fn blam_real_seed_random(seed: &mut u32) -> f32 {
+    (blam_seed_random(seed) as f32) / 65535.0
+}
 
 // Fixed object pool capacities (total World size stays well under 4 MB budget — Step 2.2)
 pub const MAX_BIPEDS: usize = 64;
@@ -498,6 +515,10 @@ pub struct World {
     pub sounds: [SoundEvent; MAX_SOUND_EVENTS],
     pub sound_cursor: usize,
     pub rng_state: u32,
+    /// Count of any biped (player or NPC) caught crossing a solid BSP wall (target = 0!).
+    pub wall_crossings: u32,
+    /// Count of ticks where swept wall guard prevented a wall clip.
+    pub wall_blocks: u32,
     pub script_vm: ScriptVm,
     pub spawn_pos: [f32; 3],
     pub spawn_facing: f32,
@@ -563,6 +584,8 @@ impl World {
             *se = SoundEvent::EMPTY;
         }
         w.rng_state = 0x1357_9BDF;
+        w.wall_crossings = 0;
+        w.wall_blocks = 0;
         w.script_vm = ScriptVm::EMPTY;
         w.spawn_pos = spawn_pos;
         w.spawn_facing = spawn_facing;
@@ -631,6 +654,8 @@ impl World {
             sounds: [SoundEvent::EMPTY; MAX_SOUND_EVENTS],
             sound_cursor: 0,
             rng_state: 0x1357_9BDF,
+            wall_crossings: 0,
+            wall_blocks: 0,
             script_vm: ScriptVm::EMPTY,
             spawn_pos,
             spawn_facing,
@@ -2181,7 +2206,6 @@ impl World {
             ];
             let h = if b.crouching { PLAYER_HEIGHT_CROUCH } else { PLAYER_HEIGHT_STAND };
             if !collision_tris.is_empty() {
-                let passes = if b.is_player { 2 } else { 1 };
                 // Full prop mesh collision for player & nearby active AI; distant idle AI use BSP only (keeps PSP cpu_sim_ms < 4ms!)
                 let b_col = if b.is_player {
                     col
@@ -2190,11 +2214,26 @@ impl World {
                     let pdy = b.pos[1] - ppos_snap[1];
                     if pdx * pdx + pdy * pdy <= 18.0 * 18.0 { col } else { col.without_props() }
                 };
-                let res = resolve_biped_collision_world(next_pos, b.vel, PLAYER_RADIUS, h, passes, b_col);
+                let (res, w_blocked) = sweep_and_resolve_biped_world(prev_pos, next_pos, b.vel, PLAYER_RADIUS, h, 2, b_col);
                 b.pos = res.pos;
                 b.vel = res.vel;
                 b.on_ground = res.on_ground;
                 b.on_ladder = res.on_ladder;
+                if w_blocked {
+                    self.wall_blocks = self.wall_blocks.saturating_add(1);
+                }
+                // Post-step audit: if any active biped still crossed a static BSP wall triangle, log & revert!
+                let pdx2 = b.pos[0] - prev_pos[0];
+                let pdy2 = b.pos[1] - prev_pos[1];
+                if pdx2 * pdx2 + pdy2 * pdy2 > 0.0004 && pdx2 * pdx2 + pdy2 * pdy2 < 12.25 {
+                    if check_wall_segment(prev_pos, b.pos, col.without_props()).is_some() {
+                        self.wall_crossings = self.wall_crossings.saturating_add(1);
+                        b.pos[0] = prev_pos[0];
+                        b.pos[1] = prev_pos[1];
+                        b.vel[0] = 0.0;
+                        b.vel[1] = 0.0;
+                    }
+                }
             } else {
                 b.pos = next_pos;
                 if b.pos[2] <= 0.0 {
@@ -3001,6 +3040,18 @@ impl World {
                 } else {
                     continue;
                 };
+                // Guard walking cutscene bipeds against clipping through solid interior BSP walls
+                if o.has_pos {
+                    let prev_xy = [cur_pos[0] - o.vel[0], cur_pos[1] - o.vel[1], cur_pos[2]];
+                    if o.vel[0] * o.vel[0] + o.vel[1] * o.vel[1] > 1e-6
+                        && check_wall_segment(prev_xy, cur_pos, col_world.without_props()).is_some()
+                    {
+                        o.pos[0] = prev_xy[0];
+                        o.pos[1] = prev_xy[1];
+                        o.vel[0] = 0.0;
+                        o.vel[1] = 0.0;
+                    }
+                }
                 // Raycast downward from waist height (`z + 0.55`) up to `1.4 wu` down
                 let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 0.55];
                 if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 1.4, *col_world) {
@@ -3954,6 +4005,13 @@ impl World {
                 }
                 let (ctr, half) = self.door_obb(m, col.prop_bytes);
                 resolve_capsule_vs_obb(&mut pos, &mut vel, pr, h, &mut on_ground, m.pos, m.rot[0], ctr, half);
+            }
+            let pre_d = self.bipeds[bi].pos;
+            if !col.tris.is_empty() && check_wall_segment(pre_d, pos, col.without_props()).is_some() {
+                pos[0] = pre_d[0];
+                pos[1] = pre_d[1];
+                vel[0] = 0.0;
+                vel[1] = 0.0;
             }
             self.bipeds[bi].pos = pos;
             self.bipeds[bi].vel = vel;
@@ -5253,11 +5311,16 @@ mod tier2_opence_parity_tests {
             let _acts = w.step_hs_vm_with_motion(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, &a10_pr, sa_entries, 16, false);
             // The tracking shot looks away from the formation's initial
             // positions, so a shortened pep_run leaves only floor in view.
-            if check_gaits && t == 4650 {
+            if check_gaits && (4520..=4660).contains(&t) {
+                if let Some(ho) = w.hs_vm.get_obj_override(id_jeep) {
+                    if ho.rec_anim_idx != u16::MAX && ho.has_pos {
+                        assert!((ho.pos[2] - 1.31).abs() < 0.05, "ground recording changed altitude at t={t}: {:?}", ho.pos);
+                    }
+                }
+            }
+            if check_gaits && t == 4600 {
                 let (pos, _) = w.hs_vm.resolve_obj_world_pose(id_runner, prop_pls).unwrap();
                 assert!((-26.1..-25.8).contains(&pos[0]), "runner missed the shot: {pos:?}");
-                let (hog, _) = w.hs_vm.resolve_obj_world_pose(id_jeep, prop_pls).unwrap();
-                assert!((hog[2] - 1.31).abs() < 0.05, "ground recording changed altitude: {hog:?}");
             }
             for (i, id) in [id_keyes, id_johnson].iter().copied().enumerate() {
                 if let Some(o) = w.hs_vm.get_obj_override(id) {

@@ -526,9 +526,13 @@ pub struct HsVm {
     pub script_destroyed_names: [u64; 8],
     pub obj_overrides: [HsObjOverride; MAX_HS_OVERRIDES],
     pub last_sound_hash: u32,
+    /// Per-sound remaining ticks for `sound_impulse_time` (exact OpenCE `game_sound.c:585`).
+    pub playing_sounds: [(u32, u16); 8],
 
     // Diagnostics
     pub rng_state: u32,
+    /// Separate local RNG for purely visual camera shake (matches Blam! `global_local_random_seed`!).
+    pub local_rng_state: u32,
     pub ticks_executed: u32,
     pub steps_last_tick: u32,
     pub active_threads_last_tick: u16,
@@ -614,7 +618,9 @@ impl HsVm {
         script_destroyed_names: [0u64; 8],
         obj_overrides: [HsObjOverride::EMPTY; MAX_HS_OVERRIDES],
         last_sound_hash: 0,
+        playing_sounds: [(0, 0); 8],
         rng_state: 0x117_0343,
+        local_rng_state: 0x2430_0117,
         ticks_executed: 0,
         steps_last_tick: 0,
         active_threads_last_tick: 0,
@@ -640,12 +646,11 @@ impl HsVm {
 
     #[inline]
     fn next_rand(&mut self) -> u32 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng_state = if x == 0 { 0x117_0343 } else { x };
-        self.rng_state
+        crate::blam_seed_random(&mut self.rng_state) as u32
+    }
+
+    fn next_local_rand(&mut self) -> u32 {
+        crate::blam_seed_random(&mut self.local_rng_state) as u32
     }
 
     /// Record player actions each tick for `player_action_test_*` HaloScript bindings.
@@ -1021,6 +1026,7 @@ impl HsVm {
         self.obj_overrides = [HsObjOverride::EMPTY; MAX_HS_OVERRIDES];
         self.active_sound_ticks = 0;
         self.last_sound_hash = 0;
+        self.playing_sounds = [(0, 0); 8];
         if self.player_suspended {
             self.player_suspended = false;
             restore_pos = Some(spawn_pos);
@@ -1170,17 +1176,20 @@ impl HsVm {
             }
         }
         if self.active_sound_ticks > 0 { self.active_sound_ticks -= 1; }
+        for slot in &mut self.playing_sounds {
+            if slot.1 > 0 { slot.1 -= 1; }
+        }
         if self.recording_ticks > 0 { self.recording_ticks -= 1; }
         if self.shake_intensity > 0.001 {
             let inten = self.shake_intensity;
             let mt = self.shake_max_trans;
             let mr = self.shake_max_rot;
-            let r0 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            let r1 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            let r2 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            let r3 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            let r4 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            let r5 = ((self.next_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r0 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r1 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r2 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r3 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r4 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
+            let r5 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             self.shake_offset = [r0 * mt[0], r1 * mt[1], r2 * mt[2]];
             self.shake_rot = [r3 * mr[0], r4 * mr[1], r5 * mr[2]];
             if self.shake_decay > 0.0 {
@@ -1464,7 +1473,9 @@ impl HsVm {
                 if self.threads[ti].sleep_until_node != HS_NODE_NONE {
                     if self.threads[ti].sleep_ticks > 0 {
                         self.threads[ti].sleep_ticks -= 1;
-                        continue;
+                        if self.threads[ti].sleep_ticks > 0 {
+                            continue;
+                        }
                     }
                     let cond = self.eval_pure(su_node, bytes, hdr, nodes, view, &mut acts, 0);
                     total_steps += 1;
@@ -1474,7 +1485,7 @@ impl HsVm {
                         self.threads[ti].sleep_ticks = 0;
                     } else {
                         let period = self.threads[ti].sleep_until_period.max(1) as i32;
-                        self.threads[ti].sleep_ticks = period - 1;
+                        self.threads[ti].sleep_ticks = period;
                         continue;
                     }
                 }
@@ -1485,8 +1496,11 @@ impl HsVm {
                 }
                 active_cnt += 1;
                 if st > 0 {
+                    // Exact OpenCE `hs_runtime.c`: `(sleep N)` wakes at `now + N`, not `now + N + 1`!
                     self.threads[ti].sleep_ticks = st - 1;
-                    continue;
+                    if st - 1 > 0 {
+                        continue;
+                    }
                 }
             }
 
@@ -1672,7 +1686,7 @@ impl HsVm {
                         }
                     }
                 } else {
-                    self.threads[ti].sleep_ticks = if ticks_v < 0 { SLEEP_FOREVER } else { ticks_v.max(1) };
+                    self.threads[ti].sleep_ticks = if ticks_v < 0 { SLEEP_FOREVER } else { ticks_v };
                 }
             }
             hs_op::SLEEP_FOREVER => {
@@ -2934,7 +2948,7 @@ impl HsVm {
                 if on && !self.camera_control {
                     self.cam_pos = [view.player_pos[0], view.player_pos[1], view.player_pos[2] + 0.62];
                     self.cam_orient = [view.player_yaw, view.player_pitch, 0.0];
-                    self.cam_fov = 65.0;
+                    self.cam_fov = 70.0;
                     self.cam_start_pos = self.cam_pos;
                     self.cam_start_orient = self.cam_orient;
                     self.cam_start_fov = self.cam_fov;
@@ -2956,7 +2970,9 @@ impl HsVm {
             }
             hs_op::CAMERA_SET | hs_op::CAMERA_SET_RELATIVE => {
                 let cp_idx = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
-                let ticks = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32().clamp(0, 600) as u16;
+                // 1:1 OpenCE `camera_scripting.c:280`: `camera_time = (short)transition_time / TICKS_PER_SECOND;`
+                let raw_ticks = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32().clamp(0, 3600);
+                let ticks = raw_ticks as u16;
                 let rel_obj: i16 = if n.opcode == hs_op::CAMERA_SET_RELATIVE {
                     nodes
                         .get(a2 as usize)
@@ -3321,6 +3337,14 @@ impl HsVm {
                     }
                 }
                 self.active_sound_ticks = dur;
+                if self.last_sound_hash != 0 {
+                    let h = self.last_sound_hash;
+                    if let Some(slot) = self.playing_sounds.iter_mut().find(|s| s.0 == h || s.1 == 0) {
+                        *slot = (h, dur);
+                    } else {
+                        self.playing_sounds[0] = (h, dur);
+                    }
+                }
                 acts.sound_impulse_triggered = true;
                 HsVal::VOID
             }
@@ -3329,6 +3353,9 @@ impl HsVm {
                     let sp = hs_str(bytes, hdr, n.str_off);
                     if !sp.is_empty() {
                         let h = pack_format::prop_pack::fnv1a_lower(sp.as_bytes());
+                        if let Some(slot) = self.playing_sounds.iter().find(|s| s.0 == h && s.1 > 0) {
+                            return HsVal::int(slot.1 as i32);
+                        }
                         if h == self.last_sound_hash {
                             return HsVal::int(self.active_sound_ticks as i32);
                         }
@@ -3344,6 +3371,7 @@ impl HsVm {
             hs_op::SOUND_IMPULSE_STOP => {
                 self.active_sound_ticks = 0;
                 self.last_sound_hash = 0;
+        self.playing_sounds = [(0, 0); 8];
                 HsVal::VOID
             }
             hs_op::SOUND_LOOPING_START => {

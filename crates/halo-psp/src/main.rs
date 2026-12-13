@@ -571,7 +571,7 @@ fn discover_installed_missions() -> u16 {
 }
 
 const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
-const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded,lod_changes,lod_oscillations,near_lod_downgrades,near_billboards,audio_underruns,audio_max_gap_ms,music_restarts,hs_cinematic,hs_cryo,hs_input\n";
+const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded,lod_changes,lod_oscillations,near_lod_downgrades,near_billboards,audio_underruns,audio_max_gap_ms,music_restarts,hs_cinematic,hs_cryo,hs_input,wall_crossings\n";
 static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
 static mut DEBUG_LOG_LEN: usize = 0;
 static mut DEBUG_LOG_INIT: bool = false;
@@ -2993,7 +2993,7 @@ unsafe fn psp_main_inner() {
             let mut csv_line = halo_prof::StackBuf::<512>::new();
             let _ = writeln!(
                 csv_line,
-                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 frame_idx,
                 world.tick_count,
                 active_mission_id,
@@ -3040,7 +3040,8 @@ unsafe fn psp_main_inner() {
                 aud_restarts,
                 world.hs_vm.cinematic_active as u8,
                 world.hs_vm.player_in_cryotube as u8,
-                world.hs_vm.input_enabled as u8
+                world.hs_vm.input_enabled as u8,
+                world.wall_crossings
             );
             debug_log_push(csv_line.as_str());
             if (frame_idx % 30) == 29 {

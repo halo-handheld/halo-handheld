@@ -327,6 +327,138 @@ impl<'a> CollisionWorld<'a> {
 }
 
 /// Grid-accelerated biped capsule collision: only tests cells overlapped by `[pos.x±r, pos.y±r]`.
+/// Check whether the horizontal segment `from -> to` at waist height (`+0.42 wu`) crosses a steep solid wall (`|nz| < 0.55`).
+pub fn check_wall_segment(
+    from: [f32; 3],
+    to: [f32; 3],
+    world: CollisionWorld<'_>,
+) -> Option<RayHit> {
+    if world.tris.is_empty() {
+        return None;
+    }
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+    if dist < 1e-4 {
+        return None;
+    }
+    let inv = 1.0 / dist;
+    let dir = [dx * inv, dy * inv, dz * inv];
+    let orig = [from[0], from[1], from[2] + 0.42];
+    if let Some(hit) = raycast_world(orig, dir, dist, world) {
+        if hit.normal[2].abs() < 0.55 && hit.t < dist - 0.005 {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Swept horizontal wall guard + multi-pass capsule collision for BOTH players and NPCs/AI.
+/// Prevents characters from tunneling through thin interior bulkheads, glass walls, or 90-degree corners.
+/// Returns `(SlideResult, wall_blocked_or_prevented_tunnel)`.
+pub fn sweep_and_resolve_biped_world(
+    prev_pos: [f32; 3],
+    mut next_pos: [f32; 3],
+    mut vel: [f32; 3],
+    radius: f32,
+    height: f32,
+    passes: usize,
+    world: CollisionWorld<'_>,
+) -> (SlideResult, bool) {
+    let mut blocked = false;
+    if !world.tris.is_empty() {
+        let dx = next_pos[0] - prev_pos[0];
+        let dy = next_pos[1] - prev_pos[1];
+        let move_xy = sqrtf_approx(dx * dx + dy * dy);
+        if move_xy > 1e-4 && move_xy < 4.0 {
+            let inv = 1.0 / move_xy;
+            let dir = [dx * inv, dy * inv, 0.0];
+            let probe_len = move_xy + radius * 0.90;
+            // Probe at waist height and shin height so characters never clip walls OR waist-high rails!
+            let z_waist = prev_pos[2] + (height * 0.58).clamp(0.32, 0.46);
+            let z_shin = prev_pos[2] + 0.24;
+            let h1 = raycast_world([prev_pos[0], prev_pos[1], z_waist], dir, probe_len, world)
+                .filter(|h| h.normal[2].abs() < 0.55);
+            let h2 = raycast_world([prev_pos[0], prev_pos[1], z_shin], dir, probe_len, world)
+                .filter(|h| h.normal[2].abs() < 0.55);
+            let best_hit = match (h1, h2) {
+                (Some(a), Some(b)) => Some(if a.t <= b.t { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(hit) = best_hit {
+                if hit.t < move_xy + radius * 0.85 {
+                    blocked = true;
+                    // Orient wall normal in XY back toward prev_pos (handles both front and inverted-winding faces!)
+                    let mut wnx = hit.normal[0];
+                    let mut wny = hit.normal[1];
+                    let wn_len = sqrtf_approx(wnx * wnx + wny * wny).max(1e-4);
+                    wnx /= wn_len;
+                    wny /= wn_len;
+                    if wnx * dir[0] + wny * dir[1] > 0.0 {
+                        wnx = -wnx;
+                        wny = -wny;
+                    }
+                    let safe_t = (hit.t - radius * 0.94).max(0.0);
+                    let mut cx = prev_pos[0] + dir[0] * safe_t;
+                    let mut cy = prev_pos[1] + dir[1] * safe_t;
+                    // Project remaining horizontal movement tangentially along the wall plane
+                    let rem = (move_xy - safe_t).max(0.0);
+                    let rem_dx = dir[0] * rem;
+                    let rem_dy = dir[1] * rem;
+                    let into = rem_dx * wnx + rem_dy * wny;
+                    let sdx = rem_dx - wnx * into;
+                    let sdy = rem_dy - wny * into;
+                    let slide_len = sqrtf_approx(sdx * sdx + sdy * sdy);
+                    if slide_len > 1e-4 {
+                        let sdir = [sdx / slide_len, sdy / slide_len, 0.0];
+                        let s_probe = slide_len + radius * 0.85;
+                        if let Some(sh) = raycast_world([cx, cy, z_waist], sdir, s_probe, world)
+                            .filter(|h| h.normal[2].abs() < 0.55)
+                        {
+                            let s_safe = (sh.t - radius * 0.94).max(0.0).min(slide_len);
+                            cx += sdir[0] * s_safe;
+                            cy += sdir[1] * s_safe;
+                        } else {
+                            cx += sdx;
+                            cy += sdy;
+                        }
+                    }
+                    next_pos[0] = cx;
+                    next_pos[1] = cy;
+                    let vn = vel[0] * wnx + vel[1] * wny;
+                    if vn < 0.0 {
+                        vel[0] -= wnx * vn;
+                        vel[1] -= wny * vn;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut res = resolve_biped_collision_world(next_pos, vel, radius, height, passes.max(2), world);
+
+    // Final airtight anti-tunneling verification against static BSP walls:
+    // If multi-pass pushout in an acute corner still crossed a solid wall, reject horizontal crossing cleanly!
+    if !world.tris.is_empty() {
+        let fdx = res.pos[0] - prev_pos[0];
+        let fdy = res.pos[1] - prev_pos[1];
+        let fdist = sqrtf_approx(fdx * fdx + fdy * fdy);
+        if fdist > 0.01 && fdist < 3.5 {
+            if check_wall_segment(prev_pos, res.pos, world.without_props()).is_some() {
+                res.pos[0] = prev_pos[0];
+                res.pos[1] = prev_pos[1];
+                res.vel[0] = 0.0;
+                res.vel[1] = 0.0;
+                blocked = true;
+            }
+        }
+    }
+    (res, blocked)
+}
+
 pub fn resolve_biped_collision_world(
     mut pos: [f32; 3],
     mut vel: [f32; 3],

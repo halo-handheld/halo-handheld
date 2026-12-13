@@ -98,3 +98,12 @@ Every item MUST be verified both via **host `cargo test` parity traces** AND **4
   - Conforming symmetric `4.5 wu` edge-splitting (`halo-cook`) to eliminate T-junction floor seams.
   - Single-pass pre-baked hardware CLUT palettes for Multiplayer Spartans (zero color flicker) and generous draw budgets so objects/characters never pop in and out.
   - Always verify temporal stability with `python3 tools/dev.py harness <map>` (stored/user `.inp` replays + `ffmpeg` 2-second splices + `debug_metrics.csv`).
+
+---
+
+## 5. OpenCE Host Oracle & Structural Visual Verification (`game-port-parity-oracle`)
+
+See `.agents/skills/game-port-parity-oracle/SKILL.md` for the complete generalized verification methodology:
+- **Tick-by-Tick Oracle Diff (Option 1):** `python3 tools/oracle_diff.py --map <a10|a30|b30> --ticks 1800` compares Mac OpenCE (`.oracle/opence/build/macos/halo`, gitignored) tick-for-tick against `target/release/halo-trace` (running real `halo-sim`) on identical `.inp` replays and Blam! PRNG seed (`1664525 * s + 1013904223`, with separate `local_rng_state` for visual shake).
+- **Zero-Wall-Clipping Invariant:** `wall_crossings == 0` is enforced across player, all AI/NPCs, door pushouts, and cutscene walkers (`crates/halo-sim/src/collision.rs :: sweep_and_resolve_biped_world`, `ai.rs :: compute_nav_waypoint_with_doors_col`, `lib.rs`, `tools/harness.py`, `tools/oracle_diff.py`).
+- **Structural Visual Comparison (Option 3):** `python3 tools/visual_pose_compare.py` grades multi-scale SSIM, 8×6 spatial NCC, Sobel edge overlap, 3×2 regional chroma, and horizon profile against both OpenCE headless renders and retail Xbox captures (`tools/halo_ce_ref/<map>/`), producing a 3-panel diff sheet.

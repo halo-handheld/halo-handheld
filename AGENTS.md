@@ -12,3 +12,9 @@
     - Clear MIPS FPU `FCR31` traps + set Flush-To-Zero (`0x01000000`) at thread entry (real firmware starts with `FCR31=0x00000E00` which powers off on float div-by-zero/overflow/NaN while PPSSPP ignores it!).
     - Never copy textures into cached VRAM mid-frame (`real-hw-gotchas.md` §1a); always flush D-cache before GE reads new data; always restore `sceGuBlendFunc` / `CullFace` / `DepthMask` after fixed-factor blend passes (§1c).
     - Keep open `ms0:` file handles minimal (close stream fds cleanly on mission reload; real PSP allows ~9 handles) and call `scePowerTick(PowerTick::All)` each frame (§8).
+
+13. **OpenCE Host Oracle & Deep Parity Verification (`game-port-parity-oracle` Skill):** Read `.agents/skills/game-port-parity-oracle/SKILL.md` for the full 4-option oracle methodology, zero-wall-clipping invariants (`wall_crossings == 0`), and 10-pillar parity matrix.
+    - **Tick-by-Tick Lockstep Diff (Option 1):** `python3 tools/oracle_diff.py --map <a10|a30|b30> --ticks <N> [--replay <R.inp>]` (runs out-of-tree Mac OpenCE `.oracle/opence/build/macos/halo` vs `target/release/halo-trace`, zero PSP runtime overhead).
+    - **Source-First Porting (Option 2):** Always read the mapped OpenCE C source function before fixing a divergence, then rewrite cleanly in native Rust; cross-check retail video if dev-build quirks differ from retail.
+    - **Structural Visual Pose Comparison (Option 3):** `python3 tools/visual_pose_compare.py --capture-opence --map <M> --port-dir <ppsspp_frames> --sheet <out.png>` (or `--ref-dir tools/halo_ce_ref/<M>/cutscene`) — checks multi-scale SSIM, 8×6 spatial NCC, Sobel edge overlap, 3×2 regional chroma, and vertical horizon profile.
+    - **Zero Wall-Walking Law:** Every character (player, all AI/NPCs, cutscene walkers) runs `sweep_and_resolve_biped_world` + wall-aware navmesh + door-pushout guard; `wall_crossings == 0` is a mandatory hard gate in both `oracle_diff.py` and `tools/harness.py`.
