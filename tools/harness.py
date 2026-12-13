@@ -103,16 +103,17 @@ def build_input_script(scenario: str = "full", duration_s: int = 8, map_name: st
         #   - Ticks 740..1180 (t=24.7..39.3s): Wait through `tutorial_hud_health` + tap/hold [D-Right] for `tutorial_action` cryo exit!
         #   - Ticks 1190..end (t=39.7..48s): Walk out into Cryo Bay with [Face Btns] (Triangle/Circle) & pan across room!
         fill(10, 14, BTN_START)
-        fill(540, 580, 0, 42, 128)    # Look Left
-        fill(580, 625, 0, 214, 128)   # Look Right
-        fill(625, 665, 0, 128, 42)    # Look Up
-        fill(665, 705, 0, 128, 214)   # Look Down
-        fill(705, 735, 0, 128, 96)    # Re-center slightly up toward Tech & booth
-        for t0 in range(740, 1185, 24):
+        # Exact OpenCE longest_permutation_ms dialog timings: Sam finishes wake-up ~t=585 -> look test across t=590..785!
+        fill(590, 635, 0, 42, 128)    # Look Left
+        fill(635, 680, 0, 214, 128)   # Look Right
+        fill(680, 725, 0, 128, 42)    # Look Up
+        fill(725, 770, 0, 128, 214)   # Look Down
+        fill(770, 795, 0, 128, 96)    # Re-center toward Tech & booth
+        for t0 in range(800, 1245, 24):
             fill(t0, t0 + 12, BTN_RIGHT, 128, 128)  # [D-Right] retail cryo-tube exit!
-        fill(1190, 1290, BTN_TRIANGLE, 128, 128)    # Step forward off cryo ramp onto Cryo Bay floor
-        fill(1290, 1365, BTN_TRIANGLE | BTN_CIRCLE, 156, 128)  # Stride toward red_square / Tech
-        fill(1365, total_ticks, BTN_TRIANGLE, 98, 124)         # Pan across Cryo Bay consoles & glass booth
+        fill(1250, 1335, BTN_TRIANGLE, 128, 128)    # Step forward off cryo ramp onto Cryo Bay floor
+        fill(1335, 1395, BTN_TRIANGLE | BTN_CIRCLE, 156, 128)  # Stride toward red_square / Tech
+        fill(1395, total_ticks, BTN_TRIANGLE, 98, 124)         # Pan across Cryo Bay consoles & glass booth
         return ticks
     elif scenario == "cutscene":
         if map_name == "a10":
@@ -1037,10 +1038,16 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     timeout_s = max(20, int(est_s * 3.5) + 12)
     print(f"[harness:{map_name}/{scenario}] Replaying {num_ticks} ticks ({est_s:.1f}s) in PPSSPP (timeout {timeout_s}s)...")
     t0 = time.time()
+    fgb = os.path.expanduser("~/.config/ppsspp/PSP/SYSTEM/FailedGraphicsBackends.txt")
+    if os.path.exists(fgb):
+        try: os.remove(fgb)
+        except OSError: pass
+    run_env = dict(os.environ, SDL_AUDIODRIVER="dummy")
     proc = subprocess.Popen(
         [PPSSPP, "--windowed", "--xres", "480", "--yres", "272", eboot],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=run_env,
     )
     deadline = t0 + timeout_s
     target_lines = num_ticks + 1

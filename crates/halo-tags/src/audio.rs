@@ -17,6 +17,8 @@ pub struct ExtractedSound {
     /// Raw Xbox IMA ADPCM bytes (either permutation 0 for SFX/dialogue, or all permutations chained for music).
     pub adpcm_data: Vec<u8>,
     pub permutation_count: usize,
+    /// Retail `snd!` `+0x84` `longest_permutation_length` in milliseconds (exact OpenCE `game_sound.c:542` duration!).
+    pub longest_permutation_ms: u32,
 }
 
 fn r_u32(buf: &[u8], off: usize) -> Option<u32> {
@@ -69,6 +71,7 @@ pub fn extract_sound_by_name(
     let enc_enum = r_i16(&map.data, doff + 0x6C).unwrap_or(0);
     let channels: u8 = if enc_enum == 1 { 2 } else { 1 };
     let compression = r_i16(&map.data, doff + 0x6E).unwrap_or(1);
+    let longest_permutation_ms = r_u32(&map.data, doff + 0x84).unwrap_or(0);
 
     let pr_cnt = r_u32(&map.data, doff + 0x98)? as usize;
     let pr_va = r_u32(&map.data, doff + 0x9C)?;
@@ -121,6 +124,7 @@ pub fn extract_sound_by_name(
         max_dist,
         adpcm_data,
         permutation_count: pm_cnt,
+        longest_permutation_ms,
     })
 }
 
@@ -164,6 +168,7 @@ pub fn extract_sound_chain_by_perm_name(
     let enc_enum = r_i16(&map.data, doff + 0x6C).unwrap_or(0);
     let channels: u8 = if enc_enum == 1 { 2 } else { 1 };
     let compression = r_i16(&map.data, doff + 0x6E).unwrap_or(1);
+    let longest_permutation_ms = r_u32(&map.data, doff + 0x84).unwrap_or(0);
 
     let pr_cnt = r_u32(&map.data, doff + 0x98)? as usize;
     let pr_va = r_u32(&map.data, doff + 0x9C)?;
@@ -216,5 +221,6 @@ pub fn extract_sound_chain_by_perm_name(
         max_dist,
         adpcm_data,
         permutation_count: matched,
+        longest_permutation_ms,
     })
 }

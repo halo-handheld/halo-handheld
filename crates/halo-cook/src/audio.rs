@@ -63,10 +63,17 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::ShieldDepleted => (&[r"sound\sfx\ui\shield_depleted"], false, false),
         SoundId::ShieldCharge => (&[r"sound\sfx\ui\shield_charge"], false, false),
         SoundId::Footstep => (&[r"sound\sfx\impulse\footsteps\cyborg\grtcement\walk", r"sound\sfx\impulse\footsteps\cyborg\dirt\walk"], false, false),
-        SoundId::ElitePain => (&[r"sound\dialog\elite\conditional\combat2\involuntary\painmajor"], false, false),
-        SoundId::EliteDeath => (&[r"sound\dialog\elite\conditional\combat2\involuntary\deathquiet"], false, false),
-        SoundId::GruntPain => (&[r"sound\dialog\grunt\conditional\combat2\involuntary\pain_body_major"], false, false),
+        SoundId::ElitePain => (&[r"sound\dialog\elite\conditional\combat2\involuntary\painmajor", r"sound\dialog\elite\conditional\combat2\involuntary\painminor"], false, false),
+        SoundId::EliteDeath => (&[r"sound\dialog\elite\conditional\combat2\involuntary\deathviolent", r"sound\dialog\elite\conditional\combat2\involuntary\deathinstant", r"sound\dialog\elite\conditional\combat2\involuntary\deathquiet"], false, false),
+        SoundId::GruntPain => (&[r"sound\dialog\grunt\conditional\combat2\involuntary\pain_body_major", r"sound\dialog\grunt\conditional\combat2\involuntary\pain_body_minor"], false, false),
+        SoundId::GruntDeath => (&[r"sound\dialog\grunt\conditional\combat2\involuntary\death_violent", r"sound\dialog\grunt\conditional\combat2\involuntary\death_instant", r"sound\dialog\grunt\conditional\combat2\involuntary\death_quiet"], false, false),
         SoundId::GruntFlee => (&[r"sound\dialog\grunt\conditional\combat2\armsflailing\panic_run_away"], false, false),
+        SoundId::JackalPain => (&[r"sound\dialog\jackal\combat2\involuntary\pain_body_major", r"sound\dialog\jackal\combat2\involuntary\scream_pain", r"sound\dialog\jackal\combat2\involuntary\pain_body_minor"], false, false),
+        SoundId::JackalDeath => (&[r"sound\dialog\jackal\combat2\involuntary\death_violent", r"sound\dialog\jackal\combat2\involuntary\death_instant", r"sound\dialog\jackal\combat2\involuntary\death_quiet"], false, false),
+        SoundId::HunterPain => (&[r"sound\dialog\hunter\involuntary\pain_major", r"sound\dialog\hunter\involuntary\pain_minor"], false, false),
+        SoundId::HunterDeath => (&[r"sound\dialog\hunter\involuntary\death_violent", r"sound\dialog\hunter\involuntary\death_instant_1", r"sound\dialog\hunter\involuntary\death_falling"], false, false),
+        SoundId::NeedlerFire => (&[r"sound\sfx\weapons\needler\fire"], false, false),
+        SoundId::NeedlerSupercombine => (&[r"sound\sfx\impulse\impacts\needler_super_expl", r"sound\sfx\weapons\needler\expl"], false, false),
         SoundId::MarinePain => (&[r"sound\dialog\marines\bisenti\conditional\combat2\involuntary\painmajor"], false, false),
         SoundId::WarthogEngine => (&[r"sound\sfx\vehicles\warthog_7_engine"], false, true),
         SoundId::WarthogChaingun => (&[r"sound\sfx\weapons\chaingun\fire"], false, false),
@@ -461,6 +468,7 @@ pub fn cook_ui_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
             max_dist: 0.0,
             adpcm_data: combined_44k,
             permutation_count: 1,
+            longest_permutation_ms: 0,
         };
         let (adpcm, channels, snr) = normalize_sound(&fake, true);
         music_snr_db = snr;
@@ -693,7 +701,13 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
             continue;
         }
         let duration_ms = ((blocks * XBOX_ADPCM_BLOCK_SAMPLES) as u64 * 1000 / 22_050) as u32;
-        let duration_ticks = ((duration_ms as u64 * 30 + 500) / 1000).clamp(15, 6000) as u16;
+        // Exact OpenCE `game_sound.c:542` (`definition->longest_permutation_length * TICKS_PER_SECOND / 1000`)
+        // so HaloScript `(sleep (sound_impulse_time ...))` matches retail Halo CE to the exact tick!
+        let duration_ticks = if !*is_loop && snd.longest_permutation_ms > 0 && snd.longest_permutation_ms < 120_000 {
+            ((snd.longest_permutation_ms as u64 * 30) / 1000).clamp(1, 6000) as u16
+        } else {
+            ((duration_ms as u64 * 30 + 500) / 1000).clamp(15, 6000) as u16
+        };
         let sh = StreamHeader {
             magic: STREAM_MAGIC,
             version: STREAM_VERSION,

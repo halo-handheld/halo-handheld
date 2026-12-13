@@ -225,6 +225,49 @@ fn main() {
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer();
         }
+        // Mirror halo-psp `player_in_cryotube` scripted seat tracking (e.g. b30 Echo 419 `p-riderlf`)
+        if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
+            let cidx = world.hs_vm.cryotube_name_idx as u16;
+            if let Some((vpos, vyaw)) = world.hs_vm.resolve_obj_world_pose(cidx, prop_pls) {
+                let pi = world.player_index;
+                if world.script_vm.mission_id == 3 {
+                    let (pfwd, pup) = world.hs_vm.get_obj_override(cidx)
+                        .filter(|o| o.plane_init)
+                        .map(|o| (o.plane_fwd, o.plane_up))
+                        .unwrap_or_else(|| {
+                            let (sy, cy) = vyaw.sin_cos();
+                            ([cy, sy, 0.0], [0.0, 0.0, 1.0])
+                        });
+                    let pleft = [
+                        pup[1]*pfwd[2] - pup[2]*pfwd[1],
+                        pup[2]*pfwd[0] - pup[0]*pfwd[2],
+                        pup[0]*pfwd[1] - pup[1]*pfwd[0],
+                    ];
+                    let off = [0.510f32, 0.575f32, 1.060f32];
+                    let eye = [
+                        vpos[0] + pfwd[0]*off[0] + pleft[0]*off[1] + pup[0]*off[2],
+                        vpos[1] + pfwd[1]*off[0] + pleft[1]*off[1] + pup[1]*off[2],
+                        vpos[2] + pfwd[2]*off[0] + pleft[2]*off[1] + pup[2]*off[2],
+                    ];
+                    world.bipeds[pi].pos = [eye[0], eye[1], (eye[2] - 0.62).max(vpos[2])];
+                    world.bipeds[pi].vel = [0.0; 3];
+                    world.bipeds[pi].on_ground = true;
+                    // Look aft out the open troop-bay ramp
+                    let lf = [-0.946f32, -0.313f32, -0.100f32];
+                    let wf = [
+                        pfwd[0]*lf[0] + pleft[0]*lf[1] + pup[0]*lf[2],
+                        pfwd[1]*lf[0] + pleft[1]*lf[1] + pup[1]*lf[2],
+                        pfwd[2]*lf[0] + pleft[2]*lf[1] + pup[2]*lf[2],
+                    ];
+                    world.bipeds[pi].yaw = wf[1].atan2(wf[0]);
+                    world.bipeds[pi].pitch = wf[2].clamp(-0.99, 0.99).asin();
+                } else {
+                    world.bipeds[pi].pos = vpos;
+                    world.bipeds[pi].yaw = vyaw;
+                    world.bipeds[pi].vel = [0.0; 3];
+                }
+            }
+        }
 
         // 4. Emit golden JSONL row matching OpenCE oracle_trace.c schema 1:1
         let pl = &world.bipeds[world.player_index];

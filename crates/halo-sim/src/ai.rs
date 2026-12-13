@@ -202,6 +202,7 @@ pub struct AiStepStats {
     pub updated_10hz: usize,
     pub updated_2hz: usize,
     pub shots_fired: usize,
+    pub player_shots_fired: usize,
     pub grenades_thrown: usize,
 }
 
@@ -1537,19 +1538,19 @@ impl World {
             let t_eye = self.bipeds[ti].eye_pos();
             let t_vel = self.bipeds[ti].vel;
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
-                4 => (1u8, 18u8, 62u8, 42.0f32, 0.085f32), // Sniper Rifle: deliberate single shots, dodgeable cadence!
-                5 => (5u8, 5u8, 52u8, 12.5f32, 0.165f32),  // Covenant Needler: iconic 5-needle pink homing bursts!
-                2 => (3u8, 6u8, 46u8, 10.5f32, 0.175f32),  // Plasma Rifle
-                3 => (2u8, 9u8, 48u8, 9.0f32, 0.185f32),   // Plasma Pistol
-                0 => (4u8, 5u8, 46u8, 17.5f32, 0.185f32),  // Assault Rifle: controlled 4-rd bursts w/ breathing pause
-                1 => (2u8, 11u8, 48u8, 19.5f32, 0.145f32), // M6D Pistol: rhythmic 2-shot taps
-                _ => (3u8, 7u8, 44u8, 15.0f32, 0.165f32),
+                4 => (1u8, 22u8, 82u8, 38.0f32, 0.115f32), // Sniper Rifle: deliberate single shots, fair cadence
+                5 => (3u8, 6u8, 76u8, 11.5f32, 0.210f32),  // Covenant Needler: 3-needle bursts w/ generous breathing pause
+                2 => (3u8, 7u8, 62u8, 9.8f32, 0.220f32),   // Plasma Rifle: classic dodgeable Halo CE plasma bursts
+                3 => (2u8, 10u8, 66u8, 8.5f32, 0.230f32),  // Plasma Pistol
+                0 => (3u8, 6u8, 62u8, 16.5f32, 0.220f32),  // Assault Rifle: crisp 3-rd bursts (no tracer spam)
+                1 => (2u8, 12u8, 64u8, 18.5f32, 0.180f32), // M6D Pistol
+                _ => (3u8, 8u8, 60u8, 14.5f32, 0.210f32),
             };
             let diff_lead = match self.difficulty {
-                pack_format::campaign::Difficulty::Easy => 0.25f32,
-                pack_format::campaign::Difficulty::Normal => 0.42f32,
-                pack_format::campaign::Difficulty::Heroic => 0.72f32,
-                pack_format::campaign::Difficulty::Legendary => 0.95f32,
+                pack_format::campaign::Difficulty::Easy => 0.10f32,
+                pack_format::campaign::Difficulty::Normal => 0.22f32,
+                pack_format::campaign::Difficulty::Heroic => 0.62f32,
+                pack_format::campaign::Difficulty::Legendary => 0.92f32,
             };
             let lead_skill = match actor_kind {
                 7 => 0.75 * diff_lead,
@@ -1595,17 +1596,31 @@ impl World {
                     return;
                 }
 
-                let gren_chance = if is_mp_bot { 15u32 } else { 32u32 };
+                let gren_chance = if is_mp_bot {
+                    10u32
+                } else {
+                    match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 5u32,
+                        pack_format::campaign::Difficulty::Normal => 10u32,
+                        pack_format::campaign::Difficulty::Heroic => 22u32,
+                        pack_format::campaign::Difficulty::Legendary => 34u32,
+                    }
+                };
                 if self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
                     && (self.ai[idx].react_ticks == 0 || !is_mp_bot)
-                    && dist >= 2.5
+                    && dist >= 3.0
                     && dist <= 10.5
                 {
                     let roll = self.next_rand_u32() % 100;
                     if roll < gren_chance {
                         self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = if is_mp_bot { 540 } else { 360 };
+                        self.ai[idx].grenade_cd = match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 720,
+                            pack_format::campaign::Difficulty::Normal => 600,
+                            pack_format::campaign::Difficulty::Heroic => 420,
+                            pack_format::campaign::Difficulty::Legendary => 300,
+                        };
                         let inv_d = 1.0 / dist.max(0.1);
                         let speed = (dist * 1.15).clamp(4.8, 8.6);
                         let gpos = [
@@ -1639,13 +1654,26 @@ impl World {
                 }
 
                 if self.ai[idx].fire_cd == 0 && self.ai[idx].react_ticks == 0 && self.bipeds[idx].flinch_ticks == 0 && dyaw.abs() < 0.55 {
-                    let diff_scale = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 1.50f32,
-                        pack_format::campaign::Difficulty::Normal => 1.22f32,
-                        pack_format::campaign::Difficulty::Heroic => 0.85f32,
-                        pack_format::campaign::Difficulty::Legendary => 0.58f32,
+                    // Authentic Halo CE simultaneous-attacker director cap against the player so large squads
+                    // stagger their bursts instead of melting Chief in unison!
+                    let max_p_shots = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 1usize,
+                        pack_format::campaign::Difficulty::Normal => 1usize,
+                        pack_format::campaign::Difficulty::Heroic => 2usize,
+                        pack_format::campaign::Difficulty::Legendary => 4usize,
                     };
-                    let pause_cd = ((base_pause_cd as f32) * diff_scale).clamp(14.0, 88.0) as u8;
+                    if ti == self.player_index && stats.player_shots_fired >= max_p_shots {
+                        self.ai[idx].fire_cd = 12 + (self.next_rand_u32() % 18) as u8;
+                        return;
+                    }
+                    let (spread_mul, pause_mul) = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => (1.95f32, 1.75f32),
+                        pack_format::campaign::Difficulty::Normal => (1.55f32, 1.48f32),
+                        pack_format::campaign::Difficulty::Heroic => (0.95f32, 0.92f32),
+                        pack_format::campaign::Difficulty::Legendary => (0.65f32, 0.65f32),
+                    };
+                    let diff_scale = spread_mul;
+                    let pause_cd = ((base_pause_cd as f32) * pause_mul).clamp(18.0, 145.0) as u8;
                     if self.ai[idx].burst_rem == 0 {
                         self.ai[idx].burst_rem = burst_len;
                     }
@@ -1695,7 +1723,7 @@ impl World {
                     self.bipeds[idx].fire_anim_ticks = 8;
                     let asid = match weapon_kind {
                         4 => pack_format::SoundId::SniperFire,
-                        5 => pack_format::SoundId::PlasmaPistolFire,
+                        5 => pack_format::SoundId::NeedlerFire,
                         2 => pack_format::SoundId::PlasmaRifleFire,
                         3 => pack_format::SoundId::PlasmaPistolFire,
                         1 => pack_format::SoundId::PistolFire,
@@ -1703,10 +1731,13 @@ impl World {
                     };
                     self.audio_queue.push_3d(asid, muzzle, 0.8);
 
-                    let flash_col = if weapon_kind == 5 { 0xFFFF_40FF } else if weapon_kind >= 2 { 0xFFFF_D040 } else { 0xE040_D0FF };
-                    self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.045, 2);
+                    let flash_col = if weapon_kind == 5 { 0x90FF_50FF } else if weapon_kind >= 2 { 0x90FF_D048 } else { 0x7850_C8F0 };
+                    self.spawn_particle(muzzle, [0.0, 0.0, 0.10], flash_col, 0.030, 1);
                     self.emit_sound(muzzle, 14.0, my_team);
                     stats.shots_fired += 1;
+                    if ti == self.player_index {
+                        stats.player_shots_fired += 1;
+                    }
 
                     self.ai[idx].burst_rem -= 1;
                     self.ai[idx].fire_cd = if self.ai[idx].burst_rem == 0 {

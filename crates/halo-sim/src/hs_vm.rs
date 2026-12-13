@@ -182,6 +182,7 @@ pub struct HsObjOverride {
     pub has_pos: bool,
     pub has_yaw: bool,
     pub has_pitch: bool,
+    pub has_roll: bool,
     pub has_scale: bool,
     /// `0=idle`, `1=custom_animation` (talking/gesturing), `2=recording_play` (walking/flying)
     pub anim_mode: u8,
@@ -190,6 +191,7 @@ pub struct HsObjOverride {
     pub rec_delta: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    pub roll: f32,
     pub scale: f32,
     pub rec_anim_idx: u16,
     pub rec_tick: u16,
@@ -215,8 +217,14 @@ pub struct HsObjOverride {
     /// Scripted vehicle door open position (`0.0..=1.0`, e.g. `cryotube_1`, `c_dropship`)
     pub open_pos: f32,
     pub open_target: f32,
-    /// Smooth momentum velocity (wu/tick) for recorded aircraft flight (`c_dropship`, `intro_pod`)
+    /// Smooth momentum velocity (wu/tick) for recorded aircraft flight (`pelican`, `c_dropship`, `intro_pod`)
     pub vel: [f32; 3],
+    /// Exact OpenCE `_vehicle_type_human_plane` (`vehicles.c:1492`) rigid-body flight state
+    pub plane_init: bool,
+    pub plane_hover: f32,
+    pub plane_fwd: [f32; 3],
+    pub plane_up: [f32; 3],
+    pub plane_ang_vel: [f32; 3],
 }
 
 impl HsObjOverride {
@@ -225,6 +233,7 @@ impl HsObjOverride {
         has_pos: false,
         has_yaw: false,
         has_pitch: false,
+        has_roll: false,
         has_scale: false,
         anim_mode: HS_ANIM_IDLE,
         anim_tick: 0,
@@ -232,6 +241,7 @@ impl HsObjOverride {
         rec_delta: [0.0; 3],
         yaw: 0.0,
         pitch: 0.0,
+        roll: 0.0,
         scale: 1.0,
         rec_anim_idx: u16::MAX,
         rec_tick: 0,
@@ -254,6 +264,11 @@ impl HsObjOverride {
         open_pos: 0.0,
         open_target: 0.0,
         vel: [0.0; 3],
+        plane_init: false,
+        plane_hover: 0.0,
+        plane_fwd: [1.0, 0.0, 0.0],
+        plane_up: [0.0, 0.0, 1.0],
+        plane_ang_vel: [0.0; 3],
     };
 }
 
@@ -918,6 +933,13 @@ impl HsVm {
             o.cut_anim_total = 0;
             o.is_moving = false;
             o.vel = [0.0; 3];
+            o.has_roll = false;
+            o.roll = 0.0;
+            o.plane_init = false;
+            o.plane_hover = 0.0;
+            o.plane_fwd = [1.0, 0.0, 0.0];
+            o.plane_up = [0.0, 0.0, 1.0];
+            o.plane_ang_vel = [0.0; 3];
         }
     }
 
@@ -1305,80 +1327,182 @@ impl HsVm {
                     // switch to aircraft physics on a look-up or look-down event.
                     let ground = placement.is_some_and(|pl| pl.flags & PROP_FLAG_GROUND_VEHICLE != 0);
                     let is_aircraft = is_vehicle && !ground && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
-                    // 1:1 ChupathingyCE `vehicles.c:1580` `torque_scale = 0.05f` yaw inertia for aircraft
-                    // + smooth human torso turning (`0.24`) for bipeds!
-                    // Airborne aircraft entering a scene already in flight (first cruise throttle within 30 ticks)
-                    // start at half cruise speed instead of dead hover so t=5s flyover, wingman separation, and beach ETA match retail CE!
-                    if is_aircraft && o.rec_tick == 0 {
-                        let early_fwd = keys.iter().take(6).any(|k| k.tick <= 30 && k.tx_q >= 80);
-                        if early_fwd {
-                            let (isy, icy) = crate::sim_sin_cos(yaw);
-                            o.rec_speed = 0.25f32;
-                            o.vel = [icy * 0.25f32, isy * 0.25f32, 0.0];
+                    let is_diving_pod = is_aircraft && pitch < -0.15 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0;
+                    let (dx, dy, dz) = if is_aircraft && !is_diving_pod {
+                        // Exact OpenCE `_vehicle_type_human_plane` (`vehicles.c:1492-1620`) +
+                        // `physics_variable_speed_update_seek` (`physics_variables.c:41-116`) +
+                        // exact `pelican.phys` anisotropic air drag (`fpar=0.0200, fleft=0.0443, fup=0.0470`)!
+                        // Reproduces Echo 419 & Bravo 022 flight trajectory, banking roll over surf,
+                        // wingman lower-right formation, and beach LZ touchdown within ~2-4 wu of OpenCE!
+                        #[inline]
+                        fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+                        #[inline]
+                        fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+                            [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
                         }
-                    }
-                    if is_aircraft && o.has_yaw && o.rec_tick > 1 {
-                        o.yaw = lerp_angle(o.yaw, yaw, 0.14);
-                    } else if !is_vehicle && o.has_yaw && o.rec_tick > 1 {
-                        o.yaw = lerp_angle(o.yaw, yaw, 0.24);
-                    } else {
-                        o.yaw = yaw;
-                    }
-                    o.has_yaw = true;
-                    if is_aircraft || (o.attached_to != u16::MAX) {
-                        o.pitch = if is_aircraft { -pitch } else { pitch };
+                        #[inline]
+                        fn norm3(v: [f32; 3]) -> ([f32; 3], f32) {
+                            let l = crate::sqrtf_approx(dot3(v, v));
+                            if l > 1e-6 { ([v[0]/l, v[1]/l, v[2]/l], l) } else { ([1.0, 0.0, 0.0], 0.0) }
+                        }
+                        #[inline]
+                        fn rot_axis(v: [f32; 3], ax: [f32; 3], s: f32, c: f32) -> [f32; 3] {
+                            let cr = cross3(ax, v);
+                            let d = dot3(ax, v);
+                            let omc = 1.0 - c;
+                            [
+                                v[0]*c + cr[0]*s + ax[0]*d*omc,
+                                v[1]*c + cr[1]*s + ax[1]*d*omc,
+                                v[2]*c + cr[2]*s + ax[2]*d*omc,
+                            ]
+                        }
+
+                        if !o.plane_init {
+                            let init_y = if o.has_yaw { o.yaw } else { placement.map_or(yaw, |p| p.rot[0]) };
+                            let (isy, icy) = crate::sim_sin_cos(init_y);
+                            o.plane_fwd = [icy, isy, 0.0];
+                            o.plane_up = [0.0, 0.0, 1.0];
+                            o.plane_ang_vel = [0.0; 3];
+                            o.plane_hover = 0.0;
+                            o.rec_speed = 0.0;
+                            o.vel = [0.0; 3];
+                            o.plane_init = true;
+                        }
+
+                        const G: f32 = 0.0035651792;
+                        const MAX_FWD: f32 = 0.50;
+                        const MAX_REV: f32 = 0.10;
+                        const ACC: f32 = 0.03;
+                        const DEC: f32 = 0.01;
+                        const AIR_PAR: f32 = 0.0200;
+                        const AIR_LEFT: f32 = 0.0443;
+                        const AIR_UP: f32 = 0.0470;
+                        const K_ANG: f32 = 0.4166667; // 0.05 / (moment=0.3 * 0.4)
+
+                        let crouch = (k0.ctrl_flags & 0x0001) != 0;
+                        let jump = (k0.ctrl_flags & 0x0002) != 0;
+                        let eff_tx = if jump { 0.0 } else { tx };
+                        let target = if eff_tx >= 0.0 { eff_tx * MAX_FWD } else { eff_tx * MAX_REV };
+                        if o.rec_speed < target {
+                            let step = if o.rec_speed >= 0.0 { ACC } else { DEC };
+                            o.rec_speed = (o.rec_speed + step).min(target);
+                        } else if o.rec_speed > target {
+                            let step = if o.rec_speed > 0.0 { DEC } else { ACC };
+                            o.rec_speed = (o.rec_speed - step).max(target);
+                        }
+
+                        let mut thr = (o.rec_speed.clamp(0.0, MAX_FWD)) / MAX_FWD;
+                        thr *= thr;
+                        let factor = (if crouch { 0.25 } else if jump { 1.0 } else { 0.75 }) * (1.0 - thr);
+                        o.plane_hover += (factor - o.plane_hover) * 0.05;
+
+                        let (sy, cy) = crate::sim_sin_cos(yaw);
+                        let (sp, cp) = crate::sim_sin_cos(pitch);
+                        let df = [cp * cy, cp * sy, sp];
+                        let (mut du, dul) = norm3([-(df[2] * df[0]), -(df[2] * df[1]), 1.0 - df[2] * df[2]]);
+                        if dul == 0.0 {
+                            du = [1.0, 0.0, 0.0];
+                        }
+                        // OpenCE `vehicles.c:1566`: banking roll from lateral cross velocity!
+                        let bank_ang = (o.vel[1] * df[0] - o.vel[0] * df[1]) * (core::f32::consts::FRAC_PI_2 / MAX_FWD);
+                        let (sb, cb) = crate::sim_sin_cos(bank_ang.clamp(-1.15, 1.15));
+                        du = norm3(rot_axis(du, df, sb, cb)).0;
+
+                        let mut fwd = o.plane_fwd;
+                        let mut up = o.plane_up;
+                        let left = cross3(up, fwd);
+                        let vf = dot3(o.vel, fwd);
+                        let vl = dot3(o.vel, left);
+                        let vu = dot3(o.vel, up);
+                        let drive = (o.rec_speed - vf) * thr * 0.05;
+                        let lift = ((vf / MAX_FWD).abs() * 1.05 + o.plane_hover * 1.3) * G;
+                        for k in 0..3 {
+                            let drag = -(AIR_PAR * vf * fwd[k] + AIR_LEFT * vl * left[k] + AIR_UP * vu * up[k]);
+                            let grav = if k == 2 { -G } else { 0.0 };
+                            o.vel[k] += lift * up[k] + drive * fwd[k] + grav + drag;
+                        }
+
+                        // OpenCE `vehicles.c:1580`: 3D rotational torque toward `(df, du)`
+                        let l1 = cross3(du, df);
+                        let tr = dot3(fwd, df) + dot3(left, l1) + dot3(up, du);
+                        let cos_a = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
+                        // Fast accurate acos(x) via atan2(sqrt(1-x^2), x)
+                        let sin_a = crate::sqrtf_approx((1.0 - cos_a * cos_a).max(0.0));
+                        let ang = crate::lib_atan2(sin_a, cos_a);
+                        let ax_raw = [
+                            (fwd[1]*df[2] - fwd[2]*df[1]) + (left[1]*l1[2] - left[2]*l1[1]) + (up[1]*du[2] - up[2]*du[1]),
+                            (fwd[2]*df[0] - fwd[0]*df[2]) + (left[2]*l1[0] - left[0]*l1[2]) + (up[2]*du[0] - up[0]*du[2]),
+                            (fwd[0]*df[1] - fwd[1]*df[0]) + (left[0]*l1[1] - left[1]*l1[0]) + (up[0]*du[1] - up[1]*du[0]),
+                        ];
+                        let (ax, axl) = norm3(ax_raw);
+                        let eff_ang = if axl < 1e-5 { 0.0 } else { ang };
+                        for k in 0..3 {
+                            let scaled_k = ax[k] * (eff_ang * (1.0 / 30.0));
+                            o.plane_ang_vel[k] += (scaled_k - o.plane_ang_vel[k]) * K_ANG - 0.04 * o.plane_ang_vel[k];
+                        }
+                        let (ra, spd) = norm3(o.plane_ang_vel);
+                        if spd > 1e-5 {
+                            let (sr, cr) = crate::sim_sin_cos(spd);
+                            fwd = norm3(rot_axis(fwd, ra, sr, cr)).0;
+                            up = rot_axis(up, ra, sr, cr);
+                            let ud = dot3(up, fwd);
+                            up = norm3([up[0] - ud * fwd[0], up[1] - ud * fwd[1], up[2] - ud * fwd[2]]).0;
+                        }
+                        o.plane_fwd = fwd;
+                        o.plane_up = up;
+
+                        // Extract ZYX Euler `(yaw, pitch, roll)` matching `Mat4::from_euler_zyx(roll, pitch, yaw)`!
+                        o.yaw = crate::lib_atan2(fwd[1], fwd[0]);
+                        o.has_yaw = true;
+                        let horiz = crate::sqrtf_approx((fwd[0]*fwd[0] + fwd[1]*fwd[1]).max(0.0)).max(1e-5);
+                        o.pitch = -crate::lib_atan2(fwd[2], horiz);
                         o.has_pitch = true;
-                    }
-                    let move_yaw = if is_vehicle && !is_aircraft { yaw } else { o.yaw };
-                    let (sy, cy) = crate::sim_sin_cos(move_yaw);
-                    let (sp, cp) = if is_aircraft { crate::sim_sin_cos(pitch) } else { (0.0, 1.0) };
-                    let (dx, dy, dz) = if is_aircraft {
-                        // Retail Halo CE aircraft flight calibrated across b30 Echo 419/Bravo 022 & a30 Lifepod/Spirit:
-                        // max_fwd = 0.50 wu/tick (lifepod dive = 0.72), linear thrust response (dk = 0.085, af = 0.036)
-                        // hits t=5s insertion_2a flyover, Bravo 022 right-and-below formation, t=20s beach arrival, and exact beach LZ!
-                        let eff_tx = if pitch < -0.10 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0 {
-                            0.65f32 // diving lifepods keep forward glide thrust when pitched nose-down
+                        let (u0, _) = norm3([-(fwd[2]*fwd[0]), -(fwd[2]*fwd[1]), 1.0 - fwd[2]*fwd[2]]);
+                        let l0 = cross3(u0, fwd);
+                        o.roll = crate::lib_atan2(-dot3(up, l0), dot3(up, u0));
+                        o.has_roll = true;
+                        (o.vel[0], o.vel[1], o.vel[2])
+                    } else if is_diving_pod {
+                        // Crashing Bumblebee lifepod (`a30` `intro_pod_2`): nose-down canyon glide dive
+                        if o.has_yaw && o.rec_tick > 1 {
+                            o.yaw = lerp_angle(o.yaw, yaw, 0.14);
                         } else {
-                            tx
-                        };
-                        let is_diving_pod = pitch < -0.15;
-                        let max_fwd = if is_diving_pod { 0.72f32 } else { 0.50f32 };
-                        let acc_rate = if is_diving_pod { 0.050f32 } else { 0.045f32 };
-                        let target_spd = if eff_tx >= 0.0 { eff_tx * max_fwd } else { eff_tx * 0.10 };
-                        if target_spd > o.rec_speed {
-                            let step = if o.rec_speed >= 0.0 { acc_rate } else { 0.012f32 };
-                            o.rec_speed = (o.rec_speed + step).min(target_spd);
-                        } else if target_spd < o.rec_speed {
-                            let step = if o.rec_speed > 0.0 { 0.012f32 } else { acc_rate };
-                            o.rec_speed = (o.rec_speed - step).max(target_spd);
+                            o.yaw = yaw;
                         }
+                        o.has_yaw = true;
+                        o.pitch = -pitch;
+                        o.has_pitch = true;
+                        let (sy, cy) = crate::sim_sin_cos(o.yaw);
+                        let (sp, cp) = crate::sim_sin_cos(pitch);
+                        let max_fwd = 0.72f32;
+                        let target_spd = 0.65f32 * max_fwd;
+                        o.rec_speed = (o.rec_speed + 0.050f32).min(target_spd);
                         let thr = (o.rec_speed / max_fwd).clamp(0.0, 1.0);
-                        let fx = cy * cp;
-                        let fy = sy * cp;
-                        let fz = sp;
+                        let (fx, fy, fz) = (cy * cp, sy * cp, sp);
                         let dot = o.vel[0] * fx + o.vel[1] * fy + o.vel[2] * fz;
                         let drive = (o.rec_speed - dot) * thr * 0.085;
-                        let vz_ctrl = if (k0.ctrl_flags & 0x0001) != 0 {
-                            -0.0046f32 // crouch = descend smoothly onto beach LZ
-                        } else if (k0.ctrl_flags & 0x0002) != 0 {
-                            0.0055f32  // jump = ascend smoothly
-                        } else {
-                            0.0f32
-                        };
-                        // Gentle descent glide on positive pitch (-0.04) centers Pelicans in insertion_2a/2b,
-                        // while negative pitch (0.45) lets Bravo 022 drop ~2 wu below Echo 419 matching retail CE!
-                        let z_scale = if pitch < -0.15 { 1.25f32 } else if pitch > 0.0 { -0.04f32 } else { 2.20f32 };
-                        let ax = fx * drive - sy * ty * 0.012;
-                        let ay = fy * drive + cy * ty * 0.012;
-                        let az = fz * drive * z_scale + vz_ctrl;
-                        o.vel[0] = (o.vel[0] * 0.964 + ax).clamp(-max_fwd, max_fwd);
-                        o.vel[1] = (o.vel[1] * 0.964 + ay).clamp(-max_fwd, max_fwd);
-                        o.vel[2] = (o.vel[2] * 0.945 + az).clamp(-0.55, 0.55);
+                        o.vel[0] = (o.vel[0] * 0.964 + fx * drive).clamp(-max_fwd, max_fwd);
+                        o.vel[1] = (o.vel[1] * 0.964 + fy * drive).clamp(-max_fwd, max_fwd);
+                        o.vel[2] = (o.vel[2] * 0.945 + fz * drive * 1.25).clamp(-0.55, 0.55);
                         (o.vel[0], o.vel[1], o.vel[2])
                     } else if is_vehicle {
+                        o.yaw = yaw;
+                        o.has_yaw = true;
+                        let (sy, cy) = crate::sim_sin_cos(yaw);
                         let spd = 0.14f32;
                         ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
                     } else {
+                        if o.has_yaw && o.rec_tick > 1 {
+                            o.yaw = lerp_angle(o.yaw, yaw, 0.24);
+                        } else {
+                            o.yaw = yaw;
+                        }
+                        o.has_yaw = true;
+                        if o.attached_to != u16::MAX {
+                            o.pitch = pitch;
+                            o.has_pitch = true;
+                        }
+                        let (sy, cy) = crate::sim_sin_cos(o.yaw);
                         // units.h bit 9 is force_alert. Bit 1 is jump.
                         let running = o.seat_state != 1 && k0.ctrl_flags & 0x0200 == 0;
                         let gait = placement

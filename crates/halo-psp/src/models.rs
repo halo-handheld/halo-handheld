@@ -55,8 +55,12 @@ const MAX_SKEL_NODES: usize = 34;
 #[repr(align(16))]
 struct AlignedPlasmaTex([u16; 64 * 64]);
 
+#[repr(align(16))]
+struct AlignedGlowTex([u16; 32 * 32]);
+
 static mut SHIELD_PLASMA_CYAN: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
 static mut SHIELD_PLASMA_GOLD: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
+static mut PARTICLE_GLOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SHIELD_PLASMA_INIT: bool = false;
 
 /// Generate crisp tileable 64x64 Psm4444 crackling electric lightning/plasma web textures
@@ -91,15 +95,34 @@ unsafe fn ensure_shield_plasma_textures() {
             let ca = ((glow * 255.0).clamp(0.0, 255.0) as u16) >> 4;
             SHIELD_PLASMA_CYAN.0[y * 64 + x] = cr | (cg << 4) | (cb << 8) | (ca << 12);
 
+            // Exact Bungie `characters\cyborg\shaders\shield hit` golden-yellow / amber plasma web:
+            // keep blue very low so additive blending renders unmistakable MJOLNIR gold lightning (never pure white!).
             let gr = ((255.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
-            let gg = ((195.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
-            let gb = ((45.0 * halo + 210.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let gg = ((175.0 * halo + 226.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let gb = ((8.0 * halo + 44.0 * core).clamp(0.0, 255.0) as u16) >> 4;
             let ga = ((glow * 245.0).clamp(0.0, 255.0) as u16) >> 4;
             SHIELD_PLASMA_GOLD.0[y * 64 + x] = gr | (gg << 4) | (gb << 8) | (ga << 12);
         }
     }
+    // Crisp 32x32 radial Gaussian soft glow orb (`Psm4444`) for Needler supercombine, plasma blasts & sparks
+    for y in 0..32usize {
+        let dy = ((y as f32) + 0.5) * (1.0 / 16.0) - 1.0;
+        for x in 0..32usize {
+            let dx = ((x as f32) + 0.5) * (1.0 / 16.0) - 1.0;
+            let r2 = dx * dx + dy * dy;
+            let a = if r2 >= 1.0 {
+                0u16
+            } else {
+                let t = 1.0 - r2;
+                let fall = t * t * t;
+                ((fall * 255.0).clamp(0.0, 255.0) as u16) >> 4
+            };
+            PARTICLE_GLOW_TEX.0[y * 32 + x] = 0x0FFF | (a << 12);
+        }
+    }
     sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
     sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_GOLD.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange(PARTICLE_GLOW_TEX.0.as_ptr() as *const c_void, (32 * 32 * 2) as u32);
     SHIELD_PLASMA_INIT = true;
 }
 
@@ -1137,13 +1160,17 @@ impl SharedAssets {
             let Some(m) = resolve_bip_model(eff_mid) else { continue };
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
             let b_px = (2.0 * 0.95 * focal_px) / bdist;
-            let lod = if i < 32 && b.health > 0.0 {
-                crate::persist::select_shared_lod(
-                    crate::persist::OBJ_BASE_BIPED + i,
-                    b_px,
-                    m.lod1_min_px,
-                    m.lod1_part_count > 0,
-                )
+            let lod = if i < 32 {
+                if b.health > 0.0 {
+                    crate::persist::select_shared_lod(
+                        crate::persist::OBJ_BASE_BIPED + i,
+                        b_px,
+                        m.lod1_min_px,
+                        m.lod1_part_count > 0,
+                    )
+                } else {
+                    crate::persist::current_lod_or_zero(crate::persist::OBJ_BASE_BIPED + i)
+                }
             } else {
                 0
             };
@@ -1250,7 +1277,7 @@ impl SharedAssets {
             let shield_is_gold = eff_mid == 14;
             if b.max_shield > 0.0 && b.health > 0.0 && (eff_mid == 3 || eff_mid == 14) {
                 if b.shield_depleted_ticks > 0 {
-                    btint = if shield_is_gold { 0x0050_D8FF } else { 0x00FF_E880 };
+                    btint = if shield_is_gold { 0x0014_B8FF } else { 0x00FF_E880 };
                     force_shield_pass = true;
                     shield_fx = 2;
                 } else if b.is_shield_recharging() {
@@ -1259,21 +1286,22 @@ impl SharedAssets {
                     let (r, g, bl) = if eff_mid == 3 {
                         ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
                     } else {
-                        ((195.0 + 60.0 * p01) as u32, (145.0 + 85.0 * p01) as u32, (18.0 + 38.0 * p01) as u32)
+                        ((220.0 + 35.0 * p01) as u32, (165.0 + 60.0 * p01) as u32, (8.0 + 18.0 * p01) as u32)
                     };
                     btint = (bl << 16) | (g << 8) | r;
                     force_shield_pass = true;
                     shield_fx = 3;
                 } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
-                    btint = if eff_mid == 3 { 0x00FF_D870 } else { 0x0048_DCFF };
+                    btint = if eff_mid == 3 { 0x00FF_D870 } else { 0x0018_C2FF };
                     force_shield_pass = true;
-                    shield_fx = if b.hit_flash_ticks >= 10 { 2 } else { 1 };
-                } else if eff_mid == 3 && b.shield > 0.0 && d2 <= 20.0 * 20.0 {
+                    shield_fx = if b.hit_flash_ticks >= 8 { 2 } else { 1 };
+                } else if b.shield > 0.0 && d2 <= 24.0 * 24.0 {
                     if b.shield < b.max_shield * 0.95 {
                         shield_fx = 1;
+                        force_shield_pass = true;
                     }
                     if btint == 0 {
-                        btint = 0x0054_361C;
+                        btint = if eff_mid == 3 { 0x0054_361C } else if shield_fx > 0 { 0x000A_344A } else { 0 };
                     }
                 }
             }
@@ -1453,33 +1481,28 @@ impl SharedAssets {
                         wi += 6;
                         continue;
                     }
-                    let c = if p.kind == ProjectileKind::Needle {
-                        0xFFFF_48FF
+                    // Authentic Halo CE subtle gunfire: short translucent hairline bullet tracers,
+                    // compact plasma teardrops, and crisp needle shards with smooth 0%-alpha tapered tails!
+                    let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Needle {
+                        (0xCCFF_58FFu32, 0.020f32, 0.011f32)
                     } else if p.kind == ProjectileKind::PlasmaBolt {
-                        0xFFFF_E040
+                        (0xC4FF_D450u32, 0.015f32, 0.014f32)
                     } else {
-                        0xFF60_D0FF
+                        (0x5884_D4ECu32, 0.013f32, 0.0055f32)
                     };
-                    let tail_dt = if p.kind == ProjectileKind::Needle { 0.055 } else { 0.035 };
+                    let c_tail = c_head & 0x00FF_FFFF;
                     let tail = [
                         p.pos[0] - p.vel[0] * tail_dt,
                         p.pos[1] - p.vel[1] * tail_dt,
                         p.pos[2] - p.vel[2] * tail_dt,
                     ];
-                    let w = if p.kind == ProjectileKind::Needle {
-                        0.026
-                    } else if p.kind == ProjectileKind::PlasmaBolt {
-                        0.024
-                    } else {
-                        0.012
-                    };
                     let ux = cam_up[0] * w;
                     let uy = cam_up[1] * w;
                     let uz = cam_up[2] * w;
-                    let v0 = SimpleVert { color: c, x: p.pos[0] - ux, y: p.pos[1] - uy, z: p.pos[2] - uz };
-                    let v1 = SimpleVert { color: c, x: p.pos[0] + ux, y: p.pos[1] + uy, z: p.pos[2] + uz };
-                    let v2 = SimpleVert { color: c, x: tail[0] + ux * 0.4, y: tail[1] + uy * 0.4, z: tail[2] + uz * 0.4 };
-                    let v3 = SimpleVert { color: c, x: tail[0] - ux * 0.4, y: tail[1] - uy * 0.4, z: tail[2] - uz * 0.4 };
+                    let v0 = SimpleVert { color: c_head, x: p.pos[0] - ux, y: p.pos[1] - uy, z: p.pos[2] - uz };
+                    let v1 = SimpleVert { color: c_head, x: p.pos[0] + ux, y: p.pos[1] + uy, z: p.pos[2] + uz };
+                    let v2 = SimpleVert { color: c_tail, x: tail[0] + ux * 0.25, y: tail[1] + uy * 0.25, z: tail[2] + uz * 0.25 };
+                    let v3 = SimpleVert { color: c_tail, x: tail[0] - ux * 0.25, y: tail[1] - uy * 0.25, z: tail[2] - uz * 0.25 };
                     verts.add(wi).write(v0);
                     verts.add(wi + 1).write(v1);
                     verts.add(wi + 2).write(v2);
@@ -1504,16 +1527,33 @@ impl SharedAssets {
             }
         }
 
-        // 3. Step 3.10: Particles (up to 256 active, drawn as glowing additive quads)
+        // 3. Step 3.10: Particles (up to 256 active, drawn as feathered radial glow billboards — never hard squares!)
         let mut p_cnt = 0usize;
         for pt in &world.particles {
             if pt.active { p_cnt += 1; }
         }
         if p_cnt > 0 {
-            let verts = sys::sceGuGetMemory((p_cnt * 6 * core::mem::size_of::<SimpleVert>()) as i32)
-                as *mut SimpleVert;
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct GlowVert {
+                u: f32,
+                v: f32,
+                color: u32,
+                x: f32,
+                y: f32,
+                z: f32,
+            }
+            let verts = sys::sceGuGetMemory((p_cnt * 6 * core::mem::size_of::<GlowVert>()) as i32)
+                as *mut GlowVert;
             if !verts.is_null() {
-                sys::sceGuDisable(GuState::Texture2D);
+                ensure_shield_plasma_textures();
+                sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, PARTICLE_GLOW_TEX.0.as_ptr() as *const c_void);
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
@@ -1524,20 +1564,26 @@ impl SharedAssets {
                 let mut wi = 0usize;
                 for pt in &world.particles {
                     if !pt.active { continue; }
-                    let s = pt.size;
-                    let c = pt.color_abgr;
                     let [x, y, z] = pt.pos;
+                    let ddx = x - cam_pos[0];
+                    let ddy = y - cam_pos[1];
+                    let ddz = z - cam_pos[2];
+                    let dist = psp_math::sqrtf_approx(ddx * ddx + ddy * ddy + ddz * ddz);
+                    if dist < 0.35 { continue; }
+                    // Soft near-camera scale clamp so explosions near the lens never block the entire screen!
+                    let near_sc = if dist < 1.5 { (dist / 1.5).max(0.25) } else { 1.0 };
+                    let s = pt.size * 1.45 * near_sc;
+                    let c = pt.color_abgr;
                     let rx = cam_right[0] * s;
                     let ry = cam_right[1] * s;
                     let rz = cam_right[2] * s;
                     let ux = cam_up[0] * s;
                     let uy = cam_up[1] * s;
                     let uz = cam_up[2] * s;
-                    // Diamond/star flare (tapered tips -> half the area of a blocky square!)
-                    let v0 = SimpleVert { color: c, x: x - rx, y: y - ry, z: z - rz };
-                    let v1 = SimpleVert { color: c, x: x - ux, y: y - uy, z: z - uz };
-                    let v2 = SimpleVert { color: c, x: x + rx, y: y + ry, z: z + rz };
-                    let v3 = SimpleVert { color: c, x: x + ux, y: y + uy, z: z + uz };
+                    let v0 = GlowVert { u: 0.0, v: 0.0, color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
+                    let v1 = GlowVert { u: 1.0, v: 0.0, color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
+                    let v2 = GlowVert { u: 1.0, v: 1.0, color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
+                    let v3 = GlowVert { u: 0.0, v: 1.0, color: c, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz };
                     verts.add(wi).write(v0);
                     verts.add(wi + 1).write(v1);
                     verts.add(wi + 2).write(v2);
@@ -1546,13 +1592,17 @@ impl SharedAssets {
                     verts.add(wi + 5).write(v3);
                     wi += 6;
                 }
-                sys::sceGumDrawArray(
-                    GuPrimitive::Triangles,
-                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                    wi as i32,
-                    ptr::null_mut(),
-                    verts as *const c_void,
-                );
+                if wi > 0 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        verts as *const c_void,
+                    );
+                }
+                sys::sceGuTexScale(32.0, 32.0);
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuDepthMask(0);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);

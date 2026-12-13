@@ -754,12 +754,14 @@ impl HaloMap {
                                                 let bi = (y * bw + x) * 4;
                                                 let i1 = (y1 * d1w + x1) * 4;
                                                 let i2 = (y2 * d2w + x2) * 4;
-                                                // Halo CE `senv` blends primary_detail (a=0) and secondary_detail (a=255) by base_map.alpha
+                                                // Exact OpenCE NV2A `rasterizer_xbox_environment.c:1632` (`0x380A1809`):
+                                                // A*B + C*D = (1 - T0.a) * T2(secondary) + T0.a * T1(primary)!
+                                                // On b30 `beach`, alpha=255 is sunlit beach sand (`detail sand`) & alpha=0 is grass (`detail grass`)!
                                                 let a = bm.rgba[bi + 3] as u32;
                                                 let inv_a = 255u32 - a;
                                                 for c in 0..3 {
-                                                    let dv = (d1.rgba[i1 + c] as u32 * inv_a + d2.rgba[i2 + c] as u32 * a) >> 8;
-                                                    // Subtle macro detail modulation (0.76..1.24x) preserves Bungie valley hues while breaking up flat blobs
+                                                    let dv = (d1.rgba[i1 + c] as u32 * a + d2.rgba[i2 + c] as u32 * inv_a) >> 8;
+                                                    // Balanced macro detail modulation preserving Bungie warm sand & lush grass hues!
                                                     let mult = 194u32 + ((dv * 124) >> 8);
                                                     bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
                                                 }

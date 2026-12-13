@@ -1301,10 +1301,17 @@ pub enum SoundId {
     DialogIntro = 29,
     DialogCombat = 30,
     SniperFire = 31,
+    GruntDeath = 32,
+    JackalPain = 33,
+    JackalDeath = 34,
+    HunterPain = 35,
+    HunterDeath = 36,
+    NeedlerFire = 37,
+    NeedlerSupercombine = 38,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 39;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1340,6 +1347,13 @@ impl SoundId {
             29 => Some(Self::DialogIntro),
             30 => Some(Self::DialogCombat),
             31 => Some(Self::SniperFire),
+            32 => Some(Self::GruntDeath),
+            33 => Some(Self::JackalPain),
+            34 => Some(Self::JackalDeath),
+            35 => Some(Self::HunterPain),
+            36 => Some(Self::HunterDeath),
+            37 => Some(Self::NeedlerFire),
+            38 => Some(Self::NeedlerSupercombine),
             _ => None,
         }
     }
@@ -1360,13 +1374,18 @@ impl SoundId {
             Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
                 SoundClass::UiShield
             }
-            Self::FragExplode => SoundClass::Explosion,
+            Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
             Self::WarthogEngine | Self::BansheeEngine | Self::PelicanEngine => SoundClass::Vehicle,
-            Self::PlasmaRifleFire | Self::PlasmaPistolFire => SoundClass::AiWeapon,
+            Self::PlasmaRifleFire | Self::PlasmaPistolFire | Self::NeedlerFire => SoundClass::AiWeapon,
             Self::ElitePain
             | Self::EliteDeath
             | Self::GruntPain
+            | Self::GruntDeath
             | Self::GruntFlee
+            | Self::JackalPain
+            | Self::JackalDeath
+            | Self::HunterPain
+            | Self::HunterDeath
             | Self::MarinePain => SoundClass::AiSpeech,
             Self::PlasmaRifleHit | Self::FragBounce | Self::MeleeImpact | Self::BulletImpact => {
                 SoundClass::Impact
@@ -1383,7 +1402,7 @@ impl SoundId {
             Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
                 (0.0, 0.0)
             }
-            Self::FragExplode => (6.0, 55.0),
+            Self::FragExplode | Self::NeedlerSupercombine => (6.0, 55.0),
             Self::SniperFire => (5.0, 95.0),
             Self::PelicanEngine => (15.0, 75.0),
             Self::BansheeEngine => (5.0, 45.0),
@@ -1392,11 +1411,17 @@ impl SoundId {
             | Self::AssaultRifleFire
             | Self::PistolFire
             | Self::PlasmaRifleFire
-            | Self::PlasmaPistolFire => (3.0, 40.0),
+            | Self::PlasmaPistolFire
+            | Self::NeedlerFire => (3.0, 40.0),
             Self::ElitePain
             | Self::EliteDeath
             | Self::GruntPain
+            | Self::GruntDeath
             | Self::GruntFlee
+            | Self::JackalPain
+            | Self::JackalDeath
+            | Self::HunterPain
+            | Self::HunterDeath
             | Self::MarinePain => (2.5, 28.0),
             Self::Footstep => (1.0, 12.0),
             _ => (2.0, 22.0),

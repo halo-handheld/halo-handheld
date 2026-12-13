@@ -18,7 +18,7 @@ use pack_format::prop_pack::{PackPropLod, MAX_PROP_LODS};
 pub const MAX_TRACKED_OBJS: usize = 1536;
 const WORDS: usize = MAX_TRACKED_OBJS / 64; // 24 u64 words
 /// Minimum ticks an object stays at its newly chosen LOD before changing again (3.0 s @ 30 Hz).
-const LOD_DWELL_TICKS: u8 = 90;
+const LOD_DWELL_TICKS: u8 = 94;
 /// Wide upward hysteresis (35%) so walking/camera bob never ping-pongs LOD boundaries.
 const UPWARD_HYSTERESIS: f32 = 1.35;
 
@@ -191,6 +191,16 @@ pub unsafe fn select_prop_lod(
 }
 
 /// Choose detail level (`0` = full, `1` = simplified rigid) for a character or vehicle with 1.35x hysteresis.
+#[inline]
+pub unsafe fn current_lod_or_zero(obj_id: usize) -> u8 {
+    if obj_id < MAX_TRACKED_OBJS {
+        let v = OBJ_LOD[obj_id];
+        if v == 0xFF { 0 } else { v }
+    } else {
+        0
+    }
+}
+
 #[inline]
 pub unsafe fn select_shared_lod(obj_id: usize, screen_px: f32, lod1_min_px: f32, has_lod1: bool) -> u8 {
     if !has_lod1 || lod1_min_px <= 0.0 {

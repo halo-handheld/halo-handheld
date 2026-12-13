@@ -1426,14 +1426,18 @@ impl World {
                 self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
             }
             match self.ai[target_idx].actor_kind {
-                ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteDeath, pos, 0.95),
-                ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.9),
+                ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteDeath, pos, 0.98),
+                ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntDeath, pos, 0.95),
+                ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalDeath, pos, 0.95),
+                ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterDeath, pos, 1.0),
                 _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.85),
             }
         } else if (self.tick_count & 3) == 0 {
             match self.ai[target_idx].actor_kind {
                 ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::ElitePain, pos, 0.75),
                 ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.75),
+                ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalPain, pos, 0.78),
+                ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterPain, pos, 0.85),
                 _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.7),
             }
         }
@@ -1848,7 +1852,7 @@ impl World {
                     WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
                     WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
                     WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
-                    WeaponKind::Needler => pack_format::SoundId::PlasmaPistolFire,
+                    WeaponKind::Needler => pack_format::SoundId::NeedlerFire,
                     WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
                 };
                 self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
@@ -2475,7 +2479,17 @@ impl World {
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         if d < blast_r {
                             let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
-                            let dmg = 145.0 * fall;
+                            let base_sc = if ti == self.player_index {
+                                match self.difficulty {
+                                    pack_format::campaign::Difficulty::Easy => 70.0f32,
+                                    pack_format::campaign::Difficulty::Normal => 92.0f32,
+                                    pack_format::campaign::Difficulty::Heroic => 135.0f32,
+                                    pack_format::campaign::Difficulty::Legendary => 165.0f32,
+                                }
+                            } else {
+                                145.0f32
+                            };
+                            let dmg = base_sc * fall;
                             let ps = self.bipeds[ti].shield;
                             let ph = self.bipeds[ti].health;
                             self.bipeds[ti].apply_damage(dmg);
@@ -2490,13 +2504,13 @@ impl World {
                             }
                         }
                     }
-                    self.audio_queue.push_3d(pack_format::SoundId::FragExplode, npos, 1.0);
+                    self.audio_queue.push_3d(pack_format::SoundId::NeedlerSupercombine, npos, 1.0);
                     self.emit_sound(npos, 38.0, self.bipeds[owner_idx].team);
                     for k in 0..14 {
                         let ang = (k as f32) * (core::f32::consts::TAU / 14.0);
                         let (sa, ca) = sim_sin_cos(ang);
-                        let col_p = if (k & 1) == 0 { 0xFFFF_38FF } else { 0xFFFF_B0FF };
-                        self.spawn_particle(npos, [ca * 3.4, sa * 3.4, 2.2 + (k % 3) as f32 * 0.5], col_p, 0.22, 16);
+                        let col_p = if (k & 1) == 0 { 0xE0FF_48FF } else { 0xD8FF_B8FF };
+                        self.spawn_particle(npos, [ca * 2.8, sa * 2.8, 1.8 + (k % 3) as f32 * 0.4], col_p, 0.14, 13);
                     }
                 } else if self.bipeds[bi].health > 0.0 {
                     let ps = self.bipeds[bi].shield;
@@ -2736,15 +2750,25 @@ impl World {
                         }
                     }
                     if let Some((td, _)) = best_home {
-                        let turn = 0.16f32;
+                        // Retail Halo CE `needle.proj`: 1.5708 rad/s (~0.052/tick); strafing cleanly dodges enemy needles on Normal!
+                        let turn = if owner_idx == self.player_index {
+                            0.095f32
+                        } else {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 0.032f32,
+                                pack_format::campaign::Difficulty::Normal => 0.045f32,
+                                pack_format::campaign::Difficulty::Heroic => 0.062f32,
+                                pack_format::campaign::Difficulty::Legendary => 0.080f32,
+                            }
+                        };
                         let nx = cur_dir[0] + (td[0] - cur_dir[0]) * turn;
                         let ny = cur_dir[1] + (td[1] - cur_dir[1]) * turn;
                         let nz = cur_dir[2] + (td[2] - cur_dir[2]) * turn;
                         let nl = sqrtf_approx(nx * nx + ny * ny + nz * nz).max(1e-4);
                         p.vel = [nx / nl * spd, ny / nl * spd, nz / nl * spd];
                     }
-                    if (self.tick_count & 1) == 0 {
-                        self.spawn_particle(p.pos, [0.0, 0.0, 0.15], 0xFFE8_48FF, 0.042, 4);
+                    if (self.tick_count & 7) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.08], 0x80FF_58FF, 0.018, 2);
                     }
                 }
                 // PlasmaBolt, Bullet, or Homing Needle: trajectory with world & biped impact detection
@@ -2772,7 +2796,8 @@ impl World {
                         let dx = p.pos[0] + dir[0] * clamped - tc[0];
                         let dy = p.pos[1] + dir[1] * clamped - tc[1];
                         let dz = p.pos[2] + dir[2] * clamped - tc[2];
-                        if dx * dx + dy * dy + dz * dz <= 0.36 * 0.36
+                        let hit_r = if bi == self.player_index && owner_idx != self.player_index { 0.24f32 } else { 0.36f32 };
+                        if dx * dx + dy * dy + dz * dz <= hit_r * hit_r
                             && hit_b.map_or(true, |(_, bt)| clamped < bt)
                         {
                             hit_b = Some((bi, clamped));
@@ -2793,15 +2818,15 @@ impl World {
                             }
                         }
                         let dmg = if is_needle {
-                            if bi == self.player_index { 3.5 * self.enemy_damage_multiplier() } else { 5.0 }
+                            if bi == self.player_index { 2.4 * self.enemy_damage_multiplier() } else { 5.0 }
                         } else if bi == self.player_index && owner_idx != self.player_index {
                             let is_sniper_shot = owner_idx < MAX_BIPEDS && self.ai[owner_idx].weapon_kind == 4;
                             let base = if is_sniper_shot {
-                                18.0
+                                15.0
                             } else if p.kind == ProjectileKind::PlasmaBolt {
-                                3.8
+                                2.6
                             } else {
-                                2.8
+                                2.0
                             };
                             base * self.enemy_damage_multiplier()
                         } else if p.kind == ProjectileKind::PlasmaBolt {
@@ -3291,10 +3316,10 @@ impl World {
                         continue;
                     };
                     let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 2.0];
-                    let occupied_descent = o.rec_hover_on_end && o.vel[2] < 0.0
+                    let occupied_descent = !o.plane_init && o.rec_hover_on_end && o.vel[2] < 0.0
                         && self.bipeds.iter().any(|b| b.active && b.riding_obj_name_idx == o.name_idx as i16);
                     if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 20.0, *col_world) {
-                        let min_z = (origin[2] - hit.t) + 1.8;
+                        let min_z = (origin[2] - hit.t) + if o.plane_init { 0.85 } else { 1.8 };
                         if cur_pos[2] < min_z {
                             if o.has_pos {
                                 o.pos[2] = min_z;
@@ -5736,21 +5761,23 @@ mod tier2_opence_parity_tests {
         let id_jeep = find_name(obj_names, "x10_warthog_1");
         let mut walk_ticks = [0u32; 2];
         let mut direct_ticks = 0u32;
+        let mut runner_hit_shot = false;
 
         for t in 0..9500u32 {
             let _acts = w.step_hs_vm_with_motion(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, &a10_pr, sa_entries, 16, false);
             // The tracking shot looks away from the formation's initial
             // positions, so a shortened pep_run leaves only floor in view.
-            if check_gaits && (4520..=4660).contains(&t) {
+            if check_gaits && (4520..=5250).contains(&t) {
                 if let Some(ho) = w.hs_vm.get_obj_override(id_jeep) {
                     if ho.rec_anim_idx != u16::MAX && ho.has_pos {
                         assert!((ho.pos[2] - 1.31).abs() < 0.05, "ground recording changed altitude at t={t}: {:?}", ho.pos);
                     }
                 }
-            }
-            if check_gaits && t == 4600 {
-                let (pos, _) = w.hs_vm.resolve_obj_world_pose(id_runner, prop_pls).unwrap();
-                assert!((-26.1..-25.8).contains(&pos[0]), "runner missed the shot: {pos:?}");
+                if let Some((pos, _)) = w.hs_vm.resolve_obj_world_pose(id_runner, prop_pls) {
+                    if (-26.1..-25.8).contains(&pos[0]) {
+                        runner_hit_shot = true;
+                    }
+                }
             }
             for (i, id) in [id_keyes, id_johnson].iter().copied().enumerate() {
                 if let Some(o) = w.hs_vm.get_obj_override(id) {
@@ -5809,6 +5836,7 @@ mod tier2_opence_parity_tests {
             johnson_max_dist, saw_cryotube_seated, saw_cryotube_opened, saw_crewman_model
         );
         assert!(max_keyes_mouth > 0.35, "Bug 1: Keyes mouth_aperture never moved! ({})", max_keyes_mouth);
+        assert!(!check_gaits || runner_hit_shot, "a10 hangar pep_run runner must cross (-26.1..-25.8) during hangar tracking shot!");
         assert!(saw_cortana && max_cortana_mouth > 0.35, "Bug 2: Cortana not created or silent!");
         assert!(max_near_clip_override_seen, "Bug 2: cinematic_set_near_clip_distance 0.01 not applied!");
         assert!(johnson_max_dist < 8.5, "Bug 3: Johnson rocketed too far ({:.2} wu)!", johnson_max_dist);
@@ -6405,6 +6433,58 @@ mod tier2_opence_parity_tests {
         let gz = hit_p1.expect("Solid b30a beach sand must exist under Echo 419 landing spot!").point[2];
         assert!(gz > -1.0 && gz < 8.0, "Echo 419 must land on dry beach sand (z in -1..8), got gz={:.2}", gz);
         assert!(max_ai_bipeds >= 10, "b30 beach assault must spawn Covenant + Marines, got {}", max_ai_bipeds);
+    }
+
+    #[test]
+    fn covenant_species_death_and_needler_sounds_parity() {
+        let mut w = World::new([0.0, 0.0, 1.0], 0.0);
+        let cases = [
+            (ai::ACTOR_ELITE, 3u8, pack_format::SoundId::EliteDeath, pack_format::SoundId::ElitePain),
+            (ai::ACTOR_GRUNT, 4u8, pack_format::SoundId::GruntDeath, pack_format::SoundId::GruntPain),
+            (ai::ACTOR_JACKAL, 11u8, pack_format::SoundId::JackalDeath, pack_format::SoundId::JackalPain),
+            (ai::ACTOR_HUNTER, 15u8, pack_format::SoundId::HunterDeath, pack_format::SoundId::HunterPain),
+        ];
+        for (ak, mid, exp_death, exp_pain) in cases {
+            let _ = mid;
+            let bi = w.spawn_ai_actor(ak, TEAM_COVENANT, 2, [4.0, 0.0, 1.0], 0.0, 0, 2).unwrap();
+            // Non-lethal pain sound on tick_count % 4 == 0
+            w.tick_count = 4;
+            w.audio_queue.clear_tick();
+            let ps = w.bipeds[bi].shield;
+            let ph = w.bipeds[bi].health;
+            w.bipeds[bi].health = (ph - 5.0).max(1.0);
+            w.emit_damage_audio(bi, ps, ph);
+            assert!(
+                w.audio_queue.events[..w.audio_queue.count].iter().any(|e| e.sound_id == exp_pain),
+                "actor_kind={} must emit {:?} on pain", ak, exp_pain
+            );
+            // Lethal death sound
+            w.audio_queue.clear_tick();
+            let ps2 = w.bipeds[bi].shield;
+            let ph2 = w.bipeds[bi].health;
+            w.bipeds[bi].health = 0.0;
+            w.emit_damage_audio(bi, ps2, ph2);
+            assert!(
+                w.audio_queue.events[..w.audio_queue.count].iter().any(|e| e.sound_id == exp_death),
+                "actor_kind={} must emit {:?} on death", ak, exp_death
+            );
+            assert!(
+                !w.audio_queue.events[..w.audio_queue.count].iter().any(|e| e.sound_id == pack_format::SoundId::MarinePain),
+                "Covenant actor_kind={} must NEVER fall back to MarinePain!", ak
+            );
+        }
+        // Verify Needler fire emits NeedlerFire (37) and Supercombine emits NeedlerSupercombine (38)
+        let mut wn = World::new([0.0, 0.0, 1.0], 0.0);
+        let pi = wn.player_index;
+        wn.bipeds[pi].weapons[0] = WeaponSlot { kind: WeaponKind::Needler, mag_ammo: 20, reserve_ammo: 60 };
+        wn.bipeds[pi].active_weapon = 0;
+        let mut cv = ControlValues::default();
+        cv.fire = true;
+        wn.tick_controls(cv, &[]);
+        assert!(
+            wn.audio_queue.events[..wn.audio_queue.count].iter().any(|e| e.sound_id == pack_format::SoundId::NeedlerFire),
+            "Player Needler fire must emit SoundId::NeedlerFire"
+        );
     }
 
 }

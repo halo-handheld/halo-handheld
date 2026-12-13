@@ -2035,6 +2035,47 @@ unsafe fn psp_main_inner() {
             let u = [-sp, -(cpa * sr), cpa * cra];
             (f, [-left[0], -left[1], -left[2]], u)
         } else {
+            let pelican_cam = if !in_death_cam
+                && active_mission_id == 3
+                && world.hs_vm.loaded
+                && world.hs_vm.cinematic_active
+                && world.hs_vm.player_in_cryotube
+                && world.hs_vm.cryotube_name_idx >= 0
+            {
+                world.hs_vm.get_obj_override(world.hs_vm.cryotube_name_idx as u16)
+                    .filter(|o| o.plane_init)
+                    .map(|o| (o.plane_fwd, o.plane_up))
+            } else {
+                None
+            };
+            if let Some((pfwd, pup)) = pelican_cam {
+                // Exact OpenCE Echo 419 troop-bay banked camera (`p-riderlf` looking aft & slightly starboard out open ramp):
+                // transforms local view `(lf, lu)` through Pelican's live banked 3D basis `(pfwd, pleft, pup)`!
+                let pleft = [
+                    pup[1]*pfwd[2] - pup[2]*pfwd[1],
+                    pup[2]*pfwd[0] - pup[0]*pfwd[2],
+                    pup[0]*pfwd[1] - pup[1]*pfwd[0],
+                ];
+                let lf = [-0.946f32, -0.313f32, -0.105f32];
+                let wf = [
+                    pfwd[0]*lf[0] + pleft[0]*lf[1] + pup[0]*lf[2],
+                    pfwd[1]*lf[0] + pleft[1]*lf[1] + pup[1]*lf[2],
+                    pfwd[2]*lf[0] + pleft[2]*lf[1] + pup[2]*lf[2],
+                ];
+                let wfl = psp_math::sqrtf_approx(wf[0]*wf[0] + wf[1]*wf[1] + wf[2]*wf[2]).max(1e-4);
+                let f = [wf[0]/wfl, wf[1]/wfl, wf[2]/wfl];
+                // Orthogonalize Pelican's banked `up` against `f`, then compute right = f x up
+                let d_fu = f[0]*pup[0] + f[1]*pup[1] + f[2]*pup[2];
+                let ru = [pup[0] - d_fu*f[0], pup[1] - d_fu*f[1], pup[2] - d_fu*f[2]];
+                let rul = psp_math::sqrtf_approx(ru[0]*ru[0] + ru[1]*ru[1] + ru[2]*ru[2]).max(1e-4);
+                let u = [ru[0]/rul, ru[1]/rul, ru[2]/rul];
+                let r = [
+                    f[1]*u[2] - f[2]*u[1],
+                    f[2]*u[0] - f[0]*u[2],
+                    f[0]*u[1] - f[1]*u[0],
+                ];
+                (f, r, u)
+            } else {
             let (cy, cp_a, cr_a) = if in_death_cam {
                 (world.death_cam_yaw + core::f32::consts::PI, -0.38f32, 0.0f32)
             } else {
@@ -2058,6 +2099,7 @@ unsafe fn psp_main_inner() {
                 )
             } else {
                 (f, br, bu)
+            }
             }
         };
         let player_in_veh = world.biped_vehicle(world.player_index);
@@ -2383,7 +2425,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2669,7 +2711,7 @@ unsafe fn psp_main_inner() {
                         // (`BlendFunc(Add, DstColor, SrcColor)` = exact Xbox `senv` `2 * Src * Dst` +
                         // `Fog(7.0, 23.0, 0x0080_8080)` = zero-pop per-pixel fade to 1.0x at 23 wu!).
                         let mut detail_tris_used = 0u32;
-                        if is_outdoor && !hs_cam_active {
+                        if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
                             let mut det_state_on = false;
                             let mut bound_det_tex: u16 = u16::MAX;
                             for &(ti, depth) in &ft_order[..ft_cnt] {

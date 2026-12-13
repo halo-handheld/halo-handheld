@@ -223,7 +223,8 @@ pub unsafe fn find_named_prop_marker_world(world: &World, name_idx: i16, marker_
         };
         let ly = if o.has_pos || o.has_yaw { o.yaw } else { pl.rot[0] };
         let lp = if o.has_pitch { o.pitch } else { pl.rot[1] };
-        (p, ly, lp, pl.rot[2])
+        let lr = if o.has_roll { o.roll } else { pl.rot[2] };
+        (p, ly, lp, lr)
     } else {
         (pl.pos, pl.rot[0], pl.rot[1], pl.rot[2])
     };
@@ -1271,6 +1272,9 @@ pub unsafe fn draw_world_props(
             if o.has_pitch {
                 rot[1] = o.pitch;
             }
+            if o.has_roll {
+                rot[2] = o.roll;
+            }
             seated = o.seated;
             if o.attached_to != u16::MAX {
                 let pidx = o.attached_to;
@@ -1376,18 +1380,14 @@ pub unsafe fn draw_world_props(
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
             (2.0 * (md.radius * obj_scale).max(0.2) * focal_px) / dist
         };
-        let bb_pre_r = if in_cinematic { 105.0 } else { 85.0 };
+        let bb_pre_r = 85.0f32;
         let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
             let bb_prev = md.lod_count.saturating_sub(2) as usize;
             screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
         } else {
             screen_px
         };
-        let mut lod_level = if force_lod0 {
-            0u8
-        } else {
-            crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count)
-        };
+        let mut lod_level = crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count);
         if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 75.5 * 75.5 {
             lod_level = md.lod_count.saturating_sub(2);
         }
@@ -1440,13 +1440,13 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(m.model_index as usize) else { continue };
-        let lod_level = if !is_outdoor || d2 <= 24.0 * 24.0 {
-            0u8
+        let m_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
+            1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
-            crate::persist::select_prop_lod(m_tid as usize, screen_px, &md.lods, md.lod_count)
+            (2.0 * md.radius.max(0.2) * focal_px) / dist
         };
+        let lod_level = crate::persist::select_prop_lod(m_tid as usize, m_px, &md.lods, md.lod_count);
         push_inst(DrawInst {
             model_idx: m.model_index,
             priority: 0,
@@ -1495,13 +1495,13 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(pk.model_index as usize) else { continue };
-        let lod_level = if !is_outdoor || d2 <= 20.0 * 20.0 {
-            0u8
+        let pk_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
+            1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
-            crate::persist::select_prop_lod(pk_tid as usize, screen_px, &md.lods, md.lod_count)
+            (2.0 * md.radius.max(0.2) * focal_px) / dist
         };
+        let lod_level = crate::persist::select_prop_lod(pk_tid as usize, pk_px, &md.lods, md.lod_count);
         let bob = if pk.is_dynamic_drop { 0.05 } else { 0.0 };
         push_inst(DrawInst {
             model_idx: pk.model_index,
@@ -1576,7 +1576,7 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = if in_cinematic { 130.0 } else { 76.0 };
+            let bb_bud_r = 96.0f32;
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {
