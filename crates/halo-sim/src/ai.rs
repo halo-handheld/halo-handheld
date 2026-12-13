@@ -515,11 +515,13 @@ impl World {
             }
         }
         if team == TEAM_COVENANT && actor_kind != 7 {
-            let vscale = self.difficulty.enemy_vitality_scale();
+            let difficulty = self.difficulty as usize;
+            let vscale = self.gameplay.diff_enemy_vitality[difficulty];
+            let shield_scale = self.gameplay.diff_enemy_shield[difficulty];
             b.health *= vscale;
             b.max_health *= vscale;
-            b.shield *= vscale;
-            b.max_shield *= vscale;
+            b.shield *= shield_scale;
+            b.max_shield *= shield_scale;
         }
         b.anim_phase = (idx as f32) * 0.7;
 
@@ -1373,7 +1375,12 @@ impl World {
             if new_behavior == AiBehavior::Attack {
                 if (actor_kind == 2 || actor_kind == 7) && dist <= 1.45 && self.ai[idx].melee_cd == 0 {
                     self.ai[idx].melee_cd = 66;
-                    let dmg = 20.0 * self.difficulty.enemy_damage_scale().clamp(0.65, 1.8);
+                    let scale = if actor_kind == 7 {
+                        self.difficulty.enemy_damage_scale().clamp(0.65, 1.8)
+                    } else {
+                        self.enemy_damage_multiplier()
+                    };
+                    let dmg = 20.0 * scale;
                     let ps = self.bipeds[ti].shield;
                     let ph = self.bipeds[ti].health;
                     self.bipeds[ti].apply_damage(dmg);

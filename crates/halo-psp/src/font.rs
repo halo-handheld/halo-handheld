@@ -336,9 +336,6 @@ pub unsafe fn draw_text_small(x: i16, y: i16, color_abgr: u32, text: &str) {
     draw_text_styled(x, y, color_abgr, text, false);
 }
 
-pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
-    draw_text_styled(x, y, color_abgr, text, false);
-}
 
 pub unsafe fn draw_text_msx(x: i16, y: i16, color_abgr: u32, text: &str) {
     let len = text.len().min(60);

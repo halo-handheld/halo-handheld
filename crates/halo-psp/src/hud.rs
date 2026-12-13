@@ -852,10 +852,10 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     draw_rect(38, 48, 442, 49, 0xA0FF_C850);
 
     // Collect & sort active MP combatants by kills descending, then deaths ascending
-    let mut rows = [0usize; 16];
+    let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
     for i in 0..halo_sim::MAX_BIPEDS {
-        if world.bipeds[i].active && rcnt < rows.len() {
+        if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0) && rcnt < rows.len() {
             rows[rcnt] = i;
             rcnt += 1;
         }
@@ -880,10 +880,10 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     }
 
     // Highlight player row & draw color swatches
-    let max_vis = rcnt.min(11);
-    for r in 0..max_vis {
+    let row_height = (170 / rcnt.max(1)).min(15) as i16;
+    for r in 0..rcnt {
         let bi = rows[r];
-        let y0 = 66 + (r as i16) * 15;
+        let y0 = 66 + (r as i16) * row_height;
         let bg = if bi == world.player_index {
             0x9488_5014
         } else if (r & 1) == 0 {
@@ -891,9 +891,9 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         } else {
             0x2818_0A02
         };
-        draw_rect(40, y0, 440, y0 + 13, bg);
+        draw_rect(40, y0, 440, y0 + row_height - 1, bg);
         let cidx = (world.bipeds[bi].armor_color as usize) % MP_COLOR_COUNT;
-        draw_rect(44, y0 + 2, 52, y0 + 11, MP_COLOR_ABGR[cidx]);
+        draw_rect(44, y0 + 2, 52, y0 + row_height - 2, MP_COLOR_ABGR[cidx]);
     }
 
     sys::sceGuDisable(GuState::Blend);
@@ -919,15 +919,15 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     }
     draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
     draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
-    draw_text_hud_compact(218, 53, HALO_CYAN_BRIGHT, "TEAM");
+    draw_text_hud_compact(218, 53, HALO_CYAN_BRIGHT, if cfg.mode == MpMode::TeamSlayer { "TEAM" } else { "COLOR" });
     draw_text_hud_compact(314, 53, HALO_CYAN_BRIGHT, "KILLS");
     draw_text_hud_compact(364, 53, HALO_CYAN_BRIGHT, "DEATHS");
     draw_text_hud_compact(414, 53, HALO_CYAN_BRIGHT, "+/-");
 
-    for r in 0..max_vis {
+    for r in 0..rcnt {
         let bi = rows[r];
         let b = &world.bipeds[bi];
-        let y = 68 + (r as i16) * 15;
+        let y = 66 + (row_height - 10) / 2 + (r as i16) * row_height;
         let tcol = if bi == world.player_index { 0xFF40_EEFF } else { 0xF0FF_ECE0 };
         let pname = MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()];
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;

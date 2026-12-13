@@ -1,9 +1,9 @@
-//! Steps 5.7 & 5.8: Dual 9 MB Section Slot Streaming with High-Priority PSP Loader Thread.
+//! Steps 5.7 & 5.8: Dual 7 MiB Section Slot Streaming with High-Priority PSP Loader Thread.
 //!
 //! Sierra-III lessons enforced:
 //! - Background loader thread runs ABOVE the game thread's priority (`prio - 4`).
 //! - Waits on a PSP kernel semaphore (`sceKernelWaitSema`) with 0% CPU burn when idle.
-//! - Reads into the inactive 9 MB slot in 64 KB chunks so the game thread drops 0 frames.
+//! - Reads into the inactive 7 MiB slot in 64 KB chunks so the game thread drops 0 frames.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -47,7 +47,7 @@ static mut STREAM: StreamShared = StreamShared {
 unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i32 {
     crate::clear_fpu_traps();
     loop {
-        let sema = (&raw const STREAM).read().sema;
+        let sema = STREAM.sema;
         if sys::sceKernelWaitSema(sema, 1, ptr::null_mut()) < 0 {
             sys::sceKernelDelayThread(10_000);
             continue;
@@ -92,6 +92,7 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
         let t0 = sys::sceKernelGetSystemTimeLow();
         let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 < 0 || dst.is_null() {
+            if fd.0 >= 0 { sys::sceIoClose(fd); }
             sh.loaded_bytes.store(0, Ordering::Relaxed);
             sh.state.store(STATE_ERROR, Ordering::Release);
             continue;
@@ -201,8 +202,8 @@ impl BspStreamer {
         }
     }
 
-    /// Begin asynchronous prefetch of `target_bsp` into the inactive 9 MB slot.
-    pub unsafe fn request_prefetch(&self, target_bsp: u16) {
+    /// Begin asynchronous prefetch of `target_bsp` into the inactive 7 MiB slot.
+    pub unsafe fn request_prefetch(&mut self, target_bsp: u16) {
         if !self.thread_started || target_bsp == self.active_bsp {
             return;
         }
@@ -215,10 +216,15 @@ impl BspStreamer {
             return; // already streamed and ready!
         }
         let inactive = self.active_slot ^ 1;
+        // The worker may overwrite this slot even if the read ultimately fails.
+        self.slot_lens[inactive as usize] = 0;
+        self.slot_bsps[inactive as usize] = u16::MAX;
         sh.req_slot.store(inactive, Ordering::Relaxed);
         sh.req_bsp.store(target_bsp as u32, Ordering::Relaxed);
         sh.state.store(STATE_LOADING, Ordering::Release);
-        let _ = sys::sceKernelSignalSema(sh.sema, 1);
+        if sys::sceKernelSignalSema(sh.sema, 1) < 0 {
+            sh.state.store(STATE_ERROR, Ordering::Release);
+        }
     }
 
     /// Check if `target_bsp` is ready in the inactive slot; if not yet started, kick it off and wait if `blocking`.
@@ -286,17 +292,22 @@ impl BspStreamer {
         }
     }
 
-    /// Reset streamer to a newly loaded mission (any 3-char map code: `a10`, `a30`, `b30`, ..., `d40`).
+    /// Main thread is the sole producer. Drain before writing either slot or map_dir.
+    /// A timeout leaves the worker in charge of its buffer.
+    pub unsafe fn drain_for_reload(&self) -> bool {
+        for _ in 0..2500 {
+            if (&*(&raw const STREAM.state)).load(Ordering::Acquire) != STATE_LOADING {
+                return true;
+            }
+            sys::sceKernelDelayThread(2_000);
+        }
+        false
+    }
+
+    /// Call only after drain_for_reload, without issuing another prefetch in between.
     pub fn reset_for_mission(&mut self, map_code: &str, bsp_len: usize, active_bsp: u16) {
         unsafe {
             let sh = &mut *(&raw mut STREAM);
-            // Wait for any in-flight background read to finish before changing map_dir/slots!
-            for _ in 0..2500 {
-                if sh.state.load(Ordering::Acquire) != STATE_LOADING {
-                    break;
-                }
-                sys::sceKernelDelayThread(2_000);
-            }
             let mb = map_code.as_bytes();
             let mut dir = [0u8; 16];
             for i in 0..mb.len().min(15) {
@@ -307,6 +318,9 @@ impl BspStreamer {
             sh.loaded_bsp.store(u32::MAX, Ordering::Release);
             sh.loaded_bytes.store(0, Ordering::Release);
         }
+        self.last_stream_ms = 0.0;
+        self.last_stream_mbps = 0.0;
+        self.switches_completed = 0;
         self.active_slot = 0;
         self.active_bsp = active_bsp;
         self.slot_lens = [bsp_len, 0];

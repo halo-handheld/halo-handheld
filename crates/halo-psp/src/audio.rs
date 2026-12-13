@@ -374,7 +374,7 @@ pub fn init_mission_audio(
             let read_prio = (cur_prio + 2).min(60);
 
             let sema = sys::sceKernelCreateSema(
-                b"halo_aud_vb ".as_ptr(),
+                b"halo_aud_vb\0".as_ptr(),
                 0,
                 1,
                 2,
@@ -391,9 +391,8 @@ pub fn init_mission_audio(
                 ThreadAttributes::USER,
                 core::ptr::null_mut(),
             );
-            if mtid.0 >= 0 {
+            if mtid.0 >= 0 && sys::sceKernelStartThread(mtid, 0, core::ptr::null_mut()) >= 0 {
                 (*AUDIO.get()).mixer_tid = mtid;
-                let _ = sys::sceKernelStartThread(mtid, 0, core::ptr::null_mut());
                 thread_ok = true;
             }
             let rtid = sys::sceKernelCreateThread(
@@ -404,9 +403,10 @@ pub fn init_mission_audio(
                 ThreadAttributes::USER,
                 core::ptr::null_mut(),
             );
-            if rtid.0 >= 0 {
+            if rtid.0 >= 0 && sys::sceKernelStartThread(rtid, 0, core::ptr::null_mut()) >= 0 {
                 (*AUDIO.get()).reader_tid = rtid;
-                let _ = sys::sceKernelStartThread(rtid, 0, core::ptr::null_mut());
+            } else {
+                thread_ok = false;
             }
         } else {
             thread_ok = true;
@@ -423,16 +423,24 @@ pub fn init_mission_audio(
 
 
 /// Reload a new mission's `sounds.hbnk` into a fixed pre-allocated buffer (zero RAM drift on mission switch!).
-pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo {
-    // Pause both audio worker threads cleanly & wait until neither touches bank_buf or ms0: fds!
-    AUDIO_PAUSED.store(true, Ordering::Release);
+/// SAFETY: bank_ptr must be the reserved bank for the lifetime of the workers.
+/// Don't construct an exclusive slice until both workers have withdrawn.
+pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: &str) -> Option<AudioInitInfo> {
+    // SeqCst pairs with worker admission below. A worker either publishes busy
+    // before this check or observes the pause before it can use the old bank.
+    AUDIO_PAUSED.store(true, Ordering::SeqCst);
     signal_vblank_window();
-    for _ in 0..100 {
-        if !MIXER_IN_MIX.load(Ordering::Acquire) && !STREAM_IN_IO.load(Ordering::Acquire) {
-            break;
+    let mut spins = 0;
+    while MIXER_IN_MIX.load(Ordering::SeqCst) || STREAM_IN_IO.load(Ordering::SeqCst) {
+        if spins == 1000 {
+            AUDIO_PAUSED.store(false, Ordering::SeqCst);
+            return None;
         }
-        unsafe { let _ = sys::sceKernelDelayThread(2_000); }
+        sys::sceKernelDelayThread(2_000);
+        spins += 1;
     }
+    let bank_buf = core::slice::from_raw_parts_mut(bank_ptr, capacity);
+    FINISHED_MASK_ATOM.store(0, Ordering::Release);
     let mut fds_to_close = [SceUid(-1), SceUid(-1)];
     spin_lock();
     unsafe {
@@ -522,13 +530,13 @@ pub fn reload_mission_audio(bank_buf: &mut [u8], map_dir: &str) -> AudioInitInfo
         }
     }
 
-    AUDIO_PAUSED.store(false, Ordering::Release);
-    AudioInitInfo {
+    AUDIO_PAUSED.store(false, Ordering::SeqCst);
+    Some(AudioInitInfo {
         bank_kb,
         stream_buf_kb: ((STREAM_RING_BUF_BYTES * 2) / 1024) as u32,
         loaded_entries,
         thread_ok: AUDIO_RUNNING.load(Ordering::Acquire),
-    }
+    })
 }
 
 fn stream_suffix_for(id: SoundId) -> &'static [u8] {
@@ -1008,12 +1016,12 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
         if !AUDIO_RUNNING.load(Ordering::Acquire) {
             break;
         }
-        if AUDIO_PAUSED.load(Ordering::Acquire) {
-            STREAM_IN_IO.store(false, Ordering::Release);
+        STREAM_IN_IO.store(true, Ordering::SeqCst);
+        if AUDIO_PAUSED.load(Ordering::SeqCst) {
+            STREAM_IN_IO.store(false, Ordering::SeqCst);
             unsafe { let _ = sys::sceKernelDelayThread(4_000); }
             continue;
         }
-        STREAM_IN_IO.store(true, Ordering::Release);
         let mut did_work = false;
         for slot in 0..2 {
             let mut open_path = [0u8; 96];
@@ -1190,7 +1198,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
             }
         }
 
-        STREAM_IN_IO.store(false, Ordering::Release);
+        STREAM_IN_IO.store(false, Ordering::SeqCst);
         if !did_work {
             unsafe { let _ = sys::sceKernelDelayThread(14_000); }
         } else {
@@ -1312,12 +1320,12 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                 unsafe { let _ = sys::sceKernelWaitSema(SceUid(sema_raw), 1, &mut timeout2); }
             }
         }
-        if AUDIO_PAUSED.load(Ordering::Acquire) {
-            MIXER_IN_MIX.store(false, Ordering::Release);
+        MIXER_IN_MIX.store(true, Ordering::SeqCst);
+        if AUDIO_PAUSED.load(Ordering::SeqCst) {
+            MIXER_IN_MIX.store(false, Ordering::SeqCst);
             unsafe { let _ = sys::sceKernelDelayThread(4_000); }
             continue;
         }
-        MIXER_IN_MIX.store(true, Ordering::Release);
         let t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
 
         // 1. Drain pending commands (< 3 us lock hold!)
@@ -1478,7 +1486,7 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
             ACTIVE_VOICES_ATOM.store(active_cnt, Ordering::Relaxed);
             MIX_BUFFERS_DONE.fetch_add(1, Ordering::Relaxed);
 
-            MIXER_IN_MIX.store(false, Ordering::Release);
+            MIXER_IN_MIX.store(false, Ordering::SeqCst);
             let ptr = out_ptr as *mut c_void;
             if use_src {
                 let _ = sys::sceAudioSRCOutputBlocking(AUDIO_VOLUME_MAX as i32, ptr);

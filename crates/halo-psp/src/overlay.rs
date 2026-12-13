@@ -69,7 +69,4 @@ impl Profiler {
         }
     }
 
-    pub unsafe fn draw_text(x: i16, y: i16, color_abgr: u32, text: &str) {
-        crate::font::draw_text(x, y, color_abgr, text);
-    }
 }

@@ -667,6 +667,14 @@ impl World {
         w
     }
 
+    pub(crate) fn enemy_damage_multiplier(&self) -> f32 {
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
+            self.difficulty.enemy_damage_scale()
+        } else {
+            self.gameplay.diff_enemy_damage[self.difficulty as usize]
+        }
+    }
+
     pub fn spawn_biped(&mut self, pos: [f32; 3], facing: f32) -> Result<usize, PoolFull> {
         for (i, b) in self.bipeds.iter_mut().enumerate() {
             if !b.active {
@@ -1188,7 +1196,6 @@ impl World {
         let pi = self.player_index;
         if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
             self.bipeds[pi].scoped = false;
-                self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].vel[0] *= 0.6;
             self.bipeds[pi].vel[1] *= 0.6;
@@ -1276,7 +1283,8 @@ impl World {
                     }
                 }
             }
-            if cv.flashlight {
+            // SELECT is reserved for the scoreboard in bot matches.
+            if cv.flashlight && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
                 b.flashlight = !b.flashlight;
             }
 
@@ -2336,7 +2344,7 @@ impl World {
                             } else {
                                 2.8
                             };
-                            base * self.difficulty.enemy_damage_scale()
+                            base * self.enemy_damage_multiplier()
                         } else if p.kind == ProjectileKind::PlasmaBolt {
                             8.5
                         } else {
@@ -2519,7 +2527,7 @@ impl World {
             let (pos, yaw, weap) = t1_spawns[i];
             let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
             if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name % 16;
+                self.bipeds[bi].name_id = next_name;
                 next_name = next_name.wrapping_add(1);
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
                 self.bipeds[bi].kills = 0;
@@ -2532,7 +2540,7 @@ impl World {
             let (pos, yaw, weap) = t2_spawns[i];
             let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
             if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name % 16;
+                self.bipeds[bi].name_id = next_name;
                 next_name = next_name.wrapping_add(1);
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
                 self.bipeds[bi].kills = 0;
@@ -2619,7 +2627,7 @@ impl World {
             let (pos, yaw, weap) = t1_spawns[i];
             let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
             if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name % 16;
+                self.bipeds[bi].name_id = next_name;
                 next_name = next_name.wrapping_add(1);
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
                 self.bipeds[bi].kills = 0;
@@ -2632,7 +2640,7 @@ impl World {
             let (pos, yaw, weap) = t2_spawns[i];
             let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
             if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name % 16;
+                self.bipeds[bi].name_id = next_name;
                 next_name = next_name.wrapping_add(1);
                 self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
                 self.bipeds[bi].kills = 0;

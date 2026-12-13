@@ -45,11 +45,11 @@ pub fn save_checkpoint(world: &World, map_id: u8, active_bsp: u16, out: &mut [u8
     Some(total)
 }
 
-/// Verify CRC32 and restore `world` from `bytes`, returning `(map_id, active_bsp, tick, hash)`.
-pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta> {
+/// Validate the envelope before the loader chooses a mission or touches a live slot.
+pub fn checkpoint_meta(bytes: &[u8]) -> Option<CheckpointMeta> {
     let w_sz = core::mem::size_of::<World>();
     let total = CHECKPOINT_HEADER_BYTES + w_sz + 4;
-    if bytes.len() < total {
+    if bytes.len() != total {
         return None;
     }
     if bytes[0..4] != CHECKPOINT_MAGIC {
@@ -74,6 +74,21 @@ pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta
     let tick_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     let world_hash = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
 
+    if map_id >= pack_format::campaign::BLOOD_GULCH_MISSION_ID || active_bsp >= 16 {
+        return None;
+    }
+    Some(CheckpointMeta {
+        map_id,
+        active_bsp,
+        tick_count,
+        world_hash,
+    })
+}
+
+/// Validate the complete snapshot before changing any live state.
+pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta> {
+    let meta = checkpoint_meta(bytes)?;
+    let w_sz = core::mem::size_of::<World>();
     unsafe {
         core::ptr::copy_nonoverlapping(
             bytes.as_ptr().add(CHECKPOINT_HEADER_BYTES),
@@ -83,12 +98,7 @@ pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta
     }
     // Clear one-shot audio queue so reloaded frame doesn't replay stale tick SFX
     world.audio_queue.clear_tick();
-    Some(CheckpointMeta {
-        map_id,
-        active_bsp,
-        tick_count,
-        world_hash,
-    })
+    Some(meta)
 }
 
 #[cfg(test)]

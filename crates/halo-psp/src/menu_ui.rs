@@ -156,7 +156,8 @@ pub unsafe fn draw_menu(
 
             // Left panel: installed campaign mission list
             draw_halo_panel(16, 46, 254, 238);
-            let sy = 56 + (menu.cursor as i16) * 22;
+            let first_row = menu.cursor.saturating_sub(7);
+            let sy = 56 + ((menu.cursor - first_row) as i16) * 22;
             if sy + 18 < 236 {
                 draw_selection_bar(22, sy - 2, 248, sy + 18);
             }
@@ -164,27 +165,27 @@ pub unsafe fn draw_menu(
             let mut row = 0usize;
             let mut highlighted_mid: Option<u8> = None;
             for i in 0..CAMPAIGN_MISSION_COUNT {
-                if (menu.installed_missions_mask & (1u16 << i)) == 0 {
+                if pack_format::campaign::MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) || (menu.installed_missions_mask & (1u16 << i)) == 0 {
                     continue;
                 }
                 let m = &CAMPAIGN_MISSIONS[i];
-                let y = 57 + (row as i16) * 22;
+                let y = 57 + (row as i16 - first_row as i16) * 22;
                 if row == menu.cursor {
                     highlighted_mid = Some(m.id);
                 }
-                if y + 16 < 236 {
+                if row >= first_row && y + 16 < 236 {
                     let col = if row == menu.cursor {
                         COL_HALO_SEL_TEXT
                     } else {
                         COL_HALO_TEXT
                     };
                     let mut line = StackBuf::<36>::new();
-                    let _ = write!(line, "{}. {}", row + 1, m.title);
+                    let _ = write!(line, "{}. {}", m.id + 1, m.title);
                     draw_text_small(28, y + 2, col, line.as_str());
                 }
                 row += 1;
             }
-            let by = 57 + (row as i16) * 22;
+            let by = 57 + (row as i16 - first_row as i16) * 22;
             if by + 14 < 236 {
                 let col = if row == menu.cursor {
                     COL_HALO_SEL_TEXT
@@ -326,7 +327,7 @@ pub unsafe fn draw_menu(
                 };
                 draw_text_small(44, y, col, txt);
             }
-            draw_text_small(30, 250, COL_HALO_MUTED, "[L/R] ADJUST   [X] START MATCH   [O] BACK");
+            draw_text_small(30, 250, COL_HALO_MUTED, "[LEFT/RIGHT] ADJUST   [X] SELECT   [O] BACK");
         }
         MenuScreen::Scoreboard => {}
         MenuScreen::DifficultySelect => {

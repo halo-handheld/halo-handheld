@@ -391,7 +391,7 @@ pub struct MpMatchConfig {
     pub score_limit: u16,
     /// Number of AI bots on Team 1 (`0..=8`; in Team Slayer, excludes player if player is on Team 1).
     pub team1_bots: u8,
-    /// Number of AI bots on Team 2 (`0..=8`; in FFA, total bots = `team1_bots + team2_bots`, capped at 12).
+    /// Number of AI bots on Team 2 (`0..=8`; in FFA, total bots = `team1_bots + team2_bots`, up to 16).
     pub team2_bots: u8,
     /// Player's team (`0` = Team 1, `1` = Team 2).
     pub player_team: u8,
@@ -417,7 +417,7 @@ impl MpMatchConfig {
     }
 }
 
-pub const MP_BOT_NAMES: [&str; 16] = [
+pub const MP_BOT_NAMES: [&str; 17] = [
     "MASTER CHIEF",
     "SARGE",
     "GRIF",
@@ -434,4 +434,5 @@ pub const MP_BOT_NAMES: [&str; 16] = [
     "MAINE",
     "YORK",
     "WYOMING",
+    "NEVADA",
 ];

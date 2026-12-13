@@ -163,21 +163,29 @@ impl MenuState {
         self.status_ticks = 150;
     }
 
+    pub fn launch_error(&mut self, reason: &str) {
+        self.screen = MenuScreen::MainMenu;
+        self.return_screen = MenuScreen::MainMenu;
+        self.cursor = 0;
+        self.last_sfx = MenuSfx::Error;
+        self.set_status(reason);
+    }
+
     pub fn installed_count(&self) -> usize {
         let mut c = 0;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if (self.installed_missions_mask & (1u16 << i)) != 0 {
+            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u16 << i)) != 0 {
                 c += 1;
             }
         }
-        c.max(1)
+        c
     }
 
     /// Map a MissionSelect cursor row (`0..installed_count`) to its canonical `MissionDef::id`.
     pub fn mission_id_at_row(&self, row: usize) -> Option<u8> {
         let mut r = 0usize;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if (self.installed_missions_mask & (1u16 << i)) != 0 {
+            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u16 << i)) != 0 {
                 if r == row {
                     return Some(CAMPAIGN_MISSIONS[i].id);
                 }
@@ -328,6 +336,10 @@ impl MenuState {
                 if confirm {
                     match self.cursor {
                         0 => {
+                            if self.installed_missions_mask & 1 == 0 {
+                                self.launch_error("A10 PACK NOT INSTALLED");
+                                return MenuAction::Stay;
+                            }
                             self.pending_mission_id = 0;
                             self.difficulty_return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::DifficultySelect;
@@ -470,7 +482,6 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         8 if confirm => {
-                            self.active_mission_id = self.pending_mission_id;
                             self.screen = MenuScreen::None;
                             self.last_sfx = MenuSfx::Forward;
                             return MenuAction::StartMission(self.pending_mission_id, self.selected_difficulty);
@@ -500,7 +511,6 @@ impl MenuState {
                     if self.cursor < 4 {
                         let diff = Difficulty::from_u8(self.cursor as u8);
                         self.selected_difficulty = diff;
-                        self.active_mission_id = self.pending_mission_id;
                         self.screen = MenuScreen::None;
                         self.last_sfx = MenuSfx::Forward;
                         return MenuAction::StartMission(self.pending_mission_id, diff);
