@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Test options with one PSP, PPSSPP crossplay, native ad hoc and a phased path to online play.">
+<title>PSP multiplayer plan · Halo CE PSP</title>
+<style>:root{color-scheme:light;--paper:#f7f6ef;--ink:#142e32;--muted:#526a6a;--hair:#cbd5ce;--teal:#006965;--orange:#aa421b;--aqua:#8ee8cf;--headline:"Avenir Next Condensed","Gill Sans","Trebuchet MS",sans-serif;--mono:"SFMono-Regular","Menlo","Consolas",monospace;--serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:28px}
+body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.63 "Avenir Next","Gill Sans","Trebuchet MS",sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--teal);text-underline-offset:.19em;text-decoration-thickness:1px;overflow-wrap:anywhere}
+a:hover{color:var(--orange)}
+:focus-visible{outline:3px solid #e07840;outline-offset:4px}
+p,ol,ul{margin:0 0 1.15em}
+li{padding-left:.4em;margin:.68em 0}
+li::marker{color:var(--teal);font-weight:700}
+ul,ol{padding-left:1.3em}
+code{font: .87em/1.3 var(--mono);border:1px solid #d1dfd7;border-radius:3px;background:#e7eee8;padding:.04em .28em;overflow-wrap:anywhere}
+strong{font-weight:650}
+.wrap{width:min(92%,1200px);margin-inline:auto}
+header{background-color:#092e33;color:#f7f8ec;position:relative;isolation:isolate;overflow:hidden;border-top:5px solid #eb743a}
+header:before{content:"";position:absolute;inset:0;z-index:-1;background-image:linear-gradient(#8ee8cf0d 1px,transparent 1px),linear-gradient(90deg,#8ee8cf0d 1px,transparent 1px);background-size:32px 32px;mask-image:linear-gradient(to right,transparent 8%,#000)}
+.strip,.foot{display:flex;justify-content:space-between;align-items:center;gap:16px;font:600 11px/1.55 var(--mono);text-transform:uppercase;letter-spacing:.12em}
+.strip{padding:23px 0;border-bottom:1px solid #92d8c84a;color:#c2e4d9}
+.strip span:first-child:before{content:"";display:inline-block;width:24px;height:10px;background:repeating-linear-gradient(115deg,#f38a4f 0 4px,transparent 4px 7px);margin-right:12px;vertical-align:-1px}
+.strip a{color:var(--aqua)}
+.hero{display:grid;grid-template-columns:1.1fr 1fr;gap:6%;align-items:center;padding:56px 0 61px}
+.kicker,.figcap,.eyebrow,.index-title{font:600 11.5px/1.5 var(--mono);letter-spacing:.13em;text-transform:uppercase}
+.kicker{color:var(--aqua);margin-bottom:18px}
+h1,h2,h3{font-family:var(--headline);margin:0;line-height:1.07;text-wrap:balance}
+h1{font-size:clamp(3.5rem,6.25vw,6rem);letter-spacing:-.042em;font-weight:750;line-height:.99}
+.hero p{margin:26px 0 0;font:clamp(18px,1.42vw,21px)/1.48 var(--serif);color:#d9ebe2;max-width:51ch}
+figure{margin:0;color:var(--aqua)}figure svg{display:block;width:100%;height:auto}
+.figcap{display:flex;justify-content:center;gap:14px;align-items:center;color:#c8e7df;letter-spacing:.08em;font-size:10.5px;margin-top:6px}
+.figcap:before,.figcap:after{content:"";width:23px;border-top:1px solid #83b9b2}
+.layout{display:grid;grid-template-columns:222px minmax(0,1fr);gap:clamp(32px,6.2vw,92px);padding-top:48px}
+nav{position:sticky;top:28px;align-self:start;padding-bottom:32px}
+.index-title{color:var(--muted);margin-bottom:12px}
+nav>a{display:flex;gap:15px;text-decoration:none;border-top:1px solid var(--hair);align-items:baseline;padding:13px 0;color:var(--ink);font-size:15px;font-weight:600}
+nav>a span{color:var(--orange);font:12px var(--mono)}
+nav>a:last-child{border-bottom:1px solid var(--hair)}
+nav>a:hover{background-color:#e8efe9}
+article{min-width:0;max-width:886px}
+.overview{margin-bottom:40px}
+.overview p:first-child{font:clamp(20px,1.8vw,24px)/1.47 var(--serif);margin-bottom:22px}
+.overview p:first-child strong{display:block;font:700 clamp(26px,2.6vw,38px)/1.1 var(--headline);margin-bottom:16px;letter-spacing:-.018em}
+.overview p:last-child,.milestone{padding:19px 24px;border-left:4px solid #df6b36;background:#f1e9da;font-size:16px}
+section{border-top:1px solid #889f97;margin-bottom:62px;padding-top:28px}
+section:target .eyebrow{color:var(--teal)}
+.eyebrow{color:var(--orange);display:flex;align-items:center;gap:12px;margin-bottom:11px}
+.eyebrow:after{content:"";display:block;border-bottom:1px solid currentColor;width:50px}
+h2{font-size:clamp(33px,3.7vw,48px);letter-spacing:-.032em;margin-bottom:24px}
+h3{font-size:clamp(23px,2.2vw,29px);letter-spacing:-.016em;margin:36px 0 13px}
+.table{margin:0 0 1.6em;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:15.5px;line-height:1.5;text-align:left}
+th{padding:13px 15px;color:#f1faf4;background:var(--ink);font:600 11px/1.5 var(--mono);letter-spacing:.055em;text-transform:uppercase}
+td{padding:16px 15px;vertical-align:top;border-bottom:1px solid var(--hair)}
+td:first-child{font-weight:650;color:var(--teal);width:22%}
+td:nth-child(2){width:38%}
+tr:nth-child(even) td{background:#eaf0ea}
+#record td,#record th{border:1px solid #c1cfc8;width:20%;min-width:100px}
+#record td{height:65px}
+.milestone{border-color:var(--teal);background:#dcefe6;font:22px/1.44 var(--serif)}
+.foot{padding:24px 0 40px;border-top:1px solid var(--hair);color:var(--muted)}
+@media screen and (max-width:980px){.layout{grid-template-columns:minmax(0,1fr);gap:30px;padding-top:18px}nav{position:static;display:grid;grid-template-columns:repeat(3,1fr);column-gap:20px;padding:0;border-bottom:1px solid var(--hair)}.index-title{display:none}nav>a:nth-child(-n+4){border:0}nav>a:last-child{border-bottom:0}article{max-width:none}.hero{gap:3%;padding:42px 0}.figcap{font-size:9px;gap:7px}body{font-size:16px}}
+@media screen and (max-width:740px){.wrap{width:89%}.hero{grid-template-columns:1fr;padding:32px 0 26px}.hero p{max-width:none;margin-top:18px}.strip{font-size:10px;letter-spacing:.065em;flex-wrap:wrap;gap:8px;padding:15px 0}.strip span:first-child:before{width:15px;margin-right:6px}figure{width:min(94%,390px);margin:8px auto 12px}.figcap{font-size:9.5px;margin:0}.kicker{font-size:10px}nav{grid-template-columns:repeat(2,1fr);column-gap:14px}nav>a{font-size:14px;gap:8px;padding:10px 0}nav>a:nth-child(4){border-top:1px solid var(--hair)}.overview p:last-child,.milestone{padding:16px 17px}section{padding-top:22px;margin-bottom:42px}h2{margin-bottom:18px}table{font-size:15px}section:not(#record) table,section:not(#record) tbody,section:not(#record) tr,section:not(#record) td{display:block;width:100%}section:not(#record) thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}section:not(#record) tr{border-top:1px solid #a9bab3;padding:10px 0 15px}section:not(#record) td{padding:3px 4px;border:0;background:none}section:not(#record) td:first-child{font-size:19px}section:not(#record) td:not(:first-child):before{content:attr(data-column);display:block;font:600 10px/1.3 var(--mono);color:var(--muted);letter-spacing:.085em;text-transform:uppercase;padding:7px 0 2px}.foot{font-size:10px}.table{margin-bottom:20px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{@page{margin:16mm}html,body{color:#151f1d;background:white;font-size:10pt;line-height:1.4}nav,figure,.strip a,.foot a,header:before{display:none}.wrap{width:100%}.layout,.hero{display:block;padding:0}header{border-top:2pt solid #1d4143;background:white;color:#183f40}.strip,.hero p,.kicker{color:#264641}.strip{padding:9pt 0}.hero{padding-bottom:14pt}.kicker{margin:6pt 0}h1{font-size:31pt}.hero p{font-size:12pt;max-width:none;margin-top:8pt}.overview p:first-child,.overview p:last-child,.milestone{font-size:11pt}.overview p:first-child strong{font-size:16pt}.overview{margin-bottom:12pt}h2{font-size:22pt;margin-bottom:11pt}h3{font-size:15pt;margin:12pt 0 6pt}section{padding-top:12pt;margin-bottom:22pt}h2,h3,.eyebrow{break-after:avoid}tr,li,p{break-inside:avoid}table{font-size:9pt;line-height:1.35}th,td{padding:6pt 7pt}th{background:white;color:#142e32;border-bottom:1pt solid #4b7070;font-size:8pt}.table{overflow:visible}#record{break-before:page}#record td,#record th{min-width:0}#record td{height:54pt}a{color:inherit}.foot{font-size:8pt}}</style>
+</head>
+<body id="top">
+<header><div class="wrap">
+<div class="strip"><span>Halo CE PSP &nbsp; / &nbsp; 13 Dec 2026</span><a href="multiplayer.md">Markdown edition ↗</a></div>
+<div class="hero"><div><div class="kicker">Planning document &nbsp; / &nbsp; Local play first</div>
+<h1>PSP multiplayer<br>plan</h1><p>Start with native ad hoc play between two PSPs. While the second console is being set up, use the first PSP to check local networking and two PPSSPP instances on the Mac to test a pair of players. Save internet play for after a complete local match works on hardware.</p></div>
+<figure>
+<svg viewBox="0 0 490 188" role="img" aria-labelledby="radio-title radio-desc" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+<title id="radio-title">Direct PSP ad hoc connection</title>
+<desc id="radio-desc">Two handhelds communicate over a direct wireless link. One hosts and the other joins.</desc>
+<defs>
+<g id="portable">
+<path d="M25 0H143Q161 1 165 17Q174 52 165 75Q160 90 144 91H24Q7 90 4 75Q-4 50 4 16Q7 2 25 0Z" fill="#103d40" stroke-width="2"/>
+<path d="M13 5H150M8 75Q12 86 26 86H143Q155 86 160 75" opacity=".6"/>
+<rect x="32" y="10" width="104" height="64" rx="4" fill="#092e33"/>
+<rect x="37" y="15" width="94" height="54" rx="1" fill="#15494b" stroke-width="1"/>
+<g clip-path="url(#screen)" stroke-width=".8" opacity=".85">
+<path d="M34 49L56 31L70 46L95 24L137 62M34 56L56 38L70 52L95 30L137 68M34 63L56 45L70 59L95 37L137 75M34 70L56 52L70 66L95 44L137 82M34 77L56 59L70 73L95 51L137 89M34 84L56 66L70 80L95 58L137 96"/>
+<circle cx="113" cy="26" r="5" fill="#f69357" stroke="none"/>
+</g>
+<path d="M14 24h6v6h6v6h-6v6h-6v-6H8v-6h6z" fill="#73c1b5" stroke-width="1"/>
+<circle cx="17" cy="60" r="6"/><circle cx="17" cy="60" r="3.2" fill="#73c1b5"/>
+<circle cx="151" cy="24" r="3.4"/><circle cx="151" cy="42" r="3.4"/><circle cx="142" cy="33" r="3.4"/><circle cx="160" cy="33" r="3.4"/>
+<path d="M143 61h12m-12 5h9M60 80h7m4 0h6m19 0h9m4 0h7" stroke-width="2"/>
+<circle cx="23" cy="81" r="1.6" stroke="none" fill="#fe9556"/>
+</g>
+<clipPath id="screen"><rect x="37" y="15" width="94" height="54"/></clipPath>
+</defs>
+<use href="#portable" x="9" y="45"/><use href="#portable" x="312" y="45"/>
+<path d="M93 33V20H397V33" stroke-dasharray="3 5" opacity=".55"/>
+<circle cx="245" cy="90" r="4" fill="#f69357" stroke="none"/>
+<path d="M231 77Q221 90 231 103M222 68Q204 90 222 112M213 59Q186 90 213 121M259 77Q269 90 259 103M268 68Q286 90 268 112M277 59Q304 90 277 121" stroke-width="2.8"/>
+<g font-family="Menlo,Consolas,monospace" font-size="11" letter-spacing="1.2" text-anchor="middle" stroke="none" fill="#c8e7df">
+<text x="93" y="163">PSP A · HOST</text><text x="396" y="163">PSP B · JOIN</text>
+</g>
+</svg>
+<figcaption class="figcap">Native ad hoc · No router required</figcaption></figure>
+</div></div></header>
+<main class="wrap layout">
+<nav aria-label="Plan contents"><div class="index-title">Contents</div>
+<a href="#setups"><span>01</span>Test options</a>
+<a href="#match"><span>02</span>First match</a>
+<a href="#engineering"><span>03</span>Engineering</a>
+<a href="#hardware"><span>04</span>Hardware checks</a>
+<a href="#online"><span>05</span>Online play</a>
+<a href="#record"><span>06</span>Test record</a>
+</nav>
+<article aria-label="PSP networking roadmap">
+<div class="overview"><p><strong>Can PPSSPP play against my PSP?</strong> Potentially, with compatible custom firmware and the aemu / PRO Online plugin on the PSP. PPSSPP uses IP networking and cannot join the PSP’s native ad hoc radio directly. A mixed session tests the plugin route. Only two physical PSPs can verify the native PSP-to-PSP experience. See the <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-pspvita-consoles">PPSSPP console guide</a>.</p>
+<p><strong>Current state.</strong> The game’s Multiplayer menu runs local matches with bots. Host and Join are still planned. The separate PSP Link Check diagnostic has passed six host tests and compiled for PSP. No live two-device connection or networked match has been verified.
+</p></div>
+<section id="setups" aria-labelledby="heading-setups">
+<div class="eyebrow">Section 01</div>
+<h2 id="heading-setups">Choose a test</h2>
+<div class="table" tabindex="0" role="region" aria-label="What you have"><table><thead><tr><th scope="col">What you have</th><th scope="col">What to try</th><th scope="col">What a pass establishes</th></tr></thead><tbody>
+<tr><td data-column="What you have">One PSP</td><td data-column="What to try">Start with WLAN on. Cancel, retry and repeat with WLAN off.</td><td data-column="What a pass establishes">Network initialization, error handling and clean shutdown on this PSP.</td></tr>
+<tr><td data-column="What you have">One Mac</td><td data-column="What to try">Run two PPSSPP instances with independent controls.</td><td data-column="What a pass establishes">Discovery, two-way messaging and, later, two-player game logic.</td></tr>
+<tr><td data-column="What you have">A PSP and a Mac</td><td data-column="What to try">Optionally try one PPSSPP instance and a compatible aemu setup.</td><td data-column="What a pass establishes">Compatibility of this firmware, plugin, network and emulator combination.</td></tr>
+<tr><td data-column="What you have">Two PSPs</td><td data-column="What to try">Use native ad hoc with the same game version and channel.</td><td data-column="What a pass establishes">Real radio behavior, memory use and frame pacing on both consoles.</td></tr>
+</tbody></table></div>
+<p><strong>Recommended order.</strong> Run the first two checks independently. If the second PSP will be ready soon, skip the plugin setup. If it will take longer, the mixed route can provide useful hardware feedback while waiting. A failed plugin experiment should never block native ad hoc development.</p>
+<h3>One PSP today</h3>
+<p>Use the standalone diagnostic for a local check. With WLAN enabled, press X and allow up to 15 seconds for <strong>LOCAL READY</strong>. That means the console joined its group and opened a socket. <strong>No peer</strong> after 60 seconds is expected on a single device. Press O to cancel and X to retry. With WLAN off, expect a clear error and a working retry after enabling it. Use HOME to exit.</p>
+<p>The current game can also run an offline baseline. On Battle Creek, record load time, frame pacing and free memory before networking is added. Repeat the same route with networking once available. Keep the same graphics settings, clock configuration and map files.</p>
+<h3>Two PPSSPP instances on the Mac</h3>
+<ol>
+<li>Enable Networking/WLAN in both instances. Select <code>localhost</code> as the PRO ad hoc server. Enable the built-in server on just one instance. Disable relay and UPnP for the local test.</li>
+<li>Match port offsets and game versions. Use different emulated MAC addresses, keep background execution enabled and separate the controls. Follow <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-instances-pcmac-only">PPSSPP’s multiple-instance guide</a>.</li>
+<li>Run the same diagnostic on both sides and follow the two-way check below. Once the lobby exists, repeat with the game. Try both host roles. Keep external devices out of the localhost session.</li>
+</ol>
+<h3>One PSP and PPSSPP</h3>
+<p>First check the PSP model, firmware and plugin version against the <a href="https://github.com/Kethen/aemu/blob/main/installation.md">aemu installation and crossplay guide</a>. Preserve existing settings. This route requires an infrastructure Wi-Fi network the PSP can join. Use one PPSSPP instance. A compatible plugin redirects the PSP’s ad hoc calls over IP.</p>
+<ul>
+<li><strong>Private LAN experiment.</strong> Both endpoints must support compatible direct modes. Use the same reachable private server address, matching port offsets and the same network. On the Mac, use its LAN address instead of <code>localhost</code>. Leave UPnP disabled. See <a href="https://www.ppsspp.org/docs/settings/network/">PPSSPP network settings</a>.</li>
+<li><strong>Relay configuration.</strong> The aemu guide describes relay-based crossplay by default. Changing the server address alone does not switch modes. If a compatible direct mode is unavailable, defer this test to the online phase. Record any relay result separately.</li>
+<li><strong>Memory check.</strong> Link Check uses normal memory. The game requests expanded memory with <code>MEMSIZE=1</code>. Check plugin compatibility with that layout and record free memory plus the largest available allocation before and after map load. A small diagnostic can succeed even if the full game runs out of memory.</li>
+</ul>
+<h3>Two PSPs when ready</h3>
+<p>Use matching versions on both consoles. Enable WLAN, choose the same ad hoc channel and disable network redirection plugins for this test. Native play should work without an access point, internet connection or PC. Start close together, then repeat at normal playing distance. Swap which PSP hosts and repeat after a cold start.</p>
+<p><strong>Two-way check.</strong> Start Link Check on both devices within 60 seconds. Both screens should show <strong>TWO WAY</strong> with increasing <code>rx</code> and <code>ack</code> for a minute. Stop one side. The other should report lost contact in about three seconds. Retry twice. Record <code>gaps</code> at 60 seconds. Gaps include out-of-order packets, so they cannot be read as an exact loss rate.</p>
+</section>
+<section id="match" aria-labelledby="heading-match">
+<div class="eyebrow">Section 02</div>
+<h2 id="heading-match">First playable match</h2>
+<p><strong>Proposed scope.</strong> Battle Creek (<code>beavercreek</code>, map 11), two human players, Slayer, zero bots, first to 15. This smaller map keeps the first test focused on movement, respawns, scoring and the connection. Keep offline play available with WLAN off. Treat campaign co-op as a separate project because it also needs shared AI, checkpoints, scripts and cutscenes.</p>
+<ol>
+<li><strong>Host.</strong> Select Multiplayer → Ad Hoc → Host. Pick the map and rules. Show a waiting screen with a Cancel option.</li>
+<li><strong>Join.</strong> The second PSP selects Join, finds the room and checks the game protocol, map files and settings. Explain any mismatch before loading.</li>
+<li><strong>Ready.</strong> Each device loads its local map. Both acknowledge readiness before the host starts a shared countdown. A slow Memory Stick must never leave one player active alone.</li>
+<li><strong>Play.</strong> Each participant controls a separate player. Both see the same score, respawns and match clock. Test simultaneous actions and one player briefly losing contact.</li>
+<li><strong>Finish.</strong> Both screens show the same winner and score. Rematch with a fresh session or exit to the menu. If the host leaves, return the other player safely to the lobby. Defer host migration.</li>
+</ol>
+</section>
+<section id="engineering" aria-labelledby="heading-engineering">
+<div class="eyebrow">Section 03</div>
+<h2 id="heading-engineering">Engineering sequence</h2>
+<div class="table" tabindex="0" role="region" aria-label="Stage"><table><thead><tr><th scope="col">Stage</th><th scope="col">Work in the port</th><th scope="col">Evidence needed to move on</th></tr></thead><tbody>
+<tr><td data-column="Stage">A · Transport</td><td data-column="Work in the port">Use PSP <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhocctl.h">adhocctl</a> for group membership and <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhoc.h">PDP</a> for short datagrams. Bound polling, timeouts and cleanup.</td><td data-column="Evidence needed to move on">Two-way traffic, cancel, retry, WLAN loss and a ten-minute native session. Repeat under the game’s memory layout.</td></tr>
+<tr><td data-column="Stage">B · Player slots</td><td data-column="Work in the port">Separate each player’s inputs and simulation state in <code>halo-sim</code>. Keep camera, HUD and menu local. Advance the world once per tick.</td><td data-column="Evidence needed to move on">Two independent input recordings produce separate movement and consistent scoring. Existing bot matches still work.</td></tr>
+<tr><td data-column="Stage">C · Lobby</td><td data-column="Work in the port">Extend <code>halo-menu</code> with Local, Host and Join. Keep <code>MpMatchConfig</code> as the rule source. Exchange version, map digest, session ID and readiness.</td><td data-column="Evidence needed to move on">Reject incompatible packs and stale rooms. Both peers can cancel during discovery or loading and host again.</td></tr>
+<tr><td data-column="Stage">D · Match</td><td data-column="Work in the port">Integrate the first 1v1 in <code>halo-psp</code>. Host owns simulation and results. Clients send input, render local prediction and correct against host snapshots.</td><td data-column="Evidence needed to move on">Both players can complete a match, swap roles and rematch without a score disagreement or a stalled menu.</td></tr>
+<tr><td data-column="Stage">E · Hardware</td><td data-column="Work in the port">Compare native matches with the offline baseline. Test real Memory Sticks, power events and recovery.</td><td data-column="Evidence needed to move on">Ten minutes of native play per host, three rematches, stable memory and no persistent divergence.</td></tr>
+<tr><td data-column="Stage">F · More modes</td><td data-column="Work in the port">Add Team Slayer, then host-controlled bots, then Blood Gulch (map 10) and vehicle state. Profile each change before raising player count.</td><td data-column="Evidence needed to move on">Teams, scores, occupants and results agree on both screens. Retest the original two-player case after each change.</td></tr>
+<tr><td data-column="Stage">G · Online</td><td data-column="Work in the port">Reuse the match protocol over a private relay or a dedicated infrastructure transport. Keep local play independent.</td><td data-column="Evidence needed to move on">Pass the online checks in section 05 with one player on each of two different networks.</td></tr>
+</tbody></table></div>
+<h3>Data and timing</h3>
+<ul>
+<li><strong>Host authority.</strong> Use the existing 30 Hz simulation. Send numbered inputs with the two prior samples to cover short losses. Try 10–15 snapshots per second. Include the last processed input so the client can correct its prediction and replay pending input. Smooth remote motion between snapshots.</li>
+<li><strong>Reliable events.</strong> Acknowledge and deduplicate joins, ready states, respawns, scoring and results. Expire stale movement updates instead of queuing retries. Give every rematch a new session identifier.</li>
+<li><strong>Packet limits.</strong> Use a versioned byte format with explicit lengths, valid slot ranges and tick limits. Avoid sending raw Rust structures. Start with a 1,200-byte packet ceiling, fixed buffers and bounded work on each frame. Reject malformed or stale traffic before changing game state.</li>
+<li><strong>Isolation.</strong> Keep the radio inactive during solo play. Release sockets, network modules and temporary buffers on cancellation, timeouts and return to the main menu. A campaign load after an ad hoc session must retain its normal memory budget.</li>
+</ul>
+</section>
+<section id="hardware" aria-labelledby="heading-hardware">
+<div class="eyebrow">Section 04</div>
+<h2 id="heading-hardware">Hardware acceptance</h2>
+<p>These are proposed targets. Record measurements for host and guest separately. A passing emulator test cannot establish PSP timing, RAM use or radio reliability.</p>
+<div class="table" tabindex="0" role="region" aria-label="Check"><table><thead><tr><th scope="col">Check</th><th scope="col">Test conditions</th><th scope="col">Pass target</th></tr></thead><tbody>
+<tr><td data-column="Check">Frame pacing</td><td data-column="Test conditions">Repeat the same offline and connected route. Capture median, 95th percentile and worst frame.</td><td data-column="Pass target">Aim for 33.3 ms per frame at 30 fps and under 1 ms of network work per frame. Investigate spikes on either PSP.</td></tr>
+<tr><td data-column="Check">Memory</td><td data-column="Test conditions">Record free RAM and largest free block at the menu, after joining, after loading and after three rematches.</td><td data-column="Pass target">No continuing decline or map-load failures. Record any fixed cost separately.</td></tr>
+<tr><td data-column="Check">Packet handling</td><td data-column="Test conditions">Simulate 0%, 2% and 5% loss, duplicates and reordering. Record round-trip time, jitter and queue depth.</td><td data-column="Pass target">Scores and results converge. No duplicate events, stuck inputs or unbounded queues.</td></tr>
+<tr><td data-column="Check">Recovery</td><td data-column="Test conditions">Cancel while joining, delay a map load, disable WLAN, suspend one PSP and quit the host.</td><td data-column="Pass target">Both players receive a clear status and can start a fresh session without rebooting.</td></tr>
+<tr><td data-column="Check">Regression</td><td data-column="Test conditions">Launch offline Multiplayer and a campaign mission after leaving a match. Repeat with WLAN off.</td><td data-column="Pass target">No network dependency, stale controller ownership, freeze or extra load failure.</td></tr>
+</tbody></table></div>
+<h3>If a check fails</h3>
+<ul>
+<li><strong>No local readiness.</strong> Record the failing stage and hexadecimal error. Check the WLAN switch and whether a plugin is taking over the network stack.</li>
+<li><strong>Both ready, no discovery.</strong> Check channel and versions for native play. For emulator or mixed tests, check server address, direct versus relay mode, offsets, unique device identities and access-point isolation.</li>
+<li><strong>RX ONLY.</strong> One side has received traffic without confirming a reply. Check both counter lines and repeat with the startup order reversed. Do not count this as a successful pair.</li>
+<li><strong>Probe passes, game fails.</strong> Compare memory before loading, verify the map digest and find the last acknowledged lobby step. Retest on two native PSPs before attributing a failure to game logic.</li>
+</ul>
+</section>
+<section id="online" aria-labelledby="heading-online">
+<div class="eyebrow">Section 05</div>
+<h2 id="heading-online">Online after ad hoc</h2>
+<ol>
+<li><strong>Private trial.</strong> After the two-PSP match passes, use two different networks and an invite-only test room. Evaluate a compatible <a href="https://github.com/Kethen/aemu_postoffice">aemu postoffice relay</a> first. Measure its memory cost and round-trip time. Keep local discovery available without an internet service.</li>
+<li><strong>Fallback.</strong> If plugin support or expanded memory prevents reliable play, evaluate a native infrastructure client that talks to a controlled relay. Keep the same match messages and player slots. Avoid requiring players to expose router ports.</li>
+<li><strong>Before wider access.</strong> Require authenticated room access, short-lived session credentials, rate limits and validation of client input. Test expired invites, relay failure, reconnects and host departure. A relay forwards traffic. The host still decides match results.</li>
+<li><strong>Acceptance.</strong> Exercise 50, 100 and 200 ms round-trip times with jitter and loss. Measure visible corrections and delayed inputs. Agree on the highest playable latency from recorded matches. Both screens must still agree on results and return safely to the menu after an outage.</li>
+</ol>
+</section>
+<section id="record" aria-labelledby="heading-record">
+<div class="eyebrow">Section 06</div>
+<h2 id="heading-record">Test record</h2>
+<p>Use one row per setup. Keep native, LAN and relay results separate. Record device models, firmware, PPSSPP and plugin versions, game revision and the first error or final counters. Omit network credentials and personal identifiers.</p>
+<div class="table" tabindex="0" role="region" aria-label="Setup"><table><thead><tr><th scope="col">Setup</th><th scope="col">Devices and versions</th><th scope="col">Result at 60 s</th><th scope="col">Retry</th><th scope="col">Match or failure notes</th></tr></thead><tbody>
+<tr><td data-column="Setup">One PSP</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">Two PPSSPP instances</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">PSP + PPSSPP over LAN</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">Native PSP pair, A hosts</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">Native PSP pair, B hosts</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">Private relay</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+</tbody></table></div>
+<p class="milestone"><strong>First milestone.</strong> A two-player Battle Creek match finishes on two physical PSPs, both screens agree on the final score, and both players can immediately start a rematch.</p>
+</section>
+</article>
+</main>
+<footer class="wrap foot"><span>Halo CE PSP &nbsp; / &nbsp; Multiplayer plan</span><a href="#top">Back to top ↑</a></footer>
+</body>
+</html>

@@ -1,60 +1,116 @@
-# PSP multiplayer plan and link test
+# PSP multiplayer plan
 
-The current Multiplayer menu runs local matches with bots. Two copies of the game cannot join each other yet. **PSP Link Check** is a standalone diagnostic. It uses the PSP ad hoc APIs and does not load the game, replace its files, or modify firmware. Test it on a private network with just two participants. Discovery is open to other nearby copies of the probe.
+**Halo CE PSP · 13 December 2026 · Planning document**
 
-## What to try first
+Start with native ad hoc play between two PSPs. While the second console is being set up, use the first PSP to check local networking and two PPSSPP instances on the Mac to test a pair of players. Save internet play for after a complete local match works on hardware.
 
-| Available devices | Test | What a pass proves |
+**Can PPSSPP play against my PSP?** Potentially, with compatible custom firmware and the aemu / PRO Online plugin on the PSP. PPSSPP uses IP networking and cannot join the PSP’s native ad hoc radio directly. A mixed session tests the plugin route. Only two physical PSPs can verify the native PSP-to-PSP experience. See the [PPSSPP console guide](https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-pspvita-consoles).
+
+**Current state.** The game’s Multiplayer menu runs local matches with bots. Host and Join are still planned. The separate PSP Link Check diagnostic has passed six host tests and compiled for PSP. No live two-device connection or networked match has been verified.
+
+## 01 / Choose a test
+
+| What you have | What to try | What a pass establishes |
 | --- | --- | --- |
-| One PSP with homebrew support | Start the probe with WLAN on | The console initialized the ad hoc stack, joined a group and opened a socket |
-| One Mac, two PPSSPP instances | Run the same probe twice with localhost networking | Two emulator peers can discover each other and exchange data |
-| One PSP and one PPSSPP | Optional aemu plugin on compatible custom firmware, through a shared network | That specific plugin, firmware and emulator combination can exchange data |
-| Two homebrew-capable PSPs | Native ad hoc, no access point or network plugin | The target radio path works on both systems |
+| One PSP | Start with WLAN on. Cancel, retry and repeat with WLAN off. | Network initialization, error handling and clean shutdown on this PSP. |
+| One Mac | Run two PPSSPP instances with independent controls. | Discovery, two-way messaging and, later, two-player game logic. |
+| A PSP and a Mac | Optionally try one PPSSPP instance and a compatible aemu setup. | Compatibility of this firmware, plugin, network and emulator combination. |
+| Two PSPs | Use native ad hoc with the same game version and channel. | Real radio behavior, memory use and frame pacing on both consoles. |
 
-My recommendation is to run the first two tests now, then use both PSPs as the acceptance test. If the second PSP will take a while, try the mixed setup only if you're comfortable managing custom firmware plugins. A successful diagnostic on any of these paths does not establish that the full game fits in RAM or runs at speed with networking enabled.
+**Recommended order.** Run the first two checks independently. If the second PSP will be ready soon, skip the plugin setup. If it will take longer, the mixed route can provide useful hardware feedback while waiting. A failed plugin experiment should never block native ad hoc development.
 
-### Run on one or two PSPs
+### One PSP today
 
-1. Extract the archive. Copy **only** the included `PSP/GAME/LINKCHECK` folder to `PSP/GAME/` on the Memory Stick. The final file should be `ms0:/PSP/GAME/LINKCHECK/EBOOT.PBP`. Keep `HALO` separate.
-2. Enable WLAN. For native testing, use the same ad hoc channel on both PSPs and disable network redirection plugins. Launch **PSP Link Check** from Game → Memory Stick.
-3. Press **X**. Wait up to 15 seconds for **LOCAL READY**. On a single PSP, **No peer** after 60 seconds is expected. Press **O** to stop early. Press **X** to retry. Use **HOME** to quit.
-4. With a second device, launch the same build and press **X** on both within 60 seconds. Look for **TWO WAY** on **both** screens with increasing `rx` and `ack` for one minute. Stop one side. The other should time out in about three seconds. Retry twice, including with the other device starting first.
-5. Record each model, firmware, emulator or plugin version, network type, the first failed stage and exact hex error, or both final counter lines. A phone photo is enough. No MAC addresses or network credentials are needed.
+Use the standalone diagnostic for a local check. With WLAN enabled, press X and allow up to 15 seconds for **LOCAL READY**. That means the console joined its group and opened a socket. **No peer** after 60 seconds is expected on a single device. Press O to cancel and X to retry. With WLAN off, expect a clear error and a working retry after enabling it. Use HOME to exit.
 
-`rx` counts new valid packets. `ack` counts distinct replies acknowledging local packets. `gaps` counts skipped sequence numbers, including out-of-order arrivals. It is not a precise loss percentage. **RX ONLY** means no return path has been confirmed. If the link drops, restart the check on both sides. If joining fails, first check WLAN, channel or server, and that the two builds match. The probe sends small discovery broadcasts four times per second, then unicast packets ten times per second. It never selects an internet server itself. Redirecting plugins and emulator settings can change where packets go.
+The current game can also run an offline baseline. On Battle Creek, record load time, frame pacing and free memory before networking is added. Repeat the same route with networking once available. Keep the same graphics settings, clock configuration and map files.
 
-### Two PPSSPP instances on one Mac
+### Two PPSSPP instances on the Mac
 
-Follow the [PPSSPP multiple-instance instructions](https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-instances-pcmac-only). Enable Networking/WLAN, select `localhost` as the PRO ad hoc server, disable UPnP and relay for this test, and use the same port offset in both instances. Enable the built-in PRO server on one instance only. Use distinct emulated MAC addresses, leave both instances running when unfocused and keep controls independent. Open the probe EBOOT in each instance and run step 4 above. PPSSPP does not support adding a physical peer to this same-machine configuration.
+1. Enable Networking/WLAN in both instances. Select `localhost` as the PRO ad hoc server. Enable the built-in server on just one instance. Disable relay and UPnP for the local test.
+2. Match port offsets and game versions. Use different emulated MAC addresses, keep background execution enabled and separate the controls. Follow [PPSSPP’s multiple-instance guide](https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-instances-pcmac-only).
+3. Run the same diagnostic on both sides and follow the two-way check below. Once the lobby exists, repeat with the game. Try both host roles. Keep external devices out of the localhost session.
 
-### One PSP plus PPSSPP
+### One PSP and PPSSPP
 
-PPSSPP emulates ad hoc over IP. The computer's normal Wi-Fi connection cannot directly join a native PSP ad hoc session. [PPSSPP networking settings](https://www.ppsspp.org/docs/settings/network/) and [aemu's firmware-specific installation and crossplay instructions](https://github.com/Kethen/aemu/blob/main/installation.md) describe the available bridge.
+First check the PSP model, firmware and plugin version against the [aemu installation and crossplay guide](https://github.com/Kethen/aemu/blob/main/installation.md). Preserve existing settings. This route requires an infrastructure Wi-Fi network the PSP can join. Use one PPSSPP instance. A compatible plugin redirects the PSP’s ad hoc calls over IP.
 
-- Use **one** PPSSPP process, a supported PSP with compatible CFW and aemu, and a PSP-compatible access point. Preserve existing plugin configuration first. No plugin, server or firmware changes are included in this package.
-- For a private LAN experiment, both ends must use compatible direct/P2P modes. Configure the same reachable private server address on both ends, such as the Mac's LAN IP with its built-in PRO server. Match port offsets and disable UPnP and relay on the emulator. Do not use `localhost`. Check the plugin's mode first. Current aemu instructions default to a relay, and changing the server address alone does not switch modes. If the build only supports relay, defer that test to the online phase.
-- With relay enabled later, use matching relay support on both ends per the [crossplay instructions](https://github.com/Kethen/aemu/blob/main/installation.md#crossplaying-with-ppsspp). Record it as a relay test. It does not exercise native peer-to-peer radio.
-- Link Check uses normal memory. The game requests expanded memory with `MEMSIZE=1`. aemu has firmware-specific high-memory and cache settings. Measure free memory and the largest available block before loading a map. If the plugin and the game conflict, keep native ad hoc as the primary path. A separate infrastructure LAN transport is a possible fallback for emulator crossplay.
+- **Private LAN experiment.** Both endpoints must support compatible direct modes. Use the same reachable private server address, matching port offsets and the same network. On the Mac, use its LAN address instead of `localhost`. Leave UPnP disabled. See [PPSSPP network settings](https://www.ppsspp.org/docs/settings/network/).
+- **Relay configuration.** The aemu guide describes relay-based crossplay by default. Changing the server address alone does not switch modes. If a compatible direct mode is unavailable, defer this test to the online phase. Record any relay result separately.
+- **Memory check.** Link Check uses normal memory. The game requests expanded memory with `MEMSIZE=1`. Check plugin compatibility with that layout and record free memory plus the largest available allocation before and after map load. A small diagnostic can succeed even if the full game runs out of memory.
 
-## Implementation order
+### Two PSPs when ready
 
-Each stage has a pass condition. Keep the offline mode available throughout. The first target is a two-player versus match. Campaign co-op requires separate work on shared mission scripts, checkpoints, triggers and AI.
+Use matching versions on both consoles. Enable WLAN, choose the same ad hoc channel and disable network redirection plugins for this test. Native play should work without an access point, internet connection or PC. Start close together, then repeat at normal playing distance. Swap which PSP hosts and repeat after a cold start.
 
-1. **Prove transport.** Build with `python3 tools/dev.py probe`. Output is `tools/adhoc-probe/target/mipsel-sony-psp/release/EBOOT.PBP`. The isolated build runs host protocol tests first. Use [adhocctl](https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhocctl.h) for group membership and [PDP](https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhoc.h) for bounded, nonblocking traffic. Verify retries, cancellation, lost replies, WLAN off and a 10-minute two-PSP session. Repeat with the game's memory layout before integrating.
-2. **Separate local and remote players.** In `halo-sim`, split the single local input and camera from authoritative player state. Give each participant a stable slot. Apply one input per slot per world tick. Never step the world twice. Run two scripted input streams in a host test. Verify independent movement, respawns, scoring and a consistent result. Preserve existing bot tests.
-3. **Add a lobby.** Keep Local, Host Ad Hoc and Join Ad Hoc separate in `halo-menu`. Send a protocol version, session nonce, map identifier, pack digest, mode, score limit and two ready flags. Show a clear mismatch before loading. Make host/join cancellable. Wait for both map loads before a synchronized start. Use fresh session IDs on rematch. No host migration initially.
-4. **Play Battle Creek 1v1.** Start with Slayer on `beavercreek` (ID 11), zero bots, first to 15. Host owns world and score. Start at the existing 30 Hz simulation rate, send sequenced input with two previous samples, and send compact state snapshots at 10–15 Hz. Predict local movement and interpolate remote poses. Reconcile against the last accepted input. Acknowledge and deduplicate lobby, spawn, score and results events. Use a versioned byte format with explicit lengths, bounded fields and fixed buffers. Never serialize raw Rust memory. Reject stale sessions, invalid slots, lengths and implausible ticks.
-5. **Measure before scaling.** Compare offline and linked frame-time percentiles, worst tick, free memory, largest free block, queue depth, traffic and dropped frames on each PSP. Initial targets are a 33.3 ms frame budget, under 1 ms of network work per frame and no allocation growth over three rematches. Keep packets under 1,200 bytes and cap work per frame. Test 0/2/5% simulated loss, duplicates, reordering, delayed joins, suspend, host exit and WLAN loss. Pass when both screens agree on results, both can leave and rejoin, and ten minutes of play show no persistent drift or stalls. Record actual numbers before expanding scope.
-6. **Expand local play.** Add Team Slayer, host-controlled bots, then Blood Gulch (ID 10) and synchronized vehicles. Increase peer count only after profiling the two-player case. Verify matching occupants, objective state, scores, reconnect behavior and clean returns to the menu on hardware.
-7. **Go online last.** Keep the same session and gameplay protocol behind a transport interface. First measure a private relay path with compatible PPSSPP/aemu clients. If plugin memory or support rules it out, prototype an infrastructure client with an authenticated relay. Add private rooms, session expiry, rate limits, host validation and explicit disconnects before exposing a service. Exercise 50/100/200 ms delays and loss, then tune interpolation and reconciliation against captures from native ad hoc. Keep internet discovery opt-in and independent of local play.
+**Two-way check.** Start Link Check on both devices within 60 seconds. Both screens should show **TWO WAY** with increasing `rx` and `ack` for a minute. Stop one side. The other should report lost contact in about three seconds. Retry twice. Record `gaps` at 60 seconds. Gaps include out-of-order packets, so they cannot be read as an exact loss rate.
 
-## Evidence to collect
+## 02 / First playable match
 
-| Run | Devices and versions | Local ready | Both counters advancing | Gaps at 60 s | Stop and retry | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| Local | | | n/a | n/a | | |
-| Two emulators | | | | | | |
-| Optional mixed LAN | | | | | | |
-| Native PSP pair | | | | | | |
+**Proposed scope.** Battle Creek (`beavercreek`, map 11), two human players, Slayer, zero bots, first to 15. This smaller map keeps the first test focused on movement, respawns, scoring and the connection. Keep offline play available with WLAN off. Treat campaign co-op as a separate project because it also needs shared AI, checkpoints, scripts and cutscenes.
 
-Only host tests and a PSP cross-build have been completed for Link Check. Leave rows blank until the corresponding pair has actually been tested.
+1. **Host.** Select Multiplayer → Ad Hoc → Host. Pick the map and rules. Show a waiting screen with a Cancel option.
+2. **Join.** The second PSP selects Join, finds the room and checks the game protocol, map files and settings. Explain any mismatch before loading.
+3. **Ready.** Each device loads its local map. Both acknowledge readiness before the host starts a shared countdown. A slow Memory Stick must never leave one player active alone.
+4. **Play.** Each participant controls a separate player. Both see the same score, respawns and match clock. Test simultaneous actions and one player briefly losing contact.
+5. **Finish.** Both screens show the same winner and score. Rematch with a fresh session or exit to the menu. If the host leaves, return the other player safely to the lobby. Defer host migration.
+
+## 03 / Engineering sequence
+
+| Stage | Work in the port | Evidence needed to move on |
+| --- | --- | --- |
+| A · Transport | Use PSP [adhocctl](https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhocctl.h) for group membership and [PDP](https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhoc.h) for short datagrams. Bound polling, timeouts and cleanup. | Two-way traffic, cancel, retry, WLAN loss and a ten-minute native session. Repeat under the game’s memory layout. |
+| B · Player slots | Separate each player’s inputs and simulation state in `halo-sim`. Keep camera, HUD and menu local. Advance the world once per tick. | Two independent input recordings produce separate movement and consistent scoring. Existing bot matches still work. |
+| C · Lobby | Extend `halo-menu` with Local, Host and Join. Keep `MpMatchConfig` as the rule source. Exchange version, map digest, session ID and readiness. | Reject incompatible packs and stale rooms. Both peers can cancel during discovery or loading and host again. |
+| D · Match | Integrate the first 1v1 in `halo-psp`. Host owns simulation and results. Clients send input, render local prediction and correct against host snapshots. | Both players can complete a match, swap roles and rematch without a score disagreement or a stalled menu. |
+| E · Hardware | Compare native matches with the offline baseline. Test real Memory Sticks, power events and recovery. | Ten minutes of native play per host, three rematches, stable memory and no persistent divergence. |
+| F · More modes | Add Team Slayer, then host-controlled bots, then Blood Gulch (map 10) and vehicle state. Profile each change before raising player count. | Teams, scores, occupants and results agree on both screens. Retest the original two-player case after each change. |
+| G · Online | Reuse the match protocol over a private relay or a dedicated infrastructure transport. Keep local play independent. | Pass the online checks in section 05 with one player on each of two different networks. |
+
+### Data and timing
+
+- **Host authority.** Use the existing 30 Hz simulation. Send numbered inputs with the two prior samples to cover short losses. Try 10–15 snapshots per second. Include the last processed input so the client can correct its prediction and replay pending input. Smooth remote motion between snapshots.
+- **Reliable events.** Acknowledge and deduplicate joins, ready states, respawns, scoring and results. Expire stale movement updates instead of queuing retries. Give every rematch a new session identifier.
+- **Packet limits.** Use a versioned byte format with explicit lengths, valid slot ranges and tick limits. Avoid sending raw Rust structures. Start with a 1,200-byte packet ceiling, fixed buffers and bounded work on each frame. Reject malformed or stale traffic before changing game state.
+- **Isolation.** Keep the radio inactive during solo play. Release sockets, network modules and temporary buffers on cancellation, timeouts and return to the main menu. A campaign load after an ad hoc session must retain its normal memory budget.
+
+## 04 / Hardware acceptance
+
+These are proposed targets. Record measurements for host and guest separately. A passing emulator test cannot establish PSP timing, RAM use or radio reliability.
+
+| Check | Test conditions | Pass target |
+| --- | --- | --- |
+| Frame pacing | Repeat the same offline and connected route. Capture median, 95th percentile and worst frame. | Aim for 33.3 ms per frame at 30 fps and under 1 ms of network work per frame. Investigate spikes on either PSP. |
+| Memory | Record free RAM and largest free block at the menu, after joining, after loading and after three rematches. | No continuing decline or map-load failures. Record any fixed cost separately. |
+| Packet handling | Simulate 0%, 2% and 5% loss, duplicates and reordering. Record round-trip time, jitter and queue depth. | Scores and results converge. No duplicate events, stuck inputs or unbounded queues. |
+| Recovery | Cancel while joining, delay a map load, disable WLAN, suspend one PSP and quit the host. | Both players receive a clear status and can start a fresh session without rebooting. |
+| Regression | Launch offline Multiplayer and a campaign mission after leaving a match. Repeat with WLAN off. | No network dependency, stale controller ownership, freeze or extra load failure. |
+
+### If a check fails
+
+- **No local readiness.** Record the failing stage and hexadecimal error. Check the WLAN switch and whether a plugin is taking over the network stack.
+- **Both ready, no discovery.** Check channel and versions for native play. For emulator or mixed tests, check server address, direct versus relay mode, offsets, unique device identities and access-point isolation.
+- **RX ONLY.** One side has received traffic without confirming a reply. Check both counter lines and repeat with the startup order reversed. Do not count this as a successful pair.
+- **Probe passes, game fails.** Compare memory before loading, verify the map digest and find the last acknowledged lobby step. Retest on two native PSPs before attributing a failure to game logic.
+
+## 05 / Online after ad hoc
+
+1. **Private trial.** After the two-PSP match passes, use two different networks and an invite-only test room. Evaluate a compatible [aemu postoffice relay](https://github.com/Kethen/aemu_postoffice) first. Measure its memory cost and round-trip time. Keep local discovery available without an internet service.
+2. **Fallback.** If plugin support or expanded memory prevents reliable play, evaluate a native infrastructure client that talks to a controlled relay. Keep the same match messages and player slots. Avoid requiring players to expose router ports.
+3. **Before wider access.** Require authenticated room access, short-lived session credentials, rate limits and validation of client input. Test expired invites, relay failure, reconnects and host departure. A relay forwards traffic. The host still decides match results.
+4. **Acceptance.** Exercise 50, 100 and 200 ms round-trip times with jitter and loss. Measure visible corrections and delayed inputs. Agree on the highest playable latency from recorded matches. Both screens must still agree on results and return safely to the menu after an outage.
+
+## 06 / Test record
+
+Use one row per setup. Keep native, LAN and relay results separate. Record device models, firmware, PPSSPP and plugin versions, game revision and the first error or final counters. Omit network credentials and personal identifiers.
+
+| Setup | Devices and versions | Result at 60 s | Retry | Match or failure notes |
+| --- | --- | --- | --- | --- |
+| One PSP | | | | |
+| Two PPSSPP instances | | | | |
+| PSP + PPSSPP over LAN | | | | |
+| Native PSP pair, A hosts | | | | |
+| Native PSP pair, B hosts | | | | |
+| Private relay | | | | |
+
+**First milestone.** A two-player Battle Creek match finishes on two physical PSPs, both screens agree on the final score, and both players can immediately start a rematch.
