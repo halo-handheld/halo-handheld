@@ -35,7 +35,7 @@ PIC1="$ROOT/crates/halo-psp/assets/PIC1.PNG"
 [[ -f "$PIC1" ]] || PIC1="NULL"
 
 if [[ -f "$PRX" ]]; then
-  mksfo "CE Handheld" "$SFO"
+  mksfo "Halo Handheld" "$SFO"
   python3 "$ROOT/tools/patch-sfo-memsize.py" "$SFO"
   pack-pbp "$PBP" "$SFO" "$ICON0" NULL NULL "$PIC1" NULL "$PRX" NULL
   echo "Built $PBP with MEMSIZE=1 (64 MB mode), ICON0=$ICON0, PIC1=$PIC1"
