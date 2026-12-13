@@ -1,10 +1,9 @@
 <!doctype html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Test options with one PSP, PPSSPP crossplay, native ad hoc and a phased path to online play.">
-<title>PSP multiplayer plan · Halo CE PSP</title>
+<meta name="description" content="PSP ad hoc multiplayer plan, interactive 1v1 lobby concept, optional bots and online roadmap.">
+<title>PSP multiplayer and UI plan · Halo CE PSP</title>
 <style>:root{color-scheme:light;--paper:#f7f6ef;--ink:#142e32;--muted:#526a6a;--hair:#cbd5ce;--teal:#006965;--orange:#aa421b;--aqua:#8ee8cf;--headline:"Avenir Next Condensed","Gill Sans","Trebuchet MS",sans-serif;--mono:"SFMono-Regular","Menlo","Consolas",monospace;--serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:28px}
@@ -66,62 +65,165 @@ tr:nth-child(even) td{background:#eaf0ea}
 @media screen and (max-width:980px){.layout{grid-template-columns:minmax(0,1fr);gap:30px;padding-top:18px}nav{position:static;display:grid;grid-template-columns:repeat(3,1fr);column-gap:20px;padding:0;border-bottom:1px solid var(--hair)}.index-title{display:none}nav>a:nth-child(-n+4){border:0}nav>a:last-child{border-bottom:0}article{max-width:none}.hero{gap:3%;padding:42px 0}.figcap{font-size:9px;gap:7px}body{font-size:16px}}
 @media screen and (max-width:740px){.wrap{width:89%}.hero{grid-template-columns:1fr;padding:32px 0 26px}.hero p{max-width:none;margin-top:18px}.strip{font-size:10px;letter-spacing:.065em;flex-wrap:wrap;gap:8px;padding:15px 0}.strip span:first-child:before{width:15px;margin-right:6px}figure{width:min(94%,390px);margin:8px auto 12px}.figcap{font-size:9.5px;margin:0}.kicker{font-size:10px}nav{grid-template-columns:repeat(2,1fr);column-gap:14px}nav>a{font-size:14px;gap:8px;padding:10px 0}nav>a:nth-child(4){border-top:1px solid var(--hair)}.overview p:last-child,.milestone{padding:16px 17px}section{padding-top:22px;margin-bottom:42px}h2{margin-bottom:18px}table{font-size:15px}section:not(#record) table,section:not(#record) tbody,section:not(#record) tr,section:not(#record) td{display:block;width:100%}section:not(#record) thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}section:not(#record) tr{border-top:1px solid #a9bab3;padding:10px 0 15px}section:not(#record) td{padding:3px 4px;border:0;background:none}section:not(#record) td:first-child{font-size:19px}section:not(#record) td:not(:first-child):before{content:attr(data-column);display:block;font:600 10px/1.3 var(--mono);color:var(--muted);letter-spacing:.085em;text-transform:uppercase;padding:7px 0 2px}.foot{font-size:10px}.table{margin-bottom:20px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
-@media print{@page{margin:16mm}html,body{color:#151f1d;background:white;font-size:10pt;line-height:1.4}nav,figure,.strip a,.foot a,header:before{display:none}.wrap{width:100%}.layout,.hero{display:block;padding:0}header{border-top:2pt solid #1d4143;background:white;color:#183f40}.strip,.hero p,.kicker{color:#264641}.strip{padding:9pt 0}.hero{padding-bottom:14pt}.kicker{margin:6pt 0}h1{font-size:31pt}.hero p{font-size:12pt;max-width:none;margin-top:8pt}.overview p:first-child,.overview p:last-child,.milestone{font-size:11pt}.overview p:first-child strong{font-size:16pt}.overview{margin-bottom:12pt}h2{font-size:22pt;margin-bottom:11pt}h3{font-size:15pt;margin:12pt 0 6pt}section{padding-top:12pt;margin-bottom:22pt}h2,h3,.eyebrow{break-after:avoid}tr,li,p{break-inside:avoid}table{font-size:9pt;line-height:1.35}th,td{padding:6pt 7pt}th{background:white;color:#142e32;border-bottom:1pt solid #4b7070;font-size:8pt}.table{overflow:visible}#record{break-before:page}#record td,#record th{min-width:0}#record td{height:54pt}a{color:inherit}.foot{font-size:8pt}}</style>
+@media print{@page{margin:16mm}html,body{color:#151f1d;background:white;font-size:10pt;line-height:1.4}nav,figure,.strip a,.foot a,header:before{display:none}.wrap{width:100%}.layout,.hero{display:block;padding:0}header{border-top:2pt solid #1d4143;background:white;color:#183f40}.strip,.hero p,.kicker{color:#264641}.strip{padding:9pt 0}.hero{padding-bottom:14pt}.kicker{margin:6pt 0}h1{font-size:31pt}.hero p{font-size:12pt;max-width:none;margin-top:8pt}.overview p:first-child,.overview p:last-child,.milestone{font-size:11pt}.overview p:first-child strong{font-size:16pt}.overview{margin-bottom:12pt}h2{font-size:22pt;margin-bottom:11pt}h3{font-size:15pt;margin:12pt 0 6pt}section{padding-top:12pt;margin-bottom:22pt}h2,h3,.eyebrow{break-after:avoid}tr,li,p{break-inside:avoid}table{font-size:9pt;line-height:1.35}th,td{padding:6pt 7pt}th{background:white;color:#142e32;border-bottom:1pt solid #4b7070;font-size:8pt}.table{overflow:visible}#record{break-before:page}#record td,#record th{min-width:0}#record td{height:54pt}a{color:inherit}.foot{font-size:8pt}}
+/* Standalone document preview. Its internal coordinates scale from 480 by 272. */
+.hero{grid-template-columns:.84fr 1.3fr;gap:4.2%;padding:38px 0 43px}
+.hero h1{font-size:clamp(54px,5.4vw,80px)}
+.hero p{font-size:clamp(18px,1.6vw,21px);margin-top:24px;max-width:40ch}
+.hero a{color:var(--aqua)}
+.hero .hint{font:15px/1.55 "Avenir Next","Gill Sans",sans-serif;color:#b9d3ce;padding-left:15px;border-left:2px solid #f19852;max-width:42ch}
+.try{min-width:0;width:100%;max-width:660px;justify-self:end}
+.trytop{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#b7d8d0;margin:0 0 10px;font:11px/1.5 var(--mono);text-transform:uppercase;letter-spacing:.07em}
+.trytop strong{color:#f9ad77}
+.glass{container-type:inline-size;isolation:isolate;box-shadow:0 10px 24px #02181760;border:1px solid #458095;background:#071630}
+.monitor{--p:calc(100cqw / 480);--a:#a5e9ff;--g:#ffda80;position:relative;isolation:isolate;overflow:clip;width:100%;aspect-ratio:480 / 272;background:radial-gradient(ellipse at 76% 112%,#1c5894 0%,transparent 57%),linear-gradient(145deg,#142f54,#05122b 48%,#061c3e);font:600 calc(11.5 * var(--p))/1.15 var(--headline);color:#d8f4ff;letter-spacing:.045em;text-transform:uppercase}
+.monitor:before,.monitor:after{content:"";position:absolute;z-index:-1;pointer-events:none}
+.monitor:before{inset:0;background:radial-gradient(1px 1px at 13px 9px,#ffffff6b,transparent) 0 0/43px 51px,radial-gradient(1px 1px at 27px 27px,#b7dafa69,transparent) 0 0/67px 39px,linear-gradient(transparent 90%,#7fc8ff09 90%) 0 0/100% 4px}
+.monitor:after{width:110%;height:115%;left:21%;top:-70%;border-radius:50%;border:calc(9 * var(--p)) solid #6dceff29;box-shadow:0 0 1px 1px #b5f0ff75,inset 0 0 0 1px #67d7ff5e,0 0 24px #54cfff30;transform:rotate(-18deg)}
+.monitor>*{position:absolute;left:3.75%;right:3.75%;display:flex;align-items:center;justify-content:space-between}
+.monitor button,.bar button{appearance:none;color:inherit;font:inherit;letter-spacing:inherit;text-transform:inherit;border:0;margin:0;cursor:pointer;background:transparent}
+.monitor button{display:flex;align-items:center;justify-content:space-between;padding:0 calc(7 * var(--p));border:1px solid transparent;text-align:left;min-height:0}
+.monitor .action,.monitor .focusitem{background:#22669d73;border-color:#69c7ff8c;color:#e9fbff}
+.monitor button:disabled,.bar button:disabled{cursor:default;color:#96acc2;background:#21406242;border-color:#47648952}
+.monitor button:not(:disabled):hover,.monitor button:not(:disabled):focus-visible{outline:none;background:#337abb;border:1px solid #a7eafa;color:#fff}
+.monitor .barline{top:3.7%;height:11.2%;border-bottom:1px solid #72d9fe9c}
+.barline b{font-size:calc(17.5 * var(--p));letter-spacing:.04em;color:#eafaff}
+.barline span,.monitor .legend{font:500 calc(9.8 * var(--p))/1.2 var(--mono);letter-spacing:.015em;color:var(--a)}
+.monitor .summary{top:16.6%;height:9.8%;font-size:calc(12.7 * var(--p))}
+.monitor .summary span:last-child,.monitor .gold,.monitor .enabled{color:var(--g)}
+.monitor .enabled{border-color:#f2cb74;background:#90592363}
+.monitor .sheet{top:27.9%;height:41.4%;align-items:stretch;justify-content:start;border:1px solid #5eb7e699;background:#0d2a50e6;box-shadow:inset 0 0 20px #00172f60}
+.monitor .list{width:54%;padding:1.35% 1.6%;display:grid;grid-template-rows:repeat(5,1fr);gap:1%;border-right:1px solid #74c7f44d}
+.monitor .member,.monitor .choices>*,.monitor .line{display:flex;align-items:center;justify-content:space-between;gap:3%}
+.monitor .member{font-size:calc(11.4 * var(--p));line-height:1;border-top:1px solid #5289b74d;white-space:nowrap}
+.member .mark{width:calc(5 * var(--p));height:calc(9 * var(--p));background:#82b3dc}
+.member .red{background:#fa8365}.member .blue{background:#70beff}
+.member .name{flex:1}.member small{font:600 calc(9.6 * var(--p))/1 var(--headline);color:var(--a);margin-left:3%}
+.monitor .dim{color:#a4c4e1}.monitor .mint{color:#99f9d8}
+.monitor .subhead{font:500 calc(9.2 * var(--p))/1.05 var(--mono);color:#93d9f5;letter-spacing:.035em;display:flex;align-items:center;justify-content:space-between}
+.monitor .choices{flex:1;padding:1.35% 1.6%;display:grid;grid-template-rows:repeat(4,1fr);gap:2%}
+.monitor .choices .subhead{padding-inline:3.4%}
+.monitor .notice{top:70.6%;height:8.2%;color:var(--g);font-size:calc(11.4 * var(--p));text-transform:none;letter-spacing:.02em}
+.monitor .actions{height:10%;top:79.4%;gap:1.7%}
+.monitor .actions>*{height:100%;flex:1;justify-content:center;white-space:nowrap}
+.monitor .legend{top:91.6%;height:6%;font-size:calc(9.5 * var(--p))}
+.monitor .middle{display:grid;gap:3%;grid-auto-rows:1fr;padding:1.6% 2.5%;width:100%;justify-items:stretch}
+.monitor .middle button{width:100%}.monitor .heroMessage{align-self:center;text-align:center;font:650 calc(19 * var(--p))/1.2 var(--headline);color:#e3f8ff;letter-spacing:.06em}
+.monitor .wide{grid-template-columns:1fr 1fr;gap:4% 3%}
+.monitor .middle .line{padding-inline:2%;border-bottom:1px solid #5293c958}
+.monitor .wide button{font-size:calc(11 * var(--p))}
+.toolbox{margin-top:13px}
+.bar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:600 12px/1.3 "Avenir Next","Gill Sans",sans-serif;color:#dcf5ed}
+.bar>span:first-child{font:11px var(--mono);text-transform:uppercase;color:#b4d6cc;margin-right:2px}
+.bar button{border:1px solid #598980;padding:7px 11px;background:#0a3437;border-radius:3px}
+.bar button[aria-pressed="true"]{background:var(--aqua);border-color:var(--aqua);color:#103637}
+.bar button:hover:enabled{border-color:#ffbf82}
+.bar .pipe{flex:1 0 2px}.bar button.reset{background:transparent;border-color:transparent;text-decoration:underline;text-underline-offset:4px}
+.tryhint{font:14px/1.4 "Avenir Next","Gill Sans",sans-serif;color:#cae0d8;min-height:2.8em;margin-top:11px}
+.monitor .sheet{animation:reveal .16s ease-out both}
+@keyframes reveal{from{opacity:.65;transform:translateY(3px)}to{opacity:1;transform:none}}
+nav{max-height:calc(100vh - 40px);overflow:auto}
+nav>a{padding:10px 0;font-size:14px}
+#hardware .multi td,#record .multi td,#record .multi th{width:auto;min-width:0}
+#hardware .multi td:first-child,#record .multi td:first-child{width:22%}
+#record .multi td{height:auto}
+#record .table:first-of-type td{width:20%}
+@media screen and (max-width:1080px){.hero{grid-template-columns:.75fr 1.25fr}.bar{gap:5px}.bar button{padding:7px 6px}}
+@media screen and (max-width:980px){nav{max-height:none;grid-template-columns:repeat(2,1fr)}nav>a:nth-child(4){border-top:1px solid var(--hair)}.hero h1{font-size:48px}.hero .hint{font-size:14px}}
+@media screen and (max-width:850px){.hero{grid-template-columns:1fr;gap:28px}.hero h1{font-size:clamp(39px,7vw,56px)}.hero p,.hero .hint{max-width:64ch;margin-top:14px}.try{justify-self:center}.bar button{padding:8px 11px}.tryhint{min-height:0}.hero{padding:30px 0 24px}}
+@media screen and (max-width:560px){.hero{gap:24px}.preview-wrap{width:94%}.hero>div:first-child{padding-inline:2%}.trytop{font-size:10px}.bar{gap:5px}.bar button{padding:8px 7px;font-size:11px}.bar .pipe,.bar>span:first-child{display:none}.tryhint{font-size:13px}.try{padding-bottom:4px}.strip{font-size:10px}.monitor button{touch-action:manipulation}.monitor .sheet{animation:none}}
+@media screen and (max-width:740px){#hardware .multi td:first-child{width:100%}#record .multi td:first-child{min-width:105px}.table tr{break-inside:avoid}}
+@media(prefers-reduced-motion:reduce){.monitor .sheet{animation:none}}
+@media print{.try,.hero .hint,.jump{display:none}.hero{padding:0 0 14pt}.hero h1{font-size:32pt}.hero p{font-size:12pt;max-width:none}.table .multi td{height:auto}}
+
+#preview .monitor .member .name{font-weight:650}
+#preview .monitor .member small{font-family:var(--headline)}
+#preview .monitor .choices .focusitem:enabled{border-color:#e3ca817e}
+#preview .monitor .choices .focusitem:enabled b{color:var(--g)}
+.monitor:focus-visible{outline-offset:1px}
+#tests td:first-child{width:13%;font-family:var(--mono);font-size:.86em}
+#tests td:nth-child(2){width:40%}
+@media screen and (max-width:740px){#tests td:first-child,#tests td:nth-child(2){width:100%}}
+@media screen and (max-width:500px){.bar{gap:4px}.bar button{font-size:11px;padding:9px 6px}.bar button.reset{padding:9px 3px}.monitor .notice{font-size:calc(11.8 * var(--p))}}
+</style>
 </head>
 <body id="top">
-<header><div class="wrap">
-<div class="strip"><span>Halo CE PSP &nbsp; / &nbsp; 13 Dec 2026</span><a href="multiplayer.md">Markdown edition ↗</a></div>
-<div class="hero"><div><div class="kicker">Planning document &nbsp; / &nbsp; Local play first</div>
-<h1>PSP multiplayer<br>plan</h1><p>Start with native ad hoc play between two PSPs. While the second console is being set up, use the first PSP to check local networking and two PPSSPP instances on the Mac to test a pair of players. Save internet play for after a complete local match works on hardware.</p></div>
-<figure>
-<svg viewBox="0 0 490 188" role="img" aria-labelledby="radio-title radio-desc" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
-<title id="radio-title">Direct PSP ad hoc connection</title>
-<desc id="radio-desc">Two handhelds communicate over a direct wireless link. One hosts and the other joins.</desc>
-<defs>
-<g id="portable">
-<path d="M25 0H143Q161 1 165 17Q174 52 165 75Q160 90 144 91H24Q7 90 4 75Q-4 50 4 16Q7 2 25 0Z" fill="#103d40" stroke-width="2"/>
-<path d="M13 5H150M8 75Q12 86 26 86H143Q155 86 160 75" opacity=".6"/>
-<rect x="32" y="10" width="104" height="64" rx="4" fill="#092e33"/>
-<rect x="37" y="15" width="94" height="54" rx="1" fill="#15494b" stroke-width="1"/>
-<g clip-path="url(#screen)" stroke-width=".8" opacity=".85">
-<path d="M34 49L56 31L70 46L95 24L137 62M34 56L56 38L70 52L95 30L137 68M34 63L56 45L70 59L95 37L137 75M34 70L56 52L70 66L95 44L137 82M34 77L56 59L70 73L95 51L137 89M34 84L56 66L70 80L95 58L137 96"/>
-<circle cx="113" cy="26" r="5" fill="#f69357" stroke="none"/>
-</g>
-<path d="M14 24h6v6h6v6h-6v6h-6v-6H8v-6h6z" fill="#73c1b5" stroke-width="1"/>
-<circle cx="17" cy="60" r="6"/><circle cx="17" cy="60" r="3.2" fill="#73c1b5"/>
-<circle cx="151" cy="24" r="3.4"/><circle cx="151" cy="42" r="3.4"/><circle cx="142" cy="33" r="3.4"/><circle cx="160" cy="33" r="3.4"/>
-<path d="M143 61h12m-12 5h9M60 80h7m4 0h6m19 0h9m4 0h7" stroke-width="2"/>
-<circle cx="23" cy="81" r="1.6" stroke="none" fill="#fe9556"/>
-</g>
-<clipPath id="screen"><rect x="37" y="15" width="94" height="54"/></clipPath>
-</defs>
-<use href="#portable" x="9" y="45"/><use href="#portable" x="312" y="45"/>
-<path d="M93 33V20H397V33" stroke-dasharray="3 5" opacity=".55"/>
-<circle cx="245" cy="90" r="4" fill="#f69357" stroke="none"/>
-<path d="M231 77Q221 90 231 103M222 68Q204 90 222 112M213 59Q186 90 213 121M259 77Q269 90 259 103M268 68Q286 90 268 112M277 59Q304 90 277 121" stroke-width="2.8"/>
-<g font-family="Menlo,Consolas,monospace" font-size="11" letter-spacing="1.2" text-anchor="middle" stroke="none" fill="#c8e7df">
-<text x="93" y="163">PSP A · HOST</text><text x="396" y="163">PSP B · JOIN</text>
-</g>
-</svg>
-<figcaption class="figcap">Native ad hoc · No router required</figcaption></figure>
-</div></div></header>
-<main class="wrap layout">
-<nav aria-label="Plan contents"><div class="index-title">Contents</div>
-<a href="#setups"><span>01</span>Test options</a>
-<a href="#match"><span>02</span>First match</a>
-<a href="#engineering"><span>03</span>Engineering</a>
-<a href="#hardware"><span>04</span>Hardware checks</a>
-<a href="#online"><span>05</span>Online play</a>
-<a href="#record"><span>06</span>Test record</a>
+<header><div class="wrap preview-wrap"><div class="strip"><span>Halo CE PSP &nbsp; / &nbsp; 13 Dec 2026</span><a href="multiplayer.md">Markdown edition ↗</a></div>
+<div class="hero"><div><div class="kicker">Multiplayer and UI plan &nbsp; / &nbsp; Native ad hoc</div>
+<h1>PSP multiplayer plan</h1><p>Start with native ad hoc play between two PSPs. While the second console is being set up, use the first PSP to check local networking and two PPSSPP instances on the Mac to test a pair of players. Save internet play for after a complete local match works on hardware.</p><p class="hint"><strong>Try a 1v1 lobby.</strong> Switch between host and guest, add optional bots or leave both seats human. This preview uses sample data and stays offline.</p></div>
+<aside class="try" id="preview" aria-labelledby="trytitle">
+<div class="trytop"><strong id="trytitle">Lobby preview</strong><span>480 × 272 &nbsp; / &nbsp; Simulated</span></div>
+<div class="glass">
+<div class="monitor" id="monitor" tabindex="0" role="group" aria-label="Multiplayer interface preview">
+<noscript>Enable JavaScript for the lobby preview. The full UI specification follows below.</noscript>
+</div></div>
+<div class="toolbox" aria-label="Preview controls">
+<div class="bar"><button data-do="shortcut">Menu</button><button data-do="viewHost" aria-pressed="true">Host</button><button data-do="viewGuest" aria-pressed="false">Guest</button><span class="pipe"></span><button data-do="simulate" id="simulate">Ready guest</button><button data-do="peer" id="peer">Drop guest</button><button data-do="reset" class="reset">Reset</button></div>
+<div class="tryhint" id="tryhint" role="status" aria-live="polite">Try changing the bot setting.</div>
+</div>
+</aside></div></div></header>
+<main class="wrap layout"><nav aria-label="Plan contents"><div class="index-title">Contents</div><a class="jump" href="#preview"><span>↗</span>Try the lobby</a>
+<a href="#lobby"><span>01</span>Lobby & UI</a>
+<a href="#setups"><span>02</span>Test options</a>
+<a href="#match"><span>03</span>First match</a>
+<a href="#review"><span>04</span>Port review</a>
+<a href="#engineering"><span>05</span>Engineering</a>
+<a href="#protocol"><span>06</span>Session design</a>
+<a href="#hardware"><span>07</span>Hardware budget</a>
+<a href="#tests"><span>08</span>Test cases</a>
+<a href="#online"><span>09</span>Online play</a>
+<a href="#record"><span>10</span>Test record</a>
 </nav>
-<article aria-label="PSP networking roadmap">
-<div class="overview"><p><strong>Can PPSSPP play against my PSP?</strong> Potentially, with compatible custom firmware and the aemu / PRO Online plugin on the PSP. PPSSPP uses IP networking and cannot join the PSP’s native ad hoc radio directly. A mixed session tests the plugin route. Only two physical PSPs can verify the native PSP-to-PSP experience. See the <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-pspvita-consoles">PPSSPP console guide</a>.</p>
+<article aria-label="PSP networking roadmap"><div class="overview"><p><strong>Can PPSSPP play against my PSP?</strong> Potentially, with compatible custom firmware and the aemu / PRO Online plugin on the PSP. PPSSPP uses IP networking and cannot join the PSP’s native ad hoc radio directly. A mixed session tests the plugin route. Only two physical PSPs can verify the native PSP-to-PSP experience. See the <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-pspvita-consoles">PPSSPP console guide</a>.</p>
 <p><strong>Current state.</strong> The game’s Multiplayer menu runs local matches with bots. Host and Join are still planned. The separate PSP Link Check diagnostic has passed six host tests and compiled for PSP. No live two-device connection or networked match has been verified.
 </p></div>
-<section id="setups" aria-labelledby="heading-setups">
+<section id="lobby" aria-labelledby="heading-lobby">
 <div class="eyebrow">Section 01</div>
+<h2 id="heading-lobby">Lobby and menu design</h2>
+<p><strong>The default is a human duel.</strong> Multiplayer → Ad Hoc → Host opens Battle Creek, Slayer, first to 15, <strong>Bots OFF</strong>. A newly hosted room shows the host and one open human seat. No bot setup is required. A guest joins, both players mark Ready, and the host starts. If the guest leaves, that seat returns to Open.</p>
+<p class="jump"><a href="#preview">Try the interactive lobby in the HTML edition</a>. Choose Menu to see Host, Join and Local Practice. Reset returns to a paired lobby. The simulated players stay in the browser. No devices are contacted or settings changed.</p>
+<h3>Screen flow at 480 × 272</h3>
+<div class="table" tabindex="0" role="region" aria-label="Screen"><table class="normal"><thead><tr><th scope="col">Screen</th><th scope="col">What the player sees</th><th scope="col">Actions and transition</th></tr></thead><tbody>
+<tr><td data-column="Screen">Multiplayer</td><td data-column="What the player sees">Local Practice, Host Ad Hoc, Join Ad Hoc. A short explanation follows the highlighted choice.</td><td data-column="Actions and transition">Local stays offline. Host opens a room. Join starts a cancellable scan. Hide Online until it works.</td></tr>
+<tr><td data-column="Screen">Find a room</td><td data-column="What the player sees">Room code, host if available, signal or status and last refresh.</td><td data-column="Actions and transition">Select a group to request the full roster and map. Do not claim a map or free slot until the host confirms it. Keep Refresh and Back available.</td></tr>
+<tr><td data-column="Screen">Lobby</td><td data-column="What the player sees">Two human seats, map, mode, score limit, Bots, readiness and a reason if Start is unavailable.</td><td data-column="Actions and transition">Host edits rules. Each person controls their own Ready state. Guest sees read-only rules. Circle asks before leaving a connected room.</td></tr>
+<tr><td data-column="Screen">Rules</td><td data-column="What the player sees">Map, Slayer or Team Slayer, score limit, optional bot settings.</td><td data-column="Actions and transition">D-pad adjusts values. Confirm commits one revision. Back discards the draft. A rule change clears both ready flags.</td></tr>
+<tr><td data-column="Screen">Loading</td><td data-column="What the player sees">Separate lines for local map load and peer status.</td><td data-column="Actions and transition">Show the slow peer by name. Permit cancel and return to lobby. Only start the countdown after both devices acknowledge the same match.</td></tr>
+<tr><td data-column="Screen">Match overlay</td><td data-column="What the player sees">Local score, opponent score, target and a small connection warning only when needed.</td><td data-column="Actions and transition">Hold Select for the roster. Start opens local options while the match keeps running. Confirm before leaving.</td></tr>
+<tr><td data-column="Screen">Results</td><td data-column="What the player sees">Winner, final score, two human rows first and separate bot labels.</td><td data-column="Actions and transition">Rematch keeps agreed settings, resets scores and requires new readiness. Change Rules returns to lobby. Leave releases the slot.</td></tr>
+</tbody></table></div>
+<h3>Bot policy</h3>
+<div class="table" tabindex="0" role="region" aria-label="Selection"><table class="normal"><thead><tr><th scope="col">Selection</th><th scope="col">Roster</th><th scope="col">Rules</th></tr></thead><tbody>
+<tr><td data-column="Selection">Slayer · Off</td><td data-column="Roster">Two people, zero bots</td><td data-column="Rules">Default 1v1. Hide bot difficulty and count. Clear both bot counts, reject AI slot creation and skip bot respawn work.</td></tr>
+<tr><td data-column="Selection">Slayer · On</td><td data-column="Roster">Two people plus one or two bots</td><td data-column="Rules">Show one total rather than two team counters. Start with two. Everyone scores individually.</td></tr>
+<tr><td data-column="Selection">Team Slayer · Off</td><td data-column="Roster">One human per side</td><td data-column="Rules">Enforce opposing teams. A missing opponent never counts as a ready team.</td></tr>
+<tr><td data-column="Selection">Team Slayer · On</td><td data-column="Roster">One human and one bot per side</td><td data-column="Rules">First supported team preset is balanced 2v2. Show the assignment explicitly. All bots are simulated by the host.</td></tr>
+<tr><td data-column="Selection">Local Practice</td><td data-column="Roster">One human, bots optional</td><td data-column="Rules">With bots off, label it Solo Practice. Preserve the offline menu’s larger bot range and stored choices independently.</td></tr>
+</tbody></table></div>
+<p><strong>The first network release targets two humans and no bots.</strong> The preview also shows the proposed optional bot modes. Until a build supports them, keep Bots visibly Off with a short reason. Unlock the initial two-bot ceiling only after profiling. The limit is a proposal, not a measured hardware maximum.</p>
+<ul>
+<li>A new ad hoc room always starts with bots off, even after a bot-heavy offline match. A rematch retains the last confirmed rules. Toggling Off again removes every bot slot, queued spawn and bot timer before launch.</li>
+<li>Bot difficulty is shared and host controlled. Keep it separate from campaign difficulty. If difficulty has no measurable effect on multiplayer AI, hide the setting until it does.</li>
+<li>A bot cannot occupy a missing human seat or make the room ready. Two humans are required for every network preset in this phase. Switching modes preserves Off. With bots on, changing to Team Slayer previews one per side before confirmation.</li>
+<li>Show <strong>1v1</strong> only for two humans with bots off. With bots on, show the exact roster, such as <strong>2 players + 2 bots</strong> or <strong>2v2 · 1 bot per side</strong>. Add a small BOT tag to every automated player in the lobby, scoreboard and results.</li>
+<li>If the two devices report different capabilities, offer only the shared options. Explain unsupported rules before loading. Never silently convert a bot match into a duel.</li>
+</ul>
+<h3>Screen layout and controls</h3>
+<p>Use the existing blue menu panels, cyan rules, high-contrast white selection and gold status text. Keep the in-game typefaces already available in the port. The preview uses local browser fonts. All positions below are design targets in PSP pixels.</p>
+<div class="table" tabindex="0" role="region" aria-label="Region"><table class="normal"><thead><tr><th scope="col">Region</th><th scope="col">Placement</th><th scope="col">Content</th></tr></thead><tbody>
+<tr><td data-column="Region">Header</td><td data-column="Placement">x 18–462, y 10–40</td><td data-column="Content">AD HOC LOBBY on the left. Room code and current role on the right.</td></tr>
+<tr><td data-column="Region">Match summary</td><td data-column="Placement">y 42–74</td><td data-column="Content">Map, mode, target and roster size. Give the map its own line if localized text runs long.</td></tr>
+<tr><td data-column="Region">Main panel</td><td data-column="Placement">x 18–462, y 76–188</td><td data-column="Content">Roster on the left and rules on the right. Allow two human rows and up to two bot rows. Mark YOU, HOST, OPEN and READY with text.</td></tr>
+<tr><td data-column="Region">Status and actions</td><td data-column="Placement">y 191–244</td><td data-column="Content">One reason the match cannot start. Ready and Start have distinct focus targets.</td></tr>
+<tr><td data-column="Region">Footer</td><td data-column="Placement">y 246–265</td><td data-column="Content">Context-sensitive button hints. Never rely on color to indicate a disabled choice.</td></tr>
+</tbody></table></div>
+<p><strong>Input contract.</strong> Up and Down move focus. Left and Right change an editable option. Cross confirms. Circle returns or cancels. In a network lobby, Start requests launch only for the host when eligible. R must not trigger a duplicate confirmation. Use button edges for actions and the existing directional repeat for navigation. A held Cross from Join must be released before it can set Ready.</p>
+<p><strong>Focus and feedback.</strong> Keep focus on the nearest valid row when turning bots off. Preserve selection if a room disappears during a refresh. Use one sound per confirmed transition. Do not replay a sound on a repeated packet. Truncate visible names by measured width, preserve the YOU and BOT labels, and disambiguate duplicate names with slot numbers. Keep the status line stable until the blocking condition changes.</p>
+</section>
+<section id="setups" aria-labelledby="heading-setups">
+<div class="eyebrow">Section 02</div>
 <h2 id="heading-setups">Choose a test</h2>
-<div class="table" tabindex="0" role="region" aria-label="What you have"><table><thead><tr><th scope="col">What you have</th><th scope="col">What to try</th><th scope="col">What a pass establishes</th></tr></thead><tbody>
+<div class="table" tabindex="0" role="region" aria-label="What you have"><table class="normal"><thead><tr><th scope="col">What you have</th><th scope="col">What to try</th><th scope="col">What a pass establishes</th></tr></thead><tbody>
 <tr><td data-column="What you have">One PSP</td><td data-column="What to try">Start with WLAN on. Cancel, retry and repeat with WLAN off.</td><td data-column="What a pass establishes">Network initialization, error handling and clean shutdown on this PSP.</td></tr>
 <tr><td data-column="What you have">One Mac</td><td data-column="What to try">Run two PPSSPP instances with independent controls.</td><td data-column="What a pass establishes">Discovery, two-way messaging and, later, two-player game logic.</td></tr>
 <tr><td data-column="What you have">A PSP and a Mac</td><td data-column="What to try">Optionally try one PPSSPP instance and a compatible aemu setup.</td><td data-column="What a pass establishes">Compatibility of this firmware, plugin, network and emulator combination.</td></tr>
@@ -134,9 +236,11 @@ tr:nth-child(even) td{background:#eaf0ea}
 <h3>Two PPSSPP instances on the Mac</h3>
 <ol>
 <li>Enable Networking/WLAN in both instances. Select <code>localhost</code> as the PRO ad hoc server. Enable the built-in server on just one instance. Disable relay and UPnP for the local test.</li>
-<li>Match port offsets and game versions. Use different emulated MAC addresses, keep background execution enabled and separate the controls. Follow <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-instances-pcmac-only">PPSSPP’s multiple-instance guide</a>.</li>
+<li>Match port offsets and game versions. Use isolated test profiles with unique emulated MAC addresses, keep both windows running when unfocused and separate the controls. Keep the usual save profile unchanged. Follow <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-instances-pcmac-only">PPSSPP’s multiple-instance guide</a>.</li>
 <li>Run the same diagnostic on both sides and follow the two-way check below. Once the lobby exists, repeat with the game. Try both host roles. Keep external devices out of the localhost session.</li>
 </ol>
+<h3>Two emulated devices on the same network</h3>
+<p>A second computer or a phone running PPSSPP can serve as another peer before the second PSP is ready. This isolates LAN issues from same-machine behavior. Use the Mac’s private LAN address on both devices, one built-in server and matching offsets. Disable relay for this test. Verify both devices can reach each other on the same network. See the <a href="https://github.com/hrydgard/ppsspp/wiki/How-to-play-multiplayer-games-with-PPSSPP#multiplayer-with-multiple-devices-on-lanvpn">PPSSPP LAN instructions</a>.</p>
 <h3>One PSP and PPSSPP</h3>
 <p>First check the PSP model, firmware and plugin version against the <a href="https://github.com/Kethen/aemu/blob/main/installation.md">aemu installation and crossplay guide</a>. Preserve existing settings. This route requires an infrastructure Wi-Fi network the PSP can join. Use one PPSSPP instance. A compatible plugin redirects the PSP’s ad hoc calls over IP.</p>
 <ul>
@@ -147,50 +251,133 @@ tr:nth-child(even) td{background:#eaf0ea}
 <h3>Two PSPs when ready</h3>
 <p>Use matching versions on both consoles. Enable WLAN, choose the same ad hoc channel and disable network redirection plugins for this test. Native play should work without an access point, internet connection or PC. Start close together, then repeat at normal playing distance. Swap which PSP hosts and repeat after a cold start.</p>
 <p><strong>Two-way check.</strong> Start Link Check on both devices within 60 seconds. Both screens should show <strong>TWO WAY</strong> with increasing <code>rx</code> and <code>ack</code> for a minute. Stop one side. The other should report lost contact in about three seconds. Retry twice. Record <code>gaps</code> at 60 seconds. Gaps include out-of-order packets, so they cannot be read as an exact loss rate.</p>
+<p>
+### How to interpret the results</p>
+<div class="table" tabindex="0" role="region" aria-label="Path"><table class="multi"><thead><tr><th scope="col">Path</th><th scope="col">Radio or network</th><th scope="col">Server setting</th><th scope="col">What remains unproven</th></tr></thead><tbody>
+<tr><td data-column="Path">Two native PSPs</td><td data-column="Radio or network">Direct PSP radio</td><td data-column="Server setting">None</td><td data-column="What remains unproven">IP, relay and internet compatibility.</td></tr>
+<tr><td data-column="Path">Two instances on a Mac</td><td data-column="Radio or network">Local emulated traffic</td><td data-column="Server setting"><code>localhost</code> on both, one built-in server</td><td data-column="What remains unproven">Physical WLAN, real memory use and LAN routing.</td></tr>
+<tr><td data-column="Path">Two PPSSPP devices</td><td data-column="Radio or network">Shared LAN</td><td data-column="Server setting">Same reachable private IP and offset</td><td data-column="What remains unproven">PSP firmware and radio behavior.</td></tr>
+<tr><td data-column="Path">PSP plus PPSSPP</td><td data-column="Radio or network">Infrastructure network with compatible plugin</td><td data-column="Server setting">Matching P2P mode or matching relay support</td><td data-column="What remains unproven">Native radio discovery and plugin-free performance.</td></tr>
+<tr><td data-column="Path">Separate networks</td><td data-column="Radio or network">Private relay trial</td><td data-column="Server setting">Compatible service on both ends</td><td data-column="What remains unproven">Wider latency tolerance, capacity and service reliability.</td></tr>
+</tbody></table></div>
+<p><strong>Common traps.</strong> The PRO server connects emulator peers. The match host owns game state. Those roles can be on different devices. An emulator port offset such as <code>10000</code> must match its partner’s configuration. Setting it to zero cannot make a Mac join native PSP radio. When diagnosing loss, record whether the emulator relay is providing reliable delivery, which can hide packet loss from the game. See <a href="https://www.ppsspp.org/docs/settings/network/">PPSSPP’s network options</a>.</p>
+<p><strong>Probe limits.</strong> Link Check uses product <code>HBLC00001</code>, group <code>LINKCHK</code> and 20-byte application datagrams. It searches four times per second and exchanges packets ten times per second after selecting a peer. A rising <code>rx</code> count measures accepted incoming packets. A rising <code>ack</code> count confirms replies to local sends. Neither counter measures round-trip latency, lobby correctness or playability. Run only the intended two copies in a test area.</p>
 </section>
 <section id="match" aria-labelledby="heading-match">
-<div class="eyebrow">Section 02</div>
+<div class="eyebrow">Section 03</div>
 <h2 id="heading-match">First playable match</h2>
 <p><strong>Proposed scope.</strong> Battle Creek (<code>beavercreek</code>, map 11), two human players, Slayer, zero bots, first to 15. This smaller map keeps the first test focused on movement, respawns, scoring and the connection. Keep offline play available with WLAN off. Treat campaign co-op as a separate project because it also needs shared AI, checkpoints, scripts and cutscenes.</p>
 <ol>
 <li><strong>Host.</strong> Select Multiplayer → Ad Hoc → Host. Pick the map and rules. Show a waiting screen with a Cancel option.</li>
 <li><strong>Join.</strong> The second PSP selects Join, finds the room and checks the game protocol, map files and settings. Explain any mismatch before loading.</li>
 <li><strong>Ready.</strong> Each device loads its local map. Both acknowledge readiness before the host starts a shared countdown. A slow Memory Stick must never leave one player active alone.</li>
-<li><strong>Play.</strong> Each participant controls a separate player. Both see the same score, respawns and match clock. Test simultaneous actions and one player briefly losing contact.</li>
+<li><strong>Play.</strong> Each participant controls a separate player. Both see the same score, respawns and round state. Test simultaneous actions and one player briefly losing contact.</li>
 <li><strong>Finish.</strong> Both screens show the same winner and score. Rematch with a fresh session or exit to the menu. If the host leaves, return the other player safely to the lobby. Defer host migration.</li>
 </ol>
+<p>
+<strong>Scoring and interruptions.</strong> In Slayer, keep one score per participant. In Team Slayer, show both team totals and each person’s contribution. Let the host resolve simultaneous outcomes in a stable order and record the winning event once. Test a 14–14 finish, delayed final updates and a duplicate result. A disconnect before confirmation ends the round as interrupted. Retain an already confirmed result.</p>
+<p><strong>Why this order.</strong> Battle Creek already has a working local setup path. It isolates two-player movement and score handling before adding the larger map, vehicles or AI. For Blood Gulch, add explicit vehicle ownership, seat reservation, simultaneous entry decisions, dismount and occupant loss checks. Defer campaign co-op until both consoles can agree on mission triggers, cutscene skips, checkpoint ownership and AI progression.</p>
+</section>
+<section id="review" aria-labelledby="heading-review">
+<div class="eyebrow">Section 04</div>
+<h2 id="heading-review">Port review and dependencies</h2>
+<p>The following findings come from local commit <code>04bb734</code>, cross-checked against <code>9cd19a7</code>. They describe the existing code at that revision, before the proposed networking work. The two maps and offline matches already provide a useful starting point.</p>
+<div class="table" tabindex="0" role="region" aria-label="Area"><table class="normal"><thead><tr><th scope="col">Area</th><th scope="col">Existing behavior</th><th scope="col">Required change and proof</th></tr></thead><tbody>
+<tr><td data-column="Area"><a href="../crates/pack-format/src/campaign.rs">Match rules</a></td><td data-column="Existing behavior"><code>MpMatchConfig::DEFAULT</code> selects Team Slayer, score 25, three bots on one side and four on the other. Both counts already permit zero.</td><td data-column="Required change and proof">Give network rooms independent defaults. Separate shared rules from local team preference and campaign difficulty. Confirm offline → network → offline leaves offline choices intact.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-menu/src/lib.rs">Menu logic</a></td><td data-column="Existing behavior">MultiplayerSelect goes straight to map selection. MultiplayerSetup has ten rows, starts on Start Match and returns <code>StartMission</code> immediately. Cross, Start and R can all confirm.</td><td data-column="Required change and proof">Add explicit local, host, browse, lobby, loading and results states. Consume one action per button edge. No path from Join should start a mission before both peers agree.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-psp/src/menu_ui.rs">Menu drawing</a></td><td data-column="Existing behavior">The setup screen draws two separate bot counts, including in free-for-all.</td><td data-column="Required change and proof">Use Bots Off or On as the main choice. Show only relevant options. Check every state at native resolution with long names and a disabled Start.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-psp/src/main.rs">Main loop</a></td><td data-column="Existing behavior">The loop skips simulation while a menu or pending load is active. Launch queues a map ID and later reads the menu configuration.</td><td data-column="Required change and proof">Poll networking in the lobby and around load transitions. Freeze a copy of agreed rules before queuing. Keep the host running during a local options overlay. Test a slow load and a host opening Start.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-sim/src/lib.rs">World simulation</a></td><td data-column="Existing behavior"><code>World</code> has one <code>player_index</code>, one control table and local death-camera state. <code>tick_pad</code> calls a world step.</td><td data-column="Required change and proof">Read both players’ inputs before one shared tick. Assign fixed human slots and separate local rendering state. Assert one tick and one score evaluation per input pair.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-sim/src/lib.rs">Respawns</a></td><td data-column="Existing behavior"><code>step_multiplayer_slayer</code> handles the local player separately, then applies bot respawn logic to eligible nonlocal actors. Both map setup functions also initialize the local player inside the bot setup path.</td><td data-column="Required change and proof">Split human initialization from bot spawning. Dispatch respawn by slot owner, even with Bots Off. A guest must respawn as the same human after repeated deaths. Never skip map setup just because bot count is zero.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-psp/src/hud.rs">Scoreboard</a></td><td data-column="Existing behavior">Rows and the Slayer winner use <code>MP_BOT_NAMES</code>. The row buffer has 17 entries. Team and individual winners use different identifiers.</td><td data-column="Required change and proof">Use participant identity for display and a typed player or team result. Two humans plus the full 16 offline bots would require 18 rows. Enforce the tested limit before launch and paginate before expanding.</td></tr>
+<tr><td data-column="Area"><a href="../crates/halo-psp/src/memory.rs">Memory</a></td><td data-column="Existing behavior">Boot reserves several large blocks with fallback layouts.</td><td data-column="Required change and proof">Log the selected layout and largest remaining block. A successful network initialization is insufficient if the chosen map no longer fits.</td></tr>
+<tr><td data-column="Area"><a href="../tools/adhoc-probe/src/main.rs">Link diagnostic</a></td><td data-column="Existing behavior">The independent probe connects to a fixed group and claims the first eligible peer.</td><td data-column="Required change and proof">Reuse the observed initialization and cleanup behavior. Replace first-peer selection with explicit room selection and admission. Keep game and diagnostic identifiers distinct.</td></tr>
+</tbody></table></div>
+<h3>Reference behavior to preserve</h3>
+<p>The local CE reference in <code>source/networking/network_server_manager.c</code> separates admission, enough players, team validity, load completion, countdown and a return to pregame. <code>server_ok_to_countdown</code> checks machine and participant counts as well as the teams. <code>network_game_protocol.h</code> distinguishes full, closed and incompatible sessions. Use those distinctions for player-facing behavior. The proposed PSP packet format is independent. Do not promise compatibility with retail console or PC servers.</p>
+<p><strong>Map audit.</strong> Battle Creek and Blood Gulch currently use hardcoded spawn tables in the simulation. Before calling map behavior accurate, compare those tables against the supplied <code>beavercreek.map</code> and <code>bloodgulch.map</code> starting locations, facing and team eligibility. First verify distinct human starts with no overlap. Then test occupied starts, respawn safety, simultaneous respawns and a rematch with sides exchanged. Document any remaining discrepancies per map.</p>
 </section>
 <section id="engineering" aria-labelledby="heading-engineering">
-<div class="eyebrow">Section 03</div>
+<div class="eyebrow">Section 05</div>
 <h2 id="heading-engineering">Engineering sequence</h2>
-<div class="table" tabindex="0" role="region" aria-label="Stage"><table><thead><tr><th scope="col">Stage</th><th scope="col">Work in the port</th><th scope="col">Evidence needed to move on</th></tr></thead><tbody>
+<div class="table" tabindex="0" role="region" aria-label="Stage"><table class="normal"><thead><tr><th scope="col">Stage</th><th scope="col">Work in the port</th><th scope="col">Evidence needed to move on</th></tr></thead><tbody>
 <tr><td data-column="Stage">A · Transport</td><td data-column="Work in the port">Use PSP <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhocctl.h">adhocctl</a> for group membership and <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhoc.h">PDP</a> for short datagrams. Bound polling, timeouts and cleanup.</td><td data-column="Evidence needed to move on">Two-way traffic, cancel, retry, WLAN loss and a ten-minute native session. Repeat under the game’s memory layout.</td></tr>
 <tr><td data-column="Stage">B · Player slots</td><td data-column="Work in the port">Separate each player’s inputs and simulation state in <code>halo-sim</code>. Keep camera, HUD and menu local. Advance the world once per tick.</td><td data-column="Evidence needed to move on">Two independent input recordings produce separate movement and consistent scoring. Existing bot matches still work.</td></tr>
 <tr><td data-column="Stage">C · Lobby</td><td data-column="Work in the port">Extend <code>halo-menu</code> with Local, Host and Join. Keep <code>MpMatchConfig</code> as the rule source. Exchange version, map digest, session ID and readiness.</td><td data-column="Evidence needed to move on">Reject incompatible packs and stale rooms. Both peers can cancel during discovery or loading and host again.</td></tr>
 <tr><td data-column="Stage">D · Match</td><td data-column="Work in the port">Integrate the first 1v1 in <code>halo-psp</code>. Host owns simulation and results. Clients send input, render local prediction and correct against host snapshots.</td><td data-column="Evidence needed to move on">Both players can complete a match, swap roles and rematch without a score disagreement or a stalled menu.</td></tr>
 <tr><td data-column="Stage">E · Hardware</td><td data-column="Work in the port">Compare native matches with the offline baseline. Test real Memory Sticks, power events and recovery.</td><td data-column="Evidence needed to move on">Ten minutes of native play per host, three rematches, stable memory and no persistent divergence.</td></tr>
 <tr><td data-column="Stage">F · More modes</td><td data-column="Work in the port">Add Team Slayer, then host-controlled bots, then Blood Gulch (map 10) and vehicle state. Profile each change before raising player count.</td><td data-column="Evidence needed to move on">Teams, scores, occupants and results agree on both screens. Retest the original two-player case after each change.</td></tr>
-<tr><td data-column="Stage">G · Online</td><td data-column="Work in the port">Reuse the match protocol over a private relay or a dedicated infrastructure transport. Keep local play independent.</td><td data-column="Evidence needed to move on">Pass the online checks in section 05 with one player on each of two different networks.</td></tr>
+<tr><td data-column="Stage">G · Online</td><td data-column="Work in the port">Reuse the match protocol over a private relay or a dedicated infrastructure transport. Keep local play independent.</td><td data-column="Evidence needed to move on">Pass the online checks in section 09 with one player on each of two different networks.</td></tr>
 </tbody></table></div>
-<h3>Data and timing</h3>
-<ul>
-<li><strong>Host authority.</strong> Use the existing 30 Hz simulation. Send numbered inputs with the two prior samples to cover short losses. Try 10–15 snapshots per second. Include the last processed input so the client can correct its prediction and replay pending input. Smooth remote motion between snapshots.</li>
-<li><strong>Reliable events.</strong> Acknowledge and deduplicate joins, ready states, respawns, scoring and results. Expire stale movement updates instead of queuing retries. Give every rematch a new session identifier.</li>
-<li><strong>Packet limits.</strong> Use a versioned byte format with explicit lengths, valid slot ranges and tick limits. Avoid sending raw Rust structures. Start with a 1,200-byte packet ceiling, fixed buffers and bounded work on each frame. Reject malformed or stale traffic before changing game state.</li>
-<li><strong>Isolation.</strong> Keep the radio inactive during solo play. Release sockets, network modules and temporary buffers on cancellation, timeouts and return to the main menu. A campaign load after an ad hoc session must retain its normal memory budget.</li>
-</ul>
+<p><strong>Parallel preparation.</strong> Transport research and local two-player simulation can proceed independently. The lobby can be tested against simulated peers until the PSP pair is available. Merge those changes only when an agreed roster drives exactly one map load and the host advances both player slots in one tick.</p>
+<p><strong>Integration order on main.</strong> Keep menu navigation, rules serialization, platform networking and simulation changes independently reviewable. Reconcile any simultaneous Gemini changes against the current main branch before touching the shared frame loop or HUD. Preserve unrelated campaign work. Validate the existing offline path after each integration point and keep a way to hide network entries without changing offline saves.</p>
+</section>
+<section id="protocol" aria-labelledby="heading-protocol">
+<div class="eyebrow">Section 06</div>
+<h2 id="heading-protocol">Session and packet design</h2>
+<p><strong>Proposed architecture.</strong> Use a single host for the match. It owns the roster, world, bot decisions, score and final result. The guest sends inputs and receives state. Avoid waiting for both consoles to submit every frame. A single late packet should not stop local controls. Host migration, mid-match admission and public discovery are deferred.</p>
+<h3>Discover a room without guessing</h3>
+<ol>
+<li>Entering Host or Join loads the network modules once. Check WLAN before joining. Use a stable game product code on both devices. Give each hosted room a short alphanumeric group name of at most eight characters. Show its short code on the host screen. A room code is a label, not a secret.</li>
+<li>The host creates the group. The guest scans, waits for scan completion, lists candidates and joins the selected group. A scan reports group information. The lobby must request rules, participant names and availability separately. Follow the <a href="https://www.ppsspp.org/docs/development/adhoc/adhocctl/">group discovery API</a> and verify behavior on the native pair.</li>
+<li>Open a nonblocking PDP socket. Send a versioned greeting and random join attempt ID. The host replies directly with its session ID and offered rules. Reserve a temporary seat until the guest accepts. A repeated greeting from the same attempt must not consume a second seat.</li>
+<li>Bind an admitted endpoint to its assigned slot and session. Reject stale sessions, wrong slots and messages from bystanders. Neither a MAC address nor a local session ID authenticates internet players.</li>
+<li>On cancel, close the socket, leave the group, remove handlers, terminate the initialized layers and release their modules in reverse order. Handle partial failures at every step. The next Host or Join attempt must work without restarting the game.</li>
+</ol>
+<p>Use datagrams for both the first lobby and gameplay so one transport can be measured. <a href="https://www.ppsspp.org/docs/development/adhoc/pdp-ptp/">PDP permits loss and reordering</a>. Keep retransmission limited to important events. Revisit <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_adhocmatching.h">PSP matching</a> for larger groups if custom membership becomes costly. Avoid a second connection type in the first trial.</p>
+<h3>Room state and ownership</h3>
+<div class="table" tabindex="0" role="region" aria-label="Transition"><table class="normal"><thead><tr><th scope="col">Transition</th><th scope="col">Host requirement</th><th scope="col">What both devices should show</th></tr></thead><tbody>
+<tr><td data-column="Transition">Discover → Admit</td><td data-column="Host requirement">Available human slot, matching protocol and session attempt</td><td data-column="What both devices should show">Connecting, then the host and guest names. Full, closed and different version are separate errors.</td></tr>
+<tr><td data-column="Transition">Admit → Configure</td><td data-column="Host requirement">Matching map ID, simulation data and supported modes</td><td data-column="What both devices should show">Same map, roster, bot count, rules revision and score target. Rejected guests see the mismatched item.</td></tr>
+<tr><td data-column="Transition">Configure → Ready</td><td data-column="Host requirement">Both humans acknowledge the same roster and rules revision</td><td data-column="What both devices should show">Each person can toggle only their own Ready state. Changing a match rule, losing a peer or changing sides invalidates both flags.</td></tr>
+<tr><td data-column="Transition">Ready → Load</td><td data-column="Host requirement">Two current acknowledgments, valid teams, supported rules and a host confirmation</td><td data-column="What both devices should show">Lock the rules. Issue a new round ID. Start one map load per device. Delayed Ready packets from an earlier revision have no effect.</td></tr>
+<tr><td data-column="Transition">Load → Countdown</td><td data-column="Host requirement">Both report successful loads for this round</td><td data-column="What both devices should show">Schedule a common start tick after exchanging load status. Begin with a three-second countdown. A missed start acknowledgment cancels the countdown.</td></tr>
+<tr><td data-column="Transition">Countdown → Play</td><td data-column="Host requirement">Both peers still present and start confirmed</td><td data-column="What both devices should show">No movement or scoring before the start tick. A peer failure before play returns to the lobby.</td></tr>
+<tr><td data-column="Transition">Play → Results</td><td data-column="Host requirement">Host determines a single outcome</td><td data-column="What both devices should show">Freeze the result at the winning tick. Confirm the final score on both devices even if the first result packet is lost.</td></tr>
+<tr><td data-column="Transition">Results → Rematch</td><td data-column="Host requirement">Both opt in</td><td data-column="What both devices should show">Keep seats and rules, clear scores and pending events, advance round ID and confirm readiness again. Old events cannot affect the next round.</td></tr>
+</tbody></table></div>
+<h3>Traffic and recovery</h3>
+<p>Use a common header with protocol version, message type, payload size, session, round, sequence number and simulation tick. Specify byte order and field widths in the protocol before implementation. Keep room revisions separate from round IDs. Exercise sequence wrap in a host test. Bound all arrays and reject impossible lengths before reading payloads.</p>
+<div class="table" tabindex="0" role="region" aria-label="Message"><table class="normal"><thead><tr><th scope="col">Message</th><th scope="col">Delivery policy</th><th scope="col">Failure behavior</th></tr></thead><tbody>
+<tr><td data-column="Message">Hello, admit, reject</td><td data-column="Delivery policy">Repeat within a bounded join window. Match replies to the current attempt.</td><td data-column="Failure behavior">Show a specific refusal or a timeout. Release half-open seats.</td></tr>
+<tr><td data-column="Message">Roster, rules, ready</td><td data-column="Delivery policy">Send the full current revision after changes. Require each peer to acknowledge that revision.</td><td data-column="Failure behavior">Ignore stale revisions. Never merge the two menus’ independent settings.</td></tr>
+<tr><td data-column="Message">Load, loaded, countdown</td><td data-column="Delivery policy">Acknowledge each stage with its round ID. Permit a longer deadline while loading.</td><td data-column="Failure behavior">If either map fails, leave both players in a recoverable lobby.</td></tr>
+<tr><td data-column="Message">Input</td><td data-column="Delivery policy">Sample at 30 Hz. Include the latest sequence plus two prior samples. Record the action edges once.</td><td data-column="Failure behavior">Ignore duplicate ticks. Hold continuous movement for at most two missing ticks, then return to neutral. Do not repeat button presses.</td></tr>
+<tr><td data-column="Message">Snapshot</td><td data-column="Delivery policy">Start at 10–15 Hz. Send the latest complete two-player state, last accepted input, score and tick.</td><td data-column="Failure behavior">Discard obsolete snapshots. Interpolate remote poses. Correct the local prediction by replaying newer unacknowledged inputs.</td></tr>
+<tr><td data-column="Message">Respawn, score, result</td><td data-column="Delivery policy">Host assigns an event ID. Repeat until acknowledged or resynchronized. Include authoritative totals in snapshots.</td><td data-column="Failure behavior">A repeated event cannot increment a score twice. Use a full refresh after a gap.</td></tr>
+<tr><td data-column="Message">Heartbeat, leave</td><td data-column="Delivery policy">Send a heartbeat during otherwise idle periods. Treat timeout and deliberate departure as different states.</td><td data-column="Failure behavior">Warn before declaring peer loss. Neutralize input and offer a fresh lobby. Never silently create a replacement bot.</td></tr>
+</tbody></table></div>
+<p><strong>Initial timing proposals.</strong> Send idle heartbeats every 500 ms. Warn after 1.5 seconds of silence and close a playing session after five seconds without contact. During loading, allow 30 seconds initially and measure the slowest Memory Stick. Keep the networking service running between bounded load steps. If loading blocks the main loop, measure the gap before choosing a dedicated network thread. Do not assume the diagnostic’s three-second deadline will survive a map load.</p>
+<p><strong>Compatibility digest.</strong> Identify network protocol, simulation revision, map, collision and gameplay data, and relevant shared rules separately. Prepare content fingerprints before networking, then read a small manifest at join. Avoid rereading whole map packs during play. Permit purely visual preferences to differ after verifying that they have no effect on simulation. Do not send map files between systems.</p>
 </section>
 <section id="hardware" aria-labelledby="heading-hardware">
-<div class="eyebrow">Section 04</div>
+<div class="eyebrow">Section 07</div>
 <h2 id="heading-hardware">Hardware acceptance</h2>
 <p>These are proposed targets. Record measurements for host and guest separately. A passing emulator test cannot establish PSP timing, RAM use or radio reliability.</p>
-<div class="table" tabindex="0" role="region" aria-label="Check"><table><thead><tr><th scope="col">Check</th><th scope="col">Test conditions</th><th scope="col">Pass target</th></tr></thead><tbody>
+<div class="table" tabindex="0" role="region" aria-label="Check"><table class="normal"><thead><tr><th scope="col">Check</th><th scope="col">Test conditions</th><th scope="col">Pass target</th></tr></thead><tbody>
 <tr><td data-column="Check">Frame pacing</td><td data-column="Test conditions">Repeat the same offline and connected route. Capture median, 95th percentile and worst frame.</td><td data-column="Pass target">Aim for 33.3 ms per frame at 30 fps and under 1 ms of network work per frame. Investigate spikes on either PSP.</td></tr>
 <tr><td data-column="Check">Memory</td><td data-column="Test conditions">Record free RAM and largest free block at the menu, after joining, after loading and after three rematches.</td><td data-column="Pass target">No continuing decline or map-load failures. Record any fixed cost separately.</td></tr>
 <tr><td data-column="Check">Packet handling</td><td data-column="Test conditions">Simulate 0%, 2% and 5% loss, duplicates and reordering. Record round-trip time, jitter and queue depth.</td><td data-column="Pass target">Scores and results converge. No duplicate events, stuck inputs or unbounded queues.</td></tr>
 <tr><td data-column="Check">Recovery</td><td data-column="Test conditions">Cancel while joining, delay a map load, disable WLAN, suspend one PSP and quit the host.</td><td data-column="Pass target">Both players receive a clear status and can start a fresh session without rebooting.</td></tr>
 <tr><td data-column="Check">Regression</td><td data-column="Test conditions">Launch offline Multiplayer and a campaign mission after leaving a match. Repeat with WLAN off.</td><td data-column="Pass target">No network dependency, stale controller ownership, freeze or extra load failure.</td></tr>
 </tbody></table></div>
+<h3>What will fit on a PSP?</h3>
+<p>The <a href="../crates/halo-psp/src/memory.rs">boot allocator</a> attempts the following layouts. The totals are reserved blocks, not the complete process footprint. Code, stacks, kernel modules and other runtime allocations still need space. Measure both total free RAM and the largest contiguous free block.</p>
+<div class="table" tabindex="0" role="region" aria-label="Allocation attempt"><table class="multi"><thead><tr><th scope="col">Allocation attempt</th><th scope="col">Mission arena</th><th scope="col">Map slots A + B</th><th scope="col">Display block</th><th scope="col">Total</th></tr></thead><tbody>
+<tr><td data-column="Allocation attempt">Preferred</td><td data-column="Mission arena">20 MiB</td><td data-column="Map slots A + B">7 + 7 MiB</td><td data-column="Display block">2 MiB</td><td data-column="Total">36 MiB</td></tr>
+<tr><td data-column="Allocation attempt">Reduced</td><td data-column="Mission arena">20 MiB</td><td data-column="Map slots A + B">6.5 + 6.5 MiB</td><td data-column="Display block">1.5 MiB</td><td data-column="Total">34.5 MiB</td></tr>
+<tr><td data-column="Allocation attempt">Last fallback</td><td data-column="Mission arena">10 MiB</td><td data-column="Map slots A + B">6.5 + 1.5 MiB</td><td data-column="Display block">1 MiB</td><td data-column="Total">19 MiB</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>Probe baseline.</strong> The diagnostic requests a 128 KiB network pool, an 8 KiB socket buffer and an 8 KiB control stack, plus other stacks and modules. Those requests are not a measurement of total cost. Its 256-byte receive buffer cannot handle the proposed 1,200-byte game packet ceiling. Size and test both sides before reusing any code.</li>
+<li><strong>Provisional game buffers.</strong> Try eight inbound and four outbound slots of 1,200 bytes each (14,400 bytes), a 64-entry input history at 16 bytes (1,024 bytes), and four snapshot records at 512 bytes (2,048 bytes). That totals 17,472 bytes excluding metadata, alignment, network pools and reliable-event storage. Reserve a fixed queue for control traffic so snapshots cannot crowd out a result.</li>
+<li><strong>Bandwidth estimate.</strong> At 64 bytes per input packet × 30 per second, guest traffic is 1,920 bytes/s. A 240-byte snapshot × 15 per second costs 3,600 bytes/s. Together that is about 5.5 kB/s of application traffic for two people before link overhead, retransmissions and events. Measure actual traffic before adding bots or increasing the update rate.</li>
+<li><strong>Frame budget.</strong> Two display refreshes per frame is the existing pacing target. At a 33.3 ms frame budget, 1 ms is about 3%. Record simulation, network service, rendering and missed refreshes separately. Track both median and tail latency. A stable average can hide a bad hitch when a guest joins.</li>
+<li><strong>Overload order.</strong> Drop obsolete snapshots first. Reduce snapshot rate from 15 to 10 Hz if necessary. Disable optional bot presets in the next lobby if profiling shows inadequate headroom. Never change the agreed roster in a running match or lower graphics settings silently.</li>
+</ul>
+<h3>Measurement procedure</h3>
+<p>Use the same game revision and map packs for both peers. Record model, firmware, clock settings, plugin state and which machine hosts. Take memory readings before networking, after group join, after map load, during play, after returning to the lobby and after leaving multiplayer. Keep measurements in a fixed buffer and save them between runs.</p>
+<p>Use the existing <code>tools/replays/beavercreek_full.inp</code> and <code>tools/replays/bloodgulch_full.inp</code> as short offline comparisons. They cannot exercise two independent players or network delay. Add paired recordings for idle, crossing paths, simultaneous actions and repeated respawns. Compare authoritative scores, player slots and event IDs at equal host ticks. Local camera angles and interpolated frames can legitimately differ.</p>
 <h3>If a check fails</h3>
 <ul>
 <li><strong>No local readiness.</strong> Record the failing stage and hexadecimal error. Check the WLAN switch and whether a plugin is taking over the network stack.</li>
@@ -199,8 +386,38 @@ tr:nth-child(even) td{background:#eaf0ea}
 <li><strong>Probe passes, game fails.</strong> Compare memory before loading, verify the map digest and find the last acknowledged lobby step. Retest on two native PSPs before attributing a failure to game logic.</li>
 </ul>
 </section>
+<section id="tests" aria-labelledby="heading-tests">
+<div class="eyebrow">Section 08</div>
+<h2 id="heading-tests">Test cases and release gates</h2>
+<p>Run the cases in order. Record <strong>Pass</strong>, <strong>Fail</strong> or <strong>Blocked</strong> with the exact setup. A test using a diagnostic, two emulators or a browser preview never counts as a completed match on native hardware.</p>
+<div class="table" tabindex="0" role="region" aria-label="ID"><table class="normal"><thead><tr><th scope="col">ID</th><th scope="col">Reproduction</th><th scope="col">Acceptance criterion</th></tr></thead><tbody>
+<tr><td data-column="ID">UI-01</td><td data-column="Reproduction">Finish an offline match with bots. Host a new network room.</td><td data-column="Acceptance criterion">Two human seats, Bots Off, zero AI allocations. Start is disabled until both humans are ready.</td></tr>
+<tr><td data-column="ID">UI-02</td><td data-column="Reproduction">Mark both ready, enable bots, change mode and switch bots off again.</td><td data-column="Acceptance criterion">Each committed change resets both flags. Final roster has exactly two humans. Hidden counters are zero.</td></tr>
+<tr><td data-column="ID">UI-03</td><td data-column="Reproduction">Hold Cross while joining. Press R repeatedly as a guest.</td><td data-column="Acceptance criterion">No automatic Ready, early start or unapproved rule changes. Focus stays visible.</td></tr>
+<tr><td data-column="ID">UI-04</td><td data-column="Reproduction">Use identical long names and try the longest available translation.</td><td data-column="Acceptance criterion">Both players remain distinguishable at 480 × 272. No clipped button hints, score text or hidden Ready indicator.</td></tr>
+<tr><td data-column="ID">NET-01</td><td data-column="Reproduction">Start with WLAN off. Enable it and retry. Cancel during scanning, joining and waiting.</td><td data-column="Acceptance criterion">No reboot or stuck dialog. A new search or room works immediately.</td></tr>
+<tr><td data-column="ID">NET-02</td><td data-column="Reproduction">Attempt a third join, then use a mismatched protocol or map.</td><td data-column="Acceptance criterion">A precise refusal appears. Existing participants keep their slots. No map load begins.</td></tr>
+<tr><td data-column="ID">NET-03</td><td data-column="Reproduction">Delay one load and duplicate the start message. Then simulate a failed load.</td><td data-column="Acceptance criterion">One launch per peer, no solo countdown and a safe exit for both on failure.</td></tr>
+<tr><td data-column="ID">NET-04</td><td data-column="Reproduction">Drop, reorder and duplicate inputs, ready events and the final score.</td><td data-column="Acceptance criterion">No stuck movement, duplicate scores, stale start or result mismatch.</td></tr>
+<tr><td data-column="ID">DUEL-01</td><td data-column="Reproduction">Complete a full match with Bots Off. Exchange host roles and replay.</td><td data-column="Acceptance criterion">Exactly two human score rows throughout. Guest respawns remain human. Both see the same winner and totals.</td></tr>
+<tr><td data-column="ID">DUEL-02</td><td data-column="Reproduction">Open the host’s options overlay for 15 seconds during play.</td><td data-column="Acceptance criterion">The guest can still move and receive updates. The host’s held movement clears. Neither device disconnects.</td></tr>
+<tr><td data-column="ID">DUEL-03</td><td data-column="Reproduction">Finish three rematches, alternating winning side.</td><td data-column="Acceptance criterion">Scores and timers reset, the roster is preserved and the match can be left cleanly.</td></tr>
+<tr><td data-column="ID">BOT-01</td><td data-column="Reproduction">Run one and two FFA bots, then balanced teams. Return to a duel.</td><td data-column="Acceptance criterion">The host alone advances bots. Individual and team scores stay distinct. Returning to a duel leaves no AI names or timers.</td></tr>
+<tr><td data-column="ID">LOSS-01</td><td data-column="Reproduction">Turn off the guest’s radio or suspend during the countdown and during play.</td><td data-column="Acceptance criterion">No automatic bot replacement, fabricated final score or hung peer. A fresh room is available.</td></tr>
+<tr><td data-column="ID">LOSS-02</td><td data-column="Reproduction">Exit the host while the guest is in results. Retry with opposite roles.</td><td data-column="Acceptance criterion">The confirmed result remains readable. The guest can leave and host a fresh session.</td></tr>
+<tr><td data-column="ID">REG-01</td><td data-column="Reproduction">End the session, play offline with WLAN off and load a campaign mission.</td><td data-column="Acceptance criterion">No stale room, memory regression or changed campaign difficulty. Track existing mission failures separately.</td></tr>
+</tbody></table></div>
+<h3>Release gates</h3>
+<ol>
+<li><strong>Desktop logic.</strong> Validate menus, state transitions, message bounds, duplicate handling, timeout behavior and two player slots with deterministic inputs. Test both host and guest settings.</li>
+<li><strong>Emulator pair.</strong> Complete the same round from both roles with no bots. Verify correct names and results. Capture a failure and a successful retry.</li>
+<li><strong>Native pair.</strong> Repeat the duel with two physical PSPs. Spend ten minutes per host, run three rematches, verify memory recovery and repeat with WLAN interruption. A failed optional mixed test does not invalidate native results.</li>
+<li><strong>Optional modes.</strong> Require a separate performance recording for each bot preset, Team Slayer, Blood Gulch and vehicles. Keep unsupported choices unavailable.</li>
+<li><strong>Online trial.</strong> Start only after the native pair gate. Repeat join, score, loss and recovery tests across separate networks. Keep the native results as the comparison.</li>
+</ol>
+</section>
 <section id="online" aria-labelledby="heading-online">
-<div class="eyebrow">Section 05</div>
+<div class="eyebrow">Section 09</div>
 <h2 id="heading-online">Online after ad hoc</h2>
 <ol>
 <li><strong>Private trial.</strong> After the two-PSP match passes, use two different networks and an invite-only test room. Evaluate a compatible <a href="https://github.com/Kethen/aemu_postoffice">aemu postoffice relay</a> first. Measure its memory cost and round-trip time. Keep local discovery available without an internet service.</li>
@@ -208,23 +425,234 @@ tr:nth-child(even) td{background:#eaf0ea}
 <li><strong>Before wider access.</strong> Require authenticated room access, short-lived session credentials, rate limits and validation of client input. Test expired invites, relay failure, reconnects and host departure. A relay forwards traffic. The host still decides match results.</li>
 <li><strong>Acceptance.</strong> Exercise 50, 100 and 200 ms round-trip times with jitter and loss. Measure visible corrections and delayed inputs. Agree on the highest playable latency from recorded matches. Both screens must still agree on results and return safely to the menu after an outage.</li>
 </ol>
+<p>
+### Decide whether the relay is enough</p>
+<p><a href="https://github.com/Kethen/aemu_postoffice/blob/main/design.md">Aemu postoffice’s design</a> forwards traffic between compatible clients. Room access, invitation expiry, identity checks and moderation would be separate responsibilities. Do not assume that choosing a public server creates a private room. Use only consenting test peers in the initial trial.</p>
+<p>If the plugin conflicts with expanded memory, the alternative is a separate infrastructure mode using <a href="https://github.com/pspdev/pspsdk/blob/master/src/net/pspnet_apctl.h">PSP access-point control</a> and ordinary IP networking. That could eventually enable a PSP and PPSSPP on one network without an ad hoc redirection plugin. It needs its own implementation and tests. It is not available by changing today’s emulator settings.</p>
+<p><strong>Go or stop decision.</strong> Compare the native duel with the private relay using the same map, rules and players. Record join success, median and 95th-percentile round-trip time, correction frequency, score drift, memory use, disconnections and time to return to the menu. If the relay repeatedly misses the memory or responsiveness target, retain working local play and evaluate the infrastructure route separately.</p>
 </section>
 <section id="record" aria-labelledby="heading-record">
-<div class="eyebrow">Section 06</div>
+<div class="eyebrow">Section 10</div>
 <h2 id="heading-record">Test record</h2>
 <p>Use one row per setup. Keep native, LAN and relay results separate. Record device models, firmware, PPSSPP and plugin versions, game revision and the first error or final counters. Omit network credentials and personal identifiers.</p>
-<div class="table" tabindex="0" role="region" aria-label="Setup"><table><thead><tr><th scope="col">Setup</th><th scope="col">Devices and versions</th><th scope="col">Result at 60 s</th><th scope="col">Retry</th><th scope="col">Match or failure notes</th></tr></thead><tbody>
+<div class="table" tabindex="0" role="region" aria-label="Setup"><table class="normal"><thead><tr><th scope="col">Setup</th><th scope="col">Devices and versions</th><th scope="col">Result at 60 s</th><th scope="col">Retry</th><th scope="col">Match or failure notes</th></tr></thead><tbody>
 <tr><td data-column="Setup">One PSP</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 <tr><td data-column="Setup">Two PPSSPP instances</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
+<tr><td data-column="Setup">Two PPSSPP devices</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 <tr><td data-column="Setup">PSP + PPSSPP over LAN</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 <tr><td data-column="Setup">Native PSP pair, A hosts</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 <tr><td data-column="Setup">Native PSP pair, B hosts</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 <tr><td data-column="Setup">Private relay</td><td data-column="Devices and versions"></td><td data-column="Result at 60 s"></td><td data-column="Retry"></td><td data-column="Match or failure notes"></td></tr>
 </tbody></table></div>
+<h3>Per-run notes</h3>
+<div class="table" tabindex="0" role="region" aria-label="Field"><table class="multi"><thead><tr><th scope="col">Field</th><th scope="col">Record</th></tr></thead><tbody>
+<tr><td data-column="Field">Run identity</td><td data-column="Record">Test case, date, host and guest models, firmware, plugin versions and game revision</td></tr>
+<tr><td data-column="Field">Content</td><td data-column="Record">Map ID and digest, rules revision, bot selection, role, score limit and final scores</td></tr>
+<tr><td data-column="Field">Transport</td><td data-column="Record">Native, localhost, LAN or relay, relevant settings, discovery and loading time</td></tr>
+<tr><td data-column="Field">Performance</td><td data-column="Record">Median and p95 frame time, longest frame, free RAM and largest block before and after</td></tr>
+<tr><td data-column="Field">Reliability</td><td data-column="Record">Last confirmed state, counter readings, gaps, timeouts, exact error and recovery steps</td></tr>
+<tr><td data-column="Field">Verdict</td><td data-column="Record">Passed, failed or blocked, reproduction frequency and links to captures if available</td></tr>
+</tbody></table></div>
 <p class="milestone"><strong>First milestone.</strong> A two-player Battle Creek match finishes on two physical PSPs, both screens agree on the final score, and both players can immediately start a rematch.</p>
 </section>
-</article>
-</main>
+</article></main>
 <footer class="wrap foot"><span>Halo CE PSP &nbsp; / &nbsp; Multiplayer plan</span><a href="#top">Back to top ↑</a></footer>
+<script>
+// Local planning mockup only. All roles, transitions and results are illustrative.
+(() => {
+  'use strict';
+  const ui = document.getElementById('preview');
+  const screen = document.getElementById('monitor');
+  const hint = id => document.getElementById(id);
+  const defaults = () => ({map: 'Battle Creek', team: false, goal: 15, bots: 0, difficulty: 'Normal'});
+  let rules, draft, view, role, guest, ready, back, revision, round;
+  const fresh = (paired = true) => {
+    rules = defaults(); draft = null; view = 'lobby'; role = 'Host'; guest = paired;
+    ready = [false, false]; revision = 1; round = 1; back = 'lobby';
+  };
+  const button = (id, label, enabled = true, style = 'action') =>
+    '<button type="button" class="' + style + '" data-do="' + id + '"' +
+    (enabled ? '' : ' disabled') + '>' + label + '</button>';
+  const line = (left, right) => '<div class="line"><span>' + left + '</span><span>' + right + '</span></div>';
+  const pair = (a,b) => '<span>' + a + '</span><b>' + b + '</b>';
+  const cycle = (values,x) => values[(values.indexOf(x) + 1) % values.length];
+  const mode = r => r.team ? 'Team Slayer' : 'Slayer';
+  const botText = r => r.bots ? (r.team ? '1 per side' : r.bots + ' total') : 'Off';
+  const population = r => !guest ? '1 / 2 humans' : !r.bots ? '1v1 · No bots' :
+    (r.team ? '2v2 · 1 bot per side' : '2 players + ' + r.bots + (r.bots === 1 ? ' bot' : ' bots'));
+  const both = () => guest && ready[0] && ready[1];
+  const invalidate = () => { ready = [false,false]; };
+  function commit(next) {
+    if (JSON.stringify(next) !== JSON.stringify(rules)) {
+      rules = {...next}; revision++; invalidate();
+    }
+  }
+  function member(name, tag, status, mark = '', color = '') {
+    return '<div class="member"><i class="mark ' + mark + '"></i><span class="name">' + name +
+      '<small>' + tag + '</small></span><span class="' + color + '">' + status + '</span></div>';
+  }
+  function render(message = '') {
+    const host = role === 'Host';
+    const idx = host ? 0 : 1;
+    const inLobby = view === 'lobby';
+    const r = draft && view === 'rules' ? draft : rules;
+    let title = 'Ad hoc lobby', room = 'C7K2  /  ' + role;
+    let headline = r.map + ' · ' + mode(r) + ' · ' + r.goal, tag = population(r);
+    let content = '', notice = '', actions = '', tip = '', legend = '× Confirm    ○ Back';
+    const mid = body => '<div class="middle">' + body + '</div>';
+    const info = body => mid('<div class="heroMessage">' + body + '</div>');
+    if (view === 'lobby') {
+      let people = member('Alpha',host ? 'Host · You' : 'Host',ready[0] ? 'Ready' : 'Waiting','red',ready[0] ? 'mint' : 'dim');
+      people += guest ? member('Bravo',host ? 'Guest' : 'Guest · You',ready[1] ? 'Ready' : 'Waiting','blue',ready[1] ? 'mint' : 'dim')
+        : member('Open seat','Human','Join','', 'gold');
+      for (let i=0; i<r.bots; i++) {
+        people += member('Bot 0' + (i+1),r.team ? (i ? 'Blue' : 'Red') : 'AI',r.difficulty,r.team ? (i ? 'blue' : 'red') : '','dim');
+      }
+      content = '<div class="list"><div class="subhead">Roster <span>' + (guest ? '2' : '1') +
+        ' / 2 humans</span></div>' + people + '</div><div class="choices"><div class="subhead">' +
+        (host ? 'Room rules' : 'Host settings') + '<span>Rev ' + revision + '</span></div>' +
+        button('bots',pair('Bots',r.bots ? 'On · ' + botText(r) : 'Off'),host,'focusitem') +
+        button('rules',pair(host ? 'Edit rules' : 'View rules','›')) +
+        '<div class="subhead">' + (r.bots ? 'AI · ' + r.difficulty : 'Humans only') + '</div></div>';
+      notice = !guest ? 'Waiting for a second human. The seat stays open.' :
+        both() ? (host ? 'Both ready. Start the round.' : 'Both ready. Waiting for the host.') :
+        !ready[0] && !ready[1] ? 'Both players must mark Ready.' : 'Waiting for ' + (ready[0] ? 'Bravo' : 'Alpha') + ' to ready up.';
+      actions = button('exit','Leave') + button('ready',ready[idx] ? 'Unready' : 'Ready',guest,'focusitem') +
+        button('start',host ? 'Start match' : 'Host starts',host && both(),'enabled');
+      legend = host ? '× Select    ○ Leave' : '× Ready    ○ Leave';
+      tip = !guest ? 'Use Join guest to fill the open seat. A bot can never replace the second player.' :
+        both() ? 'Use Host view to start. The next screen simulates the two map loads.' :
+        'Try Bots, or mark yourself Ready and use Ready ' + (host ? 'guest' : 'host') + ' below the screen. Menu shows the host and join paths.';
+    } else if (view === 'rules') {
+      title = host ? 'Edit match rules' : 'View match rules';
+      content = '<div class="middle wide">' +
+        button('map',pair('Map',r.map),host) + button('mode',pair('Mode',mode(r)),host) +
+        button('goal',pair('Score',r.goal),host) + button('toggle',pair('Bots',r.bots ? 'On' : 'Off'),host) +
+        (r.bots ? button('count',pair('Count',botText(r)),host && !r.team) +
+          button('diff',pair('Difficulty',r.difficulty),host) : '') + '</div>';
+      notice = host ? 'Apply a change to clear both ready flags.' : 'Only the host can change the rules.';
+      actions = button('cancel',host ? 'Discard' : 'Back to lobby') + (host ? button('apply','Apply rules',true,'enabled') : '');
+      tip = 'Slayer allows one or two optional bots in this proposal. Team Slayer puts one on each side. Turn Bots off to return to two humans.';
+    } else if (view === 'leave') {
+      title = 'Leave room?'; content = info(host ? 'Close the room for both players?' : 'Give up your seat?');
+      notice = 'No bot will replace a departing player.';
+      actions = button('stay','Stay') + button('leave','Leave room',true,'enabled');
+      tip = 'Choose Leave room to explore the proposed Multiplayer menu and join flow.';
+    } else if (view === 'menu') {
+      title = 'Multiplayer'; room = 'Choose a path'; headline = 'Play on this PSP or nearby'; tag = 'Offline / Ad hoc';
+      content = mid(button('local',pair('Local practice','WLAN off')) + button('create',pair('Host ad hoc','New room')) +
+        button('browse',pair('Join ad hoc','Find room')));
+      notice = 'Online play comes after the native PSP tests.'; actions = button('reset','Return to preview');
+      tip = 'Host opens a room with one empty human seat. Join shows a simulated nearby group.';
+    } else if (view === 'local') {
+      title = 'Local practice'; room = 'WLAN off'; headline = 'Offline settings'; tag = 'Separate profile';
+      content = mid(line('Players','1 local') + line('Bots','Optional') + line('Practice with bots off','Solo'));
+      notice = 'Offline bot counts never carry over into a new ad hoc room.';
+      actions = button('menu','Back'); tip = 'This screen describes the offline choice. The preview focuses on the ad hoc lobby.';
+    } else if (view === 'browse') {
+      title = 'Join ad hoc'; room = 'Sample scan'; headline = 'Nearby rooms'; tag = '1 found';
+      content = mid(button('join',pair('Room C7K2','Request details ›')) + line('Map and roster','After connection'));
+      notice = 'Choose a room to check versions, map and available seats.';
+      actions = button('menu','Back') + button('refresh','Refresh'); tip = 'This list uses an example room. No wireless scan takes place.';
+    } else if (view === 'loading') {
+      title = 'Loading'; content = mid(line('Alpha · Host','Loaded') + line('Bravo · Guest','Loading map…'));
+      notice = 'Waiting for Bravo. Neither player can move.';
+      actions = button('abort','Cancel') + button('loaded','Both loaded ›',true,'enabled');
+      tip = 'Choose Both loaded to simulate a successful guest load. Drop guest demonstrates the return to a waiting room.';
+    } else if (view === 'countdown') {
+      title = 'Starting match'; content = info('3  ·  2  ·  1'); notice = 'Both devices confirmed round ' + round + '.';
+      actions = button('abort','Cancel') + button('finish','Show sample results ›',true,'enabled');
+      tip = 'This is a static countdown example. The preview skips gameplay and shows an illustrative result.';
+    } else if (view === 'results') {
+      title = 'Match results'; room = 'Sample · Round ' + round;
+      content = mid(line(r.team ? 'Red team · Winner' : 'Alpha · Winner',r.goal) + line(r.team ? 'Blue team' : 'Bravo',r.goal - 1) +
+        (r.bots ? line(r.team ? 'Bot 01 · Red / Bot 02 · Blue' : (r.bots === 2 ? 'Bot 01 / Bot 02' : 'Bot 01'),r.team ? 'In team totals' : (r.bots === 2 ? '6 / 4' : '6')) : ''));
+      notice = 'Sample result. Rematch keeps the rules and requires two new confirmations.';
+      actions = button('exit','Leave') + button('rematch','Rematch lobby',true,'enabled');
+      tip = 'Rematch returns both players to the lobby as unready with the same rules.';
+    }
+    screen.innerHTML = '<div class="barline"><b>' + title + '</b><span>' + room + '</span></div>' +
+      '<div class="summary"><span>' + headline + '</span><span>' + tag + '</span></div>' +
+      '<div class="sheet">' + content + '</div><div class="notice">' + notice + '</div>' +
+      '<div class="actions">' + actions + '</div><div class="legend"><span>' + legend +
+      '</span><span>Design preview</span></div>';
+    for (const who of ['Host','Guest']) {
+      const el = ui.querySelector('[data-do="view' + who + '"]');
+      el.disabled = !inLobby || (who === 'Guest' && !guest);
+      el.setAttribute('aria-pressed', String(role === who && inLobby));
+    }
+    hint('simulate').disabled = !inLobby || !guest;
+    hint('simulate').textContent = (ready[1-idx] ? 'Unready ' : 'Ready ') + (host ? 'guest' : 'host');
+    hint('peer').disabled = !['lobby','loading','countdown'].includes(view);
+    hint('peer').textContent = guest ? 'Drop guest' : 'Join guest';
+    hint('tryhint').textContent = message || tip;
+  }
+  function action(id) {
+    const focus = screen.contains(document.activeElement);
+    const idx = role === 'Host' ? 0 : 1;
+    let msg = '';
+    switch (id) {
+      case 'shortcut': view = 'menu'; draft = null; break;
+      case 'reset': fresh(); break;
+      case 'viewHost': role = 'Host'; break;
+      case 'viewGuest': if(guest) role = 'Guest'; break;
+      case 'peer':
+        guest = !guest; role = 'Host'; view = 'lobby'; invalidate(); revision++;
+        msg = guest ? 'Bravo joined. Both players must confirm the current room settings.' :
+          'The guest left. Their seat stays open and the host must wait for a human.';
+        break;
+      case 'ready': ready[idx] = !ready[idx]; break;
+      case 'simulate': ready[1-idx] = !ready[1-idx]; break;
+      case 'bots':
+        if (idx) return;
+        commit({...rules,bots:rules.bots ? 0 : 2});
+        msg = rules.bots ? 'Bots on. Edit rules to choose the mode, count or difficulty. Both ready flags cleared.' :
+          'Bots off. No bot slots remain. Both players must ready up again.';
+        break;
+      case 'rules': draft = {...rules}; view = 'rules'; break;
+      case 'map': draft.map = cycle(['Battle Creek','Blood Gulch'],draft.map); break;
+      case 'mode': draft.team = !draft.team; if (draft.bots && draft.team) draft.bots = 2; break;
+      case 'goal': draft.goal = cycle([15,25,50],draft.goal); break;
+      case 'toggle': draft.bots = draft.bots ? 0 : 2; break;
+      case 'count': draft.bots = cycle([1,2],draft.bots); break;
+      case 'diff': draft.difficulty = cycle(['Easy','Normal','Heroic','Legendary'],draft.difficulty); break;
+      case 'apply': if (!idx) commit(draft); draft = null; view = 'lobby'; break;
+      case 'cancel': draft = null; view = 'lobby'; break;
+      case 'exit': back = view; view = 'leave'; break;
+      case 'stay': view = back; break;
+      case 'leave': case 'menu': view = 'menu'; break;
+      case 'local': case 'browse': view = id; break;
+      case 'create': fresh(false); break;
+      case 'join': fresh(); role = 'Guest'; break;
+      case 'refresh': msg = 'Sample scan refreshed. One group is visible.'; break;
+      case 'start': if (!idx && both()) view = 'loading'; break;
+      case 'abort': invalidate(); view = 'lobby'; break;
+      case 'loaded': view = 'countdown'; break;
+      case 'finish': view = 'results'; break;
+      case 'rematch': round++; invalidate(); view = 'lobby'; break;
+    }
+    render(msg);
+    screen.scrollLeft = 0;
+    if (focus) (screen.querySelector('[data-do="' + id + '"]:enabled') || screen.querySelector('button:enabled') || screen).focus({preventScroll:true});
+  }
+  ui.addEventListener('click',e => {
+    const b = e.target.closest('button[data-do]');
+    if(b && !b.disabled) action(b.dataset.do);
+  });
+  screen.addEventListener('keydown',e => {
+    const items = Array.from(screen.querySelectorAll('button:enabled'));
+    if (e.key === 'Escape') {
+      const b = screen.querySelector('[data-do="cancel"],[data-do="exit"],[data-do="stay"],[data-do="abort"],[data-do="menu"],[data-do="reset"]');
+      if (b && !e.repeat) { e.preventDefault(); b.click(); }
+    } else if (e.key.startsWith('Arrow') && items.length) {
+      e.preventDefault();
+      const i = items.indexOf(document.activeElement);
+      const d = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 1;
+      items[i < 0 ? 0 : (i + d + items.length) % items.length].focus({preventScroll:true});
+    } else if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
+  });
+  fresh(); render();
+})();
+</script>
 </body>
 </html>
