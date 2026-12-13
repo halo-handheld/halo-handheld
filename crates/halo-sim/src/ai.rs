@@ -236,7 +236,7 @@ pub fn compute_nav_waypoint_with_doors(
 
     let start = if *cached_node >= 0 && (*cached_node as usize) < nav_nodes.len() {
         let c = nav_nodes[*cached_node as usize].centroid;
-        if dist_sq_3(c, from_pos) < 6.25 {
+        if dist_sq_3(c, from_pos) < 1.96 && (c[2] - from_pos[2]).abs() < 0.6 {
             *cached_node as usize
         } else {
             let n = find_nearest_nav_node(from_pos, nav_nodes);
@@ -300,7 +300,15 @@ pub fn compute_nav_waypoint_with_doors(
                 continue;
             }
             let nb_c = nav_nodes[nb as usize].centroid;
+            let step_dz = nb_c[2] - cur_c[2];
+            // Never route walking AI up vertical ledges/cryo-pedestals (>0.65 wu climb or >1.2 wu drop).
+            if step_dz > 0.65 || step_dz < -1.20 {
+                continue;
+            }
             let mut step_cost = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
+            if step_dz > 0.35 {
+                step_cost += 6.0;
+            }
             for m in machines {
                 if m.is_blocking() && m.is_locked() {
                     let dx = nb_c[0] - m.pos[0];
@@ -345,7 +353,7 @@ pub fn compute_nav_waypoint_with_doors(
         step = parent[step] as usize;
     }
     let next_idx = node_id[step] as usize;
-    if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.36 {
+    if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.81 {
         *cached_node = next_idx as i16;
     }
     nav_nodes[next_idx].centroid
@@ -1591,9 +1599,11 @@ impl World {
             };
             let my_pos = self.bipeds[bi].pos;
 
+            // Exact ChupathingyCE `action_obey.c` + `ai_script.c:4377`:
+            // `cmd_status == 2` (`_obey_metadata_waiting_for_advance_notification_bit`) MUST persist across
+            // loop body atoms until `AdvanceCommandList` (`cmd_told_to_advance`) consumes it!
             match atom.atom_type {
                 0 => {
-                    self.bipeds[bi].cmd_status = 3;
                     self.bipeds[bi].vel[0] *= 0.5;
                     self.bipeds[bi].vel[1] *= 0.5;
                     if self.bipeds[bi].cmd_wait_ticks == 0 {
@@ -1607,12 +1617,11 @@ impl World {
                     }
                 }
                 1 | 2 => {
-                    self.bipeds[bi].cmd_status = 3;
                     if let Some(goal) = pt_at(atom.p1) {
                         let dx = goal[0] - my_pos[0];
                         let dy = goal[1] - my_pos[1];
                         let d2 = dx * dx + dy * dy;
-                        let tol = self.bipeds[bi].cmd_radius.min(0.22).max(0.14);
+                        let tol = self.bipeds[bi].cmd_radius.min(0.25).max(0.14);
                         if d2 <= tol * tol {
                             if atom.atom_type == 2 {
                                 if let Some(fp) = pt_at(atom.p2) {
@@ -1647,7 +1656,6 @@ impl World {
                     }
                 }
                 4 | 23 | 24 | 25 => {
-                    self.bipeds[bi].cmd_status = 3;
                     self.bipeds[bi].vel[0] *= 0.4;
                     self.bipeds[bi].vel[1] *= 0.4;
                     let target = if atom.atom_type == 24 {
@@ -1673,7 +1681,7 @@ impl World {
                     self.bipeds[bi].cmd_step += 1;
                 }
                 19 => {
-                    self.bipeds[bi].cmd_status = 2;
+                    // `_ai_atom_wait`: 0=alerted, 1=visible enemy, 2=told to advance
                     self.bipeds[bi].vel[0] *= 0.4;
                     self.bipeds[bi].vel[1] *= 0.4;
                     let dx = player_pos[0] - my_pos[0];
@@ -1681,11 +1689,43 @@ impl World {
                     if dx * dx + dy * dy < 64.0 {
                         self.bipeds[bi].yaw = lib_atan2(dy, dx);
                     }
+                    let done = match atom.modifier {
+                        0 => self.ai[bi].alert_ticks > 0,
+                        1 => self.ai[bi].target_idx >= 0,
+                        2 => {
+                            if self.bipeds[bi].cmd_told_to_advance {
+                                self.bipeds[bi].cmd_told_to_advance = false;
+                                self.bipeds[bi].cmd_status = 3;
+                                true
+                            } else {
+                                self.bipeds[bi].cmd_status = 2;
+                                false
+                            }
+                        }
+                        _ => true,
+                    };
+                    if done {
+                        self.bipeds[bi].cmd_step += 1;
+                    }
                 }
                 20 => {
-                    let target_step = (atom.modifier.max(0) as u16).min(cl.cmd_count.saturating_sub(1));
-                    self.bipeds[bi].cmd_step = target_step;
-                    self.bipeds[bi].cmd_status = 2;
+                    // `_ai_atom_loop` (`action_obey.c:1380-1424`):
+                    // modifier == 1 => loop only until told to advance, setting status=2 while looping!
+                    let mut do_loop = true;
+                    if atom.modifier == 1 {
+                        do_loop = !self.bipeds[bi].cmd_told_to_advance;
+                        self.bipeds[bi].cmd_told_to_advance = false;
+                        self.bipeds[bi].cmd_status = if do_loop { 2 } else { 3 };
+                    }
+                    if do_loop
+                        && atom.cmd_index >= 0
+                        && (atom.cmd_index as u16) < cl.cmd_count
+                        && (atom.cmd_index as usize) != step
+                    {
+                        self.bipeds[bi].cmd_step = atom.cmd_index as u16;
+                    } else {
+                        self.bipeds[bi].cmd_step += 1;
+                    }
                 }
                 21 => {
                     self.bipeds[bi].invulnerable = false;

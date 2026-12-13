@@ -74,6 +74,9 @@ static MIX_CPU_US_ACCUM: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_VOICES_ATOM: AtomicU32 = AtomicU32::new(0);
 static UNDERRUNS_ATOM: AtomicU32 = AtomicU32::new(0);
 static MIX_BUFFERS_DONE: AtomicU32 = AtomicU32::new(0);
+static MAX_MIX_GAP_US: AtomicU32 = AtomicU32::new(0);
+static MUSIC_RESTARTS_ATOM: AtomicU32 = AtomicU32::new(0);
+static CUR_MUSIC_HASH_ATOM: AtomicU32 = AtomicU32::new(0);
 static FINISHED_MASK_ATOM: AtomicU32 = AtomicU32::new(0);
 static VBLANK_SEMA_RAW: AtomicU32 = AtomicU32::new(0);
 static VBLANK_START_US: AtomicU32 = AtomicU32::new(0);
@@ -179,12 +182,14 @@ struct StreamChannel {
     looping: bool,
     channels: u8,
     sound_id: u16,
+    current_hash: u32,
     fd: SceUid,
     data_start: i64,
     data_end: i64,
     cur_pos: i64,
     ring: StreamRingBuffer<STREAM_RING_BUF_BYTES>,
     pending_open: bool,
+    pending_hash: u32,
     pending_path: [u8; 96],
     pending_path_len: usize,
     pending_sub_off: u32,
@@ -202,12 +207,14 @@ impl StreamChannel {
             looping: false,
             channels: 1,
             sound_id: 0,
+            current_hash: 0,
             fd: SceUid(-1),
             data_start: 20,
             data_end: 0,
             cur_pos: 20,
             ring: StreamRingBuffer::new(),
             pending_open: false,
+            pending_hash: 0,
             pending_path: [0u8; 96],
             pending_path_len: 0,
             pending_sub_off: 0,
@@ -370,8 +377,10 @@ pub fn init_mission_audio(
         if !AUDIO_RUNNING.load(Ordering::Acquire) {
             AUDIO_RUNNING.store(true, Ordering::Release);
             let cur_prio = sys::sceKernelGetThreadCurrentPriority();
-            let mix_prio = (cur_prio + 1).min(58);
-            let read_prio = (cur_prio + 2).min(60);
+            // PSP strict-priority scheduler (lower = higher): mixer (<0.8ms CPU / 34.8ms DMA) & stream reader
+            // MUST outrank the main render loop so heavy outdoor scenes (`a30`) NEVER starve music!
+            let mix_prio = (cur_prio - 4).max(16);
+            let read_prio = (cur_prio - 2).max(18);
 
             let sema = sys::sceKernelCreateSema(
                 b"halo_aud_vb\0".as_ptr(),
@@ -441,6 +450,10 @@ pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: 
     }
     let bank_buf = core::slice::from_raw_parts_mut(bank_ptr, capacity);
     FINISHED_MASK_ATOM.store(0, Ordering::Release);
+    MAX_MIX_GAP_US.store(0, Ordering::Relaxed);
+    MUSIC_RESTARTS_ATOM.store(0, Ordering::Relaxed);
+    CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
+    UNDERRUNS_ATOM.store(0, Ordering::Relaxed);
     let mut fds_to_close = [SceUid(-1), SceUid(-1)];
     spin_lock();
     unsafe {
@@ -914,7 +927,19 @@ pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
-        // Stop any existing stream voice on this stream slot
+        // Deduplicate: if this exact looping music track is ALREADY active or pending on slot 0, don't glitch/restart it!
+        if is_music && entry.is_loop != 0 {
+            let st0 = &a.streams[0];
+            if (st0.active && st0.current_hash == hash) || (st0.pending_open && st0.pending_hash == hash) {
+                spin_unlock();
+                return;
+            }
+            MUSIC_RESTARTS_ATOM.fetch_add(1, Ordering::Relaxed);
+            CUR_MUSIC_HASH_ATOM.store(hash, Ordering::Relaxed);
+        }
+        // Stop any existing stream voice on this stream slot AND quiesce `st.active` BEFORE mutating pending fields!
+        a.streams[s_slot].active = false;
+        a.streams[s_slot].eof = false;
         for oi in 0..MAX_VOICES {
             if a.allocator.slots[oi].active && a.allocator.slots[oi].is_stream {
                 let oi_slot = if matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop) { 0 } else { 1 };
@@ -935,14 +960,13 @@ pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
             let copy_suf = total.saturating_sub(plen);
             st.pending_path[plen..plen + copy_suf].copy_from_slice(&suf[..copy_suf]);
             st.pending_path_len = total;
+            st.pending_hash = hash;
             st.pending_sub_off = entry.sub_offset;
             st.pending_sub_len = entry.sub_bytes;
             st.pending_voice_idx = vi as u8;
             st.pending_gain_l = lq;
             st.pending_gain_r = rq;
             st.sound_id = sid as u16;
-            st.looping = is_music && entry.is_loop != 0;
-            st.channels = entry.channels;
             st.pending_open = true;
         }
     }
@@ -1008,6 +1032,15 @@ pub fn take_frame_audio_stats() -> (f32, u32, u32) {
     (us as f32 / 1000.0, voices, underruns)
 }
 
+/// Deep audio telemetry for harness verification: `(underruns, max_mix_gap_ms, music_restarts, cur_music_hash)`.
+pub fn take_deep_audio_stats() -> (u32, u32, u32, u32) {
+    let underruns = UNDERRUNS_ATOM.load(Ordering::Relaxed);
+    let gap_ms = (MAX_MIX_GAP_US.load(Ordering::Relaxed) + 500) / 1000;
+    let restarts = MUSIC_RESTARTS_ATOM.load(Ordering::Relaxed);
+    let mhash = CUR_MUSIC_HASH_ATOM.load(Ordering::Relaxed);
+    (underruns, gap_ms, restarts, mhash)
+}
+
 /// Background Memory Stick ADPCM stream reader thread (Step 7.8 & 7.9).
 extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
     crate::clear_fpu_traps();
@@ -1032,6 +1065,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
             let mut open_gl = 0i32;
             let mut open_gr = 0i32;
             let mut open_sid = 0u16;
+            let mut open_hash = 0u32;
             let mut old_fd = SceUid(-1);
 
             spin_lock();
@@ -1046,6 +1080,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     open_gl = st.pending_gain_l;
                     open_gr = st.pending_gain_r;
                     open_sid = st.sound_id;
+                    open_hash = st.pending_hash;
                     old_fd = st.fd;
                     st.fd = SceUid(-1);
                     st.pending_open = false;
@@ -1073,10 +1108,16 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     if n as usize == hdr_bytes.len() {
                         if let Some(sh) = parse_stream_header(&hdr_bytes) {
                             let ch = sh.channels;
+                            let blk_sz = if ch == 2 { XBOX_ADPCM_STEREO_BLOCK_BYTES } else { XBOX_ADPCM_MONO_BLOCK_BYTES };
                             let looping = sh.is_looping != 0;
                             let d_start = open_sub_off as i64 + hdr_bytes.len() as i64;
-                            let d_end = if open_sub_len > 0 {
-                                open_sub_off as i64 + open_sub_len as i64
+                            // Exact block-aligned payload end from StreamHeader::data_bytes (never read 4-byte alignment padding!)
+                            let aligned_bytes = ((sh.data_bytes as usize) / blk_sz) * blk_sz;
+                            let d_end = if aligned_bytes > 0 {
+                                d_start + aligned_bytes as i64
+                            } else if open_sub_len > hdr_bytes.len() as u32 {
+                                let rem = ((open_sub_len as usize - hdr_bytes.len()) / blk_sz) * blk_sz;
+                                d_start + rem as i64
                             } else {
                                 0i64
                             };
@@ -1086,7 +1127,8 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                             while prefilled < 24 * 1024 {
                                 let req = if d_end > 0 {
                                     let rem = (d_end - cur).max(0) as usize;
-                                    if rem == 0 {
+                                    let aligned_rem = (rem / blk_sz) * blk_sz;
+                                    if aligned_rem == 0 {
                                         if looping {
                                             unsafe { sys::sceIoLseek(fd, d_start, IoWhence::Set); }
                                             cur = d_start;
@@ -1095,7 +1137,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                         hit_eof = true;
                                         break;
                                     }
-                                    read_tmp.len().min(rem)
+                                    read_tmp.len().min(aligned_rem)
                                 } else {
                                     read_tmp.len()
                                 };
@@ -1111,11 +1153,20 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                     }
                                     break;
                                 }
-                                cur += r as i64;
+                                let usable = ((r as usize) / blk_sz) * blk_sz;
+                                if usable == 0 {
+                                    break;
+                                }
+                                if usable < r as usize {
+                                    cur += usable as i64;
+                                    unsafe { sys::sceIoLseek(fd, cur, IoWhence::Set); }
+                                } else {
+                                    cur += r as i64;
+                                }
                                 spin_lock();
-                                unsafe { (*AUDIO.get()).streams[slot].ring.push(&read_tmp[..r as usize]); }
+                                unsafe { (*AUDIO.get()).streams[slot].ring.push(&read_tmp[..usable]); }
                                 spin_unlock();
-                                prefilled += r as usize;
+                                prefilled += usable;
                             }
 
                             spin_lock();
@@ -1124,6 +1175,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                 st.fd = fd;
                                 st.channels = ch;
                                 st.looping = looping;
+                                st.current_hash = open_hash;
                                 st.data_start = d_start;
                                 st.data_end = d_end;
                                 st.cur_pos = cur;
@@ -1153,41 +1205,54 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                 }
             }
 
-            let (fd, free_sp, looping, data_start, data_end, mut cur_pos, active, eof) = {
+            let (fd, free_sp, looping, ch, data_start, data_end, mut cur_pos, active, eof) = {
                 spin_lock();
                 let res = unsafe {
                     let st = &(*AUDIO.get()).streams[slot];
-                    (st.fd, st.ring.free_space(), st.looping, st.data_start, st.data_end, st.cur_pos, st.active, st.eof)
+                    (st.fd, st.ring.free_space(), st.looping, st.channels, st.data_start, st.data_end, st.cur_pos, st.active, st.eof)
                 };
                 spin_unlock();
                 res
             };
 
             if active && !eof && fd.0 >= 0 && free_sp >= read_tmp.len() {
+                let blk_sz = if ch == 2 { XBOX_ADPCM_STEREO_BLOCK_BYTES } else { XBOX_ADPCM_MONO_BLOCK_BYTES };
                 let req = if data_end > 0 {
-                    ((data_end - cur_pos).max(0) as usize).min(read_tmp.len())
+                    let rem = (data_end - cur_pos).max(0) as usize;
+                    ((rem / blk_sz) * blk_sz).min(read_tmp.len())
                 } else {
                     read_tmp.len()
                 };
-                let r = if req > 0 {
+                let r = if req >= blk_sz {
                     unsafe { sys::sceIoRead(fd, read_tmp.as_mut_ptr() as *mut c_void, req as u32) }
                 } else {
                     0
                 };
-                if r > 0 {
-                    cur_pos += r as i64;
+                let usable = if r > 0 { ((r as usize) / blk_sz) * blk_sz } else { 0 };
+                if usable > 0 {
+                    cur_pos += usable as i64;
+                    if usable < r as usize {
+                        unsafe { sys::sceIoLseek(fd, cur_pos, IoWhence::Set); }
+                    }
                     spin_lock();
                     unsafe {
                         let st = &mut (*AUDIO.get()).streams[slot];
-                        st.cur_pos = cur_pos;
-                        st.ring.push(&read_tmp[..r as usize]);
+                        if st.active && !st.pending_open {
+                            st.cur_pos = cur_pos;
+                            st.ring.push(&read_tmp[..usable]);
+                        }
                     }
                     spin_unlock();
                     did_work = true;
                 } else if looping {
                     unsafe { sys::sceIoLseek(fd, data_start, IoWhence::Set); }
                     spin_lock();
-                    unsafe { (*AUDIO.get()).streams[slot].cur_pos = data_start; }
+                    unsafe {
+                        let st = &mut (*AUDIO.get()).streams[slot];
+                        if st.active && !st.pending_open {
+                            st.cur_pos = data_start;
+                        }
+                    }
                     spin_unlock();
                     did_work = true;
                 } else {
@@ -1301,32 +1366,30 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
     let mut local_cmds = [VoiceCmd::EMPTY; 48];
     let mut mix_acc = [0i32; MIX_SAMPLES_22K * 2];
     let mut buf_idx = 0usize;
+    let mut prev_mix_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
+    let mut has_prev_mix = false;
 
     loop {
         if !AUDIO_RUNNING.load(Ordering::Acquire) {
             break;
         }
-        let sema_raw = VBLANK_SEMA_RAW.load(Ordering::Acquire) as i32;
-        if sema_raw > 0 {
-            let mut timeout: u32 = 40_000;
-            unsafe { let _ = sys::sceKernelWaitSema(SceUid(sema_raw), 1, &mut timeout); }
-            // If we woke up late in the VBlank window (> 20 ms after sceGuSync), wait for the next
-            // fresh VBlank window (in ~6-10 ms; hardware audio buffer has 34.8 ms headroom) so the
-            // main thread NEVER preempts the mixer mid-buffer!
-            let now = unsafe { sys::sceKernelGetSystemTimeLow() };
-            let vb_start = VBLANK_START_US.load(Ordering::Acquire);
-            if now.wrapping_sub(vb_start) > 20_000 {
-                let mut timeout2: u32 = 20_000;
-                unsafe { let _ = sys::sceKernelWaitSema(SceUid(sema_raw), 1, &mut timeout2); }
-            }
-        }
         MIXER_IN_MIX.store(true, Ordering::SeqCst);
         if AUDIO_PAUSED.load(Ordering::SeqCst) {
             MIXER_IN_MIX.store(false, Ordering::SeqCst);
+            has_prev_mix = false;
             unsafe { let _ = sys::sceKernelDelayThread(4_000); }
             continue;
         }
+        // Paced directly by `sceAudioSRCOutputBlocking` hardware DMA (exact 34.83 ms cadence, zero VBlank stalls!).
         let t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
+        if has_prev_mix {
+            let gap = t0.wrapping_sub(prev_mix_t0);
+            if gap < 500_000 && gap > MAX_MIX_GAP_US.load(Ordering::Relaxed) {
+                MAX_MIX_GAP_US.store(gap, Ordering::Relaxed);
+            }
+        }
+        prev_mix_t0 = t0;
+        has_prev_mix = true;
 
         // 1. Drain pending commands (< 3 us lock hold!)
         let (cmd_n, bank_ptr) = {

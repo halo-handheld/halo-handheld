@@ -1002,6 +1002,11 @@ impl HsVm {
         self.cinematic_active = false;
         self.letterbox = false;
         self.camera_control = false;
+        self.cam_fp_obj = -1;
+        self.cam_rel_obj = -1;
+        self.near_clip_override = 0.0;
+        self.player_in_cryotube = false;
+        self.cryotube_name_idx = -1;
         self.input_enabled = true;
         self.show_hud = true;
         self.hud_show_health = true;
@@ -2124,6 +2129,14 @@ impl HsVm {
                             }
                         }
                         if target_pos.is_none() {
+                            for m in view.machines {
+                                if m.active && m.name_index == nidx {
+                                    target_pos = Some(m.pos);
+                                    break;
+                                }
+                            }
+                        }
+                        if target_pos.is_none() {
                             for pl in view.prop_placements {
                                 if pl.name_index == nidx {
                                     target_pos = Some(pl.pos);
@@ -2152,6 +2165,15 @@ impl HsVm {
                     }
                 }
                 if let Some(fp) = target_pos {
+                    // Honor retail 3rd argument `angle_degrees` (e.g. 5 deg on `looking_panel_*`, 15 deg on Tech, 30 deg on doors),
+                    // clamping minimum half-angle to 9 deg so PSP aiming stays fair while keeping all 5 Cryo panels distinct!
+                    let angle_deg = if a2 != HS_NODE_NONE {
+                        self.eval_pure(a2, bytes, hdr, nodes, view, acts, depth + 1).as_f32()
+                    } else {
+                        20.0
+                    };
+                    let half_rad = angle_deg.clamp(9.0, 65.0) * (core::f32::consts::PI / 180.0);
+                    let (_, cos_thresh) = crate::sim_sin_cos(half_rad);
                     let dx = fp[0] - view.player_pos[0];
                     let dy = fp[1] - view.player_pos[1];
                     let dz = fp[2] - (view.player_pos[2] + 0.62);
@@ -2159,7 +2181,7 @@ impl HsVm {
                     let (sy, cy) = crate::sim_sin_cos(view.player_yaw);
                     let (sp, cp) = crate::sim_sin_cos(view.player_pitch);
                     let dot = (dx * cy * cp + dy * sy * cp + dz * sp) / dist;
-                    HsVal::bool(dot > 0.88 && dist < 18.0)
+                    HsVal::bool(dot >= cos_thresh && dist < 24.0)
                 } else {
                     HsVal::bool((self.action_test_bits & (ACT_LOOK_UP | ACT_LOOK_DOWN | ACT_LOOK_LEFT | ACT_LOOK_RIGHT)) != 0)
                 }

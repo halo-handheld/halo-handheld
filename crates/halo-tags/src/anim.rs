@@ -108,7 +108,7 @@ fn decode_antr_clip(
     let fcnt = r_u16(&map.data, anim_off + 0x22)? as usize;
     let fsize = r_u16(&map.data, anim_off + 0x24)? as usize;
     let ncnt = r_u16(&map.data, anim_off + 0x2C)? as usize;
-    if fcnt == 0 || ncnt == 0 || ncnt != expected_nodes || fsize == 0 {
+    if fcnt == 0 || ncnt == 0 || ncnt != expected_nodes {
         return None;
     }
 
@@ -130,7 +130,11 @@ fn decode_antr_clip(
     let frm_sz = r_u32(&map.data, anim_off + 0xA0)? as usize;
     let frm_va = r_u32(&map.data, anim_off + 0xAC)?;
 
-    if frm_va < map.magic_delta || frm_sz < fcnt * fsize {
+    let need_frm = fsize > 0;
+    if need_frm && (frm_va < map.magic_delta || frm_sz < fcnt * fsize) {
+        return None;
+    }
+    if !need_frm && def_sz == 0 {
         return None;
     }
     let def_off = if def_sz > 0 && def_va >= map.magic_delta {
@@ -138,8 +142,8 @@ fn decode_antr_clip(
     } else {
         0
     };
-    let frm_off = (frm_va - map.magic_delta) as usize;
-    if frm_off + fcnt * fsize > map.data.len() || (def_sz > 0 && def_off + def_sz > map.data.len()) {
+    let frm_off = if need_frm { (frm_va - map.magic_delta) as usize } else { 0 };
+    if (need_frm && frm_off + fcnt * fsize > map.data.len()) || (def_sz > 0 && def_off + def_sz > map.data.len()) {
         return None;
     }
 

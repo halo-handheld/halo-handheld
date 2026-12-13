@@ -399,6 +399,8 @@ pub struct ExtractedCmdAtom {
     pub param1: f32,
     pub p1: i16,
     pub p2: i16,
+    pub cmd_index: i16,
+    pub obj_name_index: i16,
 }
 
 #[derive(Clone, Debug)]
@@ -458,7 +460,7 @@ fn sanitize_hud_text(raw: &str) -> String {
         .replace("|n", " - ")
         .replace("\r\n", " ")
         .replace('\n', " ")
-        .replace("%action", "[D-Left]")
+        .replace("%action", "[D-Right]")
         .replace("%rotate-weapons", "[D-Right]")
         .replace("%use-equipment", "[Select]")
         .replace("%crouch", "[D-Down]")
@@ -728,23 +730,23 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
             } else {
                 &[]
             };
-            // Map Xbox Halo CE HMT button icon IDs to the exact PSP Stick-Aims control preset!
+            // Map Xbox Halo CE HMT button icon IDs 1:1 to the PSP Default control preset!
             let icon_label = |id: u8| -> &'static str {
                 match id {
-                    0 => "[D-Up/Cross]",      // Xbox A (Jump / Accept)
-                    1 => "[D-Right/Circle]",  // Xbox B (Melee / Cancel / Toggle Invert)
-                    2 | 18 => "[D-Left]",     // Xbox X (Action / Reload / Exit Cryo)
-                    3 | 23 => "[D-Right]",    // Xbox Y (Swap Weapon)
-                    4 => "[Select]",          // Xbox White (Flashlight)
-                    5 | 12 | 21 => "[D-Down]",// Xbox Black / LS-Click (Crouch)
-                    6 | 19 => "[L]",          // Xbox L-Trigger (Grenade)
-                    7 | 20 => "[R]",          // Xbox R-Trigger (Fire)
+                    0 => "[D-Up]",               // Xbox A (Jump / Accept)
+                    1 => "[D-Left]",             // Xbox B (Melee / Cancel / Keep Normal)
+                    2 | 18 => "[D-Right]",       // Xbox X (Action / Exit Cryo; Hold D-Right in gameplay)
+                    3 | 23 => "[D-Right]",       // Xbox Y (Tap D-Right = Swap Weapon)
+                    4 => "[Hold Select]",        // Xbox White (Flashlight)
+                    5 | 12 | 21 => "[D-Down]",   // Xbox Black / LS-Click (Crouch)
+                    6 | 19 => "[L]",             // Xbox L-Trigger (Grenade)
+                    7 | 20 => "[R]",             // Xbox R-Trigger (Fire)
                     8 => "[D-Pad]",
                     9 => "[Start]",
-                    10 => "[Select]",
-                    11 | 22 => "[D-Up]",      // Jump
-                    13 | 16 | 30 => "[Face Btns]", // Xbox Left Stick (Move)
-                    14 | 17 | 31 => "[Stick]",     // Xbox Right Stick (Look)
+                    10 => "[Select]",            // Zoom / Scope
+                    11 | 22 => "[D-Up]",         // Jump
+                    13 | 16 | 30 => "[Face Btns]", // Default StickAims: Face Btns (WASD) = Move
+                    14 | 17 | 31 => "[Stick]",   // Default StickAims: Analog Stick (Arrows) = Look
                     _ => "[D-Down]",
                 }
             };
@@ -1030,6 +1032,8 @@ pub fn extract_full_script_pack(map: &HaloMap) -> Result<ExtractedScriptPack, St
                         param1: r_f32(&map.data, co + 4).unwrap_or(0.0),
                         p1: r_i16(&map.data, co + 12).unwrap_or(-1),
                         p2: r_i16(&map.data, co + 14).unwrap_or(-1),
+                        cmd_index: r_i16(&map.data, co + 22).unwrap_or(-1),
+                        obj_name_index: r_i16(&map.data, co + 24).unwrap_or(-1),
                     });
                 }
             }

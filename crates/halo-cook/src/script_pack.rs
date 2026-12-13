@@ -276,7 +276,8 @@ pub fn cook_scripts_pack(map: &HaloMap, out_path: &Path) -> Result<usize, String
                 param1: a.param1,
                 p1: a.p1,
                 p2: a.p2,
-                _pad: 0,
+                cmd_index: a.cmd_index,
+                obj_name_index: a.obj_name_index,
             });
         }
         let pt_start = all_cmd_points.len().min(u16::MAX as usize) as u16;

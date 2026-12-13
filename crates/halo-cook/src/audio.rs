@@ -614,43 +614,49 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
         }
     }
 
-    // Helper: resolve an `lsnd` tag path to its underlying `snd!` tag path (track[0] + 0x4C/0x5C/0x6C)
-    let resolve_lsnd_snd = |lsnd_path: &str| -> Option<String> {
-        // First check if a `snd!` tag has the exact same path (very common for sinomatixx!)
+    // Helper: resolve an `lsnd` tag path to `(snd_path, should_loop)`.
+    // Exact Halo CE Xbox `sound_looping_track` (160 B) tag_reference ID offsets:
+    //   +0x3C = start (`in`), +0x4C = loop (`loops`), +0x5C = end (`out` 3-5s fade-out!),
+    //   +0x8C = alt_loop (`alt_loops`), +0x9C = alt_end (`alt_out`).
+    // Cutscene foley / sinomatixx cues (`a10_cryoexit_foley`, `a30_insertion_foley`, etc.)
+    // are one-shot tracks (never called with `sound_looping_stop`) and MUST NOT loop!
+    let resolve_lsnd_snd = |lsnd_path: &str| -> Option<(String, bool)> {
+        let lp_low = lsnd_path.to_ascii_lowercase();
+        let is_oneshot_cue = lp_low.contains("foley")
+            || lp_low.contains("cryoexit")
+            || lp_low.contains("sinomatixx");
+        if let Some(ltag) = map.tags.iter().find(|t| t.class == *b"dnsl" && t.path.eq_ignore_ascii_case(lsnd_path)) {
+            if ltag.data_va >= map.magic_delta {
+                let lo = (ltag.data_va - map.magic_delta) as usize;
+                if lo + 0x44 <= map.data.len() {
+                    let tcnt = u32::from_le_bytes(map.data[lo + 0x3C..lo + 0x40].try_into().ok()?) as usize;
+                    let tva = u32::from_le_bytes(map.data[lo + 0x40..lo + 0x44].try_into().ok()?);
+                    if tcnt > 0 && tva >= map.magic_delta {
+                        let tb = (tva - map.magic_delta) as usize;
+                        // Prefer +0x4C (`loop`) FIRST, NEVER +0x5C (`out` 3.6s fade-out sting)!
+                        for (off, loops_here) in [(0x4Cusize, true), (0x8C, true), (0x3C, false), (0x5C, false), (0x9C, false)] {
+                            if tb + off + 4 <= map.data.len() {
+                                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
+                                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
+                                    return Some((st.path.clone(), loops_here && !is_oneshot_cue));
+                                }
+                            }
+                        }
+                        for off in (0..160usize).step_by(4) {
+                            if tb + off + 4 <= map.data.len() {
+                                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
+                                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
+                                    return Some((st.path.clone(), !is_oneshot_cue));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: direct `snd!` tag with exact same path
         if let Some(t) = map.tags.iter().find(|t| t.class == *b"!dns" && t.path.eq_ignore_ascii_case(lsnd_path)) {
-            return Some(t.path.clone());
-        }
-        let ltag = map.tags.iter().find(|t| t.class == *b"dnsl" && t.path.eq_ignore_ascii_case(lsnd_path))?;
-        if ltag.data_va < map.magic_delta {
-            return None;
-        }
-        let lo = (ltag.data_va - map.magic_delta) as usize;
-        if lo + 0x44 > map.data.len() {
-            return None;
-        }
-        let tcnt = u32::from_le_bytes(map.data[lo + 0x3C..lo + 0x40].try_into().ok()?) as usize;
-        let tva = u32::from_le_bytes(map.data[lo + 0x40..lo + 0x44].try_into().ok()?);
-        if tcnt == 0 || tva < map.magic_delta {
-            return None;
-        }
-        let tb = (tva - map.magic_delta) as usize;
-        // Scan track[0] tag references (+0x4C start, +0x5C loop, +0x6C end, or any snd! ID in 160-byte track)
-        for off in [0x5Cusize, 0x4C, 0x3C, 0x2C, 0x6C] {
-            if tb + off + 4 <= map.data.len() {
-                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
-                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
-                    return Some(st.path.clone());
-                }
-            }
-        }
-        // Fallback scan every 4 bytes of track[0]
-        for off in (0..160usize).step_by(4) {
-            if tb + off + 4 <= map.data.len() {
-                let tid = u32::from_le_bytes(map.data[tb + off..tb + off + 4].try_into().ok()?);
-                if let Some(st) = map.tags.iter().find(|t| t.id == tid && t.class == *b"!dns") {
-                    return Some(st.path.clone());
-                }
-            }
+            return Some((t.path.clone(), !is_oneshot_cue));
         }
         None
     };
@@ -659,10 +665,14 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
     let mut payloads: Vec<Vec<u8>> = Vec::new();
 
     for (path, is_loop) in &wanted {
-        let snd_opt = if *is_loop {
-            resolve_lsnd_snd(path).and_then(|sp| extract_sound_by_name(map, &sp, true))
+        let (snd_opt, actual_loop) = if *is_loop {
+            if let Some((sp, should_loop)) = resolve_lsnd_snd(path) {
+                (extract_sound_by_name(map, &sp, true), should_loop)
+            } else {
+                (None, false)
+            }
         } else {
-            extract_sound_by_name(map, path, false)
+            (extract_sound_by_name(map, path, false), false)
         };
         let Some(snd) = snd_opt else {
             continue;
@@ -673,8 +683,8 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
         // Normalize to 22,050 Hz mono 4-bit IMA-ADPCM (11 KB/s, clean on PSP & tiny on Memory Stick!)
         let (mut adpcm, channels, _snr) = normalize_sound(&snd, false);
         let blk_sz = if channels == 2 { XBOX_ADPCM_STEREO_BLOCK_BYTES } else { XBOX_ADPCM_MONO_BLOCK_BYTES };
-        // Cap long looping tracks at 90s (~1 MB) and dialogue at 30s so pack stays compact
-        let max_blocks = if *is_loop { (90 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES } else { (30 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES };
+        // Cap long looping tracks at 90s (~1 MB) and dialogue/one-shots at 45s so pack stays compact
+        let max_blocks = if *is_loop { (90 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES } else { (45 * 22_050) / XBOX_ADPCM_BLOCK_SAMPLES };
         if adpcm.len() > max_blocks * blk_sz {
             adpcm.truncate(max_blocks * blk_sz);
         }
@@ -689,7 +699,7 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
             version: STREAM_VERSION,
             sound_id: if *is_loop { SoundId::MusicLoop as u16 } else { SoundId::DialogIntro as u16 },
             channels,
-            is_looping: if *is_loop { 1 } else { 0 },
+            is_looping: if actual_loop { 1 } else { 0 },
             sample_rate: 22_050,
             data_bytes: adpcm.len() as u32,
             duration_ms,
@@ -706,7 +716,7 @@ pub fn cook_script_audio_pack(map: &HaloMap) -> Result<(Vec<u8>, usize), String>
             sub_offset: 0,
             sub_bytes: sub.len() as u32,
             channels,
-            is_loop: if *is_loop { 1 } else { 0 },
+            is_loop: if actual_loop { 1 } else { 0 },
             duration_ticks,
         });
         payloads.push(sub);

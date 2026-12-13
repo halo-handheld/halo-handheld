@@ -1348,13 +1348,25 @@ pub unsafe fn draw_world_props(
         } else {
             2u8
         };
-        let screen_px = if in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 38.0 * 38.0 } else { d2 <= 12.0 * 12.0 }) {
+        // Indoor Pillar of Autumn (`!is_outdoor`): keep all room props, doors, consoles & nearby actors at crisp LOD0!
+        // Outdoors: keep all props inside 24 wu & cutscene heroes crisp LOD0, and NEVER turn foliage into billboards inside 85 wu!
+        let force_lod0 = (!is_outdoor && (md.lods[0].tri_count < 1500 || d2 <= 28.0 * 28.0))
+            || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
+        let screen_px = if force_lod0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
             (2.0 * (md.radius * obj_scale).max(0.2) * focal_px) / dist
         };
-        let lod_level = crate::persist::select_prop_lod(track_id as usize, screen_px, &md.lods, md.lod_count);
+        let mut lod_level = if force_lod0 {
+            0u8
+        } else {
+            crate::persist::select_prop_lod(track_id as usize, screen_px, &md.lods, md.lod_count)
+        };
+        let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
+        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 78.0 * 78.0 {
+            lod_level = md.lod_count.saturating_sub(2);
+        }
         push_inst(DrawInst {
             model_idx: pl.model_index,
             priority: prio,
@@ -1404,9 +1416,13 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(m.model_index as usize) else { continue };
-        let dist = psp_math::sqrtf_approx(d2).max(0.25);
-        let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
-        let lod_level = crate::persist::select_prop_lod(m_tid as usize, screen_px, &md.lods, md.lod_count);
+        let lod_level = if !is_outdoor || d2 <= 24.0 * 24.0 {
+            0u8
+        } else {
+            let dist = psp_math::sqrtf_approx(d2).max(0.25);
+            let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
+            crate::persist::select_prop_lod(m_tid as usize, screen_px, &md.lods, md.lod_count)
+        };
         push_inst(DrawInst {
             model_idx: m.model_index,
             priority: 0,
@@ -1455,9 +1471,13 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(pk.model_index as usize) else { continue };
-        let dist = psp_math::sqrtf_approx(d2).max(0.25);
-        let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
-        let lod_level = crate::persist::select_prop_lod(pk_tid as usize, screen_px, &md.lods, md.lod_count);
+        let lod_level = if !is_outdoor || d2 <= 20.0 * 20.0 {
+            0u8
+        } else {
+            let dist = psp_math::sqrtf_approx(d2).max(0.25);
+            let screen_px = (2.0 * md.radius.max(0.2) * focal_px) / dist;
+            crate::persist::select_prop_lod(pk_tid as usize, screen_px, &md.lods, md.lod_count)
+        };
         let bob = if pk.is_dynamic_drop { 0.05 } else { 0.0 };
         push_inst(DrawInst {
             model_idx: pk.model_index,
@@ -1515,22 +1535,29 @@ pub unsafe fn draw_world_props(
             gap /= 2;
         }
     };
-    if planned_tris > tri_budget {
+    if is_outdoor && planned_tris > tri_budget {
         shell_sort(order, cnt);
-        // 2. O(N) farthest-first LOD degradation (Change 3): NEVER skip a visible world object!
+        // 2. Calm farthest-first LOD degradation (OUTDOOR ONLY, >= 35 wu, NEVER billboard < 85 wu!).
         let mut k = cnt;
         while k > 0 && planned_tris > tri_budget {
             k -= 1;
             let idx = order[k].1 as usize;
             let inst = &mut list[idx];
-            if (in_cinematic && inst.priority == 0)
+            if inst.dist_sq < 35.0 * 35.0
+                || (in_cinematic && inst.priority == 0)
                 || (inst.track_id != u16::MAX && !crate::persist::can_change_lod(inst.track_id as usize))
             {
                 continue;
             }
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
+            let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            while planned_tris > tri_budget && (inst.lod_level as usize) + 1 < lc {
+            let max_allowed = if has_bb && inst.dist_sq < 85.0 * 85.0 {
+                lc.saturating_sub(1).max(1)
+            } else {
+                lc
+            };
+            while planned_tris > tri_budget && (inst.lod_level as usize) + 1 < max_allowed {
                 let cur_t = prop_lod_tris(model, inst.lod_level as usize);
                 let nxt_t = prop_lod_tris(model, (inst.lod_level as usize) + 1);
                 if nxt_t >= cur_t {
@@ -1553,6 +1580,17 @@ pub unsafe fn draw_world_props(
         let sid = inst.sticky_id;
         if sid < 1024 {
             next_mask[(sid >> 6) as usize] |= 1u64 << (sid & 63);
+        }
+        if let Some(model) = models.get(inst.model_idx as usize) {
+            if inst.lod_level > 0 && inst.dist_sq < 20.0 * 20.0 {
+                crate::persist::note_near_lod_downgrade();
+            }
+            let is_bb_active = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0
+                && model.lod_count >= 2
+                && (inst.lod_level as usize) + 1 >= (model.lod_count as usize);
+            if is_bb_active && inst.dist_sq < 75.0 * 75.0 {
+                crate::persist::note_near_billboard();
+            }
         }
         if inst.track_id != u16::MAX {
             crate::persist::mark_drawn(inst.track_id as usize, inst.lod_level);
@@ -2191,6 +2229,13 @@ pub unsafe fn draw_world_props(
             tris_drawn += 4;
         }
         if drew_beacon {
+            sys::sceGuBlendFunc(
+                BlendOp::Add,
+                BlendFactor::SrcAlpha,
+                BlendFactor::OneMinusSrcAlpha,
+                0,
+                0,
+            );
             sys::sceGuEnable(GuState::Texture2D);
         }
     }

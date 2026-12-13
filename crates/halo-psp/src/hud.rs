@@ -610,11 +610,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
         match bkind {
             BANNER_CHAPTER => {
-                draw_text_hud_compact(14, 192, 0xE4FF_EC98, m.title);
+                if !world.hs_vm.loaded {
+                    draw_text_hud_compact(14, 192, 0xE4FF_EC98, m.title);
+                }
             }
             BANNER_OBJECTIVE => {
-                let obj = world.script_vm.current_objective_text();
-                draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
+                if !world.hs_vm.loaded {
+                    let obj = world.script_vm.current_objective_text();
+                    draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
+                }
             }
             BANNER_CHECKPOINT => {
                 let is_mp = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
@@ -651,7 +655,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             _ => "",
         };
         if !fmsg.is_empty() {
-            draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, fmsg);
+            let chk_vis = world.script_vm.banner_kind == BANNER_CHECKPOINT && world.script_vm.banner_ticks > 0;
+            let py_flash = if chk_vis { 70 } else { 56 };
+            draw_text_hud_compact(14, py_flash, HALO_CYAN_BRIGHT, fmsg);
         }
     } else if world.pickup_hud.prompt_active && p.health > 0.0 {
         let pmsg = match world.pickup_hud.prompt_weapon_sub {
@@ -814,7 +820,7 @@ pub unsafe fn draw_cinematic_overlay(world: &World) {
         // Exact rendered width of `draw_text_hud_compact` (proportional glyphs at 78% scale -> flush against right margin!)
         let est_w = ((crate::font::measure_text(title, false) as i32 * 78) / 100) as i16;
         let tx = (470 - est_w).max(16);
-        let ty = if hs.letterbox { 248 } else { 224 };
+        let ty = if hs.letterbox { 244 } else { 224 };
         draw_text_hud_compact(tx, ty, a | 0x00F4_F2EA, title);
     }
 

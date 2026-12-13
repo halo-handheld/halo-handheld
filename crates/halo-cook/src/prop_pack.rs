@@ -425,8 +425,14 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         } else {
             None
         };
-        // Cook shader textures for this model (and keep cooked RGBA for tree/bush billboard baking)
-        let is_foliage_bb = !is_sky_model && crate::lod_simplify::is_foliage_billboard_model(&key);
+        // Cook shader textures for this model; only large tall trees (>220 tris, radius >= 1.8 wu)
+        // get a far-horizon 2D billboard — small bushes/ferns stay crisp 3D so beach/valley foliage never pops!
+        let is_indoor_map = matches!(map.header.name.to_ascii_lowercase().as_str(), "a10" | "c20" | "d20");
+        let is_foliage_bb = !is_sky_model
+            && !is_indoor_map
+            && mode.triangles.len() > 220
+            && radius >= 1.8
+            && crate::lod_simplify::is_foliage_billboard_model(&key);
         let mut shader_tex: Vec<(u16, u8)> = Vec::with_capacity(mode.shaders.len());
         let mut shader_bb_rgba: Vec<Option<(u32, u32, Vec<u8>)>> = Vec::with_capacity(mode.shaders.len());
         if is_sky_model {
@@ -1218,16 +1224,43 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 }
             }
 
-            // Emit native LODs
+            // Emit native LODs with realistic PSP 272p thresholds (never drop bipeds at 0.7-1.8 wu!).
             for (ci, (raw_px, tris)) in chosen_native.iter().enumerate() {
                 if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(tris, out) {
                     let fallback_px = match ci {
-                        0 => 48.0,
-                        1 => 26.0,
-                        2 => 14.0,
+                        0 => 24.0,
+                        1 => 14.0,
+                        2 => 8.0,
                         _ => 0.0,
                     };
-                    let mpx = if *raw_px >= 6.0 { *raw_px } else { fallback_px };
+                    let mut mpx = if *raw_px >= 6.0 { *raw_px } else { fallback_px };
+                    if is_biped {
+                        // Retail Halo `mode` cutoffs assume 480p full-height projection, whereas `radius` is
+                        // the tight torso bound (~0.47 wu). Cap biped thresholds so actors stay full LOD0 up to ~10-14 wu!
+                        let cap = match ci {
+                            0 => 24.0,
+                            1 => 13.0,
+                            2 => 7.0,
+                            _ => 0.0,
+                        };
+                        mpx = mpx.min(cap);
+                    } else if is_indoor_map {
+                        // Pillar of Autumn rooms are compact & indoor-PVS culled: keep indoor props crisp!
+                        let cap = match ci {
+                            0 => 14.0,
+                            1 => 8.0,
+                            _ => 0.0,
+                        };
+                        mpx = mpx.min(cap);
+                    } else {
+                        let cap = match ci {
+                            0 => 32.0,
+                            1 => 18.0,
+                            2 => 10.0,
+                            _ => 0.0,
+                        };
+                        mpx = mpx.min(cap);
+                    }
                     lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: mpx };
                     lod_count += 1;
                 }
@@ -1236,34 +1269,41 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 return None;
             }
 
-            // If a model has only one native level (or its simplest native level still exceeds 400 tris),
-            // generate a ~25% simplified watertight copy for distant persistence!
-            let need_extra_simp = (lod_count == 1 && mode.triangles.len() >= 24)
-                || (lod_count >= 2 && lods[lod_count - 1].tri_count > 400);
+            // On indoor maps (`a10`), NEVER crush compact props (< 900 tris) into 25% melted blobs!
+            // Outdoors, only synthesize a distant simplified mesh for heavy props (> 220 tris) or large trees.
+            let min_tri_for_simp = if is_indoor_map { 900 } else { 60 };
+            let need_extra_simp = (lod_count == 1 && mode.triangles.len() >= min_tri_for_simp)
+                || (!is_indoor_map && lod_count >= 2 && lods[lod_count - 1].tri_count > 500);
             if need_extra_simp && lod_count < max_mesh_lods {
                 let src_tris = if lod_count == 1 {
                     &mode.triangles
                 } else {
                     &chosen_native.last().unwrap().1
                 };
-                let simp_tris = crate::lod_simplify::simplify_model_triangles(src_tris, 0.25);
+                let simp_tris = crate::lod_simplify::simplify_model_triangles(src_tris, 0.30);
                 if simp_tris.len() + 4 < src_tris.len() {
                     if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(&simp_tris, out) {
                         if lod_count == 1 {
-                            lods[0].min_px = if is_foliage_bb { 44.0 } else { 32.0 };
+                            // Distance-calibrated 3D LOD1 cutoff (focal_px=216): ALWAYS >= 30 wu (~91 m), NEVER near player!
+                            lods[0].min_px = if is_foliage_bb {
+                                (2.0 * radius * 216.0 / 32.0).clamp(24.0, 48.0)
+                            } else if is_indoor_map {
+                                10.0
+                            } else {
+                                (2.0 * radius * 216.0 / 30.0).clamp(6.0, 22.0)
+                            };
                         } else {
-                            lods[lod_count - 1].min_px = 26.0;
+                            lods[lod_count - 1].min_px = 14.0;
                         }
                         lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: 0.0 };
                         lod_count += 1;
                     }
-                    // For huge distant structures whose ~25% LOD still exceeds 350 tris (e.g. b30 3k-4k tri landmarks),
-                    // emit a coarse ~10% far-silhouette mesh so aerial views stay well within PSP GE budgets.
-                    if !is_foliage_bb && lod_count < max_mesh_lods && lods[lod_count - 1].tri_count > 350 {
+                    // For huge distant outdoor landmarks whose simplified LOD still exceeds 450 tris (e.g. b30 3k-4k arches)
+                    if !is_foliage_bb && !is_indoor_map && lod_count < max_mesh_lods && lods[lod_count - 1].tri_count > 450 {
                         let far_tris = crate::lod_simplify::simplify_model_triangles(&simp_tris, 0.35);
                         if far_tris.len() + 8 < simp_tris.len() {
                             if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(&far_tris, out) {
-                                lods[lod_count - 1].min_px = 18.0;
+                                lods[lod_count - 1].min_px = 11.0;
                                 lods[lod_count] = PackPropLod { part_off: poff, part_count: pcnt, tri_count: tcnt, min_px: 0.0 };
                                 lod_count += 1;
                             }
@@ -1274,11 +1314,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
 
             // Ensure strictly decreasing pixel thresholds across mesh levels
             for i in 0..lod_count.saturating_sub(1) {
-                if lods[i].min_px < 12.0 {
-                    lods[i].min_px = 32.0 / ((i + 1) as f32);
+                if lods[i].min_px < 6.0 {
+                    lods[i].min_px = (18.0 / ((i + 1) as f32)).max(6.0);
                 }
-                if i > 0 && lods[i].min_px >= lods[i - 1].min_px * 0.85 {
-                    lods[i].min_px = (lods[i - 1].min_px * 0.58).max(10.0);
+                if i > 0 && lods[i].min_px >= lods[i - 1].min_px * 0.80 {
+                    lods[i].min_px = (lods[i - 1].min_px * 0.58).max(5.5);
                 }
             }
 
@@ -1322,11 +1362,12 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         skin_off: 0,
                     };
                     write_raw(out, &bb_part);
-                    // Set threshold on previous level before dropping to billboard
+                    // Far-horizon tree billboard ONLY (calibrated to >= 92 wu = ~280 m, never < 75 wu near player!)
+                    let dist_cal = (2.0 * radius * 216.0 / 92.0).clamp(10.0, 22.0);
                     let prev_min = if lod_count >= 2 {
-                        (lods[lod_count - 2].min_px * 0.55).clamp(16.0, 26.0)
+                        dist_cal.min(lods[lod_count - 2].min_px * 0.65)
                     } else {
-                        22.0
+                        dist_cal
                     };
                     lods[lod_count - 1].min_px = prev_min;
                     lods[lod_count] = PackPropLod {

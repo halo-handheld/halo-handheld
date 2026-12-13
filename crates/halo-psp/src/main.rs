@@ -571,7 +571,7 @@ fn discover_installed_missions() -> u16 {
 }
 
 const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
-const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded\n";
+const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded,lod_changes,lod_oscillations,near_lod_downgrades,near_billboards,audio_underruns,audio_max_gap_ms,music_restarts,hs_cinematic,hs_cryo,hs_input\n";
 static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
 static mut DEBUG_LOG_LEN: usize = 0;
 static mut DEBUG_LOG_INIT: bool = false;
@@ -1403,7 +1403,8 @@ unsafe fn psp_main_inner() {
                     let max_bsps = 16u16; // Allow both gameplay BSPs and retail cutscene BSPs (e.g. a10 bsp7 a10_space & bsp8 x10hangar)
                     let auto_skip_perf = automated_run && !test_cutscene_flag;
                     let was_in_cinematic = world.hs_vm.cinematic_active || world.hs_vm.letterbox || world.hs_vm.camera_control;
-                    let do_skip = (start_pressed && world.hs_vm.ticks_executed >= 6) || (auto_skip_perf && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
+                    let do_skip = (start_pressed && world.hs_vm.ticks_executed >= 6)
+                        || (auto_skip_perf && world.hs_vm.ticks_executed <= 30 && (was_in_cinematic || world.hs_vm.ticks_executed <= 2));
                     if do_skip && was_in_cinematic {
                         audio::stop_script_music();
                         audio::stop_script_dialog();
@@ -1574,36 +1575,13 @@ unsafe fn psp_main_inner() {
             }
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer();
-            // 1:1 Halo CE Tutorial Action Helpers:
-            // Allow [Cross] (Accept) and [Circle] (Cancel / Toggle Invert) in addition to [D-Up]/[D-Right] during prompts!
-            if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
-                if (pad_tick.buttons & halo_sim::controls::btn::CROSS) != 0 {
-                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACCEPT;
-                }
-                if (pad_tick.buttons & halo_sim::controls::btn::CIRCLE) != 0 {
-                    world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_BACK;
-                }
-            }
         }
         // 1:1 Halo CE Scripted Vehicle Seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver` or
         // `insertion_pelican_1 p-riderlf`): runs EVEN during cinematics so Echo 419 carries Chief across the ocean!
+        // Cryo-tube exit is driven 100% by retail `a10` `tutorial_action` (`ACT_ACTION` via `[D-Right]` ->
+        // `unit_exit_vehicle` + `object_teleport tutorial_exit_cryotube_flag`), NEVER by face look buttons!
         if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {
-            let cryo_open = world
-                .hs_vm
-                .get_obj_override(world.hs_vm.cryotube_name_idx as u16)
-                .map(|o| o.open_pos > 0.5 || o.open_target > 0.5)
-                .unwrap_or(false);
-            let exit_pressed = (pad_tick.buttons & (halo_sim::controls::btn::RIGHT | halo_sim::controls::btn::SQUARE)) != 0;
-            if cryo_open && exit_pressed && active_mission_id == 0 && !world.hs_vm.cinematic_active {
-                world.hs_vm.player_in_cryotube = false;
-                world.hs_vm.cryotube_name_idx = -1;
-                world.hs_vm.action_test_bits |= halo_sim::hs_vm::ACT_ACTION;
-                let pi = world.player_index;
-                let pl = &mut world.bipeds[pi];
-                pl.pos = [-55.20, 0.41, 0.04];
-                pl.vel = [0.0; 3];
-                pl.on_ground = true;
-            } else if let Some((tpos, tyaw, cam_mk)) =
+            if let Some((tpos, tyaw, cam_mk)) =
                 prop_renderer::find_named_prop_marker_world(world, world.hs_vm.cryotube_name_idx, "camera")
             {
                 let pi = world.player_index; let pl = &mut world.bipeds[pi];
@@ -2812,14 +2790,14 @@ unsafe fn psp_main_inner() {
                 let in_cin = hs_cam_active || world.hs_vm.cinematic_active;
                 let focal_px = 272.0f32 / (2.0f32 * half_tan_y.max(0.05));
                 // Fixed world-object triangle cap (independent of map chunk count -> zero map-driven popping!).
-                let prop_budget: u32 = if active_mission_id == 3 && in_cin {
-                    6_500u32
-                } else if in_cin {
+                let prop_budget: u32 = if !is_outdoor {
+                    24_000u32
+                } else if active_mission_id == 3 && in_cin {
                     10_000u32
-                } else if is_outdoor {
-                    7_500u32
+                } else if in_cin {
+                    12_000u32
                 } else {
-                    6_500u32
+                    11_000u32
                 };
                 let vis_mask_opt = if b30_vis_mask_valid { Some(&b30_vis_mask) } else { None };
                 let p_tris = prop_renderer::draw_world_props(
@@ -2885,8 +2863,8 @@ unsafe fn psp_main_inner() {
                 shield_int: world.player().shield as i32,
             }
         } else {
-            let nav_target = if world.hs_vm.loaded && world.hs_vm.nav_active {
-                Some(world.hs_vm.nav_pos)
+            let nav_target = if world.hs_vm.loaded {
+                if world.hs_vm.nav_active { Some(world.hs_vm.nav_pos) } else { None }
             } else if !shared_ptr.is_null() {
                 let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
                 parse_shared_header(sh_bytes)
@@ -3011,10 +2989,11 @@ unsafe fn psp_main_inner() {
                 font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
-            let mut csv_line = halo_prof::StackBuf::<384>::new();
+            let (aud_underruns, aud_max_gap_ms, aud_restarts, _aud_mhash) = audio::take_deep_audio_stats();
+            let mut csv_line = halo_prof::StackBuf::<512>::new();
             let _ = writeln!(
                 csv_line,
-                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 frame_idx,
                 world.tick_count,
                 active_mission_id,
@@ -3051,7 +3030,17 @@ unsafe fn psp_main_inner() {
                 ai_riders,
                 ai_paused,
                 ai_orders,
-                ai_grounded
+                ai_grounded,
+                pstats.lod_changes,
+                pstats.lod_oscillations,
+                pstats.near_lod_downgrades,
+                pstats.near_billboards,
+                aud_underruns,
+                aud_max_gap_ms,
+                aud_restarts,
+                world.hs_vm.cinematic_active as u8,
+                world.hs_vm.player_in_cryotube as u8,
+                world.hs_vm.input_enabled as u8
             );
             debug_log_push(csv_line.as_str());
             if (frame_idx % 30) == 29 {

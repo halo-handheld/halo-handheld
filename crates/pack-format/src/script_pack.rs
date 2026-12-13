@@ -679,7 +679,10 @@ pub struct PackCmdAtom {
     pub param1: f32,
     pub p1: i16,
     pub p2: i16,
-    pub _pad: u32,
+    /// Target step index for `_ai_atom_loop` (`ai_command_definition.command_index` at +0x16).
+    pub cmd_index: i16,
+    /// Target scenario object name index (`ai_command_definition.object_name_index` at +0x18).
+    pub obj_name_index: i16,
 }
 
 /// One 3D waypoint in an AI command list (12 bytes).

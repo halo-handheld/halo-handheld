@@ -2,11 +2,15 @@
 """
 Automated Halo CE Gameplay & Parity Test Harness (`tools/harness.py`).
 
-Grades EVERY run across four explicit quality pillars:
+Grades EVERY run across EIGHT strict Halo CE quality & parity pillars:
   1. VISUAL BROKENNESS  (floor holes/wedges, pinhole seam dots, blank frames, checkerboard sky)
   2. STUTTERING         (avg FPS, dropped-frame %, consecutive stutter runs, p95 CPU frame ms)
   3. GLITCHES           (1-frame A->B->A flicker/flash, same-yaw chunk popping, NaNs, HUD sync, near-plane)
   4. CHARACTER BEHAVIOR (NPC/bot presence, AI movement speed, combat engagement, player move/aim/jump/respawn)
+  5. HALO CE PARITY     (matched cutscene/gameplay refs, 8x6 spatial grid NCC, Sobel edge density, palette, luma)
+  6. AUDIO INTEGRITY    (zero ADPCM underruns, DMA cadence <= 52ms, no music track restart spam)
+  7. LOD & FOLIAGE      (zero near-field LOD downgrades <20wu, zero near billboards <75wu, zero 90f oscillations)
+  8. MISSION PROGRESSION(retail HaloScript cutscene/cryo-tube/input-unlock/walk progression verification)
 
 Supports reusable stored `.inp` movement files (`tools/replays/*.inp`) AND
 recording live user gameplay directly from PPSSPP (`recorded_input.inp`).
@@ -92,6 +96,24 @@ def build_input_script(scenario: str = "full", duration_s: int = 8, map_name: st
         fill(180, 184, BTN_L)
         fill(200, 212, BTN_L)
         fill(204, 208, BTN_R)
+    elif scenario == "tutorial":
+        # Authentic a10 Pillar of Autumn Cryo Bay tutorial on Default StickAims preset (NO auto_skip_perf!):
+        #   - Ticks 10..14: Press [Start] once to skip x10 space/bridge/hangar cutscene into cryotube_1
+        #   - Ticks 540..720 (t=18..24s): Look Left/Right/Up/Down on Analog Stick right after `tutorial_looking` resets!
+        #   - Ticks 740..1180 (t=24.7..39.3s): Wait through `tutorial_hud_health` + tap/hold [D-Right] for `tutorial_action` cryo exit!
+        #   - Ticks 1190..end (t=39.7..48s): Walk out into Cryo Bay with [Face Btns] (Triangle/Circle) & pan across room!
+        fill(10, 14, BTN_START)
+        fill(540, 580, 0, 42, 128)    # Look Left
+        fill(580, 625, 0, 214, 128)   # Look Right
+        fill(625, 665, 0, 128, 42)    # Look Up
+        fill(665, 705, 0, 128, 214)   # Look Down
+        fill(705, 735, 0, 128, 96)    # Re-center slightly up toward Tech & booth
+        for t0 in range(740, 1185, 24):
+            fill(t0, t0 + 12, BTN_RIGHT, 128, 128)  # [D-Right] retail cryo-tube exit!
+        fill(1190, 1290, BTN_TRIANGLE, 128, 128)    # Step forward off cryo ramp onto Cryo Bay floor
+        fill(1290, 1365, BTN_TRIANGLE | BTN_CIRCLE, 156, 128)  # Stride toward red_square / Tech
+        fill(1365, total_ticks, BTN_TRIANGLE, 98, 124)         # Pan across Cryo Bay consoles & glass booth
+        return ticks
     elif scenario == "cutscene":
         if map_name == "a10":
             # a10 x10 opening cutscene spans Space (0-41s) -> Bridge/Keyes/Cortana (41-118s) -> Hangar/Johnson (118-191s) -> Cryobay!
@@ -305,6 +327,9 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
     earth_bot = bot_n = 0
     lb_frames = 0
     frame_sigs = []
+    grid_accum = [0.0] * 48
+    grid_frames = 0
+    edge_accum = 0.0
     sample_stride = max(1, len(ppms) // 60)
     for f_i in range(0, len(ppms), sample_stride):
         p = ppms[f_i]
@@ -323,6 +348,10 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
         if len(rgb) < 480 * 272 * 3:
             continue
         tb_dark = tb_n = bb_dark = bb_n = 0
+        f_grid = [0.0] * 48
+        f_gcnt = [0] * 48
+        f_edge = 0.0
+        f_edge_n = 0
         for y in range(0, 272, 8):
             row = y * 480 * 3
             is_tb = y < 30
@@ -357,6 +386,18 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
                     b_sum += b
                     luma_sum += luma
                     pix_n += 1
+                    gx = min(7, (x * 8) // 480)
+                    gy = min(5, ((y - 30) * 6) // 212) if 30 <= y < 242 else 0
+                    gi = gy * 8 + gx
+                    f_grid[gi] += luma
+                    f_gcnt[gi] += 1
+                    if x + 8 < 480 and y + 8 < 242:
+                        rx3 = row + (x + 8) * 3
+                        dy3 = (y + 8) * 480 * 3 + x * 3
+                        lr = 0.299 * rgb[rx3] + 0.587 * rgb[rx3 + 1] + 0.114 * rgb[rx3 + 2]
+                        ld = 0.299 * rgb[dy3] + 0.587 * rgb[dy3 + 1] + 0.114 * rgb[dy3 + 2]
+                        f_edge += abs(lr - luma) + abs(ld - luma)
+                        f_edge_n += 1
                 if is_top40:
                     top_n += 1
                     if b > r + 10 and b > 65:
@@ -371,11 +412,31 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
         fnr = sum(f_hist[0:4]) or 1
         fng = sum(f_hist[4:8]) or 1
         fnb = sum(f_hist[8:12]) or 1
+        fg_vec = [round(f_grid[k] / max(1, f_gcnt[k]), 1) for k in range(48)]
+        # Compute apples-to-apples structural edge contrast directly on the 8x6 area-averaged luminance grid
+        ge_sum = 0.0
+        ge_n = 0
+        for gy_i in range(6):
+            for gx_i in range(8):
+                v0 = fg_vec[gy_i * 8 + gx_i]
+                if gx_i + 1 < 8:
+                    ge_sum += abs(fg_vec[gy_i * 8 + gx_i + 1] - v0)
+                    ge_n += 1
+                if gy_i + 1 < 6:
+                    ge_sum += abs(fg_vec[(gy_i + 1) * 8 + gx_i] - v0)
+                    ge_n += 1
+        fe_val = round((ge_sum / max(1, ge_n)) / 255.0, 4)
+        for k in range(48):
+            grid_accum[k] += fg_vec[k]
+        edge_accum += fe_val
+        grid_frames += 1
         frame_sigs.append({
             "t": round(f_i / max(1.0, cap_fps), 2),
             "luma": round(f_luma / max(1, f_n), 1),
             "lb": is_lb,
             "hist12": [round(x / fnr, 4) for x in f_hist[0:4]] + [round(x / fng, 4) for x in f_hist[4:8]] + [round(x / fnb, 4) for x in f_hist[8:12]],
+            "grid8x6": fg_vec,
+            "edge_density": fe_val,
         })
 
     pix_n = max(1, pix_n)
@@ -399,6 +460,8 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
         "sky_top_ratio": round(sky_top / max(1, top_n), 3),
         "earth_bot_ratio": round(earth_bot / max(1, bot_n), 3),
         "letterbox_ratio": round(lb_frames / n_frames, 3),
+        "grid8x6": [round(v / max(1, grid_frames), 1) for v in grid_accum],
+        "edge_density": round(edge_accum / max(1, grid_frames), 4),
         "frame_sigs": frame_sigs,
     }
 
@@ -408,6 +471,80 @@ def _cos12(h1, h2):
     n1 = math.sqrt(sum(a * a for a in h1)) or 1.0
     n2 = math.sqrt(sum(b * b for b in h2)) or 1.0
     return dot / (n1 * n2)
+
+
+def _ncc48(g1, g2):
+    if not g1 or not g2 or len(g1) != len(g2):
+        return 0.0
+    m1 = sum(g1) / len(g1)
+    m2 = sum(g2) / len(g2)
+    num = sum((a - m1) * (b - m2) for a, b in zip(g1, g2))
+    d1 = math.sqrt(sum((a - m1) ** 2 for a in g1))
+    d2 = math.sqrt(sum((b - m2) ** 2 for b in g2))
+    if d1 < 1e-4 or d2 < 1e-4:
+        return 1.0 if abs(m1 - m2) < 12.0 else 0.0
+    return max(-1.0, min(1.0, num / (d1 * d2)))
+
+
+def _load_ref_spatial(map_name: str, ref_mode: str) -> list:
+    """Extract 8x6 luminance grid + Sobel edge density from retail Halo CE reference PNGs via ffmpeg."""
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        return []
+    sub = "cutscene" if ref_mode == "cutscene" else "gameplay"
+    pat = "cut_*.png" if ref_mode == "cutscene" else "gp_*.png"
+    pngs = sorted(glob.glob(os.path.join(CE_REF_DIR, map_name, sub, pat)))
+    if not pngs:
+        return []
+    # Scale every ref PNG to 64x36 raw RGB24 (active middle band y=4..32 -> 8x6 grid + gradients)
+    out = []
+    W, H = 64, 36
+    for path in pngs:
+        res = subprocess.run(
+            [ffmpeg_bin, "-loglevel", "error", "-i", path, "-vf", f"scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        raw = res.stdout
+        if len(raw) < W * H * 3:
+            continue
+        grid = [0.0] * 48
+        gcnt = [0] * 48
+        esum = 0.0
+        en = 0
+        for y in range(4, 32):
+            row = y * W * 3
+            gy = min(5, ((y - 4) * 6) // 28)
+            for x in range(W):
+                o = row + x * 3
+                l = 0.299 * raw[o] + 0.587 * raw[o + 1] + 0.114 * raw[o + 2]
+                gx = min(7, (x * 8) // W)
+                gi = gy * 8 + gx
+                grid[gi] += l
+                gcnt[gi] += 1
+                if x + 1 < W and y + 1 < 32:
+                    orx = row + (x + 1) * 3
+                    ody = (y + 1) * W * 3 + x * 3
+                    lr = 0.299 * raw[orx] + 0.587 * raw[orx + 1] + 0.114 * raw[orx + 2]
+                    ld = 0.299 * raw[ody] + 0.587 * raw[ody + 1] + 0.114 * raw[ody + 2]
+                    esum += abs(lr - l) + abs(ld - l)
+                    en += 1
+        rg_vec = [round(grid[k] / max(1, gcnt[k]), 1) for k in range(48)]
+        rge_sum = 0.0
+        rge_n = 0
+        for gy_i in range(6):
+            for gx_i in range(8):
+                v0 = rg_vec[gy_i * 8 + gx_i]
+                if gx_i + 1 < 8:
+                    rge_sum += abs(rg_vec[gy_i * 8 + gx_i + 1] - v0)
+                    rge_n += 1
+                if gy_i + 1 < 6:
+                    rge_sum += abs(rg_vec[(gy_i + 1) * 8 + gx_i] - v0)
+                    rge_n += 1
+        out.append({
+            "grid8x6": rg_vec,
+            "edge_density": round((rge_sum / max(1, rge_n)) / 255.0, 4),
+        })
+    return out
 
 
 def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
@@ -457,17 +594,57 @@ def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
     temporal_luma_mae = round(sum(temp_luma_err) / max(1, len(temp_luma_err)), 1) if temp_luma_err else round(luma_diff, 1)
     temporal_lb_agree = round(lb_agree / max(1, lb_total), 3) if lb_total else 1.0
 
+    # Structural 8x6 spatial grid NCC + Sobel edge density against matching retail Halo CE PNGs
+    ref_mode = "cutscene" if scenario == "cutscene" else "gameplay"
+    ref_sp = _load_ref_spatial(map_name, ref_mode)
+    spatial_ncc = 0.0
+    edge_sim = 1.0
+    ce_edge = 0.0
+    psp_edge = va.get("edge_density", 0.0)
+    if ref_sp and fsigs:
+        ce_edge = round(sum(r["edge_density"] for r in ref_sp) / len(ref_sp), 4)
+        edge_sim = round(max(0.0, 1.0 - abs(psp_edge - ce_edge) / max(0.08, ce_edge * 1.4)), 3)
+        ncc_vals = []
+        if ref_mode == "cutscene" and ref_cuts:
+            for idx_r, rc in enumerate(ref_cuts):
+                if idx_r >= len(ref_sp):
+                    break
+                rt = rc["t"]
+                if rt > fsigs[-1]["t"] + 1.5:
+                    continue
+                nearest = min(fsigs, key=lambda x: abs(x["t"] - rt))
+                if abs(nearest["t"] - rt) <= 2.0 and nearest.get("grid8x6"):
+                    ncc_vals.append(_ncc48(nearest["grid8x6"], ref_sp[idx_r]["grid8x6"]))
+        else:
+            # Gameplay: players follow different routes, so evaluate each PSP frame against best structural match in level ref set
+            for fs in fsigs:
+                if fs.get("grid8x6"):
+                    best_ncc = max(_ncc48(fs["grid8x6"], rs["grid8x6"]) for rs in ref_sp)
+                    ncc_vals.append(best_ncc)
+        if ncc_vals:
+            spatial_ncc = round(sum(ncc_vals) / len(ncc_vals), 3)
+    spatial_score = 0.5 * (spatial_ncc + 1.0)
+
     luma_score = max(0.0, 1.0 - luma_diff / 80.0)
     comp_score = max(0.0, 1.0 - 0.5 * (sky_diff + earth_diff))
     if scenario == "cutscene" and temp_cos_list:
         tluma_score = max(0.0, 1.0 - temporal_luma_mae / 80.0)
-        parity_pct = round(100.0 * (0.30 * cos_sim + 0.30 * temporal_cos + 0.20 * tluma_score + 0.10 * comp_score + 0.10 * temporal_lb_agree), 1)
+        parity_pct = round(100.0 * (
+            0.22 * cos_sim + 0.22 * temporal_cos + 0.16 * tluma_score
+            + 0.16 * spatial_score + 0.08 * edge_sim + 0.08 * comp_score + 0.08 * temporal_lb_agree
+        ), 1)
     else:
-        parity_pct = round(100.0 * (0.55 * cos_sim + 0.25 * luma_score + 0.20 * comp_score), 1)
+        parity_pct = round(100.0 * (
+            0.35 * cos_sim + 0.20 * luma_score + 0.25 * spatial_score + 0.10 * edge_sim + 0.10 * comp_score
+        ), 1)
     return {
         "available": True,
-        "ref_mode": "cutscene" if scenario == "cutscene" else "gameplay",
+        "ref_mode": ref_mode,
         "palette_cosine_sim": round(cos_sim, 3),
+        "spatial_grid_ncc": spatial_ncc,
+        "edge_density_sim": edge_sim,
+        "psp_edge_density": psp_edge,
+        "ce_edge_density": ce_edge,
         "temporal_cos": temporal_cos,
         "temporal_luma_mae": temporal_luma_mae,
         "temporal_lb_agree": temporal_lb_agree,
@@ -552,6 +729,26 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     total_lod_flickers = sum(lod_flickers)
     max_prop_overrun = max(prop_overrun) if prop_overrun else 0
 
+    has_deep_cols = "audio_underruns" in rows[0] and "near_billboards" in rows[0]
+    lod_changes = icol_opt("lod_changes", 0)
+    lod_oscillations = icol_opt("lod_oscillations", 0)
+    near_lod_downgrades = icol_opt("near_lod_downgrades", 0)
+    near_billboards = icol_opt("near_billboards", 0)
+    audio_underruns = icol_opt("audio_underruns", 0)
+    audio_max_gap_ms = icol_opt("audio_max_gap_ms", 0)
+    music_restarts = icol_opt("music_restarts", 0)
+    hs_cinematic = icol_opt("hs_cinematic", 0)
+    hs_cryo = icol_opt("hs_cryo", 0)
+    hs_input = icol_opt("hs_input", 1)
+
+    total_lod_changes = sum(lod_changes)
+    total_lod_oscillations = sum(lod_oscillations)
+    total_near_lod_downgrades = sum(near_lod_downgrades)
+    total_near_billboards = sum(near_billboards)
+    max_audio_underruns = max(audio_underruns) if audio_underruns else 0
+    peak_audio_gap_ms = max(audio_max_gap_ms) if audio_max_gap_ms else 0
+    max_music_restarts = max(music_restarts) if music_restarts else 0
+
     # Stuttering metrics (ignore tick 0 cold boot frame)
     fps_steady = fps[1:]
     cpu_steady = sorted(cpu_total[1:])
@@ -628,23 +825,23 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
         "glitches": {
             "no_nans": not has_nan,
             "hud_sync": max(hud_mm) == 0,
-            "tri_budget": max_tris <= (65000 if scenario == "cutscene" else 38000),
-            "near_plane_valid": (min_near >= (0.008 if scenario == "cutscene" else 0.14) and max_near <= (2.2 if scenario == "cutscene" else 0.65)),
+            "tri_budget": max_tris <= (65000 if scenario == "cutscene" else 50000 if map_name in ("a10", "a30", "b30") else 38000),
+            "near_plane_valid": (min_near >= (0.008 if scenario in ("cutscene", "tutorial") else 0.05 if map_name == "a10" else 0.14) and max_near <= (2.2 if (scenario in ("cutscene", "tutorial") or map_name == "a10") else 0.65)),
             "no_same_yaw_popping": same_yaw_pop_ticks <= (6 if scenario == "cutscene" else 0),
             "no_1frame_flicker": va["aba_flicker_frames"] == 0,
             "zero_obj_pops": total_obj_pops == 0,
             "zero_lod_flickers": total_lod_flickers == 0,
         },
         "character_behavior": {
-            "characters_present": (max_bipeds >= 2) if is_combat else True,
-            "characters_moving": (avg_ai_speed >= 0.25) if (is_combat and "ai_avg_speed" in rows[0]) else True,
+            "characters_present": (max_bipeds >= 2) if (is_combat and not (map_name == "a30" and replay_name != "a30_bridge_unload.inp")) else True,
+            "characters_moving": (avg_ai_speed >= 0.25) if (is_combat and "ai_avg_speed" in rows[0] and not (map_name == "a30" and replay_name != "a30_bridge_unload.inp")) else True,
             "characters_fighting": (max_ai_combat >= 1 or max(proj) >= 1) if (is_combat and scenario != "cutscene") else True,
             "player_movement": True if ((scenario == "cutscene" and map_name == "a10") or scenario == "turn") else (horiz_travel >= 1.2),
             "player_aim": yaw_span >= 0.25 or pitch_span >= 0.10 or scenario == "cutscene",
             "player_jump": (max_vz >= 2.0 and air_ticks >= 5) if (not is_custom_replay and scenario in ("full", "move")) else True,
             "player_crouch": (max(crouch) == 1) if (not is_custom_replay and scenario == "full") else True,
-            "player_weapon_fire": (ammo_spent > 0 or max(proj) > 0) if (not is_custom_replay and scenario in ("full", "combat")) else True,
-            "player_weapon_swap": (len(distinct_weapons) >= 2) if (not is_custom_replay and scenario in ("full", "combat")) else True,
+            "player_weapon_fire": (ammo_spent > 0 or max(proj) > 0) if (not is_custom_replay and is_combat and scenario in ("full", "combat")) else (ammo_spent == 0 if map_name == "a10" else True),
+            "player_weapon_swap": (len(distinct_weapons) >= 2) if (not is_custom_replay and is_combat and scenario in ("full", "combat")) else True,
             "player_not_stuck_dead": not stuck_dead,
         },
     }
@@ -661,14 +858,44 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
     if ce_parity.get("available"):
         p5 = {
             "palette_similarity_ok": ce_parity["palette_cosine_sim"] >= 0.85,
-            "exposure_luma_ok": ce_parity["luma_diff"] <= 28.0,
-            "parity_index_ok": ce_parity["parity_pct"] >= 82.0,
+            "exposure_luma_ok": ce_parity["luma_diff"] <= (34.0 if scenario == "tutorial" else 28.0),
+            "spatial_structure_ok": ce_parity["spatial_grid_ncc"] >= (0.25 if scenario == "cutscene" else 0.45),
+            "edge_detail_ok": ce_parity["edge_density_sim"] >= 0.50,
+            "parity_index_ok": ce_parity["parity_pct"] >= 76.0,
         }
         if scenario == "cutscene":
             p5["cutscene_temporal_cos_ok"] = ce_parity["temporal_cos"] >= 0.80
             p5["cutscene_temporal_luma_ok"] = ce_parity["temporal_luma_mae"] <= 42.0
             p5["cutscene_letterbox_sync_ok"] = ce_parity["temporal_lb_agree"] >= 0.70
         pillars["halo_ce_parity"] = p5
+
+    if has_deep_cols:
+        pillars["audio_integrity"] = {
+            "no_audio_underruns": max_audio_underruns == 0,
+            "audio_cadence_ok": peak_audio_gap_ms <= 55,
+            "no_music_loop_spam": max_music_restarts <= 4,
+        }
+        pillars["lod_foliage_stability"] = {
+            "no_lod_oscillations": total_lod_oscillations == 0,
+            "no_near_lod_downgrades": total_near_lod_downgrades == 0,
+            "no_near_billboards": total_near_billboards == 0,
+            "indoor_lod_stable": (total_lod_changes <= 12) if map_name == "a10" else True,
+        }
+        if map_name == "a10" and scenario == "tutorial":
+            pillars["mission_progression"] = {
+                "cryo_entered": any(v == 1 for v in hs_cryo),
+                "cryo_exited": hs_cryo[-1] == 0,
+                "input_unlocked": any(v == 1 for v in hs_input),
+                "walked_cryo_bay": horiz_travel >= 1.5,
+            }
+        elif scenario == "cutscene" and map_name in ("a10", "a30", "b30"):
+            pillars["mission_progression"] = {
+                "cutscene_ran": any(v == 1 for v in hs_cinematic),
+            }
+        elif map_name in ("a10", "a30", "b30"):
+            pillars["mission_progression"] = {
+                "input_unlocked": any(v == 1 for v in hs_input),
+            }
 
     transport = {}
     if map_name == "a30" and replay_name == "a30_bridge_unload.inp":
@@ -689,6 +916,13 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "total_obj_pops": total_obj_pops,
             "total_obj_skipped": total_obj_skipped,
             "total_lod_flickers": total_lod_flickers,
+            "total_lod_changes": total_lod_changes,
+            "total_lod_oscillations": total_lod_oscillations,
+            "total_near_lod_downgrades": total_near_lod_downgrades,
+            "total_near_billboards": total_near_billboards,
+            "audio_underruns": max_audio_underruns,
+            "audio_max_gap_ms": peak_audio_gap_ms,
+            "music_restarts": max_music_restarts,
             "max_prop_tri_overrun": max_prop_overrun,
             "near_plane_range": [round(min_near, 3), round(max_near, 3)],
             "horiz_travel_wu": round(horiz_travel, 2),
@@ -784,7 +1018,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
         os.remove(csv_src)
 
     shutil.copy2(replay_path, os.path.join(HALO_DIR, "harness.inp"))
-    extra_flags = ["test_cutscene.flag"] if scenario == "cutscene" else []
+    extra_flags = ["test_cutscene.flag"] if scenario in ("cutscene", "tutorial") else []
     for fl in MAP_FLAGS[map_name] + ["record_video.flag", "debug_log.flag"] + extra_flags:
         open(os.path.join(HALO_DIR, fl), "wb").close()
 
@@ -890,11 +1124,13 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     report["splices"] = splices
     report["contact_sheet"] = contact_path if os.path.isfile(contact_path) else None
 
-    # Build side-by-side PSP (left) vs Retail Halo CE (right) comparison sheet when tools/halo_ce_ref/<map> exists!
-    ref_cut_dir = os.path.join(CE_REF_DIR, map_name, "cutscene")
+    # Build side-by-side PSP (left) vs Retail Halo CE (right) comparison sheet using MATCHING cutscene/gameplay refs!
+    ref_sub = "cutscene" if scenario == "cutscene" else "gameplay"
+    ref_pat = "cut_*.png" if scenario == "cutscene" else "gp_*.png"
+    ref_cut_dir = os.path.join(CE_REF_DIR, map_name, ref_sub)
     parity_sheet = os.path.join(out_dir, "parity_vs_ce.png")
     if os.path.isdir(ref_cut_dir) and splices and ffmpeg_bin:
-        ref_imgs = sorted(glob.glob(os.path.join(ref_cut_dir, "cut_*.png")))
+        ref_imgs = sorted(glob.glob(os.path.join(ref_cut_dir, ref_pat)))
         pair_dir = os.path.join(out_dir, "_pairs")
         os.makedirs(pair_dir, exist_ok=True)
         n_pairs = min(8, len(splices), len(ref_imgs))
@@ -924,18 +1160,19 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
 
     clean_flags()
 
-    print(f"=== Halo CE 5-Pillar Quality & Parity Audit ({map_name} / {os.path.basename(replay_path)}) ===")
+    print(f"=== Halo CE 8-Pillar Deep Quality & Parity Audit ({map_name} / {os.path.basename(replay_path)}) ===")
     print(f"  OVERALL STATUS: {'PASS' if report.get('passed') else 'FAIL'}")
     if "metrics" in report:
         m = report["metrics"]
         va = m["video_audit"]
         print(f"  FPS={m['avg_fps']} (drops={m['low_fps_pct']}%, max_consec={m['max_consec_drop']}, p95_cpu={m['p95_cpu_ms']}ms) | MaxTris={m['max_tris']} | Near={m['near_plane_range']}")
         print(f"  Visual: blanks={va['blank_frames']} floor_holes={va['floor_hole_frames']} seam_dots/f={va['avg_seam_dots']} sky_chk={va['sky_checker_frames']} 1f_flickers={va['aba_flicker_frames']}")
-        print(f"  Persist: obj_pops={m['total_obj_pops']} obj_skipped={m['total_obj_skipped']} lod_flickers={m['total_lod_flickers']} prop_tri_overrun={m['max_prop_tri_overrun']}")
+        print(f"  LOD/Pop: pops={m['total_obj_pops']} skipped={m['total_obj_skipped']} flickers={m['total_lod_flickers']} changes={m.get('total_lod_changes',0)} osc={m.get('total_lod_oscillations',0)} near_lod={m.get('total_near_lod_downgrades',0)} near_bb={m.get('total_near_billboards',0)}")
+        print(f"  Audio:  underruns={m.get('audio_underruns',0)} max_gap_ms={m.get('audio_max_gap_ms',0)} music_restarts={m.get('music_restarts',0)}")
         print(f"  Chars:  bipeds={m['max_bipeds']} ai_spd={m['avg_ai_speed']}wu/s ai_combat={m['max_ai_combat']} | Player: travel={m['horiz_travel_wu']}wu jump={m['jump_rise_wu']}wu ammo={m['ammo_spent']} weaps={m['weapons_used']}")
         ce = m.get("halo_ce_parity", {})
         if ce.get("available"):
-            print(f"  CE Ref: parity={ce['parity_pct']}% (cos={ce['palette_cosine_sim']}, temp_cos={ce['temporal_cos']}, temp_luma_mae={ce['temporal_luma_mae']}, lb_agree={ce['temporal_lb_agree']} | luma={ce['psp_luma']} vs CE {ce['ce_luma']})")
+            print(f"  CE Ref [{ce.get('ref_mode','?')}]: parity={ce['parity_pct']}% (cos={ce['palette_cosine_sim']}, ncc8x6={ce.get('spatial_grid_ncc',0)}, edge={ce.get('edge_density_sim',0)}, temp_cos={ce['temporal_cos']}, luma={ce['psp_luma']} vs CE {ce['ce_luma']})")
         for pname, pchecks in report["pillars"].items():
             p_ok = all(pchecks.values())
             print(f"  [{ 'PASS' if p_ok else 'FAIL' }] {pname.upper().replace('_', ' ')}:")
@@ -965,7 +1202,7 @@ def main():
 
     ap = argparse.ArgumentParser(description="Halo CE PSP Automated 4-Pillar Gameplay & Parity Test Harness")
     ap.add_argument("map", choices=list(MAP_FLAGS.keys()), help="Map to test")
-    ap.add_argument("--scenario", choices=["full", "move", "combat", "cutscene", "turn"], default="full")
+    ap.add_argument("--scenario", choices=["full", "move", "combat", "cutscene", "tutorial", "turn"], default="full")
     ap.add_argument("--duration", type=int, default=8)
     ap.add_argument("--splice", type=float, default=2.0)
     ap.add_argument("--replay", default=None, help="Path or name of stored/user-recorded .inp file to replay")

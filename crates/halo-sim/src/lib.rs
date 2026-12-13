@@ -197,6 +197,7 @@ pub struct Biped {
     pub cmd_wait_ticks: u16,
     /// OpenCE `ai_command_list_status`: `0=none, 1=finished, 2=waiting_for_stimulus, 3=running`
     pub cmd_status: u8,
+    pub cmd_told_to_advance: bool,
     pub cmd_radius: f32,
     pub on_ladder: bool,
     pub plasma_heat: f32,
@@ -271,6 +272,7 @@ impl Biped {
         cmd_step: 0,
         cmd_wait_ticks: 0,
         cmd_status: 0,
+        cmd_told_to_advance: false,
         cmd_radius: 0.65,
         on_ladder: false,
         plasma_heat: 0.0,
@@ -1099,14 +1101,12 @@ impl World {
                         b.cmd_step = 0;
                         b.cmd_wait_ticks = 0;
                         b.cmd_status = 3; // running
+                        b.cmd_told_to_advance = false;
                         b.cmd_radius = 0.65;
                     }
                     hs_vm::HsAiCmdKind::AdvanceCommandList => {
-                        let b = &mut self.bipeds[bi];
-                        if b.cmd_status == 2 {
-                            b.cmd_step = b.cmd_step.saturating_add(1);
-                            b.cmd_status = 3;
-                        }
+                        // Exact ChupathingyCE `action_obey.c:1530`: latch `_obey_metadata_told_to_advance_bit`.
+                        self.bipeds[bi].cmd_told_to_advance = true;
                     }
                     hs_vm::HsAiCmdKind::LoadIntoDropship { obj_name_idx } => {
                         let cur_riders = self
@@ -1324,12 +1324,14 @@ impl World {
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
         let collision_tris = col.tris;
         self.audio_queue.clear_tick();
-        if self.tick_count == 1 && !self.audio_queue.music_playing {
-            self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
-        }
-        if self.tick_count == 30 && !self.audio_queue.dialog_intro_played {
-            self.audio_queue.dialog_intro_played = true;
-            self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogIntro, None, 0.95);
+        if !self.hs_vm.loaded {
+            if self.tick_count == 1 && !self.audio_queue.music_playing {
+                self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
+            }
+            if self.tick_count == 30 && !self.audio_queue.dialog_intro_played {
+                self.audio_queue.dialog_intro_played = true;
+                self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogIntro, None, 0.95);
+            }
         }
         self.last_shot_hit = false;
         self.aim_assist_active = false;
@@ -1394,14 +1396,19 @@ impl World {
                 dpitch,
                 cv.fire,
                 cv.throw_grenade,
-                cv.use_action || cv.reload,
+                cv.use_action || cv.reload || (self.fp_weapon.unarmed && cv.change_weapon),
                 cv.jump,
-                cv.melee || cv.change_weapon,
+                cv.melee || cv.crouch,
             );
+            let unarmed = self.fp_weapon.unarmed;
             let b = &mut self.bipeds[pi];
+            if unarmed {
+                b.scoped = false;
+                b.zoom_level = 0;
+            }
 
             let mut swapped_weapons: Option<(WeaponKind, WeaponKind)> = None;
-            if cv.change_weapon {
+            if cv.change_weapon && !unarmed {
                 let old_k = b.weapons[b.active_weapon as usize].kind;
                 b.active_weapon ^= 1;
                 let new_k = b.weapons[b.active_weapon as usize].kind;
@@ -1410,11 +1417,11 @@ impl World {
                 b.zoom_level = 0;
                 swapped_weapons = Some((old_k, new_k));
             }
-            // Authentic Halo CE multi-stage scope zoom:
+            // Authentic Halo CE multi-stage scope zoom (never available while unarmed in Cryo Bay!):
             // - SRS99C-S2 AM Sniper Rifle: 1x (0) -> 2x (1) -> 10x (2) -> 1x (0)
             // - M6D Pistol: 1x (0) -> 2x (1) -> 1x (0)
             // - Assault Rifle / Plasma Rifle / Plasma Pistol: no scope
-            if cv.scope_zoom {
+            if cv.scope_zoom && !unarmed {
                 match b.weapons[b.active_weapon as usize].kind {
                     WeaponKind::SniperRifle => {
                         b.zoom_level = (b.zoom_level + 1) % 3;
@@ -4244,10 +4251,11 @@ impl World {
             }
         }
         if acts.give_pistol_unloaded {
-            // Retail a10 Captain Keyes bridge handoff: equip unloaded M6D Pistol!
+            // Retail a10 Captain Keyes bridge handoff: equip unloaded M6D Pistol & exit unarmed Cryo state!
             let p = &mut self.bipeds[pi];
             p.weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 0, reserve_ammo: 0 };
             p.active_weapon = 0;
+            self.fp_weapon.set_unarmed(false, WeaponKind::Pistol);
         }
 
         // Apply scripted hull-breach / explosion effects
