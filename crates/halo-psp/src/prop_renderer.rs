@@ -325,8 +325,21 @@ pub unsafe fn load_map_props(
     }
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
-    if parse_prop_header(slice).is_none() {
+    let Some(hdr) = parse_prop_header(slice) else {
         return (0, 0);
+    };
+    SNIPER_MODEL_IDX = u16::MAX;
+    let pls = prop_placements(slice, hdr);
+    {
+        for pl in pls {
+            if pl.kind == pack_format::prop_pack::PROP_KIND_WEAPON
+                && pl.subtype == pack_format::prop_pack::WEAP_SUB_SNIPER
+                && pl.model_index != u16::MAX
+            {
+                SNIPER_MODEL_IDX = pl.model_index;
+                break;
+            }
+        }
     }
     PROP_PACK.len = sz;
     world.load_props_pack(slice, apply_unarmed_profile)
@@ -1354,18 +1367,26 @@ pub unsafe fn draw_world_props(
             || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
         // Request LOD0 smoothly via select_prop_lod starting at 30 wu (10 wu = 4.4s walk margin > 3.0s dwell
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
-        let screen_px = if force_lod0 || d2 <= 30.0 * 30.0 {
+        let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
+        let lod0_r = if has_bb { 25.0 } else { 30.0 };
+        let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
             (2.0 * (md.radius * obj_scale).max(0.2) * focal_px) / dist
         };
+        let bb_pre_r = if in_cinematic { 105.0 } else { 85.0 };
+        let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
+            let bb_prev = md.lod_count.saturating_sub(2) as usize;
+            screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
+        } else {
+            screen_px
+        };
         let mut lod_level = if force_lod0 {
             0u8
         } else {
-            crate::persist::select_prop_lod(track_id as usize, screen_px, &md.lods, md.lod_count)
+            crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count)
         };
-        let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
         if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 78.0 * 78.0 {
             lod_level = md.lod_count.saturating_sub(2);
         }
@@ -1554,7 +1575,8 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let max_allowed = if has_bb && inst.dist_sq < 85.0 * 85.0 {
+            let bb_bud_r = if in_cinematic { 130.0 } else { 88.0 };
+            let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {
                 lc
@@ -2252,6 +2274,131 @@ pub unsafe fn draw_world_props(
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
     tris_drawn
+}
+
+static mut SNIPER_MODEL_IDX: u16 = u16::MAX;
+
+#[inline]
+fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
+    let [x, y, z, w] = rot;
+    let xx = x * x; let yy = y * y; let zz = z * z;
+    let xy = x * y; let xz = x * z; let yz = y * z;
+    let wx = w * x; let wy = w * y; let wz = w * z;
+    Mat4 {
+        cols: [
+            [(1.0 - 2.0 * (yy + zz)) * s, (2.0 * (xy + wz)) * s, (2.0 * (xz - wy)) * s, 0.0],
+            [(2.0 * (xy - wz)) * s, (1.0 - 2.0 * (xx + zz)) * s, (2.0 * (yz + wx)) * s, 0.0],
+            [(2.0 * (xz + wy)) * s, (2.0 * (yz - wx)) * s, (1.0 - 2.0 * (xx + yy)) * s, 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ],
+    }
+}
+
+/// Draw real cooked 3P weapons from `props.hpak` (`pickup_model_idx[0..4]` + Sniper) in every drawn NPC's hand!
+pub unsafe fn draw_held_weapons(
+    held: &[crate::models::HeldWeaponDraw],
+    cam_pos: [f32; 3],
+    fog_end: f32,
+    fog_abgr: u32,
+    tex_changes: &mut u32,
+) -> u32 {
+    if held.is_empty() || PROP_PACK.len == 0 || PROP_PACK.buf_ptr.is_null() {
+        return 0;
+    }
+    let bytes = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, PROP_PACK.len);
+    let Some(hdr) = parse_prop_header(bytes) else { return 0 };
+    let models = prop_models(bytes, hdr);
+    let textures = prop_textures(bytes, hdr);
+
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuDisable(GuState::AlphaTest);
+    sys::sceGuDepthMask(0);
+    sys::sceGuTexScale(16.0, 16.0);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+
+    let mut bound_tex = u16::MAX;
+    let mut tris = 0u32;
+    let fog_sq = fog_end * fog_end;
+
+    for hw in held {
+        let dx = hw.pos[0] - cam_pos[0];
+        let dy = hw.pos[1] - cam_pos[1];
+        let dz = hw.pos[2] - cam_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 > fog_sq {
+            continue;
+        }
+        let midx = match hw.weapon_kind {
+            0 => hdr.pickup_model_idx[0], // Assault Rifle
+            1 => hdr.pickup_model_idx[1], // Pistol
+            2 => hdr.pickup_model_idx[2], // Plasma Rifle
+            3 => hdr.pickup_model_idx[3], // Plasma Pistol
+            4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
+            _ => hdr.pickup_model_idx[0],
+        };
+        if midx == u16::MAX {
+            continue;
+        }
+        let Some(model) = models.get(midx as usize) else { continue };
+        let lod = if d2 > 22.0 * 22.0 && model.lod_count > 1 { 1 } else { 0 };
+        let parts = prop_lod_parts(bytes, model, lod);
+        if parts.is_empty() {
+            continue;
+        }
+
+        let m_world = mat4_from_quat_pos_scale(hw.rot, hw.pos, hw.scale);
+        let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
+            .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
+        let psp_m = mat4_to_psp(m_world.mul(&m_norm));
+        sys::sceGumMatrixMode(MatrixMode::Model);
+        sys::sceGumLoadMatrix(&psp_m);
+
+        for part in parts {
+            let verts = prop_verts(bytes, part);
+            if verts.len() < 3 { continue; }
+            if part.tex_index != bound_tex {
+                if let Some(td) = textures.get(part.tex_index as usize) {
+                    bind_prop_tex(bytes, td, part.tex_index);
+                    bound_tex = part.tex_index;
+                    *tex_changes += 1;
+                }
+            }
+            if part.blend == PROP_BLEND_ADDITIVE {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                sys::sceGuDepthMask(1);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuDepthMask(0);
+            }
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT
+                    | VertexType::COLOR_5650
+                    | VertexType::VERTEX_16BIT
+                    | VertexType::TRANSFORM_3D,
+                verts.len() as i32,
+                ptr::null_mut(),
+                verts.as_ptr() as *const c_void,
+            );
+            if part.blend == PROP_BLEND_ADDITIVE {
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+            }
+            tris += (verts.len() / 3) as u32;
+        }
+    }
+
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    tris
 }
 
 /// Draw the retail Halo CE scenario skybox model (`PROP_KIND_SKY`: Threshold gas giant + Basis moon

@@ -1280,13 +1280,17 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 } else {
                     &chosen_native.last().unwrap().1
                 };
-                let simp_tris = crate::lod_simplify::simplify_model_triangles(src_tris, 0.30);
+                let simp_tris = if is_foliage_bb {
+                    crate::lod_simplify::simplify_foliage_cards(src_tris, 0.28)
+                } else {
+                    crate::lod_simplify::simplify_model_triangles(src_tris, 0.30)
+                };
                 if simp_tris.len() + 4 < src_tris.len() {
                     if let Some((poff, pcnt, tcnt)) = emit_tris_as_parts(&simp_tris, out) {
                         if lod_count == 1 {
                             // Distance-calibrated 3D LOD1 cutoff (focal_px=216): ALWAYS >= 30 wu (~91 m), NEVER near player!
                             lods[0].min_px = if is_foliage_bb {
-                                (2.0 * radius * 216.0 / 32.0).clamp(24.0, 48.0)
+                                (2.0 * radius * 216.0 / 32.0).clamp(22.0, 44.0)
                             } else if is_indoor_map {
                                 10.0
                             } else {
@@ -1362,8 +1366,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         skin_off: 0,
                     };
                     write_raw(out, &bb_part);
-                    // Far-horizon tree billboard ONLY (calibrated to >= 92 wu = ~280 m, never < 75 wu near player!)
-                    let dist_cal = (2.0 * radius * 216.0 / 92.0).clamp(10.0, 22.0);
+                    // Distant tree/bush billboard beyond ~58 wu (~177 m) so mid-ground foliage stays lush 3D
+                    // without skinny needle LOD1 collapse, while distant canopy renders at 2 tris/tree!
+                    let dist_cal = (2.0 * radius * 216.0 / 115.0).clamp(4.0, 16.0);
                     let prev_min = if lod_count >= 2 {
                         dist_cal.min(lods[lod_count - 2].min_px * 0.65)
                     } else {

@@ -270,6 +270,8 @@ pub enum HsAiCmdKind {
     Playfight(bool),
     FollowPlayer(bool),
     Alert,
+    MagicSeePlayers,
+    MagicSeeEncounter { target_enc: i16 },
     SetInvulnerable(bool),
     SetVitality { hp_frac: f32, sh_frac: f32 },
     AssignCommandList(i16),
@@ -1689,6 +1691,13 @@ impl HsVm {
                     self.threads[ti].sleep_ticks = if ticks_v < 0 { SLEEP_FOREVER } else { ticks_v };
                 }
             }
+            hs_op::GAME_SKIP_TICKS => {
+                // 1:1 OpenCE `main.c:1988` (`main_skip`): advance up to 15 cutscene ticks cleanly.
+                let ticks_v = self.eval_pure(first_arg, bytes, hdr, nodes, view, acts, 0).as_i32().clamp(0, 15);
+                if self.cinematic_active && ticks_v > 0 {
+                    self.threads[ti].sleep_ticks = ticks_v;
+                }
+            }
             hs_op::SLEEP_FOREVER => {
                 if first_arg != HS_NODE_NONE {
                     let sidx = self.eval_script_ref(first_arg, nodes);
@@ -2370,8 +2379,11 @@ impl HsVm {
                     let cidx = (cn.data & 0xFFFF) as u16;
                     let marker = nodes.get(a1 as usize).map(|mn| hs_str(bytes, hdr, mn.str_off)).unwrap_or("");
                     if pidx < 512 && cidx < 512 {
+                        let is_driver = marker.eq_ignore_ascii_case("driver");
                         let off = if marker.contains("pipe") {
                             [0.20, -0.06, 1.48]
+                        } else if is_driver {
+                            [0.92, 0.0, -0.10]
                         } else if marker.contains("left") || marker.contains("l_hand") {
                             [0.28, 0.28, 1.15]
                         } else if marker.contains("right") || marker.contains("r_hand") {
@@ -2379,7 +2391,7 @@ impl HsVm {
                         } else {
                             [0.18, 0.0, 1.15]
                         };
-                        self.attach_obj(cidx, pidx, pack_format::prop_pack::fnv1a_lower(marker.as_bytes()), off, false);
+                        self.attach_obj(cidx, pidx, pack_format::prop_pack::fnv1a_lower(marker.as_bytes()), off, is_driver);
                     }
                 }
                 HsVal::VOID
@@ -2749,8 +2761,37 @@ impl HsVm {
                 }
                 HsVal::VOID
             }
-            hs_op::AI_MAGICALLY_SEE_ENCOUNTER | hs_op::AI_MAGICALLY_SEE_PLAYERS
-            | hs_op::AI_LINK_ACTIVATION | hs_op::AI_DEFEND | hs_op::AI_TRY_TO_FIGHT | hs_op::AI_TRY_TO_FIGHT_PLAYER => {
+            hs_op::AI_MAGICALLY_SEE_PLAYERS | hs_op::AI_TRY_TO_FIGHT_PLAYER => {
+                let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: HsAiCmdKind::MagicSeePlayers,
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_MAGICALLY_SEE_ENCOUNTER | hs_op::AI_TRY_TO_FIGHT => {
+                let raw0 = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let raw1 = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
+                let (enc_idx, sq_idx) = decode_hs_ai(raw0);
+                let (tgt_enc, _) = decode_hs_ai(raw1);
+                if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {
+                    acts.ai_cmds[acts.ai_cmd_count] = HsAiCmd {
+                        enc_idx, squad_idx: sq_idx, biped_idx: -1,
+                        kind: if tgt_enc >= 0 {
+                            HsAiCmdKind::MagicSeeEncounter { target_enc: tgt_enc }
+                        } else {
+                            HsAiCmdKind::Alert
+                        },
+                    };
+                    acts.ai_cmd_count += 1;
+                }
+                HsVal::VOID
+            }
+            hs_op::AI_LINK_ACTIVATION | hs_op::AI_DEFEND => {
                 let raw = self.eval_pure(a0, bytes, hdr, nodes, view, acts, depth + 1).as_i32();
                 let (enc_idx, sq_idx) = decode_hs_ai(raw);
                 if enc_idx >= 0 && acts.ai_cmd_count < acts.ai_cmds.len() {

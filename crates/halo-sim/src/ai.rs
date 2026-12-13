@@ -107,6 +107,11 @@ pub struct AiState {
     /// Tactical strafe-jump cooldown so bots jump naturally during duels without bunny-hop spam.
     pub jump_cd: u8,
     pub prev_pos: [f32; 3],
+    /// OpenCE `ai_script.c:3650` (`ai_magically_see_players`): live awareness of player across the valley.
+    pub magic_sight_player_ticks: u16,
+    /// OpenCE `ai_script.c:3690` (`ai_magically_see_encounter`): target encounter index (`-1` = none).
+    pub magic_sight_enc: i16,
+    pub magic_sight_enc_ticks: u16,
 }
 
 impl AiState {
@@ -143,6 +148,9 @@ impl AiState {
         react_ticks: 0,
         jump_cd: 45,
         prev_pos: [0.0; 3],
+        magic_sight_player_ticks: 0,
+        magic_sight_enc: -1,
+        magic_sight_enc_ticks: 0,
     };
 }
 
@@ -382,12 +390,17 @@ fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
-fn actor_sight_range_wu(actor_kind: u8) -> f32 {
+/// Exact retail Halo CE `a30.map` `actr.maximum_vision_distance` (`40.0 wu` = ~122 m outdoors across
+/// Marines, Crewmen, Elites, Grunts, Jackals, and Spartans; `55.0 wu` for Sniper marksmen).
+fn actor_sight_range_wu(actor_kind: u8, weapon_kind: u8) -> f32 {
+    if weapon_kind == 4 {
+        return 55.0; // Sniper Rifle marksman (~168 m)
+    }
     match actor_kind {
-        7 => 34.0,     // Spartan Bot (~103 m — full Blood Gulch / Battle Creek canyon vision!)
-        2 => 22.0,     // Elite (~67 m)
-        0 | 1 | 5 | 6 => 18.0, // Marine / Crewman / Captain (~55 m)
-        _ => 15.0,     // Grunt / Jackal (~46 m)
+        7 => 42.0,             // Spartan Bot (~128 m — full Blood Gulch / Battle Creek canyon vision)
+        2 => 40.0,             // Elite (exact `a30.map` actr max_vision = 40.0 wu)
+        0 | 1 | 5 | 6 => 40.0, // Marine / Crewman / Captain (exact `a30.map` max_vision = 40.0 wu)
+        _ => 36.0,             // Grunt / Jackal (`a30.map` max_vision = 40.0 wu, slight outdoor dropoff)
     }
 }
 
@@ -724,7 +737,12 @@ impl World {
             } else if count_30hz < MAX_30HZ_AI && (d2 <= RANGE_15M_WU_SQ || in_view) {
                 count_30hz += 1;
                 AiTier::Hz30
-            } else if d2 <= RANGE_40M_WU_SQ {
+            } else if d2 <= RANGE_40M_WU_SQ
+                || ((self.ai[idx].alert_ticks > 0
+                    || self.ai[idx].magic_sight_player_ticks > 0
+                    || self.ai[idx].magic_sight_enc_ticks > 0)
+                    && d2 <= 42.0 * 42.0)
+            {
                 AiTier::Hz10
             } else {
                 AiTier::Hz2
@@ -809,15 +827,32 @@ impl World {
         self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_scale as u8);
         self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_scale as u8);
         self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_scale as u8);
+        self.ai[idx].magic_sight_player_ticks = self.ai[idx].magic_sight_player_ticks.saturating_sub(dt_scale);
+        self.ai[idx].magic_sight_enc_ticks = self.ai[idx].magic_sight_enc_ticks.saturating_sub(dt_scale);
+        if self.ai[idx].magic_sight_enc_ticks == 0 {
+            self.ai[idx].magic_sight_enc = -1;
+        }
 
         let (sy, cy) = sim_sin_cos(my_yaw);
         let fwd_xy = [cy, sy];
-        let sight_range = actor_sight_range_wu(actor_kind);
-        let sight_range_sq = sight_range * sight_range;
+        let has_magic_player = self.ai[idx].magic_sight_player_ticks > 0;
+        let has_magic_enc = self.ai[idx].magic_sight_enc_ticks > 0 && self.ai[idx].magic_sight_enc >= 0;
+        let sight_range = actor_sight_range_wu(actor_kind, weapon_kind);
+        let eff_sight = if has_magic_player || has_magic_enc { sight_range.max(60.0) } else { sight_range };
+        let sight_range_sq = eff_sight * eff_sight;
 
+        // OpenCE `actor_perception.c`: run LOS every tick when alerted/magic-sighted or seeking target,
+        // and every 2nd tick otherwise so outdoor valley ambushes engage immediately!
         let do_los_scan = !scheduler_enabled
-            || ((self.tick_count as usize + idx) & 3) == 0
+            || self.ai[idx].alert_ticks > 0
+            || has_magic_player
+            || has_magic_enc
+            || ((self.tick_count as usize + idx) & 1) == 0
             || self.ai[idx].target_idx < 0;
+
+        // AI vision raycasts against BSP terrain/walls + closed doors (`col.without_props()`),
+        // NEVER trees/bushes/scenery foliage props (which blinded Covenant across `a30`!).
+        let los_col = col.without_props();
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         if do_los_scan {
@@ -838,10 +873,26 @@ impl World {
                 if d2 > sight_range_sq || d2 < 1e-6 || d2 >= cands[2].1 {
                     continue;
                 }
-                if d2 > 3.2 * 3.2 && self.ai[idx].alert_ticks == 0 {
+                let is_magic_tgt = (has_magic_player && ti == self.player_index)
+                    || (has_magic_enc && tb.encounter_idx == self.ai[idx].magic_sight_enc);
+                // 1:1 OpenCE `actor_perception.c::actor_get_vision_distances` (`a30.map` actr cones):
+                // - Central ±50° (`dot >= 0.64`): full `sight_range` (40 wu)
+                // - Outer   ±70° (`dot >= 0.34`): 0.75 * `sight_range` (30 wu)
+                // - Periph ±120° (`dot >= -0.50`): 6.5 wu
+                // - Alerted or magic-sighted: full 360° awareness!
+                if !is_magic_tgt && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
                     let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
                     let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
-                    if dot_fwd < 0.25 {
+                    let cone_max = if dot_fwd >= 0.64 {
+                        sight_range
+                    } else if dot_fwd >= 0.34 {
+                        sight_range * 0.75
+                    } else if dot_fwd >= -0.50 {
+                        6.5
+                    } else {
+                        0.0
+                    };
+                    if d2 > cone_max * cone_max {
                         continue;
                     }
                 }
@@ -862,8 +913,8 @@ impl World {
                 }
                 let dist = sqrtf_approx(d2);
                 let dir = [(t_eye[0] - my_eye[0]) / dist, (t_eye[1] - my_eye[1]) / dist, (t_eye[2] - my_eye[2]) / dist];
-                let blocked = if !col.tris.is_empty() {
-                    raycast_blocked_world(my_eye, dir, (dist - 0.25).max(0.1), col)
+                let blocked = if !los_col.tris.is_empty() {
+                    raycast_blocked_world(my_eye, dir, (dist - 0.25).max(0.1), los_col)
                 } else {
                     false
                 };
@@ -876,8 +927,42 @@ impl World {
             let ti = self.ai[idx].target_idx as usize;
             if ti < MAX_BIPEDS && self.bipeds[ti].active && self.bipeds[ti].health > 0.0 {
                 let d = sqrtf_approx(dist_sq_3(my_pos, self.bipeds[ti].pos));
-                if d <= sight_range {
+                if d <= eff_sight {
                     best_seen = Some((ti, d, self.bipeds[ti].pos));
+                }
+            }
+        }
+
+        // OpenCE `ai_magically_see_players` / `ai_magically_see_encounter`: even when terrain momentarily
+        // occludes LOS, actor retains live target position and actively maneuvers into firing position!
+        if best_seen.is_none() {
+            if has_magic_player && self.bipeds[self.player_index].active && self.bipeds[self.player_index].health > 0.0 && self.bipeds[self.player_index].team != my_team {
+                let pp = self.bipeds[self.player_index].pos;
+                if dist_sq_3(my_pos, pp) <= 65.0 * 65.0 {
+                    self.ai[idx].target_idx = self.player_index as i16;
+                    self.ai[idx].last_known_pos = pp;
+                    if self.ai[idx].alert_ticks < 180 {
+                        self.ai[idx].alert_ticks = 180;
+                    }
+                }
+            } else if has_magic_enc {
+                let tenc = self.ai[idx].magic_sight_enc;
+                let mut near_e: Option<(usize, f32, [f32; 3])> = None;
+                for ti in 0..MAX_BIPEDS {
+                    let tb = &self.bipeds[ti];
+                    if tb.active && tb.health > 0.0 && tb.team != my_team && tb.encounter_idx == tenc {
+                        let d2 = dist_sq_3(my_pos, tb.pos);
+                        if d2 <= 65.0 * 65.0 && near_e.map_or(true, |(_, bd, _)| d2 < bd) {
+                            near_e = Some((ti, d2, tb.pos));
+                        }
+                    }
+                }
+                if let Some((ti, _, tpos)) = near_e {
+                    self.ai[idx].target_idx = ti as i16;
+                    self.ai[idx].last_known_pos = tpos;
+                    if self.ai[idx].alert_ticks < 180 {
+                        self.ai[idx].alert_ticks = 180;
+                    }
                 }
             }
         }
@@ -913,7 +998,7 @@ impl World {
             self.ai[idx].last_known_pos = tpos;
             self.ai[idx].alert_ticks = 240;
             // Squad alert (only notify nearby UNENGAGED allies within 8 wu so MP teams don't 5v1 dogpile the player!)
-            let comm_r2 = if is_mp_bot { 7.5 * 7.5 } else { 11.0 * 11.0 };
+            let comm_r2 = if is_mp_bot { 7.5 * 7.5 } else { 18.0 * 18.0 };
             for ai_i in 0..MAX_BIPEDS {
                 if ai_i == idx || ai_i == self.player_index {
                     continue;
@@ -1047,6 +1132,30 @@ impl World {
                         let pp = self.bipeds[self.player_index].pos;
                         if dist_sq_3(my_pos, pp) > 3.5 * 3.5 {
                             Some(pp)
+                        } else {
+                            self.bipeds[idx].vel[0] *= 0.5;
+                            self.bipeds[idx].vel[1] *= 0.5;
+                            return;
+                        }
+                    } else if self.ai[idx].fp_slice_count > 0 && my_team == TEAM_COVENANT {
+                        // Halo CE encounter patrol/search: squads with firing positions (e.g. `lz_search`, `first_wave`)
+                        // advance toward their assigned encounter positions rather than freezing at dropship LZ!
+                        let ref_pt = self.bipeds[self.player_index].pos;
+                        if dist_sq_3(my_pos, ref_pt) <= 45.0 * 45.0 {
+                            if let Some(fp_idx) = self.pick_firing_pos(idx, ref_pt, firing_positions, false) {
+                                let fpos = firing_positions[fp_idx].pos;
+                                if dist_sq_3(my_pos, fpos) > 2.2 * 2.2 {
+                                    Some(fpos)
+                                } else {
+                                    self.bipeds[idx].vel[0] *= 0.5;
+                                    self.bipeds[idx].vel[1] *= 0.5;
+                                    return;
+                                }
+                            } else {
+                                self.bipeds[idx].vel[0] *= 0.5;
+                                self.bipeds[idx].vel[1] *= 0.5;
+                                return;
+                            }
                         } else {
                             self.bipeds[idx].vel[0] *= 0.5;
                             self.bipeds[idx].vel[1] *= 0.5;
@@ -1437,8 +1546,11 @@ impl World {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let life_ticks: u16 = if weapon_kind == 4 { 80 } else if is_mp_bot { 65 } else { 48 };
+                    let life_ticks: u16 = if weapon_kind == 4 { 100 } else { 96 };
                     let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, life_ticks);
+                    if (self.tick_count & 7) == 0 {
+                        self.emit_sound(muzzle, 26.0, my_team);
+                    }
                     if weapon_kind == 4 {
                         // Visible white-cyan sniper vapor trail so players can spot & counter-snipe!
                         for si in 1..=5usize {

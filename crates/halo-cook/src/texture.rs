@@ -60,8 +60,21 @@ pub fn quantize_rgba_to_clut8(rgba: &[u8]) -> ([u32; 256], Vec<u8>, f32) {
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
 
-    // Median-cut boxes: each box is a mutable slice range into `pixels`
-    let mut boxes: Vec<(usize, usize)> = vec![(0, pixels.len())];
+    // Partition alpha-cutout transparent (a < 128) and opaque (a >= 128) pixels into separate
+    // initial median-cut boxes so cutout edges (e.g. a30 pine treelines & foliage) NEVER blend
+    // transparent background pixels into opaque palette entries!
+    let mut split = 0usize;
+    for i in 0..pixels.len() {
+        if pixels[i][3] < 128 {
+            pixels.swap(i, split);
+            split += 1;
+        }
+    }
+    let mut boxes: Vec<(usize, usize)> = if split > 0 && split < pixels.len() {
+        vec![(0, split), (split, pixels.len())]
+    } else {
+        vec![(0, pixels.len())]
+    };
     while boxes.len() < 256 {
         // Pick box with largest channel range (preferring non-trivial boxes)
         let mut best_bi = None;

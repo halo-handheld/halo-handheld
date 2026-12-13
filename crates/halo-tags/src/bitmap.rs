@@ -347,6 +347,27 @@ pub fn decode_xbox_bitmap(
             }
             Some(DecodedBitmap { width, height, rgba })
         }
+        // P8_BUMP (17): 8-bit indexed Xbox vector bump map (OpenCE source/bitmaps/bitmaps.c:320 global_vector_palette[256]).
+        // Palette entries 0..=248 carry alpha = 0xFF; entries 249..=255 carry alpha = 0x00 (255 = 0x008080FF).
+        // Used by Xbox `senv` `_shader_environment_alpha_tested_bit` (`rasterizer_xbox_environment.c:751-765`) for alpha cutouts!
+        17 => {
+            if raw.len() < w * h {
+                return None;
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let si = if swizzled { xbox_swizzle_offset(x as u32, y as u32, width, height) } else { y * w + x };
+                    let idx = *raw.get(si).unwrap_or(&255);
+                    let dst = (y * w + x) * 4;
+                    let a = if idx >= 249 { 0u8 } else { 255u8 };
+                    rgba[dst] = 128;
+                    rgba[dst + 1] = 128;
+                    rgba[dst + 2] = 255;
+                    rgba[dst + 3] = a;
+                }
+            }
+            Some(DecodedBitmap { width, height, rgba })
+        }
         _ => None,
     }
 }
@@ -354,6 +375,18 @@ pub fn decode_xbox_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xbox_p8_bump_decodes_open_ce_alpha_cutout() {
+        let mut raw = [128u8; 16];
+        raw[xbox_swizzle_offset(0, 0, 4, 4)] = 255; // transparent (0x008080FF)
+        raw[xbox_swizzle_offset(1, 0, 4, 4)] = 249; // transparent (0x00000000)
+        raw[xbox_swizzle_offset(2, 0, 4, 4)] = 248; // opaque (0xFF...)
+        let bm = decode_xbox_bitmap(&raw, 4, 4, 17, true).expect("P8_BUMP decode");
+        assert_eq!(bm.rgba[0 * 4 + 3], 0);
+        assert_eq!(bm.rgba[1 * 4 + 3], 0);
+        assert_eq!(bm.rgba[2 * 4 + 3], 255);
+    }
 
     #[test]
     fn xbox_r5g6b5_unswizzle_and_pixel_center_sample() {

@@ -53,7 +53,7 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
 const MAX_SKEL_NODES: usize = 34;
 
 #[derive(Clone, Copy)]
-struct RigidPose {
+pub(crate) struct RigidPose {
     rot: [f32; 4],
     pos: [f32; 3],
 }
@@ -63,6 +63,64 @@ impl RigidPose {
         rot: [0.0, 0.0, 0.0, 1.0],
         pos: [0.0, 0.0, 0.0],
     };
+}
+
+/// World-space 3P weapon attachment emitted for each drawn armed NPC / MP bot during `draw_world_objects`
+/// and rendered immediately afterward from `props.hpak` (`pickup_model_idx[0..4]` + Sniper) at zero extra RAM!
+#[derive(Clone, Copy)]
+pub struct HeldWeaponDraw {
+    pub weapon_kind: u8,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: f32,
+}
+
+impl HeldWeaponDraw {
+    const EMPTY: Self = Self {
+        weapon_kind: 0,
+        pos: [0.0; 3],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+    };
+}
+
+static mut HELD_WEAPONS: [HeldWeaponDraw; 64] = [HeldWeaponDraw::EMPTY; 64];
+static mut HELD_WEAPON_COUNT: usize = 0;
+
+pub unsafe fn held_weapons() -> &'static [HeldWeaponDraw] {
+    let n = HELD_WEAPON_COUNT.min(64);
+    &(&*(&raw const HELD_WEAPONS))[..n]
+}
+
+#[inline]
+fn q_from_axis_z(angle: f32) -> [f32; 4] {
+    let (s, c) = halo_sim::sim_sin_cos(angle * 0.5);
+    [0.0, 0.0, s, c]
+}
+
+#[inline]
+fn q_from_axis_y(angle: f32) -> [f32; 4] {
+    let (s, c) = halo_sim::sim_sin_cos(angle * 0.5);
+    [0.0, s, 0.0, c]
+}
+
+/// Retail Halo CE `mode` weapon hand node index + local marker pose (`pos`, `q_conj(rot)`),
+/// extracted directly from `a30.map` (`marine`, `crewman`, `cyborg`, `grunt`, `elite`, `jackal`).
+#[inline]
+fn biped_hand_marker(ncnt: usize) -> Option<(usize, RigidPose)> {
+    match ncnt {
+        // Marine / Marine Armored / Crewman / Captain (20 nodes): node 19 = `bip01 r hand`
+        20 => Some((19, RigidPose { pos: [0.030, 0.006, -0.003], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
+        // Cyborg / Master Chief / MP Spartans (19 nodes): node 18 = `bip01 r hand`
+        19 => Some((18, RigidPose { pos: [0.045, 0.009, -0.001], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
+        // Grunt (17 nodes): node 16 = `bip01 r forearm`
+        17 => Some((16, RigidPose { pos: [0.177, -0.023, 0.020], rot: q_conj([-0.88, -0.07, -0.07, 0.47]) })),
+        // Elite (26 nodes): node 21 = `bip01 r hand`
+        26 => Some((21, RigidPose { pos: [0.054, 0.012, -0.005], rot: [0.0, 0.0, 0.0, 1.0] })),
+        // Jackal (27 nodes): shield is on node 26 (`r forearm`), Plasma Pistol in node 24 (`bip01 l hand`)
+        27 => Some((24, RigidPose { pos: [0.045, 0.009, 0.001], rot: q_conj([-0.99, 0.09, -0.07, 0.02]) })),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -414,12 +472,23 @@ impl SharedAssets {
         sys::sceGumScale(&scl);
 
         let mut tris = 0u32;
+        let mut depth_masked = false;
+        let mut cull_disabled = false;
         for part in parts {
-            if part.preset >= SurfacePreset::Additive as u8 {
+            if part.preset == SurfacePreset::Additive as u8 {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                if !depth_masked { sys::sceGuDepthMask(1); depth_masked = true; }
+                if !cull_disabled { sys::sceGuDisable(GuState::CullFace); cull_disabled = true; }
+            } else if part.preset == SurfacePreset::AlphaBlend as u8 {
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                if depth_masked { sys::sceGuDepthMask(0); depth_masked = false; }
+                if cull_disabled { sys::sceGuEnable(GuState::CullFace); cull_disabled = false; }
             } else {
                 sys::sceGuDisable(GuState::Blend);
+                if depth_masked { sys::sceGuDepthMask(0); depth_masked = false; }
+                if cull_disabled { sys::sceGuEnable(GuState::CullFace); cull_disabled = false; }
             }
             self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
             if let Some(verts) = model_part_vertices(bytes, part) {
@@ -436,6 +505,9 @@ impl SharedAssets {
                 tris += (verts.len() / 3) as u32;
             }
         }
+        if depth_masked { sys::sceGuDepthMask(0); }
+        if cull_disabled { sys::sceGuEnable(GuState::CullFace); }
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
         sys::sceGuDisable(GuState::Blend);
         tris
     }
@@ -535,6 +607,7 @@ impl SharedAssets {
         team_clut: u8,
         dyn_tint: u32,
         allow_extra_pass: bool,
+        hand_out: Option<&mut RigidPose>,
         bound_tex: &mut u16,
         tex_changes: &mut u32,
     ) -> u32 {
@@ -632,6 +705,13 @@ impl SharedAssets {
                     let delta = pose_mul(anim_g[n], pose_inv(bind_g[n]));
                     ge_bones[n] = delta_to_ge_bone_matrix(delta, model.center, model.scale);
                 }
+                if let Some(hout) = hand_out {
+                    if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
+                        if hn < ncnt {
+                            *hout = pose_mul(anim_g[hn], m_pose);
+                        }
+                    }
+                }
             }
         }
 
@@ -728,6 +808,7 @@ impl SharedAssets {
         dyn_lights: &[DynLight],
         tex_changes: &mut u32,
     ) -> (u32, u32, u32) {
+        HELD_WEAPON_COUNT = 0;
         let mut tris = 0u32;
         let mut drawn_enemies = 0u32;
         let mut unmodeled_projectiles = 0u32;
@@ -871,6 +952,7 @@ impl SharedAssets {
                     if is_mp { 1 } else { 0 },
                     0,
                     false,
+                    None,
                     &mut bound_tex,
                     tex_changes,
                 );
@@ -1031,12 +1113,14 @@ impl SharedAssets {
             let mut force_shield_pass = false;
             if b.max_shield > 0.0 && b.health > 0.0 {
                 if b.is_shield_recharging() {
-                    // Pulsing golden-yellow Halo CE shield recharge glow (~7 Hz wave, ABGR: B low, G high, R maxed)
+                    // Halo CE shield recharge shimmer: bright electric cyan-white on Elites, golden-yellow on Spartans!
                     let (sw, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
                     let p01 = 0.5 + 0.5 * sw;
-                    let r = (195.0 + 60.0 * p01) as u32;
-                    let g = (145.0 + 85.0 * p01) as u32;
-                    let bl = (18.0 + 38.0 * p01) as u32;
+                    let (r, g, bl) = if b.model_id == 3 {
+                        ((110.0 + 85.0 * p01) as u32, (205.0 + 50.0 * p01) as u32, (225.0 + 30.0 * p01) as u32)
+                    } else {
+                        ((195.0 + 60.0 * p01) as u32, (145.0 + 85.0 * p01) as u32, (18.0 + 38.0 * p01) as u32)
+                    };
                     btint = (bl << 16) | (g << 8) | r;
                     force_shield_pass = true;
                 } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
@@ -1055,9 +1139,18 @@ impl SharedAssets {
                 (b.anim_clip, b.anim_phase)
             };
             let use_lod1 = lod > 0 && m.lod1_part_count > 0 && !force_shield_pass && i != world.player_index;
+            let mut hand_local = RigidPose::IDENTITY;
+            let mut has_hand = false;
+            let wants_weapon = b.health > 0.0
+                && seated_info.is_none()
+                && d2 <= 58.0 * 58.0
+                && i != world.player_index
+                && eff_mid != 12 // Captain Keyes unarmed
+                && (is_mp || world.ai[i].enabled || eff_mid == 5 || eff_mid == 13 || eff_mid == 3 || eff_mid == 4 || eff_mid == 11);
             if use_lod1 && m.anim_count == 0 {
                 tris += self.draw_model_lod1(m, team_clut, &mut bound_tex, tex_changes);
             } else {
+                let want_h = wants_weapon && m.anim_count > 0;
                 tris += self.draw_skinned_model(
                     m,
                     use_lod1,
@@ -1066,9 +1159,40 @@ impl SharedAssets {
                     team_clut,
                     btint,
                     force_shield_pass || (!use_lod1 && tris < 2_200),
+                    if want_h { Some(&mut hand_local) } else { None },
                     &mut bound_tex,
                     tex_changes,
                 );
+                has_hand = want_h && (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
+            }
+            if wants_weapon && HELD_WEAPON_COUNT < 64 {
+                let wkind = if is_mp {
+                    b.weapons[(b.active_weapon as usize).min(1)].kind as u8
+                } else {
+                    world.ai[i].weapon_kind
+                };
+                let bip_rot = if flinch != 0.0 {
+                    q_mul(q_from_axis_z(draw_yaw), q_from_axis_y(flinch))
+                } else {
+                    q_from_axis_z(draw_yaw)
+                };
+                let (w_pos, w_rot) = if has_hand {
+                    let rp = q_rot(bip_rot, hand_local.pos);
+                    ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
+                } else {
+                    // Fallback right-hand grip pose if clip lacked bone poses
+                    let foff = if eff_mid == 4 { [0.16, -0.14, 0.28] } else { [0.22, -0.14, 0.44] };
+                    let rp = q_rot(bip_rot, foff);
+                    ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], bip_rot)
+                };
+                let w_scale = if eff_mid == 3 { 1.25 } else if eff_mid == 14 { 1.18 } else { 1.12 };
+                HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
+                    weapon_kind: wkind,
+                    pos: w_pos,
+                    rot: w_rot,
+                    scale: w_scale,
+                };
+                HELD_WEAPON_COUNT += 1;
             }
 
             if d2 <= 22.0 * 22.0 {

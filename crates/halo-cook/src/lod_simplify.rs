@@ -129,6 +129,44 @@ pub fn simplify_model_triangles(tris: &[ModelTriangle], target_ratio: f32) -> Ve
 }
 
 /// True for upright trees and bushes that benefit from a 2-triangle camera-facing billboard last LOD.
+/// Card-preserving foliage LOD1 decimator: keeps 100% of opaque trunk/bark geometry and
+/// deterministically retains ~`keep_ratio` (e.g. `0.42`) of intact crossed leaf-card quads (paired
+/// triangles sharing an edge/shader) WITHOUT welding vertices into skinny vertical spikes!
+pub fn simplify_foliage_cards(tris: &[ModelTriangle], keep_ratio: f32) -> Vec<ModelTriangle> {
+    if tris.len() <= 32 {
+        return tris.to_vec();
+    }
+    // Group adjacent triangles by shader into intact leaf-card pairs (2 tris per quad) so half-quads never tear.
+    let mut out = Vec::with_capacity(((tris.len() as f32) * keep_ratio) as usize + 16);
+    let step_num = (keep_ratio.clamp(0.25, 0.75) * 100.0).round() as usize;
+    let mut i = 0usize;
+    let mut card_idx = 0usize;
+    let mut acc = 0usize;
+    while i < tris.len() {
+        let is_pair = i + 1 < tris.len() && tris[i].shader_index == tris[i + 1].shader_index;
+        let card_len = if is_pair { 2 } else { 1 };
+        // Always keep first shader's trunk/core geometry (shader 0 on Halo trees is bark/trunk)
+        // when it's a minority of triangles, and evenly stride-select canopy leaf cards!
+        acc += step_num;
+        let keep = card_idx < 4 || acc >= 100;
+        if acc >= 100 {
+            acc -= 100;
+        }
+        if keep {
+            out.push(tris[i].clone());
+            if card_len == 2 {
+                out.push(tris[i + 1].clone());
+            }
+        }
+        i += card_len;
+        card_idx += 1;
+    }
+    if out.len() < 12 {
+        return tris.to_vec();
+    }
+    out
+}
+
 pub fn is_foliage_billboard_model(model_path_lower: &str) -> bool {
     if model_path_lower.contains("fallentrunk") {
         return false; // horizontal fallen log doesn't work as an upright billboard

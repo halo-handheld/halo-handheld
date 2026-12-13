@@ -2597,10 +2597,13 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let force_far = near_tile_tris > if hs_cam_active { 4_200 } else { 7_200 }
-                                || (over_map_cap && depth >= 28.0);
-                            let flat_enough_for_far = (tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0
-                                || (over_map_cap && depth >= 52.0);
+                            let min_far_depth = if hs_cam_active { 92.0 } else { 58.0 };
+                            let force_far = depth >= min_far_depth
+                                && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_600 }
+                                    || over_map_cap);
+                            let flat_enough_for_far = depth >= min_far_depth
+                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0
+                                    || (over_map_cap && depth >= 56.0));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -2783,6 +2786,13 @@ unsafe fn psp_main_inner() {
                 );
                 triangles_drawn += obj_tris;
                 drawn_enemies_frame = drawn_enemies;
+                triangles_drawn += prop_renderer::draw_held_weapons(
+                    models::held_weapons(),
+                    cam_pos,
+                    fog_end,
+                    sky_abgr,
+                    &mut texture_changes,
+                );
             }
 
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Cutscene Characters, Doors, Cryo Tubes, Trees, Pickups) ---

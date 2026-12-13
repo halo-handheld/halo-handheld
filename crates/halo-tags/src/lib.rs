@@ -419,6 +419,41 @@ impl HaloMap {
         self.decode_bitmap_sub(tag.id, sub_index)
     }
 
+    /// 1:1 OpenCE `rasterizer_xbox_environment.c:751-765`: on Xbox Halo CE, `senv` shaders with
+    /// `_shader_environment_alpha_tested_bit` (flags & 1) store their alpha cutout mask in `bump_map` (+0x128,
+    /// often `fmt=17` `P8_BUMP` where palette entries 249..=255 have alpha=0, e.g. `a30` `trees_filler` / `treesclump_filler`)
+    /// while `base_map` (+0x088) is opaque DXT1. Composite `bump_map` alpha onto `base_map` whenever `base_map` has no cutout!
+    pub fn apply_senv_bump_alpha(&self, shader_tag_id: u32, base: &mut DecodedBitmap) {
+        if base.rgba.chunks_exact(4).any(|px| px[3] < 128) {
+            return;
+        }
+        let Some(sh_tag) = self.tags.iter().find(|t| t.id == shader_tag_id) else { return };
+        let sh_off = sh_tag.data_va.wrapping_sub(self.magic_delta) as usize;
+        let bump_ref_off = sh_off + 0x128;
+        if self.data.get(bump_ref_off..bump_ref_off + 4) != Some(b"mtib") {
+            return;
+        }
+        let Ok(btid) = read_u32(&self.data, bump_ref_off + 12) else { return };
+        if btid == 0 || btid == u32::MAX {
+            return;
+        }
+        let Some(bump) = self.decode_first_bitmap(btid) else { return };
+        if bump.width == 0 || bump.height == 0 || !bump.rgba.chunks_exact(4).any(|px| px[3] < 128) {
+            return;
+        }
+        let bw = base.width as usize;
+        let bh = base.height as usize;
+        let mw = bump.width as usize;
+        let mh = bump.height as usize;
+        for y in 0..bh {
+            let my = (y * mh) / bh.max(1);
+            for x in 0..bw {
+                let mx = (x * mw) / bw.max(1);
+                base.rgba[(y * bw + x) * 4 + 3] = bump.rgba[(my * mw + mx) * 4 + 3];
+            }
+        }
+    }
+
     /// Extract placed scenery entries `(palette_tag_path, pos, ypr)` from `scnr`.
     pub fn extract_scenery_placements(&self) -> Vec<(String, [f32; 3], [f32; 3])> {
         let Some(scnr) = self.tags.iter().find(|t| t.id == self.scenario_tag_id) else {
@@ -656,6 +691,11 @@ impl HaloMap {
                     } else {
                         let (kind, bitm_tid) = self.classify_shader(&shader_class, sh_tid);
                         let mut bitmap = bitm_tid.and_then(|id| self.decode_first_bitmap(id));
+                        if shader_class == "senv" && kind == ShaderSurfaceKind::AlphaTest {
+                            if let Some(ref mut bm) = bitmap {
+                                self.apply_senv_bump_alpha(sh_tid, bm);
+                            }
+                        }
                         // Bake Halo CE `senv` primary_detail_map (+0x0B8, e.g. `detail sand`) into beach terrain at cook time!
                         if shader_class == "senv" && shader_path.to_ascii_lowercase().contains("beach") {
                             if let (Some(ref mut bm), Some(sh_tag)) =

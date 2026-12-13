@@ -1113,7 +1113,25 @@ impl World {
                     hs_vm::HsAiCmdKind::Retreat(v) => { self.bipeds[bi].retreating = v; }
                     hs_vm::HsAiCmdKind::Playfight(v) => { self.bipeds[bi].playfight = v; }
                     hs_vm::HsAiCmdKind::FollowPlayer(v) => { self.bipeds[bi].follow_player = v; }
-                    hs_vm::HsAiCmdKind::Alert => { self.ai[bi].alert_ticks = 180; }
+                    hs_vm::HsAiCmdKind::Alert => {
+                        self.ai[bi].alert_ticks = self.ai[bi].alert_ticks.max(360);
+                        if self.ai[bi].target_idx < 0 {
+                            self.ai[bi].last_known_pos = self.bipeds[self.player_index].pos;
+                        }
+                    }
+                    hs_vm::HsAiCmdKind::MagicSeePlayers => {
+                        self.ai[bi].magic_sight_player_ticks = 1800;
+                        self.ai[bi].alert_ticks = self.ai[bi].alert_ticks.max(600);
+                        if self.bipeds[self.player_index].team != self.bipeds[bi].team {
+                            self.ai[bi].target_idx = self.player_index as i16;
+                            self.ai[bi].last_known_pos = self.bipeds[self.player_index].pos;
+                        }
+                    }
+                    hs_vm::HsAiCmdKind::MagicSeeEncounter { target_enc } => {
+                        self.ai[bi].magic_sight_enc = target_enc;
+                        self.ai[bi].magic_sight_enc_ticks = 1800;
+                        self.ai[bi].alert_ticks = self.ai[bi].alert_ticks.max(600);
+                    }
                     hs_vm::HsAiCmdKind::SetInvulnerable(v) => { self.bipeds[bi].invulnerable = v; }
                     hs_vm::HsAiCmdKind::SetVitality { hp_frac, sh_frac } => {
                         let b = &mut self.bipeds[bi];
@@ -1167,8 +1185,14 @@ impl World {
                         let fwd = ((bi % 4) as f32 - 1.5) * 0.7;
                         b.pos = [pos[0] + fwd, pos[1] + side, pos[2] - 0.6];
                         b.vel = [0.0, 0.0, -0.05];
+                        let drop_pos = b.pos;
                         self.ai[bi].enabled = true;
-                        self.ai[bi].alert_ticks = 300;
+                        self.ai[bi].alert_ticks = 450;
+                        self.ai[bi].home_pos = drop_pos;
+                        let pp = self.bipeds[self.player_index].pos;
+                        let pd2 = (pp[0] - drop_pos[0]) * (pp[0] - drop_pos[0])
+                            + (pp[1] - drop_pos[1]) * (pp[1] - drop_pos[1]);
+                        self.ai[bi].last_known_pos = if pd2 <= 45.0 * 45.0 { pp } else { drop_pos };
                         break;
                     }
                 }
@@ -1753,7 +1777,7 @@ impl World {
                 self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
 
                 let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
-                self.emit_sound(eye, 10.0, TEAM_HUMAN);
+                self.emit_sound(eye, 32.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
                 // Check intersection against non-player bipeds (sphere approx radius 0.35 wu + head sphere)
@@ -2486,7 +2510,7 @@ impl World {
                         }
                     }
                     self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
-                    self.emit_sound(p.pos, 16.0, owner_team);
+                    self.emit_sound(p.pos, 42.0, owner_team);
                     self.audio_queue.push_3d(pack_format::SoundId::FragExplode, p.pos, 1.0);
                     let exp_col = if is_plasma { 0xFFFF_D840 } else { 0xFF30_90FF };
                     for k in 0..10 {
@@ -3357,6 +3381,28 @@ mod phase4_ai_tests {
         w.bipeds[grunt].health = 10.0;
         w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
         assert_eq!(w.ai[grunt].behavior, AiBehavior::Flee);
+    }
+
+    #[test]
+    fn a30_long_range_vision_non_foliage_los_and_magic_sight() {
+        // Enemy Grunt 28 wu away (previously blind beyond 15 wu!) behind a foliage prop must spot & engage!
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_ai_actor(3, TEAM_COVENANT, 3, [28.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let col = CollisionWorld::EMPTY;
+        let view = AiViewParams::from_player(&w);
+        w.step_ai(col, &[], &[], view, false);
+        assert!(w.ai[ei].seen_target, "a30 Grunt at 28 wu must see player past foliage props");
+        assert_eq!(w.ai[ei].behavior, AiBehavior::Attack);
+
+        // MagicSeePlayers: actor 52 wu away facing away immediately acquires & tracks player!
+        let e2 = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [52.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w.bipeds[e2].encounter_idx = 1;
+        let cmd = hs_vm::HsAiCmd { enc_idx: 1, squad_idx: -1, biped_idx: -1, kind: hs_vm::HsAiCmdKind::MagicSeePlayers };
+        w.apply_ai_commands(&[cmd], groups::AiGroups::default(), &[], &[]);
+        w.step_ai(col, &[], &[], view, false);
+        assert!(w.ai[e2].magic_sight_player_ticks > 1700);
+        assert_eq!(w.ai[e2].target_idx, w.player_index as i16);
+        assert!(w.ai[e2].seen_target, "MagicSeePlayers actor at 52 wu must see player in 360 deg");
     }
 
     #[test]

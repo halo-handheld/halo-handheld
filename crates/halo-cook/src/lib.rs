@@ -277,7 +277,7 @@ pub fn cook_bsp_with_pathfinding(
             if let Some(bm) = &st.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(st.surface_kind) as u8;
-                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 || is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
+                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 || preset == SurfacePreset::AlphaTest as u8 || is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
                     // NZ:P optimization: encode opaque 128x128 textures as PSP hardware PsmDxt1 (4 bpp, zero CLUT loads!)
                     if preset == SurfacePreset::Opaque as u8 && dim >= 128 {
                         let (dxt, mean_err) = cook_texture_psp_dxt1(&bm.rgba, bm.width, bm.height, dim, dim);

@@ -196,6 +196,7 @@ pub mod hs_op {
     pub const CINEMATIC_STOP: u16 = 138;
     pub const CINEMATIC_SKIP_START_INTERNAL: u16 = 139;
     pub const CINEMATIC_SKIP_STOP_INTERNAL: u16 = 140;
+    pub const GAME_SKIP_TICKS: u16 = 141;
     pub const CINEMATIC_SHOW_LETTERBOX: u16 = 141;
     pub const CINEMATIC_SET_TITLE: u16 = 142;
     pub const RECORDING_PLAY: u16 = 143;
@@ -421,6 +422,7 @@ pub mod hs_op {
             "cinematic_stop" => CINEMATIC_STOP,
             "cinematic_skip_start_internal" => CINEMATIC_SKIP_START_INTERNAL,
             "cinematic_skip_stop_internal" => CINEMATIC_SKIP_STOP_INTERNAL,
+            "game_skip_ticks" => GAME_SKIP_TICKS,
             "cinematic_show_letterbox" => CINEMATIC_SHOW_LETTERBOX,
             "cinematic_set_title" => CINEMATIC_SET_TITLE,
             "recording_play" => RECORDING_PLAY,

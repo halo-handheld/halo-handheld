@@ -50,6 +50,8 @@ static mut OBJ_LOD: [u8; MAX_TRACKED_OBJS] = [0xFF; MAX_TRACKED_OBJS];
 static mut LOD_HOLD: [u8; MAX_TRACKED_OBJS] = [0; MAX_TRACKED_OBJS];
 /// Frame number of the previous LOD transition (for 90-frame oscillation detection).
 static mut LAST_LOD_CHANGE_FRAME: [u32; MAX_TRACKED_OBJS] = [0; MAX_TRACKED_OBJS];
+/// Previous LOD transition direction (+1 = coarser, -1 = finer, 0 = none) so unidirectional L2->L1->L0 approach is not miscounted as oscillation.
+static mut LAST_LOD_DIR: [i8; MAX_TRACKED_OBJS] = [0; MAX_TRACKED_OBJS];
 /// 30-frame sliding window bitmask of LOD level changes (bit 0 = changed this frame).
 static mut LOD_CHANGE_BITS: [u32; MAX_TRACKED_OBJS] = [0; MAX_TRACKED_OBJS];
 static mut PREV_CAM: [f32; 3] = [0.0; 3];
@@ -74,6 +76,7 @@ pub unsafe fn reset() {
         OBJ_LOD[i] = 0xFF;
         LOD_HOLD[i] = 0;
         LAST_LOD_CHANGE_FRAME[i] = 0;
+        LAST_LOD_DIR[i] = 0;
         LOD_CHANGE_BITS[i] = 0;
     }
     PREV_BSP = 0xFF;
@@ -107,6 +110,7 @@ pub unsafe fn begin_frame(cam_pos: [f32; 3], active_bsp: u8) {
             LOD_CHANGE_BITS[i] = 0;
             LOD_HOLD[i] = 0;
             LAST_LOD_CHANGE_FRAME[i] = 0;
+        LAST_LOD_DIR[i] = 0;
         }
     }
     for w in 0..WORDS {
@@ -236,11 +240,14 @@ pub unsafe fn mark_drawn(obj_id: usize, lod: u8) {
             if bits.count_ones() > 2 {
                 FRAME_LOD_FLICKERS += 1;
             }
+            let dir: i8 = if lod > prev { 1 } else { -1 };
             let last_f = LAST_LOD_CHANGE_FRAME[obj_id];
-            if last_f != 0 && FRAME_COUNTER.saturating_sub(last_f) < 90 {
+            let last_d = LAST_LOD_DIR[obj_id];
+            if last_f != 0 && last_d != 0 && dir != last_d && FRAME_COUNTER.saturating_sub(last_f) < 90 {
                 FRAME_LOD_OSCILLATIONS = FRAME_LOD_OSCILLATIONS.saturating_add(1);
             }
             LAST_LOD_CHANGE_FRAME[obj_id] = FRAME_COUNTER;
+            LAST_LOD_DIR[obj_id] = dir;
             LOD_HOLD[obj_id] = LOD_DWELL_TICKS;
         }
         OBJ_LOD[obj_id] = lod;
