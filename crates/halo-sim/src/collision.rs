@@ -1041,6 +1041,60 @@ fn classify_prop_model(
 }
 
 /// Exact zero-alloc capsule collision against all solid static props in `props.hpak`.
+/// Fast broad-phase cylinder/AABB prop collision for AI bipeds (avoids 1000-tri Pelican/rock
+/// scans x 25 AI per tick on PSP-3000 while keeping AI solidly blocked by trunks, rocks & cover!).
+pub fn resolve_prop_collisions_fast(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    radius: f32,
+    height: f32,
+    prop_bytes: &[u8],
+    bsp_mask: u16,
+) {
+    use pack_format::prop_pack::{parse_prop_header, prop_models, prop_placements};
+    let Some(hdr) = parse_prop_header(prop_bytes) else {
+        return;
+    };
+    let models = prop_models(prop_bytes, hdr);
+    let placements = prop_placements(prop_bytes, hdr);
+    let r = radius.clamp(0.14, 0.22);
+    for pl in placements {
+        if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let quick_r = pl.radius + r + 0.5;
+        let dx = pos[0] - pl.pos[0];
+        if dx.abs() > quick_r { continue; }
+        let dy = pos[1] - pl.pos[1];
+        if dy.abs() > quick_r { continue; }
+        let Some(m) = models.get(pl.model_index as usize) else { continue };
+        if !is_static_solid_prop(pl, m) { continue; }
+        let z_lo = pl.pos[2] + m.center[2] - m.scale[2] - 0.25;
+        let z_hi = pl.pos[2] + m.center[2] + m.scale[2];
+        if pos[2] + height < z_lo || pos[2] > z_hi { continue; }
+        // Keep cylinder slim so AI still weave around boulders/trees cleanly
+        let cyl_r = (m.scale[0].min(m.scale[1]) * 0.42).clamp(0.18, 1.35);
+        let cx = pl.pos[0] + m.center[0];
+        let cy = pl.pos[1] + m.center[1];
+        let rx = pos[0] - cx;
+        let ry = pos[1] - cy;
+        let min_d = cyl_r + r;
+        let d2 = rx * rx + ry * ry;
+        if d2 < min_d * min_d {
+            let d = sqrtf_approx(d2);
+            let (nx, ny) = if d > 1e-4 { (rx / d, ry / d) } else { (1.0, 0.0) };
+            let push = min_d - d;
+            pos[0] += nx * push;
+            pos[1] += ny * push;
+            let vn = vel[0] * nx + vel[1] * ny;
+            if vn < 0.0 {
+                vel[0] -= nx * vn;
+                vel[1] -= ny * vn;
+            }
+        }
+    }
+}
+
 pub fn resolve_prop_collisions(
     pos: &mut [f32; 3],
     vel: &mut [f32; 3],

@@ -20,7 +20,7 @@ use pack_format::{
     SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION, TEX_FMT_DXT1,
 };
 use std::collections::BTreeMap;
-use texture::{cook_texture_clut8, cook_texture_psp_dxt1};
+use texture::cook_texture_clut8_mipmapped;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Triangle {
@@ -292,15 +292,53 @@ pub fn cook_bsp_with_pathfinding(
                     } else {
                         64
                     };
-                    // NZ:P optimization: encode opaque 128x128 textures as PSP hardware PsmDxt1 (4 bpp, zero CLUT loads!)
+                    // Hardware PSP-3008 rule (`psp-developer` / GEBENCH): DXT1 runs at 43 Mpix/s (slowest format,
+                    // unswizzled, 8x cache bloat) while swizzled mipmapped PsmT8 runs at 349-510 Mpix/s!
+                    // For 256x256 outdoor macro terrain, bake Halo's senv `detail_bitmap` offline into the base RGBA
+                    // so we get sharp grass/sand/rock grain in ONE single hardware-mipmapped GE pass!
                     if preset == SurfacePreset::Opaque as u8 && dim >= 128 {
-                        let (dxt, mean_err) = cook_texture_psp_dxt1(&bm.rgba, bm.width, bm.height, dim, dim);
+                        let mut base_rgba = texture::resize_rgba(&bm.rgba, bm.width, bm.height, dim as u32, dim as u32);
+                        if dim >= 256 && st.detail_scale > 0.5 {
+                            if let Some(ref dbm) = st.detail_bitmap {
+                                if dbm.width > 0 && dbm.height > 0 && !dbm.rgba.is_empty() {
+                                    let tile_dim = 64u32;
+                                    let det = texture::resize_rgba(&dbm.rgba, dbm.width, dbm.height, tile_dim, tile_dim);
+                                    let mut sum = [0u64; 3];
+                                    let n = (tile_dim * tile_dim) as u64;
+                                    for px in det.chunks_exact(4) {
+                                        sum[0] += px[0] as u64;
+                                        sum[1] += px[1] as u64;
+                                        sum[2] += px[2] as u64;
+                                    }
+                                    let mean = [
+                                        (sum[0] / n).max(16) as f32,
+                                        (sum[1] / n).max(16) as f32,
+                                        (sum[2] / n).max(16) as f32,
+                                    ];
+                                    let d = dim as usize;
+                                    let td = tile_dim as usize;
+                                    for y in 0..d {
+                                        for x in 0..d {
+                                            let bo = (y * d + x) * 4;
+                                            let doff = ((y % td) * td + (x % td)) * 4;
+                                            for c in 0..3 {
+                                                // Subtle balanced micro-detail modulation (preserves exact beach/grass tone!)
+                                                let delta = (det[doff + c] as f32 - mean[c]) / 128.0;
+                                                let factor = (1.0 + delta * 0.42).clamp(0.70, 1.32);
+                                                base_rgba[bo + c] = (base_rgba[bo + c] as f32 * factor).clamp(0.0, 255.0) as u8;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (ct, mean_err) = cook_texture_clut8_mipmapped(&base_rgba, dim as u32, dim as u32, dim, dim, false);
                         err_sum += mean_err;
                         err_cnt += 1;
                         let pack_idx = cooked_textures.len() as u16;
-                        cooked_textures.push((texture::CookedTexture { width: dim, height: dim, palette_abgr: [0; 256], swizzled_pixels: Vec::new() }, preset));
-                        tex_is_dxt1.push(true);
-                        tex_dxt1_bytes.push(dxt);
+                        cooked_textures.push((ct, preset));
+                        tex_is_dxt1.push(false);
+                        tex_dxt1_bytes.push(Vec::new());
                         tex_detail_link.push((u16::MAX, 0));
                         shader_to_pack_tex[si] = pack_idx;
                     } else {
@@ -387,7 +425,7 @@ pub fn cook_bsp_with_pathfinding(
                         } else {
                             &bm.rgba
                         };
-                        let (ct, mean_err) = cook_texture_clut8(rgba_src, bm.width, bm.height, dim, dim);
+                        let (ct, mean_err) = cook_texture_clut8_mipmapped(rgba_src, bm.width, bm.height, dim, dim, preset == SurfacePreset::AlphaTest as u8);
                         err_sum += mean_err;
                         err_cnt += 1;
                         let pack_idx = cooked_textures.len() as u16;
@@ -402,7 +440,7 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
-    if opts.cook_textures {
+    if false && opts.cook_textures {
         for (si, st) in bsp.shader_textures.iter().enumerate() {
             let base_ti = shader_to_pack_tex[si];
             if base_ti == u16::MAX || st.detail_scale <= 0.5 {
@@ -443,10 +481,10 @@ pub fn cook_bsp_with_pathfinding(
                     }
                     px[3] = 255;
                 }
-                let (dxt, _) = cook_texture_psp_dxt1(&norm_rgba, dbm.width, dbm.height, 128, 128);
+                let (dxt, _) = texture::cook_texture_psp_dxt1(&norm_rgba, dbm.width, dbm.height, 128, 128);
                 let idx = cooked_textures.len() as u16;
                 cooked_textures.push((
-                    texture::CookedTexture { width: 128, height: 128, palette_abgr: [0; 256], swizzled_pixels: Vec::new() },
+                    texture::CookedTexture { width: 128, height: 128, mip_count: 1, palette_abgr: [0; 256], swizzled_pixels: Vec::new() },
                     SurfacePreset::Opaque as u8,
                 ));
                 tex_is_dxt1.push(true);
@@ -869,7 +907,7 @@ pub fn cook_bsp_with_pathfinding(
                 pixels_offset,
                 pixel_bytes: ct.swizzled_pixels.len() as u32,
                 preset: *preset,
-                mip_count: 1,
+                mip_count: ct.mip_count.max(1),
                 detail_tex_index: tex_detail_link.get(ti).map(|d| d.0).unwrap_or(u16::MAX),
                 detail_scale: tex_detail_link.get(ti).map(|d| d.1).unwrap_or(0),
                 _pad: [0; 10],

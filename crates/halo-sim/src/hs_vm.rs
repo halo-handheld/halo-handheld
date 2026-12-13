@@ -1033,6 +1033,7 @@ impl HsVm {
         self.camera_control = false;
         self.cam_fp_obj = -1;
         self.cam_rel_obj = -1;
+        let was_riding_cutscene = self.player_in_cryotube;
         self.near_clip_override = 0.0;
         self.player_in_cryotube = false;
         self.cryotube_name_idx = -1;
@@ -1051,7 +1052,7 @@ impl HsVm {
         self.active_sound_ticks = 0;
         self.last_sound_hash = 0;
         self.playing_sounds = [(0, 0); 8];
-        if self.player_suspended {
+        if self.player_suspended || was_riding_cutscene {
             self.player_suspended = false;
             restore_pos = Some(spawn_pos);
             restore_yaw = Some(spawn_facing);

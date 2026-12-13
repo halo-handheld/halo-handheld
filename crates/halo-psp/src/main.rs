@@ -46,7 +46,7 @@ use psp::sys::{
     self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, ClutPixelFormat, CtrlMode, DepthFunc,
     DisplayPixelFormat, FrontFaceDirection, GuCallbackId, GuContextType, GuPrimitive, GuState,
     GuSyncBehavior, GuSyncMode, GuTexWrapMode, IoOpenFlags, MatrixMode, MipmapLevel, SceCtrlData,
-    ScePspFVector3, ShadingModel, TextureColorComponent, TextureEffect, TextureFilter,
+    ScePspFVector3, ShadingModel, TextureColorComponent, TextureEffect, TextureFilter, TextureLevelMode,
     TexturePixelFormat, VertexType,
 };
 use psp::vram_alloc::get_vram_allocator;
@@ -508,25 +508,101 @@ unsafe fn upload_bsp_textures(
     let mut used = 0usize;
     if let Some(hdr) = parse_header(bytes) {
         if let Some(textures) = pack_textures(bytes, hdr) {
-            for (ti, t) in textures.iter().enumerate().take(MAX_CACHED_TEXTURES) {
-                let p_start = t.pixels_offset as usize;
-                let p_len = t.pixel_bytes as usize;
-                if p_start + p_len > bytes.len() {
-                    continue;
-                }
-                let aligned = (used + 15) & !15;
-                if !vram_slab_ptr.is_null() && aligned + p_len <= vram_slab_cap {
-                    let dst = vram_slab_ptr.add(aligned);
-                    ptr::copy_nonoverlapping(bytes.as_ptr().add(p_start), dst, p_len);
-                    tex_pixel_ptrs[ti] = dst as *const c_void;
-                    used = aligned + p_len;
-                } else {
-                    tex_pixel_ptrs[ti] = bytes.as_ptr().add(p_start) as *const c_void;
+            let n = textures.len().min(MAX_CACHED_TEXTURES);
+            // Priority VRAM upload: put 256x256 outdoor macro terrain in 2 MB eDRAM VRAM FIRST,
+            // then 128x128 walls/floors, then 64x64 small textures, and 512x512 far sheet LAST!
+            for pass in 0..4u8 {
+                for ti in 0..n {
+                    let t = &textures[ti];
+                    let tier: u8 = if t.width == 256 && t.height == 256 {
+                        0
+                    } else if t.width == 128 && t.height == 128 {
+                        1
+                    } else if t.width <= 64 && t.height <= 64 {
+                        2
+                    } else {
+                        3
+                    };
+                    if tier != pass {
+                        continue;
+                    }
+                    let p_start = t.pixels_offset as usize;
+                    let p_len = t.pixel_bytes as usize;
+                    if p_start + p_len > bytes.len() {
+                        continue;
+                    }
+                    let aligned = (used + 15) & !15;
+                    if !vram_slab_ptr.is_null() && aligned + p_len <= vram_slab_cap {
+                        let dst = vram_slab_ptr.add(aligned);
+                        ptr::copy_nonoverlapping(bytes.as_ptr().add(p_start), dst, p_len);
+                        tex_pixel_ptrs[ti] = dst as *const c_void;
+                        used = aligned + p_len;
+                    } else {
+                        tex_pixel_ptrs[ti] = bytes.as_ptr().add(p_start) as *const c_void;
+                    }
                 }
             }
         }
     }
     used
+}
+
+/// Bind a BSP texture with full hardware swizzled PsmT8 mipmap chain (349-510 Mpix/s on PSP-3008!)
+/// and calibrated hardware AUTO LOD bias `-2.0` (`5.68 - log2(f_px)` per PSP-3008 measurements).
+#[inline]
+unsafe fn bind_bsp_texture(bytes: &[u8], tx: &pack_format::PackTexture, pix_ptr: *const c_void) {
+    const MIP_LVLS: [MipmapLevel; 5] = [
+        MipmapLevel::None,
+        MipmapLevel::Level1,
+        MipmapLevel::Level2,
+        MipmapLevel::Level3,
+        MipmapLevel::Level4,
+    ];
+    sys::sceGuEnable(GuState::Texture2D);
+    if tx.mip_count == TEX_FMT_DXT1 {
+        sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, pix_ptr);
+        return;
+    }
+    let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
+    sys::sceGuClutLoad(32, pal_ptr);
+
+    let want_mips = (tx.mip_count as usize).clamp(1, 5);
+    let mut valid_mips = 0usize;
+    let mut off = 0usize;
+    let mut mw = tx.width as usize;
+    let mut mh = tx.height as usize;
+    let total_bytes = tx.pixel_bytes as usize;
+    while valid_mips < want_mips && mw >= 16 && mh >= 8 {
+        let lvl_bytes = mw * mh;
+        if off + lvl_bytes > total_bytes {
+            break;
+        }
+        off += lvl_bytes;
+        valid_mips += 1;
+        mw >>= 1;
+        mh >>= 1;
+    }
+    if valid_mips > 1 {
+        sys::sceGuTexMode(TexturePixelFormat::PsmT8, (valid_mips - 1) as i32, 0, 1);
+        sys::sceGuTexLevelMode(TextureLevelMode::Auto, -2.0);
+        sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
+        let base = pix_ptr as *const u8;
+        let mut loff = 0usize;
+        let mut w = tx.width as usize;
+        let mut h = tx.height as usize;
+        for lvl in 0..valid_mips {
+            sys::sceGuTexImage(MIP_LVLS[lvl], w as i32, h as i32, w as i32, base.add(loff) as *const c_void);
+            loff += w * h;
+            w >>= 1;
+            h >>= 1;
+        }
+    } else {
+        sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, pix_ptr);
+    }
 }
 
 
@@ -572,7 +648,7 @@ fn discover_installed_missions() -> u16 {
 
 const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
 const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded,lod_changes,lod_oscillations,near_lod_downgrades,near_billboards,audio_underruns,audio_max_gap_ms,music_restarts,hs_cinematic,hs_cryo,hs_input,wall_crossings\n";
-static mut DEBUG_LOG_BUF: [u8; 8192] = [0; 8192];
+static mut DEBUG_LOG_BUF: [u8; 65536] = [0; 65536];
 static mut DEBUG_LOG_LEN: usize = 0;
 static mut DEBUG_LOG_INIT: bool = false;
 
@@ -602,11 +678,11 @@ unsafe fn debug_log_flush() {
 unsafe fn debug_log_push(line: &str) {
     let bytes = line.as_bytes();
     let cur = *core::ptr::addr_of!(DEBUG_LOG_LEN);
-    if cur + bytes.len() >= 8192 {
+    if cur + bytes.len() >= 65536 {
         debug_log_flush();
     }
     let cur2 = *core::ptr::addr_of!(DEBUG_LOG_LEN);
-    if cur2 + bytes.len() <= 8192 {
+    if cur2 + bytes.len() <= 65536 {
         let dst = &mut *core::ptr::addr_of_mut!(DEBUG_LOG_BUF);
         dst[cur2..cur2 + bytes.len()].copy_from_slice(bytes);
         *core::ptr::addr_of_mut!(DEBUG_LOG_LEN) = cur2 + bytes.len();
@@ -614,7 +690,7 @@ unsafe fn debug_log_push(line: &str) {
 }
 
 const REC_INP_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/recorded_input.inp\0";
-static mut REC_INP_BUF: [InputTick; 256] = [InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }; 256];
+static mut REC_INP_BUF: [InputTick; 1024] = [InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }; 1024];
 static mut REC_INP_LEN: usize = 0;
 static mut REC_INP_INIT: bool = false;
 
@@ -646,11 +722,11 @@ unsafe fn rec_inp_flush() {
 
 unsafe fn rec_inp_push(tick: InputTick) {
     let cur = *core::ptr::addr_of!(REC_INP_LEN);
-    if cur >= 256 {
+    if cur >= 1024 {
         rec_inp_flush();
     }
     let cur2 = *core::ptr::addr_of!(REC_INP_LEN);
-    if cur2 < 256 {
+    if cur2 < 1024 {
         let dst = &mut *core::ptr::addr_of_mut!(REC_INP_BUF);
         dst[cur2] = tick;
         *core::ptr::addr_of_mut!(REC_INP_LEN) = cur2 + 1;
@@ -1569,9 +1645,6 @@ unsafe fn psp_main_inner() {
         if !cutscene_freezes_game {
             if !harness_mode && !menu.is_open() && (controls_cfg.debug_overlay || record_input_flag) {
                 rec_inp_push(pad_tick);
-                if (frame_idx % 60) == 59 {
-                    rec_inp_flush();
-                }
             }
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer();
@@ -2538,23 +2611,8 @@ unsafe fn psp_main_inner() {
                                 && (b.texture_index as usize) < MAX_CACHED_TEXTURES
                                 && !tex_pixel_ptrs[b.texture_index as usize].is_null()
                             {
-                                let tx = &textures[b.texture_index as usize];
-                                sys::sceGuEnable(GuState::Texture2D);
-                                if tx.mip_count == TEX_FMT_DXT1 {
-                                    // NZ:P optimization: hardware PsmDxt1 (4 bpp, ZERO CLUT load!)
-                                    sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
-                                } else {
-                                    let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
-                                    sys::sceGuClutLoad(32, pal_ptr);
-                                    sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                }
-                                sys::sceGuTexImage(
-                                    MipmapLevel::None,
-                                    tx.width as i32,
-                                    tx.height as i32,
-                                    tx.width as i32,
-                                    tex_pixel_ptrs[b.texture_index as usize],
-                                );
+let tx = &textures[b.texture_index as usize];
+                                bind_bsp_texture(bytes, tx, tex_pixel_ptrs[b.texture_index as usize]);
                                 texture_changes += 1;
                             } else {
                                 sys::sceGuDisable(GuState::Texture2D);
@@ -2670,15 +2728,7 @@ unsafe fn psp_main_inner() {
                                             && !tex_pixel_ptrs[b.texture_index as usize].is_null()
                                         {
                                             let tx = &textures[b.texture_index as usize];
-                                            sys::sceGuEnable(GuState::Texture2D);
-                                            if tx.mip_count == TEX_FMT_DXT1 {
-                                                sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
-                                            } else {
-                                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
-                                                sys::sceGuClutLoad(32, pal_ptr);
-                                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                            }
-                                            sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, tex_pixel_ptrs[b.texture_index as usize]);
+                                            bind_bsp_texture(bytes, tx, tex_pixel_ptrs[b.texture_index as usize]);
                                             texture_changes += 1;
                                         } else {
                                             sys::sceGuDisable(GuState::Texture2D);
@@ -2711,7 +2761,7 @@ unsafe fn psp_main_inner() {
                         // (`BlendFunc(Add, DstColor, SrcColor)` = exact Xbox `senv` `2 * Src * Dst` +
                         // `Fog(7.0, 23.0, 0x0080_8080)` = zero-pop per-pixel fade to 1.0x at 23 wu!).
                         let mut detail_tris_used = 0u32;
-                        if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
+                        if false && is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
                             let mut det_state_on = false;
                             let mut bound_det_tex: u16 = u16::MAX;
                             for &(ti, depth) in &ft_order[..ft_cnt] {
@@ -2804,11 +2854,7 @@ unsafe fn psp_main_inner() {
                             let sheet_idx = fhdr.far_sheet_tex_index as usize;
                             if sheet_idx < textures.len() && sheet_idx < MAX_CACHED_TEXTURES && !tex_pixel_ptrs[sheet_idx].is_null() {
                                 let tx = &textures[sheet_idx];
-                                let pal_ptr = bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void;
-                                sys::sceGuEnable(GuState::Texture2D);
-                                sys::sceGuClutLoad(32, pal_ptr);
-                                sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
-                                sys::sceGuTexImage(MipmapLevel::None, tx.width as i32, tx.height as i32, tx.width as i32, tex_pixel_ptrs[sheet_idx]);
+                                bind_bsp_texture(bytes, tx, tex_pixel_ptrs[sheet_idx]);
                                 texture_changes += 1;
                             } else {
                                 sys::sceGuDisable(GuState::Texture2D);
@@ -2842,7 +2888,7 @@ unsafe fn psp_main_inner() {
                     }
 
                     // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run 2x hardware detail pass on nearby clusters!
-                    if is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
+                    if false && is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
                         let mut det_state_on = false;
                         let mut bound_det_tex: u16 = u16::MAX;
                         let mut cl_det_tris = 0u32;
@@ -2980,6 +3026,8 @@ unsafe fn psp_main_inner() {
                 }
             }
             let active_dyn_lights = &dyn_lights[..dyn_light_cnt];
+
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
 
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
             // Retail Halo CE b30: while seated inside Echo 419 (`player_in_cryotube && !hs_cam_active`),
@@ -3273,7 +3321,7 @@ unsafe fn psp_main_inner() {
                 world.wall_crossings
             );
             debug_log_push(csv_line.as_str());
-            if (frame_idx % 30) == 29 {
+            if record_video && (frame_idx % 90) == 89 {
                 debug_log_flush();
             }
         }

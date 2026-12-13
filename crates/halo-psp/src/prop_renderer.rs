@@ -436,7 +436,7 @@ static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
 
 /// Hardware Trilinear Mipmap LRU cache for prop textures (Level 1 + Level 2) — eliminates distant
 /// sparkling/shimmering on trees, bushes, foliage, and rocks at zero pack-size cost!
-const MAX_MIP_SLOTS: usize = 128;
+const MAX_MIP_SLOTS: usize = 208;
 const MIP1_MAX_BYTES: usize = 64 * 64 * 2; // 8192 bytes (Level 1 of 128x128)
 const MIP2_MAX_BYTES: usize = 32 * 32 * 2; // 2048 bytes (Level 2 of 128x128)
 const MIP_SLOT_BYTES: usize = MIP1_MAX_BYTES + MIP2_MAX_BYTES; // 10240 bytes (16-byte aligned)
@@ -453,12 +453,20 @@ static mut PROP_MIP_DATA: PropMipData = PropMipData {
 
 struct PropMipMeta {
     slots: [VramSlot; MAX_MIP_SLOTS],
+    by_tex: [u8; 256],
     clock: u32,
+    gen_frame: u32,
+    gen_count_this_frame: u8,
+    next_alloc: u16,
 }
 
 static mut PROP_MIP_CACHE: PropMipMeta = PropMipMeta {
     slots: [VramSlot { tex_index: u16::MAX, last_used: 0, last_used_frame: 0 }; MAX_MIP_SLOTS],
+    by_tex: [u8::MAX; 256],
     clock: 0,
+    gen_frame: u32::MAX,
+    gen_count_this_frame: 0,
+    next_alloc: 0,
 };
 
 /// Sticky previous-frame prop bitset (1024 placements) so borderline distant trees/rocks never pop!
@@ -543,6 +551,13 @@ pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
         (*sp.add(i)).last_used_frame = 0;
     }
     PROP_MIP_CACHE.clock = 0;
+    PROP_MIP_CACHE.gen_frame = u32::MAX;
+    PROP_MIP_CACHE.gen_count_this_frame = 0;
+    PROP_MIP_CACHE.next_alloc = 0;
+    let bt = &raw mut PROP_MIP_CACHE.by_tex as *mut u8;
+    for i in 0..256 {
+        *bt.add(i) = u8::MAX;
+    }
     let mp = &raw mut PROP_MIP_CACHE.slots as *mut VramSlot;
     for i in 0..MAX_MIP_SLOTS {
         (*mp.add(i)).tex_index = u16::MAX;
@@ -620,44 +635,57 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     let can_mip = w >= 32 && h >= 32 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
     let mut chosen_mslot: Option<usize> = None;
     if can_mip {
-        PROP_MIP_CACHE.clock = PROP_MIP_CACHE.clock.wrapping_add(1);
-        let mclk = PROP_MIP_CACHE.clock;
-        let mut mhit: Option<usize> = None;
-        let mut mevict: Option<usize> = None;
-        let mut mlru_clk = u32::MAX;
-        for i in 0..MAX_MIP_SLOTS {
-            let sl = PROP_MIP_CACHE.slots[i];
-            if sl.tex_index == tex_index {
-                mhit = Some(i);
-                break;
-            }
-            if sl.tex_index == u16::MAX {
-                mevict = Some(i);
-                mlru_clk = 0;
-            } else if sl.last_used_frame != cur_frame && sl.last_used < mlru_clk {
-                mlru_clk = sl.last_used;
-                mevict = Some(i);
-            }
+        if PROP_MIP_CACHE.gen_frame != cur_frame {
+            PROP_MIP_CACHE.gen_frame = cur_frame;
+            PROP_MIP_CACHE.gen_count_this_frame = 0;
         }
-        if let Some(hi) = mhit {
-            PROP_MIP_CACHE.slots[hi].last_used = mclk;
+        let ti_u = tex_index as usize;
+        let cached_slot = if ti_u < 256 { PROP_MIP_CACHE.by_tex[ti_u] } else { u8::MAX };
+        if cached_slot != u8::MAX && (cached_slot as usize) < MAX_MIP_SLOTS {
+            let hi = cached_slot as usize;
             PROP_MIP_CACHE.slots[hi].last_used_frame = cur_frame;
             chosen_mslot = Some(hi);
-        } else if let Some(ei) = mevict {
-            let base = (&raw mut PROP_MIP_DATA.data[ei]) as *mut u8;
-            let m1 = base as *mut u16;
-            let m2 = base.add(MIP1_MAX_BYTES) as *mut u16;
-            let src0 = px.as_ptr() as *const u16;
-            if is_565 {
-                downsample_2x2_565(src0, w, h, m1);
-                downsample_2x2_565(m1, w >> 1, h >> 1, m2);
+        } else if PROP_MIP_CACHE.gen_count_this_frame < 6 {
+            let ei_opt = if (PROP_MIP_CACHE.next_alloc as usize) < MAX_MIP_SLOTS {
+                let idx = PROP_MIP_CACHE.next_alloc as usize;
+                PROP_MIP_CACHE.next_alloc += 1;
+                Some(idx)
             } else {
-                downsample_2x2_4444(src0, w, h, m1);
-                downsample_2x2_4444(m1, w >> 1, h >> 1, m2);
+                let mut best = None;
+                let mut best_f = u32::MAX;
+                for i in 0..MAX_MIP_SLOTS {
+                    let sl = PROP_MIP_CACHE.slots[i];
+                    if sl.last_used_frame != cur_frame && sl.last_used_frame < best_f {
+                        best_f = sl.last_used_frame;
+                        best = Some(i);
+                    }
+                }
+                best
+            };
+            if let Some(ei) = ei_opt {
+                let old_ti = PROP_MIP_CACHE.slots[ei].tex_index as usize;
+                if old_ti < 256 && PROP_MIP_CACHE.by_tex[old_ti] == ei as u8 {
+                    PROP_MIP_CACHE.by_tex[old_ti] = u8::MAX;
+                }
+                let base = (&raw mut PROP_MIP_DATA.data[ei]) as *mut u8;
+                let m1 = base as *mut u16;
+                let m2 = base.add(MIP1_MAX_BYTES) as *mut u16;
+                let src0 = px.as_ptr() as *const u16;
+                if is_565 {
+                    downsample_2x2_565(src0, w, h, m1);
+                    downsample_2x2_565(m1, w >> 1, h >> 1, m2);
+                } else {
+                    downsample_2x2_4444(src0, w, h, m1);
+                    downsample_2x2_4444(m1, w >> 1, h >> 1, m2);
+                }
+                sys::sceKernelDcacheWritebackRange(base as *const c_void, MIP_SLOT_BYTES as u32);
+                PROP_MIP_CACHE.slots[ei] = VramSlot { tex_index, last_used: cur_frame, last_used_frame: cur_frame };
+                if ti_u < 256 {
+                    PROP_MIP_CACHE.by_tex[ti_u] = ei as u8;
+                }
+                PROP_MIP_CACHE.gen_count_this_frame += 1;
+                chosen_mslot = Some(ei);
             }
-            sys::sceKernelDcacheWritebackRange(base as *const c_void, MIP_SLOT_BYTES as u32);
-            PROP_MIP_CACHE.slots[ei] = VramSlot { tex_index, last_used: mclk, last_used_frame: cur_frame };
-            chosen_mslot = Some(ei);
         }
     }
     if let Some(mslot) = chosen_mslot {
@@ -1576,7 +1604,7 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = 96.0f32;
+            let bb_bud_r = 78.0f32;
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {
@@ -1722,7 +1750,127 @@ pub unsafe fn draw_world_props(
     // Option A: Strict 2-pass transparency sorting with ZERO mid-model cutoffs!
     // Every instance accepted in Step 2 (`planned_tris`) draws 100% watertight across both passes.
     for pass in 0..2u8 {
-        for ii in 0..cnt {
+        let mut ii = 0usize;
+        while ii < cnt {
+            let first_inst = &list[order[ii].1 as usize];
+            if let Some(model) = models.get(first_inst.model_idx as usize) {
+                let parts = prop_lod_parts(bytes, model, first_inst.lod_level as usize);
+                let is_bb_model = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0
+                    && model.lod_count >= 2
+                    && (first_inst.lod_level as usize) + 1 >= (model.lod_count as usize);
+                let batchable_model = parts.len() >= 2
+                    && !is_bb_model
+                    && (model.flags & PROP_MODEL_BIPED) == 0
+                    && inst_biped_slot[ii] == u8::MAX;
+                if batchable_model {
+                    let key_m = first_inst.model_idx;
+                    let key_l = first_inst.lod_level;
+                    let np = frustum_planes[0];
+                    let close_r2 = (model.radius + 1.0) * (model.radius + 1.0);
+                    let mut run_end = ii;
+                    while run_end < cnt {
+                        let ri = &list[order[run_end].1 as usize];
+                        if ri.model_idx != key_m
+                            || ri.lod_level != key_l
+                            || ri.attached_to != u16::MAX
+                            || ri.open_pos > 0.001
+                            || ri.dist_sq <= 14.0 * 14.0
+                            || ri.dist_sq <= close_r2
+                            || inst_biped_slot[run_end] != u8::MAX
+                        {
+                            break;
+                        }
+                        let nd = ri.pos[0] * np[0] + ri.pos[1] * np[1] + ri.pos[2] * np[2] + np[3];
+                        if nd < model.radius + 0.50 {
+                            break;
+                        }
+                        run_end += 1;
+                    }
+                    if run_end - ii >= 2 {
+                        let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
+                            .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
+                        for part in parts {
+                            let is_trans = part.blend == PROP_BLEND_ALPHA_BLEND || part.blend == PROP_BLEND_ADDITIVE;
+                            if (pass == 0 && is_trans) || (pass == 1 && !is_trans) {
+                                continue;
+                            }
+                            if part.skin_off != 0 {
+                                continue;
+                            }
+                            let verts = prop_verts(bytes, part);
+                            let pt_tris = (verts.len() / 3) as u32;
+                            if pt_tris == 0 {
+                                continue;
+                            }
+                            if part.tex_index != last_tex {
+                                if let Some(td) = textures.get(part.tex_index as usize) {
+                                    bind_prop_tex(bytes, td, part.tex_index);
+                                    *tex_changes += 1;
+                                    last_tex = part.tex_index;
+                                }
+                            }
+                            let eff_blend = if part.blend == PROP_BLEND_SPECULAR { 0 } else { part.blend };
+                            if eff_blend != last_blend {
+                                match eff_blend {
+                                    PROP_BLEND_ALPHA_TEST => {
+                                        sys::sceGuEnable(GuState::AlphaTest);
+                                        sys::sceGuAlphaFunc(AlphaFunc::GreaterOrEqual, 96, 0xFF);
+                                        sys::sceGuDisable(GuState::Blend);
+                                        sys::sceGuDepthMask(0);
+                                        sys::sceGuDisable(GuState::CullFace);
+                                    }
+                                    PROP_BLEND_ALPHA_BLEND => {
+                                        sys::sceGuDisable(GuState::AlphaTest);
+                                        sys::sceGuEnable(GuState::Blend);
+                                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                                        sys::sceGuDepthMask(1);
+                                        sys::sceGuDisable(GuState::CullFace);
+                                    }
+                                    PROP_BLEND_ADDITIVE => {
+                                        sys::sceGuDisable(GuState::AlphaTest);
+                                        sys::sceGuEnable(GuState::Blend);
+                                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                                        sys::sceGuDepthMask(1);
+                                        sys::sceGuDisable(GuState::CullFace);
+                                    }
+                                    _ => {
+                                        sys::sceGuDisable(GuState::AlphaTest);
+                                        sys::sceGuDisable(GuState::Blend);
+                                        sys::sceGuDepthMask(0);
+                                        sys::sceGuEnable(GuState::CullFace);
+                                    }
+                                }
+                                last_blend = eff_blend;
+                            }
+                            let vptr = verts.as_ptr() as *const c_void;
+                            let vlen = verts.len() as i32;
+                            for k in ii..run_end {
+                                let rinst = &list[order[k].1 as usize];
+                                let mw = Mat4::from_trs_zyx(rinst.pos, rinst.rot[0], rinst.rot[1], rinst.rot[2], [rinst.scale; 3]);
+                                let psp_m = mat4_to_psp(mw.mul(&m_norm));
+                                sys::sceGumMatrixMode(MatrixMode::Model);
+                                sys::sceGumLoadMatrix(&psp_m);
+                                sys::sceGumDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::TEXTURE_16BIT
+                                        | VertexType::COLOR_5650
+                                        | VertexType::VERTEX_16BIT
+                                        | VertexType::TRANSFORM_3D,
+                                    vlen,
+                                    ptr::null_mut(),
+                                    vptr,
+                                );
+                                tris_drawn += pt_tris;
+                            }
+                        }
+                        ii = run_end;
+                        continue;
+                    }
+                }
+            }
+            let cur_ii = ii;
+            ii += 1;
+            let ii = cur_ii;
             let inst = &list[order[ii].1 as usize];
             let Some(model): Option<&PackPropModel> = models.get(inst.model_idx as usize) else {
                 continue;
