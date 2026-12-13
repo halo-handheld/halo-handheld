@@ -33,8 +33,8 @@ PPSSPP = "/Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL"
 CHECK_TEMP = "<HOME>/.gemini/antigravity/scratch/check_temp.py"
 DEFAULT_CAP_ROOT = "<HOME>/.gemini/antigravity/brain/<SESSION_ID>/scratch/captures"
 
-SHARED_PACK_CAP_BYTES = 4 * 1024 * 1024
-BSP_PACK_CAP_BYTES = 9 * 1024 * 1024
+SHARED_PACK_CAP_BYTES = 3200 * 1024
+BSP_PACK_CAP_BYTES = 7 * 1024 * 1024
 EBOOT_CAP_BYTES = 4 * 1024 * 1024
 
 def cargo_env():
@@ -167,10 +167,14 @@ def cmd_cook(args):
         sz = os.path.getsize(sh_p)
         print(f"[budget] {args.map}/shared.hpak = {sz/1024:.1f} KB / {SHARED_PACK_CAP_BYTES/1024:.0f} KB")
         assert sz <= SHARED_PACK_CAP_BYTES, f"{sh_p} exceeds SHARED_PACK_CAP ({sz} > {SHARED_PACK_CAP_BYTES})!"
+    for name, limit_kib in (("props.hpak", 9216), ("scripts.hpak", 960), ("sounds.hbnk", 640)):
+        path = os.path.join(out_dir, name)
+        if os.path.isfile(path) and os.path.getsize(path) > limit_kib * 1024:
+            sys.exit(f"{path} exceeds {limit_kib} KiB runtime capacity")
     for bp in sorted(glob.glob(os.path.join(out_dir, "bsp*.hpak"))):
         sz = os.path.getsize(bp)
         print(f"[budget] {args.map}/{os.path.basename(bp)} = {sz/1024/1024:.2f} MB / {BSP_PACK_CAP_BYTES/1024/1024:.1f} MB")
-        assert sz <= BSP_PACK_CAP_BYTES, f"{bp} exceeds 9 MB BSP slot!"
+        assert sz <= BSP_PACK_CAP_BYTES, f"{bp} exceeds 7 MiB BSP slot!"
     check_temp(enforce=False)
 
 def cmd_capture(args):
@@ -262,10 +266,24 @@ def cmd_inspect(args):
         with open(sh, "rb") as f:
             b = f.read()
         magic, ver, mcnt, moff, tcnt, toff = struct.unpack_from("<4sIIIII", b, 0)
+        if moff + 80 * mcnt > len(b):
+            sys.exit(f"Invalid shared model table in {sh}")
         print(f"  shared.hpak: models={mcnt} textures={tcnt}/256 size={len(b)/1024:.1f}KB/{SHARED_PACK_CAP_BYTES/1024:.0f}KB")
         for i in range(mcnt):
-            mid, pcnt, poff, ncnt, noff, tris, cx, cy, cz, sx, sy, sz, u0, u1, acnt, aoff = struct.unpack_from("<6I8f2I", b, moff + i * 64)
+            mid, pcnt, poff, ncnt, noff, tris, cx, cy, cz, sx, sy, sz, u0, u1, acnt, aoff = struct.unpack_from("<6I8f2I", b, moff + i * 80)
             warn = " [WARN: 0 ANIMS!]" if (mid in (3, 4, 5, 10, 11, 12, 13, 14) and acnt == 0) else ""
+            if ncnt > 32:
+                # Match models.rs MAX_SKEL_NODES and PackModelPart's 8-entry palette.
+                bones = set()
+                lod_count, lod_offset = struct.unpack_from("<II", b, moff + i * 80 + 64)
+                for count, offset in [(pcnt, poff), (lod_count, lod_offset)]:
+                    if offset + count * 32 > len(b):
+                        sys.exit(f"Invalid part table for model {mid}")
+                    for j in range(count):
+                        base = offset + j * 32
+                        if struct.unpack_from("<I", b, base + 20)[0] & 1:
+                            bones.update(b[base + 4:base + 4 + min(b[base + 3], 8)])
+                warn += f" [skeleton >32, clamped palette indices={sorted(k for k in bones if k >= 32)}]"
             print(f"    mdl[{i:2}] id={mid:2} parts={pcnt:2} nodes={ncnt:2} tris={tris:4} anims={acnt}{warn}")
 
 def cmd_sync_psp(_args):
@@ -343,7 +361,7 @@ def main():
     sub.add_parser("clean-ppsspp").set_defaults(fn=lambda _: clean_ppsspp())
     sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
     p_har = sub.add_parser("harness", help="Run scripted gameplay harness + ffmpeg 2s splicer + Halo CE parity audit")
-    p_har.add_argument("map", choices=["a10", "a30", "bloodgulch", "beavercreek"])
+    p_har.add_argument("map", choices=["a10", "a30", "b30", "bloodgulch", "beavercreek"])
     p_har.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
     p_har.add_argument("--duration", type=int, default=9)
     p_har.add_argument("--splice", type=float, default=None)

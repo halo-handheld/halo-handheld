@@ -107,11 +107,11 @@ def build_input_script(scenario: str = "full", duration_s: int = 8, map_name: st
             fill(1580, total_ticks, BTN_TRIANGLE | BTN_R, 128, 128)
             return ticks
         # Wait passively through opening Bumblebee crash cutscene (~32s = 960 ticks),
-        # exit pod onto grassy plateau (exact solid-ground path verified in v3!), trigger lz_bridge/dropship (B:18),
-        # jump on solid ground, and engage Covenant patrols without stepping into the chasm!
+        # Historical plateau route. The Rev 2 build can miss lz_bridge on this turn.
+        # Use --replay a30_bridge_hold or a30_bridge_fall for the left turn into the trigger.
         fill(960, 1080, BTN_TRIANGLE, 128, 128)         # walk cleanly out of crashed Bumblebee onto grass
         fill(1080, 1114, BTN_TRIANGLE, 78, 128)         # gentle left turn toward bridge plateau
-        fill(1114, 1235, BTN_TRIANGLE, 128, 126)        # advance to (24, -82) bridge overlook -> triggers B:18 & lz_cship!
+        fill(1114, 1235, BTN_TRIANGLE, 128, 126)        # advance toward the overlook
         fill(1235, 1241, BTN_UP, 128, 128)              # jump check on solid ground
         fill(1241, 1450, BTN_R, 118, 124)               # scan & fire at approaching Covenant patrols / dropship
         fill(1450, 1650, BTN_CIRCLE, 140, 128)          # strafe right safely on grass & engage
@@ -280,7 +280,7 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
                 sky_checker_frames += 1
 
     # 5. 1-frame A->B->A visual flicker / flash glitch detector
-    aba_flickers = 0
+    aba_indices = []
     if len(thumbs) >= 3:
         n_bytes = len(thumbs[0])
 
@@ -294,7 +294,7 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
                 if d_next > 22.0:
                     d_skip = mad(thumbs[i - 1], thumbs[i + 1])
                     if d_skip < 11.0:
-                        aba_flickers += 1
+                        aba_indices.append(i)
 
     # 6. Compute Halo CE parity color/luma/composition/letterbox signature across captured frames
     hist = [0] * 12
@@ -390,7 +390,9 @@ def analyze_video_frames(ppms: list, is_outdoor: bool, cap_fps: float = 5.0) -> 
         "floor_hole_frames": floor_hole_frames,
         "sky_checker_frames": sky_checker_frames,
         "avg_seam_dots": round(total_seam_dots / n_frames, 2),
-        "aba_flicker_frames": aba_flickers,
+        "aba_flicker_frames": len(aba_indices),
+        "aba_sample_indices": aba_indices,
+        "sample_fps": cap_fps,
         "mean_rgb": [round(r_sum / pix_n, 1), round(g_sum / pix_n, 1), round(b_sum / pix_n, 1)],
         "mean_luma": round(luma_sum / pix_n, 1),
         "hist12": hist12,
@@ -481,7 +483,7 @@ def compute_ce_parity(map_name: str, scenario: str, va: dict) -> dict:
     }
 
 
-def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: bool = False, video_audit: dict = None) -> dict:
+def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: bool = False, video_audit: dict = None, expected_ticks: int = None) -> dict:
     rows = []
     with open(csv_path, "r", newline="") as f:
         for r in csv.DictReader(f):
@@ -617,6 +619,15 @@ def audit_csv(csv_path: str, scenario: str, map_name: str, is_custom_replay: boo
             "player_not_stuck_dead": not stuck_dead,
         },
     }
+    if expected_ticks is not None:
+        # A crash after the first few seconds must never pass as a short replay.
+        stride = 10 if expected_ticks > 4500 else (6 if expected_ticks > 900 else 3)
+        pillars["capture"] = {
+            "complete_telemetry": len(rows) >= expected_ticks and all(
+                int(row["frame"]) == i for i, row in enumerate(rows[:expected_ticks])
+            ),
+            "complete_video": va["frames_analyzed"] == (expected_ticks + stride - 1) // stride,
+        }
     ce_parity = compute_ce_parity(map_name, scenario, va)
     if ce_parity.get("available"):
         p5 = {
@@ -835,7 +846,7 @@ def run_harness(map_name: str, scenario: str, duration_s: int, out_dir: str, spl
     if os.path.isfile(csv_src):
         dst_csv = os.path.join(out_dir, "debug_metrics.csv")
         shutil.copy2(csv_src, dst_csv)
-        report = audit_csv(dst_csv, scenario, map_name, is_custom_replay=is_custom, video_audit=video_audit)
+        report = audit_csv(dst_csv, scenario, map_name, is_custom_replay=is_custom, video_audit=video_audit, expected_ticks=num_ticks)
     report["map"] = map_name
     report["scenario"] = scenario
     report["replay_file"] = replay_path
