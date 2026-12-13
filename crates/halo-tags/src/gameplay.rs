@@ -735,3 +735,11 @@ pub fn extract_scenario_skies(map: &HaloMap) -> Vec<String> {
     }
     out
 }
+
+/// ChupathingyCE units/vehicles.c, vehicle_definition.vehicle_type.
+/// Recorded view pitch alone does not tell us whether a vehicle can fly.
+pub fn vehicle_type(map: &HaloMap, path: &str) -> Option<u16> {
+    let tag = map.tags.iter().find(|t| t.class == *b"ihev" && t.path.eq_ignore_ascii_case(path))?;
+    let off = tag.data_va.checked_sub(map.magic_delta)? as usize;
+    r_u16(&map.data, off + 0x2f4)
+}

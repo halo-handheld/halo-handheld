@@ -419,7 +419,7 @@ pub unsafe fn draw_clipped_prop_tris(
     sys::sceGumTranslate(&trans);
     sys::sceGumScale(&scl);
 
-    let wp = extract_5_world_planes(frustum_planes, 0.02);
+    let wp = extract_5_world_planes(frustum_planes, pack_format::prop_pack::SKY_CLIP_MARGIN);
     let mut lp = [[0.0f32; 4]; 5];
     for k in 0..5 {
         lp[k] = [

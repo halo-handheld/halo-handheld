@@ -1411,7 +1411,7 @@ unsafe fn psp_main_inner() {
                     let obj_names = prop_renderer::loaded_object_names();
                     let prop_pls = prop_renderer::loaded_prop_placements();
                     let sa_entries = audio::script_audio_entries();
-                    let hs_acts = world.step_hs_vm_with_assets(
+                    let hs_acts = world.step_hs_vm_with_motion(
                         sc_bytes,
                         encs,
                         squads,
@@ -1419,6 +1419,7 @@ unsafe fn psp_main_inner() {
                         fps,
                         obj_names,
                         prop_pls,
+                        prop_renderer::loaded_prop_bytes(),
                         sa_entries,
                         max_bsps,
                         do_skip,
@@ -2244,14 +2245,27 @@ unsafe fn psp_main_inner() {
                 // Overlay retail outdoor skybox model (e.g. Halo Ring curving into sky on a30!)
                 let sky_prop_bytes = prop_renderer::loaded_prop_bytes();
                 if !sky_prop_bytes.is_empty() {
+                    // A gameplay near plane of 0.48 clips the a30 horizon below
+                    // the log bridge. Keep the CPU clip and GE projection in sync
+                    // for this depth-free pass, then restore world Z precision.
+                    let sky_near = pack_format::prop_pack::OUTDOOR_SKY_NEAR;
+                    let mut sky_planes = frustum.planes;
+                    sky_planes[0][3] = -dot3(fwd, cam_pos) - sky_near;
+                    sys::sceGumMatrixMode(MatrixMode::Projection);
+                    sys::sceGumLoadIdentity();
+                    sys::sceGumPerspective(fov_deg, 480.0 / 272.0, sky_near, far_plane);
                     triangles_drawn += prop_renderer::draw_sky_prop(
                         sky_prop_bytes,
                         cam_pos,
-                        &frustum.planes,
+                        &sky_planes,
                         0,
-                        (far_plane * 0.72).clamp(24.0, 220.0),
+                        None,
                         &mut texture_changes,
                     );
+                    sys::sceGumMatrixMode(MatrixMode::Projection);
+                    sys::sceGumLoadIdentity();
+                    sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
                 }
             }
 
@@ -2280,7 +2294,7 @@ unsafe fn psp_main_inner() {
                         cam_pos,
                         &frustum.planes,
                         1,
-                        1200.0,
+                        Some(1200.0),
                         &mut texture_changes,
                     );
                 }
@@ -2294,7 +2308,7 @@ unsafe fn psp_main_inner() {
                             cam_pos,
                             &frustum.planes,
                             1,
-                            (far_plane * 0.65).clamp(40.0, 180.0),
+                            Some((far_plane * 0.65).clamp(40.0, 180.0)),
                             &mut texture_changes,
                         );
                     }

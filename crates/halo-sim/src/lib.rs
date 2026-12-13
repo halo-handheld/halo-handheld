@@ -10,6 +10,7 @@ pub mod controls;
 pub mod fp_weapon;
 pub mod groups;
 pub mod hs_vm;
+pub mod motion;
 pub mod props;
 pub mod script;
 pub mod vehicle;
@@ -4039,6 +4040,7 @@ impl World {
             original_counts: &self.script_vm.original_counts,
             object_names: &[],
             prop_placements: &[],
+            prop_bytes: &[],
             script_audio: &[],
         };
         self.hs_vm.load_pack(bytes, &view)
@@ -4083,6 +4085,26 @@ impl World {
         max_bsp_count: u16,
         skip_cutscene_pressed: bool,
     ) -> hs_vm::HsStepActions {
+        self.step_hs_vm_with_motion(
+            script_bytes, encounters, squads, spawns, fps, object_names, prop_placements,
+            &[], script_audio, max_bsp_count, skip_cutscene_pressed,
+        )
+    }
+
+    pub fn step_hs_vm_with_motion(
+        &mut self,
+        script_bytes: &[u8],
+        encounters: &[pack_format::PackEncounter],
+        squads: &[pack_format::PackSquad],
+        spawns: &[pack_format::PackSpawnPoint],
+        fps: &[pack_format::PackFiringPos],
+        object_names: &[pack_format::prop_pack::PackObjectName],
+        prop_placements: &[pack_format::prop_pack::PackPropPlacement],
+        prop_bytes: &[u8],
+        script_audio: &[pack_format::ScriptAudioEntry],
+        max_bsp_count: u16,
+        skip_cutscene_pressed: bool,
+    ) -> hs_vm::HsStepActions {
         if !self.hs_vm.loaded || script_bytes.is_empty() {
             return hs_vm::HsStepActions::default();
         }
@@ -4122,6 +4144,7 @@ impl World {
             original_counts: &self.script_vm.original_counts,
             object_names,
             prop_placements,
+            prop_bytes,
             script_audio,
         };
         let mut acts = self.hs_vm.step(script_bytes, &view);
@@ -4782,8 +4805,8 @@ mod phase10d_props_tests {
                 saw_look_help = true;
             }
             for o in &w.hs_vm.obj_overrides {
-                if o.anim_mode == hs_vm::HS_ANIM_CUSTOM { saw_custom_anim = true; }
-                if o.anim_mode == hs_vm::HS_ANIM_RECORDING { saw_recording = true; }
+                if hs_vm::is_custom_animation(o.anim_mode) { saw_custom_anim = true; }
+                if hs_vm::is_recording(o.anim_mode) { saw_recording = true; }
                 if o.attached_to != u16::MAX { saw_attachment = true; }
             }
         }
@@ -5212,9 +5235,34 @@ mod tier2_opence_parity_tests {
         let mut saw_cryotube_opened = false;
         let mut saw_crewman_model = false;
         let mut johnson_max_dist = 0.0f32;
+        let check_gaits = prop_mdls[keyes_pl.model_index as usize].motion_page != 0;
+        let id_runner = find_name(obj_names, "grunt_1");
+        let id_jeep = find_name(obj_names, "x10_warthog_1");
+        let mut walk_ticks = [0u32; 2];
+        let mut direct_ticks = 0u32;
 
         for t in 0..9500u32 {
-            let _acts = w.step_hs_vm_with_assets(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            let _acts = w.step_hs_vm_with_motion(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, &a10_pr, sa_entries, 16, false);
+            // The tracking shot looks away from the formation's initial
+            // positions, so a shortened pep_run leaves only floor in view.
+            if check_gaits && t == 4650 {
+                let (pos, _) = w.hs_vm.resolve_obj_world_pose(id_runner, prop_pls).unwrap();
+                assert!((-26.1..-25.8).contains(&pos[0]), "runner missed the shot: {pos:?}");
+                let (hog, _) = w.hs_vm.resolve_obj_world_pose(id_jeep, prop_pls).unwrap();
+                assert!((hog[2] - 1.31).abs() < 0.05, "ground recording changed altitude: {hog:?}");
+            }
+            for (i, id) in [id_keyes, id_johnson].iter().copied().enumerate() {
+                if let Some(o) = w.hs_vm.get_obj_override(id) {
+                    if o.is_moving && !o.seated && o.cut_anim_idx == u16::MAX
+                        && (!check_gaits || o.anim_mode == hs_vm::HS_ANIM_WALK)
+                    {
+                        walk_ticks[i] += 1;
+                    }
+                    if o.anim_mode == hs_vm::HS_ANIM_CUSTOM_DIRECT && o.cut_anim_idx != u16::MAX {
+                        direct_ticks += 1;
+                    }
+                }
+            }
             if let Some(ko) = w.hs_vm.get_obj_override(id_keyes) {
                 if ko.mouth_aperture > max_keyes_mouth { max_keyes_mouth = ko.mouth_aperture; }
             }
@@ -5251,6 +5299,9 @@ mod tier2_opence_parity_tests {
                 break;
             }
         }
+        assert!(walk_ticks.iter().all(|&n| n >= 30), "both bridge and hangar need a full walking cycle");
+        assert!(direct_ticks > 0, "x10 must include unblended scripted animations");
+        std::println!("A10 MOTION Keyes={} Johnson={} direct={}", walk_ticks[0], walk_ticks[1], direct_ticks);
         std::println!(
             "A10 PARITY: mouth_clips={} keyes_mouth={:.2} cortana_seen={} cortana_mouth={:.2} near_clip={} johnson_max_d={:.2} cryo_seated={} cryo_open={} crewman_model={}",
             mclips.len(), max_keyes_mouth, saw_cortana, max_cortana_mouth, max_near_clip_override_seen,
@@ -5414,7 +5465,7 @@ mod tier2_opence_parity_tests {
         };
 
         for t in 0..7600u32 {
-            let _acts = w.step_hs_vm_with_assets(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            let _acts = w.step_hs_vm_with_motion(&a10_sc, encs, squads, spawns, fps, obj_names, prop_pls, &a10_pr, sa_entries, 16, false);
             if t >= 6600 {
                 w.step_command_lists(&a10_sc, &[]);
                 w.snap_hs_bipeds_and_riders(&col, &a10_sc, prop_pls);

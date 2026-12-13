@@ -163,6 +163,18 @@ fn unpack_ai_list(v: i32) -> (i16, i16) {
 pub const HS_ANIM_IDLE: u8 = 0;
 pub const HS_ANIM_CUSTOM: u8 = 1;
 pub const HS_ANIM_RECORDING: u8 = 2;
+/// A false fourth argument to custom_animation disables interpolation.
+pub const HS_ANIM_CUSTOM_DIRECT: u8 = 3;
+pub const HS_ANIM_WALK: u8 = 4;
+pub const HS_ANIM_RUN: u8 = 5;
+
+pub fn is_recording(mode: u8) -> bool {
+    matches!(mode, HS_ANIM_RECORDING | HS_ANIM_WALK | HS_ANIM_RUN)
+}
+
+pub fn is_custom_animation(mode: u8) -> bool {
+    matches!(mode, HS_ANIM_CUSTOM | HS_ANIM_CUSTOM_DIRECT)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct HsObjOverride {
@@ -377,6 +389,7 @@ pub struct HsWorldView<'a> {
     pub groups: crate::groups::AiGroups<'a>,
     pub original_counts: &'a [u16],
     pub object_names: &'a [pack_format::prop_pack::PackObjectName],
+    pub prop_bytes: &'a [u8],
     pub prop_placements: &'a [pack_format::prop_pack::PackPropPlacement],
     pub script_audio: &'a [pack_format::ScriptAudioEntry],
 }
@@ -831,6 +844,12 @@ impl HsVm {
         if let Some(i) = slot {
             let o = &mut self.obj_overrides[i];
             o.name_idx = name_idx;
+            if mode == HS_ANIM_IDLE {
+                if !is_custom_animation(o.anim_mode) { return; }
+                o.cut_anim_idx = u16::MAX;
+                o.cut_anim_tick = 0;
+                o.cut_anim_total = 0;
+            }
             o.anim_mode = mode;
             o.anim_tick = 0;
         }
@@ -1178,6 +1197,10 @@ impl HsVm {
         let obj_types = script_obj_types(bytes, hdr);
         let mouth_clips = script_mouth_clips(bytes, hdr);
         let mouth_bytes = script_mouth_bytes(bytes, hdr);
+        use pack_format::prop_pack::{parse_prop_header, prop_gait, prop_models, PROP_FLAG_GROUND_VEHICLE};
+        let models = parse_prop_header(view.prop_bytes)
+            .map(|hdr| prop_models(view.prop_bytes, hdr))
+            .unwrap_or(&[]);
         let mut finished_deletes = [u16::MAX; 8];
         let mut fin_del_cnt = 0usize;
         for o in &mut self.obj_overrides {
@@ -1224,7 +1247,7 @@ impl HsVm {
                 o.mouth_aperture *= 0.9;
                 if o.mouth_aperture < 0.01 { o.mouth_aperture = 0.0; }
             }
-            if o.anim_mode == HS_ANIM_CUSTOM && o.cut_anim_idx != u16::MAX {
+            if is_custom_animation(o.anim_mode) && o.cut_anim_idx != u16::MAX {
                 if o.cut_anim_tick < o.cut_anim_total {
                     o.cut_anim_tick = o.cut_anim_tick.saturating_add(1);
                 }
@@ -1261,8 +1284,11 @@ impl HsVm {
 
                     let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
                     let is_vehicle = ot == 1;
-                    // Vehicles with flight pitch or crouch/jump hover flags are aircraft (Pelican, Dropship, Lifepod)!
-                    let is_aircraft = is_vehicle && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
+                    let placement = view.prop_placements.iter().find(|pl| pl.name_index == o.name_idx as i16);
+                    // Ground recordings also contain view pitch. A jeep cannot
+                    // switch to aircraft physics on a look-up or look-down event.
+                    let ground = placement.is_some_and(|pl| pl.flags & PROP_FLAG_GROUND_VEHICLE != 0);
+                    let is_aircraft = is_vehicle && !ground && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
                     // 1:1 ChupathingyCE `vehicles.c:1580` `torque_scale = 0.05f` yaw inertia for aircraft
                     // + smooth human torso turning (`0.24`) for bipeds!
                     // Airborne aircraft entering a scene already in flight (first cruise throttle within 30 ticks)
@@ -1337,18 +1363,36 @@ impl HsVm {
                         let spd = 0.14f32;
                         ((cy * tx - sy * ty) * spd, (sy * tx + cy * ty) * spd, 0.0)
                     } else {
-                        // Retail Halo CE biped movement speed calibrated against `keyes_walk_1/2` & `johnson_enter/pep_5a`!
-                        // Smooth EMA velocity blending gives natural grounded starts, strides, and stops.
-                        let spd = if o.seat_state == 1 || (k0.ctrl_flags & 0x0202) != 0 {
-                            0.0155f32 // ~0.465 wu/s authentic Bungie alert/cutscene walk!
+                        // units.h bit 9 is force_alert. Bit 1 is jump.
+                        let running = o.seat_state != 1 && k0.ctrl_flags & 0x0200 == 0;
+                        let gait = placement
+                            .and_then(|p| models.get(p.model_index as usize))
+                            .map(|m| prop_gait(view.prop_bytes, m, running))
+                            .unwrap_or(&[]);
+                        if !gait.is_empty() && tx > 0.0 && tx >= ty.abs() && !o.seated {
+                            let mode = if running { HS_ANIM_RUN } else { HS_ANIM_WALK };
+                            if o.anim_mode != mode || o.anim_tick as usize >= gait.len() {
+                                o.anim_tick = 0;
+                            }
+                            o.anim_mode = mode;
+                            let [x, y] = crate::motion::root_step(gait, o.anim_tick as usize);
+                            o.vel = [cy * x - sy * y, sy * x + cy * y, 0.0];
+                            o.is_moving = true;
+                        } else if !gait.is_empty() && tx == 0.0 && ty == 0.0 {
+                            o.anim_mode = HS_ANIM_RECORDING;
+                            o.vel = [0.; 3];
+                            o.is_moving = false;
                         } else {
-                            0.032f32  // ~0.96 wu/s standard biped jog
-                        };
-                        let tvx = (cy * tx - sy * ty) * spd;
-                        let tvy = (sy * tx + cy * ty) * spd;
-                        o.vel[0] += (tvx - o.vel[0]) * 0.28;
-                        o.vel[1] += (tvy - o.vel[1]) * 0.28;
-                        o.is_moving = (o.vel[0] * o.vel[0] + o.vel[1] * o.vel[1]) > 0.000012;
+                            // Compatibility for existing packs and directional
+                            // recordings for which no base cycle was cooked.
+                            o.anim_mode = HS_ANIM_RECORDING;
+                            let spd = if running { 0.032 } else { 0.0155 };
+                            let tvx = (cy * tx - sy * ty) * spd;
+                            let tvy = (sy * tx + cy * ty) * spd;
+                            o.vel[0] += (tvx - o.vel[0]) * 0.28;
+                            o.vel[1] += (tvy - o.vel[1]) * 0.28;
+                            o.is_moving = (o.vel[0] * o.vel[0] + o.vel[1] * o.vel[1]) > 0.000012;
+                        }
                         (o.vel[0], o.vel[1], 0.0)
                     };
                     if o.has_pos {
@@ -3025,6 +3069,8 @@ impl HsVm {
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if nidx < 512 {
+                        let interpolate = a3 == HS_NODE_NONE ||
+                            self.eval_pure(a3, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
                         let mut found_clip: Option<(u16, u16)> = None;
                         if let (Some(n1), Some(n2)) = (nodes.get(a1 as usize), nodes.get(a2 as usize)) {
                             let antr_s = hs_str(bytes, hdr, n1.str_off);
@@ -3046,7 +3092,7 @@ impl HsVm {
                         self.mark_object_created(nidx);
                         if let Some(i) = self.find_or_alloc_override(nidx) {
                             let o = &mut self.obj_overrides[i];
-                            o.anim_mode = HS_ANIM_CUSTOM;
+                            o.anim_mode = if interpolate { HS_ANIM_CUSTOM } else { HS_ANIM_CUSTOM_DIRECT };
                             o.anim_tick = 0;
                             o.rec_anim_idx = u16::MAX;
                             o.is_moving = false;
@@ -3069,8 +3115,12 @@ impl HsVm {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if nidx < 512 {
                         if let Some(i) = self.find_or_alloc_override(nidx) {
-                            self.obj_overrides[i].anim_mode = HS_ANIM_IDLE;
-                            self.obj_overrides[i].rec_anim_idx = u16::MAX;
+                            let o = &mut self.obj_overrides[i];
+                            if is_recording(o.anim_mode) { o.anim_mode = HS_ANIM_IDLE; }
+                            o.rec_anim_idx = u16::MAX;
+                            o.is_moving = false;
+                            o.vel = [0.; 3];
+                            o.rec_speed = 0.;
                         }
                     }
                 }
@@ -3081,7 +3131,7 @@ impl HsVm {
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if let Some(ov) = self.get_obj_override(nidx) {
-                        if ov.anim_mode == HS_ANIM_RECORDING && ov.rec_total > ov.rec_tick {
+                        if is_recording(ov.anim_mode) && ov.rec_total > ov.rec_tick {
                             return HsVal::int((ov.rec_total - ov.rec_tick) as i32);
                         }
                         if ov.rec_anim_idx == u16::MAX {
@@ -3095,7 +3145,7 @@ impl HsVm {
                 if let Some(tn) = nodes.get(a0 as usize) {
                     let nidx = (tn.data & 0xFFFF) as u16;
                     if let Some(ov) = self.get_obj_override(nidx) {
-                        if ov.anim_mode == HS_ANIM_CUSTOM && ov.cut_anim_idx != u16::MAX {
+                        if is_custom_animation(ov.anim_mode) && ov.cut_anim_idx != u16::MAX {
                             return HsVal::int(ov.cut_anim_total.saturating_sub(ov.cut_anim_tick) as i32);
                         }
                     }
@@ -3374,4 +3424,28 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
     while d > core::f32::consts::PI { d -= core::f32::consts::TAU; }
     while d < -core::f32::consts::PI { d += core::f32::consts::TAU; }
     a + d * t
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+
+    #[test]
+    fn stopping_a_custom_animation_clears_its_pose_but_preserves_recordings() {
+        let mut vm = HsVm::EMPTY;
+        for mode in [HS_ANIM_CUSTOM, HS_ANIM_CUSTOM_DIRECT] {
+            vm.set_obj_anim(7, mode);
+            let i = vm.find_or_alloc_override(7).unwrap();
+            vm.obj_overrides[i].cut_anim_idx = 11;
+            vm.obj_overrides[i].cut_anim_total = 42;
+            vm.set_obj_anim(7, HS_ANIM_IDLE);
+            let o = vm.get_obj_override(7).unwrap();
+            assert_eq!((o.anim_mode, o.cut_anim_idx, o.cut_anim_total), (HS_ANIM_IDLE, u16::MAX, 0));
+        }
+        vm.start_obj_recording(7, 3, 180, false, false);
+        vm.set_obj_anim(7, HS_ANIM_IDLE);
+        let o = vm.get_obj_override(7).unwrap();
+        assert!(is_recording(o.anim_mode));
+        assert_eq!(o.rec_anim_idx, 3);
+    }
 }

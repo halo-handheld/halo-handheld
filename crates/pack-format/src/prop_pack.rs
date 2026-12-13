@@ -56,6 +56,7 @@ pub const PROP_FLAG_NOT_PLACED_AUTO: u16 = 1 << 0;
 pub const PROP_FLAG_SOLID_DOOR: u16 = 1 << 1;
 pub const PROP_FLAG_STARTS_OPEN: u16 = 1 << 2;
 pub const PROP_FLAG_LOCKED_CLOSED: u16 = 1 << 3;
+pub const PROP_FLAG_GROUND_VEHICLE: u16 = 1 << 4;
 
 pub const PROP_MODEL_DOUBLE_LEAF: u16 = 1 << 0;
 pub const PROP_MODEL_LIFT_DOOR: u16 = 1 << 1;
@@ -281,7 +282,8 @@ pub struct PackPropModel {
     pub sit_quat: [[i8; 4]; 11],
     /// Natural Bungie seated/driver pose joint displacement `[dx, dy, dz]` in mm per limb.
     pub sit_dpos: [[i16; 3]; 11],
-    pub _pad_sit: u16,
+    /// Alert walk followed by standing run at 30 Hz in 256-byte pages. Legacy records read as zero.
+    pub motion_page: u16,
     /// Up to 8 hashed named Xbox `mode.markers` for exact `objects_attach` / `vehicle_load_magic` placement.
     pub markers: [PackPropMarker; 8],
     /// Exact rest-pose `frame jawbone` pivot in model space for 1:1 Halo CE lip-sync (limb 11).
@@ -292,7 +294,8 @@ pub struct PackPropModel {
     pub jaw_open_dpos: [i16; 3],
     pub has_jaw: u8,
     pub lod_count: u8,
-    pub _pad_lod: u16,
+    pub walk_frames: u8,
+    pub run_frames: u8,
     pub lods: [PackPropLod; MAX_PROP_LODS],
 }
 
@@ -402,6 +405,34 @@ unsafe fn slice_at<T>(bytes: &[u8], off: u32, count: usize) -> &'_ [T] {
 pub fn prop_models<'a>(bytes: &'a [u8], hdr: &PropPackHeader) -> &'a [PackPropModel] {
     unsafe { slice_at(bytes, hdr.models_off, hdr.model_count as usize) }
 }
+
+pub fn prop_gait<'a>(
+    bytes: &'a [u8],
+    m: &PackPropModel,
+    running: bool,
+) -> &'a [crate::script_pack::PackCutAnimFrame] {
+    use crate::script_pack::PackCutAnimFrame;
+    if m.motion_page == 0 || m.flags & PROP_MODEL_BIPED == 0 {
+        return &[];
+    }
+    let (skip, count) = if running { (m.walk_frames, m.run_frames) } else { (0, m.walk_frames) };
+    if !(2..=64).contains(&count) || skip > 64 { return &[]; }
+    let offset = u32::from(m.motion_page) * 256 + u32::from(skip) * size_of::<PackCutAnimFrame>() as u32;
+    unsafe { slice_at(bytes, offset, usize::from(count)) }
+}
+
+/// Camera-relative outdoor sky transform from render_sky.c. Scaling the
+/// model alone would discard the small amount of parallax near the horizon.
+pub fn sky_transform(eye: [f32; 3], m: &PackPropModel) -> ([f32; 3], [f32; 3]) {
+    const SCALE: f32 = 1.0 / 1024.0;
+    let center = core::array::from_fn(|i| eye[i] + (m.center[i] - eye[i]) * SCALE);
+    (center, m.scale.map(|v| v * SCALE))
+}
+
+/// The outdoor sky has no depth writes. Its nearest layers can be much
+/// closer than the gameplay near plane after the sky transform.
+pub const OUTDOOR_SKY_NEAR: f32 = 0.01;
+pub const SKY_CLIP_MARGIN: f32 = 0.002;
 
 pub fn prop_parts<'a>(bytes: &'a [u8], m: &PackPropModel) -> &'a [PackPropPart] {
     unsafe { slice_at(bytes, m.part_off, m.part_count as usize) }

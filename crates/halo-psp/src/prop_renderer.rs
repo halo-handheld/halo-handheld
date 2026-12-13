@@ -35,6 +35,7 @@ const BLEND_TICKS: u8 = 6;
 struct BipedBlendSlot {
     name_idx: i16,
     last_clip_key: u32,
+    last_pos: [f32; 3],
     last_tick: u32,
     blend_rem: u8,
     prev_mats: [Mat4; 12],
@@ -44,6 +45,7 @@ struct BipedBlendSlot {
 static mut BLEND_SLOTS: [BipedBlendSlot; MAX_BLEND_SLOTS] = [BipedBlendSlot {
     name_idx: -1,
     last_clip_key: 0,
+    last_pos: [0.; 3],
     last_tick: 0,
     blend_rem: 0,
     prev_mats: [Mat4::IDENTITY; 12],
@@ -75,10 +77,16 @@ fn blend_mat4_ortho(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
     Mat4 { cols: c }
 }
 
-unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cur_mats: [Mat4; 12]) -> [Mat4; 12] {
+unsafe fn animated_pose(
+    world: &World, script: &[u8], props: &[u8], model: &PackPropModel, inst: &DrawInst,
+) -> [Mat4; 12] {
+    let name_idx = inst.name_idx;
+    let cur_tick = world.hs_vm.ticks_executed;
     if name_idx < 0 {
-        return cur_mats;
+        return eval_biped_hierarchy(world, script, model, inst, None);
     }
+    let clip_key = ((inst.cut_anim_idx as u32) << 8) | (inst.anim_mode as u32)
+        | ((inst.seated as u32) << 4) | ((inst.is_moving as u32) << 5);
     let mut slot_i: Option<usize> = None;
     let mut oldest_i: usize = 0;
     let mut oldest_t: u32 = u32::MAX;
@@ -97,7 +105,18 @@ unsafe fn apply_cross_clip_blend(name_idx: i16, clip_key: u32, cur_tick: u32, cu
     }
     let si = slot_i.unwrap_or(oldest_i);
     let sl = &mut BLEND_SLOTS[si];
-    if sl.name_idx != name_idx || cur_tick.wrapping_sub(sl.last_tick) > 30 {
+    use halo_sim::hs_vm::{HS_ANIM_WALK, HS_ANIM_RUN};
+    let elapsed = if sl.name_idx == name_idx { cur_tick.wrapping_sub(sl.last_tick) } else { u32::MAX };
+    let continuous = halo_sim::motion::continuous(sl.last_pos, inst.pos, elapsed);
+    sl.last_pos = inst.pos;
+    let gait = if matches!(inst.anim_mode, HS_ANIM_WALK | HS_ANIM_RUN)
+        && inst.is_moving && !inst.seated && inst.cut_anim_idx == u16::MAX
+    {
+        pack_format::prop_pack::prop_gait(props, model, inst.anim_mode == HS_ANIM_RUN)
+            .get(inst.anim_tick as usize)
+    } else { None };
+    let cur_mats = eval_biped_hierarchy(world, script, model, inst, gait);
+    if !continuous || inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM_DIRECT {
         sl.name_idx = name_idx;
         sl.last_clip_key = clip_key;
         sl.last_tick = cur_tick;
@@ -694,11 +713,62 @@ fn eval_jaw_bone(head_mat: &Mat4, model: &PackPropModel, mouth_aperture: f32) ->
     head_mat.mul(&m_jaw)
 }
 
+type Pose = pack_format::script_pack::PackCutAnimFrame;
+
+fn sample_pose(model: &PackPropModel, inst: &DrawInst, fr0: &Pose, fr1: &Pose, frac: f32, m_root: Mat4) -> [Mat4; 12] {
+    let piv = &model.limb_pivots;
+    let inv127 = 1.0 / 127.0;
+    let mut out = [Mat4::IDENTITY; 12];
+    for li in 0..11 {
+        let q0 = [
+            fr0.limb_quat[li][0] as f32 * inv127,
+            fr0.limb_quat[li][1] as f32 * inv127,
+            fr0.limb_quat[li][2] as f32 * inv127,
+            fr0.limb_quat[li][3] as f32 * inv127,
+        ];
+        let q1 = [
+            fr1.limb_quat[li][0] as f32 * inv127,
+            fr1.limb_quat[li][1] as f32 * inv127,
+            fr1.limb_quat[li][2] as f32 * inv127,
+            fr1.limb_quat[li][3] as f32 * inv127,
+        ];
+        let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+        let sgn = if dot < 0.0 { -1.0 } else { 1.0 };
+        let mut dq = [
+            q0[0] + (q1[0] * sgn - q0[0]) * frac,
+            q0[1] + (q1[1] * sgn - q0[1]) * frac,
+            q0[2] + (q1[2] * sgn - q0[2]) * frac,
+            q0[3] + (q1[3] * sgn - q0[3]) * frac,
+        ];
+        let lsq = dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3];
+        if lsq > 1e-6 {
+            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            dq[0] *= inv; dq[1] *= inv; dq[2] *= inv; dq[3] *= inv;
+        } else {
+            dq = [0.0, 0.0, 0.0, 1.0];
+        }
+        let dp = [
+            ((fr0.limb_dpos[li][0] as f32) + (fr1.limb_dpos[li][0] as f32 - fr0.limb_dpos[li][0] as f32) * frac) * 0.001,
+            ((fr0.limb_dpos[li][1] as f32) + (fr1.limb_dpos[li][1] as f32 - fr0.limb_dpos[li][1] as f32) * frac) * 0.001,
+            ((fr0.limb_dpos[li][2] as f32) + (fr1.limb_dpos[li][2] as f32 - fr0.limb_dpos[li][2] as f32) * frac) * 0.001,
+        ];
+        let bp = piv[li];
+        // Exact Bungie global skinning + cumulative frame_info root motion!
+        let m_local = Mat4::from_translation(Vec3::new(bp[0] + dp[0], bp[1] + dp[1], bp[2] + dp[2]))
+            .mul(&Mat4::from_quat(dq))
+            .mul(&Mat4::from_translation(Vec3::new(-bp[0], -bp[1], -bp[2])));
+        out[li] = m_root.mul(&m_local);
+    }
+    out[11] = eval_jaw_bone(&out[2], model, inst.mouth_aperture);
+    out
+}
+
 fn eval_biped_hierarchy(
     world: &World,
     script_bytes: &[u8],
     model: &PackPropModel,
     inst: &DrawInst,
+    gait: Option<&Pose>,
 ) -> [Mat4; 12] {
     let piv = &model.limb_pivots;
     let inv127 = 1.0f32 / 127.0;
@@ -722,59 +792,23 @@ fn eval_biped_hierarchy(
                     let fr0 = &frames[fs + f0];
                     let fr1 = &frames[fs + f1];
                     // Apply cumulative `animation->frame_info` root displacement & yaw turn (OpenCE)!
-                    let rpx = ((fr0.root_pos[0] as f32) + ((fr1.root_pos[0] - fr0.root_pos[0]) as f32) * frac) * 0.001;
-                    let rpy = ((fr0.root_pos[1] as f32) + ((fr1.root_pos[1] - fr0.root_pos[1]) as f32) * frac) * 0.001;
-                    let rpz = ((fr0.root_pos[2] as f32) + ((fr1.root_pos[2] - fr0.root_pos[2]) as f32) * frac) * 0.001;
-                    let ryaw = ((fr0.root_yaw as f32) + ((fr1.root_yaw - fr0.root_yaw) as f32) * frac) * 0.001;
+                    let rpx = ((fr0.root_pos[0] as f32) + (fr1.root_pos[0] as f32 - fr0.root_pos[0] as f32) * frac) * 0.001;
+                    let rpy = ((fr0.root_pos[1] as f32) + (fr1.root_pos[1] as f32 - fr0.root_pos[1] as f32) * frac) * 0.001;
+                    let rpz = ((fr0.root_pos[2] as f32) + (fr1.root_pos[2] as f32 - fr0.root_pos[2] as f32) * frac) * 0.001;
+                    let ryaw = ((fr0.root_yaw as f32) + (fr1.root_yaw as f32 - fr0.root_yaw as f32) * frac) * 0.001;
                     let m_root = Mat4::from_translation(Vec3::new(rpx, rpy, rpz))
                         .mul(&Mat4::from_rotation_z(ryaw));
 
-                    let mut out = [Mat4::IDENTITY; 12];
-                    for li in 0..11 {
-                        let q0 = [
-                            fr0.limb_quat[li][0] as f32 * inv127,
-                            fr0.limb_quat[li][1] as f32 * inv127,
-                            fr0.limb_quat[li][2] as f32 * inv127,
-                            fr0.limb_quat[li][3] as f32 * inv127,
-                        ];
-                        let q1 = [
-                            fr1.limb_quat[li][0] as f32 * inv127,
-                            fr1.limb_quat[li][1] as f32 * inv127,
-                            fr1.limb_quat[li][2] as f32 * inv127,
-                            fr1.limb_quat[li][3] as f32 * inv127,
-                        ];
-                        let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
-                        let sgn = if dot < 0.0 { -1.0 } else { 1.0 };
-                        let mut dq = [
-                            q0[0] + (q1[0] * sgn - q0[0]) * frac,
-                            q0[1] + (q1[1] * sgn - q0[1]) * frac,
-                            q0[2] + (q1[2] * sgn - q0[2]) * frac,
-                            q0[3] + (q1[3] * sgn - q0[3]) * frac,
-                        ];
-                        let lsq = dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3];
-                        if lsq > 1e-6 {
-                            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
-                            dq[0] *= inv; dq[1] *= inv; dq[2] *= inv; dq[3] *= inv;
-                        } else {
-                            dq = [0.0, 0.0, 0.0, 1.0];
-                        }
-                        let dp = [
-                            ((fr0.limb_dpos[li][0] as f32) + ((fr1.limb_dpos[li][0] - fr0.limb_dpos[li][0]) as f32) * frac) * 0.001,
-                            ((fr0.limb_dpos[li][1] as f32) + ((fr1.limb_dpos[li][1] - fr0.limb_dpos[li][1]) as f32) * frac) * 0.001,
-                            ((fr0.limb_dpos[li][2] as f32) + ((fr1.limb_dpos[li][2] - fr0.limb_dpos[li][2]) as f32) * frac) * 0.001,
-                        ];
-                        let bp = piv[li];
-                        // Exact Bungie global skinning + cumulative frame_info root motion!
-                        let m_local = Mat4::from_translation(Vec3::new(bp[0] + dp[0], bp[1] + dp[1], bp[2] + dp[2]))
-                            .mul(&Mat4::from_quat(dq))
-                            .mul(&Mat4::from_translation(Vec3::new(-bp[0], -bp[1], -bp[2])));
-                        out[li] = m_root.mul(&m_local);
-                    }
-                    out[11] = eval_jaw_bone(&out[2], model, inst.mouth_aperture);
-                    return out;
+                    return sample_pose(model, inst, fr0, fr1, frac, m_root);
                 }
             }
         }
+    }
+
+    if let Some(pose) = gait {
+        // The recording already translated the actor. Applying animation
+        // root motion here as well would cause foot sliding and drift.
+        return sample_pose(model, inst, pose, pose, 0.0, Mat4::IDENTITY);
     }
 
     // 1. Build base natural Bungie pose (`sit_quat` when seated in vehicle/chair, else `idle_quat`) from cooked `.antr`!
@@ -812,9 +846,9 @@ fn eval_biped_hierarchy(
     // 2. Layer subtle hierarchical breathing / walking / seated articulation ON TOP of the natural Bungie idle pose!
     let mut root_delta = Vec3::ZERO;
     let mut e = [[0.0f32; 3]; 11];
-    let phase = ((world.hs_vm.ticks_executed.wrapping_add(inst.anim_tick as u32) as f32)
+    let phase = ((world.hs_vm.ticks_executed as f32)
         + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
-    let is_talking = inst.anim_mode == halo_sim::hs_vm::HS_ANIM_CUSTOM || world.hs_vm.active_sound_ticks > 0;
+    let is_talking = inst.speaking;
     let is_walking = inst.is_moving && !inst.seated;
 
     let walk_cadence = phase * 3.6;
@@ -912,6 +946,7 @@ struct DrawInst {
     scale: f32,
     anim_mode: u8,
     anim_tick: u16,
+    speaking: bool,
     name_idx: i16,
     seated: bool,
     is_moving: bool,
@@ -935,6 +970,7 @@ const EMPTY_DRAW_INST: DrawInst = DrawInst {
     scale: 1.0,
     anim_mode: 0,
     anim_tick: 0,
+    speaking: false,
     name_idx: -1,
     seated: false,
     is_moving: false,
@@ -1266,7 +1302,7 @@ pub unsafe fn draw_world_props(
         }
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
         let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
-        let anim_tick = ov.map_or(0u16, |o| o.anim_tick);
+        let speaking = ov.is_some_and(|o| o.speak_sound_hash != 0 && o.speak_tick != 0);
         let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
         let dx = wc[0] - cam_pos[0];
         let dy = wc[1] - cam_pos[1];
@@ -1328,7 +1364,8 @@ pub unsafe fn draw_world_props(
             open_pos: ov.map_or(0.0, |o| o.open_pos),
             scale: obj_scale,
             anim_mode,
-            anim_tick,
+            anim_tick: ov.map_or(0, |o| o.anim_tick),
+            speaking,
             name_idx: pl.name_index,
             seated,
             is_moving: ov.map_or(false, |o| o.is_moving),
@@ -1380,6 +1417,7 @@ pub unsafe fn draw_world_props(
             scale: 1.0,
             anim_mode: 0,
             anim_tick: 0,
+            speaking: false,
             name_idx: m.name_index,
             seated: false,
             is_moving: false,
@@ -1431,6 +1469,7 @@ pub unsafe fn draw_world_props(
             scale: 1.0,
             anim_mode: 0,
             anim_tick: 0,
+            speaking: false,
             name_idx: -1,
             seated: false,
             is_moving: false,
@@ -1538,19 +1577,13 @@ pub unsafe fn draw_world_props(
     // `(name_idx, model_idx, biped_slot, m_world)`
     let parent_cache = &mut *(&raw mut PROP_PARENT_CACHE);
     let mut parent_cache_cnt = 0usize;
-    let cur_tick = world.hs_vm.ticks_executed;
 
     for ii in 0..cnt {
         let inst = &list[order[ii].1 as usize];
         let Some(model) = models.get(inst.model_idx as usize) else { continue };
         let mut bslot = u8::MAX;
         if (model.flags & PROP_MODEL_BIPED) != 0 && biped_slot_cnt < biped_bones.len() {
-            let raw_bones = eval_biped_hierarchy(world, script_bytes, model, inst);
-            let clip_key = ((inst.cut_anim_idx as u32) << 8)
-                | (inst.anim_mode as u32)
-                | ((inst.seated as u32) << 4)
-                | ((inst.is_moving as u32) << 5);
-            let bones = apply_cross_clip_blend(inst.name_idx, clip_key, cur_tick, raw_bones);
+            let bones = animated_pose(world, script_bytes, bytes, model, inst);
             biped_bones[biped_slot_cnt] = bones;
             bslot = biped_slot_cnt as u8;
             inst_biped_slot[ii] = bslot;
@@ -2181,7 +2214,7 @@ pub unsafe fn draw_sky_prop(
     cam_pos: [f32; 3],
     frustum_planes: &[[f32; 4]; 6],
     preferred_sky_idx: u8,
-    target_radius: f32,
+    interior_radius: Option<f32>,
     tex_changes: &mut u32,
 ) -> u32 {
     let Some(hdr) = parse_prop_header(bytes) else {
@@ -2210,13 +2243,20 @@ pub unsafe fn draw_sky_prop(
         return 0;
     }
 
-    let ex = model.center[0].abs() + model.scale[0].abs();
-    let ey = model.center[1].abs() + model.scale[1].abs();
-    let ez = model.center[2].abs() + model.scale[2].abs();
-    let max_ext = psp_math::sqrtf_approx(ex * ex + ey * ey + ez * ez)
-        .max(model.radius)
-        .max(1.0);
-    let norm_scale = (target_radius * 0.72) / max_ext;
+    let (world_center, world_scale) = if let Some(radius) = interior_radius {
+        // Space flybys and indoor views have their own depth ranges.
+        let ex = model.center[0].abs() + model.scale[0].abs();
+        let ey = model.center[1].abs() + model.scale[1].abs();
+        let ez = model.center[2].abs() + model.scale[2].abs();
+        let max_ext = psp_math::sqrtf_approx(ex * ex + ey * ey + ez * ez)
+            .max(model.radius)
+            .max(1.0);
+        let scale = (radius * 0.72) / max_ext;
+        (core::array::from_fn(|i| cam_pos[i] + model.center[i] * scale),
+         model.scale.map(|v| v * scale))
+    } else {
+        pack_format::prop_pack::sky_transform(cam_pos, model)
+    };
 
     sys::sceGuDisable(GuState::Fog);
     sys::sceGuDisable(GuState::DepthTest);
@@ -2224,17 +2264,6 @@ pub unsafe fn draw_sky_prop(
     sys::sceGuDisable(GuState::CullFace);
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
-
-    let world_center = [
-        cam_pos[0] + model.center[0] * norm_scale,
-        cam_pos[1] + model.center[1] * norm_scale,
-        cam_pos[2] + model.center[2] * norm_scale,
-    ];
-    let world_scale = [
-        model.scale[0] * norm_scale,
-        model.scale[1] * norm_scale,
-        model.scale[2] * norm_scale,
-    ];
 
     let mut tris = 0u32;
     let mut last_tex: u16 = u16::MAX;

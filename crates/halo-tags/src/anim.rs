@@ -796,6 +796,7 @@ fn extract_11_limb_clip_with_mode(
     ao: usize,
     mode_nodes: &[crate::model::ModelNode],
     max_kf_cap: usize,
+    sample_interval: usize,
 ) -> Option<ExtractedCutAnim> {
     let orig_ticks = r_u16(&map.data, ao + 0x22).unwrap_or(30).max(1);
     let ncnt = r_u16(&map.data, ao + 0x2C).unwrap_or(0) as usize;
@@ -854,7 +855,7 @@ fn extract_11_limb_clip_with_mode(
         .collect();
     let base_pose_opt = if !mode_nodes.is_empty() { Some(base_poses_storage.as_slice()) } else { None };
 
-    let max_kf = ((orig_ticks as usize + 2) / 3).clamp(1, max_kf_cap);
+    let max_kf = (orig_ticks as usize).div_ceil(sample_interval).clamp(1, max_kf_cap);
     let clip = decode_antr_clip(map, ao, 0, false, ncnt, max_kf, base_pose_opt)
         .or_else(|| decode_compressed_antr_clip(map, ao, ncnt, max_kf, bind_slice))?;
     if clip.frame_count == 0 {
@@ -1084,19 +1085,12 @@ pub fn extract_cutscene_antr_clip(
         .map(|m| m.nodes)
         .unwrap_or_default();
 
-    extract_11_limb_clip_with_mode(map, antr_path, ao, &mode_nodes, 160)
+    extract_11_limb_clip_with_mode(map, antr_path, ao, &mode_nodes, 160, 3)
 }
 
-/// Extract a biped's natural standing idle pose (`([[i8; 4]; 11], [[i16; 3]; 11])`) from its
-/// retail `.bipd` -> `.antr` tag so idle/walking/talking bipeds NEVER revert to horizontal bind T-pose!
-pub fn extract_biped_idle_pose(
-    map: &HaloMap,
-    mode_path: &str,
-    mode_nodes: &[crate::model::ModelNode],
-) -> Option<([[i8; 4]; 11], [[i16; 3]; 11])> {
-    if mode_nodes.is_empty() {
-        return None;
-    }
+/// Resolve through the biped's animation graph, including model variants
+/// whose graph is shared with the base model.
+fn biped_base_animations(map: &HaloMap, mode_path: &str) -> Option<(String, Vec<(usize, String)>)> {
     // 1. Data-driven lookup: find any `bipd` tag referencing `mode_path` at `+0x28` and read its `antr` at `+0x38`!
     let mode_tid = map
         .tags
@@ -1157,11 +1151,58 @@ pub fn extract_biped_idle_pose(
     for ai in 0..anim_cnt {
         let ao = abase + ai * 180;
         if ao + 180 > map.data.len() { break; }
+        if r_u16(&map.data, ao + 0x20)? != 0 { continue; }
         let raw = &map.data[ao..ao + 32];
         let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
         anims.push((ao, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
     }
 
+    Some((antr_path, anims))
+}
+
+/// Forward motion is sampled every simulation tick. The same frame supplies
+/// the pose and its root translation (units/bipeds.c).
+pub fn extract_biped_gaits(
+    map: &HaloMap,
+    mode_path: &str,
+    nodes: &[crate::model::ModelNode],
+) -> [Option<ExtractedCutAnim>; 2] {
+    let Some((graph, anims)) = biped_base_animations(map, mode_path) else {
+        return [None, None];
+    };
+    ["alert", "stand"].map(|seat| {
+        for stance in ["unarmed", "rifle", "pistol"] {
+            let key = format!("{seat} {stance} move-front");
+            for (ao, name) in &anims {
+                if name.split('%').next() != Some(key.as_str()) { continue; }
+                let ticks = r_u16(&map.data, *ao + 0x22)?;
+                if !(2..=64).contains(&ticks) { continue; }
+                let Some(clip) = extract_11_limb_clip_with_mode(map, &graph, *ao, nodes, 64, 1) else {
+                    continue;
+                };
+                if clip.limb_quats.len() == ticks as usize
+                    && clip.limb_quats.windows(2).any(|q| q[0] != q[1])
+                    && clip.root_pos.last().is_some_and(|v| v[0] > 0)
+                {
+                    return Some(clip);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Extract a biped's natural standing idle pose (`([[i8; 4]; 11], [[i16; 3]; 11])`) from its
+/// retail `.bipd` -> `.antr` tag so idle/walking/talking bipeds NEVER revert to horizontal bind T-pose!
+pub fn extract_biped_idle_pose(
+    map: &HaloMap,
+    mode_path: &str,
+    mode_nodes: &[crate::model::ModelNode],
+) -> Option<([[i8; 4]; 11], [[i16; 3]; 11])> {
+    if mode_nodes.is_empty() {
+        return None;
+    }
+    let (antr_path, anims) = biped_base_animations(map, mode_path)?;
     // Prefer relaxed unarmed standing idle -> armed standing idle -> generic standing idle (never vehicle/crouch!)
     let pats = [
         "alert unarmed idle",
@@ -1197,7 +1238,7 @@ pub fn extract_biped_idle_pose(
         }
     }
     let ao = chosen_ao?;
-    let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2)?;
+    let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2, 3)?;
     Some((clip.limb_quats[0], clip.limb_dpos[0]))
 }
 
@@ -1305,7 +1346,7 @@ pub fn extract_biped_sit_pose(
         }
     }
     let ao = chosen_ao?;
-    let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2)?;
+    let clip = extract_11_limb_clip_with_mode(map, &antr_path, ao, mode_nodes, 2, 3)?;
     Some((clip.limb_quats[0], clip.limb_dpos[0]))
 }
 

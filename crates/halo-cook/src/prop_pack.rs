@@ -1343,6 +1343,31 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             lods[lod_count - 1].min_px = 0.0;
         }
 
+        // Use the reserved bytes of the v6 model record. Old packs have
+        // zeroes here and continue to use their previous animation path.
+        let mut motion_page = 0;
+        let mut counts = [0u8; 2];
+        if is_biped {
+            let clips = halo_tags::anim::extract_biped_gaits(map, model_path, &mode.nodes);
+            if clips.iter().any(Option::is_some) {
+                let page = out.len().div_ceil(256);
+                motion_page = u16::try_from(page).ok()?;
+                out.resize(page * 256, 0);
+                for (count, clip) in counts.iter_mut().zip(clips) {
+                    let Some(clip) = clip else { continue };
+                    *count = clip.orig_ticks as u8;
+                    for (i, &limb_quat) in clip.limb_quats.iter().enumerate() {
+                        write_raw(out, &pack_format::script_pack::PackCutAnimFrame {
+                            limb_quat,
+                            limb_dpos: clip.limb_dpos[i],
+                            root_pos: clip.root_pos[i],
+                            root_yaw: clip.root_yaw[i],
+                            _pad: 0,
+                        });
+                    }
+                }
+            }
+        }
         let midx = models.len() as u16;
         models.push(PackPropModel {
             center,
@@ -1361,14 +1386,15 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             marker_count,
             sit_quat,
             sit_dpos,
-            _pad_sit: 0,
+            motion_page,
             markers,
             jaw_pivot,
             jaw_open_quat,
             jaw_open_dpos,
             has_jaw,
             lod_count: lod_count as u8,
-            _pad_lod: 0,
+            walk_frames: counts[0],
+            run_frames: counts[1],
             lods,
         });
         model_keys.push(cache_key);
@@ -1442,6 +1468,11 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         }
 
         let mut flags = extra_flags;
+        if obj.name_index >= 0 && kind == PROP_KIND_SCENERY
+            && matches!(halo_tags::gameplay::vehicle_type(map, &obj.tag_path), Some(0 | 1))
+        {
+            flags |= pack_format::prop_pack::PROP_FLAG_GROUND_VEHICLE;
+        }
         if obj.not_placed_auto {
             flags |= PROP_FLAG_NOT_PLACED_AUTO;
         }
