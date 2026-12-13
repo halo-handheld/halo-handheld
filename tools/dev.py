@@ -7,6 +7,7 @@ Usage:
   python3 tools/dev.py temp
   python3 tools/dev.py test [filter]
   python3 tools/dev.py build
+  python3 tools/dev.py probe
   python3 tools/dev.py cook <map> [--bsp 0 | --shared | --props | --scripts | --all]
   python3 tools/dev.py capture <map> --frames 1,12,60 [--out <dir>] [--flags f1,f2] [--timeout 50] [--mp4]
   python3 tools/dev.py inspect <map>
@@ -120,6 +121,25 @@ def cmd_test(args):
     if args.nocapture:
         cmd += ["--", "--nocapture"]
     run(cmd)
+
+def cmd_probe(_args):
+    """Test the link protocol and build its standalone, normal-memory EBOOT."""
+    probe = os.path.join(REPO, "tools", "adhoc-probe")
+    check_temp(enforce=True)
+    run(["cargo", "test", "--lib", "--locked"], cwd=probe)
+    check_temp(enforce=True)
+    run(["cargo", "psp", "--release"], cwd=probe)
+    out = os.path.join(probe, "target/mipsel-sony-psp/release")
+    # This mksfo overwrites DISC_ID with a retail default unless --bare is set.
+    # Keep XMB metadata, PPSSPP and the adhocctl product code in sync.
+    run(["mksfo", "--bare", "-s", "TITLE=PSP Link Check", "-s", "DISC_ID=HBLC00001",
+         "-s", "CATEGORY=MG", "-s", "DISC_VERSION=1.00", "-s", "PSP_SYSTEM_VER=1.00",
+         "-d", "BOOTABLE=1", "-d", "PARENTAL_LEVEL=1", "-d", "REGION=32768",
+         "PSP Link Check", "PARAM.SFO"], cwd=out)
+    run(["pack-pbp", "EBOOT.PBP", "PARAM.SFO", "NULL", "NULL", "NULL", "NULL",
+         "NULL", "adhoc-probe.prx", "NULL"], cwd=out)
+    pbp = os.path.join(out, "EBOOT.PBP")
+    print(f"[probe] {pbp} SHA256={sha256(pbp)}")
 
 def cmd_build(_args):
     check_temp(enforce=True)
@@ -335,6 +355,7 @@ def main():
     p_t.add_argument("--nocapture", action="store_true")
     p_t.set_defaults(fn=cmd_test)
 
+    sub.add_parser("probe").set_defaults(fn=cmd_probe)
     sub.add_parser("build").set_defaults(fn=cmd_build)
 
     p_c = sub.add_parser("cook")

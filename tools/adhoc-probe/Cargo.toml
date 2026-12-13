@@ -1,0 +1,21 @@
+[package]
+name = "adhoc-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Build a separate EBOOT, with no game code, data or high-memory requirement.
+[workspace]
+
+[target.'cfg(target_os = "psp")'.dependencies]
+psp = { git = "https://github.com/overdrivenpotato/rust-psp", rev = "0aeb0b54fff77497959fc62ac4e433d382dd11d9" }
+
+[[bin]]
+name = "adhoc-probe"
+test = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
