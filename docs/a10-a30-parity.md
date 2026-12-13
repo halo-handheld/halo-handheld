@@ -1,5 +1,7 @@
 # The Pillar of Autumn and Halo • mission audit
 
+See the [campaign update](mission-update.md) for the subsequent loader and AI changes, checkpoint compatibility and new replay results. The findings below describe the earlier build.
+
 12 December 2026 · Xbox Rev 2, build 01.10.12.2276 · PSP candidate LAUNCH-1212-2
 
 **Both missions remain open.** The strongest progression risk in Halo is the interpretation of AI groups, transport seats and encounter state. On The Pillar of Autumn the first reproducible visual defect is a camera obstruction during the bridge sequence. The first performance hotspot to investigate is the hangar. The [launch report](mission-launch-and-parity.md) covers the separate physical-device crash, hardware procedure and release gates.

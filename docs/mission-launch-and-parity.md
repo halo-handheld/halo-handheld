@@ -1,5 +1,7 @@
 # PSP campaign launch, fidelity and performance plan
 
+See the [campaign update](mission-update.md) for the subsequent loader and AI changes, checkpoint compatibility and new replay results. The findings below describe the earlier build.
+
 **12 December 2026 · PSP-3000 · Xbox v5 build 01.10.12.2276 · Rust port**
 
 **First release blocker** — The player can choose a mission and reaches difficulty selection. Confirm whether the failure occurs while drawing that screen, during the load started by confirmation, or on the first rendered scene. A frozen difficulty image can persist while the engine is already loading the level. Keep the last known runnable build and its packs together until a replacement passes the same route on hardware.
