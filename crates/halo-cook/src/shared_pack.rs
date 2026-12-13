@@ -99,30 +99,32 @@ pub fn cook_shared_pack(
     encounters: Option<&ScenarioEncounters>,
     scripts: Option<&ScenarioScripts>,
 ) -> (Vec<u8>, SharedCookStats) {
-    let specs: &[(ModelId, &str, bool)] = &[
-        (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true),
-        (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true),
-        (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false),
-        (ModelId::Elite, "characters\\elite\\elite", false),
-        (ModelId::Grunt, "characters\\grunt\\grunt", false),
-        (ModelId::Marine, "characters\\marine_armored\\marine_armored", false),
-        (ModelId::Warthog, "vehicles\\warthog\\warthog", false),
-        (ModelId::Banshee, "vehicles\\banshee\\banshee", false),
-        (ModelId::Pelican, "vehicles\\pelican\\pelican", false),
-        (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false),
-        (ModelId::Crewman, "characters\\crewman\\crewman", false),
-        (ModelId::Jackal, "characters\\jackal\\jackal", false),
-        (ModelId::Captain, "characters\\captain\\captain", false),
-        (ModelId::MarineUnarmored, "characters\\marine\\marine", false),
-        (ModelId::Cyborg, "characters\\cyborg\\cyborg", false),
-        (ModelId::Hunter, "characters\\hunter\\hunter", false),
-        (ModelId::Ghost, "vehicles\\ghost\\ghost", false),
+    let specs: &[(ModelId, &str, bool, i16)] = &[
+        (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
+        (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
+        (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false, 0),
+        (ModelId::Elite, "characters\\elite\\elite", false, 0),
+        (ModelId::Grunt, "characters\\grunt\\grunt", false, 0),
+        (ModelId::Marine, "characters\\marine_armored\\marine_armored", false, 0),
+        (ModelId::Warthog, "vehicles\\warthog\\warthog", false, 0),
+        (ModelId::Banshee, "vehicles\\banshee\\banshee", false, 0),
+        (ModelId::Pelican, "vehicles\\pelican\\pelican", false, 0),
+        (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false, 0),
+        (ModelId::Crewman, "characters\\crewman\\crewman", false, 0),
+        (ModelId::Jackal, "characters\\jackal\\jackal", false, 0),
+        (ModelId::Captain, "characters\\captain\\captain", false, 0),
+        (ModelId::MarineUnarmored, "characters\\marine\\marine", false, 0),
+        (ModelId::Cyborg, "characters\\cyborg\\cyborg", false, 0),
+        (ModelId::Hunter, "characters\\hunter\\hunter", false, 0),
+        (ModelId::Ghost, "vehicles\\ghost\\ghost", false, 0),
+        // Sergeant Avery Johnson (`sgt_johnson-100`: iconic cap, mustache, face, bare tattooed arms!)
+        (ModelId::SergeantJohnson, "characters\\marine_armored\\marine_armored", false, 100),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
-    for &(id, path, is_fp_weapon) in specs {
+    for &(id, path, is_fp_weapon, variant_num) in specs {
         let lod = if is_fp_weapon || id == ModelId::Cyborg { 4 } else { 2 };
-        if let Some(m) = map.extract_model_with_lod(path, 0, lod) {
+        if let Some(m) = map.extract_model_with_lod(path, variant_num, lod) {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
             }
@@ -131,12 +133,30 @@ pub fn cook_shared_pack(
 
     let mut textures: Vec<CookedSharedTex> = Vec::new();
     let mut model_tex_maps: Vec<Vec<u16>> = Vec::new();
+    let mut shared_tex_cache: BTreeMap<(String, u8), u16> = BTreeMap::new();
 
     let shared_cyborg_mp = map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0);
     let shared_crewman_mp = map.decode_bitmap_by_path("characters\\crewman\\bitmaps\\crewman_body_multipurpose", 0);
     for &(id, is_fp_weapon, ref m) in &extracted {
         let mut s_to_t = vec![u16::MAX; m.shaders.len()];
+        let mut used_sh = vec![false; m.shaders.len()];
+        for t in &m.triangles {
+            if t.shader_index < used_sh.len() {
+                used_sh[t.shader_index] = true;
+            }
+        }
         for (si, sh) in m.shaders.iter().enumerate() {
+            if !used_sh[si] {
+                continue;
+            }
+            let tint_tag = if id == ModelId::Cyborg { 1u8 } else if id == ModelId::Crewman { 2u8 } else { 0u8 };
+            let cache_k = (sh.path.to_ascii_lowercase(), tint_tag);
+            if !cache_k.0.is_empty() {
+                if let Some(&existing_ti) = shared_tex_cache.get(&cache_k) {
+                    s_to_t[si] = existing_ti;
+                    continue;
+                }
+            }
             if let Some(bm) = &sh.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(sh.surface_kind) as u8;
@@ -220,6 +240,9 @@ pub fn cook_shared_pack(
                         pixel_bytes: ct.swizzled_pixels,
                     });
                     s_to_t[si] = tex_idx;
+                    if !cache_k.0.is_empty() {
+                        shared_tex_cache.insert(cache_k, tex_idx);
+                    }
                 }
             }
         }
@@ -262,6 +285,7 @@ pub fn cook_shared_pack(
     }
 
     let mut model_summary = Vec::new();
+    let mut anim_table_cache: BTreeMap<(String, usize, bool), (u32, u32)> = BTreeMap::new();
     for (mi, (id, _is_fp, m)) in extracted.iter().enumerate() {
         // Compute quantization bounding box for the whole model
         let mut mn = [f32::INFINITY; 3];
@@ -318,7 +342,7 @@ pub fn cook_shared_pack(
         let antr_path = match *id {
             ModelId::Elite => Some(r"characters\elite\elite"),
             ModelId::Grunt => Some(r"characters\grunt\grunt"),
-            ModelId::Marine | ModelId::MarineUnarmored => Some(r"characters\marine\marine"),
+            ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson => Some(r"characters\marine\marine"),
             ModelId::Crewman => Some(r"characters\crewman\crewman"),
             ModelId::Jackal => Some(r"characters\jackal\jackal"),
             ModelId::Captain => Some(r"characters\captain\captain"),
@@ -330,7 +354,7 @@ pub fn cook_shared_pack(
         let mut anim_clips = antr_path
             .map(|ap| extract_character_anims_styled(map, ap, m.nodes.len(), prefer_unarmed))
             .unwrap_or_default();
-        if anim_clips.is_empty() && matches!(*id, ModelId::Crewman | ModelId::Marine | ModelId::MarineUnarmored) {
+        if anim_clips.is_empty() && matches!(*id, ModelId::Crewman | ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson) {
             anim_clips = extract_character_anims_styled(map, r"characters\marine\marine", m.nodes.len(), prefer_unarmed);
         }
         let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
@@ -437,33 +461,46 @@ pub fn cook_shared_pack(
         let parts_offset = buf.len() as u32;
         buf.extend_from_slice(bytemuck::cast_slice(&parts));
 
-        // Emit cooked `antr` skeletal animation clips (`PackAnimClip` + `PackBonePose`)
-        let mut pack_clips = Vec::with_capacity(anim_clips.len());
-        for cl in &anim_clips {
-            align16(&mut buf);
-            let poses_offset = buf.len() as u32;
-            for bp in &cl.poses {
-                let pb = PackBonePose { rot: bp.rot, pos: bp.pos };
-                buf.extend_from_slice(bytemuck::bytes_of(&pb));
+        // Emit cooked `antr` skeletal animation clips (`PackAnimClip` + `PackBonePose`),
+        // deduplicating identical animation tables shared across Marine / MarineUnarmored / SergeantJohnson!
+        let anim_cache_key = antr_path.map(|ap| (ap.to_string(), m.nodes.len(), prefer_unarmed));
+        let (anims_offset, anim_count_u32) = if let Some(ref key) = anim_cache_key {
+            if let Some(&(cached_off, cached_cnt)) = anim_table_cache.get(key) {
+                (cached_off, cached_cnt)
+            } else {
+                let mut pack_clips = Vec::with_capacity(anim_clips.len());
+                for cl in &anim_clips {
+                    align16(&mut buf);
+                    let poses_offset = buf.len() as u32;
+                    for bp in &cl.poses {
+                        let pb = PackBonePose { rot: bp.rot, pos: bp.pos };
+                        buf.extend_from_slice(bytemuck::bytes_of(&pb));
+                    }
+                    pack_clips.push(PackAnimClip {
+                        clip_kind: cl.clip_kind,
+                        frame_count: cl.frame_count as u8,
+                        node_count: cl.node_count as u8,
+                        fps: cl.fps,
+                        looping: if cl.looping { 1 } else { 0 },
+                        _pad: [0; 3],
+                        poses_offset,
+                        _pad2: 0,
+                    });
+                }
+                let off = if pack_clips.is_empty() {
+                    0
+                } else {
+                    align16(&mut buf);
+                    let o = buf.len() as u32;
+                    buf.extend_from_slice(bytemuck::cast_slice(&pack_clips));
+                    o
+                };
+                let cnt = pack_clips.len() as u32;
+                anim_table_cache.insert(key.clone(), (off, cnt));
+                (off, cnt)
             }
-            pack_clips.push(PackAnimClip {
-                clip_kind: cl.clip_kind,
-                frame_count: cl.frame_count as u8,
-                node_count: cl.node_count as u8,
-                fps: cl.fps,
-                looping: if cl.looping { 1 } else { 0 },
-                _pad: [0; 3],
-                poses_offset,
-                _pad2: 0,
-            });
-        }
-        let anims_offset = if pack_clips.is_empty() {
-            0
         } else {
-            align16(&mut buf);
-            let off = buf.len() as u32;
-            buf.extend_from_slice(bytemuck::cast_slice(&pack_clips));
-            off
+            (0u32, 0u32)
         };
 
         // Emit simplified distant LOD (`lod1`: ~25% tris) for non-FP characters & vehicles.
@@ -557,7 +594,7 @@ pub fn cook_shared_pack(
             center,
             scale,
             uv_scale: m.uv_scale,
-            anim_count: pack_clips.len() as u32,
+            anim_count: anim_count_u32,
             anims_offset,
             lod1_part_count,
             lod1_parts_offset,

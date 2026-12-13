@@ -28,12 +28,13 @@ pub const MACH_SUB_LOOK_LIGHT: u8 = 4;
 pub const MACH_SUB_SHIELD_PAD: u8 = 5;
 pub const MACH_SUB_BRIDGE_OR_BEAM: u8 = 6;
 
-// Weapon subtypes (matches WeaponKind 0..3 + Sniper=4)
+// Weapon subtypes (matches WeaponKind 0..5: AR, Pistol, PlasmaRifle, PlasmaPistol, Sniper, Needler)
 pub const WEAP_SUB_AR: u8 = 0;
 pub const WEAP_SUB_PISTOL: u8 = 1;
 pub const WEAP_SUB_PLASMA_RIFLE: u8 = 2;
 pub const WEAP_SUB_PLASMA_PISTOL: u8 = 3;
 pub const WEAP_SUB_SNIPER: u8 = 4;
+pub const WEAP_SUB_NEEDLER: u8 = 5;
 
 // Equipment subtypes
 pub const EQIP_SUB_HEALTH_PACK: u8 = 0;
@@ -42,6 +43,7 @@ pub const EQIP_SUB_FRAG_GRENADE: u8 = 2;
 pub const EQIP_SUB_AR_AMMO: u8 = 3;
 pub const EQIP_SUB_PISTOL_AMMO: u8 = 4;
 pub const EQIP_SUB_SNIPER_AMMO: u8 = 5;
+pub const EQIP_SUB_NEEDLER_AMMO: u8 = 6;
 
 pub const PROP_BLEND_OPAQUE: u8 = 0;
 pub const PROP_BLEND_ALPHA_TEST: u8 = 1;

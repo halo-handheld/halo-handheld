@@ -2599,11 +2599,11 @@ unsafe fn psp_main_inner() {
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
                             let min_far_depth = if hs_cam_active { 92.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_600 }
+                                && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_000 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
                                 && ((tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0
-                                    || (over_map_cap && depth >= 56.0));
+                                    || (over_map_cap && depth >= 72.0));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -2665,6 +2665,96 @@ unsafe fn psp_main_inner() {
                             }
                         }
 
+                        // Halo CE Outdoor Terrain Revamp: PSP GE Hardware 2x Near-Field Detail-Map Pass
+                        // (`BlendFunc(Add, DstColor, SrcColor)` = exact Xbox `senv` `2 * Src * Dst` +
+                        // `Fog(7.0, 23.0, 0x0080_8080)` = zero-pop per-pixel fade to 1.0x at 23 wu!).
+                        let mut detail_tris_used = 0u32;
+                        if is_outdoor && !hs_cam_active {
+                            let mut det_state_on = false;
+                            let mut bound_det_tex: u16 = u16::MAX;
+                            for &(ti, depth) in &ft_order[..ft_cnt] {
+                                if depth > 20.0 || detail_tris_used >= 1_400 {
+                                    break;
+                                }
+                                let tile = &far_tiles[ti];
+                                let Some(batches) = far_tile_near_batches(bytes, tile) else { continue };
+                                let tile_needs_clip = near_clip::aabb_crosses_near(
+                                    tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 1.2,
+                                );
+                                let mut tile_mat_set = false;
+                                for b in batches {
+                                    let bti = b.texture_index as usize;
+                                    if bti >= textures.len() { continue; }
+                                    let base_tx = &textures[bti];
+                                    let dti = base_tx.detail_tex_index as usize;
+                                    if base_tx.detail_scale == 0 || dti >= textures.len() || dti >= MAX_CACHED_TEXTURES || tex_pixel_ptrs[dti].is_null() {
+                                        continue;
+                                    }
+                                    let Some(verts) = batch_vertices(bytes, b) else { continue };
+                                    if detail_tris_used > 0 && detail_tris_used + (verts.len() / 3) as u32 > 1_500 { continue; }
+                                    if !det_state_on {
+                                        sys::sceGuEnable(GuState::Texture2D);
+                                        sys::sceGuEnable(GuState::Blend);
+                                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Color, BlendFactor::Color, 0, 0);
+                                        sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
+                                        sys::sceGuDepthFunc(DepthFunc::Equal);
+                                        sys::sceGuDepthMask(1);
+                                        sys::sceGuEnable(GuState::Fog);
+                                        sys::sceGuFog(6.5, 20.0, 0x0080_8080);
+                                        det_state_on = true;
+                                    }
+                                    if base_tx.detail_tex_index != bound_det_tex {
+                                        let dtx = &textures[dti];
+                                        if dtx.mip_count == TEX_FMT_DXT1 {
+                                            sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
+                                        } else {
+                                            let pal_ptr = bytes.as_ptr().add(dtx.palette_offset as usize) as *const c_void;
+                                            sys::sceGuClutLoad(32, pal_ptr);
+                                            sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                        }
+                                        sys::sceGuTexImage(MipmapLevel::None, dtx.width as i32, dtx.height as i32, dtx.width as i32, tex_pixel_ptrs[dti]);
+                                        bound_det_tex = base_tx.detail_tex_index;
+                                        bound_tex = u16::MAX - 1;
+                                        texture_changes += 1;
+                                    }
+                                    let dsc = 32.0 * (base_tx.detail_scale as f32);
+                                    sys::sceGuTexScale(dsc, dsc);
+                                    let dt = if tile_needs_clip {
+                                        tile_mat_set = false;
+                                        near_clip::draw_clipped_pack_tris(verts, tile.center, tile.scale, &frustum.planes)
+                                    } else {
+                                        if !tile_mat_set {
+                                            sys::sceGumMatrixMode(MatrixMode::Model);
+                                            sys::sceGumLoadIdentity();
+                                            let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
+                                            let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
+                                            sys::sceGumTranslate(&trans);
+                                            sys::sceGumScale(&scl);
+                                            tile_mat_set = true;
+                                        }
+                                        sys::sceGumDrawArray(
+                                            GuPrimitive::Triangles,
+                                            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                            verts.len() as i32,
+                                            ptr::null_mut(),
+                                            verts.as_ptr() as *const c_void,
+                                        );
+                                        (verts.len() / 3) as u32
+                                    };
+                                    detail_tris_used += dt;
+                                    triangles_drawn += dt;
+                                }
+                            }
+                            if det_state_on {
+                                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                                sys::sceGuTexScale(32.0, 32.0);
+                                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                                sys::sceGuDepthMask(0);
+                                sys::sceGuDisable(GuState::Blend);
+                                sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                            }
+                        }
+
                         if far_list_len > 0 {
                             // Bias coarse far heightmap slightly deeper so it NEVER Z-fights with real BSP cliffs!
                             sys::sceGuDepthRange(65480, 0);
@@ -2709,6 +2799,91 @@ unsafe fn psp_main_inner() {
                         }
                     }
 
+                    // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run 2x hardware detail pass on nearby clusters!
+                    if is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
+                        let mut det_state_on = false;
+                        let mut bound_det_tex: u16 = u16::MAX;
+                        let mut cl_det_tris = 0u32;
+                        for &(ci, dist_sq) in &vis_pairs[..vis_count] {
+                            if dist_sq > 20.0 * 20.0 || cl_det_tris >= 1_600 {
+                                break;
+                            }
+                            let cl = &clusters[ci];
+                            let Some(batches) = cluster_batches(bytes, cl) else { continue };
+                            let cl_clip = near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2);
+                            let mut mat_set = false;
+                            for b in batches {
+                                if b.preset != SurfacePreset::Opaque as u8 { continue; }
+                                let bti = b.texture_index as usize;
+                                if bti >= textures.len() { continue; }
+                                let base_tx = &textures[bti];
+                                let dti = base_tx.detail_tex_index as usize;
+                                if base_tx.detail_scale == 0 || dti >= textures.len() || dti >= MAX_CACHED_TEXTURES || tex_pixel_ptrs[dti].is_null() {
+                                    continue;
+                                }
+                                let Some(verts) = batch_vertices(bytes, b) else { continue };
+                                if !det_state_on {
+                                    sys::sceGuEnable(GuState::Texture2D);
+                                    sys::sceGuEnable(GuState::Blend);
+                                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Color, BlendFactor::Color, 0, 0);
+                                    sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
+                                    sys::sceGuDepthFunc(DepthFunc::Equal);
+                                    sys::sceGuDepthMask(1);
+                                    sys::sceGuEnable(GuState::Fog);
+                                    sys::sceGuFog(6.5, 20.0, 0x0080_8080);
+                                    det_state_on = true;
+                                }
+                                if base_tx.detail_tex_index != bound_det_tex {
+                                    let dtx = &textures[dti];
+                                    if dtx.mip_count == TEX_FMT_DXT1 {
+                                        sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
+                                    } else {
+                                        let pal_ptr = bytes.as_ptr().add(dtx.palette_offset as usize) as *const c_void;
+                                        sys::sceGuClutLoad(32, pal_ptr);
+                                        sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                    }
+                                    sys::sceGuTexImage(MipmapLevel::None, dtx.width as i32, dtx.height as i32, dtx.width as i32, tex_pixel_ptrs[dti]);
+                                    bound_det_tex = base_tx.detail_tex_index;
+                                    texture_changes += 1;
+                                }
+                                let dsc = 32.0 * (base_tx.detail_scale as f32);
+                                sys::sceGuTexScale(dsc, dsc);
+                                let dt = if cl_clip {
+                                    mat_set = false;
+                                    near_clip::draw_clipped_pack_tris(verts, cl.center, cl.scale, &frustum.planes)
+                                } else {
+                                    if !mat_set {
+                                        sys::sceGumMatrixMode(MatrixMode::Model);
+                                        sys::sceGumLoadIdentity();
+                                        let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
+                                        let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
+                                        sys::sceGumTranslate(&trans);
+                                        sys::sceGumScale(&scl);
+                                        mat_set = true;
+                                    }
+                                    sys::sceGumDrawArray(
+                                        GuPrimitive::Triangles,
+                                        VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                        verts.len() as i32,
+                                        ptr::null_mut(),
+                                        verts.as_ptr() as *const c_void,
+                                    );
+                                    (verts.len() / 3) as u32
+                                };
+                                cl_det_tris += dt;
+                                triangles_drawn += dt;
+                            }
+                        }
+                        if det_state_on {
+                            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                            sys::sceGuTexScale(32.0, 32.0);
+                            sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                            sys::sceGuDepthMask(0);
+                            sys::sceGuDisable(GuState::Blend);
+                            sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                        }
+                    }
+
                     apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
                     sys::sceGuTexScale(1.0, 1.0);
                 }
@@ -2722,6 +2897,7 @@ unsafe fn psp_main_inner() {
                 let (col, rad) = match wk {
                     WeaponKind::PlasmaRifle => ([0.16, 0.56, 0.78], 6.0),
                     WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
+                    WeaponKind::Needler => ([0.72, 0.24, 0.78], 5.5),
                     _ => ([0.68, 0.44, 0.16], 5.5),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
@@ -2807,7 +2983,7 @@ unsafe fn psp_main_inner() {
                 } else if in_cin {
                     12_000u32
                 } else {
-                    11_000u32
+                    9_800u32
                 };
                 let vis_mask_opt = if b30_vis_mask_valid { Some(&b30_vis_mask) } else { None };
                 let p_tris = prop_renderer::draw_world_props(
@@ -2970,6 +3146,7 @@ unsafe fn psp_main_inner() {
                 WeaponKind::PlasmaRifle => "PR",
                 WeaponKind::PlasmaPistol => "PP",
                 WeaponKind::SniperRifle => "SN",
+                WeaponKind::Needler => "ND",
             };
             if !menu.is_open() {
                 draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);

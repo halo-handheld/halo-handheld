@@ -329,15 +329,16 @@ pub unsafe fn load_map_props(
         return (0, 0);
     };
     SNIPER_MODEL_IDX = u16::MAX;
+    NEEDLER_MODEL_IDX = u16::MAX;
     let pls = prop_placements(slice, hdr);
     {
         for pl in pls {
-            if pl.kind == pack_format::prop_pack::PROP_KIND_WEAPON
-                && pl.subtype == pack_format::prop_pack::WEAP_SUB_SNIPER
-                && pl.model_index != u16::MAX
-            {
-                SNIPER_MODEL_IDX = pl.model_index;
-                break;
+            if pl.kind == pack_format::prop_pack::PROP_KIND_WEAPON && pl.model_index != u16::MAX {
+                if pl.subtype == pack_format::prop_pack::WEAP_SUB_SNIPER && SNIPER_MODEL_IDX == u16::MAX {
+                    SNIPER_MODEL_IDX = pl.model_index;
+                } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_NEEDLER && NEEDLER_MODEL_IDX == u16::MAX {
+                    NEEDLER_MODEL_IDX = pl.model_index;
+                }
             }
         }
     }
@@ -1387,7 +1388,7 @@ pub unsafe fn draw_world_props(
         } else {
             crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count)
         };
-        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 78.0 * 78.0 {
+        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 75.5 * 75.5 {
             lod_level = md.lod_count.saturating_sub(2);
         }
         push_inst(DrawInst {
@@ -1575,7 +1576,7 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = if in_cinematic { 130.0 } else { 88.0 };
+            let bb_bud_r = if in_cinematic { 130.0 } else { 76.0 };
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {
@@ -2277,6 +2278,7 @@ pub unsafe fn draw_world_props(
 }
 
 static mut SNIPER_MODEL_IDX: u16 = u16::MAX;
+static mut NEEDLER_MODEL_IDX: u16 = u16::MAX;
 
 #[inline]
 fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
@@ -2336,6 +2338,7 @@ pub unsafe fn draw_held_weapons(
             2 => hdr.pickup_model_idx[2], // Plasma Rifle
             3 => hdr.pickup_model_idx[3], // Plasma Pistol
             4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
+            5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
             _ => hdr.pickup_model_idx[0],
         };
         if midx == u16::MAX {

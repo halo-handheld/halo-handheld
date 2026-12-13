@@ -11,6 +11,7 @@ pub const ACTOR_JACKAL: u8 = 4;
 pub const ACTOR_CAPTAIN: u8 = 5;
 pub const ACTOR_MARINE_UNARMORED: u8 = 6;
 pub const ACTOR_HUNTER: u8 = 8;
+pub const ACTOR_JOHNSON: u8 = 9;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
@@ -19,7 +20,8 @@ pub const WPN_AR: u8 = 0;
 pub const WPN_PISTOL: u8 = 1;
 pub const WPN_PLASMA_RIFLE: u8 = 2;
 pub const WPN_PLASMA_PISTOL: u8 = 3;
-pub const WPN_NEEDLER: u8 = 4;
+pub const WPN_SNIPER: u8 = 4;
+pub const WPN_NEEDLER: u8 = 5;
 
 #[derive(Clone, Debug)]
 pub struct ExtractedSpawnPoint {
@@ -121,7 +123,9 @@ fn classify_actor_path(path: &str) -> (u8, u8, u8) {
         WPN_PLASMA_RIFLE
     } else if low.contains("plasma pistol") || low.contains("plasma_pistol") {
         WPN_PLASMA_PISTOL
-    } else if low.contains("assault rifle") || low.contains("assault_rifle") || low.contains("sniper") {
+    } else if low.contains("sniper") {
+        WPN_SNIPER
+    } else if low.contains("assault rifle") || low.contains("assault_rifle") {
         WPN_AR
     } else if low.contains("pistol") {
         WPN_PISTOL

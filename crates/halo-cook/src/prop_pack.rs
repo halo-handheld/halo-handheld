@@ -18,7 +18,7 @@ use pack_format::prop_pack::{
     fnv1a_lower, PackGameplayGlobals, PackObjectName, PackPropModel, PackPropPart,
     PackPropPlacement, PackPropTex, PackPropVert, PackStartingProfile, PackWeaponGlobals,
     PropPackHeader, EQIP_SUB_AR_AMMO, EQIP_SUB_FRAG_GRENADE, EQIP_SUB_HEALTH_PACK,
-    EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, EQIP_SUB_SNIPER_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
+    EQIP_SUB_NEEDLER_AMMO, EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, EQIP_SUB_SNIPER_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
     MACH_SUB_DECOR, MACH_SUB_DOOR_AUTO, MACH_SUB_DOOR_SCRIPTED, MACH_SUB_LOOK_LIGHT,
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
@@ -27,7 +27,7 @@ use pack_format::prop_pack::{
     PROP_MODEL_BILLBOARD_LAST, PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE,
     PackPropLod, MAX_PROP_LODS, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
-    WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
+    WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_SNIPER,
 };
 
 pub struct CookedPropStats {
@@ -105,6 +105,8 @@ fn classify_weapon_path(path: &str) -> u8 {
         WEAP_SUB_PLASMA_PISTOL
     } else if low.contains("sniper") {
         WEAP_SUB_SNIPER
+    } else if low.contains("needler") {
+        WEAP_SUB_NEEDLER
     } else {
         WEAP_SUB_AR
     }
@@ -118,6 +120,8 @@ fn classify_equipment_path(path: &str) -> u8 {
         EQIP_SUB_OVERSHIELD
     } else if low.contains("grenade") {
         EQIP_SUB_FRAG_GRENADE
+    } else if low.contains("needler") {
+        EQIP_SUB_NEEDLER_AMMO
     } else if low.contains("sniper") {
         EQIP_SUB_SNIPER_AMMO
     } else if low.contains("pistol") {
@@ -1471,6 +1475,14 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             .as_deref()
             .and_then(|mp| {
                 let mut resolved_var = obj.variant_number;
+                if resolved_var <= 0 && obj.name_index >= 0 {
+                    if let Some(nm) = raw_names.get(obj.name_index as usize) {
+                        let nlow = nm.to_ascii_lowercase();
+                        if nlow.contains("sarge") || nlow.contains("johnson") {
+                            resolved_var = 100;
+                        }
+                    }
+                }
                 if resolved_var <= 0 {
                     let mlow = mp.to_ascii_lowercase();
                     let vars = variant_cache.entry(mlow.clone()).or_insert_with(|| map.model_random_variants(mp));
@@ -1589,6 +1601,30 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     for (di, dp) in drop_paths.iter().enumerate() {
         if let Some(midx) = cook_model(dp, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
             pickup_model_idx[di] = midx;
+        }
+    }
+    // Always cook 3P Needler model on maps that contain `weapons\needler\needler` so Needler Grunts/Elites
+    // visibly hold and drop the real Covenant Needler even if no map pickup was initially placed!
+    let has_needler_pl = placements
+        .iter()
+        .any(|pl| pl.kind == PROP_KIND_WEAPON && pl.subtype == WEAP_SUB_NEEDLER && pl.model_index != u16::MAX);
+    if !has_needler_pl {
+        if let Some(midx) = cook_model("weapons\\needler\\needler", 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+            placements.push(PackPropPlacement {
+                kind: PROP_KIND_WEAPON,
+                subtype: WEAP_SUB_NEEDLER,
+                model_index: midx,
+                name_index: -1,
+                bsp_mask: 0,
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                radius: models[midx as usize].radius,
+                transition_ticks: 0,
+                open_hold_ticks: 0,
+                flags: PROP_FLAG_NOT_PLACED_AUTO,
+                power_group: -1,
+                pos_group: -1,
+            });
         }
     }
 

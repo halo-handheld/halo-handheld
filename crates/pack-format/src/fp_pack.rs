@@ -28,7 +28,7 @@ pub const FP_SPECIAL_AR_DIGIT_TENS: u8 = 1;
 pub const FP_SPECIAL_AR_DIGIT_ONES: u8 = 2;
 pub const FP_SPECIAL_EMISSIVE_CYAN: u8 = 3;
 
-pub const FP_MAX_NODES: usize = 48;
+pub const FP_MAX_NODES: usize = 64;
 
 /// Canonical FP animation clip slots (`FpAnimClip::kind`).
 #[repr(u8)]

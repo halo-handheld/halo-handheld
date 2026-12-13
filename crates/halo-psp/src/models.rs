@@ -10,7 +10,7 @@ use pack_format::{
 };
 use crate::prop_renderer::{eval_dyn_light_abgr, DynLight};
 use psp::sys::{
-    self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, MatrixMode,
+    self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, GuTexWrapMode, MatrixMode,
     MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
     TextureEffect, TexturePixelFormat, VertexType,
 };
@@ -51,6 +51,57 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
 // The supplied a10 Captain mesh references global nodes 32 and 33.
 // Individual GE draws still select at most eight bones.
 const MAX_SKEL_NODES: usize = 34;
+
+#[repr(align(16))]
+struct AlignedPlasmaTex([u16; 64 * 64]);
+
+static mut SHIELD_PLASMA_CYAN: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
+static mut SHIELD_PLASMA_GOLD: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
+static mut SHIELD_PLASMA_INIT: bool = false;
+
+/// Generate crisp tileable 64x64 Psm4444 crackling electric lightning/plasma web textures
+/// matching Halo CE `characters\elite\shaders\shield plasma` (white-core electric cyan tendrils
+/// for Elites & golden-amber crackling arcs for Spartans!).
+unsafe fn ensure_shield_plasma_textures() {
+    if SHIELD_PLASMA_INIT {
+        return;
+    }
+    const TAU: f32 = core::f32::consts::TAU;
+    for y in 0..64usize {
+        let fy = (y as f32) / 64.0;
+        for x in 0..64usize {
+            let fx = (x as f32) / 64.0;
+            let (s1, _) = halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 1.0) + 1.3 * halo_sim::sim_sin_cos(TAU * (fy * 3.0 - fx * 1.0)).0);
+            let (s2, _) = halo_sim::sim_sin_cos(TAU * (fx * 1.0 - fy * 3.0) + 1.2 * halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 2.0)).0);
+            let (s3, _) = halo_sim::sim_sin_cos(TAU * (fx * 3.0 + fy * 2.0) + 0.9 * halo_sim::sim_sin_cos(TAU * (fx * 4.0 - fy * 2.0)).0);
+            let r1 = (1.0 - s1.abs()).max(0.0);
+            let r2 = (1.0 - s2.abs()).max(0.0);
+            let r3 = (1.0 - s3.abs()).max(0.0);
+            let p1 = r1 * r1 * r1;
+            let p2 = r2 * r2 * r2;
+            let p3 = r3 * r3 * r3;
+            let arc = (p1 * p1).max(p2 * p2).max(p3 * p3 * 0.85);
+            let halo = (p1 * 0.55 + p2 * 0.55 + p3 * 0.35).min(1.0);
+            let core = (arc * 1.65).clamp(0.0, 1.0);
+            let glow = (halo * 0.65 + core * 0.85).clamp(0.0, 1.0);
+
+            let cr = ((110.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let cg = ((235.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let cb = ((255.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let ca = ((glow * 255.0).clamp(0.0, 255.0) as u16) >> 4;
+            SHIELD_PLASMA_CYAN.0[y * 64 + x] = cr | (cg << 4) | (cb << 8) | (ca << 12);
+
+            let gr = ((255.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let gg = ((195.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let gb = ((45.0 * halo + 210.0 * core).clamp(0.0, 255.0) as u16) >> 4;
+            let ga = ((glow * 245.0).clamp(0.0, 255.0) as u16) >> 4;
+            SHIELD_PLASMA_GOLD.0[y * 64 + x] = gr | (gg << 4) | (gb << 8) | (ga << 12);
+        }
+    }
+    sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_GOLD.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
+    SHIELD_PLASMA_INIT = true;
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct RigidPose {
@@ -607,6 +658,9 @@ impl SharedAssets {
         team_clut: u8,
         dyn_tint: u32,
         allow_extra_pass: bool,
+        shield_fx: u8,
+        shield_is_gold: bool,
+        shield_phase: f32,
         hand_out: Option<&mut RigidPose>,
         bound_tex: &mut u16,
         tex_changes: &mut u32,
@@ -788,6 +842,71 @@ impl SharedAssets {
                 tris += (verts.len() / 3) as u32;
             }
         }
+        // Iconic Halo CE crackling Personal Energy Shield Plasma Shell (Elites: white-cyan, Spartans: golden-amber!)
+        if shield_fx > 0 {
+            ensure_shield_plasma_textures();
+            let ptex = if shield_is_gold {
+                SHIELD_PLASMA_GOLD.0.as_ptr() as *const c_void
+            } else {
+                SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void
+            };
+            sys::sceGuEnable(GuState::Texture2D);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
+            sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
+            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+            sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
+            sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+            sys::sceGuDepthMask(1);
+            sys::sceGuDisable(GuState::CullFace);
+            *bound_tex = u16::MAX - 1;
+            *tex_changes += 1;
+
+            sys::sceGumPushMatrix();
+            let sh_scl = ScePspFVector3 { x: 1.048, y: 1.048, z: 1.032 };
+            sys::sceGumScale(&sh_scl);
+            let passes: usize = if shield_fx >= 2 { 2 } else { 1 };
+            for pass in 0..passes {
+                let u_off = if pass == 0 { (shield_phase * 1.45) % 1.0 } else { (1.0 - (shield_phase * 2.15) % 1.0) };
+                let v_off = if pass == 0 { (shield_phase * 2.35) % 1.0 } else { (shield_phase * 1.80 + 0.37) % 1.0 };
+                let t_sc = if pass == 0 { 88.0 } else { 128.0 };
+                sys::sceGuTexScale(t_sc, t_sc);
+                sys::sceGuTexOffset(u_off, v_off);
+                for part in parts {
+                    if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_SKINNED) == 0 {
+                        continue;
+                    }
+                    if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                        let bc = (part.bone_count as usize).min(8);
+                        for k in 0..8 {
+                            let global_b = if k < bc { (part.bones[k] as usize).min(MAX_SKEL_NODES - 1) } else { 0 };
+                            sys::sceGuBoneMatrix(k as u32, &ge_bones[global_b]);
+                        }
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::WEIGHT_8BIT
+                                | VertexType::WEIGHTS8
+                                | VertexType::TEXTURE_16BIT
+                                | VertexType::COLOR_5650
+                                | VertexType::VERTEX_16BIT
+                                | VertexType::TRANSFORM_3D,
+                            sverts.len() as i32,
+                            ptr::null_mut(),
+                            sverts.as_ptr() as *const c_void,
+                        );
+                        tris += (sverts.len() / 3) as u32;
+                    }
+                }
+            }
+            sys::sceGumPopMatrix();
+            sys::sceGuEnable(GuState::CullFace);
+            sys::sceGuDepthMask(0);
+            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            sys::sceGuTexScale(32.0, 32.0);
+            sys::sceGuTexOffset(0.0, 0.0);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        }
         sys::sceGuDisable(GuState::Blend);
         tris
     }
@@ -828,6 +947,7 @@ impl SharedAssets {
         let cyborg_m = self.find_model(ModelId::Cyborg);
         let hunter_m = self.find_model(ModelId::Hunter);
         let ghost_m = self.find_model(ModelId::Ghost);
+        let johnson_m = self.find_model(ModelId::SergeantJohnson);
         let gren_m = self.find_model(ModelId::FragGrenade);
         let hog_m = self.find_model(ModelId::Warthog);
         let banshee_m = self.find_model(ModelId::Banshee);
@@ -952,6 +1072,9 @@ impl SharedAssets {
                     if is_mp { 1 } else { 0 },
                     0,
                     false,
+                    0,
+                    false,
+                    0.0,
                     None,
                     &mut bound_tex,
                     tex_changes,
@@ -973,6 +1096,7 @@ impl SharedAssets {
                 13 => marine_unarm_m.or(marine_m),
                 14 => cyborg_m.or(marine_m).or(elite_m),
                 15 => hunter_m.or(elite_m),
+                17 => johnson_m.or(marine_m).or(marine_unarm_m),
                 _ => elite_m.or(grunt_m),
             }
         };
@@ -1069,7 +1193,13 @@ impl SharedAssets {
             let b = &world.bipeds[i];
             let eff_mid = if i == world.player_index { 14u8 } else { b.model_id };
             let Some(m) = resolve_bip_model(eff_mid) else { continue };
-            let flinch = if b.hit_flash_ticks > 0 { -0.14 * (b.hit_flash_ticks as f32 / 6.0) } else { 0.0 };
+            let flinch = if b.flinch_ticks > 0 && eff_mid == 11 {
+                -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)
+            } else if b.hit_flash_ticks > 0 {
+                -0.14 * ((b.hit_flash_ticks.min(6) as f32) / 6.0)
+            } else {
+                0.0
+            };
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumLoadIdentity();
             let seated_info = world.biped_vehicle(i);
@@ -1096,6 +1226,11 @@ impl SharedAssets {
                 // Seated forward posture inside Warthog / Ghost cockpit!
                 sys::sceGumRotateY(0.14);
             }
+            if b.crouching && b.health > 0.0 && seated_info.is_none() {
+                // Visible crouch/cower posture for duck-and-cover Elites & shield-crouching Jackals!
+                let cr_scl = ScePspFVector3 { x: 1.0, y: 1.0, z: 0.78 };
+                sys::sceGumScale(&cr_scl);
+            }
             if flinch != 0.0 {
                 sys::sceGumRotateY(flinch);
             }
@@ -1109,26 +1244,37 @@ impl SharedAssets {
             } else {
                 0
             };
-            // Famous Halo CE Golden-Yellow Energy Shield Recharge Shimmer + Shield-Hit Flare!
+            // Iconic Halo CE Crackling Personal Energy Shield Plasma Web (Elites: white-cyan, Spartans: golden-amber!)
             let mut force_shield_pass = false;
-            if b.max_shield > 0.0 && b.health > 0.0 {
-                if b.is_shield_recharging() {
-                    // Halo CE shield recharge shimmer: bright electric cyan-white on Elites, golden-yellow on Spartans!
+            let mut shield_fx: u8 = 0;
+            let shield_is_gold = eff_mid == 14;
+            if b.max_shield > 0.0 && b.health > 0.0 && (eff_mid == 3 || eff_mid == 14) {
+                if b.shield_depleted_ticks > 0 {
+                    btint = if shield_is_gold { 0x0050_D8FF } else { 0x00FF_E880 };
+                    force_shield_pass = true;
+                    shield_fx = 2;
+                } else if b.is_shield_recharging() {
                     let (sw, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
                     let p01 = 0.5 + 0.5 * sw;
-                    let (r, g, bl) = if b.model_id == 3 {
-                        ((110.0 + 85.0 * p01) as u32, (205.0 + 50.0 * p01) as u32, (225.0 + 30.0 * p01) as u32)
+                    let (r, g, bl) = if eff_mid == 3 {
+                        ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
                     } else {
                         ((195.0 + 60.0 * p01) as u32, (145.0 + 85.0 * p01) as u32, (18.0 + 38.0 * p01) as u32)
                     };
                     btint = (bl << 16) | (g << 8) | r;
                     force_shield_pass = true;
+                    shield_fx = 3;
                 } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
-                    // Bright golden-amber Spartan shield impact ripple (or electric cyan for Elites!)
-                    btint = if b.model_id == 3 { 0x00FF_C850 } else { 0x0048_DCFF };
+                    btint = if eff_mid == 3 { 0x00FF_D870 } else { 0x0048_DCFF };
                     force_shield_pass = true;
-                } else if btint == 0 && b.model_id == 3 && b.shield > 0.0 && d2 <= 12.0 * 12.0 {
-                    btint = 0x0044_2418;
+                    shield_fx = if b.hit_flash_ticks >= 10 { 2 } else { 1 };
+                } else if eff_mid == 3 && b.shield > 0.0 && d2 <= 20.0 * 20.0 {
+                    if b.shield < b.max_shield * 0.95 {
+                        shield_fx = 1;
+                    }
+                    if btint == 0 {
+                        btint = 0x0054_361C;
+                    }
                 }
             }
             let (draw_clip, draw_phase) = if b.health <= 0.0 {
@@ -1146,7 +1292,7 @@ impl SharedAssets {
                 && d2 <= 58.0 * 58.0
                 && i != world.player_index
                 && eff_mid != 12 // Captain Keyes unarmed
-                && (is_mp || world.ai[i].enabled || eff_mid == 5 || eff_mid == 13 || eff_mid == 3 || eff_mid == 4 || eff_mid == 11);
+                && (is_mp || world.ai[i].enabled || eff_mid == 5 || eff_mid == 13 || eff_mid == 17 || eff_mid == 3 || eff_mid == 4 || eff_mid == 11);
             if use_lod1 && m.anim_count == 0 {
                 tris += self.draw_model_lod1(m, team_clut, &mut bound_tex, tex_changes);
             } else {
@@ -1159,6 +1305,9 @@ impl SharedAssets {
                     team_clut,
                     btint,
                     force_shield_pass || (!use_lod1 && tris < 2_200),
+                    if d2 <= 32.0 * 32.0 { shield_fx } else { 0 },
+                    shield_is_gold,
+                    (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                     if want_h { Some(&mut hand_local) } else { None },
                     &mut bound_tex,
                     tex_changes,
@@ -1304,13 +1453,26 @@ impl SharedAssets {
                         wi += 6;
                         continue;
                     }
-                    let c = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_E040 } else { 0xFF60_D0FF };
+                    let c = if p.kind == ProjectileKind::Needle {
+                        0xFFFF_48FF
+                    } else if p.kind == ProjectileKind::PlasmaBolt {
+                        0xFFFF_E040
+                    } else {
+                        0xFF60_D0FF
+                    };
+                    let tail_dt = if p.kind == ProjectileKind::Needle { 0.055 } else { 0.035 };
                     let tail = [
-                        p.pos[0] - p.vel[0] * 0.035,
-                        p.pos[1] - p.vel[1] * 0.035,
-                        p.pos[2] - p.vel[2] * 0.035,
+                        p.pos[0] - p.vel[0] * tail_dt,
+                        p.pos[1] - p.vel[1] * tail_dt,
+                        p.pos[2] - p.vel[2] * tail_dt,
                     ];
-                    let w = if p.kind == ProjectileKind::PlasmaBolt { 0.024 } else { 0.012 };
+                    let w = if p.kind == ProjectileKind::Needle {
+                        0.026
+                    } else if p.kind == ProjectileKind::PlasmaBolt {
+                        0.024
+                    } else {
+                        0.012
+                    };
                     let ux = cam_up[0] * w;
                     let uy = cam_up[1] * w;
                     let uz = cam_up[2] * w;
@@ -1511,7 +1673,7 @@ impl SharedAssets {
         }
         let id = match player.weapons[player.active_weapon as usize].kind {
             WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle => ModelId::AssaultRifleFp,
-            WeaponKind::Pistol | WeaponKind::PlasmaPistol => ModelId::PistolFp,
+            WeaponKind::Pistol | WeaponKind::PlasmaPistol | WeaponKind::Needler => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;
         let mut bound_tex: u16 = u16::MAX - 1;

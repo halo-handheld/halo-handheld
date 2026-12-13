@@ -75,6 +75,7 @@ pub enum WeaponKind {
     PlasmaRifle = 2,
     PlasmaPistol = 3,
     SniperRifle = 4,
+    Needler = 5,
 }
 
 impl WeaponKind {
@@ -152,6 +153,20 @@ pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
     psp_aim_assist_rad: 0.068,
 };
 
+/// Authentic Halo CE Covenant Needler (`weapons\needler\needler`):
+/// 20-crystal magazine, accelerating fire rate (5->4->3 ticks), homing pink crystal projectiles,
+/// and iconic 7-needle Pink Supercombine explosion!
+pub const WEAPON_NEEDLER: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::Needler,
+    mag_size: 20,
+    fire_cooldown_ticks: 4,
+    reload_ticks: 54,
+    damage: 5.0,
+    range_wu: 36.0,
+    tag_aim_assist_rad: 0.085,
+    psp_aim_assist_rad: 0.135,
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct WeaponSlot {
     pub kind: WeaponKind,
@@ -177,6 +192,16 @@ pub struct Biped {
     pub max_shield: f32,
     pub shield_delay_ticks: u16,
     pub hit_flash_ticks: u8,
+    /// OpenCE `damage.c`: ticks remaining of crackling shield-pop electric arcs (`_object_shield_depleted_bit`).
+    pub shield_depleted_ticks: u8,
+    /// Jackal / biped shield-break or flank stagger timer (`> 0` exposes Jackal body behind gauntlet shield!).
+    pub flinch_ticks: u8,
+    /// Embedded Needler crystals (`>= 7` triggers Halo CE Pink Supercombine explosion!).
+    pub stuck_needles: u8,
+    pub needle_fuse_ticks: u8,
+    pub needle_owner: u16,
+    /// Sustained Needler fire counter for authentic Halo CE 5 -> 4 -> 3 tick fire-rate ramp.
+    pub needler_ramp: u8,
     pub grenades: u8,
     pub active_weapon: u8, // 0 or 1
     pub weapons: [WeaponSlot; 2],
@@ -254,6 +279,12 @@ impl Biped {
         max_shield: 75.0,
         shield_delay_ticks: 0,
         hit_flash_ticks: 0,
+        shield_depleted_ticks: 0,
+        flinch_ticks: 0,
+        stuck_needles: 0,
+        needle_fuse_ticks: 0,
+        needle_owner: 0,
+        needler_ramp: 0,
         grenades: 4,
         active_weapon: 0,
         weapons: [
@@ -318,6 +349,7 @@ impl Biped {
             WeaponKind::PlasmaRifle => &WEAPON_PLASMA_RIFLE,
             WeaponKind::PlasmaPistol => &WEAPON_PLASMA_PISTOL,
             WeaponKind::SniperRifle => &WEAPON_SNIPER,
+            WeaponKind::Needler => &WEAPON_NEEDLER,
         }
     }
 
@@ -350,17 +382,34 @@ impl Biped {
         // OpenCE `objects/damage.c`: ANY chip damage resets shield stun delay to 180 ticks (6.0s at 30 Hz)
         self.shield_delay_ticks = 180;
         self.recent_damage_ticks = 90;
-        self.hit_flash_ticks = 6;
+        let had_shield = self.shield > 0.0;
+        self.hit_flash_ticks = if had_shield { 16 } else { 8 };
         let mut rem = amount;
         if self.shield > 0.0 {
             let absorbed = rem.min(self.shield);
             self.shield -= absorbed;
             rem -= absorbed;
+            if self.shield <= 0.0 {
+                self.shield_depleted_ticks = 52;
+                self.hit_flash_ticks = 22;
+            }
         }
         if rem > 0.0 {
             let floor_hp = if self.playfight && !self.is_player { self.max_health * 0.40 } else { 0.0 };
             self.health = (self.health - rem).max(floor_hp);
         }
+    }
+
+    /// Direct health damage bypassing hand-held shields (e.g., flanking/headshotting a Jackal behind its gauntlet!).
+    pub fn apply_health_damage(&mut self, amount: f32) {
+        if self.invulnerable || amount <= 0.0 {
+            return;
+        }
+        self.wake();
+        self.recent_damage_ticks = 90;
+        self.hit_flash_ticks = 10;
+        let floor_hp = if self.playfight && !self.is_player { self.max_health * 0.40 } else { 0.0 };
+        self.health = (self.health - amount).max(floor_hp);
     }
 }
 
@@ -370,6 +419,7 @@ pub enum ProjectileKind {
     Bullet = 1,
     PlasmaBolt = 2,
     PlasmaGrenade = 3,
+    Needle = 4,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -532,6 +582,8 @@ pub struct World {
     pub pickups: [props::SimPickup; props::MAX_PICKUPS],
     pub pickup_hud: props::PickupHudState,
     pub pickup_model_idx: [u16; 9],
+    pub sniper_model_idx: u16,
+    pub needler_model_idx: u16,
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
@@ -604,6 +656,8 @@ impl World {
         }
         w.pickup_hud = props::PickupHudState::EMPTY;
         w.pickup_model_idx = [u16::MAX; 9];
+        w.sniper_model_idx = u16::MAX;
+        w.needler_model_idx = u16::MAX;
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
         for bd in &mut w.blood_decals {
@@ -669,6 +723,8 @@ impl World {
             pickups: [props::SimPickup::EMPTY; props::MAX_PICKUPS],
             pickup_hud: props::PickupHudState::EMPTY,
             pickup_model_idx: [u16::MAX; 9],
+            sniper_model_idx: u16::MAX,
+            needler_model_idx: u16::MAX,
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
@@ -1344,10 +1400,26 @@ impl World {
         }
         let b_team = b.team;
         let died = prev_hp > 0.0 && b.health <= 0.0;
+        if prev_shield > 0.0 && b.shield <= 0.0 && !b.is_player {
+            self.audio_queue.push_3d(pack_format::SoundId::ShieldDepleted, pos, 0.90);
+            let burst_col = if b.model_id == 14 { 0xFF48_DCFF } else { 0xFFFF_F098 };
+            for k in 0..6 {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(
+                    [pos[0] + ca * 0.22, pos[1] + sa * 0.22, pos[2] + 0.48],
+                    [ca * 1.9, sa * 1.9, 1.4],
+                    burst_col,
+                    0.09,
+                    12,
+                );
+            }
+        }
         if died {
             let ak = self.ai[target_idx].actor_kind;
+            let wk = self.ai[target_idx].weapon_kind;
             if b_team == TEAM_COVENANT {
-                self.spawn_enemy_weapon_drop(pos, ak);
+                self.spawn_enemy_weapon_drop(pos, ak, wk);
             }
             if !self.audio_queue.dialog_combat_played && b_team == TEAM_COVENANT {
                 self.audio_queue.dialog_combat_played = true;
@@ -1757,10 +1829,14 @@ impl World {
                         b.plasma_overheated = true;
                     }
                 }
-                // 1:1 Halo CE Plasma Rifle fire-rate ramp: accelerates from 5 -> 4 -> 3 tick cooldown as heat builds!
+                // 1:1 Halo CE Plasma Rifle & Needler accelerating fire-rate ramps (5 -> 4 -> 3 ticks)!
                 let pr_cd = if wkind == WeaponKind::PlasmaRifle {
                     let h = self.bipeds[pi].plasma_heat;
                     if h >= 0.55 { 3 } else if h >= 0.25 { 4 } else { 5 }
+                } else if wkind == WeaponKind::Needler {
+                    let r = self.bipeds[pi].needler_ramp.saturating_add(1).min(12);
+                    self.bipeds[pi].needler_ramp = r;
+                    if r >= 6 { 3 } else if r >= 3 { 4 } else { 5 }
                 } else {
                     spec.fire_cooldown_ticks
                 };
@@ -1772,9 +1848,23 @@ impl World {
                     WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
                     WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
                     WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
+                    WeaponKind::Needler => pack_format::SoundId::PlasmaPistolFire,
                     WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
                 };
                 self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
+
+                // Authentic Halo CE Covenant Needler: launches homing pink crystal projectiles (`ProjectileKind::Needle`)!
+                if wkind == WeaponKind::Needler {
+                    self.emit_sound(eye, 24.0, TEAM_HUMAN);
+                    let muzzle = [
+                        eye[0] + aim_dir[0] * 0.45,
+                        eye[1] + aim_dir[1] * 0.45,
+                        eye[2] + aim_dir[2] * 0.45 - 0.06,
+                    ];
+                    let nvel = [aim_dir[0] * 14.5, aim_dir[1] * 14.5, aim_dir[2] * 14.5];
+                    let _ = self.spawn_projectile(ProjectileKind::Needle, pi as u16, muzzle, nvel, 95);
+                    self.spawn_particle(muzzle, [aim_dir[0] * 1.2, aim_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
+                } else {
 
                 let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
                 self.emit_sound(eye, 32.0, TEAM_HUMAN);
@@ -1820,37 +1910,54 @@ impl World {
                     let head_z = self.bipeds[ti].pos[2] + if self.bipeds[ti].crouching { 0.32 } else { 0.50 };
                     let is_headshot = hp[2] >= head_z;
 
-                    // OpenCE Jackal (`actor_kind == 4`): front hemisphere physical energy shield blocks kinetic body shots!
+                    // OpenCE Jackal (`actor_kind == 4`): front gauntlet energy shield blocks frontal gunfire
+                    // unless staggered (`flinch_ticks > 0`), flanked, EMP'd, or head/hand-sniped!
                     let mut blocked_by_jackal_shield = false;
-                    if self.ai[ti].actor_kind == ai::ACTOR_JACKAL && !emp_release_fire && !is_headshot && prev_sh > 0.0 {
+                    if self.ai[ti].actor_kind == ai::ACTOR_JACKAL
+                        && !emp_release_fire
+                        && !is_headshot
+                        && prev_sh > 0.0
+                        && self.bipeds[ti].flinch_ticks == 0
+                    {
                         let (jsy, jcy) = sim_sin_cos(self.bipeds[ti].yaw);
-                        // Dot product of Jackal facing with incoming ray (-aim_dir): > 0.25 = front hemisphere!
                         let front_dot = jcy * (-aim_dir[0]) + jsy * (-aim_dir[1]);
-                        if front_dot > 0.25 {
+                        if front_dot > 0.40 {
                             blocked_by_jackal_shield = true;
                         }
                     }
 
                     if emp_release_fire {
-                        // OpenCE Plasma Pistol EMP overcharge: strips 100% of target shields in 1 hit!
                         self.bipeds[ti].shield = 0.0;
+                        self.bipeds[ti].shield_depleted_ticks = 52;
+                        if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
+                            self.bipeds[ti].flinch_ticks = 30;
+                        }
                         self.bipeds[ti].apply_damage(18.0);
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         self.last_shot_hit = true;
                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hp, 0.95);
                         self.spawn_particle(hp, [0.0, 0.0, 1.0], 0xFF40_FF60, 0.14, 10);
                     } else if blocked_by_jackal_shield {
-                        // Kinetic shot deflects off Jackal's physical gauntlet shield (small chip damage to shield only)
                         let sh_chip = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
-                            spec.damage * 1.15
+                            spec.damage * 1.65
                         } else {
-                            spec.damage * 0.20
+                            spec.damage * 0.28
                         };
                         self.bipeds[ti].shield = (self.bipeds[ti].shield - sh_chip).max(0.0);
                         self.bipeds[ti].shield_delay_ticks = 180;
-                        self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.75);
-                        self.spawn_particle(hp, [-aim_dir[0] * 1.2, -aim_dir[1] * 1.2, 0.5], 0xFFFF_B030, 0.07, 6);
+                        self.bipeds[ti].hit_flash_ticks = 14;
+                        if self.bipeds[ti].shield <= 0.0 {
+                            self.bipeds[ti].shield_depleted_ticks = 48;
+                            self.bipeds[ti].flinch_ticks = 28;
+                            self.emit_damage_audio(ti, prev_sh, prev_hp);
+                        } else {
+                            self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.80);
+                        }
+                        self.spawn_particle(hp, [-aim_dir[0] * 1.4, -aim_dir[1] * 1.4, 0.5], 0xFFFF_F070, 0.085, 8);
                     } else {
+                        if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
+                            self.bipeds[ti].flinch_ticks = self.bipeds[ti].flinch_ticks.max(24);
+                        }
                         let mut dmg = spec.damage;
                         // 1:1 Halo CE Hunter (`ACTOR_HUNTER == 8`): heavy front armor deflects bullets (0.15x),
                         // while exposed orange Lekgolo worm flesh on its back takes massive weak-spot damage (1-shot M6D Pistol)!
@@ -1876,7 +1983,11 @@ impl World {
                             // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
                             dmg *= 1.5;
                         }
-                        self.bipeds[ti].apply_damage(dmg);
+                        if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
+                            self.bipeds[ti].apply_health_damage(dmg);
+                        } else {
+                            self.bipeds[ti].apply_damage(dmg);
+                        }
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         self.last_shot_hit = true;
                         let imp_sid = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
@@ -1888,11 +1999,11 @@ impl World {
                         let pcol = if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) { 0xFF40_40FF } else { 0xFF80_FF40 };
                         self.spawn_particle(hp, [0.0, 0.0, 0.8], pcol, 0.055, 6);
                         if prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0 {
-                            // Iconic Halo CE golden-cyan shield pop burst!
-                            for k in 0..5 {
-                                let a = (k as f32) * 1.2566;
+                            let pop_col = if self.bipeds[ti].model_id == 14 { 0xFF40_E0FF } else { 0xFFFF_F098 };
+                            for k in 0..6 {
+                                let a = (k as f32) * (core::f32::consts::TAU / 6.0);
                                 let (sa, ca) = sim_sin_cos(a);
-                                self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
+                                self.spawn_particle(hp, [ca * 1.8, sa * 1.8, 1.0], pop_col, 0.10, 14);
                             }
                         }
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
@@ -1909,6 +2020,7 @@ impl World {
                         self.add_decal(wh.point, wh.normal);
                         self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
                     }
+                }
                 }
             }
 
@@ -2175,15 +2287,25 @@ impl World {
                 // Authentic Halo CE Overshield decay back toward 1.0x shield
                 b.shield = (b.shield - 2.4 * DT).max(b.max_shield);
             }
+            if b.shield_depleted_ticks > 0 {
+                b.shield_depleted_ticks -= 1;
+            }
+            if b.flinch_ticks > 0 {
+                b.flinch_ticks -= 1;
+            }
+            if b.needler_ramp > 0 && b.fire_cooldown == 0 && !cv.fire {
+                b.needler_ramp = b.needler_ramp.saturating_sub(1);
+            }
             if let Some(bp) = emit_bot_charge_fx {
                 if shield_fx_cnt < shield_fx_pts.len() {
-                    // Bright golden-yellow Halo CE shield recharge energy mote (ABGR: R=255, G=224, B=56)
-                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.35], 0xFF38_E0FF);
+                    let scol = if b.model_id == 14 { 0xFF38_E0FF } else { 0xFFFF_F088 };
+                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.42], scol);
                     shield_fx_cnt += 1;
                 }
             } else if let Some(bp) = emit_bot_depleted_spark {
                 if shield_fx_cnt < shield_fx_pts.len() {
-                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.45], 0xFF60_F0FF);
+                    let scol = if b.model_id == 14 { 0xFF60_F0FF } else { 0xFFFF_F4B0 };
+                    shield_fx_pts[shield_fx_cnt] = ([bp[0], bp[1], bp[2] + 0.48], scol);
                     shield_fx_cnt += 1;
                 }
             }
@@ -2321,7 +2443,75 @@ impl World {
             );
         }
 
-        // 3. Integrate active projectiles (grenades bounce & detonate; plasma bolts & bullets fly straight)
+        // Covenant Needler embedded-crystal timer & iconic 7-Needle Pink Supercombine Explosion!
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].stuck_needles == 0 {
+                continue;
+            }
+            let stuck = self.bipeds[bi].stuck_needles;
+            if self.bipeds[bi].needle_fuse_ticks > 0 {
+                self.bipeds[bi].needle_fuse_ticks -= 1;
+            }
+            if (self.tick_count & 3) == 0 {
+                let bp = self.bipeds[bi].pos;
+                self.spawn_particle([bp[0], bp[1], bp[2] + 0.50], [0.0, 0.0, 0.9], 0xFFFF_50FF, 0.065, 6);
+            }
+            let supercombine = stuck >= 7 && self.bipeds[bi].needle_fuse_ticks <= 34;
+            let small_pop = self.bipeds[bi].needle_fuse_ticks == 0;
+            if supercombine || small_pop {
+                let npos = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.45];
+                let owner_idx = (self.bipeds[bi].needle_owner as usize).min(MAX_BIPEDS - 1);
+                self.bipeds[bi].stuck_needles = 0;
+                self.bipeds[bi].needle_fuse_ticks = 0;
+                if supercombine {
+                    let blast_r = 3.5f32;
+                    for ti in 0..MAX_BIPEDS {
+                        if !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 {
+                            continue;
+                        }
+                        let dx = self.bipeds[ti].pos[0] - npos[0];
+                        let dy = self.bipeds[ti].pos[1] - npos[1];
+                        let dz = (self.bipeds[ti].pos[2] + 0.42) - npos[2];
+                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        if d < blast_r {
+                            let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
+                            let dmg = 145.0 * fall;
+                            let ps = self.bipeds[ti].shield;
+                            let ph = self.bipeds[ti].health;
+                            self.bipeds[ti].apply_damage(dmg);
+                            let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
+                            self.bipeds[ti].vel[0] += dx * inv_d * 3.8 * fall;
+                            self.bipeds[ti].vel[1] += dy * inv_d * 3.8 * fall;
+                            self.bipeds[ti].vel[2] += 2.6 * fall;
+                            self.bipeds[ti].on_ground = false;
+                            self.emit_damage_audio(ti, ps, ph);
+                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                                self.record_kill_and_blood(owner_idx, ti, col);
+                            }
+                        }
+                    }
+                    self.audio_queue.push_3d(pack_format::SoundId::FragExplode, npos, 1.0);
+                    self.emit_sound(npos, 38.0, self.bipeds[owner_idx].team);
+                    for k in 0..14 {
+                        let ang = (k as f32) * (core::f32::consts::TAU / 14.0);
+                        let (sa, ca) = sim_sin_cos(ang);
+                        let col_p = if (k & 1) == 0 { 0xFFFF_38FF } else { 0xFFFF_B0FF };
+                        self.spawn_particle(npos, [ca * 3.4, sa * 3.4, 2.2 + (k % 3) as f32 * 0.5], col_p, 0.22, 16);
+                    }
+                } else if self.bipeds[bi].health > 0.0 {
+                    let ps = self.bipeds[bi].shield;
+                    let ph = self.bipeds[bi].health;
+                    self.bipeds[bi].apply_damage(6.0 * (stuck as f32));
+                    self.emit_damage_audio(bi, ps, ph);
+                    if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                        self.record_kill_and_blood(owner_idx, bi, col);
+                    }
+                    self.spawn_particle(npos, [0.0, 0.0, 1.4], 0xFFFF_60FF, 0.11, 10);
+                }
+            }
+        }
+
+        // 3. Integrate active projectiles (grenades bounce & detonate; plasma bolts, bullets & homing needles)
         for i in 0..MAX_PROJECTILES {
             if !self.projectiles[i].active {
                 continue;
@@ -2521,7 +2711,43 @@ impl World {
                     self.projectiles[i].active = false;
                 }
             } else {
-                // PlasmaBolt or Bullet: straight trajectory with world & biped impact detection
+                // Homing Covenant Needler crystal steering (`weapons\needler\needle.proj`: homing=1.5708 rad/s)
+                if p.kind == ProjectileKind::Needle {
+                    let spd = sqrtf_approx(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).max(1.0);
+                    let cur_dir = [p.vel[0] / spd, p.vel[1] / spd, p.vel[2] / spd];
+                    let mut best_home: Option<([f32; 3], f32)> = None;
+                    for (bi, tb) in self.bipeds.iter().enumerate() {
+                        if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                            continue;
+                        }
+                        let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.44];
+                        let dx = tc[0] - p.pos[0];
+                        let dy = tc[1] - p.pos[1];
+                        let dz = tc[2] - p.pos[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 > 22.0 * 22.0 || d2 < 0.02 {
+                            continue;
+                        }
+                        let inv_d = 1.0 / sqrtf_approx(d2);
+                        let td = [dx * inv_d, dy * inv_d, dz * inv_d];
+                        let dot = td[0] * cur_dir[0] + td[1] * cur_dir[1] + td[2] * cur_dir[2];
+                        if dot > 0.62 && best_home.map_or(true, |(_, bd)| dot > bd) {
+                            best_home = Some((td, dot));
+                        }
+                    }
+                    if let Some((td, _)) = best_home {
+                        let turn = 0.16f32;
+                        let nx = cur_dir[0] + (td[0] - cur_dir[0]) * turn;
+                        let ny = cur_dir[1] + (td[1] - cur_dir[1]) * turn;
+                        let nz = cur_dir[2] + (td[2] - cur_dir[2]) * turn;
+                        let nl = sqrtf_approx(nx * nx + ny * ny + nz * nz).max(1e-4);
+                        p.vel = [nx / nl * spd, ny / nl * spd, nz / nl * spd];
+                    }
+                    if (self.tick_count & 1) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.15], 0xFFE8_48FF, 0.042, 4);
+                    }
+                }
+                // PlasmaBolt, Bullet, or Homing Needle: trajectory with world & biped impact detection
                 let step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
                 let step_len = sqrtf_approx(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
                 let mut hit_something = false;
@@ -2554,8 +2780,21 @@ impl World {
                     }
 
                     if let Some((bi, ht)) = hit_b {
-                        let dmg = if bi == self.player_index && owner_idx != self.player_index {
-                            // Fair, balanced Halo CE Normal enemy projectile damage (scales with Easy/Heroic/Legendary!)
+                        let is_needle = p.kind == ProjectileKind::Needle;
+                        let mut jackal_blocked = false;
+                        if self.ai[bi].actor_kind == ai::ACTOR_JACKAL
+                            && self.bipeds[bi].shield > 0.0
+                            && self.bipeds[bi].flinch_ticks == 0
+                        {
+                            let (jsy, jcy) = sim_sin_cos(self.bipeds[bi].yaw);
+                            let fdot = jcy * (-dir[0]) + jsy * (-dir[1]);
+                            if fdot > 0.40 {
+                                jackal_blocked = true;
+                            }
+                        }
+                        let dmg = if is_needle {
+                            if bi == self.player_index { 3.5 * self.enemy_damage_multiplier() } else { 5.0 }
+                        } else if bi == self.player_index && owner_idx != self.player_index {
                             let is_sniper_shot = owner_idx < MAX_BIPEDS && self.ai[owner_idx].weapon_kind == 4;
                             let base = if is_sniper_shot {
                                 18.0
@@ -2572,7 +2811,28 @@ impl World {
                         };
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
-                        self.bipeds[bi].apply_damage(dmg);
+                        if jackal_blocked {
+                            let sh_chip = if p.kind == ProjectileKind::PlasmaBolt { dmg * 1.5 } else { dmg * 0.30 };
+                            self.bipeds[bi].shield = (self.bipeds[bi].shield - sh_chip).max(0.0);
+                            self.bipeds[bi].shield_delay_ticks = 180;
+                            self.bipeds[bi].hit_flash_ticks = 14;
+                            if self.bipeds[bi].shield <= 0.0 {
+                                self.bipeds[bi].shield_depleted_ticks = 48;
+                                self.bipeds[bi].flinch_ticks = 28;
+                            }
+                        } else {
+                            if self.ai[bi].actor_kind == ai::ACTOR_JACKAL {
+                                self.bipeds[bi].apply_health_damage(dmg);
+                                self.bipeds[bi].flinch_ticks = self.bipeds[bi].flinch_ticks.max(22);
+                            } else {
+                                self.bipeds[bi].apply_damage(dmg);
+                            }
+                            if is_needle {
+                                self.bipeds[bi].stuck_needles = self.bipeds[bi].stuck_needles.saturating_add(1).min(12);
+                                self.bipeds[bi].needle_fuse_ticks = if self.bipeds[bi].stuck_needles >= 7 { 38 } else { 44 };
+                                self.bipeds[bi].needle_owner = p.owner_biped;
+                            }
+                        }
                         if bi == self.player_index {
                             let sx = self.bipeds[owner_idx].pos[0] - self.bipeds[bi].pos[0];
                             let sy = self.bipeds[owner_idx].pos[1] - self.bipeds[bi].pos[1];
@@ -2605,11 +2865,11 @@ impl World {
                             pack_format::SoundId::BulletImpact
                         };
                         self.audio_queue.push_3d(hsid, hp, 0.75);
-                        let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
+                        let spark = if p.kind == ProjectileKind::Needle { 0xFFFF_40FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
                         self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.055, 6);
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
-                        let spark = if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
+                        let spark = if p.kind == ProjectileKind::Needle { 0xFFFF_48FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
                         self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.04, 5);
                         hit_something = true;
                     } else {
@@ -3384,6 +3644,104 @@ mod phase4_ai_tests {
     }
 
     #[test]
+    fn elite_duck_and_cover_90pct_and_berserk_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [12.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[ei].alert_ticks = 300;
+        let view = AiViewParams::from_player(&w);
+        // Drop shield to 20% -> must enter TakeCover
+        w.bipeds[ei].shield = w.bipeds[ei].max_shield * 0.20;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[ei].behavior, AiBehavior::TakeCover);
+        // Recharge to 82% (< 90% OpenCE shield_fraction_emerge_attack) -> must STAY in TakeCover & crouch once evade finishes
+        w.ai[ei].evade_ticks = 0;
+        w.bipeds[ei].shield = w.bipeds[ei].max_shield * 0.82;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[ei].behavior, AiBehavior::TakeCover);
+        assert!(w.bipeds[ei].crouching, "Elite must crouch while cowering in TakeCover");
+        // Recharge to 92% (>= 90%) -> emerges to Attack!
+        w.bipeds[ei].shield = w.bipeds[ei].max_shield * 0.92;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[ei].behavior, AiBehavior::Attack);
+        // Shield pop at close range (< 6.5 wu) triggers Berserk charge!
+        w.bipeds[ei].pos = [4.0, 0.0, 0.0];
+        w.bipeds[ei].apply_damage(100.0);
+        assert!(w.bipeds[ei].shield_depleted_ticks >= 48, "Shield pop must trigger electric plasma arcs");
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.bipeds[ei].berserk, "Close-range shield pop must trigger OpenCE Elite Berserk");
+    }
+
+    #[test]
+    fn grunt_elite_death_panic_and_close_elite_rally_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let gr = w.spawn_ai_actor(3, TEAM_COVENANT, 3, [10.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let el1 = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [12.0, 1.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[gr].alert_ticks = 300;
+        // Kill leading Elite -> Grunt panics & flees!
+        w.bipeds[el1].health = 0.0;
+        w.bipeds[el1].death_ticks = 10;
+        let view = AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[gr].behavior, AiBehavior::Flee, "Grunt must panic & flee when nearby Elite dies");
+        // Spawn a fresh living Elite close by (< 6.5 wu) -> rallies Grunt back into combat!
+        let el2 = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [11.5, -1.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[el2].behavior = AiBehavior::Attack;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[gr].behavior, AiBehavior::Attack, "Close living Elite must rally non-blind-panicked Grunt");
+    }
+
+    #[test]
+    fn jackal_gauntlet_shield_directional_block_and_flank_stagger_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let jk = w.spawn_ai_actor(4, TEAM_COVENANT, 3, [6.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        assert!(w.bipeds[jk].max_shield >= 75.0, "Jackal must spawn with physical energy gauntlet shield");
+        let hp0 = w.bipeds[jk].health;
+        let sh0 = w.bipeds[jk].shield;
+        // Frontal AR shot hits gauntlet shield -> 0 HP damage, small shield chip
+        let mut cv = ControlValues::default();
+        cv.fire = true;
+        w.bipeds[w.player_index].pitch = -0.04;
+        w.tick_controls(cv, &[]);
+        assert_eq!(w.bipeds[jk].health, hp0, "Frontal bullet must not damage Jackal HP while gauntlet shield is up");
+        assert!(w.bipeds[jk].shield < sh0, "Frontal shot must chip Jackal energy shield");
+        // Flanking shot from behind deals full HP damage & staggers Jackal open!
+        w.bipeds[jk].yaw = 0.0; // Facing away from player
+        w.bipeds[w.player_index].fire_cooldown = 0;
+        w.tick_controls(cv, &[]);
+        assert!(w.bipeds[jk].health < hp0, "Flank shot must bypass Jackal shield and damage HP");
+        assert!(w.bipeds[jk].flinch_ticks > 0, "Unshielded hit must stagger/flinch Jackal open");
+    }
+
+    #[test]
+    fn needler_homing_and_7_needle_pink_supercombine_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_ai_actor(2, TEAM_COVENANT, 2, [9.0, 1.2, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[w.player_index].weapons[0] = WeaponSlot {
+            kind: WeaponKind::Needler,
+            mag_ammo: 20,
+            reserve_ammo: 80,
+        };
+        w.bipeds[w.player_index].active_weapon = 0;
+        // Fire 8 needles slightly off-axis (yaw = 0 while Elite is at y=+1.2): homing steers needles into Elite & triggers Supercombine!
+        let mut cv = ControlValues::default();
+        cv.fire = true;
+        for t in 0..85 {
+            cv.fire = t < 40;
+            w.tick_controls(cv, &[]);
+        }
+        assert!(w.bipeds[ei].health <= 0.0, "7+ homing Needler crystals must trigger lethal Pink Supercombine explosion");
+    }
+
+    #[test]
+    fn sergeant_johnson_actor_kind_and_model_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ji = w.spawn_ai_actor(ai::ACTOR_JOHNSON, TEAM_HUMAN, 0, [3.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        assert_eq!(w.bipeds[ji].model_id, pack_format::ModelId::SergeantJohnson as u8);
+        assert!(w.bipeds[ji].max_health >= 160.0);
+        assert!(!w.bipeds[ji].has_alien_blood());
+    }
+
+    #[test]
     fn a30_long_range_vision_non_foliage_los_and_magic_sight() {
         // Enemy Grunt 28 wu away (previously blind beyond 15 wu!) behind a foliage prop must spot & engage!
         let mut w = World::new([0.0, 0.0, 0.0], 0.0);
@@ -3751,6 +4109,17 @@ impl World {
         self.gameplay = hdr.gameplay;
         self.starting_profile = hdr.starting_profile;
         self.pickup_model_idx = hdr.pickup_model_idx;
+        self.sniper_model_idx = u16::MAX;
+        self.needler_model_idx = u16::MAX;
+        for pl in prop_placements(bytes, hdr) {
+            if pl.kind == PROP_KIND_WEAPON && pl.model_index != u16::MAX {
+                if pl.subtype == WEAP_SUB_SNIPER && self.sniper_model_idx == u16::MAX {
+                    self.sniper_model_idx = pl.model_index;
+                } else if pl.subtype == WEAP_SUB_NEEDLER && self.needler_model_idx == u16::MAX {
+                    self.needler_model_idx = pl.model_index;
+                }
+            }
+        }
         self.machines = [props::SimMachine::EMPTY; props::MAX_MACHINES];
         self.pickups = [props::SimPickup::EMPTY; props::MAX_PICKUPS];
         self.pickup_hud = props::PickupHudState::EMPTY;
@@ -3835,6 +4204,8 @@ impl World {
                 let (loaded, reserve) = if is_weapon {
                     if pl.subtype == WEAP_SUB_SNIPER {
                         (4, 16)
+                    } else if pl.subtype == WEAP_SUB_NEEDLER {
+                        (20, 60)
                     } else {
                         let wi = (pl.subtype as usize).min(3);
                         let wg = self.gameplay.weapons[wi];
@@ -3845,6 +4216,7 @@ impl World {
                         EQIP_SUB_AR_AMMO => (0, 60),
                         EQIP_SUB_PISTOL_AMMO => (0, 24),
                         EQIP_SUB_SNIPER_AMMO => (0, 8),
+                        EQIP_SUB_NEEDLER_AMMO => (0, 20),
                         EQIP_SUB_FRAG_GRENADE => (0, 1),
                         _ => (0, 0),
                     }
@@ -4401,13 +4773,15 @@ impl World {
         acts
     }
 
-    pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8) {
-        use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
+    pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8, weapon_kind: u8) {
+        use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
-        let (wsub, midx) = if actor_kind == ai::ACTOR_ELITE {
-            (WEAP_SUB_PLASMA_RIFLE, self.pickup_model_idx[2])
+        let (wsub, midx, loaded, res) = if weapon_kind == 5 && self.needler_model_idx != u16::MAX {
+            (WEAP_SUB_NEEDLER, self.needler_model_idx, 20u16, 40u16)
+        } else if actor_kind == ai::ACTOR_ELITE || weapon_kind == 2 {
+            (WEAP_SUB_PLASMA_RIFLE, self.pickup_model_idx[2], 65u16, 0u16)
         } else {
-            (WEAP_SUB_PLASMA_PISTOL, self.pickup_model_idx[3])
+            (WEAP_SUB_PLASMA_PISTOL, self.pickup_model_idx[3], 65u16, 0u16)
         };
         if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active) {
             *slot = props::SimPickup {
@@ -4418,8 +4792,8 @@ impl World {
                 bsp_mask: bsp_bit,
                 pos: [pos[0], pos[1], pos[2] + 0.10],
                 yaw: (self.enemy_kills_count as f32) * 1.1,
-                ammo_loaded: 65,
-                ammo_reserve: 0,
+                ammo_loaded: loaded,
+                ammo_reserve: res,
                 is_dynamic_drop: true,
             };
         }
@@ -4506,14 +4880,17 @@ impl World {
                             self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
                         }
                     }
-                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO => {
+                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO | EQIP_SUB_NEEDLER_AMMO => {
                         let want_k = match pk.subtype {
                             EQIP_SUB_AR_AMMO => WeaponKind::AssaultRifle,
                             EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
+                            EQIP_SUB_NEEDLER_AMMO => WeaponKind::Needler,
                             _ => WeaponKind::Pistol,
                         };
                         let max_res = if want_k == WeaponKind::SniperRifle {
                             24
+                        } else if want_k == WeaponKind::Needler {
+                            80
                         } else {
                             self.gameplay.weapons[want_k as usize].reserve_max
                         };
@@ -4536,7 +4913,7 @@ impl World {
                 for w in &mut self.bipeds[pi].weapons {
                     if w.kind == wk {
                         carried = true;
-                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else { self.gameplay.weapons[wk as usize].reserve_max };
+                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else if wk == WeaponKind::Needler { 80 } else { self.gameplay.weapons[wk as usize].reserve_max };
                         let avail = pk.ammo_loaded.saturating_add(pk.ammo_reserve);
                         if d2 <= 0.95 * 0.95 && max_res > 0 && w.reserve_ammo < max_res && avail > 0 {
                             let take = (max_res - w.reserve_ammo).min(avail);
@@ -4554,7 +4931,7 @@ impl World {
                         break;
                     }
                 }
-                if !carried && pk.subtype <= WEAP_SUB_SNIPER {
+                if !carried && pk.subtype <= WEAP_SUB_NEEDLER {
                     if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
                         best_swap = Some((idx, pk.subtype, d2));
                     }
@@ -4587,7 +4964,13 @@ impl World {
                         active: true,
                         is_weapon: true,
                         subtype: old_sub,
-                        model_index: self.pickup_model_idx[(old_sub as usize).min(3)],
+                        model_index: if old_sub == WEAP_SUB_SNIPER {
+                            self.sniper_model_idx
+                        } else if old_sub == WEAP_SUB_NEEDLER {
+                            self.needler_model_idx
+                        } else {
+                            self.pickup_model_idx[(old_sub as usize).min(3)]
+                        },
                         bsp_mask: bsp_bit,
                         pos: [ppos[0], ppos[1], ppos[2] + 0.12],
                         yaw: self.bipeds[pi].yaw,
@@ -4613,6 +4996,7 @@ fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
         2 => WeaponKind::PlasmaRifle,
         3 => WeaponKind::PlasmaPistol,
         4 => WeaponKind::SniperRifle,
+        5 => WeaponKind::Needler,
         _ => WeaponKind::AssaultRifle,
     }
 }

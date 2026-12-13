@@ -93,6 +93,12 @@ fn is_large_floor_shader(shader_path: &str) -> bool {
     s.contains("beach") || s.contains("sand") || s.contains("grass") || s.contains("ground") || s.contains("cliff") || s.contains("water") || s.contains("waves")
 }
 
+/// Primary outdoor valley floor / cliff shaders that benefit hugely from 256x256 PsmDxt1 (32 KB each).
+fn is_macro_terrain_shader(shader_path: &str) -> bool {
+    let s = shader_path.to_ascii_lowercase();
+    s.contains("ground") || s.contains("beach") || s.contains("cliff") || s.contains("riverbed")
+}
+
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -272,12 +278,20 @@ pub fn cook_bsp_with_pathfinding(
 
     let mut tex_is_dxt1: Vec<bool> = Vec::new();
     let mut tex_dxt1_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut tex_detail_link: Vec<(u16, u16)> = Vec::new();
+    let mut detail_tex_cache: BTreeMap<u64, u16> = BTreeMap::new();
     if opts.cook_textures {
         for (si, st) in bsp.shader_textures.iter().enumerate() {
             if let Some(bm) = &st.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(st.surface_kind) as u8;
-                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 || preset == SurfacePreset::AlphaTest as u8 || is_large_floor_shader(&st.shader_path) { 128 } else { 64 };
+                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 && is_macro_terrain_shader(&st.shader_path) && bm.width >= 256 {
+                        256
+                    } else if preset == SurfacePreset::Opaque as u8 || preset == SurfacePreset::AlphaTest as u8 || is_large_floor_shader(&st.shader_path) {
+                        128
+                    } else {
+                        64
+                    };
                     // NZ:P optimization: encode opaque 128x128 textures as PSP hardware PsmDxt1 (4 bpp, zero CLUT loads!)
                     if preset == SurfacePreset::Opaque as u8 && dim >= 128 {
                         let (dxt, mean_err) = cook_texture_psp_dxt1(&bm.rgba, bm.width, bm.height, dim, dim);
@@ -287,6 +301,7 @@ pub fn cook_bsp_with_pathfinding(
                         cooked_textures.push((texture::CookedTexture { width: dim, height: dim, palette_abgr: [0; 256], swizzled_pixels: Vec::new() }, preset));
                         tex_is_dxt1.push(true);
                         tex_dxt1_bytes.push(dxt);
+                        tex_detail_link.push((u16::MAX, 0));
                         shader_to_pack_tex[si] = pack_idx;
                     } else {
                         let mut rgba_mod;
@@ -379,10 +394,74 @@ pub fn cook_bsp_with_pathfinding(
                         cooked_textures.push((ct, preset));
                         tex_is_dxt1.push(false);
                         tex_dxt1_bytes.push(Vec::new());
+                        tex_detail_link.push((u16::MAX, 0));
                         shader_to_pack_tex[si] = pack_idx;
                     }
                 }
             }
+        }
+    }
+
+    if opts.cook_textures {
+        for (si, st) in bsp.shader_textures.iter().enumerate() {
+            let base_ti = shader_to_pack_tex[si];
+            if base_ti == u16::MAX || st.detail_scale <= 0.5 {
+                continue;
+            }
+            let Some(ref dbm) = st.detail_bitmap else { continue };
+            if dbm.width == 0 || dbm.height == 0 || dbm.rgba.is_empty() {
+                continue;
+            }
+            // Content hash to deduplicate identical detail bitmaps (e.g. `detail grass` shared across 6 shaders!)
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((dbm.width as u64) << 32) ^ (dbm.height as u64);
+            for &b in dbm.rgba.iter().step_by(17) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            let det_ti = if let Some(&existing) = detail_tex_cache.get(&h) {
+                existing
+            } else {
+                // Normalize detail map around neutral 128 (0.50 -> 1.0x in PSP `2 * Src * Dst` blend!)
+                // with crisp balanced micro-contrast (~0.56..1.47x) for razor-sharp grass blades & rock crags.
+                let mut sum_rgb = [0u64; 3];
+                let px_cnt = (dbm.rgba.len() / 4).max(1) as u64;
+                for px in dbm.rgba.chunks_exact(4) {
+                    sum_rgb[0] += px[0] as u64;
+                    sum_rgb[1] += px[1] as u64;
+                    sum_rgb[2] += px[2] as u64;
+                }
+                let mean = [
+                    (sum_rgb[0] / px_cnt).max(16) as f32,
+                    (sum_rgb[1] / px_cnt).max(16) as f32,
+                    (sum_rgb[2] / px_cnt).max(16) as f32,
+                ];
+                let mut norm_rgba = dbm.rgba.clone();
+                for px in norm_rgba.chunks_exact_mut(4) {
+                    for c in 0..3 {
+                        let rel = (px[c] as f32 - mean[c]) * 0.72 + 128.0;
+                        px[c] = rel.clamp(72.0, 188.0) as u8;
+                    }
+                    px[3] = 255;
+                }
+                let (dxt, _) = cook_texture_psp_dxt1(&norm_rgba, dbm.width, dbm.height, 128, 128);
+                let idx = cooked_textures.len() as u16;
+                cooked_textures.push((
+                    texture::CookedTexture { width: 128, height: 128, palette_abgr: [0; 256], swizzled_pixels: Vec::new() },
+                    SurfacePreset::Opaque as u8,
+                ));
+                tex_is_dxt1.push(true);
+                tex_dxt1_bytes.push(dxt);
+                tex_detail_link.push((u16::MAX, 0));
+                detail_tex_cache.insert(h, idx);
+                idx
+            };
+            // Cap scale cleanly to 480x272 PSP pixel density (`<= 144` avoids distant grass moire while keeping blades crisp!)
+            let eff_scale = if st.detail_scale > 160.0 {
+                144u16
+            } else {
+                (st.detail_scale.round() as u16).clamp(4, 144)
+            };
+            tex_detail_link[base_ti as usize] = (det_ti, eff_scale);
         }
     }
 
@@ -771,7 +850,9 @@ pub fn cook_bsp_with_pathfinding(
                 pixel_bytes: dxt.len() as u32,
                 preset: *preset,
                 mip_count: TEX_FMT_DXT1,
-                _pad: [0; 14],
+                detail_tex_index: tex_detail_link.get(ti).map(|d| d.0).unwrap_or(u16::MAX),
+                detail_scale: tex_detail_link.get(ti).map(|d| d.1).unwrap_or(0),
+                _pad: [0; 10],
             };
         } else {
             align16(&mut buf);
@@ -789,7 +870,9 @@ pub fn cook_bsp_with_pathfinding(
                 pixel_bytes: ct.swizzled_pixels.len() as u32,
                 preset: *preset,
                 mip_count: 1,
-                _pad: [0; 14],
+                detail_tex_index: tex_detail_link.get(ti).map(|d| d.0).unwrap_or(u16::MAX),
+                detail_scale: tex_detail_link.get(ti).map(|d| d.1).unwrap_or(0),
+                _pad: [0; 10],
             };
         }
     }

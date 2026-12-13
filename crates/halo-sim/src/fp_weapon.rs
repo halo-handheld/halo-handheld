@@ -100,6 +100,14 @@ impl FpWeaponController {
             (WeaponKind::SniperRifle, FpAnimState::ThrowGrenade) => 37,
             (WeaponKind::SniperRifle, FpAnimState::Posing) => 110,
 
+            (WeaponKind::Needler, FpAnimState::Firing) => 14,
+            (WeaponKind::Needler, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 54,
+            (WeaponKind::Needler, FpAnimState::Ready) => 22,
+            (WeaponKind::Needler, FpAnimState::PutAway) => 11,
+            (WeaponKind::Needler, FpAnimState::Melee) => 34,
+            (WeaponKind::Needler, FpAnimState::ThrowGrenade) => 36,
+            (WeaponKind::Needler, FpAnimState::Posing) => 96,
+
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,

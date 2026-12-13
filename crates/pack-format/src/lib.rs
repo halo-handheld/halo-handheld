@@ -79,7 +79,11 @@ pub struct PackTexture {
     /// `SurfacePreset` default for this texture's shader.
     pub preset: u8,
     pub mip_count: u8,
-    pub _pad: [u8; 14],
+    /// Optional index into `PackTexture` table for PSP hardware 2x detail-map overlay (`u16::MAX` if none).
+    pub detail_tex_index: u16,
+    /// UV multiplier for the near-field hardware 2x detail-map pass (`0` = disabled).
+    pub detail_scale: u16,
+    pub _pad: [u8; 10],
 }
 
 /// One material draw batch inside a cluster (16 bytes, sorted opaque/alpha-test -> additive/blend).
@@ -659,6 +663,8 @@ pub enum ModelId {
     Cyborg = 14,
     Hunter = 15,
     Ghost = 16,
+    /// Sergeant Avery Johnson (`marine_armored` permutation `sgt_johnson-100`: cap, face, bare tattooed arms).
+    SergeantJohnson = 17,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).

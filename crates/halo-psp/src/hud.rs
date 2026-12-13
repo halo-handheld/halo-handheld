@@ -84,7 +84,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         if !unarmed_hud {
         let low_mag = w.mag_ammo == 0
             || (w.kind == WeaponKind::AssaultRifle && w.mag_ammo <= 12)
-            || (w.kind == WeaponKind::Pistol && w.mag_ammo <= 3);
+            || (w.kind == WeaponKind::Pistol && w.mag_ammo <= 3)
+            || (w.kind == WeaponKind::Needler && w.mag_ammo <= 5);
         let ammo_flash = low_mag && ((world.tick_count / 6) & 1) == 0;
         let visor_tint = if ammo_flash { HALO_RED_ALERT } else { HALO_CYAN_BRIGHT };
 
@@ -187,6 +188,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let col = if slot < w.mag_ammo { visor_tint } else { HALO_CYAN_DIM };
                     draw_rect(sx, by0 + 3, sx + 9, by1, col);
                     draw_rect(sx + 2, by0, sx + 7, by0 + 3, col);
+                }
+                sys::sceGuEnable(GuState::Texture2D);
+            }
+            WeaponKind::Needler => {
+                // Iconic Halo CE Covenant Needler: 20 glowing pink-magenta crystal needle pips!
+                sys::sceGuDisable(GuState::Texture2D);
+                let bx0 = 11i16;
+                let by0 = 24i16;
+                let by1 = 36i16;
+                for slot in 0..20u16 {
+                    let sx = bx0 + (slot as i16) * 4;
+                    let col = if slot < w.mag_ammo { 0xFFFF_58FF } else { 0x5588_2888 };
+                    draw_rect(sx, by0 + 2, sx + 3, by1, col);
+                    draw_rect(sx + 1, by0, sx + 2, by0 + 2, col);
                 }
                 sys::sceGuEnable(GuState::Texture2D);
             }
@@ -434,6 +449,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::PlasmaRifle => (HudSpriteId::ReticlePlasmaRifle, 18i16),
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
                 WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
+                WeaponKind::Needler => (HudSpriteId::ReticlePlasmaPistol, 17i16),
             }
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
@@ -665,6 +681,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             2 => "Hold [D-RIGHT] to pick up Plasma Rifle",
             3 => "Hold [D-RIGHT] to pick up Plasma Pistol",
             4 => "Hold [D-RIGHT] to pick up Sniper Rifle",
+            5 => "Hold [D-RIGHT] to pick up Needler",
             _ => "Hold [D-RIGHT] to pick up Assault Rifle",
         };
         draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pmsg);
@@ -835,6 +852,7 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::AssaultRifle => w.mag_ammo <= 10,
         WeaponKind::Pistol => w.mag_ammo <= 2,
         WeaponKind::SniperRifle => w.mag_ammo <= 1,
+        WeaponKind::Needler => w.mag_ammo <= 5,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
 }

@@ -70,6 +70,10 @@ pub struct BspShaderTexture {
     pub shader_path: String,
     pub surface_kind: ShaderSurfaceKind,
     pub bitmap: Option<DecodedBitmap>,
+    /// Optional real Halo CE `senv` detail map (`detail grass`, `detail cliff rock`, `detail sand`) for PSP 2x detail pass.
+    pub detail_bitmap: Option<DecodedBitmap>,
+    /// Retail `senv` detail UV multiplier (0.0 if none).
+    pub detail_scale: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -696,34 +700,116 @@ impl HaloMap {
                                 self.apply_senv_bump_alpha(sh_tid, bm);
                             }
                         }
-                        // Bake Halo CE `senv` primary_detail_map (+0x0B8, e.g. `detail sand`) into beach terrain at cook time!
-                        if shader_class == "senv" && shader_path.to_ascii_lowercase().contains("beach") {
+                        // Halo CE `senv` outdoor terrain detail pipeline:
+                        // 1. Read real `primary_detail_map (+0x0B8)` (rock/sand) and `secondary_detail_map (+0x0CC)` (grass).
+                        // 2. Gently bake alpha-blended macro variation (d1 vs d2 via `base_map.alpha`) into the macro texture
+                        //    so distant hillsides have rich grassy/rocky mottling instead of blurry solid smudges.
+                        // 3. Export the primary near-field detail bitmap + retail UV scale for PSP GE 2x hardware detail pass!
+                        let mut detail_bitmap: Option<DecodedBitmap> = None;
+                        let mut detail_scale: f32 = 0.0;
+                        let sp_low = shader_path.to_ascii_lowercase();
+                        let is_terrain_senv = shader_class == "senv"
+                            && kind == ShaderSurfaceKind::Opaque
+                            && (sp_low.contains("ground")
+                                || sp_low.contains("cliff")
+                                || sp_low.contains("beach")
+                                || sp_low.contains("riverbed")
+                                || sp_low.contains("grass")
+                                || sp_low.contains("sand")
+                                || sp_low.contains("rock"));
+                        if is_terrain_senv {
                             if let (Some(ref mut bm), Some(sh_tag)) =
                                 (&mut bitmap, self.tags.iter().find(|t| t.id == sh_tid))
                             {
                                 let sh_off = sh_tag.data_va.wrapping_sub(self.magic_delta) as usize;
-                                if self.data.get(sh_off + 0x0B8..sh_off + 0x0BC) == Some(b"mtib") {
-                                    if let Ok(dtid) = read_u32(&self.data, sh_off + 0x0B8 + 12) {
-                                        if let Some(det) = self.decode_first_bitmap(dtid) {
-                                            let bw = bm.width as usize;
-                                            let bh = bm.height as usize;
-                                            let dw = det.width.max(1) as usize;
-                                            let dh = det.height.max(1) as usize;
-                                            for y in 0..bh {
-                                                let dy = (y * 4) % dh;
-                                                for x in 0..bw {
-                                                    let dx = (x * 4) % dw;
-                                                    let bi = (y * bw + x) * 4;
-                                                    let di = (dy * dw + dx) * 4;
-                                                    for c in 0..3 {
-                                                        // Double-biased detail blend (0.62..1.38x) preserves sand hue while adding Bungie sand ripples
-                                                        let mult = 158u32 + ((det.rgba[di + c] as u32 * 194) >> 8);
-                                                        bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
-                                                    }
+                                let d1_sc = read_f32(&self.data, sh_off + 0x0B4).unwrap_or(0.0);
+                                let d1_bm = if self.data.get(sh_off + 0x0B8..sh_off + 0x0BC) == Some(b"mtib") {
+                                    read_u32(&self.data, sh_off + 0x0B8 + 12)
+                                        .ok()
+                                        .and_then(|id| self.decode_first_bitmap(id))
+                                } else {
+                                    None
+                                };
+                                let d2_sc = read_f32(&self.data, sh_off + 0x0C8).unwrap_or(0.0);
+                                let d2_bm = if self.data.get(sh_off + 0x0CC..sh_off + 0x0D0) == Some(b"mtib") {
+                                    read_u32(&self.data, sh_off + 0x0CC + 12)
+                                        .ok()
+                                        .and_then(|id| self.decode_first_bitmap(id))
+                                } else {
+                                    None
+                                };
+                                let bw = bm.width as usize;
+                                let bh = bm.height as usize;
+                                match (&d1_bm, &d2_bm) {
+                                    (Some(d1), Some(d2)) => {
+                                        let (d1w, d1h) = (d1.width.max(1) as usize, d1.height.max(1) as usize);
+                                        let (d2w, d2h) = (d2.width.max(1) as usize, d2.height.max(1) as usize);
+                                        let tile = if sp_low.contains("beach") { 4usize } else { 6usize };
+                                        for y in 0..bh {
+                                            let y1 = (y * tile) % d1h;
+                                            let y2 = (y * tile) % d2h;
+                                            for x in 0..bw {
+                                                let x1 = (x * tile) % d1w;
+                                                let x2 = (x * tile) % d2w;
+                                                let bi = (y * bw + x) * 4;
+                                                let i1 = (y1 * d1w + x1) * 4;
+                                                let i2 = (y2 * d2w + x2) * 4;
+                                                // Halo CE `senv` blends primary_detail (a=0) and secondary_detail (a=255) by base_map.alpha
+                                                let a = bm.rgba[bi + 3] as u32;
+                                                let inv_a = 255u32 - a;
+                                                for c in 0..3 {
+                                                    let dv = (d1.rgba[i1 + c] as u32 * inv_a + d2.rgba[i2 + c] as u32 * a) >> 8;
+                                                    // Subtle macro detail modulation (0.76..1.24x) preserves Bungie valley hues while breaking up flat blobs
+                                                    let mult = 194u32 + ((dv * 124) >> 8);
+                                                    bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
                                                 }
                                             }
                                         }
+                                        // Export crisp near-field detail texture (`detail sand` on beach, `detail grass` on grass/ground)
+                                        if sp_low.contains("beach") {
+                                            detail_bitmap = d1_bm;
+                                            detail_scale = if d1_sc > 1.0 { d1_sc } else { 140.0 };
+                                        } else {
+                                            detail_bitmap = d2_bm;
+                                            detail_scale = if d2_sc > 1.0 { d2_sc } else { 140.0 };
+                                        }
                                     }
+                                    (Some(d1), None) => {
+                                        let (d1w, d1h) = (d1.width.max(1) as usize, d1.height.max(1) as usize);
+                                        let tile = if sp_low.contains("cliff") { 3usize } else { 4usize };
+                                        for y in 0..bh {
+                                            let y1 = (y * tile) % d1h;
+                                            for x in 0..bw {
+                                                let x1 = (x * tile) % d1w;
+                                                let bi = (y * bw + x) * 4;
+                                                let i1 = (y1 * d1w + x1) * 4;
+                                                for c in 0..3 {
+                                                    let mult = 186u32 + ((d1.rgba[i1 + c] as u32 * 140) >> 8);
+                                                    bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
+                                                }
+                                            }
+                                        }
+                                        detail_bitmap = d1_bm;
+                                        detail_scale = if d1_sc > 1.0 { d1_sc } else { 8.0 };
+                                    }
+                                    (None, Some(d2)) => {
+                                        let (d2w, d2h) = (d2.width.max(1) as usize, d2.height.max(1) as usize);
+                                        for y in 0..bh {
+                                            let y2 = (y * 6) % d2h;
+                                            for x in 0..bw {
+                                                let x2 = (x * 6) % d2w;
+                                                let bi = (y * bw + x) * 4;
+                                                let i2 = (y2 * d2w + x2) * 4;
+                                                for c in 0..3 {
+                                                    let mult = 194u32 + ((d2.rgba[i2 + c] as u32 * 124) >> 8);
+                                                    bm.rgba[bi + c] = ((bm.rgba[bi + c] as u32 * mult) >> 8).min(255) as u8;
+                                                }
+                                            }
+                                        }
+                                        detail_bitmap = d2_bm;
+                                        detail_scale = if d2_sc > 1.0 { d2_sc } else { 120.0 };
+                                    }
+                                    (None, None) => {}
                                 }
                             }
                         }
@@ -733,6 +819,8 @@ impl HaloMap {
                             shader_path: shader_path.clone(),
                             surface_kind: kind,
                             bitmap,
+                            detail_bitmap,
+                            detail_scale,
                         });
                         shader_to_tex.insert(sh_tid, ti);
                         (kind, Some(ti))

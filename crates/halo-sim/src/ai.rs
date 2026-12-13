@@ -23,6 +23,7 @@ pub const ACTOR_ELITE: u8 = 2;
 pub const ACTOR_GRUNT: u8 = 3;
 pub const ACTOR_JACKAL: u8 = 4;
 pub const ACTOR_HUNTER: u8 = 8;
+pub const ACTOR_JOHNSON: u8 = 9;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub struct AiState {
     pub enabled: bool,
     /// Actor archetype: 0=Marine, 1=Crewman, 2=Elite, 3=Grunt, 4=Jackal
     pub actor_kind: u8,
-    /// Weapon archetype: 0=AR, 1=Pistol, 2=PlasmaRifle, 3=PlasmaPistol, 4=Needler
+    /// Weapon archetype: 0=AR, 1=Pistol, 2=PlasmaRifle, 3=PlasmaPistol, 4=Sniper, 5=Needler
     pub weapon_kind: u8,
     pub behavior: AiBehavior,
     pub tier: AiTier,
@@ -112,6 +113,11 @@ pub struct AiState {
     /// OpenCE `ai_script.c:3690` (`ai_magically_see_encounter`): target encounter index (`-1` = none).
     pub magic_sight_enc: i16,
     pub magic_sight_enc_ticks: u16,
+    /// OpenCE `actor_type_elite.c` / `actor_type_grunt.c` / `actor_type_jackal.c`:
+    /// Cooldown between Elite combat evade rolls & Grunt panic-flee persistence timer.
+    pub evade_cd: u8,
+    pub flee_ticks: u8,
+    pub blind_panic: bool,
 }
 
 impl AiState {
@@ -151,6 +157,9 @@ impl AiState {
         magic_sight_player_ticks: 0,
         magic_sight_enc: -1,
         magic_sight_enc_ticks: 0,
+        evade_cd: 0,
+        flee_ticks: 0,
+        blind_panic: false,
     };
 }
 
@@ -512,6 +521,7 @@ impl World {
             6 => 13,        // Unarmored Marine
             7 => 14,        // Spartan Bot (Cyborg MJOLNIR MP)
             8 => 15,        // Hunter (Mgalekgolo heavy armored unit)
+            9 => 17,        // Sergeant Avery Johnson (`sgt_johnson-100`)
             _ => 5,         // Armored Marine
         };
         match actor_kind {
@@ -523,18 +533,33 @@ impl World {
                 b.grenades = 2;
             }
             8 => {
-                // 1:1 Halo CE Hunter: heavy front alloy armor (350 HP, no energy shield, orange back weak-spot!)
                 b.health = 350.0;
                 b.max_health = 350.0;
                 b.shield = 0.0;
                 b.max_shield = 0.0;
             }
-            3 | 4 => {
+            4 => {
+                // 1:1 Halo CE Jackal (`actor_type_jackal.c`): physical frontal energy gauntlet shield (80 SP) + 45 HP!
+                b.health = 45.0;
+                b.max_health = 45.0;
+                b.shield = 80.0;
+                b.max_shield = 80.0;
+                b.grenades = 0;
+            }
+            3 => {
                 b.health = 45.0;
                 b.max_health = 45.0;
                 b.shield = 0.0;
                 b.max_shield = 0.0;
-                b.grenades = 1;
+                b.grenades = 2;
+            }
+            9 => {
+                // Sergeant Avery Johnson: iconic Marine squad leader (extra vitality & Assault Rifle)
+                b.health = 165.0;
+                b.max_health = 165.0;
+                b.shield = 0.0;
+                b.max_shield = 0.0;
+                b.grenades = 2;
             }
             _ => {
                 b.health = 85.0;
@@ -628,7 +653,23 @@ impl World {
                     continue;
                 };
 
-                if let Ok(bi) = self.spawn_ai_actor(sq.actor_kind, sq.team, sq.weapon_kind, pos, yaw, fp_start, fp_count) {
+                let mut eff_ak = sq.actor_kind;
+                let mut eff_wk = sq.weapon_kind;
+                if k == 0 && sq.team == TEAM_HUMAN && (sq.actor_kind == 0 || sq.actor_kind == 6) {
+                    let johnson_alive = self
+                        .bipeds
+                        .iter()
+                        .enumerate()
+                        .any(|(bi, b)| b.active && b.health > 0.0 && self.ai[bi].actor_kind == ACTOR_JOHNSON);
+                    if !johnson_alive {
+                        eff_ak = ACTOR_JOHNSON;
+                        eff_wk = 0; // Iconic UNSC Assault Rifle
+                    }
+                }
+                if eff_ak == 3 && eff_wk == 3 && (k == 1 || (local_sq % 3) == 1) && self.needler_model_idx != u16::MAX {
+                    eff_wk = 5; // WPN_NEEDLER
+                }
+                if let Ok(bi) = self.spawn_ai_actor(eff_ak, sq.team, eff_wk, pos, yaw, fp_start, fp_count) {
                     if enc_idx >= 0 {
                         self.bipeds[bi].encounter_idx = enc_idx;
                         self.bipeds[bi].squad_idx = local_sq as i16;
@@ -829,6 +870,11 @@ impl World {
         self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_scale as u8);
         self.ai[idx].magic_sight_player_ticks = self.ai[idx].magic_sight_player_ticks.saturating_sub(dt_scale);
         self.ai[idx].magic_sight_enc_ticks = self.ai[idx].magic_sight_enc_ticks.saturating_sub(dt_scale);
+        self.ai[idx].evade_cd = self.ai[idx].evade_cd.saturating_sub(dt_scale as u8);
+        self.ai[idx].flee_ticks = self.ai[idx].flee_ticks.saturating_sub(dt_scale as u8);
+        if self.ai[idx].flee_ticks == 0 {
+            self.ai[idx].blind_panic = false;
+        }
         if self.ai[idx].magic_sight_enc_ticks == 0 {
             self.ai[idx].magic_sight_enc = -1;
         }
@@ -1063,41 +1109,99 @@ impl World {
             self.ai[idx].strafe_dir = if (self.next_rand_u32() & 1) == 0 { 1 } else { -1 };
         }
 
-        let mut nearby_dead_elite = false;
+        // OpenCE `actor_type_grunt.c:58-59`: Grunt bravery & rally depend directly on living nearby Elites!
+        let mut nearby_elite = false;
+        let mut nearby_elite_close = false;
+        let mut recent_dead_elite = false;
         if actor_kind == 3 {
             for oi in 0..MAX_BIPEDS {
                 if oi == idx || !self.bipeds[oi].active {
                     continue;
                 }
-                if self.bipeds[oi].team == TEAM_COVENANT
-                    && self.ai[oi].actor_kind == 2
-                    && self.bipeds[oi].health <= 0.0
-                    && dist_sq_3(my_pos, self.bipeds[oi].pos) < 16.0
-                {
-                    nearby_dead_elite = true;
-                    break;
+                if self.bipeds[oi].team == TEAM_COVENANT && self.ai[oi].actor_kind == 2 {
+                    let ed2 = dist_sq_3(my_pos, self.bipeds[oi].pos);
+                    if self.bipeds[oi].health > 0.0 {
+                        let elite_rallying = self.ai[oi].behavior != AiBehavior::TakeCover
+                            && self.ai[oi].behavior != AiBehavior::Flee;
+                        if ed2 < 14.0 * 14.0 && elite_rallying {
+                            nearby_elite = true;
+                        }
+                        if ed2 < 6.5 * 6.5 && elite_rallying {
+                            nearby_elite_close = true;
+                        }
+                    } else if ed2 < 14.0 * 14.0 && self.bipeds[oi].death_ticks < 240 {
+                        recent_dead_elite = true;
+                    }
                 }
             }
         }
 
+        // OpenCE `actor_type_elite.c:66-70`: Elite berserk charge on close-range shield pop or stuck needles/grenade!
+        let stuck_proj = self.bipeds[idx].stuck_needles >= 3
+            || self.projectiles.iter().any(|p| p.active && p.stuck_biped == idx as i16);
+        if actor_kind == 2 && !self.bipeds[idx].berserk {
+            let close_enemy = best_seen.map_or(false, |(_, d, _)| d < 6.5);
+            if stuck_proj || (my_max_shield > 0.0 && my_shield <= 0.0 && close_enemy && self.bipeds[idx].shield_depleted_ticks > 36) {
+                self.bipeds[idx].berserk = true;
+                self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
+            }
+        }
+        // OpenCE `actor_type_grunt.c:66-71, 99-103`: Grunt panic on Elite death / stuck needles / heavy wounds,
+        // rallying back to combat if a living Elite closes within 6.5 wu (unless in blind panic)!
+        if actor_kind == 3 {
+            if stuck_proj {
+                self.ai[idx].flee_ticks = 150;
+                self.ai[idx].blind_panic = true;
+            } else if recent_dead_elite && !nearby_elite_close && self.ai[idx].flee_ticks == 0 {
+                self.ai[idx].flee_ticks = 165;
+                self.ai[idx].blind_panic = false;
+            } else if my_health < 18.0 {
+                self.ai[idx].flee_ticks = 120;
+                self.ai[idx].blind_panic = true;
+            } else if my_health < self.bipeds[idx].max_health * 0.45 && !nearby_elite && self.ai[idx].flee_ticks == 0 {
+                self.ai[idx].flee_ticks = 120;
+                self.ai[idx].blind_panic = false;
+            }
+            if nearby_elite_close && !self.ai[idx].blind_panic && self.ai[idx].flee_ticks > 0 {
+                self.ai[idx].flee_ticks = 0; // Rallied by nearby living Elite!
+            }
+        }
+
+        // OpenCE `actor_type_elite.c:92`: Elites combat-roll/evade when hit or aimed directly at!
+        if actor_kind == 2 && !self.bipeds[idx].berserk && self.ai[idx].evade_ticks == 0 && self.ai[idx].evade_cd == 0 {
+            if self.bipeds[idx].hit_flash_ticks >= 12 || (best_seen.map_or(false, |(_, d, _)| d > 3.5 && d < 14.0) && (self.next_rand_u32() % 100) < 4) {
+                self.ai[idx].evade_ticks = 18;
+                self.ai[idx].evade_cd = 78;
+                self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+            }
+        }
+
         let prev_behavior = self.ai[idx].behavior;
+        // OpenCE `actor_type_elite.c:104` & `actor_type_jackal.c:99`:
+        // Elites duck-and-cover at <42% shield and STAY cowering behind cover until >=90% recharged!
+        // Jackals cover/cower at <30% gauntlet shield until >=85% recharged (or flee if shattered at close range)!
+        let cover_enter_frac = if actor_kind == 2 { 0.42f32 } else if actor_kind == 4 { 0.30f32 } else { 0.36f32 };
+        let cover_emerge_frac = if actor_kind == 2 { 0.90f32 } else if actor_kind == 4 { 0.85f32 } else { 0.82f32 };
         let new_behavior = if self.bipeds[idx].retreating {
             AiBehavior::Flee
         } else if self.bipeds[idx].berserk && (best_seen.is_some() || self.ai[idx].target_idx >= 0) {
             AiBehavior::Attack
         } else if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 && !is_mp_bot {
             AiBehavior::Idle
-        } else if actor_kind == 3 && (my_health < 20.0 || nearby_dead_elite) {
+        } else if actor_kind == 3 && self.ai[idx].flee_ticks > 0 {
             AiBehavior::Flee
-        } else if my_max_shield > 0.0 && my_shield < (my_max_shield * 0.36) {
+        } else if actor_kind == 4 && my_shield <= 0.0 && best_seen.map_or(false, |(_, d, _)| d < 7.0) {
+            AiBehavior::Flee
+        } else if my_max_shield > 0.0 && my_shield < (my_max_shield * cover_enter_frac) {
             if prev_behavior != AiBehavior::TakeCover && (actor_kind == 2 || actor_kind == 7) {
-                self.ai[idx].evade_ticks = 14;
+                self.ai[idx].evade_ticks = 18;
+                self.ai[idx].evade_cd = 65;
                 self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
             }
             AiBehavior::TakeCover
         } else if prev_behavior == AiBehavior::TakeCover
             && my_max_shield > 0.0
-            && my_shield < (my_max_shield * 0.78)
+            && my_shield < (my_max_shield * cover_emerge_frac)
         {
             AiBehavior::TakeCover
         } else if best_seen.is_some() {
@@ -1107,7 +1211,19 @@ impl World {
         };
         self.ai[idx].behavior = new_behavior;
 
-        self.bipeds[idx].crouching = new_behavior == AiBehavior::TakeCover && best_seen.is_none() && self.ai[idx].evade_ticks == 0;
+        // OpenCE crouch postures:
+        // - Elites & Jackals crouch/cower during `TakeCover` (duck & cover until shields regenerate!)
+        // - Jackals crouch behind their physical energy gauntlet shield while defending/advancing (`shield > 0`, not firing/flinching)
+        // - Grunts crouch intermittently during steady mid-range bursts
+        self.bipeds[idx].crouching = if new_behavior == AiBehavior::TakeCover {
+            self.ai[idx].evade_ticks == 0
+        } else if actor_kind == 4 && new_behavior == AiBehavior::Attack && my_shield > 0.0 && self.bipeds[idx].flinch_ticks == 0 {
+            self.bipeds[idx].fire_anim_ticks == 0
+        } else if actor_kind == 3 && new_behavior == AiBehavior::Attack {
+            self.ai[idx].strafe_ticks > 16
+        } else {
+            false
+        };
 
         let target_pos = if self.ai[idx].target_idx >= 0 {
             self.bipeds[self.ai[idx].target_idx as usize].pos
@@ -1266,12 +1382,16 @@ impl World {
                             1 => (9.0f32, 20.0f32),
                             _ => (5.8f32, 13.5f32),
                         };
-                        let (push, strafe_w) = if (actor_kind == 2 || actor_kind == 7)
+                        let (push, strafe_w) = if self.bipeds[idx].berserk {
+                            (1.25, 0.20)
+                        } else if (actor_kind == 2 || actor_kind == 7)
                             && weapon_kind != 4
                             && dist < 1.75
                             && self.ai[idx].melee_cd == 0
                         {
                             (0.85, 0.35)
+                        } else if actor_kind == 4 && my_shield > 0.0 {
+                            if dist > 12.0 { (0.35, 0.75) } else if dist < 5.0 { (-0.30, 0.80) } else { (0.05, 0.72) }
                         } else if self.ai[idx].evade_ticks > 0 {
                             (-0.25, 1.15)
                         } else if dist > ideal_max + 8.0 {
@@ -1418,6 +1538,7 @@ impl World {
             let t_vel = self.bipeds[ti].vel;
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
                 4 => (1u8, 18u8, 62u8, 42.0f32, 0.085f32), // Sniper Rifle: deliberate single shots, dodgeable cadence!
+                5 => (5u8, 5u8, 52u8, 12.5f32, 0.165f32),  // Covenant Needler: iconic 5-needle pink homing bursts!
                 2 => (3u8, 6u8, 46u8, 10.5f32, 0.175f32),  // Plasma Rifle
                 3 => (2u8, 9u8, 48u8, 9.0f32, 0.185f32),   // Plasma Pistol
                 0 => (4u8, 5u8, 46u8, 17.5f32, 0.185f32),  // Assault Rifle: controlled 4-rd bursts w/ breathing pause
@@ -1433,7 +1554,7 @@ impl World {
             let lead_skill = match actor_kind {
                 7 => 0.75 * diff_lead,
                 2 => 0.72 * diff_lead,
-                0 | 5 | 6 => 0.60 * diff_lead,
+                0 | 5 | 6 | 9 => 0.62 * diff_lead,
                 _ => 0.38 * diff_lead,
             };
             let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
@@ -1497,8 +1618,13 @@ impl World {
                             dy * inv_d * speed,
                             (dz * inv_d * speed) + 1.85,
                         ];
+                        let gkind = if my_team == TEAM_COVENANT && actor_kind != 7 {
+                            ProjectileKind::PlasmaGrenade
+                        } else {
+                            ProjectileKind::FragGrenade
+                        };
                         let _ = self.spawn_projectile(
-                            ProjectileKind::FragGrenade,
+                            gkind,
                             idx as u16,
                             gpos,
                             gvel,
@@ -1512,7 +1638,7 @@ impl World {
                     }
                 }
 
-                if self.ai[idx].fire_cd == 0 && self.ai[idx].react_ticks == 0 && dyaw.abs() < 0.55 {
+                if self.ai[idx].fire_cd == 0 && self.ai[idx].react_ticks == 0 && self.bipeds[idx].flinch_ticks == 0 && dyaw.abs() < 0.55 {
                     let diff_scale = match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 1.50f32,
                         pack_format::campaign::Difficulty::Normal => 1.22f32,
@@ -1540,7 +1666,9 @@ impl World {
                         my_eye[1] + dir[1] * 0.35,
                         my_eye[2] + dir[2] * 0.35 - 0.08,
                     ];
-                    let pkind = if weapon_kind == 2 || weapon_kind == 3 {
+                    let pkind = if weapon_kind == 5 {
+                        ProjectileKind::Needle
+                    } else if weapon_kind == 2 || weapon_kind == 3 {
                         ProjectileKind::PlasmaBolt
                     } else {
                         ProjectileKind::Bullet
@@ -1567,6 +1695,7 @@ impl World {
                     self.bipeds[idx].fire_anim_ticks = 8;
                     let asid = match weapon_kind {
                         4 => pack_format::SoundId::SniperFire,
+                        5 => pack_format::SoundId::PlasmaPistolFire,
                         2 => pack_format::SoundId::PlasmaRifleFire,
                         3 => pack_format::SoundId::PlasmaPistolFire,
                         1 => pack_format::SoundId::PistolFire,
@@ -1574,7 +1703,7 @@ impl World {
                     };
                     self.audio_queue.push_3d(asid, muzzle, 0.8);
 
-                    let flash_col = if weapon_kind >= 2 { 0xFFFF_D040 } else { 0xE040_D0FF };
+                    let flash_col = if weapon_kind == 5 { 0xFFFF_40FF } else if weapon_kind >= 2 { 0xFFFF_D040 } else { 0xE040_D0FF };
                     self.spawn_particle(muzzle, [0.0, 0.0, 0.15], flash_col, 0.045, 2);
                     self.emit_sound(muzzle, 14.0, my_team);
                     stats.shots_fired += 1;
