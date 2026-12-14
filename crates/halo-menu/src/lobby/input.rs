@@ -1,0 +1,229 @@
+//! Pad-driven lobby UI. Drafts belong to one controller, while the room owns
+//! confirmed rules and readiness. No rendering, sockets or campaign settings.
+
+use super::{Block, Bots, Launch, Lobby, Rules, Seat};
+use crate::MenuPad;
+use halo_sim::controls::btn;
+use pack_format::campaign::{Difficulty, MpMode, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID};
+use pack_format::InputTick;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Room,
+    Rules,
+    ConfirmLeave,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Ready, Bots, Rules, Start, Leave,
+    Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Moved,
+    Opened,
+    Back,
+    DraftChanged,
+    RulesChanged,
+    Ready(bool),
+    Load(Launch),
+    Leave,
+    Blocked(Block),
+}
+
+pub struct Controller {
+    seat: Seat,
+    pad: MenuPad,
+    page: Page,
+    cursor: usize,
+    draft: Rules,
+    draft_revision: u32,
+}
+
+impl Controller {
+    /// Seed the edge detector with the sample that opened the lobby. Cross
+    /// held from Host/Join must be released before it can confirm Ready.
+    pub fn new(seat: Seat, entry: InputTick) -> Self {
+        let mut pad = MenuPad::new();
+        pad.pressed(entry.buttons, entry.lx, entry.ly, true);
+        Self {
+            seat, pad, page: Page::Room, cursor: 0,
+            draft: Rules::DUEL, draft_revision: 0,
+        }
+    }
+
+    pub fn seat(&self) -> Seat { self.seat }
+    pub fn page(&self) -> Page { self.page }
+    pub fn focused(&self) -> Row { self.rows()[self.cursor] }
+
+    pub fn displayed_rules(&self, room: &Lobby) -> Rules {
+        if self.page == Page::Rules { self.draft } else { room.rules() }
+    }
+
+    pub fn rows(&self) -> &'static [Row] {
+        use Row::*;
+        match self.page {
+            Page::Room => match self.seat {
+                Seat::Host => &[Ready, Bots, Rules, Start, Leave],
+                Seat::Guest => &[Ready, Rules, Leave],
+            },
+            Page::ConfirmLeave => &[Stay, Leave],
+            Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
+                (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Apply, Back],
+                (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Apply, Back],
+                (Seat::Host, _, _) => &[Map, Mode, Score, Bots, Count, Difficulty, Apply, Back],
+                (Seat::Guest, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Back],
+                (Seat::Guest, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Back],
+                (Seat::Guest, _, _) => &[Map, Mode, Score, Bots, Count, Difficulty, Back],
+            },
+        }
+    }
+
+    fn room_page(&mut self, focus: Row) {
+        self.page = Page::Room;
+        self.cursor = self.rows().iter().position(|&r| r == focus).unwrap_or(0);
+    }
+
+    fn back(&mut self) -> Effect {
+        match self.page {
+            Page::Room => {
+                self.page = Page::ConfirmLeave;
+                self.cursor = 0;
+                return Effect::Opened;
+            }
+            Page::Rules => self.room_page(Row::Rules),
+            Page::ConfirmLeave => self.room_page(Row::Ready),
+        }
+        Effect::Back
+    }
+
+    fn commit(&self, room: &mut Lobby, rules: Rules) -> Effect {
+        let before = room.revision();
+        match room.apply_rules(self.seat, rules) {
+            Err(reason) => Effect::Blocked(reason),
+            Ok(()) if room.revision() == before => Effect::Back,
+            Ok(()) => Effect::RulesChanged,
+        }
+    }
+
+    /// One 30 Hz sample, at most one action. Start never acts as Apply or
+    /// Leave. R is deliberately not a confirmation in the network lobby.
+    pub fn update(&mut self, room: &mut Lobby, input: InputTick) -> Effect {
+        let held = self.pad.prev_buttons;
+        let press = self.pad.pressed(input.buttons, input.lx, input.ly, true);
+        if self.page == Page::Rules && room.revision() != self.draft_revision {
+            self.room_page(Row::Rules);
+            return Effect::Blocked(Block::StaleRevision);
+        }
+        if room.loading { return Effect::None; }
+        if press & btn::CIRCLE != 0 { return self.back(); }
+
+        let row = self.focused();
+        let cross = press & btn::CROSS != 0;
+        if self.page == Page::Room && (press & btn::START != 0 || (cross && row == Row::Start)) {
+            return match room.begin_load(self.seat) {
+                Ok(launch) => Effect::Load(launch),
+                Err(reason) => Effect::Blocked(reason),
+            };
+        }
+        if press & (btn::UP | btn::DOWN) != 0 {
+            let n = self.rows().len();
+            self.cursor = (self.cursor + if press & btn::UP != 0 { n - 1 } else { 1 }) % n;
+            return Effect::Moved;
+        }
+        let horizontal = press & (btn::LEFT | btn::RIGHT);
+        if !cross && horizontal == 0 { return Effect::None; }
+        // A held direction may scroll or cycle values, but never flip Bots
+        // repeatedly, especially on the room page where it invalidates Ready.
+        if row == Row::Bots && !cross && horizontal & !held == 0 {
+            return Effect::None;
+        }
+        match row {
+            Row::Ready if cross => {
+                let value = !room.is_ready(self.seat);
+                match room.set_ready(self.seat, room.revision(), value) {
+                    Ok(()) => Effect::Ready(value),
+                    Err(reason) => Effect::Blocked(reason),
+                }
+            }
+            Row::Rules if cross => {
+                self.draft = room.rules();
+                self.draft_revision = room.revision();
+                self.page = Page::Rules;
+                self.cursor = 0;
+                Effect::Opened
+            }
+            Row::Bots if self.page == Page::Room => {
+                let mut rules = room.rules();
+                rules.bots = toggle_bots(rules.bots);
+                self.commit(room, rules)
+            }
+            Row::Apply if cross => {
+                let effect = self.commit(room, self.draft);
+                self.room_page(Row::Rules);
+                effect
+            }
+            Row::Map | Row::Mode | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
+                if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
+                adjust(&mut self.draft, row, !cross && horizontal == btn::LEFT);
+                Effect::DraftChanged
+            }
+            Row::Leave if cross && self.page == Page::ConfirmLeave => Effect::Leave,
+            Row::Back | Row::Stay | Row::Leave if cross => self.back(),
+            _ => Effect::None,
+        }
+    }
+}
+
+fn toggle_bots(bots: Bots) -> Bots {
+    match bots {
+        Bots::Off => Bots::Two(Difficulty::Normal),
+        _ => Bots::Off,
+    }
+}
+
+fn adjust(rules: &mut Rules, row: Row, left: bool) {
+    match row {
+        Row::Map => {
+            rules.map_id = if rules.map_id == BATTLE_CREEK_MISSION_ID {
+                BLOOD_GULCH_MISSION_ID
+            } else {
+                BATTLE_CREEK_MISSION_ID
+            };
+        }
+        Row::Mode => {
+            rules.mode = rules.mode.toggle();
+            if let (MpMode::TeamSlayer, Bots::One(d)) = (rules.mode, rules.bots) {
+                rules.bots = Bots::Two(d);
+            }
+        }
+        Row::Score => {
+            let limits = [15, 25, 50];
+            let i = limits.iter().position(|&n| n == rules.score_limit).unwrap_or(0);
+            rules.score_limit = limits[(i + if left { 2 } else { 1 }) % 3];
+        }
+        Row::Bots => rules.bots = toggle_bots(rules.bots),
+        Row::Count => {
+            rules.bots = match rules.bots {
+                Bots::One(d) => Bots::Two(d),
+                Bots::Two(d) => Bots::One(d),
+                Bots::Off => Bots::Off,
+            };
+        }
+        Row::Difficulty => {
+            let next = |d: Difficulty| Difficulty::from_u8((d as u8 + if left { 3 } else { 1 }) % 4);
+            rules.bots = match rules.bots {
+                Bots::One(d) => Bots::One(next(d)),
+                Bots::Two(d) => Bots::Two(next(d)),
+                Bots::Off => Bots::Off,
+            };
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests;

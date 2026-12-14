@@ -67,6 +67,57 @@ pub const REMAPPABLE_ACTIONS: [Action; 10] = [
 /// 5..14: 10 Remappable Actions | 15: Debug Metrics Overlay & Log | 16: Reset to Preset | 17: Save & Back
 pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 3;
 
+/// Shared directional repeat and button edges. Each screen owner chooses
+/// which of these edges are confirmations.
+struct MenuPad {
+    prev_buttons: u32,
+    nav_hold_dir: u32,
+    nav_hold_ticks: u16,
+}
+
+impl MenuPad {
+    const fn new() -> Self {
+        Self { prev_buttons: 0, nav_hold_dir: 0, nav_hold_ticks: 0 }
+    }
+
+    fn pressed(&mut self, buttons: u32, lx: u8, ly: u8, navigation: bool) -> u32 {
+        // Combine D-pad with PSP analog stick (deadzone < 72 / > 184) when a menu is open
+        let mut eff_buttons = buttons;
+        if navigation {
+            if ly < 72 {
+                eff_buttons |= btn::UP;
+            } else if ly > 184 {
+                eff_buttons |= btn::DOWN;
+            }
+            if lx < 72 {
+                eff_buttons |= btn::LEFT;
+            } else if lx > 184 {
+                eff_buttons |= btn::RIGHT;
+            }
+        }
+        let mut pressed = eff_buttons & !self.prev_buttons;
+        self.prev_buttons = eff_buttons;
+
+        // Smooth held-direction auto-repeat (initial 12 ticks = 0.4s, then every 4 ticks)
+        let nav_mask = eff_buttons & (btn::UP | btn::DOWN | btn::LEFT | btn::RIGHT);
+        if navigation && nav_mask != 0 {
+            if nav_mask == self.nav_hold_dir {
+                self.nav_hold_ticks = self.nav_hold_ticks.saturating_add(1);
+                if self.nav_hold_ticks >= 12 && (self.nav_hold_ticks - 12) % 4 == 0 {
+                    pressed |= nav_mask;
+                }
+            } else {
+                self.nav_hold_dir = nav_mask;
+                self.nav_hold_ticks = 0;
+            }
+        } else {
+            self.nav_hold_dir = 0;
+            self.nav_hold_ticks = 0;
+        }
+        pressed
+    }
+}
+
 pub struct MenuState {
     pub screen: MenuScreen,
     pub return_screen: MenuScreen,
@@ -84,9 +135,7 @@ pub struct MenuState {
     pub status_buf: [u8; 48],
     pub status_len: usize,
     pub status_ticks: u16,
-    prev_buttons: u32,
-    nav_hold_dir: u32,
-    nav_hold_ticks: u16,
+    pad: MenuPad,
 }
 
 impl MenuState {
@@ -111,9 +160,7 @@ impl MenuState {
             status_buf: [0; 48],
             status_len: 0,
             status_ticks: 0,
-            prev_buttons: 0,
-            nav_hold_dir: 0,
-            nav_hold_ticks: 0,
+            pad: MenuPad::new(),
         }
     }
 
@@ -237,39 +284,8 @@ impl MenuState {
         controls: &mut ControlsConfig,
         in_cutscene: bool,
     ) -> MenuAction {
-        // Combine D-pad with PSP analog stick (deadzone < 72 / > 184) when a menu is open
-        let mut eff_buttons = buttons;
-        if self.screen != MenuScreen::None && self.awaiting_remap.is_none() {
-            if ly < 72 {
-                eff_buttons |= btn::UP;
-            } else if ly > 184 {
-                eff_buttons |= btn::DOWN;
-            }
-            if lx < 72 {
-                eff_buttons |= btn::LEFT;
-            } else if lx > 184 {
-                eff_buttons |= btn::RIGHT;
-            }
-        }
-        let mut pressed = eff_buttons & !self.prev_buttons;
-        self.prev_buttons = eff_buttons;
-
-        // Smooth held-direction auto-repeat (initial 12 ticks = 0.4s, then every 4 ticks)
-        let nav_mask = eff_buttons & (btn::UP | btn::DOWN | btn::LEFT | btn::RIGHT);
-        if self.screen != MenuScreen::None && self.awaiting_remap.is_none() && nav_mask != 0 {
-            if nav_mask == self.nav_hold_dir {
-                self.nav_hold_ticks = self.nav_hold_ticks.saturating_add(1);
-                if self.nav_hold_ticks >= 12 && (self.nav_hold_ticks - 12) % 4 == 0 {
-                    pressed |= nav_mask;
-                }
-            } else {
-                self.nav_hold_dir = nav_mask;
-                self.nav_hold_ticks = 0;
-            }
-        } else {
-            self.nav_hold_dir = 0;
-            self.nav_hold_ticks = 0;
-        }
+        let navigation = self.screen != MenuScreen::None && self.awaiting_remap.is_none();
+        let pressed = self.pad.pressed(buttons, lx, ly, navigation);
         self.last_sfx = MenuSfx::None;
 
         if self.status_ticks > 0 {

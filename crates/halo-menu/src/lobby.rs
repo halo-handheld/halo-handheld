@@ -2,6 +2,8 @@
 //! checks the session and maps the sender to a seat before applying an action.
 //! Local practice uses its own MpMatchConfig and never passes through this module.
 
+pub mod input;
+
 use pack_format::campaign::{Difficulty, MpMatchConfig, MpMode, BATTLE_CREEK_MISSION_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

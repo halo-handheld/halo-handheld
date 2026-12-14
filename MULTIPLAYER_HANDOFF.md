@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-01 complete
+# Multiplayer handoff · MP-02 complete
 
-**Resume at MP-02.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-03.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,17 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-02 · Lobby controls
+
+[Controller](crates/halo-menu/src/lobby/input.rs) now owns per-seat focus, rule drafts, input edges and leave confirmation. It uses the same directional repeat and analog thresholds as the offline menu. It has no reference to offline settings. It is host-tested only. No network, game menu integration, rendering or PSP build yet.
+
+- Construct with `Controller::new(seat, entry_sample)` using the actual tick that opened the room. Supply centered axes (128, 128) for a neutral stick. Feed one sample per tick to `update`. The guest controller currently exercises a shared host-side lobby in tests. Future network code must route guest intent to the host.
+- Render `page()`, `rows()`, `focused()` and `displayed_rules(&room)`. Use `room.can_start(controller.seat())` for the blocked reason. Keep an empty guest seat visible. Never invent a peer or start a solo match through this path.
+- Cross on the room’s Bots row changes the live rule immediately. Edit Rules uses a draft. Back discards it, Apply commits once, and a revision change closes a stale draft. Only the host can start. A Load effect freezes rules for a future loading handshake. It is not permission to begin play.
+- Before exposing unimplemented modes, gate map availability, bot support and match launch in the integration layer. Keep the offline menu fully usable.
+
+All 18 focused tests passed, including 7 new [pad tests](crates/halo-menu/src/lobby/input/tests.rs), 5 MP-01 tests and 6 existing menu, controls and checkpoint tests. Repeat the command below with filters `lobby::`, `step_9_` and `mp_pause_menu` individually, checking temperature each time.
+
 ## MP-01 · Host lobby rules
 
 [halo-menu/src/lobby.rs](crates/halo-menu/src/lobby.rs) is a small, allocation-free host state machine exported by [halo-menu](crates/halo-menu/src/lib.rs). The live game does not call it yet. There are no changes to offline menus, rendering or networking.
@@ -34,7 +45,7 @@ All five focused host tests passed. Run the following in this worktree, observin
 
 ```sh
 python3 tools/dev.py temp
-CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test 'lobby::tests'
+CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test 'lobby::'
 python3 tools/dev.py temp
 ```
 
@@ -42,7 +53,6 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-02 | Add a host-testable lobby input controller in `halo-menu`. Cover Ready, host-only rules draft, Bots Off/On, apply, discard and disabled Start. | Pad tests prove a held Cross cannot ready or launch twice, guest edits fail and offline configuration stays unchanged. No radio or rendering changes. |
 | MP-03 | Add screen navigation and a 480 × 272 lobby renderer. | The open human seat and blocked Start reason are visible. Never fabricate a guest. Defer visual signoff until an emulator run is authorized. |
 | MP-04 | Define a bounded two-peer message codec and session admission rules. | Host round-trip tests reject malformed, stale and reordered messages, including old readiness for the same revision. |
 | MP-05 | Drive two lobby controllers over a local test transport. | Simulated join, rule change, cancellation, disconnect and rejoin converge under duplicate and dropped messages. |
