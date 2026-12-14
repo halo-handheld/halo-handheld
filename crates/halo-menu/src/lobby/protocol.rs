@@ -1,0 +1,196 @@
+//! MP-04 pre-match datagrams. This module has no platform, UI or I/O dependencies.
+//! All integers are little endian. The 24-byte header contains magic, version,
+//! kind, payload length (u16), then session, join attempt, sequence and room
+//! revision (u32 each). A match round and simulation tick belong to later
+//! gameplay messages. Never serialize platform structs or Rust enum layouts.
+
+mod admission;
+pub use admission::{Admission, Endpoint, RESERVATION_MS};
+
+use super::{Bots, Rules};
+use pack_format::campaign::{Difficulty, MpMode};
+
+const MAGIC: &[u8; 4] = b"HPLB";
+pub const VERSION: u8 = 1;
+const HEADER: usize = 24;
+pub const MAX_PACKET: usize = HEADER + 13;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Length, Magic, Version, Kind, Fields, Rules,
+    Closed, WrongDirection, WrongPeer, WrongSession, StaleRevision, OldSequence, NotAdmitted,
+}
+
+/// Zero map digest means the map is unavailable. Fingerprints are supplied
+/// by the session owner, never read from the Memory Stick in the packet path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub simulation: u32,
+    pub battle_creek: u32,
+    pub blood_gulch: u32,
+    pub team_slayer: bool,
+    pub bots: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Refusal {
+    Full = 1,
+    Closed = 2,
+    Simulation = 3,
+    Map = 4,
+    UnsupportedRules = 5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+    Hello(Manifest),
+    Offer(Rules),
+    Accept,
+    State { rules: Rules, host_ready: bool, guest_ready: bool },
+    Ready(bool),
+    Leave,
+    Reject(Refusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Packet {
+    pub session: u32,
+    pub attempt: u32,
+    pub sequence: u32,
+    pub revision: u32,
+    pub message: Message,
+}
+
+/// Serial arithmetic. The ambiguous half-range and exact duplicates are old.
+pub fn newer(sequence: u32, last: u32) -> bool {
+    matches!(sequence.wrapping_sub(last), 1..=0x7fff_ffff)
+}
+
+fn write_rules(r: Rules) -> Result<[u8; 5], Error> {
+    if !r.valid() { return Err(Error::Rules); }
+    let (count, difficulty) = match r.bots {
+        Bots::Off => (0, 0),
+        Bots::One(d) => (1, d as u8),
+        Bots::Two(d) => (2, d as u8),
+    };
+    let team = r.mode == MpMode::TeamSlayer;
+    Ok([r.map_id, team as u8, r.score_limit as u8, count, difficulty])
+}
+
+fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
+    let mode = match bytes[1] {
+        0 => MpMode::SlayerFfa,
+        1 => MpMode::TeamSlayer,
+        _ => return Err(Error::Rules),
+    };
+    let bots = match (bytes[3], bytes[4]) {
+        (0, 0) => Bots::Off,
+        (1, d @ 0..=3) => Bots::One(Difficulty::from_u8(d)),
+        (2, d @ 0..=3) => Bots::Two(Difficulty::from_u8(d)),
+        _ => return Err(Error::Rules),
+    };
+    let rules = Rules { map_id: bytes[0], mode, score_limit: bytes[2] as u16, bots };
+    if !rules.valid() { return Err(Error::Rules); }
+    Ok(rules)
+}
+
+impl Packet {
+    fn validate(&self) -> Result<(), Error> {
+        let initial = matches!(self.message, Message::Hello(_) | Message::Reject(_));
+        if self.attempt == 0 || initial != (self.session == 0) || (initial && self.revision != 0) {
+            return Err(Error::Fields);
+        }
+        Ok(())
+    }
+
+    /// Returns just the initialized prefix. No padding bytes go on the wire.
+    pub fn encode<'a>(&self, out: &'a mut [u8; MAX_PACKET]) -> Result<&'a [u8], Error> {
+        self.validate()?;
+        let data = &mut out[HEADER..];
+        let (kind, len): (u8, u16) = match self.message {
+            Message::Hello(m) => {
+                data[..4].copy_from_slice(&m.simulation.to_le_bytes());
+                data[4..8].copy_from_slice(&m.battle_creek.to_le_bytes());
+                data[8..12].copy_from_slice(&m.blood_gulch.to_le_bytes());
+                data[12] = m.team_slayer as u8 | ((m.bots as u8) << 1);
+                (1, 13)
+            }
+            Message::Offer(r) => {
+                data[..5].copy_from_slice(&write_rules(r)?);
+                (2, 5)
+            }
+            Message::Accept => (3, 0),
+            Message::State { rules, host_ready, guest_ready } => {
+                data[..5].copy_from_slice(&write_rules(rules)?);
+                data[5] = host_ready as u8 | ((guest_ready as u8) << 1);
+                (4, 6)
+            }
+            Message::Ready(ready) => { data[0] = ready as u8; (5, 1) }
+            Message::Leave => (6, 0),
+            Message::Reject(reason) => { data[0] = reason as u8; (7, 1) }
+        };
+        out[..4].copy_from_slice(MAGIC);
+        out[4] = VERSION;
+        out[5] = kind;
+        out[6..8].copy_from_slice(&len.to_le_bytes());
+        out[8..12].copy_from_slice(&self.session.to_le_bytes());
+        out[12..16].copy_from_slice(&self.attempt.to_le_bytes());
+        out[16..20].copy_from_slice(&self.sequence.to_le_bytes());
+        out[20..24].copy_from_slice(&self.revision.to_le_bytes());
+        Ok(&out[..HEADER + len as usize])
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if !(HEADER..=MAX_PACKET).contains(&bytes.len()) { return Err(Error::Length); }
+        if &bytes[..4] != MAGIC { return Err(Error::Magic); }
+        if bytes[4] != VERSION { return Err(Error::Version); }
+        let data = &bytes[HEADER..];
+        if u16::from_le_bytes([bytes[6], bytes[7]]) as usize != data.len() {
+            return Err(Error::Length);
+        }
+        // Every indexed read below follows an exact header or payload size check.
+        let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
+        let message = match (bytes[5], data.len()) {
+            (1, 13) => {
+                if data[12] & !3 != 0 { return Err(Error::Fields); }
+                Message::Hello(Manifest {
+                    simulation: word(24), battle_creek: word(28), blood_gulch: word(32),
+                    team_slayer: data[12] & 1 != 0,
+                    bots: data[12] & 2 != 0,
+                })
+            }
+            (2, 5) => Message::Offer(read_rules(data)?),
+            (3, 0) => Message::Accept,
+            (4, 6) => {
+                if data[5] & !3 != 0 { return Err(Error::Fields); }
+                Message::State {
+                    rules: read_rules(data)?,
+                    host_ready: data[5] & 1 != 0,
+                    guest_ready: data[5] & 2 != 0,
+                }
+            }
+            (5, 1) if data[0] <= 1 => Message::Ready(data[0] != 0),
+            (5, 1) => return Err(Error::Fields),
+            (6, 0) => Message::Leave,
+            (7, 1) => Message::Reject(match data[0] {
+                1 => Refusal::Full,
+                2 => Refusal::Closed,
+                3 => Refusal::Simulation,
+                4 => Refusal::Map,
+                5 => Refusal::UnsupportedRules,
+                _ => return Err(Error::Fields),
+            }),
+            (1..=7, _) => return Err(Error::Length),
+            _ => return Err(Error::Kind),
+        };
+        let pkt = Self {
+            session: word(8), attempt: word(12), sequence: word(16), revision: word(20), message,
+        };
+        pkt.validate()?;
+        Ok(pkt)
+    }
+}
+
+#[cfg(test)]
+mod tests;

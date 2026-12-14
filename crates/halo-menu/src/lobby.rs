@@ -3,6 +3,7 @@
 //! Local practice uses its own MpMatchConfig and never passes through this module.
 
 pub mod input;
+pub mod protocol;
 mod frontend;
 pub mod view;
 

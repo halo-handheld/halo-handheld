@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-03 complete
+# Multiplayer handoff · MP-04 complete
 
-**Resume at MP-04.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-05.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,18 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-04 · Pre-match protocol and host admission
+
+The [codec](crates/halo-menu/src/lobby/protocol.rs) and [host admission logic](crates/halo-menu/src/lobby/protocol/admission.rs) are independent of rendering and sockets. They are not wired to the live game. Keep the existing setup-only launch guard. No PSP build or radio test was performed.
+
+- Protocol v1 uses 24–37 byte little-endian lobby messages. The header carries magic, version, type, payload length, session, join attempt, sender sequence and room revision. Round IDs and simulation ticks belong to the later gameplay protocol.
+- Send Hello with a fresh nonzero attempt and manifest. A compatible Offer reserves one endpoint for five seconds. Accept must echo the host session, attempt and last offered revision. Only State means the guest has been admitted. Repeating Hello with the same attempt recovers a lost reply without extending the reservation.
+- Keep one Admission per host lobby. Supply a fresh session seed and monotonically advancing milliseconds. Call expire during idle polls. Call check_rules before host edits and disconnect on peer loss. A zero map fingerprint means missing. MP-04 tests supply sample manifests. Real content fingerprints and platform peer identification are still pending.
+- Send absolute Ready values. Advance sequence per sender, including retries. Both peers need to filter by endpoint, session, attempt and message order. The host does this today. Local identity checks are not internet authentication.
+- All 33 focused host tests passed, including nine [protocol tests](crates/halo-menu/src/lobby/protocol/tests.rs). Use the four MP-03 filters below. The lobby:: filter includes all protocol tests.
+
+**Next commit — MP-05 only.** Add the guest-side state and a deterministic in-memory transport. Use two independent lobby controllers. Drop the first Offer and State, reorder Ready and Unready, change rules during admission, cancel, disconnect and rejoin. Check that both rosters and readiness converge. Keep PSP networking off.
+
 ## MP-03 · Menu and 480 × 272 lobby
 
 Multiplayer now routes through Local Practice, Host Ad Hoc (setup only), Join Ad Hoc (unavailable) and Back. The local map and bot launcher is unchanged. No radio discovery, peer or network launch exists yet. Keep Join disabled until the transport works.
@@ -30,7 +42,6 @@ Multiplayer now routes through Local Practice, Host Ad Hoc (setup only), Join Ad
 - [Five MP-03 tests](crates/halo-menu/tests/multiplayer_ui.rs) and 19 regression tests passed. Repeat with filters `multiplayer_ui`, `lobby::`, `phase9_menu_tests`, `difficulty_launch` and `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` for the installed font metrics. Without this variable the layout test checks the fallback font only.
 - Host previews used real draw commands, local UI fonts and selection art against a plain backdrop. PSP compilation, live ring rendering, PPSSPP verification and hardware testing remain deferred. No EBOOT was built or staged.
 
-**Next commit — MP-04 only.** Work on versioned message encoding and admission tests. Keep it separate from the UI and PSP runtime. Do not remove the setup-only launch guard until both players can load in sync.
 
 ## MP-02 · Lobby controls
 
@@ -64,7 +75,6 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-04 | Define a bounded two-peer message codec and session admission rules. | Host round-trip tests reject malformed, stale and reordered messages, including old readiness for the same revision. |
 | MP-05 | Drive two lobby controllers over a local test transport. | Simulated join, rule change, cancellation, disconnect and rejoin converge under duplicate and dropped messages. |
 | MP-06 | Connect native ad hoc discovery and teardown independently of gameplay. | The diagnostic and game use distinct IDs. Validate in the emulator and on the PSP pair when available. |
 | MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |

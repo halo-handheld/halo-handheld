@@ -1,0 +1,234 @@
+use super::*;
+use crate::lobby::{Lobby, Seat};
+
+const BUILD: Manifest = Manifest {
+    simulation: 7, battle_creek: 11, blood_gulch: 10, team_slayer: true, bots: true,
+};
+const A: Endpoint = Endpoint { mac: [2; 6], port: 9876 };
+const B: Endpoint = Endpoint { mac: [4; 6], port: 9876 };
+
+fn hello() -> Packet {
+    Packet { session: 0, attempt: 5, sequence: 1, revision: 0, message: Message::Hello(BUILD) }
+}
+
+fn answer(offer: Packet, sequence: u32, message: Message) -> Packet {
+    Packet { sequence, message, ..offer }
+}
+
+fn send(host: &mut Admission, room: &mut Lobby, src: Endpoint, ms: u32, pkt: Packet)
+    -> Result<Option<Packet>, Error>
+{
+    let mut buf = [0; MAX_PACKET];
+    host.receive(room, src, ms, pkt.encode(&mut buf)?)
+}
+
+fn admitted() -> (Admission, Lobby, Packet) {
+    let mut host = Admission::new(BUILD, 900);
+    let mut room = Lobby::new();
+    let offer = send(&mut host, &mut room, A, 1, hello()).unwrap().unwrap();
+    assert_eq!(offer.message, Message::Offer(Rules::DUEL));
+    assert!(!room.has_guest());
+    let accept = answer(offer, 2, Message::Accept);
+    let state = send(&mut host, &mut room, A, 2, accept).unwrap().unwrap();
+    assert!(room.has_guest());
+    assert_ne!(state.revision, offer.revision);
+    (host, room, state)
+}
+
+#[test]
+fn golden_bytes_round_trip_and_reject_every_truncation() {
+    let mut buf = [0xff; MAX_PACKET];
+    let mut p = Packet {
+        session: 0x11223344, sequence: 0x05060708, revision: 2,
+        attempt: 9, message: Message::Ready(true),
+    };
+    assert_eq!(p.encode(&mut buf).unwrap(), &[
+        b'H', b'P', b'L', b'B', 1, 5, 1, 0, 0x44, 0x33, 0x22, 0x11,
+        9, 0, 0, 0, 8, 7, 6, 5, 2, 0, 0, 0, 1,
+    ]);
+    let teams = Rules {
+        mode: MpMode::TeamSlayer, score_limit: 50,
+        bots: Bots::Two(Difficulty::Legendary), ..Rules::DUEL
+    };
+    for message in [
+        Message::Hello(BUILD), Message::Offer(Rules::DUEL), Message::Offer(teams),
+        Message::Accept, Message::Ready(false), Message::Leave,
+        Message::State { rules: teams, host_ready: false, guest_ready: true },
+        Message::Reject(Refusal::Full), Message::Reject(Refusal::Closed),
+        Message::Reject(Refusal::Simulation), Message::Reject(Refusal::Map),
+        Message::Reject(Refusal::UnsupportedRules),
+    ] {
+        if matches!(message, Message::Hello(_) | Message::Reject(_)) { p = hello(); }
+        else { p.session = 9; p.revision = 3; }
+        p.message = message;
+        let bytes = p.encode(&mut buf).unwrap();
+        assert_eq!(Packet::decode(bytes), Ok(p));
+        for n in 0..bytes.len() {
+            assert_eq!(Packet::decode(&bytes[..n]), Err(Error::Length));
+        }
+    }
+}
+
+#[test]
+fn malformed_packets_do_not_change_the_room_or_advance_the_sequence() {
+    let (mut host, mut room, state) = admitted();
+    let mut buf = [0; MAX_PACKET];
+    let pkt = answer(state, 3, Message::Ready(true));
+    let len = pkt.encode(&mut buf).unwrap().len();
+    for (index, value, expected) in [
+        (0, 0, Error::Magic), (4, 2, Error::Version), (5, 0, Error::Kind),
+        (6, 0, Error::Length), (12, 0, Error::Fields), (24, 2, Error::Fields),
+    ] {
+        let mut bad = buf;
+        bad[index] = value;
+        assert_eq!(host.receive(&mut room, A, 4, &bad[..len]), Err(expected));
+    }
+    assert_eq!(Packet::decode(&buf[..len+1]), Err(Error::Length));
+    assert_eq!(Packet::decode(&[0; MAX_PACKET+1]), Err(Error::Length));
+    assert_eq!(send(&mut host, &mut room, A, 5, state), Err(Error::WrongDirection));
+    assert!(!room.is_ready(Seat::Guest));
+    send(&mut host, &mut room, A, 6, pkt).unwrap();
+    assert!(room.is_ready(Seat::Guest));
+}
+
+#[test]
+fn strict_rules_and_reserved_bits() {
+    let mut buf = [0; MAX_PACKET];
+    let p = Packet { session: 1, message: Message::Offer(Rules::DUEL), ..hello() };
+    let len = p.encode(&mut buf).unwrap().len();
+    for (i, v) in [(24, 0), (25, 2), (26, 16), (27, 3), (28, 1)] {
+        let mut bad = buf;
+        bad[i] = v;
+        assert_eq!(Packet::decode(&bad[..len]), Err(Error::Rules));
+    }
+    buf[25] = 1;
+    buf[27] = 1;
+    assert_eq!(Packet::decode(&buf[..len]), Err(Error::Rules));
+    hello().encode(&mut buf).unwrap();
+    buf[36] = 4;
+    assert_eq!(Packet::decode(&buf), Err(Error::Fields));
+}
+
+#[test]
+fn retry_does_not_extend_reservation_and_old_accept_cannot_claim_new_offer() {
+    let mut host = Admission::new(BUILD, u32::MAX);
+    let mut room = Lobby::new();
+    let t = u32::MAX - 10;
+    let first = send(&mut host, &mut room, A, t, hello()).unwrap().unwrap();
+    let retry = send(&mut host, &mut room, A, 1, hello()).unwrap().unwrap();
+    assert_eq!(retry.session, first.session);
+    let other = send(&mut host, &mut room, B, 2, hello()).unwrap().unwrap();
+    assert_eq!(other.message, Message::Reject(Refusal::Full));
+    let now = t.wrapping_add(RESERVATION_MS);
+    let fresh = send(&mut host, &mut room, A, now, hello()).unwrap().unwrap();
+    assert_ne!(fresh.session, first.session);
+    let stale = answer(first, 2, Message::Accept);
+    assert_eq!(send(&mut host, &mut room, A, now, stale), Err(Error::WrongSession));
+    let early = answer(fresh, 3, Message::Ready(true));
+    assert_eq!(send(&mut host, &mut room, A, now, early), Err(Error::NotAdmitted));
+    assert!(!room.has_guest());
+}
+
+#[test]
+fn incompatible_peers_do_not_reserve_the_seat() {
+    let mut host = Admission::new(BUILD, 123);
+    let mut room = Lobby::new();
+    for (manifest, reason) in [
+        (Manifest { simulation: 8, ..BUILD }, Refusal::Simulation),
+        (Manifest { battle_creek: 0, ..BUILD }, Refusal::Map),
+        (Manifest { battle_creek: 88, ..BUILD }, Refusal::Map),
+    ] {
+        let p = Packet { message: Message::Hello(manifest), ..hello() };
+        let refusal = send(&mut host, &mut room, B, 0, p).unwrap().unwrap();
+        assert_eq!(refusal.message, Message::Reject(reason));
+    }
+    let limited = Manifest { bots: false, team_slayer: false, blood_gulch: 0, ..BUILD };
+    let pkt = Packet { message: Message::Hello(limited), ..hello() };
+    send(&mut host, &mut room, A, 1, pkt).unwrap();
+    assert_eq!(host.check_rules(Rules::DUEL), Ok(()));
+    assert_eq!(host.check_rules(Rules { map_id: 10, ..Rules::DUEL }), Err(Refusal::Map));
+    assert_eq!(host.check_rules(Rules { bots: Bots::One(Difficulty::Normal), ..Rules::DUEL }),
+               Err(Refusal::UnsupportedRules));
+    assert_eq!(host.check_rules(Rules { mode: MpMode::TeamSlayer, ..Rules::DUEL }),
+               Err(Refusal::UnsupportedRules));
+}
+
+#[test]
+fn bind_endpoint_and_attempt_and_ignore_old_ready_within_same_revision() {
+    let (mut host, mut room, state) = admitted();
+    let latest = answer(state, 5, Message::Ready(false));
+    assert_eq!(send(&mut host, &mut room, B, 3, latest), Err(Error::WrongPeer));
+    let other_port = Endpoint { port: 1, ..A };
+    assert_eq!(send(&mut host, &mut room, other_port, 3, latest), Err(Error::WrongPeer));
+    let other = Packet { attempt: 66, ..latest };
+    assert_eq!(send(&mut host, &mut room, A, 3, other), Err(Error::WrongSession));
+    send(&mut host, &mut room, A, 3, latest).unwrap();
+    for seq in [5, 4, 3] {
+        let old = answer(state, seq, Message::Ready(true));
+        assert_eq!(send(&mut host, &mut room, A, 4, old), Err(Error::OldSequence));
+    }
+    assert!(!room.is_ready(Seat::Guest));
+    assert!(!room.is_ready(Seat::Host));
+    assert!(newer(0, u32::MAX));
+    assert!(!newer(u32::MAX, 0));
+    assert!(!newer(0x8000_0000, 0));
+}
+
+#[test]
+fn changing_rules_invalidates_old_readiness_and_loading_blocks_new_arrivals() {
+    let (mut host, mut room, state) = admitted();
+    room.apply_rules(Seat::Host, Rules { score_limit: 25, ..Rules::DUEL }).unwrap();
+    let stale = answer(state, 200, Message::Ready(true));
+    assert_eq!(send(&mut host, &mut room, A, 3, stale), Err(Error::StaleRevision));
+    let updated = host.snapshot(&room).unwrap();
+    let ready = answer(updated, 3, Message::Ready(true));
+    send(&mut host, &mut room, A, 4, ready).unwrap();
+    room.set_ready(Seat::Host, room.revision(), true).unwrap();
+    let retry = send(&mut host, &mut room, A, 5, hello()).unwrap().unwrap();
+    assert!(matches!(retry.message, Message::State { host_ready: true, guest_ready: true, .. }));
+    room.begin_load(Seat::Host).unwrap();
+    let closed = send(&mut host, &mut room, B, 6, hello()).unwrap().unwrap();
+    assert_eq!(closed.message, Message::Reject(Refusal::Closed));
+    let leave = answer(updated, 4, Message::Leave);
+    assert_eq!(send(&mut host, &mut room, A, 7, leave), Ok(None));
+    assert!(!room.has_guest() && !room.is_ready(Seat::Host));
+    assert_eq!(send(&mut host, &mut room, A, 8, ready), Err(Error::NotAdmitted));
+}
+
+#[test]
+fn acceptance_must_match_both_the_offer_and_the_current_rules() {
+    let mut host = Admission::new(BUILD, 44);
+    let mut room = Lobby::new();
+    let offer = send(&mut host, &mut room, A, 0, hello()).unwrap().unwrap();
+    let rules = Rules { score_limit: 50, ..Rules::DUEL };
+    room.apply_rules(Seat::Host, rules).unwrap();
+    for revision in [offer.revision, room.revision()] {
+        let accept = Packet { revision, ..answer(offer, 2, Message::Accept) };
+        assert_eq!(send(&mut host, &mut room, A, 1, accept), Err(Error::StaleRevision));
+        assert!(!room.has_guest());
+    }
+    let fresh = send(&mut host, &mut room, A, 2, hello()).unwrap().unwrap();
+    assert_eq!(fresh.message, Message::Offer(rules));
+    let accept = answer(fresh, 3, Message::Accept);
+    send(&mut host, &mut room, A, 3, accept).unwrap();
+    assert!(room.has_guest());
+    let rev = room.revision();
+    assert_eq!(send(&mut host, &mut room, A, 4, accept), Err(Error::OldSequence));
+    assert_eq!(room.revision(), rev);
+}
+
+#[test]
+fn guest_sequence_wrap_does_not_reapply_previous_readiness() {
+    let mut host = Admission::new(BUILD, 77);
+    let mut room = Lobby::new();
+    let start = Packet { sequence: u32::MAX - 2, ..hello() };
+    let offer = send(&mut host, &mut room, A, 1, start).unwrap().unwrap();
+    let accept = answer(offer, u32::MAX - 1, Message::Accept);
+    let state = send(&mut host, &mut room, A, 2, accept).unwrap().unwrap();
+    let ready = answer(state, u32::MAX, Message::Ready(true));
+    send(&mut host, &mut room, A, 3, ready).unwrap();
+    assert!(room.is_ready(Seat::Guest));
+    send(&mut host, &mut room, A, 4, answer(state, 0, Message::Ready(false))).unwrap();
+    assert_eq!(send(&mut host, &mut room, A, 5, ready), Err(Error::OldSequence));
+    assert!(!room.is_ready(Seat::Guest));
+}
