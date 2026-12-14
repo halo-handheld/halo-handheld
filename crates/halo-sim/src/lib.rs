@@ -76,6 +76,7 @@ pub enum WeaponKind {
     PlasmaPistol = 3,
     SniperRifle = 4,
     Needler = 5,
+    RocketLauncher = 6,
 }
 
 impl WeaponKind {
@@ -165,6 +166,20 @@ pub const WEAPON_NEEDLER: WeaponSpec = WeaponSpec {
     range_wu: 36.0,
     tag_aim_assist_rad: 0.085,
     psp_aim_assist_rad: 0.135,
+};
+
+/// Authentic Halo CE M41 SSR MAV/AW SPNKr Rocket Launcher (`weapons\rocket launcher\rocket launcher`):
+/// 2-rocket twin-tube magazine (8 reserve max), 2x optical scope zoom, 12.0 wu/s rocket projectile,
+/// and massive 4.4 wu explosive splash radius that flips Warthogs & obliterates squads!
+pub const WEAPON_ROCKET: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::RocketLauncher,
+    mag_size: 2,
+    fire_cooldown_ticks: 28,
+    reload_ticks: 111,
+    damage: 250.0,
+    range_wu: 140.0,
+    tag_aim_assist_rad: 0.048,
+    psp_aim_assist_rad: 0.082,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -350,6 +365,7 @@ impl Biped {
             WeaponKind::PlasmaPistol => &WEAPON_PLASMA_PISTOL,
             WeaponKind::SniperRifle => &WEAPON_SNIPER,
             WeaponKind::Needler => &WEAPON_NEEDLER,
+            WeaponKind::RocketLauncher => &WEAPON_ROCKET,
         }
     }
 
@@ -490,6 +506,8 @@ pub enum ProjectileKind {
     OverchargedPlasma = 5,
     /// Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar.
     FuelRod = 6,
+    /// Halo CE M41 SPNKr Rocket Launcher warhead (12.0 wu/s, 4.4 wu splash, flips vehicles).
+    Rocket = 7,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -654,6 +672,7 @@ pub struct World {
     pub pickup_model_idx: [u16; 9],
     pub sniper_model_idx: u16,
     pub needler_model_idx: u16,
+    pub rocket_model_idx: u16,
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
@@ -728,6 +747,7 @@ impl World {
         w.pickup_model_idx = [u16::MAX; 9];
         w.sniper_model_idx = u16::MAX;
         w.needler_model_idx = u16::MAX;
+        w.rocket_model_idx = u16::MAX;
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
         for bd in &mut w.blood_decals {
@@ -795,6 +815,7 @@ impl World {
             pickup_model_idx: [u16::MAX; 9],
             sniper_model_idx: u16::MAX,
             needler_model_idx: u16::MAX,
+            rocket_model_idx: u16::MAX,
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
@@ -1760,7 +1781,7 @@ impl World {
                         b.zoom_level = (b.zoom_level + 1) % 3;
                         b.scoped = b.zoom_level > 0;
                     }
-                    WeaponKind::Pistol => {
+                    WeaponKind::Pistol | WeaponKind::RocketLauncher => {
                         b.zoom_level = if b.zoom_level == 0 { 1 } else { 0 };
                         b.scoped = b.zoom_level > 0;
                     }
@@ -1841,6 +1862,8 @@ impl World {
                     67
                 } else if was_empty && wslot.kind == WeaponKind::SniperRifle {
                     90
+                } else if was_empty && wslot.kind == WeaponKind::RocketLauncher {
+                    125
                 } else {
                     spec.reload_ticks
                 };
@@ -2053,7 +2076,7 @@ impl World {
                     spec.fire_cooldown_ticks
                 };
                 self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { pr_cd };
-                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
+                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::RocketLauncher { 12 } else if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
                 self.fp_weapon.on_fire(wkind);
                 let fsid = match wkind {
                     WeaponKind::Pistol => pack_format::SoundId::PistolFire,
@@ -2061,12 +2084,25 @@ impl World {
                     WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
                     WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
                     WeaponKind::Needler => pack_format::SoundId::NeedlerFire,
+                    WeaponKind::RocketLauncher => pack_format::SoundId::RocketFire,
                     WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
                 };
-                self.audio_queue.push_2d(fsid, if emp_release_fire { 1.0 } else { 0.92 });
+                self.audio_queue.push_2d(fsid, if emp_release_fire || wkind == WeaponKind::RocketLauncher { 1.0 } else { 0.92 });
 
-                // Authentic Halo CE Covenant Needler: launches homing pink crystal projectiles (`ProjectileKind::Needle`)!
-                if wkind == WeaponKind::Needler {
+                // Authentic Halo CE M41 SPNKr Rocket Launcher: launches 12.0 wu/s explosive warhead (`ProjectileKind::Rocket`)!
+                if wkind == WeaponKind::RocketLauncher {
+                    self.emit_sound(eye, 45.0, TEAM_HUMAN);
+                    let muzzle = [
+                        eye[0] + aim_dir[0] * 0.62,
+                        eye[1] + aim_dir[1] * 0.62,
+                        eye[2] + aim_dir[2] * 0.62 - 0.05,
+                    ];
+                    let rvel = [aim_dir[0] * 12.0, aim_dir[1] * 12.0, aim_dir[2] * 12.0];
+                    let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, muzzle, rvel, 240);
+                    self.hs_vm.add_explosion_shake(0.28);
+                    self.spawn_particle(muzzle, [aim_dir[0] * 1.8, aim_dir[1] * 1.8, 0.35], 0xF028_98FF, 0.14, 6);
+                    self.spawn_particle(muzzle, [-aim_dir[0] * 0.6, -aim_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
+                } else if wkind == WeaponKind::Needler {
                     self.emit_sound(eye, 24.0, TEAM_HUMAN);
                     let muzzle = [
                         eye[0] + aim_dir[0] * 0.45,
@@ -2376,6 +2412,7 @@ impl World {
                         let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
                         let back_dot = dir[0] * tcy + dir[1] * tsy;
                         let base_dmg = match wkind {
+                            WeaponKind::RocketLauncher => 60.0,
                             WeaponKind::SniperRifle => 55.0,
                             WeaponKind::Pistol | WeaponKind::PlasmaRifle => 50.0,
                             _ => 45.0,
@@ -3157,6 +3194,13 @@ impl World {
                     self.projectiles[i].active = false;
                 }
             } else {
+                // Iconic Halo CE M41 SPNKr Rocket exhaust contrail & fiery thruster sparks!
+                if p.kind == ProjectileKind::Rocket {
+                    if (self.tick_count & 1) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.22], 0xB8DC_DCDC, 0.095, 14);
+                        self.spawn_particle(p.pos, [-p.vel[0] * 0.08, -p.vel[1] * 0.08, 0.08], 0xF028_98FF, 0.075, 4);
+                    }
+                }
                 // Ballistic mortar arc + radioactive-green vapor trail for Hunter Fuel Rod Cannon!
                 if p.kind == ProjectileKind::FuelRod {
                     p.vel[2] -= 3.6 * DT;
@@ -3246,6 +3290,39 @@ impl World {
                         }
                     }
 
+                    let mut rocket_veh_hit: Option<[f32; 3]> = None;
+                    if p.kind == ProjectileKind::Rocket {
+                        let next_p = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                        for v in &self.vehicles {
+                            if !v.active {
+                                continue;
+                            }
+                            let vx = next_p[0] - v.pos[0];
+                            let vy = next_p[1] - v.pos[1];
+                            let vz = next_p[2] - (v.pos[2] + 0.55);
+                            if vx * vx + vy * vy + vz * vz <= 1.55 * 1.55 {
+                                rocket_veh_hit = Some(next_p);
+                                break;
+                            }
+                        }
+                    }
+
+                    let rocket_detonate = if p.kind == ProjectileKind::Rocket {
+                        if let Some((_bi, ht)) = hit_b {
+                            Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
+                        } else if let Some(vp) = rocket_veh_hit {
+                            Some(vp)
+                        } else if let Some(wh) = world_hit {
+                            Some(wh.point)
+                        } else if p.fuse_ticks == 0 {
+                            Some(p.pos)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     let fuel_rod_detonate = if p.kind == ProjectileKind::FuelRod {
                         if let Some((_bi, ht)) = hit_b {
                             Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
@@ -3256,7 +3333,99 @@ impl World {
                         None
                     };
 
-                    if let Some(ep) = fuel_rod_detonate {
+                    if let Some(ep) = rocket_detonate {
+                        // Authentic Halo CE M41 SPNKr Rocket Launcher explosion (`rocket launcher\explosion.jpt!`:
+                        // 1.0 wu full-damage inner core -> 4.4 wu outer blast, 250 peak dmg, launches vehicles)!
+                        let blast_r = 4.4f32;
+                        for bi in 0..MAX_BIPEDS {
+                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                                continue;
+                            }
+                            let bp = self.bipeds[bi].pos;
+                            let dx = bp[0] - ep[0];
+                            let dy = bp[1] - ep[1];
+                            let dz = (bp[2] + 0.42) - ep[2];
+                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            if d < blast_r {
+                                let falloff = if d <= 1.0 {
+                                    1.0
+                                } else {
+                                    (1.0 - (d - 1.0) / (blast_r - 1.0)).max(0.15)
+                                };
+                                let dmg = if bi == owner_idx {
+                                    135.0 * falloff
+                                } else if bi == self.player_index {
+                                    150.0 * falloff * self.enemy_damage_multiplier()
+                                } else {
+                                    250.0 * falloff
+                                };
+                                let ps = self.bipeds[bi].shield;
+                                let ph = self.bipeds[bi].health;
+                                self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
+                                let inv_d = 1.0 / d.max(0.15);
+                                self.bipeds[bi].vel[0] += (dx * inv_d) * 5.8 * falloff;
+                                self.bipeds[bi].vel[1] += (dy * inv_d) * 5.8 * falloff;
+                                self.bipeds[bi].vel[2] += 3.2 * falloff;
+                                self.bipeds[bi].on_ground = false;
+                                self.bipeds[bi].wake();
+                                if bi == self.player_index {
+                                    self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
+                                    self.last_damage_ticks = 28;
+                                } else {
+                                    self.notify_ai_damaged(bi, owner_idx, dmg, ps);
+                                }
+                                self.emit_damage_audio(bi, ps, ph);
+                                if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.record_kill_and_blood(owner_idx, bi, col);
+                                }
+                            }
+                        }
+                        let veh_blast_r = 5.4f32;
+                        for vi in 0..vehicle::MAX_VEHICLES {
+                            if !self.vehicles[vi].active {
+                                continue;
+                            }
+                            let vp = self.vehicles[vi].pos;
+                            let dx = vp[0] - ep[0];
+                            let dy = vp[1] - ep[1];
+                            let dz = (vp[2] + 0.5) - ep[2];
+                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            if d < veh_blast_r {
+                                let f = 1.0 - (d / veh_blast_r);
+                                let inv_d = 1.0 / d.max(0.2);
+                                self.vehicles[vi].vel[0] += (dx * inv_d) * 7.8 * f;
+                                self.vehicles[vi].vel[1] += (dy * inv_d) * 7.8 * f;
+                                self.vehicles[vi].vel[2] += 5.4 * f;
+                                self.vehicles[vi].on_ground = false;
+                            }
+                        }
+                        if let Some(sh) = self.raycast_all([ep[0], ep[1], ep[2] + 0.45], [0.0, 0.0, -1.0], 2.8, col) {
+                            self.add_blood_or_scorch_decal(sh.point, sh.normal, DECAL_SCORCH, 0.95);
+                        }
+                        {
+                            let pp = self.bipeds[self.player_index].pos;
+                            let (pdx, pdy, pdz) = (pp[0] - ep[0], pp[1] - ep[1], pp[2] - ep[2]);
+                            let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
+                            if pd < 13.0 {
+                                self.hs_vm.add_explosion_shake((1.0 - pd / 13.0) * 1.55);
+                            }
+                        }
+                        self.shatter_glass_at(ep, blast_r * 1.25, collision_tris);
+                        self.emit_sound(ep, 52.0, owner_team);
+                        self.audio_queue.push_3d(pack_format::SoundId::FragExplode, ep, 1.0);
+                        for k in 0..12 {
+                            let ang = (k as f32) * (core::f32::consts::TAU / 12.0);
+                            let (sa, ca) = sim_sin_cos(ang);
+                            let col_p = if (k & 1) == 0 { 0xFF28_94FF } else { 0xE868_E8FF };
+                            self.spawn_particle(ep, [ca * 3.8, sa * 3.8, 3.0], col_p, 0.28, 18);
+                        }
+                        for k in 0..6 {
+                            let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                            let (sa, ca) = sim_sin_cos(ang);
+                            self.spawn_particle([ep[0], ep[1], ep[2] + 0.3], [ca * 1.8, sa * 1.8, 2.4], 0xB898_9898, 0.34, 24);
+                        }
+                        hit_something = true;
+                    } else if let Some(ep) = fuel_rod_detonate {
                         // Authentic Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar!
                         let blast_r = 2.65f32;
                         let max_player_dmg = 56.0 * self.enemy_damage_multiplier();
@@ -4674,12 +4843,15 @@ impl World {
         self.pickup_model_idx = hdr.pickup_model_idx;
         self.sniper_model_idx = u16::MAX;
         self.needler_model_idx = u16::MAX;
+        self.rocket_model_idx = u16::MAX;
         for pl in prop_placements(bytes, hdr) {
             if pl.kind == PROP_KIND_WEAPON && pl.model_index != u16::MAX {
                 if pl.subtype == WEAP_SUB_SNIPER && self.sniper_model_idx == u16::MAX {
                     self.sniper_model_idx = pl.model_index;
                 } else if pl.subtype == WEAP_SUB_NEEDLER && self.needler_model_idx == u16::MAX {
                     self.needler_model_idx = pl.model_index;
+                } else if pl.subtype == WEAP_SUB_ROCKET && self.rocket_model_idx == u16::MAX {
+                    self.rocket_model_idx = pl.model_index;
                 }
             }
         }
@@ -4769,6 +4941,8 @@ impl World {
                         (4, 16)
                     } else if pl.subtype == WEAP_SUB_NEEDLER {
                         (20, 60)
+                    } else if pl.subtype == WEAP_SUB_ROCKET {
+                        (2, 4)
                     } else {
                         let wi = (pl.subtype as usize).min(3);
                         let wg = self.gameplay.weapons[wi];
@@ -4780,6 +4954,7 @@ impl World {
                         EQIP_SUB_PISTOL_AMMO => (0, 24),
                         EQIP_SUB_SNIPER_AMMO => (0, 8),
                         EQIP_SUB_NEEDLER_AMMO => (0, 20),
+                        EQIP_SUB_ROCKET_AMMO => (0, 2),
                         EQIP_SUB_FRAG_GRENADE => (0, 1),
                         _ => (0, 0),
                     }
@@ -5745,23 +5920,30 @@ impl World {
                             self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
                         }
                     }
-                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO | EQIP_SUB_NEEDLER_AMMO => {
+                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO | EQIP_SUB_NEEDLER_AMMO | EQIP_SUB_ROCKET_AMMO => {
                         let want_k = match pk.subtype {
                             EQIP_SUB_AR_AMMO => WeaponKind::AssaultRifle,
                             EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
                             EQIP_SUB_NEEDLER_AMMO => WeaponKind::Needler,
+                            EQIP_SUB_ROCKET_AMMO => WeaponKind::RocketLauncher,
                             _ => WeaponKind::Pistol,
                         };
                         let max_res = if want_k == WeaponKind::SniperRifle {
                             24
                         } else if want_k == WeaponKind::Needler {
                             80
+                        } else if want_k == WeaponKind::RocketLauncher {
+                            8
                         } else {
                             self.gameplay.weapons[want_k as usize].reserve_max
                         };
                         for w in &mut self.bipeds[pi].weapons {
                             if w.kind == want_k && w.reserve_ammo < max_res {
-                                let add = pk.ammo_reserve.max(24);
+                                let add = if want_k == WeaponKind::RocketLauncher {
+                                    pk.ammo_reserve.max(2)
+                                } else {
+                                    pk.ammo_reserve.max(24)
+                                };
                                 w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(max_res);
                                 self.pickups[idx].active = false;
                                 self.pickup_hud.flash_kind = 3;
@@ -5778,7 +5960,7 @@ impl World {
                 for w in &mut self.bipeds[pi].weapons {
                     if w.kind == wk {
                         carried = true;
-                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else if wk == WeaponKind::Needler { 80 } else { self.gameplay.weapons[wk as usize].reserve_max };
+                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else if wk == WeaponKind::Needler { 80 } else if wk == WeaponKind::RocketLauncher { 8 } else { self.gameplay.weapons[wk as usize].reserve_max };
                         let avail = pk.ammo_loaded.saturating_add(pk.ammo_reserve);
                         if d2 <= 0.95 * 0.95 && max_res > 0 && w.reserve_ammo < max_res && avail > 0 {
                             let take = (max_res - w.reserve_ammo).min(avail);
@@ -5796,7 +5978,7 @@ impl World {
                         break;
                     }
                 }
-                if !carried && pk.subtype <= WEAP_SUB_NEEDLER {
+                if !carried && pk.subtype <= WEAP_SUB_ROCKET {
                     if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
                         best_swap = Some((idx, pk.subtype, d2));
                     }
@@ -5833,6 +6015,8 @@ impl World {
                             self.sniper_model_idx
                         } else if old_sub == WEAP_SUB_NEEDLER {
                             self.needler_model_idx
+                        } else if old_sub == WEAP_SUB_ROCKET {
+                            self.rocket_model_idx
                         } else {
                             self.pickup_model_idx[(old_sub as usize).min(3)]
                         },
@@ -5862,6 +6046,7 @@ fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
         3 => WeaponKind::PlasmaPistol,
         4 => WeaponKind::SniperRifle,
         5 => WeaponKind::Needler,
+        6 => WeaponKind::RocketLauncher,
         _ => WeaponKind::AssaultRifle,
     }
 }
@@ -8037,5 +8222,65 @@ mod tier2_opence_parity_tests {
         w.step_ai(col, &[], &fps, view, false);
         assert_eq!(w.ai[ei].behavior, crate::ai::AiBehavior::TakeCover);
         assert_eq!(w.ai[ei].chosen_fp, 1, "TakeCover must strongly prefer the LOS-occluded firing position behind the wall over an open one");
+    }
+
+    #[test]
+    fn rocket_launcher_fire_2x_scope_splash_vehicle_launch_and_pickup_parity() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 4 };
+        w.bipeds[0].active_weapon = 0;
+
+        // 1. M41 SPNKr supports authentic 2x optical scope zoom (1x -> 2x -> 1x)!
+        let mut zcv = ControlValues::default();
+        zcv.scope_zoom = true;
+        w.tick_controls_world(zcv, col);
+        assert_eq!(w.player().zoom_level, 1, "Rocket Launcher must support 2x scope zoom");
+        assert!(w.player().scoped);
+        w.tick_controls_world(zcv, col);
+        assert_eq!(w.player().zoom_level, 0, "Second scope tap returns Rocket Launcher to 1x");
+
+        // 2. Spawn Elite + Warthog at x=8.0 -> firing Rocket Launcher launches Rocket, kills Elite, & flips Warthog!
+        let ei = w.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [8.0, 0.8, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let vi = w.spawn_vehicle(vehicle::VehicleKind::Warthog, [8.5, -1.2, 0.0], 0.0).unwrap();
+        w.bipeds[0].pitch = -0.04;
+        let mut fcv = ControlValues::default();
+        fcv.fire = true;
+        w.tick_controls_world(fcv, col);
+        assert_eq!(w.player().weapons[0].mag_ammo, 1, "Firing 1 rocket decrements 2-tube mag to 1");
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::Rocket),
+            "Rocket Launcher must spawn ProjectileKind::Rocket"
+        );
+        for _ in 0..35 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.bipeds[ei].health <= 0.0, "Rocket splash must obliterate nearby Elite! hp={}", w.bipeds[ei].health);
+        assert!(w.vehicles[vi].vel[2] > 1.0 || w.vehicles[vi].pos[2] > 0.25, "Rocket blast must launch nearby Warthog!");
+
+        // 3. Picking up a Rocket Launcher from the ground swaps cleanly and loads 2/4 ammo!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.pickups[0] = props::SimPickup {
+            active: true,
+            is_weapon: true,
+            subtype: pack_format::prop_pack::WEAP_SUB_ROCKET,
+            model_index: 7,
+            bsp_mask: 0xFFFF,
+            pos: [0.4, 0.0, 0.0],
+            yaw: 0.0,
+            ammo_loaded: 2,
+            ammo_reserve: 4,
+            is_dynamic_drop: false,
+        };
+        let mut ucv = ControlValues::default();
+        ucv.use_action = true;
+        w2.tick_controls_world(ucv, col);
+        assert_eq!(w2.player().weapons[0].kind, WeaponKind::RocketLauncher);
+        assert_eq!(w2.player().weapons[0].mag_ammo, 2);
+        assert_eq!(w2.player().weapons[0].reserve_ammo, 4);
     }
 }

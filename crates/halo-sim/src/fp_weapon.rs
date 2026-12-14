@@ -108,6 +108,16 @@ impl FpWeaponController {
             (WeaponKind::Needler, FpAnimState::ThrowGrenade) => 36,
             (WeaponKind::Needler, FpAnimState::Posing) => 96,
 
+            // Exact retail Xbox `weapons\rocket launcher\fp\fp.antr` clip lengths
+            (WeaponKind::RocketLauncher, FpAnimState::Firing) => 28,
+            (WeaponKind::RocketLauncher, FpAnimState::ReloadFull) => 111,
+            (WeaponKind::RocketLauncher, FpAnimState::ReloadEmpty) => 125,
+            (WeaponKind::RocketLauncher, FpAnimState::Ready) => 22,
+            (WeaponKind::RocketLauncher, FpAnimState::PutAway) => 11,
+            (WeaponKind::RocketLauncher, FpAnimState::Melee) => 52,
+            (WeaponKind::RocketLauncher, FpAnimState::ThrowGrenade) => 43,
+            (WeaponKind::RocketLauncher, FpAnimState::Posing) => 118,
+
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,

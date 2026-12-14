@@ -3000,6 +3000,7 @@ let tx = &textures[b.texture_index as usize];
                     WeaponKind::PlasmaRifle => ([0.16, 0.56, 0.78], 6.0),
                     WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
                     WeaponKind::Needler => ([0.72, 0.24, 0.78], 5.5),
+                    WeaponKind::RocketLauncher => ([1.0, 0.52, 0.14], 8.5),
                     _ => ([0.68, 0.44, 0.16], 5.5),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
@@ -3019,8 +3020,9 @@ let tx = &textures[b.texture_index as usize];
             }
             for pr in &world.projectiles {
                 if dyn_light_cnt >= 4 { break; }
-                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod) {
+                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod | halo_sim::ProjectileKind::Rocket) {
                     let (rad, col_rgb) = match pr.kind {
+                        halo_sim::ProjectileKind::Rocket => (9.5, [1.0, 0.52, 0.14]),
                         halo_sim::ProjectileKind::FuelRod => (8.0, [0.18, 0.92, 0.24]),
                         halo_sim::ProjectileKind::OverchargedPlasma => (6.0, [0.22, 0.88, 0.34]),
                         _ => (5.0, [0.16, 0.54, 0.78]),
@@ -3256,6 +3258,7 @@ let tx = &textures[b.texture_index as usize];
                 WeaponKind::PlasmaPistol => "PP",
                 WeaponKind::SniperRifle => "SN",
                 WeaponKind::Needler => "ND",
+                WeaponKind::RocketLauncher => "RL",
             };
             if !menu.is_open() {
                 draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);

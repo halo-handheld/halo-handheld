@@ -206,6 +206,19 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
                 sys::sceGuEnable(GuState::Texture2D);
             }
+            WeaponKind::RocketLauncher => {
+                // Iconic Halo CE M41 SPNKr 2-tube rocket silhouettes (warhead nosecone + body + tail fins!)
+                sys::sceGuDisable(GuState::Texture2D);
+                for slot in 0..2u16 {
+                    let sx = 16i16 + (slot as i16) * 34;
+                    let sy = 24i16;
+                    let col = if slot < w.mag_ammo { visor_tint } else { HALO_CYAN_DIM };
+                    draw_rect(sx + 4, sy, sx + 10, sy + 3, col);       // nosecone tip
+                    draw_rect(sx + 2, sy + 3, sx + 12, sy + 11, col);  // warhead body
+                    draw_rect(sx, sy + 11, sx + 14, sy + 14, col);     // tail fins
+                }
+                sys::sceGuEnable(GuState::Texture2D);
+            }
             WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => {
                 let bx0 = 11i16;
                 let bx1 = 93i16;
@@ -451,6 +464,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
                 WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
                 WeaponKind::Needler => (HudSpriteId::ReticlePlasmaPistol, 17i16),
+                WeaponKind::RocketLauncher => (HudSpriteId::ReticleWarthog, 20i16),
             }
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
@@ -580,6 +594,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
             draw_text_hud_compact(312, 67, HALO_CYAN_BRIGHT, "2X");
+            if w.kind == WeaponKind::RocketLauncher {
+                draw_text_hud_compact(150, 67, HALO_CYAN_BRIGHT, "M41 SPNKr");
+            }
         }
     }
 
@@ -668,6 +685,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 3 => "Picked up Plasma Pistol",
                 4 => "Picked up Sniper Rifle",
                 5 => "Picked up Needler",
+                6 => "Picked up Rocket Launcher",
                 _ => "Picked up Assault Rifle",
             },
             _ => "",
@@ -684,6 +702,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             3 => "Plasma Pistol",
             4 => "Sniper Rifle",
             5 => "Needler",
+            6 => "Rocket Launcher",
             _ => "Assault Rifle",
         };
         let use_b = world.controls.bindings[Action::Use as usize].primary;
@@ -867,6 +886,7 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::Pistol => w.mag_ammo <= 2,
         WeaponKind::SniperRifle => w.mag_ammo <= 1,
         WeaponKind::Needler => w.mag_ammo <= 5,
+        WeaponKind::RocketLauncher => w.mag_ammo == 0,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
 }

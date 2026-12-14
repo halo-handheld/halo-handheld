@@ -1508,7 +1508,9 @@ impl SharedAssets {
                     }
                     // Authentic Halo CE subtle gunfire: short translucent hairline bullet tracers,
                     // compact plasma teardrops, and crisp needle shards with smooth 0%-alpha tapered tails!
-                    let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Needle {
+                    let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Rocket {
+                        (0xFF30_A4FFu32, 0.055f32, 0.068f32)
+                    } else if p.kind == ProjectileKind::Needle {
                         (0xCCFF_58FFu32, 0.020f32, 0.011f32)
                     } else if p.kind == ProjectileKind::PlasmaBolt {
                         (0xC4FF_D450u32, 0.015f32, 0.014f32)
@@ -1747,7 +1749,7 @@ impl SharedAssets {
             return Some(0);
         }
         let id = match player.weapons[player.active_weapon as usize].kind {
-            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle => ModelId::AssaultRifleFp,
+            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle | WeaponKind::RocketLauncher => ModelId::AssaultRifleFp,
             WeaponKind::Pistol | WeaponKind::PlasmaPistol | WeaponKind::Needler => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;

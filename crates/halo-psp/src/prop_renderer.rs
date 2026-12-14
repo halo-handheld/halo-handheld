@@ -331,6 +331,7 @@ pub unsafe fn load_map_props(
     };
     SNIPER_MODEL_IDX = u16::MAX;
     NEEDLER_MODEL_IDX = u16::MAX;
+    ROCKET_MODEL_IDX = u16::MAX;
     let pls = prop_placements(slice, hdr);
     {
         for pl in pls {
@@ -339,6 +340,8 @@ pub unsafe fn load_map_props(
                     SNIPER_MODEL_IDX = pl.model_index;
                 } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_NEEDLER && NEEDLER_MODEL_IDX == u16::MAX {
                     NEEDLER_MODEL_IDX = pl.model_index;
+                } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_ROCKET && ROCKET_MODEL_IDX == u16::MAX {
+                    ROCKET_MODEL_IDX = pl.model_index;
                 }
             }
         }
@@ -2427,6 +2430,7 @@ pub unsafe fn draw_world_props(
 
 static mut SNIPER_MODEL_IDX: u16 = u16::MAX;
 static mut NEEDLER_MODEL_IDX: u16 = u16::MAX;
+static mut ROCKET_MODEL_IDX: u16 = u16::MAX;
 
 #[inline]
 fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
@@ -2487,6 +2491,7 @@ pub unsafe fn draw_held_weapons(
             3 => hdr.pickup_model_idx[3], // Plasma Pistol
             4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
+            6 => if ROCKET_MODEL_IDX != u16::MAX { ROCKET_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             _ => hdr.pickup_model_idx[0],
         };
         if midx == u16::MAX {
