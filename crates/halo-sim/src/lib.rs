@@ -1630,7 +1630,9 @@ impl World {
         let b_team = b.team;
         let died = prev_hp > 0.0 && b.health <= 0.0;
         if prev_shield > 0.0 && b.shield <= 0.0 && !b.is_player {
-            self.audio_queue.push_3d(pack_format::SoundId::ShieldDepleted, pos, 0.90);
+            // Authentic Halo CE: other players/bots/Elites emit ONLY an external 3D distance-attenuated shield pop,
+            // never the local player's 2D helmet HUD visor depletion alarm!
+            self.audio_queue.push_3d(pack_format::SoundId::ShieldPopExt, pos, 0.85);
             let burst_col = if b.model_id == 14 { 0xFF48_DCFF } else { 0xFFFF_F098 };
             for k in 0..6 {
                 let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
@@ -2227,7 +2229,7 @@ impl World {
                             self.bipeds[ti].flinch_ticks = 28;
                             self.emit_damage_audio(ti, prev_sh, prev_hp);
                         } else {
-                            self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.80);
+                            self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, hp, 0.80);
                         }
                         self.notify_ai_damaged(ti, pi, sh_chip, prev_sh);
                         self.spawn_particle(hp, [-aim_dir[0] * 1.4, -aim_dir[1] * 1.4, 0.5], 0xFFFF_F070, 0.085, 8);
@@ -2560,10 +2562,10 @@ impl World {
                 }
                 b.shield_delay_ticks -= 1;
                 if b.shield_delay_ticks == 0 && b.shield < b.max_shield && b.health > 0.0 {
+                    // Authentic Halo CE: ONLY the local player hears their helmet visor's energy-bar recharge sound;
+                    // other Spartans/Elites still show the visual golden/cyan energy recharge shimmer silently.
                     if b.is_player {
                         self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
-                    } else if b.max_shield > 0.0 {
-                        self.audio_queue.push_3d(pack_format::SoundId::ShieldCharge, b.pos, 0.55);
                     }
                 } else if !b.is_player && b.max_shield > 0.0 && b.shield <= 0.5 && b.health > 0.0
                     && ((self.tick_count.wrapping_add(bi_idx as u32 * 5)) % 9) == 0
@@ -8282,5 +8284,78 @@ mod tier2_opence_parity_tests {
         assert_eq!(w2.player().weapons[0].kind, WeaponKind::RocketLauncher);
         assert_eq!(w2.player().weapons[0].mag_ammo, 2);
         assert_eq!(w2.player().weapons[0].reserve_ammo, 4);
+    }
+
+    #[test]
+    fn other_biped_shields_only_emit_3d_external_pop_with_distance_falloff() {
+        let floor = [
+            make_collision_tri([-80.0, -80.0, 0.0], [80.0, -80.0, 0.0], [80.0, 80.0, 0.0]),
+            make_collision_tri([-80.0, -80.0, 0.0], [80.0, 80.0, 0.0], [-80.0, 80.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let bi = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [40.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w.bipeds[bi].max_shield = 75.0;
+        w.bipeds[bi].shield = 75.0;
+
+        // 1. Chipping a remote Spartan's shield down to low (not depleted yet) emits ZERO visor/shield HUD sounds!
+        w.audio_queue.clear_tick();
+        let ps = w.bipeds[bi].shield;
+        let ph = w.bipeds[bi].health;
+        w.bipeds[bi].apply_damage_ext(65.0, false); // shield = 10.0 (low!)
+        w.emit_damage_audio(bi, ps, ph);
+        for ev in w.audio_queue.slice() {
+            assert!(
+                !matches!(
+                    ev.sound_id,
+                    pack_format::SoundId::ShieldHit
+                        | pack_format::SoundId::ShieldLow
+                        | pack_format::SoundId::ShieldDepleted
+                        | pack_format::SoundId::ShieldCharge
+                        | pack_format::SoundId::ShieldPopExt
+                ),
+                "Other player's non-depleted/low shield must NOT play shield audio: {:?}",
+                ev
+            );
+        }
+
+        // 2. Breaking the remote Spartan's shield emits ONLY 3D external ShieldPopExt (never 2D HUD ShieldDepleted)!
+        w.audio_queue.clear_tick();
+        let ps2 = w.bipeds[bi].shield;
+        let ph2 = w.bipeds[bi].health;
+        w.bipeds[bi].apply_damage_ext(20.0, false); // shield -> 0.0!
+        w.emit_damage_audio(bi, ps2, ph2);
+        let pop_ev = w.audio_queue.slice().iter().find(|e| e.sound_id == pack_format::SoundId::ShieldPopExt)
+            .expect("External shield break must emit SoundId::ShieldPopExt");
+        assert!(!pop_ev.is_2d, "External shield pop must be 3D spatialized");
+        assert!(!w.audio_queue.slice().iter().any(|e| matches!(
+            e.sound_id,
+            pack_format::SoundId::ShieldDepleted | pack_format::SoundId::ShieldLow | pack_format::SoundId::ShieldCharge
+        )), "Other player's shield break must never trigger player visor HUD sounds");
+
+        // 3. Distance attenuation relative to player: close loud, mid attenuated, far (40 wu) completely silent!
+        let (rmin, rmax) = pack_format::SoundId::ShieldPopExt.default_range();
+        assert!(rmin > 0.0 && rmax > rmin, "ShieldPopExt must have positive 3D distance range");
+        let (g_close, _) = audio::compute_spatial_gain_pan([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [2.0, 0.0, 0.0], rmin, rmax, pop_ev.is_2d, pop_ev.volume);
+        let (g_mid, _) = audio::compute_spatial_gain_pan([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [13.5, 0.0, 0.0], rmin, rmax, pop_ev.is_2d, pop_ev.volume);
+        let (g_far, _) = audio::compute_spatial_gain_pan([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], pop_ev.pos, rmin, rmax, pop_ev.is_2d, pop_ev.volume);
+        assert!(g_close > 0.80, "Close external shield pop should be audible: {}", g_close);
+        assert!(g_mid > 0.10 && g_mid < g_close * 0.65, "Mid-range shield pop should attenuate smoothly: {}", g_mid);
+        assert_eq!(g_far, 0.0, "Far-away shield pop (40 wu) must be completely silent!");
+
+        // 4. Waiting through the remote Spartan's full shield recharge emits ZERO ShieldLow / ShieldCharge!
+        w.bipeds[bi].shield_delay_ticks = 2;
+        for _ in 0..110 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for ev in w.audio_queue.slice() {
+                assert!(
+                    !matches!(ev.sound_id, pack_format::SoundId::ShieldLow | pack_format::SoundId::ShieldCharge),
+                    "Other player's low/recharging energy bar must never emit HUD audio: {:?}",
+                    ev
+                );
+            }
+        }
+        assert!(w.bipeds[bi].shield > 50.0, "Remote Spartan shield should still recharge visually & mechanically");
     }
 }
