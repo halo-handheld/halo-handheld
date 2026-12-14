@@ -3016,11 +3016,16 @@ let tx = &textures[b.texture_index as usize];
             }
             for pr in &world.projectiles {
                 if dyn_light_cnt >= 4 { break; }
-                if pr.active && pr.kind == halo_sim::ProjectileKind::PlasmaBolt {
+                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod) {
+                    let (rad, col_rgb) = match pr.kind {
+                        halo_sim::ProjectileKind::FuelRod => (8.0, [0.18, 0.92, 0.24]),
+                        halo_sim::ProjectileKind::OverchargedPlasma => (6.0, [0.22, 0.88, 0.34]),
+                        _ => (5.0, [0.16, 0.54, 0.78]),
+                    };
                     dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
                         pos: pr.pos,
-                        radius: 5.0,
-                        color: [0.16, 0.54, 0.78],
+                        radius: rad,
+                        color: col_rgb,
                     };
                     dyn_light_cnt += 1;
                 }

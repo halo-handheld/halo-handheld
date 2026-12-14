@@ -1450,9 +1450,25 @@ impl SharedAssets {
                     if !p.active {
                         continue;
                     }
-                    if p.kind == ProjectileKind::PlasmaGrenade {
-                        let pulse = 0.095 + 0.035 * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.85).0;
-                        let c = if (p.fuse_ticks & 2) == 0 { 0xFFFF_F060 } else { 0xFFFF_B820 };
+                    if matches!(p.kind, ProjectileKind::PlasmaGrenade | ProjectileKind::OverchargedPlasma | ProjectileKind::FuelRod) {
+                        let (base_r, amp_r, c) = match p.kind {
+                            ProjectileKind::FuelRod => (
+                                0.145f32,
+                                0.045f32,
+                                if (world.tick_count & 2) == 0 { 0xFF40_FF60 } else { 0xFF20_E848 },
+                            ),
+                            ProjectileKind::OverchargedPlasma => (
+                                0.085f32,
+                                0.028f32,
+                                if (world.tick_count & 2) == 0 { 0xFF58_FF80 } else { 0xFF30_E050 },
+                            ),
+                            _ => (
+                                0.095f32,
+                                0.035f32,
+                                if (p.fuse_ticks & 2) == 0 { 0xFFFF_F060 } else { 0xFFFF_B820 },
+                            ),
+                        };
+                        let pulse = base_r + amp_r * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.85).0;
                         let rx = cam_right[0] * pulse;
                         let ry = cam_right[1] * pulse;
                         let rz = cam_right[2] * pulse;

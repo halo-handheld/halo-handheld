@@ -486,6 +486,10 @@ pub enum ProjectileKind {
     PlasmaBolt = 2,
     PlasmaGrenade = 3,
     Needle = 4,
+    /// Halo CE Jackal/Player Overcharged Plasma Pistol green EMP bolt (gentle homing + strips shields).
+    OverchargedPlasma = 5,
+    /// Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar.
+    FuelRod = 6,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -934,7 +938,67 @@ impl World {
         }
     }
 
-    /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, and ground blood pool!
+    /// OpenCE `actor_stimulus.c` + `ai_communication.c`: immediately alert damaged AI actor, spike
+    /// `perceived_danger`, trigger reactive evade/flinch, and notify nearby unalerted campaign squadmates!
+    pub fn notify_ai_damaged(&mut self, victim_idx: usize, attacker_idx: usize, dmg: f32, prev_shield: f32) {
+        if victim_idx >= MAX_BIPEDS || victim_idx == self.player_index || attacker_idx >= MAX_BIPEDS {
+            return;
+        }
+        if !self.ai[victim_idx].enabled || self.bipeds[victim_idx].health <= 0.0 {
+            return;
+        }
+        let vteam = self.bipeds[victim_idx].team;
+        if self.bipeds[attacker_idx].team == vteam {
+            return;
+        }
+        let atk_pos = self.bipeds[attacker_idx].pos;
+        let vpos = self.bipeds[victim_idx].pos;
+        self.ai[victim_idx].alert_ticks = self.ai[victim_idx].alert_ticks.max(300);
+        self.ai[victim_idx].last_known_pos = atk_pos;
+        self.ai[victim_idx].lost_sight_ticks = 0;
+        self.ai[victim_idx].target_idx = attacker_idx as i16;
+        self.ai[victim_idx].perceived_danger = (self.ai[victim_idx].perceived_danger + 1.15).min(2.0);
+        self.bipeds[victim_idx].wake();
+        let ak = self.ai[victim_idx].actor_kind;
+        if (ak == ai::ACTOR_ELITE || ak == ai::ACTOR_SPARTAN_BOT)
+            && self.ai[victim_idx].evade_ticks == 0
+            && self.ai[victim_idx].evade_cd == 0
+            && ((prev_shield > 0.0 && self.bipeds[victim_idx].shield <= 0.0) || dmg >= 15.0)
+        {
+            self.ai[victim_idx].evade_ticks = 16;
+            self.ai[victim_idx].evade_cd = if ak == ai::ACTOR_ELITE { 88 } else { 55 };
+            self.ai[victim_idx].strafe_dir = -self.ai[victim_idx].strafe_dir;
+        }
+        // Campaign squad alert propagation (`ai_communication.c`): nearby squadmates notice ally under fire!
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        if !is_mp {
+            let r2 = 14.0f32 * 14.0f32;
+            for oi in 0..MAX_BIPEDS {
+                if oi == victim_idx || oi == self.player_index || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                    continue;
+                }
+                if self.bipeds[oi].team == vteam && self.ai[oi].enabled && !self.ai[oi].seen_target {
+                    let dx = self.bipeds[oi].pos[0] - vpos[0];
+                    let dy = self.bipeds[oi].pos[1] - vpos[1];
+                    let dz = self.bipeds[oi].pos[2] - vpos[2];
+                    if dx * dx + dy * dy + dz * dz <= r2 {
+                        self.ai[oi].last_known_pos = atk_pos;
+                        self.ai[oi].lost_sight_ticks = 0;
+                        if self.ai[oi].alert_ticks < 200 {
+                            self.ai[oi].alert_ticks = 200;
+                        }
+                        if self.ai[oi].target_idx < 0 {
+                            self.ai[oi].target_idx = attacker_idx as i16;
+                        }
+                        self.bipeds[oi].wake();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, ground blood pool,
+    /// AND authentic OpenCE campaign squad reactions (Hunter bond-brother rage, Elite-death Grunt panic, squad alert)!
     pub fn record_kill_and_blood(&mut self, killer_idx: usize, victim_idx: usize, col: CollisionWorld<'_>) {
         if victim_idx >= MAX_BIPEDS {
             return;
@@ -946,6 +1010,7 @@ impl World {
         self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let victim_team = self.bipeds[victim_idx].team;
+        let victim_ak = self.ai[victim_idx].actor_kind;
         if killer_idx < MAX_BIPEDS && killer_idx != victim_idx {
             let killer_team = self.bipeds[killer_idx].team;
             if killer_team != victim_team {
@@ -962,6 +1027,83 @@ impl World {
                         }
                     } else if self.bipeds[killer_idx].kills >= self.mp_config.score_limit {
                         self.mp_winner = killer_idx as i8;
+                    }
+                }
+            }
+        }
+
+        // OpenCE `actor_stimulus.c::actor_stimulus_prop_just_killed` + species death reactions (campaign only!)
+        if !is_mp && victim_idx != self.player_index {
+            let threat_pos = if killer_idx < MAX_BIPEDS && self.bipeds[killer_idx].active && self.bipeds[killer_idx].team != victim_team {
+                self.bipeds[killer_idx].pos
+            } else {
+                vpos
+            };
+            let threat_idx = if killer_idx < MAX_BIPEDS && self.bipeds[killer_idx].active && self.bipeds[killer_idx].team != victim_team {
+                killer_idx as i16
+            } else {
+                -1
+            };
+            for oi in 0..MAX_BIPEDS {
+                if oi == victim_idx || oi == self.player_index || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                    continue;
+                }
+                if self.bipeds[oi].team != victim_team || !self.ai[oi].enabled {
+                    continue;
+                }
+                let dx = self.bipeds[oi].pos[0] - vpos[0];
+                let dy = self.bipeds[oi].pos[1] - vpos[1];
+                let dz = self.bipeds[oi].pos[2] - vpos[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                // 1. Halo CE Hunter Pair-Bond Rage: killing one Hunter enrages its twin partner within 28 wu!
+                if victim_ak == ai::ACTOR_HUNTER && self.ai[oi].actor_kind == ai::ACTOR_HUNTER && d2 <= 28.0 * 28.0 {
+                    if !self.bipeds[oi].berserk {
+                        self.bipeds[oi].berserk = true;
+                        self.audio_queue.push_3d(pack_format::SoundId::HunterPain, self.bipeds[oi].pos, 1.0);
+                    }
+                    self.ai[oi].alert_ticks = self.ai[oi].alert_ticks.max(300);
+                    self.ai[oi].last_known_pos = threat_pos;
+                    if threat_idx >= 0 {
+                        self.ai[oi].target_idx = threat_idx;
+                    }
+                    self.bipeds[oi].wake();
+                    continue;
+                }
+                if d2 <= 14.0 * 14.0 {
+                    if !self.ai[oi].seen_target {
+                        self.ai[oi].last_known_pos = threat_pos;
+                        self.ai[oi].lost_sight_ticks = 0;
+                        if self.ai[oi].alert_ticks < 210 {
+                            self.ai[oi].alert_ticks = 210;
+                        }
+                        if self.ai[oi].target_idx < 0 && threat_idx >= 0 {
+                            self.ai[oi].target_idx = threat_idx;
+                        }
+                        self.bipeds[oi].wake();
+                    }
+                    // 2. Halo CE Grunt Leader-Death Panic (`panic_chance_leader_type_killed = 1.0` in retail actr):
+                    // When a nearby Elite leader drops, Grunts without another close Elite (<6.5 wu) immediately flee!
+                    if victim_ak == ai::ACTOR_ELITE && self.ai[oi].actor_kind == ai::ACTOR_GRUNT && self.ai[oi].flee_ticks == 0 {
+                        let gp = self.bipeds[oi].pos;
+                        let mut other_close_elite = false;
+                        for ei in 0..MAX_BIPEDS {
+                            if ei != victim_idx && self.bipeds[ei].active && self.bipeds[ei].health > 0.0
+                                && self.bipeds[ei].team == TEAM_COVENANT && self.ai[ei].actor_kind == ai::ACTOR_ELITE
+                            {
+                                let ex = self.bipeds[ei].pos[0] - gp[0];
+                                let ey = self.bipeds[ei].pos[1] - gp[1];
+                                let ez = self.bipeds[ei].pos[2] - gp[2];
+                                if ex * ex + ey * ey + ez * ez < 6.5 * 6.5 {
+                                    other_close_elite = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !other_close_elite {
+                            self.ai[oi].flee_ticks = 165;
+                            self.ai[oi].blind_panic = false;
+                            self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, gp, 0.90);
+                        }
                     }
                 }
             }
@@ -2027,10 +2169,14 @@ impl World {
                             self.bipeds[ti].flinch_ticks = 30;
                         }
                         self.bipeds[ti].apply_damage(18.0);
+                        self.notify_ai_damaged(ti, pi, 35.0, prev_sh);
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         self.last_shot_hit = true;
                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hp, 0.95);
                         self.spawn_particle(hp, [0.0, 0.0, 1.0], 0xFF40_FF60, 0.14, 10);
+                        if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            self.record_kill_and_blood(pi, ti, col);
+                        }
                     } else if blocked_by_jackal_shield {
                         let sh_chip = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
                             spec.damage * 1.65
@@ -2047,6 +2193,7 @@ impl World {
                         } else {
                             self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.80);
                         }
+                        self.notify_ai_damaged(ti, pi, sh_chip, prev_sh);
                         self.spawn_particle(hp, [-aim_dir[0] * 1.4, -aim_dir[1] * 1.4, 0.5], 0xFFFF_F070, 0.085, 8);
                     } else {
                         if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
@@ -2102,9 +2249,12 @@ impl World {
                         }
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
                             self.record_kill_and_blood(pi, ti, col);
-                        } else if self.bipeds[ti].shield <= 0.0 {
-                            let is_al = self.bipeds[ti].has_alien_blood();
-                            self.spawn_blood_splatter(hp, is_al, false, col);
+                        } else {
+                            self.notify_ai_damaged(ti, pi, dmg, prev_sh);
+                            if self.bipeds[ti].shield <= 0.0 {
+                                let is_al = self.bipeds[ti].has_alien_blood();
+                                self.spawn_blood_splatter(hp, is_al, false, col);
+                            }
                         }
                     }
                 } else if let Some(wh) = world_hit {
@@ -3007,8 +3157,16 @@ impl World {
                     self.projectiles[i].active = false;
                 }
             } else {
-                // Homing Covenant Needler crystal steering (`weapons\needler\needle.proj`: homing=1.5708 rad/s)
-                if p.kind == ProjectileKind::Needle {
+                // Ballistic mortar arc + radioactive-green vapor trail for Hunter Fuel Rod Cannon!
+                if p.kind == ProjectileKind::FuelRod {
+                    p.vel[2] -= 3.6 * DT;
+                    if (self.tick_count & 3) == 0 {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.14], 0xA830_FF50, 0.055, 5);
+                    }
+                }
+                // Homing steering for Covenant Needler crystals & Jackal Overcharged EMP Plasma Pistol bolts!
+                if matches!(p.kind, ProjectileKind::Needle | ProjectileKind::OverchargedPlasma) {
+                    let is_emp_bolt = p.kind == ProjectileKind::OverchargedPlasma;
                     let spd = sqrtf_approx(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).max(1.0);
                     let cur_dir = [p.vel[0] / spd, p.vel[1] / spd, p.vel[2] / spd];
                     let mut best_home: Option<([f32; 3], f32)> = None;
@@ -3027,13 +3185,12 @@ impl World {
                         let inv_d = 1.0 / sqrtf_approx(d2);
                         let td = [dx * inv_d, dy * inv_d, dz * inv_d];
                         let dot = td[0] * cur_dir[0] + td[1] * cur_dir[1] + td[2] * cur_dir[2];
-                        if dot > 0.62 && best_home.map_or(true, |(_, bd)| dot > bd) {
+                        if dot > (if is_emp_bolt { 0.72 } else { 0.62 }) && best_home.map_or(true, |(_, bd)| dot > bd) {
                             best_home = Some((td, dot));
                         }
                     }
                     if let Some((td, _)) = best_home {
-                        // Retail Halo CE `needle.proj`: 1.5708 rad/s (~0.052/tick); strafing cleanly dodges enemy needles on Normal!
-                        let turn = if owner_idx == self.player_index {
+                        let base_turn = if owner_idx == self.player_index {
                             0.095f32
                         } else {
                             match self.difficulty {
@@ -3043,13 +3200,16 @@ impl World {
                                 pack_format::campaign::Difficulty::Legendary => 0.080f32,
                             }
                         };
+                        let turn = if is_emp_bolt { base_turn * 0.85 } else { base_turn };
                         let nx = cur_dir[0] + (td[0] - cur_dir[0]) * turn;
                         let ny = cur_dir[1] + (td[1] - cur_dir[1]) * turn;
                         let nz = cur_dir[2] + (td[2] - cur_dir[2]) * turn;
                         let nl = sqrtf_approx(nx * nx + ny * ny + nz * nz).max(1e-4);
                         p.vel = [nx / nl * spd, ny / nl * spd, nz / nl * spd];
                     }
-                    if (self.tick_count & 7) == 0 {
+                    if (self.tick_count & 3) == 0 && is_emp_bolt {
+                        self.spawn_particle(p.pos, [0.0, 0.0, 0.08], 0xA040_FF68, 0.042, 4);
+                    } else if (self.tick_count & 7) == 0 && !is_emp_bolt {
                         self.spawn_particle(p.pos, [0.0, 0.0, 0.08], 0x80FF_58FF, 0.018, 2);
                     }
                 }
@@ -3086,10 +3246,80 @@ impl World {
                         }
                     }
 
-                    if let Some((bi, ht)) = hit_b {
+                    let fuel_rod_detonate = if p.kind == ProjectileKind::FuelRod {
+                        if let Some((_bi, ht)) = hit_b {
+                            Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
+                        } else {
+                            world_hit.map(|wh| wh.point)
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(ep) = fuel_rod_detonate {
+                        // Authentic Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar!
+                        let blast_r = 2.65f32;
+                        let max_player_dmg = 56.0 * self.enemy_damage_multiplier();
+                        for bi in 0..MAX_BIPEDS {
+                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                                continue;
+                            }
+                            let bp = self.bipeds[bi].pos;
+                            let dx = bp[0] - ep[0];
+                            let dy = bp[1] - ep[1];
+                            let dz = (bp[2] + 0.40) - ep[2];
+                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            if d < blast_r {
+                                let falloff = 1.0 - (d / blast_r);
+                                let dmg = if bi == self.player_index {
+                                    max_player_dmg * falloff
+                                } else {
+                                    78.0 * falloff
+                                };
+                                let ps = self.bipeds[bi].shield;
+                                let ph = self.bipeds[bi].health;
+                                self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
+                                let inv_d = 1.0 / d.max(0.15);
+                                self.bipeds[bi].vel[0] += (dx * inv_d) * 3.8 * falloff;
+                                self.bipeds[bi].vel[1] += (dy * inv_d) * 3.8 * falloff;
+                                self.bipeds[bi].vel[2] += 1.9 * falloff;
+                                self.bipeds[bi].wake();
+                                if bi == self.player_index {
+                                    self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
+                                    self.last_damage_ticks = 26;
+                                } else {
+                                    self.notify_ai_damaged(bi, owner_idx, dmg, ps);
+                                }
+                                self.emit_damage_audio(bi, ps, ph);
+                                if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.record_kill_and_blood(owner_idx, bi, col);
+                                }
+                            }
+                        }
+                        if let Some(sh) = self.raycast_all([ep[0], ep[1], ep[2] + 0.35], [0.0, 0.0, -1.0], 2.0, col) {
+                            self.add_blood_or_scorch_decal(sh.point, sh.normal, DECAL_SCORCH, 0.58);
+                        }
+                        {
+                            let pp = self.bipeds[self.player_index].pos;
+                            let (pdx, pdy, pdz) = (pp[0] - ep[0], pp[1] - ep[1], pp[2] - ep[2]); let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
+                            if pd < 8.5 {
+                                self.hs_vm.add_explosion_shake((1.0 - pd / 8.5) * 0.95);
+                            }
+                        }
+                        self.emit_sound(ep, 36.0, owner_team);
+                        self.audio_queue.push_3d(pack_format::SoundId::FragExplode, ep, 0.95);
+                        for k in 0..8 {
+                            let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+                            let (sa, ca) = sim_sin_cos(ang);
+                            self.spawn_particle(ep, [ca * 2.4, sa * 2.4, 2.0], 0xFF38_FF58, 0.17, 14);
+                        }
+                        hit_something = true;
+                    } else if let Some((bi, ht)) = hit_b {
                         let is_needle = p.kind == ProjectileKind::Needle;
+                        let is_emp = p.kind == ProjectileKind::OverchargedPlasma;
                         let mut jackal_blocked = false;
                         if self.ai[bi].actor_kind == ai::ACTOR_JACKAL
+                            && !is_emp
                             && self.bipeds[bi].shield > 0.0
                             && self.bipeds[bi].flinch_ticks == 0
                         {
@@ -3100,7 +3330,9 @@ impl World {
                             }
                         }
                         let shooter_wk = if owner_idx < MAX_BIPEDS { self.ai[owner_idx].weapon_kind } else { 0 };
-                        let dmg = if is_needle {
+                        let dmg = if is_emp {
+                            if bi == self.player_index { 8.0 * self.enemy_damage_multiplier() } else { 18.0 }
+                        } else if is_needle {
                             if bi == self.player_index { 2.6 * self.enemy_damage_multiplier() } else { 6.5 }
                         } else if bi == self.player_index && owner_idx != self.player_index {
                             let base = match shooter_wk {
@@ -3125,7 +3357,18 @@ impl World {
                         };
                         let ps = self.bipeds[bi].shield;
                         let ph = self.bipeds[bi].health;
-                        if jackal_blocked {
+                        if is_emp {
+                            // Authentic Halo CE Overcharged Plasma Pistol EMP: instantly strips shields!
+                            if self.bipeds[bi].max_shield > 0.0 {
+                                self.bipeds[bi].shield = 0.0;
+                                self.bipeds[bi].shield_delay_ticks = 180;
+                                self.bipeds[bi].shield_depleted_ticks = 52;
+                            }
+                            if self.ai[bi].actor_kind == ai::ACTOR_JACKAL {
+                                self.bipeds[bi].flinch_ticks = 30;
+                            }
+                            self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
+                        } else if jackal_blocked {
                             let sh_chip = if p.kind == ProjectileKind::PlasmaBolt { dmg * 1.5 } else { dmg * 0.30 };
                             self.bipeds[bi].shield = (self.bipeds[bi].shield - sh_chip).max(0.0);
                             self.bipeds[bi].shield_delay_ticks = 180;
@@ -3154,17 +3397,8 @@ impl World {
                             let sl = sqrtf_approx(sx * sx + sy * sy).max(1e-4);
                             self.last_damage_dir = [sx / sl, sy / sl];
                             self.last_damage_ticks = 24;
-                        } else if self.ai[bi].enabled && self.bipeds[bi].health > 0.0 && owner_idx < MAX_BIPEDS && self.bipeds[owner_idx].team != self.bipeds[bi].team {
-                            // Halo CE `actor_stimulus.c`: immediately react when shot from behind, turn toward attacker, evade, & alert squad!
-                            let atk_pos = self.bipeds[owner_idx].pos;
-                            self.ai[bi].alert_ticks = 300;
-                            self.ai[bi].last_known_pos = atk_pos;
-                            self.ai[bi].target_idx = owner_idx as i16;
-                            self.bipeds[bi].wake();
-                            if (self.ai[bi].actor_kind == 2 || self.ai[bi].actor_kind == 7) && self.ai[bi].evade_ticks == 0 && (ps > 0.0 && self.bipeds[bi].shield <= 0.0 || dmg >= 15.0) {
-                                self.ai[bi].evade_ticks = 14;
-                                self.ai[bi].strafe_dir = -self.ai[bi].strafe_dir;
-                            }
+                        } else {
+                            self.notify_ai_damaged(bi, owner_idx, dmg, ps);
                         }
                         self.emit_damage_audio(bi, ps, ph);
                         let hp = [p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht];
@@ -3174,18 +3408,18 @@ impl World {
                             let is_al = self.bipeds[bi].has_alien_blood();
                             self.spawn_blood_splatter(hp, is_al, false, col);
                         }
-                        let hsid = if p.kind == ProjectileKind::PlasmaBolt {
+                        let hsid = if matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::OverchargedPlasma) {
                             pack_format::SoundId::PlasmaRifleHit
                         } else {
                             pack_format::SoundId::BulletImpact
                         };
-                        self.audio_queue.push_3d(hsid, hp, 0.75);
-                        let spark = if p.kind == ProjectileKind::Needle { 0xFFFF_40FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
-                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, 0.055, 6);
+                        self.audio_queue.push_3d(hsid, hp, if is_emp { 0.95 } else { 0.75 });
+                        let spark = if is_emp { 0xFF40_FF68 } else if is_needle { 0xFFFF_40FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
+                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, if is_emp { 0.12 } else { 0.055 }, if is_emp { 10 } else { 6 });
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
-                        let spark = if p.kind == ProjectileKind::Needle { 0xFFFF_48FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
-                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.04, 5);
+                        let spark = if p.kind == ProjectileKind::OverchargedPlasma { 0xFF40_FF68 } else if p.kind == ProjectileKind::Needle { 0xFFFF_48FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
+                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.05, 5);
                         hit_something = true;
                     } else {
                         p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
@@ -7588,5 +7822,220 @@ mod tier2_opence_parity_tests {
         w2.bipeds[0].pitch = (0.24 - PLAYER_EYE_STAND) / 5.0;
         w2.tick_controls_world(fire, col);
         assert!(w2.bipeds[g2].health <= 0.0, "Player Pistol body shot must finish playfight Grunt! hp={}", w2.bipeds[g2].health);
+    }
+
+    #[test]
+    fn campaign_hunter_fuel_rod_matador_lunge_and_pair_rage_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let h1 = w.spawn_ai_actor(ai::ACTOR_HUNTER, TEAM_COVENANT, 2, [12.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let h2 = w.spawn_ai_actor(ai::ACTOR_HUNTER, TEAM_COVENANT, 2, [15.0, 3.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[h1].alert_ticks = 300;
+        w.ai[h1].react_ticks = 0;
+        w.ai[h1].surprise_ticks = 0;
+        // 1. Hunter ignores landed grenades (retail `grenade_dive_chance = 0.0`)
+        let _ = w.spawn_projectile(ProjectileKind::FragGrenade, 0, [11.5, 0.5, 0.1], [0.0; 3], 60);
+        let view = crate::ai::AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[h1].evade_ticks, 0, "Hunter must NEVER dive/evade grenades");
+        assert_eq!(w.ai[h1].behavior, crate::ai::AiBehavior::Attack);
+
+        // 2. At mid-long range (12 wu), Hunter charges & fires explosive green Fuel Rod Cannon mortar!
+        let mut fired_fuel_rod = false;
+        for _ in 0..35 {
+            w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+            if w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::FuelRod) {
+                fired_fuel_rod = true;
+                break;
+            }
+        }
+        assert!(fired_fuel_rod, "Hunter at 12 wu must charge and fire ProjectileKind::FuelRod mortar");
+
+        // 3. At close range (<= 4.5 wu), Hunter commits to Matador Shield-Bash Lunge & enters exposed-back recovery!
+        w.bipeds[h1].pos = [3.6, 0.0, 0.0];
+        w.bipeds[h1].yaw = core::f32::consts::PI;
+        w.ai[h1].charge_windup_ticks = 0;
+        w.ai[h1].melee_cd = 0;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.ai[h1].lunge_ticks > 0, "Close-range Hunter must trigger committed Matador shield-bash lunge");
+        let locked_yaw = w.ai[h1].lunge_yaw;
+        // Player sidesteps out of the way -> Hunter whiffs past and enters exposed-back recovery pause!
+        w.bipeds[0].pos = [0.0, 4.5, 0.0];
+        for _ in 0..22 {
+            w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        }
+        assert!(w.ai[h1].lunge_recover_ticks > 0, "Hunter must enter exposed-back recovery window after lunge");
+        assert!((w.bipeds[h1].yaw - locked_yaw).abs() < 0.05, "Hunter must hold lunge_yaw during recovery exposing orange back");
+
+        // 4. Killing Hunter 1 immediately triggers Pair-Bond Berserk Rage on sibling Hunter 2!
+        assert!(!w.bipeds[h2].berserk);
+        w.bipeds[h1].health = 0.0;
+        w.record_kill_and_blood(0, h1, CollisionWorld::EMPTY);
+        assert!(w.bipeds[h2].berserk, "Killing a Hunter must immediately trigger Pair-Bond Berserk on sibling Hunter");
+    }
+
+    #[test]
+    fn campaign_jackal_overcharge_emp_and_flinch_cancel_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let jk = w.spawn_ai_actor(ai::ACTOR_JACKAL, TEAM_COVENANT, 3, [8.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[jk].alert_ticks = 300;
+        w.ai[jk].special_fire_cd = 0;
+        w.ai[jk].fire_cd = 0;
+        w.ai[jk].react_ticks = 0;
+        w.ai[jk].surprise_ticks = 0;
+        let view = crate::ai::AiViewParams::from_player(&w);
+        // 1. Jackal starts Overcharge green plasma charge & firing flinch cancels it!
+        w.ai[jk].charge_windup_ticks = 18;
+        w.bipeds[jk].flinch_ticks = 12;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[jk].charge_windup_ticks, 0, "Flinch/stagger must cancel Jackal Overcharged Plasma Pistol windup");
+
+        // 2. Complete overcharge fires OverchargedPlasma bolt that strips Master Chief's full shields on hit!
+        w.bipeds[jk].flinch_ticks = 0;
+        w.ai[jk].charge_windup_ticks = 2;
+        for _ in 0..3 {
+            w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        }
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::OverchargedPlasma),
+            "Jackal must release ProjectileKind::OverchargedPlasma EMP bolt after charge windup"
+        );
+        // Direct hit with OverchargedPlasma strips full player shields!
+        w.bipeds[0].shield = 75.0;
+        let _ = w.spawn_projectile(ProjectileKind::OverchargedPlasma, jk as u16, [1.2, 0.0, 0.45], [-10.0, 0.0, 0.0], 30);
+        for _ in 0..8 {
+            w.tick_controls(ControlValues::default(), &[]);
+        }
+        assert_eq!(w.bipeds[0].shield, 0.0, "Jackal OverchargedPlasma EMP hit must instantly drain player shields");
+    }
+
+    #[test]
+    fn campaign_elite_reticle_evade_and_flush_grenade_parity() {
+        // 1. Holding zoomed Sniper crosshair directly on Elite builds OpenCE perceived_danger -> combat-roll evade!
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].zoom_level = 1;
+        let ei = w.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [10.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[ei].alert_ticks = 300;
+        w.ai[ei].evade_cd = 0;
+        let view = crate::ai::AiViewParams::from_player(&w);
+        let mut rolled = false;
+        for _ in 0..80 {
+            w.bipeds[ei].pos = [10.0, 0.0, 0.0]; // Keep under player's crosshair
+            w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+            if w.ai[ei].evade_ticks > 0 {
+                rolled = true;
+                break;
+            }
+        }
+        assert!(rolled, "Aiming zoomed crosshair steadily on an Elite must trigger OpenCE perceived_danger combat-roll");
+
+        // 2. When player breaks LOS behind a wall, Elite uses last_known_pos (no wallhack) & throws a flush Plasma Grenade!
+        let wall = [
+            make_collision_tri([5.0, -4.0, -1.0], [5.0, 4.0, -1.0], [5.0, 4.0, 4.0]),
+            make_collision_tri([5.0, -4.0, -1.0], [5.0, 4.0, 4.0], [5.0, -4.0, 4.0]),
+        ];
+        let col = CollisionWorld::from_flat(&wall);
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        let e2 = w2.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [10.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w2.ai[e2].alert_ticks = 300;
+        w2.ai[e2].target_idx = 0;
+        w2.ai[e2].last_known_pos = [3.5, 0.0, 0.0];
+        w2.ai[e2].lost_sight_ticks = 45;
+        w2.ai[e2].grenade_cd = 0;
+        w2.bipeds[e2].grenades = 2;
+        // Player sneaks far away behind the wall
+        w2.bipeds[0].pos = [-8.0, 12.0, 0.0];
+        let view2 = crate::ai::AiViewParams::from_player(&w2);
+        let mut threw_flush = false;
+        for _ in 0..35 {
+            w2.ai[e2].grenade_cd = 0;
+            w2.step_ai(col, &[], &[], view2, false);
+            if w2.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::PlasmaGrenade) {
+                threw_flush = true;
+                break;
+            }
+        }
+        assert!(threw_flush, "Elite must lob a flush PlasmaGrenade toward last_known_pos when player hides behind cover");
+    }
+
+    #[test]
+    fn campaign_grunt_surprise_panic_and_cornered_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let gr = w.spawn_ai_actor(ai::ACTOR_GRUNT, TEAM_COVENANT, 3, [4.5, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        // 1. Ambushing an unaware Grunt inside 6.0 wu triggers surprise_ticks + startle flee!
+        assert_eq!(w.ai[gr].alert_ticks, 0);
+        let view = crate::ai::AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.ai[gr].surprise_ticks > 0, "Unaware Grunt spotted at close range must experience Halo CE surprise delay");
+        assert_eq!(w.ai[gr].behavior, crate::ai::AiBehavior::Flee, "Close ambush without nearby Elite must startle Grunt into fleeing");
+
+        // 2. Cornered non-blind fleeing Grunt (`stuck_ticks >= 8`) turns and fights back (`unable_to_flee`)!
+        w.ai[gr].blind_panic = false;
+        w.ai[gr].stuck_ticks = 10;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert_eq!(w.ai[gr].behavior, crate::ai::AiBehavior::Attack, "Cornered non-blind fleeing Grunt must fight back");
+
+        // 3. Sticking a Grunt with a Plasma Grenade forces blind_panic that CANNOT be rallied even by a close Elite!
+        let el = w.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [5.5, 0.5, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[el].behavior = crate::ai::AiBehavior::Attack;
+        let pi = w.spawn_projectile(ProjectileKind::PlasmaGrenade, 0, [4.5, 0.0, 0.3], [0.0; 3], 60).unwrap();
+        w.projectiles[pi].stuck_biped = gr as i16;
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.ai[gr].blind_panic, "Plasma-stuck Grunt must enter blind_panic");
+        assert_eq!(w.ai[gr].behavior, crate::ai::AiBehavior::Flee, "Blind-panicked Grunt must keep fleeing even beside an Elite");
+    }
+
+    #[test]
+    fn campaign_marine_lof_duck_no_melee_rush_and_crew_flee_parity() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // 1. Friendly Marine directly in Chief's crosshair ray ducks (`crouch_in_line_of_fire`)!
+        let m1 = w.spawn_ai_actor(ai::ACTOR_MARINE, TEAM_HUMAN, 0, [3.0, 0.05, 0.0], 0.0, 0, 0).unwrap();
+        // 2. Unarmed Crewman flees when Covenant appear!
+        let cr = w.spawn_ai_actor(ai::ACTOR_CREWMAN, TEAM_HUMAN, 0, [5.0, 2.0, 0.0], 0.0, 0, 0).unwrap();
+        // 3. Close Elite at 2.6 wu from Marine: Marine must backpedal (negative push toward Elite), NEVER melee-rush!
+        let el = w.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [5.6, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.ai[m1].alert_ticks = 300;
+        w.ai[cr].alert_ticks = 300;
+        let view = crate::ai::AiViewParams::from_player(&w);
+        w.step_ai(CollisionWorld::EMPTY, &[], &[], view, false);
+        assert!(w.bipeds[m1].crouching, "Friendly Marine in Master Chief's crosshair must crouch out of line of fire");
+        assert!(w.bipeds[m1].vel[0] <= 0.05, "Campaign Marine must backpedal from close Elite instead of suicidally melee-rushing! vx={}", w.bipeds[m1].vel[0]);
+        assert_eq!(w.ai[cr].behavior, crate::ai::AiBehavior::Flee, "Unarmed Crewman must flee when Covenant are nearby");
+
+        // 4. Player hitscan shot on an unalerted Covenant immediately alerts both victim AND nearby squadmate!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.bipeds[0].active_weapon = 1; // Pistol
+        let e1 = w2.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [8.0, 0.0, 0.0], 0.0, 0, 0).unwrap(); // facing away!
+        let e2 = w2.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [10.0, 4.0, 0.0], 0.0, 0, 0).unwrap();
+        assert_eq!(w2.ai[e1].alert_ticks, 0);
+        assert_eq!(w2.ai[e2].alert_ticks, 0);
+        w2.bipeds[0].pitch = (0.38 - PLAYER_EYE_STAND) / 8.0;
+        let mut fire = ControlValues::default();
+        fire.fire = true;
+        w2.tick_controls(fire, &[]);
+        assert!(w2.ai[e1].alert_ticks >= 200, "Hitscan-shot Elite must immediately alert and face attacker");
+        assert!(w2.ai[e2].alert_ticks >= 180, "Nearby squadmate within 14 wu must immediately alert when ally is shot");
+        let _ = el;
+    }
+
+    #[test]
+    fn campaign_los_occluded_firing_pos_cover_parity() {
+        // Wall blocking LOS at x = 8.0, y in [-1.5, 4.5]
+        let wall = [
+            make_collision_tri([8.0, -1.5, -1.0], [8.0, 4.5, -1.0], [8.0, 4.5, 4.0]),
+            make_collision_tri([8.0, -1.5, -1.0], [8.0, 4.5, 4.0], [8.0, -1.5, 4.0]),
+        ];
+        let col = CollisionWorld::from_flat(&wall);
+        let fps = [
+            pack_format::PackFiringPos { pos: [9.0, -3.5, 0.0], group_index: 0, cluster_index: 0 }, // Open sight!
+            pack_format::PackFiringPos { pos: [10.0, 1.5, 0.0], group_index: 0, cluster_index: 0 }, // Behind wall (LOS blocked)!
+        ];
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_ai_actor(ai::ACTOR_ELITE, TEAM_COVENANT, 2, [7.5, -2.5, 0.0], core::f32::consts::PI, 0, 2).unwrap();
+        w.ai[ei].alert_ticks = 300;
+        w.bipeds[ei].shield = w.bipeds[ei].max_shield * 0.20; // Enter TakeCover!
+        let view = crate::ai::AiViewParams::from_player(&w);
+        w.step_ai(col, &[], &fps, view, false);
+        assert_eq!(w.ai[ei].behavior, crate::ai::AiBehavior::TakeCover);
+        assert_eq!(w.ai[ei].chosen_fp, 1, "TakeCover must strongly prefer the LOS-occluded firing position behind the wall over an open one");
     }
 }

@@ -19,9 +19,14 @@ pub const MAX_SOUND_EVENTS: usize = 16;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
+pub const ACTOR_MARINE: u8 = 0;
+pub const ACTOR_CREWMAN: u8 = 1;
 pub const ACTOR_ELITE: u8 = 2;
 pub const ACTOR_GRUNT: u8 = 3;
 pub const ACTOR_JACKAL: u8 = 4;
+pub const ACTOR_CAPTAIN: u8 = 5;
+pub const ACTOR_MARINE_UNARMORED: u8 = 6;
+pub const ACTOR_SPARTAN_BOT: u8 = 7;
 pub const ACTOR_HUNTER: u8 = 8;
 pub const ACTOR_JOHNSON: u8 = 9;
 
@@ -118,6 +123,24 @@ pub struct AiState {
     pub evade_cd: u8,
     pub flee_ticks: u8,
     pub blind_panic: bool,
+    /// OpenCE `actor_perception.c:3389-3412` (`actor->emotions.perceived_danger`): drives Elite reticle-aim evade roll.
+    pub perceived_danger: f32,
+    /// OpenCE `target_last_visible_time` delta: ticks since target was last seen (drives Uncover/flush-grenade/Search).
+    pub lost_sight_ticks: u16,
+    /// OpenCE `special_fire_delay` cooldown (e.g. 150 ticks = 5.0 s for Jackal Overcharged Plasma Pistol).
+    pub special_fire_cd: u16,
+    /// Active weapon charge windup timer (Jackal Overcharged EMP green glow / Hunter Fuel Rod charge glow).
+    pub charge_windup_ticks: u8,
+    /// Hunter committed Matador shield-bash charge lunge timer (`> 0`: rushes along `lunge_yaw`).
+    pub lunge_ticks: u8,
+    /// Hunter post-smash recovery pause (`> 0`: holds `lunge_yaw` exposing orange back weak-spot!).
+    pub lunge_recover_ticks: u8,
+    /// Locked heading of Hunter's committed Matador shield-bash lunge.
+    pub lunge_yaw: f32,
+    /// OpenCE `actor_action_handle_surprise` startle delay when an unaware actor is ambushed.
+    pub surprise_ticks: u8,
+    /// Throttles firing-position LOS occlusion checks to keep `cpu_ai_ms` fast on PSP-3000.
+    pub cover_recheck_cd: u8,
 }
 
 impl AiState {
@@ -160,6 +183,15 @@ impl AiState {
         evade_cd: 0,
         flee_ticks: 0,
         blind_panic: false,
+        perceived_danger: 0.0,
+        lost_sight_ticks: 0,
+        special_fire_cd: 0,
+        charge_windup_ticks: 0,
+        lunge_ticks: 0,
+        lunge_recover_ticks: 0,
+        lunge_yaw: 0.0,
+        surprise_ticks: 0,
+        cover_recheck_cd: 0,
     };
 }
 
@@ -416,16 +448,19 @@ fn actor_sight_range_wu(actor_kind: u8, weapon_kind: u8) -> f32 {
 
 fn actor_move_speed_wu(actor_kind: u8, behavior: AiBehavior, evading: bool) -> f32 {
     let base = match actor_kind {
-        7 => 1.85,     // Spartan Bot (agile tactical stride, not hyper-sprint tanking)
-        2 => 1.80,     // Elite (agile Covenant warrior)
-        0 | 1 | 5 | 6 => 1.55, // Marine
-        _ => 1.25,     // Grunt / Jackal
+        ACTOR_SPARTAN_BOT => 1.85, // Spartan Bot (agile tactical stride, not hyper-sprint tanking)
+        ACTOR_ELITE => 1.80,       // Elite (agile Covenant warrior)
+        ACTOR_HUNTER => 1.12,      // Hunter (heavy deliberate Mgalekgolo armored march)
+        ACTOR_JOHNSON => 1.62,     // Sergeant Johnson
+        ACTOR_MARINE | ACTOR_CREWMAN | ACTOR_CAPTAIN | ACTOR_MARINE_UNARMORED => 1.55,
+        ACTOR_JACKAL => 1.22,      // Jackal crouched shield pace
+        _ => 1.25,                 // Grunt
     };
     let mult = if evading {
         1.55
     } else {
         match behavior {
-            AiBehavior::Flee => 1.30,
+            AiBehavior::Flee => if actor_kind == ACTOR_GRUNT || actor_kind == ACTOR_JACKAL { 1.42 } else { 1.30 },
             AiBehavior::TakeCover => 1.20,
             AiBehavior::MoveToFiringPos => 1.08,
             _ => 1.0,
@@ -593,7 +628,17 @@ impl World {
         ai.last_known_pos = pos;
         ai.prev_pos = pos;
         ai.patrol_wp = (1 + (idx % 6)) as u8;
+        if actor_kind == ACTOR_CREWMAN && weapon_kind != 1 {
+            self.bipeds[idx].grenades = 0;
+        }
         ai.grenade_cd = 150 + ((idx as u16 * 37) % 120);
+        ai.special_fire_cd = if actor_kind == ACTOR_JACKAL {
+            75 + ((idx as u16 * 29) % 75)
+        } else if actor_kind == ACTOR_HUNTER {
+            24
+        } else {
+            0
+        };
         ai.strafe_dir = if (idx & 1) == 0 { 1 } else { -1 };
         self.ai[idx] = ai;
         Ok(idx)
@@ -860,26 +905,37 @@ impl World {
         let my_max_shield = self.bipeds[idx].max_shield;
         let actor_kind = self.ai[idx].actor_kind;
         let weapon_kind = self.ai[idx].weapon_kind;
-        let is_mp_bot = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+        let is_mp_bot = actor_kind == ACTOR_SPARTAN_BOT
+            || self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
             || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        let is_unarmed_crew = !is_mp_bot && actor_kind == ACTOR_CREWMAN && weapon_kind != 1;
+        let dt_u8 = dt_scale as u8;
 
-        self.ai[idx].fire_cd = self.ai[idx].fire_cd.saturating_sub(dt_scale as u8);
+        self.ai[idx].fire_cd = self.ai[idx].fire_cd.saturating_sub(dt_u8);
         self.ai[idx].grenade_cd = self.ai[idx].grenade_cd.saturating_sub(dt_scale);
         self.ai[idx].alert_ticks = self.ai[idx].alert_ticks.saturating_sub(dt_scale);
-        self.ai[idx].strafe_ticks = self.ai[idx].strafe_ticks.saturating_sub(dt_scale as u8);
-        self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.saturating_sub(dt_scale as u8);
-        self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_scale as u8);
-        self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_scale as u8);
-        self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_scale as u8);
+        self.ai[idx].strafe_ticks = self.ai[idx].strafe_ticks.saturating_sub(dt_u8);
+        self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.saturating_sub(dt_u8);
+        self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_u8);
+        self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_u8);
+        self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_u8);
         self.ai[idx].magic_sight_player_ticks = self.ai[idx].magic_sight_player_ticks.saturating_sub(dt_scale);
         self.ai[idx].magic_sight_enc_ticks = self.ai[idx].magic_sight_enc_ticks.saturating_sub(dt_scale);
-        self.ai[idx].evade_cd = self.ai[idx].evade_cd.saturating_sub(dt_scale as u8);
-        self.ai[idx].flee_ticks = self.ai[idx].flee_ticks.saturating_sub(dt_scale as u8);
+        self.ai[idx].evade_cd = self.ai[idx].evade_cd.saturating_sub(dt_u8);
+        self.ai[idx].flee_ticks = self.ai[idx].flee_ticks.saturating_sub(dt_u8);
+        self.ai[idx].special_fire_cd = self.ai[idx].special_fire_cd.saturating_sub(dt_scale);
+        self.ai[idx].surprise_ticks = self.ai[idx].surprise_ticks.saturating_sub(dt_u8);
+        self.ai[idx].cover_recheck_cd = self.ai[idx].cover_recheck_cd.saturating_sub(dt_u8);
+        self.ai[idx].lunge_recover_ticks = self.ai[idx].lunge_recover_ticks.saturating_sub(dt_u8);
         if self.ai[idx].flee_ticks == 0 {
             self.ai[idx].blind_panic = false;
         }
         if self.ai[idx].magic_sight_enc_ticks == 0 {
             self.ai[idx].magic_sight_enc = -1;
+        }
+        // Stagger/flinch immediately cancels Jackal Overcharged Plasma Pistol windup!
+        if self.bipeds[idx].flinch_ticks > 0 && actor_kind == ACTOR_JACKAL {
+            self.ai[idx].charge_windup_ticks = 0;
         }
 
         let (sy, cy) = sim_sin_cos(my_yaw);
@@ -905,7 +961,7 @@ impl World {
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         if do_los_scan {
-            // Utility-scored top-4 target selection (modern FPS squad director):
+            // Utility-scored top-4 target selection:
             // balances distance, CQB threat urgency, wounded/shield-broken finishing, and anti-dogpile spreading!
             let mut cands: [(usize, f32, f32, [f32; 3]); 4] = [(usize::MAX, f32::MAX, f32::MAX, [0.0; 3]); 4];
             for ti in 0..MAX_BIPEDS {
@@ -926,12 +982,12 @@ impl World {
                 }
                 let is_magic_tgt = (has_magic_player && ti == self.player_index)
                     || (has_magic_enc && tb.encounter_idx == self.ai[idx].magic_sight_enc);
-                // 1:1 OpenCE `actor_perception.c::actor_get_vision_distances` (`a30.map` actr cones):
+                // 1:1 OpenCE `actor_perception.c::actor_get_vision_distances` (`a30.map`/`b30.map` actr cones):
                 // - Central ±50° (`dot >= 0.64`): full `sight_range` (40 wu)
                 // - Outer   ±70° (`dot >= 0.34`): 0.75 * `sight_range` (30 wu)
-                // - Periph ±120° (`dot >= -0.50`): 6.5 wu
+                // - Periph ±120° (`dot >= -0.50`): 6.0 wu
                 // - Alerted, MP combat bot, or magic-sighted: full 360° awareness!
-                if !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.5 * 4.5 {
+                if !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
                     let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
                     let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
                     let cone_max = if dot_fwd >= 0.64 {
@@ -939,7 +995,7 @@ impl World {
                     } else if dot_fwd >= 0.34 {
                         sight_range * 0.75
                     } else if dot_fwd >= -0.50 {
-                        6.5
+                        6.0
                     } else {
                         0.0
                     };
@@ -949,18 +1005,15 @@ impl World {
                 }
                 let dist = sqrtf_approx(d2);
                 let mut score = dist;
-                // Prioritize immediate close-quarters threats & wounded/shield-broken opponents!
                 if dist < 5.5 {
                     score -= 4.0;
                 }
                 if (tb.max_shield > 0.0 && tb.shield <= 8.0) || tb.health < tb.max_health * 0.55 {
                     score -= 6.5;
                 }
-                // Sticky hysteresis for current target so bots finish kills cleanly
                 if self.ai[idx].target_idx == ti as i16 {
                     score -= 3.2;
                 }
-                // Anti-dogpile squad distribution: spread fire across opposing bots instead of 5v1 tunneling the player!
                 if is_mp_bot {
                     let mut ally_attackers = 0u32;
                     for oi in 0..MAX_BIPEDS {
@@ -1024,6 +1077,7 @@ impl World {
                 if dist_sq_3(my_pos, pp) <= 65.0 * 65.0 {
                     self.ai[idx].target_idx = self.player_index as i16;
                     self.ai[idx].last_known_pos = pp;
+                    self.ai[idx].lost_sight_ticks = 0;
                     if self.ai[idx].alert_ticks < 180 {
                         self.ai[idx].alert_ticks = 180;
                     }
@@ -1043,6 +1097,7 @@ impl World {
                 if let Some((ti, _, tpos)) = near_e {
                     self.ai[idx].target_idx = ti as i16;
                     self.ai[idx].last_known_pos = tpos;
+                    self.ai[idx].lost_sight_ticks = 0;
                     if self.ai[idx].alert_ticks < 180 {
                         self.ai[idx].alert_ticks = 180;
                     }
@@ -1062,13 +1117,96 @@ impl World {
             }
         }
 
+        // Capture prior awareness BEFORE mutating `seen_target` (fixes 0-frame acquisition/surprise bug!)
+        let was_seen = self.ai[idx].seen_target;
+        let was_unaware = self.ai[idx].alert_ticks == 0 && !was_seen;
         self.ai[idx].seen_target = best_seen.is_some();
         self.ai[idx].heard_target = heard_pos.is_some();
 
-        if let Some((ti, _dist, tpos)) = best_seen {
+        // OpenCE `actor_type_grunt.c:58-59`: Grunt bravery & rally depend directly on living nearby Elites!
+        let mut nearby_elite = false;
+        let mut nearby_elite_close = false;
+        let mut nearby_elite_pos: Option<[f32; 3]> = None;
+        let mut recent_dead_elite = false;
+        if actor_kind == ACTOR_GRUNT {
+            let mut best_ed2 = f32::MAX;
+            for oi in 0..MAX_BIPEDS {
+                if oi == idx || !self.bipeds[oi].active {
+                    continue;
+                }
+                if self.bipeds[oi].team == TEAM_COVENANT && self.ai[oi].actor_kind == ACTOR_ELITE {
+                    let ed2 = dist_sq_3(my_pos, self.bipeds[oi].pos);
+                    if self.bipeds[oi].health > 0.0 {
+                        let elite_rallying = self.ai[oi].behavior != AiBehavior::TakeCover
+                            && self.ai[oi].behavior != AiBehavior::Flee;
+                        if ed2 < 14.0 * 14.0 && elite_rallying {
+                            nearby_elite = true;
+                            if ed2 < best_ed2 {
+                                best_ed2 = ed2;
+                                nearby_elite_pos = Some(self.bipeds[oi].pos);
+                            }
+                        }
+                        if ed2 < 6.5 * 6.5 && elite_rallying {
+                            nearby_elite_close = true;
+                        }
+                    } else if ed2 < 14.0 * 14.0 && self.bipeds[oi].death_ticks < 240 {
+                        recent_dead_elite = true;
+                    }
+                }
+            }
+        }
+
+        // OpenCE `actor_type_hunter.c`: check if sibling Hunter recently died (bond-brother rage!)
+        let mut recent_dead_hunter = false;
+        if actor_kind == ACTOR_HUNTER && !self.bipeds[idx].berserk {
+            for oi in 0..MAX_BIPEDS {
+                if oi != idx
+                    && self.bipeds[oi].active
+                    && self.bipeds[oi].health <= 0.0
+                    && self.bipeds[oi].death_ticks < 240
+                    && self.ai[oi].actor_kind == ACTOR_HUNTER
+                    && dist_sq_3(my_pos, self.bipeds[oi].pos) < 28.0 * 28.0
+                {
+                    recent_dead_hunter = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((ti, dist, tpos)) = best_seen {
             let switched_tgt = self.ai[idx].target_idx != ti as i16;
-            if switched_tgt && !self.ai[idx].seen_target {
-                // Human-like target acquisition reaction delay (prevents 0-frame aimbot snapping!)
+            self.ai[idx].lost_sight_ticks = 0;
+            if !is_mp_bot && was_unaware {
+                // Authentic retail Halo CE `actv`: frontal contact uses shorter `first_burst_delay`,
+                // while flank/close ambush triggers full `surprise_delay` + Grunt close-ambush panic!
+                let diff_f = match self.difficulty {
+                    pack_format::campaign::Difficulty::Easy => 1.35f32,
+                    pack_format::campaign::Difficulty::Normal => 1.00f32,
+                    pack_format::campaign::Difficulty::Heroic => 0.72f32,
+                    pack_format::campaign::Difficulty::Legendary => 0.48f32,
+                };
+                let sdx = tpos[0] - my_pos[0];
+                let sdy = tpos[1] - my_pos[1];
+                let inv_s = 1.0 / sqrtf_approx(sdx * sdx + sdy * sdy + 1e-6);
+                let front_dot = (sdx * fwd_xy[0] + sdy * fwd_xy[1]) * inv_s;
+                let is_ambush = front_dot < 0.65 || dist < 6.0;
+                let base_surp = match actor_kind {
+                    ACTOR_GRUNT => if is_ambush { 26.0f32 } else { 15.0f32 },
+                    ACTOR_JACKAL => if is_ambush { 16.0f32 } else { 10.0f32 },
+                    ACTOR_ELITE => if is_ambush { 14.0f32 } else { 7.0f32 },
+                    ACTOR_HUNTER => 14.0f32,
+                    _ => if is_ambush { 14.0f32 } else { 8.0f32 },
+                };
+                let ticks = ((base_surp * diff_f) as u8).saturating_add((self.next_rand_u32() % 6) as u8);
+                self.ai[idx].surprise_ticks = ticks;
+                self.ai[idx].react_ticks = self.ai[idx].react_ticks.max(ticks);
+                // Retail Grunt `panic_on_surprise_bit` (`surprise_distance = 6.0 wu`): close ambush makes Grunts scatter briefly!
+                if actor_kind == ACTOR_GRUNT && dist < 6.0 && !nearby_elite_close && self.ai[idx].flee_ticks == 0 {
+                    self.ai[idx].flee_ticks = 58;
+                    self.ai[idx].blind_panic = false;
+                    self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, my_pos, 0.85);
+                }
+            } else if switched_tgt && !was_seen {
                 let base_react = match self.difficulty {
                     pack_format::campaign::Difficulty::Easy => 18u8,
                     pack_format::campaign::Difficulty::Normal => 13u8,
@@ -1080,7 +1218,7 @@ impl World {
             self.ai[idx].target_idx = ti as i16;
             self.ai[idx].last_known_pos = tpos;
             self.ai[idx].alert_ticks = 240;
-            // Squad alert (only notify nearby UNENGAGED allies within 8 wu so MP teams don't 5v1 dogpile the player!)
+            // Squad alert (`ai_communication.c`)
             let comm_r2 = if is_mp_bot { 7.5 * 7.5 } else { 18.0 * 18.0 };
             for ai_i in 0..MAX_BIPEDS {
                 if ai_i == idx || ai_i == self.player_index {
@@ -1095,6 +1233,7 @@ impl World {
                     && dist_sq_3(my_pos, self.bipeds[ai_i].pos) <= comm_r2
                 {
                     self.ai[ai_i].last_known_pos = tpos;
+                    self.ai[ai_i].lost_sight_ticks = 0;
                     if self.ai[ai_i].alert_ticks < 150 {
                         self.ai[ai_i].alert_ticks = 150;
                     }
@@ -1103,6 +1242,7 @@ impl World {
             }
         } else if let Some(hpos) = heard_pos {
             self.ai[idx].last_known_pos = hpos;
+            self.ai[idx].lost_sight_ticks = 0;
             if self.ai[idx].alert_ticks < 180 {
                 self.ai[idx].alert_ticks = 180;
             }
@@ -1122,6 +1262,14 @@ impl World {
                     self.ai[idx].target_idx = ti as i16;
                 }
             }
+        } else if !is_mp_bot && self.ai[idx].target_idx >= 0 {
+            self.ai[idx].lost_sight_ticks = self.ai[idx].lost_sight_ticks.saturating_add(dt_scale);
+            // OpenCE `action_search.c`: give up pursuit after ~9 s with no contact (unless scripted magic sight)
+            if self.ai[idx].lost_sight_ticks > 270 && !has_magic_player && !has_magic_enc {
+                self.ai[idx].target_idx = -1;
+                self.ai[idx].alert_ticks = 0;
+                self.ai[idx].lost_sight_ticks = 0;
+            }
         }
 
         if self.ai[idx].target_idx >= 0 {
@@ -1131,64 +1279,100 @@ impl World {
             }
         }
 
-        let mut danger_grenade: Option<[f32; 3]> = None;
-        for p in &self.projectiles {
-            if p.active
-                && matches!(p.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
-                && p.stuck_biped != idx as i16
-            {
-                let gd2 = dist_sq_3(my_pos, p.pos);
-                if gd2 <= 4.8 * 4.8 {
-                    danger_grenade = Some(p.pos);
-                    break;
-                }
-            }
-        }
-        if danger_grenade.is_some() && self.ai[idx].evade_ticks == 0 {
-            self.ai[idx].evade_ticks = 16;
-            self.ai[idx].strafe_dir = if (self.next_rand_u32() & 1) == 0 { 1 } else { -1 };
-        }
-
-        // OpenCE `actor_type_grunt.c:58-59`: Grunt bravery & rally depend directly on living nearby Elites!
-        let mut nearby_elite = false;
-        let mut nearby_elite_close = false;
-        let mut recent_dead_elite = false;
-        if actor_kind == 3 {
-            for oi in 0..MAX_BIPEDS {
-                if oi == idx || !self.bipeds[oi].active {
-                    continue;
-                }
-                if self.bipeds[oi].team == TEAM_COVENANT && self.ai[oi].actor_kind == 2 {
-                    let ed2 = dist_sq_3(my_pos, self.bipeds[oi].pos);
-                    if self.bipeds[oi].health > 0.0 {
-                        let elite_rallying = self.ai[oi].behavior != AiBehavior::TakeCover
-                            && self.ai[oi].behavior != AiBehavior::Flee;
-                        if ed2 < 14.0 * 14.0 && elite_rallying {
-                            nearby_elite = true;
-                        }
-                        if ed2 < 6.5 * 6.5 && elite_rallying {
-                            nearby_elite_close = true;
-                        }
-                    } else if ed2 < 14.0 * 14.0 && self.bipeds[oi].death_ticks < 240 {
-                        recent_dead_elite = true;
+        // OpenCE `actor_perception.c:3389-3412` (`actor_emotion_update` perceived_danger):
+        // Smooths threat intensity from damage, close proximity, and enemy reticle aimed directly at this actor!
+        if !is_mp_bot && actor_kind != ACTOR_HUNTER {
+            let mut inst_danger = 0.0f32;
+            if self.bipeds[idx].hit_flash_ticks >= 10 {
+                inst_danger = 2.0;
+            } else if let Some((ti, dist, _)) = best_seen {
+                if dist < 3.0 {
+                    inst_danger = 1.8;
+                } else {
+                    let tb = &self.bipeds[ti];
+                    let (tsy, tcy) = sim_sin_cos(tb.yaw);
+                    let rx = my_pos[0] - tb.pos[0];
+                    let ry = my_pos[1] - tb.pos[1];
+                    let inv_r = 1.0 / sqrtf_approx(rx * rx + ry * ry + 1e-6);
+                    let aim_dot = (rx * tcy + ry * tsy) * inv_r;
+                    if aim_dot > 0.980 {
+                        let tgt_shooting = tb.fire_anim_ticks > 0 || (ti == self.player_index && tb.fire_cooldown > 0);
+                        let high_threat_aim = ti == self.player_index
+                            && (tb.zoom_level > 0 || tb.plasma_charge > 0.45);
+                        inst_danger = if tgt_shooting {
+                            1.65
+                        } else if high_threat_aim {
+                            1.35
+                        } else {
+                            0.78
+                        };
                     }
                 }
             }
+            let alpha = (0.04516f32 * (dt_scale as f32)).min(0.65);
+            self.ai[idx].perceived_danger += (inst_danger - self.ai[idx].perceived_danger) * alpha;
         }
 
-        // OpenCE `actor_type_elite.c:66-70`: Elite berserk charge on close-range shield pop or stuck needles/grenade!
+        // OpenCE `action_avoid.c`: detect landed enemy grenades (Hunters ignore grenades: retail `gren_dive = 0.0`)
+        let mut danger_grenade: Option<[f32; 3]> = None;
+        if actor_kind != ACTOR_HUNTER {
+            for p in &self.projectiles {
+                if p.active
+                    && matches!(p.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
+                    && p.stuck_biped != idx as i16
+                {
+                    let gd2 = dist_sq_3(my_pos, p.pos);
+                    if gd2 <= 4.8 * 4.8 {
+                        danger_grenade = Some(p.pos);
+                        break;
+                    }
+                }
+            }
+            if danger_grenade.is_some() && self.ai[idx].evade_ticks == 0 {
+                self.ai[idx].evade_ticks = 16;
+                self.ai[idx].strafe_dir = if (self.next_rand_u32() & 1) == 0 { 1 } else { -1 };
+                if !is_mp_bot && actor_kind == ACTOR_GRUNT {
+                    self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, my_pos, 0.85);
+                }
+            }
+        }
+
+        // OpenCE attached-projectile reactions (`actor_type_*.c`): stuck Plasma Grenade or 3+ Needler crystals!
         let stuck_proj = self.bipeds[idx].stuck_needles >= 3
             || self.projectiles.iter().any(|p| p.active && p.stuck_biped == idx as i16);
-        if actor_kind == 2 && !self.bipeds[idx].berserk {
+        if actor_kind == ACTOR_HUNTER && !self.bipeds[idx].berserk {
+            if recent_dead_hunter
+                || my_health < self.bipeds[idx].max_health * 0.35
+                || (stuck_proj && (self.next_rand_u32() % 100) < 70)
+            {
+                self.bipeds[idx].berserk = true;
+                self.audio_queue.push_3d(pack_format::SoundId::HunterPain, my_pos, 1.0);
+            }
+        }
+        if actor_kind == ACTOR_ELITE && !self.bipeds[idx].berserk {
             let close_enemy = best_seen.map_or(false, |(_, d, _)| d < 6.5);
-            if stuck_proj || (my_max_shield > 0.0 && my_shield <= 0.0 && close_enemy && self.bipeds[idx].shield_depleted_ticks > 36) {
+            let low_body_berserk = my_health < self.bipeds[idx].max_health * 0.30 && my_shield <= 0.0;
+            if stuck_proj {
+                // Retail `elite minor/major`: `grenade_attached_chance = 0.30–0.45` -> berserk charge, else panic!
+                if (self.next_rand_u32() % 100) < 40 {
+                    self.bipeds[idx].berserk = true;
+                    self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
+                } else if self.ai[idx].flee_ticks == 0 {
+                    self.ai[idx].flee_ticks = 105;
+                    self.ai[idx].blind_panic = true;
+                    self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
+                }
+            } else if low_body_berserk
+                || (my_max_shield > 0.0 && my_shield <= 0.0 && close_enemy && self.bipeds[idx].shield_depleted_ticks > 36)
+            {
                 self.bipeds[idx].berserk = true;
                 self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
             }
         }
-        // OpenCE `actor_type_grunt.c:66-71, 99-103`: Grunt panic on Elite death / stuck needles / heavy wounds,
-        // rallying back to combat if a living Elite closes within 6.5 wu (unless in blind panic)!
-        if actor_kind == 3 {
+        // OpenCE `actor_type_grunt.c:66-71, 99-108`: Grunt panic on Elite death / stuck plasma / heavy wounds,
+        // rallying back to combat if a living Elite closes within 6.5 wu (unless in blind panic),
+        // OR cornered `unable_to_flee` desperation fight-back if pinned against a wall!
+        if actor_kind == ACTOR_GRUNT {
             if stuck_proj {
                 self.ai[idx].flee_ticks = 150;
                 self.ai[idx].blind_panic = true;
@@ -1205,41 +1389,75 @@ impl World {
             if nearby_elite_close && !self.ai[idx].blind_panic && self.ai[idx].flee_ticks > 0 {
                 self.ai[idx].flee_ticks = 0; // Rallied by nearby living Elite!
             }
+        } else if stuck_proj && !is_mp_bot && actor_kind != ACTOR_HUNTER && actor_kind != ACTOR_ELITE {
+            self.ai[idx].flee_ticks = 105;
+            self.ai[idx].blind_panic = true;
         }
 
-        // OpenCE `actor_type_elite.c:92`: Elites combat-roll/evade when hit or aimed directly at!
-        if actor_kind == 2 && !self.bipeds[idx].berserk && self.ai[idx].evade_ticks == 0 && self.ai[idx].evade_cd == 0 {
-            if self.bipeds[idx].hit_flash_ticks >= 12 || (best_seen.map_or(false, |(_, d, _)| d > 3.5 && d < 14.0) && (self.next_rand_u32() % 100) < 4) {
-                self.ai[idx].evade_ticks = 18;
-                self.ai[idx].evade_cd = 78;
+        // OpenCE `actions.c:4321-4401`: Reticle-aim / perceived-danger combat roll evade!
+        if !is_mp_bot
+            && actor_kind != ACTOR_HUNTER
+            && !self.bipeds[idx].berserk
+            && self.ai[idx].evade_ticks == 0
+            && self.ai[idx].evade_cd == 0
+        {
+            let ev_thresh = match actor_kind {
+                ACTOR_ELITE => 1.18f32,  // Retail `elite`: agile sideways combat roll when aimed at or pressured!
+                ACTOR_JACKAL => 1.48f32,
+                ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_JOHNSON | ACTOR_CAPTAIN => 1.52f32,
+                _ => 1.75f32,
+            };
+            let elite_legacy_hit = actor_kind == ACTOR_ELITE && self.bipeds[idx].hit_flash_ticks >= 12;
+            if self.ai[idx].perceived_danger > ev_thresh || elite_legacy_hit {
+                self.ai[idx].evade_ticks = if actor_kind == ACTOR_ELITE { 18 } else { 12 };
+                self.ai[idx].evade_cd = if actor_kind == ACTOR_ELITE { 92 } else { 85 };
                 self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                self.ai[idx].perceived_danger = 0.0;
             }
         }
 
         let prev_behavior = self.ai[idx].behavior;
+        let cornered_grunt = actor_kind == ACTOR_GRUNT
+            && self.ai[idx].flee_ticks > 0
+            && !self.ai[idx].blind_panic
+            && self.ai[idx].stuck_ticks >= 8
+            && best_seen.is_some();
+        let marine_wounded_cover = !is_mp_bot
+            && matches!(actor_kind, ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_CAPTAIN)
+            && my_health < self.bipeds[idx].max_health * 0.35
+            && best_seen.is_some();
         // OpenCE `actor_type_elite.c:104` & `actor_type_jackal.c:99`:
         // Elites duck-and-cover at <42% shield and STAY cowering behind cover until >=90% recharged!
         // Jackals cover/cower at <30% gauntlet shield until >=85% recharged (or flee if shattered at close range)!
-        let cover_enter_frac = if actor_kind == 2 { 0.42f32 } else if actor_kind == 4 { 0.30f32 } else { 0.26f32 };
-        let cover_emerge_frac = if actor_kind == 2 { 0.90f32 } else if actor_kind == 4 { 0.85f32 } else { 0.70f32 };
-        // Modern Utility AI finish-check: MP Spartans in close CQB (<4.5 wu) or facing a shield-broken enemy
-        // press the kill / melee finish instead of retreating into mutual shield-recharge stalemates!
-        let press_cqb_finish = actor_kind == 7
+        let cover_enter_frac = if actor_kind == ACTOR_ELITE { 0.42f32 } else if actor_kind == ACTOR_JACKAL { 0.30f32 } else { 0.26f32 };
+        let cover_emerge_frac = if actor_kind == ACTOR_ELITE { 0.90f32 } else if actor_kind == ACTOR_JACKAL { 0.85f32 } else { 0.70f32 };
+        let press_cqb_finish = actor_kind == ACTOR_SPARTAN_BOT
             && best_seen.map_or(false, |(ti, d, _)| {
                 d < 4.5 || (self.bipeds[ti].shield <= 8.0 && self.bipeds[ti].health < 55.0)
             });
+
         let new_behavior = if self.bipeds[idx].retreating {
+            AiBehavior::Flee
+        } else if actor_kind == ACTOR_HUNTER {
+            if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
+                AiBehavior::Idle
+            } else if best_seen.is_some() || self.ai[idx].lunge_ticks > 0 || self.ai[idx].lunge_recover_ticks > 0 {
+                AiBehavior::Attack
+            } else {
+                AiBehavior::MoveToFiringPos
+            }
+        } else if is_unarmed_crew && (self.ai[idx].alert_ticks > 0 || best_seen.is_some()) {
             AiBehavior::Flee
         } else if self.bipeds[idx].berserk && (best_seen.is_some() || self.ai[idx].target_idx >= 0) {
             AiBehavior::Attack
         } else if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 && !is_mp_bot {
             AiBehavior::Idle
-        } else if actor_kind == 3 && self.ai[idx].flee_ticks > 0 {
+        } else if self.ai[idx].flee_ticks > 0 && !cornered_grunt {
             AiBehavior::Flee
-        } else if actor_kind == 4 && my_shield <= 0.0 && best_seen.map_or(false, |(_, d, _)| d < 7.0) {
+        } else if actor_kind == ACTOR_JACKAL && my_shield <= 0.0 && best_seen.map_or(false, |(_, d, _)| d < 7.0) {
             AiBehavior::Flee
         } else if my_max_shield > 0.0 && !press_cqb_finish && my_shield < (my_max_shield * cover_enter_frac) {
-            if prev_behavior != AiBehavior::TakeCover && (actor_kind == 2 || actor_kind == 7) {
+            if prev_behavior != AiBehavior::TakeCover && (actor_kind == ACTOR_ELITE || actor_kind == ACTOR_SPARTAN_BOT) {
                 self.ai[idx].evade_ticks = 18;
                 self.ai[idx].evade_cd = 65;
                 self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
@@ -1251,6 +1469,8 @@ impl World {
             && my_shield < (my_max_shield * cover_emerge_frac)
         {
             AiBehavior::TakeCover
+        } else if marine_wounded_cover && self.ai[idx].evade_ticks == 0 {
+            AiBehavior::TakeCover
         } else if best_seen.is_some() {
             AiBehavior::Attack
         } else {
@@ -1258,25 +1478,188 @@ impl World {
         };
         self.ai[idx].behavior = new_behavior;
 
+        // OpenCE `actor_perception.c:3420-3530` (`_actor_definition_crouch_in_line_of_fire_bit`):
+        // Friendly campaign Marines/Allies automatically crouch when standing directly in Master Chief's crosshair!
+        let mut duck_for_player_lof = false;
+        if !is_mp_bot && my_team == self.bipeds[self.player_index].team {
+            let pb = &self.bipeds[self.player_index];
+            if pb.active && pb.health > 0.0 {
+                let (psy, pcy) = sim_sin_cos(pb.yaw);
+                let rx = my_pos[0] - pb.pos[0];
+                let ry = my_pos[1] - pb.pos[1];
+                let d2 = rx * rx + ry * ry;
+                if d2 > 0.5 && d2 < 6.5 * 6.5 {
+                    let along = rx * pcy + ry * psy;
+                    if along > 0.5 {
+                        let perp = (rx * (-psy) + ry * pcy).abs();
+                        if perp < 0.55 {
+                            duck_for_player_lof = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // OpenCE crouch postures:
-        // - Elites & Jackals crouch/cower during `TakeCover` (duck & cover until shields regenerate!)
-        // - Jackals crouch behind their physical energy gauntlet shield while defending/advancing (`shield > 0`, not firing/flinching)
+        // - Friendly Marines duck out of Chief's line of fire!
+        // - Elites & Jackals crouch/cower during `TakeCover` until shields regenerate
+        // - Jackals crouch behind their gauntlet shield while advancing/holding (standing slightly while firing/charging)
         // - Grunts crouch intermittently during steady mid-range bursts
-        self.bipeds[idx].crouching = if new_behavior == AiBehavior::TakeCover {
+        // - Hunters NEVER crouch to hide
+        self.bipeds[idx].crouching = if actor_kind == ACTOR_HUNTER {
+            false
+        } else if duck_for_player_lof {
+            true
+        } else if new_behavior == AiBehavior::TakeCover {
             self.ai[idx].evade_ticks == 0
-        } else if actor_kind == 4 && new_behavior == AiBehavior::Attack && my_shield > 0.0 && self.bipeds[idx].flinch_ticks == 0 {
+        } else if actor_kind == ACTOR_JACKAL
+            && new_behavior == AiBehavior::Attack
+            && my_shield > 0.0
+            && self.bipeds[idx].flinch_ticks == 0
+            && self.ai[idx].charge_windup_ticks == 0
+        {
             self.bipeds[idx].fire_anim_ticks == 0
-        } else if actor_kind == 3 && new_behavior == AiBehavior::Attack {
+        } else if actor_kind == ACTOR_GRUNT && new_behavior == AiBehavior::Attack {
             self.ai[idx].strafe_ticks > 16
         } else {
             false
         };
 
-        let target_pos = if self.ai[idx].target_idx >= 0 {
+        // Authentic Halo CE target knowledge: campaign AI NEVER wallhack live target coords when LOS is broken!
+        let target_pos = if let Some((_, _, live_pos)) = best_seen {
+            live_pos
+        } else if is_mp_bot && self.ai[idx].target_idx >= 0 {
             self.bipeds[self.ai[idx].target_idx as usize].pos
         } else {
             self.ai[idx].last_known_pos
         };
+
+        // OpenCE `actor_type_elite.c` / `grunt` / `marine`: flush grenade when player hides behind cover!
+        if !is_mp_bot
+            && !is_unarmed_crew
+            && best_seen.is_none()
+            && self.ai[idx].target_idx >= 0
+            && self.ai[idx].lost_sight_ticks >= 36
+            && self.ai[idx].lost_sight_ticks <= 125
+            && self.bipeds[idx].grenades > 0
+            && self.ai[idx].grenade_cd == 0
+            && !matches!(actor_kind, ACTOR_JACKAL | ACTOR_HUNTER)
+            && matches!(new_behavior, AiBehavior::MoveToFiringPos | AiBehavior::Attack)
+        {
+            let lkp = self.ai[idx].last_known_pos;
+            let fdx = lkp[0] - my_eye[0];
+            let fdy = lkp[1] - my_eye[1];
+            let fdz = (lkp[2] + 0.35) - my_eye[2];
+            let fdist = sqrtf_approx(fdx * fdx + fdy * fdy + fdz * fdz);
+            if fdist >= 3.2 && fdist <= 13.5 {
+                let mut ally_near = false;
+                for oi in 0..MAX_BIPEDS {
+                    if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.bipeds[oi].team == my_team {
+                        if dist_sq_3(self.bipeds[oi].pos, lkp) < 2.8 * 2.8 {
+                            ally_near = true;
+                            break;
+                        }
+                    }
+                }
+                if !ally_near {
+                    let flush_chance = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 8u32,
+                        pack_format::campaign::Difficulty::Normal => 18u32,
+                        pack_format::campaign::Difficulty::Heroic => 30u32,
+                        pack_format::campaign::Difficulty::Legendary => 44u32,
+                    };
+                    if (self.next_rand_u32() % 100) < flush_chance {
+                        self.bipeds[idx].grenades -= 1;
+                        self.ai[idx].grenade_cd = match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 720,
+                            pack_format::campaign::Difficulty::Normal => 560,
+                            pack_format::campaign::Difficulty::Heroic => 400,
+                            pack_format::campaign::Difficulty::Legendary => 280,
+                        };
+                        let inv_d = 1.0 / fdist.max(0.1);
+                        let speed = (fdist * 1.15).clamp(4.8, 8.6);
+                        let gpos = [my_eye[0] + fdx * inv_d * 0.35, my_eye[1] + fdy * inv_d * 0.35, my_eye[2] + 0.12];
+                        let gvel = [fdx * inv_d * speed, fdy * inv_d * speed, (fdz * inv_d * speed) + 2.05];
+                        let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                        let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
+                        self.emit_sound(gpos, 10.0, my_team);
+                        stats.grenades_thrown += 1;
+                        self.bipeds[idx].yaw = lib_atan2(fdy, fdx);
+                        return;
+                    } else {
+                        self.ai[idx].grenade_cd = 35;
+                    }
+                }
+            }
+        }
+
+        // OpenCE Hunter Matador Shield-Bash Lunge & Post-Swing Exposed-Back Recovery (`actor_type_hunter.c`)!
+        if actor_kind == ACTOR_HUNTER && !is_mp_bot {
+            if self.ai[idx].lunge_recover_ticks > 0 {
+                // Exposed orange back recovery pause: Hunter slows down facing its committed lunge direction!
+                self.bipeds[idx].yaw = self.ai[idx].lunge_yaw;
+                self.bipeds[idx].vel[0] *= 0.45;
+                self.bipeds[idx].vel[1] *= 0.45;
+                self.ai[idx].prev_pos = my_pos;
+                return;
+            }
+            if self.ai[idx].lunge_ticks > 0 {
+                self.ai[idx].lunge_ticks = self.ai[idx].lunge_ticks.saturating_sub(dt_u8);
+                let ly = self.ai[idx].lunge_yaw;
+                let (lsy, lcy) = sim_sin_cos(ly);
+                self.bipeds[idx].yaw = ly;
+                self.bipeds[idx].vel[0] = lcy * 3.65;
+                self.bipeds[idx].vel[1] = lsy * 3.65;
+                self.bipeds[idx].wake();
+                let mut smashed = false;
+                if self.ai[idx].melee_cd == 0 {
+                    if let Some((ti, dist, _)) = best_seen {
+                        let tpos = self.bipeds[ti].pos;
+                        let rdx = tpos[0] - my_pos[0];
+                        let rdy = tpos[1] - my_pos[1];
+                        let inv_r = 1.0 / sqrtf_approx(rdx * rdx + rdy * rdy + 1e-4);
+                        let front_dot = (rdx * lcy + rdy * lsy) * inv_r;
+                        if dist <= 1.95 && front_dot > 0.30 {
+                            let dmg = if ti == self.player_index {
+                                46.0 * self.enemy_damage_multiplier()
+                            } else {
+                                95.0
+                            };
+                            let ps = self.bipeds[ti].shield;
+                            let ph = self.bipeds[ti].health;
+                            self.bipeds[ti].apply_damage_ext(dmg, false);
+                            self.bipeds[ti].vel[0] += lcy * 4.6;
+                            self.bipeds[ti].vel[1] += lsy * 4.6;
+                            self.bipeds[ti].vel[2] += 1.4;
+                            self.bipeds[ti].wake();
+                            if ti == self.player_index {
+                                self.last_damage_dir = [-lcy, -lsy];
+                                self.last_damage_ticks = 28;
+                            } else {
+                                self.notify_ai_damaged(ti, idx, dmg, ps);
+                            }
+                            self.emit_damage_audio(ti, ps, ph);
+                            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, self.bipeds[ti].eye_pos(), 1.0);
+                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                                self.record_kill_and_blood(idx, ti, col);
+                            }
+                            self.bipeds[idx].fire_anim_ticks = 14;
+                            self.ai[idx].melee_cd = 48;
+                            self.ai[idx].lunge_ticks = 0;
+                            self.ai[idx].lunge_recover_ticks = 28;
+                            smashed = true;
+                        }
+                    }
+                }
+                if !smashed && self.ai[idx].lunge_ticks == 0 {
+                    // Whiffed Matador lunge -> enter exposed-back recovery pause so player can 1-shot back weak-spot!
+                    self.ai[idx].lunge_recover_ticks = 28;
+                    self.ai[idx].melee_cd = 36;
+                }
+                self.ai[idx].prev_pos = my_pos;
+                return;
+            }
+        }
 
         let goal_pos: Option<[f32; 3]> = if let Some(gpos) = danger_grenade {
             let dx = my_pos[0] - gpos[0];
@@ -1292,20 +1675,28 @@ impl World {
             match new_behavior {
                 AiBehavior::Idle => {
                     if self.bipeds[idx].follow_player {
-                        let pp = self.bipeds[self.player_index].pos;
-                        if dist_sq_3(my_pos, pp) > 3.5 * 3.5 {
-                            Some(pp)
+                        // Smart fanned Marine escort spacing so allies don't clump onto Chief or jam doors!
+                        let pb = &self.bipeds[self.player_index];
+                        let (psy, pcy) = sim_sin_cos(pb.yaw);
+                        let slot = (idx % 5) as f32 - 2.0; // -2, -1, 0, +1, +2
+                        let rear = 3.2 + (idx % 2) as f32 * 1.1;
+                        let side_off = slot * 1.35;
+                        let escort_pt = [
+                            pb.pos[0] - pcy * rear - psy * side_off,
+                            pb.pos[1] - psy * rear + pcy * side_off,
+                            pb.pos[2],
+                        ];
+                        if dist_sq_3(my_pos, escort_pt) > 1.8 * 1.8 && dist_sq_3(my_pos, pb.pos) > 2.6 * 2.6 {
+                            Some(escort_pt)
                         } else {
                             self.bipeds[idx].vel[0] *= 0.5;
                             self.bipeds[idx].vel[1] *= 0.5;
                             return;
                         }
                     } else if self.ai[idx].fp_slice_count > 0 && my_team == TEAM_COVENANT {
-                        // Halo CE encounter patrol/search: squads with firing positions (e.g. `lz_search`, `first_wave`)
-                        // advance toward their assigned encounter positions rather than freezing at dropship LZ!
                         let ref_pt = self.bipeds[self.player_index].pos;
                         if dist_sq_3(my_pos, ref_pt) <= 45.0 * 45.0 {
-                            if let Some(fp_idx) = self.pick_firing_pos(idx, ref_pt, firing_positions, false) {
+                            if let Some(fp_idx) = self.pick_firing_pos(idx, ref_pt, firing_positions, false, col) {
                                 let fpos = firing_positions[fp_idx].pos;
                                 if dist_sq_3(my_pos, fpos) > 2.2 * 2.2 {
                                     Some(fpos)
@@ -1334,10 +1725,25 @@ impl World {
                     let dx = my_pos[0] - target_pos[0];
                     let dy = my_pos[1] - target_pos[1];
                     let d = sqrtf_approx(dx * dx + dy * dy + 1e-4);
-                    Some([my_pos[0] + (dx / d) * 4.5, my_pos[1] + (dy / d) * 4.5, my_pos[2]])
+                    // Non-blind fleeing actors prefer occluded cover positions when available
+                    if !self.ai[idx].blind_panic && self.ai[idx].fp_slice_count > 0 {
+                        if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, true, col) {
+                            self.ai[idx].chosen_fp = fp_idx as i16;
+                            Some(firing_positions[fp_idx].pos)
+                        } else {
+                            Some([my_pos[0] + (dx / d) * 4.5, my_pos[1] + (dy / d) * 4.5, my_pos[2]])
+                        }
+                    } else {
+                        Some([my_pos[0] + (dx / d) * 4.5, my_pos[1] + (dy / d) * 4.5, my_pos[2]])
+                    }
                 }
                 AiBehavior::TakeCover => {
-                    if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, true) {
+                    if best_seen.is_none() && prev_behavior == AiBehavior::TakeCover {
+                        // Already concealed behind cover -> stay crouched & still until shields recharge!
+                        self.bipeds[idx].vel[0] *= 0.35;
+                        self.bipeds[idx].vel[1] *= 0.35;
+                        None
+                    } else if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, true, col) {
                         self.ai[idx].chosen_fp = fp_idx as i16;
                         Some(firing_positions[fp_idx].pos)
                     } else if best_seen.is_none() {
@@ -1361,6 +1767,7 @@ impl World {
                             let cdz = t_eye[2] - c_eye[2];
                             let cd = sqrtf_approx(cdx * cdx + cdy * cdy + cdz * cdz).max(0.1);
                             if !col.tris.is_empty()
+                                && crate::collision::check_wall_segment(my_pos, cand, col.without_props()).is_none()
                                 && raycast_blocked_world(c_eye, [cdx / cd, cdy / cd, cdz / cd], (cd - 0.3).max(0.1), col)
                             {
                                 best_cov = cand;
@@ -1376,7 +1783,7 @@ impl World {
                     }
                 }
                 AiBehavior::MoveToFiringPos => {
-                    if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, false) {
+                    if let Some(fp_idx) = self.pick_firing_pos(idx, target_pos, firing_positions, false, col) {
                         self.ai[idx].chosen_fp = fp_idx as i16;
                         Some(firing_positions[fp_idx].pos)
                     } else if is_mp_bot {
@@ -1389,9 +1796,6 @@ impl World {
                             Some(lkp)
                         } else {
                             self.ai[idx].alert_ticks = 0;
-                            // Dynamic squad map-control + active skirmish convergence:
-                            // Find the nearest live opposing combatant (preferring opposing bots or active fights)
-                            // and route either to a flanking point near the fight or a contested mid-map waypoint!
                             let role = idx % 3;
                             let mut hunt_pt: Option<[f32; 3]> = None;
                             if role != 2 || (self.ai[idx].patrol_wp & 1) == 1 {
@@ -1402,13 +1806,11 @@ impl World {
                                         continue;
                                     }
                                     let mut score_d2 = dist_sq_3(my_pos, ob.pos);
-                                    // Slightly prefer hunting other bots for dynamic teamfights across the map
                                     if oi == self.player_index {
                                         score_d2 *= 1.35;
                                     }
                                     if score_d2 < best_ed2 {
                                         best_ed2 = score_d2;
-                                        // Add subtle lateral flank offset so bots sweep around ridges rather than single-file conga lines!
                                         let flank = if role == 1 { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
                                         hunt_pt = Some([ob.pos[0] + flank, ob.pos[1] - flank * 0.6, ob.pos[2]]);
                                     }
@@ -1426,92 +1828,154 @@ impl World {
                             }
                         }
                     } else {
-                        Some(self.ai[idx].last_known_pos)
+                        // Authentic OpenCE `action_search.c`: investigate `last_known_pos`, then pause & scan left/right!
+                        let lkp = self.ai[idx].last_known_pos;
+                        if dist_sq_3(my_pos, lkp) < 2.4 * 2.4 && self.ai[idx].lost_sight_ticks > 60 {
+                            self.bipeds[idx].vel[0] *= 0.35;
+                            self.bipeds[idx].vel[1] *= 0.35;
+                            let scan_dir = sim_sin_cos((self.tick_count as f32) * 0.07 + (idx as f32)).0;
+                            self.bipeds[idx].yaw = wrap_angle_pi(self.bipeds[idx].yaw + scan_dir * 0.04 * (dt_scale as f32));
+                            None
+                        } else {
+                            Some(lkp)
+                        }
                     }
                 }
                 AiBehavior::Attack => {
                     let dx = target_pos[0] - my_pos[0];
                     let dy = target_pos[1] - my_pos[1];
                     let dist = sqrtf_approx(dx * dx + dy * dy + 1e-4);
-                    // Real Halo CE `actor_firing_position.c`: at long range (>8 wu), advance toward best encounter firing position!
-                    let long_fp = if dist > 8.0 && self.ai[idx].fp_slice_count > 0 {
-                        self.pick_firing_pos(idx, target_pos, firing_positions, false)
-                    } else {
-                        None
-                    };
-                    if let Some(fp_idx) = long_fp {
-                        self.ai[idx].chosen_fp = fp_idx as i16;
-                        Some(firing_positions[fp_idx].pos)
-                    } else {
-                        if self.ai[idx].strafe_ticks == 0 {
-                            self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
-                            self.ai[idx].strafe_ticks = 18 + (self.next_rand_u32() % 32) as u8;
-                        }
-                        let side = self.ai[idx].strafe_dir as f32;
-                        let nx = dx / dist;
-                        let ny = dy / dist;
-                        // Modern FPS Utility-AI spacing with squad roles, wounded-target push, & CQB melee rush!
-                        let role = idx % 3; // 0 = Assault/Bruiser, 1 = Flanker, 2 = Suppressor/Marksman
-                        let can_melee = actor_kind != 3 && actor_kind != 4; // Spartans, Elites, Marines, Hunters melee up close!
-                        let tgt_low_shield = best_seen.map_or(false, |(ti, _, _)| {
-                            (self.bipeds[ti].max_shield > 0.0 && self.bipeds[ti].shield <= 10.0)
-                                || self.bipeds[ti].health < 45.0
-                        });
-                        let (ideal_min, ideal_max) = match weapon_kind {
-                            4 => (12.0f32, 34.0f32), // Sniper: mid-long overwatch
-                            1 => (5.5f32, 13.0f32),  // M6D Pistol: crisp mid-range duelist
-                            _ => match role {
-                                0 => (3.0f32, 7.5f32),  // Assault/Bruiser: closes aggressively into CQB!
-                                1 => (4.0f32, 9.2f32),  // Flanker: active wide diagonal angles
-                                _ => (4.8f32, 10.5f32), // Suppressor: mid-range crossfire anchor
-                            },
-                        };
-                        let wants_melee_rush = can_melee
-                            && self.ai[idx].melee_cd == 0
-                            && ((weapon_kind != 4 && (dist < 3.5 || (dist < 4.6 && tgt_low_shield)))
-                                || (weapon_kind == 4 && dist < 2.6));
-                        let (push, strafe_w) = if self.bipeds[idx].berserk {
-                            (1.25, 0.20)
-                        } else if wants_melee_rush {
-                            // Weaving CQB melee rush: closes right into <= 2.05 wu melee range instead of backing away!
-                            (1.18, 0.30)
-                        } else if actor_kind == 4 && my_shield > 0.0 {
-                            if dist > 12.0 { (0.35, 0.75) } else if dist < 5.0 { (-0.30, 0.80) } else { (0.05, 0.72) }
-                        } else if self.ai[idx].evade_ticks > 0 {
-                            (-0.25, 1.15)
-                        } else if tgt_low_shield && weapon_kind != 4 && dist < 22.0 && (my_max_shield == 0.0 || my_shield >= my_max_shield * 0.20) {
-                            // Press the advantage hard to finish a shield-broken enemy before their shields recharge!
-                            (0.95, 0.42)
-                        } else if dist > ideal_max + 6.0 {
-                            // Close distance briskly at a flanking diagonal
-                            (0.85, if role == 1 { 0.72 } else { 0.52 })
-                        } else if dist > ideal_max {
-                            (0.58, if role == 1 { 0.88 } else { 0.72 })
-                        } else if dist < ideal_min {
-                            // Backpedal & strafe to preserve weapon range (outside CQB melee threshold)
-                            (-0.45, 0.92)
+                    // OpenCE Hunter: slow deliberate forward advance (NEVER lateral strafe-dancing!), stops briefly while charging Fuel Rod!
+                    if actor_kind == ACTOR_HUNTER && !is_mp_bot {
+                        if self.ai[idx].charge_windup_ticks > 0 {
+                            self.bipeds[idx].vel[0] *= 0.35;
+                            self.bipeds[idx].vel[1] *= 0.35;
+                            None
                         } else {
-                            // Inside optimal range: crisp lateral strafe & crossfire weaving
-                            (if role == 0 { 0.16 } else { 0.0 }, if role == 1 { 1.05 } else { 0.95 })
-                        };
-                        // Occasional natural Halo CE combat strafe-jump for Spartan bots in open duels
-                        if actor_kind == 7
-                            && weapon_kind != 4
-                            && self.bipeds[idx].on_ground
-                            && self.ai[idx].jump_cd == 0
-                            && dist > 3.5
-                            && dist < 16.0
-                            && (self.next_rand_u32() % 100) < 6
-                        {
-                            self.bipeds[idx].vel[2] = 2.95;
-                            self.bipeds[idx].on_ground = false;
-                            self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
+                            let nx = dx / dist;
+                            let ny = dy / dist;
+                            let push = if self.bipeds[idx].berserk { 1.48 } else { 1.0 };
+                            Some([my_pos[0] + nx * push * 2.4, my_pos[1] + ny * push * 2.4, my_pos[2]])
                         }
-                        Some([
-                            my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
-                            my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
-                            my_pos[2],
-                        ])
+                    } else {
+                        let long_fp = if dist > 9.0 && self.ai[idx].fp_slice_count > 0 {
+                            self.pick_firing_pos(idx, target_pos, firing_positions, false, col)
+                        } else {
+                            None
+                        };
+                        if let Some(fp_idx) = long_fp {
+                            self.ai[idx].chosen_fp = fp_idx as i16;
+                            Some(firing_positions[fp_idx].pos)
+                        } else {
+                            if self.ai[idx].strafe_ticks == 0 {
+                                self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                                self.ai[idx].strafe_ticks = 18 + (self.next_rand_u32() % 32) as u8;
+                            }
+                            let side = self.ai[idx].strafe_dir as f32;
+                            let nx = dx / dist;
+                            let ny = dy / dist;
+                            if is_mp_bot {
+                                // Preserved Modern FPS Utility-AI spacing for Multiplayer Spartan Bots!
+                                let role = idx % 3;
+                                let tgt_low_shield = best_seen.map_or(false, |(ti, _, _)| {
+                                    (self.bipeds[ti].max_shield > 0.0 && self.bipeds[ti].shield <= 10.0)
+                                        || self.bipeds[ti].health < 45.0
+                                });
+                                let (ideal_min, ideal_max) = match weapon_kind {
+                                    4 => (12.0f32, 34.0f32),
+                                    1 => (5.5f32, 13.0f32),
+                                    _ => match role {
+                                        0 => (3.0f32, 7.5f32),
+                                        1 => (4.0f32, 9.2f32),
+                                        _ => (4.8f32, 10.5f32),
+                                    },
+                                };
+                                let wants_melee_rush = self.ai[idx].melee_cd == 0
+                                    && ((weapon_kind != 4 && (dist < 3.5 || (dist < 4.6 && tgt_low_shield)))
+                                        || (weapon_kind == 4 && dist < 2.6));
+                                let (push, strafe_w) = if self.bipeds[idx].berserk {
+                                    (1.25, 0.20)
+                                } else if wants_melee_rush {
+                                    (1.18, 0.30)
+                                } else if self.ai[idx].evade_ticks > 0 {
+                                    (-0.25, 1.15)
+                                } else if tgt_low_shield && weapon_kind != 4 && dist < 22.0 && (my_max_shield == 0.0 || my_shield >= my_max_shield * 0.20) {
+                                    (0.95, 0.42)
+                                } else if dist > ideal_max + 6.0 {
+                                    (0.85, if role == 1 { 0.72 } else { 0.52 })
+                                } else if dist > ideal_max {
+                                    (0.58, if role == 1 { 0.88 } else { 0.72 })
+                                } else if dist < ideal_min {
+                                    (-0.45, 0.92)
+                                } else {
+                                    (if role == 0 { 0.16 } else { 0.0 }, if role == 1 { 1.05 } else { 0.95 })
+                                };
+                                if actor_kind == ACTOR_SPARTAN_BOT
+                                    && weapon_kind != 4
+                                    && self.bipeds[idx].on_ground
+                                    && self.ai[idx].jump_cd == 0
+                                    && dist > 3.5
+                                    && dist < 16.0
+                                    && (self.next_rand_u32() % 100) < 6
+                                {
+                                    self.bipeds[idx].vel[2] = 2.95;
+                                    self.bipeds[idx].on_ground = false;
+                                    self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
+                                }
+                                Some([
+                                    my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
+                                    my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
+                                    my_pos[2],
+                                ])
+                            } else {
+                                // Authentic Halo CE Campaign Species Combat Spacing (`a10`/`a30`/`b30` retail `actv`!)
+                                // - ONLY Elites (berserk or <2.8 wu) melee-rush; Marines, Grunts, Jackals hold weapon range!
+                                // - Grunts subtly stay grouped near living Elites; Jackals hold crouched shield lines!
+                                let (ideal_min, ideal_max) = match actor_kind {
+                                    ACTOR_GRUNT => (3.0f32, 6.0f32),
+                                    ACTOR_JACKAL => (3.5f32, 7.5f32),
+                                    ACTOR_ELITE => (4.2f32, 8.8f32),
+                                    _ if weapon_kind == 4 => (11.0f32, 32.0f32), // Marine Sniper overwatch
+                                    _ => (4.0f32, 9.2f32), // Marine / Sgt. Johnson / Keyes
+                                };
+                                let elite_melee_rush = actor_kind == ACTOR_ELITE
+                                    && self.ai[idx].melee_cd == 0
+                                    && (self.bipeds[idx].berserk || dist < 2.8);
+                                let (mut push, strafe_w) = if elite_melee_rush {
+                                    (1.22, 0.22)
+                                } else if self.ai[idx].evade_ticks > 0 {
+                                    (-0.20, 1.25)
+                                } else if actor_kind == ACTOR_JACKAL && my_shield > 0.0 {
+                                    if dist > ideal_max { (0.38, 0.68) } else if dist < ideal_min { (-0.32, 0.78) } else { (0.04, 0.65) }
+                                } else if dist > ideal_max + 5.0 {
+                                    (0.72, 0.48)
+                                } else if dist > ideal_max {
+                                    (0.45, 0.68)
+                                } else if dist < ideal_min {
+                                    // Grunts & Marines actively backpedal away from close rushers!
+                                    (-0.55, 0.85)
+                                } else {
+                                    (0.0, if actor_kind == ACTOR_ELITE { 0.92 } else { 0.68 })
+                                };
+                                // Grunt squad cohesion: gently bias toward living nearby Elite leader!
+                                let mut gx = (nx * push - ny * side * strafe_w) * 2.4;
+                                let mut gy = (ny * push + nx * side * strafe_w) * 2.4;
+                                if actor_kind == ACTOR_GRUNT {
+                                    if let Some(ep) = nearby_elite_pos {
+                                        let ex = ep[0] - my_pos[0];
+                                        let ey = ep[1] - my_pos[1];
+                                        let ed = sqrtf_approx(ex * ex + ey * ey + 1e-4);
+                                        if ed > 4.2 {
+                                            push += 0.15;
+                                            let _ = push;
+                                            gx += (ex / ed) * 0.85;
+                                            gy += (ey / ed) * 0.85;
+                                        }
+                                    }
+                                }
+                                Some([my_pos[0] + gx, my_pos[1] + gy, my_pos[2]])
+                            }
+                        }
                     }
                 }
             }
@@ -1535,7 +1999,10 @@ impl World {
             let mut dx = waypoint[0] - my_pos[0];
             let mut dy = waypoint[1] - my_pos[1];
             let d = sqrtf_approx(dx * dx + dy * dy);
-            let spd = actor_move_speed_wu(actor_kind, new_behavior, self.ai[idx].evade_ticks > 0);
+            let mut spd = actor_move_speed_wu(actor_kind, new_behavior, self.ai[idx].evade_ticks > 0);
+            if actor_kind == ACTOR_HUNTER && self.bipeds[idx].berserk {
+                spd *= 1.45;
+            }
 
             if d > 0.2 {
                 let mut sep_x = 0.0f32;
@@ -1574,7 +2041,7 @@ impl World {
 
                 let moved_sq = dist_sq_3(my_pos, self.ai[idx].prev_pos);
                 if moved_sq < 0.0018 {
-                    self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.saturating_add(dt_scale as u8);
+                    self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.saturating_add(dt_u8);
                 } else {
                     self.ai[idx].stuck_ticks = 0;
                 }
@@ -1590,7 +2057,7 @@ impl World {
                     let ty = dx * side;
                     dx = dx * 0.25 + tx * 1.35;
                     dy = dy * 0.25 + ty * 1.35;
-                    if self.bipeds[idx].on_ground && self.ai[idx].stuck_ticks >= 9 {
+                    if actor_kind != ACTOR_HUNTER && self.bipeds[idx].on_ground && self.ai[idx].stuck_ticks >= 9 {
                         self.bipeds[idx].vel[2] = 2.65;
                         self.bipeds[idx].on_ground = false;
                         self.ai[idx].stuck_ticks = 0;
@@ -1605,7 +2072,11 @@ impl World {
                 self.bipeds[idx].wake();
 
                 if new_behavior == AiBehavior::Flee && prev_behavior != AiBehavior::Flee {
-                    self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
+                    if actor_kind == ACTOR_GRUNT {
+                        self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, self.bipeds[idx].pos, 0.9);
+                    } else if actor_kind == ACTOR_JACKAL {
+                        self.audio_queue.push_3d(pack_format::SoundId::JackalPain, self.bipeds[idx].pos, 0.85);
+                    }
                 }
                 if new_behavior != AiBehavior::Attack && best_seen.is_none() {
                     let want_yaw = lib_atan2(ny, nx);
@@ -1625,35 +2096,49 @@ impl World {
             let t_eye = self.bipeds[ti].eye_pos();
             let t_vel = self.bipeds[ti].vel;
             let vs_player = ti == self.player_index;
-            let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread) = match weapon_kind {
-                4 => (1u8, 22u8, 78u8, 46.0f32, 0.105f32), // Sniper Rifle: deliberate high-velocity single shots
-                5 => (3u8, 6u8, 74u8, 12.0f32, 0.200f32),  // Covenant Needler: 3-needle bursts
-                2 => (3u8, 6u8, 58u8, if vs_player { 10.5f32 } else { 14.5f32 }, 0.210f32), // Plasma Rifle
-                3 => (2u8, 9u8, 64u8, if vs_player { 9.0f32 } else { 13.0f32 }, 0.220f32),  // Plasma Pistol
-                0 => (3u8, 5u8, 56u8, if vs_player { 18.0f32 } else { 26.0f32 }, 0.210f32), // Assault Rifle
-                1 => (2u8, 10u8, 58u8, if vs_player { 21.0f32 } else { 30.0f32 }, 0.165f32), // M6D Pistol
-                _ => (3u8, 7u8, 56u8, if vs_player { 16.0f32 } else { 24.0f32 }, 0.200f32),
+
+            // Species/Weapon burst profile:
+            // - MP Spartan Bots (`is_mp_bot`): exact tuned MP Utility AI cadences (zero regression!)
+            // - Campaign AI (`!is_mp_bot`): retail Bungie Halo CE `a10`/`a30`/`b30` `actv` cadences!
+            let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread, species_lead) = if is_mp_bot {
+                let (bl, si, bp, bs, sp) = match weapon_kind {
+                    4 => (1u8, 22u8, 78u8, 46.0f32, 0.105f32),
+                    5 => (3u8, 6u8, 74u8, 12.0f32, 0.200f32),
+                    2 => (3u8, 6u8, 58u8, if vs_player { 10.5f32 } else { 14.5f32 }, 0.210f32),
+                    3 => (2u8, 9u8, 64u8, if vs_player { 9.0f32 } else { 13.0f32 }, 0.220f32),
+                    0 => (3u8, 5u8, 56u8, if vs_player { 18.0f32 } else { 26.0f32 }, 0.210f32),
+                    1 => (2u8, 10u8, 58u8, if vs_player { 21.0f32 } else { 30.0f32 }, 0.165f32),
+                    _ => (3u8, 7u8, 56u8, if vs_player { 16.0f32 } else { 24.0f32 }, 0.200f32),
+                };
+                (bl, si, bp, bs, sp, 0.78f32)
+            } else {
+                match (actor_kind, weapon_kind) {
+                    (ACTOR_HUNTER, _) => (1u8, 20u8, 62u8, 12.5f32, 0.060f32, 0.30f32),
+                    (ACTOR_ELITE, 5) => (5u8, 4u8, 36u8, 12.0f32, 0.175f32, 0.68f32), // Elite Needler
+                    (ACTOR_ELITE, _) => (4u8, 5u8, 34u8, if vs_player { 10.5f32 } else { 13.5f32 }, 0.145f32, 0.56f32), // Elite Plasma Rifle
+                    (ACTOR_GRUNT, 5) => (5u8, 5u8, 30u8, 12.0f32, 0.170f32, 0.55f32), // Grunt Needler
+                    (ACTOR_GRUNT, _) => (3u8, 6u8, 44u8, if vs_player { 9.0f32 } else { 12.0f32 }, 0.235f32, 0.45f32), // Grunt Plasma Pistol
+                    (ACTOR_JACKAL, _) => (3u8, 5u8, 42u8, if vs_player { 9.5f32 } else { 12.5f32 }, 0.155f32, 0.65f32), // Jackal Plasma Pistol
+                    (_, 4) => (1u8, 24u8, 72u8, 46.0f32, 0.065f32, 0.95f32), // Marine Sniper Rifle
+                    (ACTOR_CAPTAIN | ACTOR_CREWMAN, 1) => (2u8, 8u8, 36u8, 22.0f32, 0.140f32, 0.58f32), // Keyes / Security Pistol
+                    _ => (3u8, 3u8, 34u8, if vs_player { 18.0f32 } else { 24.0f32 }, 0.165f32, 0.74f32), // Marine / Sgt. Johnson AR (`10 rps`)
+                }
             };
+
             let diff_lead = if vs_player {
                 match self.difficulty {
-                    pack_format::campaign::Difficulty::Easy => 0.12f32,
-                    pack_format::campaign::Difficulty::Normal => 0.28f32,
-                    pack_format::campaign::Difficulty::Heroic => 0.65f32,
-                    pack_format::campaign::Difficulty::Legendary => 0.92f32,
+                    pack_format::campaign::Difficulty::Easy => 0.18f32,
+                    pack_format::campaign::Difficulty::Normal => 0.38f32,
+                    pack_format::campaign::Difficulty::Heroic => 0.70f32,
+                    pack_format::campaign::Difficulty::Legendary => 0.94f32,
                 }
             } else {
-                // Bot-vs-Bot / AI-vs-AI: accurately lead strafing targets so firefights resolve cleanly!
-                0.92f32
+                0.88f32
             };
-            let lead_skill = if !vs_player {
+            let lead_skill = if !vs_player && is_mp_bot {
                 0.90 * diff_lead
             } else {
-                match actor_kind {
-                    7 => 0.78 * diff_lead,
-                    2 => 0.72 * diff_lead,
-                    0 | 5 | 6 | 9 => 0.62 * diff_lead,
-                    _ => 0.38 * diff_lead,
-                }
+                species_lead * diff_lead
             };
             let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
             let aim_x = t_eye[0] + t_vel[0] * lead_t;
@@ -1665,12 +2150,118 @@ impl World {
 
             let want_yaw = lib_atan2(dy, dx);
             let dyaw = wrap_angle_pi(want_yaw - self.bipeds[idx].yaw);
-            let max_turn = 0.42 * (dt_scale as f32);
+            // Hunters turn heavily/deliberately; Jackals snap shield facing cleanly onto shooter!
+            let turn_rate = if actor_kind == ACTOR_HUNTER {
+                0.16
+            } else if actor_kind == ACTOR_JACKAL {
+                0.52
+            } else {
+                0.42
+            };
+            let max_turn = turn_rate * (dt_scale as f32);
             self.bipeds[idx].yaw = wrap_angle_pi(self.bipeds[idx].yaw + dyaw.clamp(-max_turn, max_turn));
 
-            if new_behavior == AiBehavior::Attack {
-                let can_melee = actor_kind != 3 && actor_kind != 4;
-                if can_melee && dist <= 2.05 && self.ai[idx].melee_cd == 0 {
+            // OpenCE `_actor_grenade_stimulus_seek_cover` (`actions.c:4326-4332`):
+            // When diving into `TakeCover` under fire, Elites/Grunts/Marines may toss a defensive parting grenade!
+            if !is_mp_bot
+                && !is_unarmed_crew
+                && new_behavior == AiBehavior::TakeCover
+                && prev_behavior != AiBehavior::TakeCover
+                && self.bipeds[idx].grenades > 0
+                && self.ai[idx].grenade_cd == 0
+                && !matches!(actor_kind, ACTOR_JACKAL | ACTOR_HUNTER)
+                && dist >= 2.8
+                && dist <= 15.0
+            {
+                let tp = self.bipeds[ti].pos;
+                let mut ally_near = false;
+                for oi in 0..MAX_BIPEDS {
+                    if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.bipeds[oi].team == my_team {
+                        if dist_sq_3(self.bipeds[oi].pos, tp) < 2.6 * 2.6 {
+                            ally_near = true;
+                            break;
+                        }
+                    }
+                }
+                if !ally_near && (self.next_rand_u32() % 100) < 42 {
+                    self.bipeds[idx].grenades -= 1;
+                    self.ai[idx].grenade_cd = 480;
+                    let inv_d = 1.0 / dist.max(0.1);
+                    let speed = (dist * 1.15).clamp(4.8, 8.6);
+                    let gpos = [my_eye[0] + dx * inv_d * 0.35, my_eye[1] + dy * inv_d * 0.35, my_eye[2] + 0.1];
+                    let gvel = [dx * inv_d * speed, dy * inv_d * speed, (dz * inv_d * speed) + 1.85];
+                    let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
+                    self.emit_sound(gpos, 10.0, my_team);
+                    stats.grenades_thrown += 1;
+                    return;
+                }
+            }
+
+            if new_behavior == AiBehavior::Attack && !is_unarmed_crew && !self.ai[idx].blind_panic {
+                // 1. Hunter committed Matador Shield-Bash Lunge & Fuel Rod Cannon (`actor_type_hunter.c`)!
+                if actor_kind == ACTOR_HUNTER && !is_mp_bot {
+                    let lunge_trigger_r = if self.bipeds[idx].berserk { 8.5f32 } else { 4.5f32 };
+                    if dist <= lunge_trigger_r && self.ai[idx].melee_cd == 0 && dyaw.abs() < 0.65 {
+                        self.ai[idx].lunge_yaw = want_yaw;
+                        self.ai[idx].lunge_ticks = if self.bipeds[idx].berserk { 24 } else { 18 };
+                        self.ai[idx].charge_windup_ticks = 0;
+                        self.audio_queue.push_3d(pack_format::SoundId::HunterPain, my_pos, 0.98);
+                        return;
+                    }
+                    // Fuel Rod Cannon charge & release (> 4.5 wu)
+                    if self.ai[idx].charge_windup_ticks > 0 {
+                        let muzzle = [
+                            my_eye[0] + cy * 0.55,
+                            my_eye[1] + sy * 0.55,
+                            my_eye[2] - 0.05,
+                        ];
+                        self.spawn_particle(muzzle, [0.0, 0.0, 0.16], 0xD038_FF58, 0.075, 2);
+                        if self.ai[idx].charge_windup_ticks <= dt_u8 {
+                            self.ai[idx].charge_windup_ticks = 0;
+                            let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
+                            let fvel = [
+                                (dx / len) * 12.5,
+                                (dy / len) * 12.5,
+                                (dz / len) * 12.5 + (dist * 0.13).clamp(0.3, 2.4),
+                            ];
+                            let _ = self.spawn_projectile(ProjectileKind::FuelRod, idx as u16, muzzle, fvel, 110);
+                            self.bipeds[idx].fire_anim_ticks = 12;
+                            self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, muzzle, 1.0);
+                            self.emit_sound(muzzle, 24.0, my_team);
+                            stats.shots_fired += 1;
+                            if vs_player {
+                                stats.player_shots_fired += 1;
+                            }
+                            self.ai[idx].fire_cd = 56 + (self.next_rand_u32() % 18) as u8;
+                        } else {
+                            self.ai[idx].charge_windup_ticks -= dt_u8;
+                        }
+                        return;
+                    }
+                    if self.ai[idx].fire_cd == 0
+                        && self.ai[idx].react_ticks == 0
+                        && self.ai[idx].surprise_ticks == 0
+                        && dist > lunge_trigger_r * 0.9
+                        && dist <= 24.0
+                        && dyaw.abs() < 0.48
+                    {
+                        self.ai[idx].charge_windup_ticks = 22;
+                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaPistolFire, my_eye, 0.85);
+                        return;
+                    }
+                    return;
+                }
+
+                // 2. Melee attacks (MP Bots & Elites up to 2.05 wu; campaign Marines only point-blank desperation <= 1.45 wu!)
+                let melee_reach = if is_mp_bot || actor_kind == ACTOR_ELITE {
+                    2.05f32
+                } else if matches!(actor_kind, ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_JOHNSON | ACTOR_CAPTAIN) {
+                    1.45f32
+                } else {
+                    0.0f32 // Grunts & Jackals NEVER melee!
+                };
+                if melee_reach > 0.0 && dist <= melee_reach && self.ai[idx].melee_cd == 0 {
                     self.ai[idx].melee_cd = match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 52,
                         pack_format::campaign::Difficulty::Normal => 44,
@@ -1678,14 +2269,13 @@ impl World {
                         pack_format::campaign::Difficulty::Legendary => 30,
                     };
                     let dmg = if ti == self.player_index {
-                        let scale = if actor_kind == 7 {
+                        let scale = if actor_kind == ACTOR_SPARTAN_BOT {
                             self.difficulty.enemy_damage_scale().clamp(0.65, 1.75)
                         } else {
                             self.enemy_damage_multiplier()
                         };
                         26.0 * scale
                     } else {
-                        // Decisive Halo CE melee finisher in AI-vs-AI duels!
                         52.0
                     };
                     let ps = self.bipeds[ti].shield;
@@ -1698,10 +2288,8 @@ impl World {
                     if ti == self.player_index {
                         self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
                         self.last_damage_ticks = 24;
-                    } else if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
-                        self.ai[ti].alert_ticks = 300;
-                        self.ai[ti].target_idx = idx as i16;
-                        self.ai[ti].last_known_pos = my_pos;
+                    } else {
+                        self.notify_ai_damaged(ti, idx, dmg, ps);
                     }
                     self.emit_damage_audio(ti, ps, ph);
                     self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, t_eye, 0.95);
@@ -1715,14 +2303,68 @@ impl World {
                     return;
                 }
 
+                // 3. Jackal Overcharged Green Plasma Pistol EMP Bolt (`actv`: `special_fire_mode = 1`, `delay = 5.0s`)!
+                if actor_kind == ACTOR_JACKAL && !is_mp_bot {
+                    if self.ai[idx].charge_windup_ticks > 0 {
+                        let muzzle = [
+                            my_eye[0] + cy * 0.38,
+                            my_eye[1] + sy * 0.38,
+                            my_eye[2] - 0.06,
+                        ];
+                        self.spawn_particle(muzzle, [0.0, 0.0, 0.10], 0xD048_FF70, 0.060, 2);
+                        if self.ai[idx].charge_windup_ticks <= dt_u8 {
+                            self.ai[idx].charge_windup_ticks = 0;
+                            let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
+                            let ovel = [(dx / len) * 8.4, (dy / len) * 8.4, (dz / len) * 8.4];
+                            let _ = self.spawn_projectile(ProjectileKind::OverchargedPlasma, idx as u16, muzzle, ovel, 115);
+                            self.bipeds[idx].fire_anim_ticks = 10;
+                            self.audio_queue.push_3d(pack_format::SoundId::PlasmaPistolFire, muzzle, 0.95);
+                            self.emit_sound(muzzle, 16.0, my_team);
+                            stats.shots_fired += 1;
+                            if vs_player {
+                                stats.player_shots_fired += 1;
+                            }
+                            self.ai[idx].special_fire_cd = 150;
+                            self.ai[idx].fire_cd = 42;
+                        } else {
+                            self.ai[idx].charge_windup_ticks -= dt_u8;
+                        }
+                        return;
+                    }
+                    if self.ai[idx].special_fire_cd == 0
+                        && self.ai[idx].fire_cd == 0
+                        && self.ai[idx].react_ticks == 0
+                        && self.ai[idx].surprise_ticks == 0
+                        && self.bipeds[idx].flinch_ticks == 0
+                        && dist >= 3.5
+                        && dist <= 18.0
+                        && dyaw.abs() < 0.45
+                    {
+                        let oc_chance = match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 16u32,
+                            pack_format::campaign::Difficulty::Normal => 24u32,
+                            pack_format::campaign::Difficulty::Heroic => 32u32,
+                            pack_format::campaign::Difficulty::Legendary => 40u32,
+                        };
+                        if (self.next_rand_u32() % 100) < oc_chance {
+                            self.ai[idx].charge_windup_ticks = 22;
+                            self.audio_queue.push_3d(pack_format::SoundId::PlasmaPistolFire, my_eye, 0.72);
+                            return;
+                        } else {
+                            self.ai[idx].special_fire_cd = 45;
+                        }
+                    }
+                }
+
+                // 4. Ballistic Grenade Throws (Plasma for Elites/Grunts, Frag for Marines/Johnson/MP Bots)
                 let gren_chance = if is_mp_bot {
                     18u32
                 } else {
                     match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 5u32,
-                        pack_format::campaign::Difficulty::Normal => 12u32,
-                        pack_format::campaign::Difficulty::Heroic => 22u32,
-                        pack_format::campaign::Difficulty::Legendary => 34u32,
+                        pack_format::campaign::Difficulty::Easy => 8u32,
+                        pack_format::campaign::Difficulty::Normal => 20u32,
+                        pack_format::campaign::Difficulty::Heroic => 28u32,
+                        pack_format::campaign::Difficulty::Legendary => 38u32,
                     }
                 };
                 let mut ally_near_blast = false;
@@ -1740,6 +2382,7 @@ impl World {
                 if !ally_near_blast
                     && self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
+                    && self.ai[idx].surprise_ticks == 0
                     && (self.ai[idx].react_ticks == 0 || !is_mp_bot)
                     && dist >= 2.8
                     && dist <= 15.0
@@ -1765,18 +2408,12 @@ impl World {
                             dy * inv_d * speed,
                             (dz * inv_d * speed) + 1.85,
                         ];
-                        let gkind = if my_team == TEAM_COVENANT && actor_kind != 7 {
+                        let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT {
                             ProjectileKind::PlasmaGrenade
                         } else {
                             ProjectileKind::FragGrenade
                         };
-                        let _ = self.spawn_projectile(
-                            gkind,
-                            idx as u16,
-                            gpos,
-                            gvel,
-                            70,
-                        );
+                        let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         return;
@@ -1785,9 +2422,13 @@ impl World {
                     }
                 }
 
-                if self.ai[idx].fire_cd == 0 && self.ai[idx].react_ticks == 0 && self.bipeds[idx].flinch_ticks == 0 && dyaw.abs() < 0.55 {
-                    // Authentic Halo CE simultaneous-attacker director cap against the player so large squads
-                    // stagger their bursts instead of melting Chief in unison!
+                // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + playfighting modifier!)
+                if self.ai[idx].fire_cd == 0
+                    && self.ai[idx].react_ticks == 0
+                    && self.ai[idx].surprise_ticks == 0
+                    && self.bipeds[idx].flinch_ticks == 0
+                    && dyaw.abs() < 0.55
+                {
                     let max_p_shots = match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 1usize,
                         pack_format::campaign::Difficulty::Normal => 2usize,
@@ -1798,26 +2439,32 @@ impl World {
                         self.ai[idx].fire_cd = 10 + (self.next_rand_u32() % 14) as u8;
                         return;
                     }
-                    // Dual-profile FPS pacing:
-                    // - vs Player: fair, readable, dodgeable Halo CE difficulty curve!
-                    // - vs Bots/AI: tighter aim & brisker cadence so teammates & enemies engage dynamically and score kills!
-                    let (spread_mul, pause_mul, extra_burst) = if ti == self.player_index {
+                    let (mut spread_mul, pause_mul, extra_burst) = if ti == self.player_index {
                         match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => (1.85f32, 1.65f32, 0u8),
-                            pack_format::campaign::Difficulty::Normal => (1.35f32, 1.22f32, 0u8),
-                            pack_format::campaign::Difficulty::Heroic => (0.90f32, 0.88f32, 1u8),
-                            pack_format::campaign::Difficulty::Legendary => (0.62f32, 0.62f32, 1u8),
+                            pack_format::campaign::Difficulty::Easy => (1.85f32, 1.55f32, 0u8),
+                            pack_format::campaign::Difficulty::Normal => (1.30f32, 1.15f32, 0u8),
+                            pack_format::campaign::Difficulty::Heroic => (0.88f32, 0.86f32, 1u8),
+                            pack_format::campaign::Difficulty::Legendary => (0.60f32, 0.62f32, 1u8),
                         }
-                    } else {
+                    } else if is_mp_bot {
+                        // Preserved brisk MP Bot-vs-Bot duel tuning!
                         (0.24f32, 0.34f32, if weapon_kind == 4 { 0u8 } else { 3u8 })
+                    } else {
+                        // Campaign AI-vs-AI (Marines vs Covenant): authentic paced Halo CE firefights!
+                        (0.75f32, 0.85f32, 0u8)
                     };
-                    let diff_scale = spread_mul;
+                    // OpenCE `actor_combat.c:1259-1281`: playfighting AI skirmishes widen error 2x & shorten bursts 0.6x!
+                    let playfight_ai = !vs_player && !is_mp_bot && self.bipeds[idx].playfight;
+                    if playfight_ai {
+                        spread_mul *= 2.0;
+                    }
                     let pause_cd = ((base_pause_cd as f32) * pause_mul).clamp(14.0, 130.0) as u8;
                     if self.ai[idx].burst_rem == 0 {
-                        self.ai[idx].burst_rem = burst_len.saturating_add(extra_burst);
+                        let raw_b = burst_len.saturating_add(extra_burst);
+                        self.ai[idx].burst_rem = if playfight_ai { ((raw_b as f32) * 0.6).max(1.0) as u8 } else { raw_b };
                     }
 
-                    let spread = base_spread * diff_scale;
+                    let spread = base_spread * spread_mul;
                     let spread_x = (self.next_rand_f32() - 0.5) * spread;
                     let spread_y = (self.next_rand_f32() - 0.5) * spread;
                     let spread_z = (self.next_rand_f32() - 0.5) * (spread * 0.65);
@@ -1847,7 +2494,6 @@ impl World {
                         self.emit_sound(muzzle, 26.0, my_team);
                     }
                     if weapon_kind == 4 {
-                        // Visible white-cyan sniper vapor trail so players can spot & counter-snipe!
                         for si in 1..=5usize {
                             let d_s = (si as f32) * 3.0;
                             self.spawn_particle(
@@ -1889,12 +2535,14 @@ impl World {
         }
     }
 
+    /// OpenCE `actor_firing_position.c`: species-aware combat range scoring + cheap LOS occlusion evaluation!
     fn pick_firing_pos(
         &self,
         idx: usize,
         target_pos: [f32; 3],
         fps: &[PackFiringPos],
         want_cover: bool,
+        col: CollisionWorld<'_>,
     ) -> Option<usize> {
         let start = self.ai[idx].fp_slice_start as usize;
         let count = self.ai[idx].fp_slice_count as usize;
@@ -1903,12 +2551,26 @@ impl World {
         }
         let end = (start + count).min(fps.len());
         let my_pos = self.bipeds[idx].pos;
-        let mut best: Option<(usize, f32)> = None;
-        // Cap scan to 32 firing positions per query so worst-case stays tiny
+        let ak = self.ai[idx].actor_kind;
+        let wk = self.ai[idx].weapon_kind;
+        let ideal_d = if wk == 4 {
+            18.0f32
+        } else {
+            match ak {
+                ACTOR_GRUNT => 4.2f32,
+                ACTOR_JACKAL => 5.5f32,
+                ACTOR_ELITE => 6.5f32,
+                ACTOR_HUNTER => 9.5f32,
+                _ => 6.0f32,
+            }
+        };
+        let ideal_d2 = ideal_d * ideal_d;
+
+        // Collect top-4 geometric candidates, then test true BSP LOS occlusion cheaply (<=4 rays)!
+        let mut top: [(usize, f32); 4] = [(usize::MAX, f32::MAX); 4];
         let step = ((end - start) / 32).max(1);
         let mut fi = start;
         while fi < end {
-            // Skip firing positions already claimed by another active AI
             let mut claimed = false;
             for oi in 0..MAX_BIPEDS {
                 if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.ai[oi].chosen_fp == fi as i16 {
@@ -1920,17 +2582,55 @@ impl World {
                 let p = fps[fi].pos;
                 let d_me = dist_sq_3(my_pos, p);
                 let d_tgt = dist_sq_3(target_pos, p);
-                // Ideal offensive distance ~3.5 wu (12 wu^2); cover wants farther from target
                 let score = if want_cover {
-                    d_me * 0.5 - d_tgt * 0.8
+                    d_me * 0.55 - d_tgt * 0.35
                 } else {
-                    d_me * 0.4 + (d_tgt - 14.0).abs()
+                    d_me * 0.40 + (d_tgt - ideal_d2).abs() * 0.65
                 };
-                if best.map_or(true, |(_, bs)| score < bs) {
-                    best = Some((fi, score));
+                if score < top[3].1 {
+                    for slot in 0..4 {
+                        if score < top[slot].1 {
+                            let mut k = 3;
+                            while k > slot {
+                                top[k] = top[k - 1];
+                                k -= 1;
+                            }
+                            top[slot] = (fi, score);
+                            break;
+                        }
+                    }
                 }
             }
             fi += step;
+        }
+
+        let mut best: Option<(usize, f32)> = None;
+        let los_col = col.without_props();
+        let do_los = !los_col.tris.is_empty();
+        let t_eye = [target_pos[0], target_pos[1], target_pos[2] + 0.62];
+        let max_check = if want_cover { 4 } else { 2 };
+        for (ci, &(cand_i, base_score)) in top.iter().enumerate() {
+            if cand_i == usize::MAX {
+                break;
+            }
+            let mut score = base_score;
+            if do_los && ci < max_check {
+                let p = fps[cand_i].pos;
+                let c_eye = [p[0], p[1], p[2] + if want_cover { 0.48 } else { 0.62 }];
+                let cdx = t_eye[0] - c_eye[0];
+                let cdy = t_eye[1] - c_eye[1];
+                let cdz = t_eye[2] - c_eye[2];
+                let cd = sqrtf_approx(cdx * cdx + cdy * cdy + cdz * cdz).max(0.1);
+                let occluded = raycast_blocked_world(c_eye, [cdx / cd, cdy / cd, cdz / cd], (cd - 0.3).max(0.1), los_col);
+                if want_cover && occluded {
+                    score -= 32.0; // Strongly prefer genuinely LOS-occluded cover!
+                } else if !want_cover && occluded {
+                    score += 18.0; // Prefer firing positions with clear line-of-fire!
+                }
+            }
+            if best.map_or(true, |(_, bs)| score < bs) {
+                best = Some((cand_i, score));
+            }
         }
         best.map(|(i, _)| i)
     }
