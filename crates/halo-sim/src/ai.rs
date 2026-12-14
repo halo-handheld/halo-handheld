@@ -1690,7 +1690,7 @@ impl World {
                     };
                     let ps = self.bipeds[ti].shield;
                     let ph = self.bipeds[ti].health;
-                    self.bipeds[ti].apply_damage(dmg);
+                    self.bipeds[ti].apply_damage_ext(dmg, false);
                     let inv_d = 1.0 / dist.max(0.1);
                     self.bipeds[ti].vel[0] += dx * inv_d * 2.8;
                     self.bipeds[ti].vel[1] += dy * inv_d * 2.8;

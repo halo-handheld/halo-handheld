@@ -388,6 +388,25 @@ impl Biped {
         }
     }
 
+    /// Per-species hitscan capsule `(z_low, z_high, radius, head_z, aim_chest_z, aim_head_z)`
+    /// matching Halo CE `bipd` proportions so short Grunts and tall Hunters register shots & headshots accurately!
+    #[inline]
+    pub fn hit_capsule(&self) -> (f32, f32, f32, f32, f32, f32) {
+        if self.crouching {
+            match self.model_id {
+                4 => (0.12, 0.36, 0.30, 0.26, 0.22, 0.31),  // Crouched Grunt
+                15 => (0.22, 0.72, 0.42, 0.60, 0.44, 0.66), // Crouched Hunter
+                _ => (0.15, 0.40, 0.33, 0.31, 0.26, 0.36),  // Crouched Spartan/Elite/Marine/Jackal
+            }
+        } else {
+            match self.model_id {
+                4 => (0.14, 0.46, 0.30, 0.33, 0.26, 0.40),  // Standing Grunt (head ~0.33..0.48!)
+                15 => (0.24, 0.88, 0.42, 0.72, 0.52, 0.78), // Standing Hunter
+                _ => (0.18, 0.64, 0.34, 0.49, 0.42, 0.57),  // Standing Spartan/Elite/Marine/Jackal
+            }
+        }
+    }
+
     #[inline]
     pub fn is_shield_recharging(&self) -> bool {
         self.active
@@ -402,7 +421,14 @@ impl Biped {
         [self.pos[0], self.pos[1], self.pos[2] + h]
     }
 
+    /// Apply lethal damage (player attacks, splatters, scripts). Always bypasses `ai_playfight` floor
+    /// just like retail Halo CE (where `ai_playfight` only keeps AI-vs-AI skirmishes non-lethal).
     pub fn apply_damage(&mut self, amount: f32) {
+        self.apply_damage_ext(amount, true);
+    }
+
+    /// Apply damage with explicit `allow_kill_playfight` flag (`true` for player attacks, `false` for AI-vs-AI).
+    pub fn apply_damage_ext(&mut self, amount: f32, allow_kill_playfight: bool) {
         if self.invulnerable || amount <= 0.0 {
             return;
         }
@@ -423,20 +449,32 @@ impl Biped {
             }
         }
         if rem > 0.0 {
-            let floor_hp = if self.playfight && !self.is_player { self.max_health * 0.40 } else { 0.0 };
+            let floor_hp = if self.playfight && !self.is_player && !allow_kill_playfight {
+                self.max_health * 0.40
+            } else {
+                0.0
+            };
             self.health = (self.health - rem).max(floor_hp);
         }
     }
 
     /// Direct health damage bypassing hand-held shields (e.g., flanking/headshotting a Jackal behind its gauntlet!).
     pub fn apply_health_damage(&mut self, amount: f32) {
+        self.apply_health_damage_ext(amount, true);
+    }
+
+    pub fn apply_health_damage_ext(&mut self, amount: f32, allow_kill_playfight: bool) {
         if self.invulnerable || amount <= 0.0 {
             return;
         }
         self.wake();
         self.recent_damage_ticks = 90;
         self.hit_flash_ticks = 10;
-        let floor_hp = if self.playfight && !self.is_player { self.max_health * 0.40 } else { 0.0 };
+        let floor_hp = if self.playfight && !self.is_player && !allow_kill_playfight {
+            self.max_health * 0.40
+        } else {
+            0.0
+        };
         self.health = (self.health - amount).max(floor_hp);
     }
 }
@@ -1716,13 +1754,13 @@ impl World {
                     if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
                         continue;
                     }
-                    // Precision headshot weapons (Sniper Rifle & M6D Pistol) check BOTH head (+0.58) and chest (+0.42)
-                    // so aiming at an enemy's head NEVER gets pulled down into a chest shot!
-                    let head_off = if tb.crouching { 0.38f32 } else { 0.58f32 };
+                    // Precision headshot weapons (Sniper Rifle & M6D Pistol) check BOTH per-species head and chest
+                    // so Grunts (+0.40/+0.26) & Spartans/Elites (+0.57/+0.42) aim-assist onto their actual body!
+                    let (_, _, _, _, chest_off, head_off) = tb.hit_capsule();
                     let z_offs: [f32; 2] = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) {
-                        [head_off, 0.42]
+                        [head_off, chest_off]
                     } else {
-                        [0.42, 0.42]
+                        [chest_off, chest_off]
                     };
                     let n_pts = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) { 2 } else { 1 };
                     for zi in 0..n_pts {
@@ -1902,21 +1940,44 @@ impl World {
                 self.emit_sound(eye, 32.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
 
-                // Check intersection against non-player bipeds (sphere approx radius 0.35 wu + head sphere)
+                // Exact per-species vertical capsule raycast (head + torso + legs) with front-surface entry distance
+                // so short Grunts, tall Hunters, and enemies backed up against rocks/walls always register cleanly!
                 let mut hit_biped: Option<(usize, f32)> = None;
                 for (ti, tb) in self.bipeds.iter().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
                         continue;
                     }
-                    let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
-                    let oc = [tc[0] - eye[0], tc[1] - eye[1], tc[2] - eye[2]];
-                    let proj = oc[0] * aim_dir[0] + oc[1] * aim_dir[1] + oc[2] * aim_dir[2];
-                    if proj <= 0.0 || proj >= world_hit_t {
+                    let (z_lo, z_hi, hr, _, _, _) = tb.hit_capsule();
+                    let z0 = tb.pos[2] + z_lo;
+                    let seg_len = (z_hi - z_lo).max(0.01);
+                    let wx = eye[0] - tb.pos[0];
+                    let wy = eye[1] - tb.pos[1];
+                    let wz = eye[2] - z0;
+                    let b_dot = aim_dir[2];
+                    let d_w = aim_dir[0] * wx + aim_dir[1] * wy + aim_dir[2] * wz;
+                    let denom = 1.0 - b_dot * b_dot;
+                    let s_seg = if denom > 1e-5 {
+                        ((wz - b_dot * d_w) / denom).clamp(0.0, seg_len)
+                    } else if b_dot < 0.0 {
+                        seg_len
+                    } else {
+                        0.0
+                    };
+                    let qx = tb.pos[0] - eye[0];
+                    let qy = tb.pos[1] - eye[1];
+                    let qz = (z0 + s_seg) - eye[2];
+                    let proj = qx * aim_dir[0] + qy * aim_dir[1] + qz * aim_dir[2];
+                    if proj <= 0.0 {
                         continue;
                     }
-                    let perp_sq = (oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2]) - proj * proj;
-                    if perp_sq <= 0.35 * 0.35 && hit_biped.map_or(true, |(_, bt)| proj < bt) {
-                        hit_biped = Some((ti, proj));
+                    let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
+                    let hr2 = hr * hr;
+                    if perp_sq <= hr2 {
+                        let half_chord = sqrtf_approx((hr2 - perp_sq).max(0.0));
+                        let entry_t = (proj - half_chord).max(0.05);
+                        if entry_t < world_hit_t && hit_biped.map_or(true, |(_, bt)| entry_t < bt) {
+                            hit_biped = Some((ti, entry_t));
+                        }
                     }
                 }
                 // Iconic Halo CE SRS99C-S2 AM Sniper Rifle vapor contrail streaking from barrel to target!
@@ -1939,7 +2000,8 @@ impl World {
                     let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
                     let prev_sh = self.bipeds[ti].shield;
                     let prev_hp = self.bipeds[ti].health;
-                    let head_z = self.bipeds[ti].pos[2] + if self.bipeds[ti].crouching { 0.32 } else { 0.50 };
+                    let (_, _, _, head_off, _, _) = self.bipeds[ti].hit_capsule();
+                    let head_z = self.bipeds[ti].pos[2] + head_off;
                     let is_headshot = hp[2] >= head_z;
 
                     // OpenCE Jackal (`actor_kind == 4`): front gauntlet energy shield blocks frontal gunfire
@@ -2590,7 +2652,7 @@ impl World {
                             let dmg = base_sc * fall;
                             let ps = self.bipeds[ti].shield;
                             let ph = self.bipeds[ti].health;
-                            self.bipeds[ti].apply_damage(dmg);
+                            self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
                             let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
                             self.bipeds[ti].vel[0] += dx * inv_d * 3.8 * fall;
                             self.bipeds[ti].vel[1] += dy * inv_d * 3.8 * fall;
@@ -2613,7 +2675,7 @@ impl World {
                 } else if self.bipeds[bi].health > 0.0 {
                     let ps = self.bipeds[bi].shield;
                     let ph = self.bipeds[bi].health;
-                    self.bipeds[bi].apply_damage(6.0 * (stuck as f32));
+                    self.bipeds[bi].apply_damage_ext(6.0 * (stuck as f32), owner_idx == self.player_index);
                     self.emit_damage_audio(bi, ps, ph);
                     if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                         self.record_kill_and_blood(owner_idx, bi, col);
@@ -2880,7 +2942,7 @@ impl World {
                             let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
                             let ps = self.bipeds[bi].shield;
                             let ph = self.bipeds[bi].health;
-                            self.bipeds[bi].apply_damage(dmg);
+                            self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
                             let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
                             let imp = 4.6 * falloff;
                             self.bipeds[bi].vel[0] += dx * inv_d * imp;
@@ -3073,11 +3135,12 @@ impl World {
                                 self.bipeds[bi].flinch_ticks = 28;
                             }
                         } else {
+                            let from_player = owner_idx == self.player_index;
                             if self.ai[bi].actor_kind == ai::ACTOR_JACKAL {
-                                self.bipeds[bi].apply_health_damage(dmg);
+                                self.bipeds[bi].apply_health_damage_ext(dmg, from_player);
                                 self.bipeds[bi].flinch_ticks = self.bipeds[bi].flinch_ticks.max(22);
                             } else {
-                                self.bipeds[bi].apply_damage(dmg);
+                                self.bipeds[bi].apply_damage_ext(dmg, from_player);
                             }
                             if is_needle {
                                 self.bipeds[bi].stuck_needles = self.bipeds[bi].stuck_needles.saturating_add(1).min(12);
@@ -7487,5 +7550,43 @@ mod tier2_opence_parity_tests {
         w4.resolve_biped_collisions(col_npc);
         assert!(w4.player().pos[0] <= 2.53, "Scripted PROP_MODEL_BIPED NPC must push player out! x={}", w4.player().pos[0]);
         assert!(w4.player().vel[0] <= 0.01, "Inward velocity into scripted NPC must be cancelled! vx={}", w4.player().vel[0]);
+    }
+
+    #[test]
+    fn playfight_enemies_die_normally_to_player_and_grunt_headshot_and_wall_backed_hits_work() {
+        let floor = [
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+            // Solid wall at x = 6.20 right behind a Grunt at x = 6.00
+            make_collision_tri([6.20, -10.0, 0.0], [6.20, 10.0, 0.0], [6.20, 10.0, 4.0]),
+            make_collision_tri([6.20, -10.0, 0.0], [6.20, 10.0, 4.0], [6.20, -10.0, 4.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Grunt in `playfight = true` (like a30 `first_wave` / `rubble_wave`) backed right up against a wall
+        // MUST die in 1 M6D Pistol headshot (NEVER tank 10 shots at 40% HP!).
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].active_weapon = 1; // M6D Pistol
+        let gi = w.spawn_ai_actor(3, 1, 3, [6.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[gi].playfight = true;
+        // Aim at Grunt's actual head (+0.40) from player eye (+0.62) over 6.0 wu
+        w.bipeds[0].pitch = (0.40 - PLAYER_EYE_STAND) / 6.0;
+        let mut fire = ControlValues::default();
+        fire.fire = true;
+        w.tick_controls_world(fire, col);
+        assert!(w.bipeds[gi].health <= 0.0, "1 M6D Pistol headshot must kill a playfight Grunt even backed against a wall! hp={}", w.bipeds[gi].health);
+
+        // 2. Body shots on a playfight Grunt kill in 2 M6D Pistol shots (25 x 2 = 50 >= 45 HP), while AI-vs-AI respects playfight floor!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.bipeds[0].active_weapon = 1;
+        let g2 = w2.spawn_ai_actor(3, 1, 3, [5.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w2.bipeds[g2].playfight = true;
+        // AI-vs-AI damage keeps playfight Grunt at 40% HP floor
+        w2.bipeds[g2].apply_damage_ext(200.0, false);
+        assert!(w2.bipeds[g2].health > 15.0, "AI-vs-AI damage must still honor playfight 40% floor");
+        // Player body shot finishes it immediately
+        w2.bipeds[0].pitch = (0.24 - PLAYER_EYE_STAND) / 5.0;
+        w2.tick_controls_world(fire, col);
+        assert!(w2.bipeds[g2].health <= 0.0, "Player Pistol body shot must finish playfight Grunt! hp={}", w2.bipeds[g2].health);
     }
 }
