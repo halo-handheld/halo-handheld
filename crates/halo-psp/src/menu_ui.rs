@@ -529,10 +529,11 @@ pub unsafe fn draw_menu(
                     5..=14 => {
                         let act = REMAPPABLE_ACTIONS[r - 5];
                         let bmask = controls.table.bindings[act as usize].primary;
+                        let trig_pfx = controls.table.action_trigger_prefix(act);
                         if menu.awaiting_remap == Some(act) {
                             let _ = write!(line, "{}: [ PRESS ANY BUTTON ]", action_name(act));
                         } else {
-                            let _ = write!(line, "{}: [ {} ]", action_name(act), button_name(bmask));
+                            let _ = write!(line, "{}: [ {}{} ]", action_name(act), trig_pfx, button_name(bmask));
                         }
                     }
                     15 => {

@@ -1367,9 +1367,12 @@ unsafe fn psp_main_inner() {
 
 
 
+        let use_is_select = world.controls.bindings[halo_sim::controls::Action::Use as usize].primary
+            == halo_sim::controls::btn::SELECT;
         if !menu.is_open()
             && pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id)
             && (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0
+            && !(use_is_select && world.pickup_hud.prompt_active)
         {
             select_hold_ticks = select_hold_ticks.saturating_add(1);
         } else {
