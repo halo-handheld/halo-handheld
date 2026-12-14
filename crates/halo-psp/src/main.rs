@@ -1630,7 +1630,8 @@ unsafe fn psp_main_inner() {
             &[]
         };
         let cutscene_freezes_game = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
-        let ai_stats = if cutscene_freezes_game {
+        let mp_intermission = world.mp_winner >= 0;
+        let ai_stats = if cutscene_freezes_game || mp_intermission {
             halo_sim::ai::AiStepStats::default()
         } else {
             let sc_bytes = script_loader::loaded_script_bytes();
@@ -1655,6 +1656,9 @@ unsafe fn psp_main_inner() {
             }
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer();
+            if world.mp_round_restarted {
+                prop_renderer::reload_map_pickups(world);
+            }
         }
         // 1:1 Halo CE Scripted Vehicle Seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver` or
         // `insertion_pelican_1 p-riderlf`): runs EVEN during cinematics so Echo 419 carries Chief across the ocean!

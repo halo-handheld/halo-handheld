@@ -1004,7 +1004,14 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let scol = if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol };
         draw_text_hud_compact(414, y, scol, sb.as_str());
     }
-    draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
+    if world.mp_winner >= 0 {
+        let secs = (((world.mp_round_end_ticks as u32) + 29) / 30).max(1);
+        let mut ftr = StackBuf::<48>::new();
+        let _ = write!(ftr, "NEW ROUND IN {}s...     [START] MENU", secs);
+        draw_text_hud_compact(146, 236, HALO_AMBER, ftr.as_str());
+    } else {
+        draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
+    }
 }
 
 /// Dynamically rewrites cooked Halo CE tutorial button tokens (`[D-Right]`, `[D-Up]`, `[D-Left]`,

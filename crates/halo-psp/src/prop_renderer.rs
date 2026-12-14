@@ -350,6 +350,15 @@ pub unsafe fn load_map_props(
     world.load_props_pack(slice, apply_unarmed_profile)
 }
 
+/// Zero-I/O reload of map pickups/weapons from the resident `PROP_PACK` RAM slab (used on MP new-round auto-restart).
+pub unsafe fn reload_map_pickups(world: &mut World) {
+    if PROP_PACK.buf_ptr.is_null() || PROP_PACK.len == 0 {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, PROP_PACK.len);
+    let _ = world.load_props_pack(slice, false);
+}
+
 /// Tier 3: Live dynamic point light (muzzle flash, plasma bolt, explosion, Chief flashlight).
 #[derive(Clone, Copy, Debug)]
 pub struct DynLight {

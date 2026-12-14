@@ -692,7 +692,16 @@ pub struct World {
     pub mp_kills: u16,
     pub mp_deaths: u16,
     pub mp_bot_respawn: [u16; MAX_BIPEDS],
+    /// Post-game leaderboard countdown ticks before automatically starting the next MP round (240 ticks = 8.0s).
+    pub mp_round_end_ticks: u16,
+    /// Current multiplayer round counter (1-based; increments on automatic new round).
+    pub mp_round_number: u16,
+    /// One-tick flag raised when `restart_mp_round` starts a fresh round so the renderer reloads map pickups from RAM.
+    pub mp_round_restarted: bool,
 }
+
+/// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
+pub const MP_ROUND_END_HOLD_TICKS: u16 = 240;
 
 impl World {
     /// Zero-stack in-place initializer for real PSP-3000 (avoids allocating an 83 KB `World` temporary on the 256 KB MIPS stack!).
@@ -756,6 +765,9 @@ impl World {
         w.mp_config = pack_format::campaign::MpMatchConfig::DEFAULT;
         w.mp_scores = [0; 2];
         w.mp_winner = -1;
+        w.mp_round_end_ticks = 0;
+        w.mp_round_number = 1;
+        w.mp_round_restarted = false;
         let mut player = Biped::EMPTY;
         player.active = true;
         player.sleeping = false;
@@ -831,6 +843,9 @@ impl World {
             mp_kills: 0,
             mp_deaths: 0,
             mp_bot_respawn: [0; MAX_BIPEDS],
+            mp_round_end_ticks: 0,
+            mp_round_number: 1,
+            mp_round_restarted: false,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -1045,9 +1060,11 @@ impl World {
                         self.mp_scores[ts] = self.mp_scores[ts].saturating_add(1);
                         if self.mp_scores[ts] >= self.mp_config.score_limit {
                             self.mp_winner = ts as i8;
+                            self.mp_round_end_ticks = MP_ROUND_END_HOLD_TICKS;
                         }
                     } else if self.bipeds[killer_idx].kills >= self.mp_config.score_limit {
                         self.mp_winner = killer_idx as i8;
+                        self.mp_round_end_ticks = MP_ROUND_END_HOLD_TICKS;
                     }
                 }
             }
@@ -1675,6 +1692,15 @@ impl World {
     }
 
     pub fn tick_controls_world(&mut self, cv: ControlValues, col_in: CollisionWorld<'_>) {
+        if self.mp_winner >= 0 {
+            // Freeze combat & movement cleanly while showing the post-game leaderboard countdown.
+            self.audio_queue.clear_tick();
+            self.last_shot_hit = false;
+            self.aim_assist_active = false;
+            self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
+            self.tick_count = self.tick_count.wrapping_add(1);
+            return;
+        }
         let bg_copy = self.broken_glass;
         let bg_cnt = self.broken_glass_count as usize;
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
@@ -3650,10 +3676,20 @@ impl World {
     /// Honors `self.mp_config` (Team Slayer / FFA, configurable bot counts per team, custom team armor colors)
     /// and spawns drivable retail Blood Gulch Warthogs AND Ghosts!
     pub fn spawn_bloodgulch_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
         self.mp_kills = 0;
         self.mp_deaths = 0;
         self.mp_scores = [0; 2];
         self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
         self.fp_weapon.unarmed = false;
 
@@ -3760,10 +3796,20 @@ impl World {
     /// Battle Creek Multiplayer Slayer vs. Spartan Combat Bots (`beavercreek.map`, mission_id == 11).
     /// Honors `self.mp_config` (Team Slayer / FFA, bot counts, team colors).
     pub fn spawn_battlecreek_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
         self.mp_kills = 0;
         self.mp_deaths = 0;
         self.mp_scores = [0; 2];
         self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
         self.last_damage_ticks = 0;
         self.fp_weapon.unarmed = false;
@@ -3864,11 +3910,92 @@ impl World {
     /// 30 Hz Slayer Bot Match manager for Blood Gulch (`10`) & Battle Creek (`11`):
     /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
     /// and respawns the player cleanly at their team base after death cam.
-    pub fn step_multiplayer_slayer(&mut self) {
+    /// Reset all round state (scores, K/D, bipeds, vehicles, projectiles, blood/decals, pickups) and launch a fresh MP round.
+    pub fn restart_mp_round(&mut self) {
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         if !is_bg && !is_bc {
+            return;
+        }
+        for p in &mut self.projectiles {
+            *p = Projectile::EMPTY;
+        }
+        for pt in &mut self.particles {
+            *pt = Particle::EMPTY;
+        }
+        for d in &mut self.decals {
+            *d = Decal::EMPTY;
+        }
+        for bd in &mut self.blood_decals {
+            *bd = Decal::EMPTY;
+        }
+        self.blood_decal_cursor = 0;
+        self.broken_glass_count = 0;
+        self.death_cam_ticks = 0;
+        self.respawn_timer = 0;
+        self.pending_death_revert = false;
+        self.last_damage_ticks = 0;
+        self.pickup_hud = props::PickupHudState::EMPTY;
+        self.hs_vm.shake_intensity = 0.0;
+
+        // Baseline pickup reset in sim; renderer also refreshes swapped slots cleanly from resident PROP_PACK.
+        for pk in &mut self.pickups {
+            if pk.is_dynamic_drop {
+                pk.active = false;
+            } else if pk.bsp_mask != 0 && pk.model_index != u16::MAX {
+                pk.active = true;
+            }
+        }
+
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.active = true;
+            p.death_ticks = 0;
+            p.anim_clip = 0;
+            p.fire_cooldown = 0;
+            p.fire_anim_ticks = 0;
+            p.reload_timer = 0;
+            p.melee_cooldown = 0;
+            p.plasma_heat = 0.0;
+            p.plasma_overheated = false;
+            p.plasma_charge = 0.0;
+            p.stuck_needles = 0;
+            p.needle_fuse_ticks = 0;
+            p.hit_flash_ticks = 0;
+            p.shield_delay_ticks = 0;
+            p.shield_depleted_ticks = 0;
+            p.flinch_ticks = 0;
+            p.crouching = false;
+            p.on_ground = true;
+        }
+        self.fp_weapon.set_unarmed(false, WeaponKind::AssaultRifle);
+
+        if is_bg {
+            let _ = self.spawn_bloodgulch_bots();
+        } else {
+            let _ = self.spawn_battlecreek_bots();
+        }
+        self.mp_round_end_ticks = 0;
+        self.mp_round_number = self.mp_round_number.saturating_add(1).max(2);
+        self.mp_round_restarted = true;
+    }
+
+    pub fn step_multiplayer_slayer(&mut self) {
+        self.mp_round_restarted = false;
+        let mid = self.script_vm.mission_id;
+        let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        if !is_bg && !is_bc {
+            return;
+        }
+        if self.mp_winner >= 0 {
+            if self.mp_round_end_ticks > 1 {
+                self.mp_round_end_ticks -= 1;
+            } else {
+                self.restart_mp_round();
+            }
             return;
         }
         const BG_RED: [[f32; 3]; 4] = [
@@ -8357,5 +8484,64 @@ mod tier2_opence_parity_tests {
             }
         }
         assert!(w.bipeds[bi].shield > 50.0, "Remote Spartan shield should still recharge visually & mechanically");
+    }
+
+    #[test]
+    fn mp_round_end_holds_leaderboard_then_auto_restarts_clean_new_round() {
+        let floor = [
+            make_collision_tri([-200.0, -200.0, 0.0], [200.0, -200.0, 0.0], [200.0, 200.0, 0.0]),
+            make_collision_tri([-200.0, -200.0, 0.0], [200.0, 200.0, 0.0], [-200.0, 200.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([95.0, -157.5, 1.75], 2.15);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.mp_config.score_limit = 3;
+        w.mp_config.team1_bots = 2;
+        w.mp_config.team2_bots = 3;
+        let spawned = w.spawn_bloodgulch_bots();
+        assert_eq!(spawned, 5);
+        assert_eq!(w.mp_round_number, 1);
+
+        // Score winning kills for Team 0 -> triggers mp_winner == 0 & 240-tick (8.0s) leaderboard countdown!
+        let enemy_idx = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
+        for _ in 0..3 {
+            w.bipeds[enemy_idx].health = 0.0;
+            w.record_kill_and_blood(w.player_index, enemy_idx, col);
+        }
+        assert_eq!(w.mp_winner, 0, "Team 0 must win at score_limit");
+        assert_eq!(w.mp_scores[0], 3);
+        assert_eq!(w.mp_round_end_ticks, MP_ROUND_END_HOLD_TICKS);
+
+        // Simulate 239 ticks of leaderboard display: winner & final scores remain frozen while countdown ticks down!
+        for t in 0..(MP_ROUND_END_HOLD_TICKS - 1) {
+            w.tick_controls_world(ControlValues { fire: true, move_forward: 1.0, ..ControlValues::default() }, col);
+            w.step_multiplayer_slayer();
+            assert_eq!(w.mp_winner, 0, "Leaderboard must remain active at tick {}", t);
+            assert_eq!(w.mp_scores[0], 3, "Final score must stay frozen on leaderboard");
+            assert!(!w.mp_round_restarted);
+        }
+        assert_eq!(w.mp_round_end_ticks, 1);
+
+        // Next tick (tick 240 = 8.0s) automatically launches Round 2 with clean state!
+        w.tick_controls_world(ControlValues::default(), col);
+        w.step_multiplayer_slayer();
+        assert!(w.mp_round_restarted, "Must signal renderer to reload map pickups on new round");
+        assert_eq!(w.mp_round_number, 2);
+        assert_eq!(w.mp_winner, -1, "Winner must clear on new round");
+        assert_eq!(w.mp_scores, [0, 0], "Team scores must reset to 0 - 0");
+        assert_eq!(w.mp_kills, 0);
+        assert_eq!(w.mp_deaths, 0);
+        assert_eq!(w.mp_round_end_ticks, 0);
+        assert_eq!(w.bipeds[w.player_index].kills, 0);
+        let active_bots = (1..MAX_BIPEDS).filter(|&i| w.bipeds[i].active).count();
+        assert_eq!(active_bots, 5, "Must respawn exact bot count with no leaked bots");
+        let active_veh = w.vehicles.iter().filter(|v| v.active).count();
+        assert_eq!(active_veh, 4, "Must respawn exact 4 Blood Gulch vehicles cleanly");
+        assert!(w.blood_decals.iter().all(|d| !d.active), "Blood decals must clear between rounds");
+
+        // Next tick clears the one-shot restart flag
+        w.step_multiplayer_slayer();
+        assert!(!w.mp_round_restarted);
     }
 }
