@@ -1,7 +1,8 @@
 //! Host admission for one guest. No socket operations or UI side effects.
 //! Endpoint and nonce checks isolate local sessions. They are not authentication.
 
-use super::{newer, Bots, Error, Manifest, Message, MpMode, Packet, Refusal, Rules};
+use super::{newer, Bots, Error, Manifest, Message, MpMode, Packet, Refusal, Rules,
+            CONTACT_TIMEOUT_MS, REFRESH_MS};
 use crate::lobby::{Lobby, Seat};
 use pack_format::campaign::{BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID};
 
@@ -22,21 +23,23 @@ impl Manifest {
         }
     }
 
-    pub fn check(self, remote: Self, rules: Rules) -> Result<(), Refusal> {
-        if self.simulation == 0 || self.simulation != remote.simulation {
-            return Err(Refusal::Simulation);
-        }
-        let digest = self.map(rules.map_id);
-        if digest == 0 || digest != remote.map(rules.map_id) {
-            return Err(Refusal::Map);
-        }
+    pub(super) fn supports(self, rules: Rules) -> Result<(), Refusal> {
+        if self.simulation == 0 { return Err(Refusal::Simulation); }
+        if self.map(rules.map_id) == 0 { return Err(Refusal::Map); }
         if !rules.valid()
-            || (rules.mode == MpMode::TeamSlayer && !(self.team_slayer && remote.team_slayer))
-            || (rules.bots != Bots::Off && !(self.bots && remote.bots))
+            || (rules.mode == MpMode::TeamSlayer && !self.team_slayer)
+            || (rules.bots != Bots::Off && !self.bots)
         {
             return Err(Refusal::UnsupportedRules);
         }
         Ok(())
+    }
+
+    pub fn check(self, remote: Self, rules: Rules) -> Result<(), Refusal> {
+        if self.simulation != remote.simulation { return Err(Refusal::Simulation); }
+        if self.map(rules.map_id) != remote.map(rules.map_id) { return Err(Refusal::Map); }
+        self.supports(rules)?;
+        remote.supports(rules)
     }
 }
 
@@ -53,6 +56,8 @@ struct Peer {
     attempt: u32,
     session: u32,
     last_sequence: u32,
+    last_rx: u32,
+    last_refresh: u32,
     // None after the guest accepts the advertised rules.
     reservation: Option<Reservation>,
 }
@@ -62,13 +67,19 @@ struct Peer {
 pub struct Admission {
     local: Manifest,
     peer: Option<Peer>,
+    // A Hello carries no session ID. Remember recent exits so an old retry
+    // cannot reserve the empty seat before the next real attempt.
+    retired: [Option<(Endpoint, u32)>; 4],
     next_session: u32,
     sequence: u32,
 }
 
 impl Admission {
     pub fn new(local: Manifest, seed: u32) -> Self {
-        Self { local, peer: None, next_session: seed.max(1), sequence: 0 }
+        Self {
+            local, peer: None, retired: [None; 4],
+            next_session: seed.max(1), sequence: 0,
+        }
     }
 
     pub fn expire(&mut self, now_ms: u32) {
@@ -79,13 +90,41 @@ impl Admission {
         }
     }
 
+    fn expire_contact(&mut self, room: &mut Lobby, now: u32) {
+        self.expire(now);
+        if let Some(peer) = self.peer {
+            if peer.reservation.is_none() && now.wrapping_sub(peer.last_rx) >= CONTACT_TIMEOUT_MS {
+                self.disconnect(room);
+            }
+        }
+    }
+
+    /// Run during pre-match idle frames even if no datagrams arrive. A full
+    /// refresh repairs a missed rules change when the guest still sends the
+    /// previous revision. Switch to a load-specific timeout after launch.
+    pub fn poll(&mut self, room: &mut Lobby, now: u32)
+        -> Result<Option<(Endpoint, Packet)>, Error>
+    {
+        self.expire_contact(room, now);
+        let Some(peer) = self.peer.as_mut() else { return Ok(None) };
+        if peer.reservation.is_some() || now.wrapping_sub(peer.last_refresh) < REFRESH_MS {
+            return Ok(None);
+        }
+        let target = peer.source;
+        peer.last_refresh = now;
+        Ok(Some((target, self.snapshot(room)?)))
+    }
+
     /// Apply the same compatibility checks when the host proposes a rule edit.
     pub fn check_rules(&self, rules: Rules) -> Result<(), Refusal> {
         self.local.check(self.peer.map_or(self.local, |p| p.manifest), rules)
     }
 
     pub fn disconnect(&mut self, room: &mut Lobby) {
-        self.peer = None;
+        if let Some(peer) = self.peer.take() {
+            self.retired.rotate_right(1);
+            self.retired[0] = Some((peer.source, peer.attempt));
+        }
         room.set_guest_present(false);
     }
 
@@ -114,6 +153,9 @@ impl Admission {
 
     fn hello(&mut self, room: &Lobby, source: Endpoint, pkt: Packet, manifest: Manifest,
              now_ms: u32) -> Result<Packet, Error> {
+        if self.retired.contains(&Some((source, pkt.attempt))) {
+            return Err(Error::WrongSession);
+        }
         let refusal = if room.loading {
             Refusal::Closed
         } else if let Some(p) = self.peer {
@@ -130,7 +172,7 @@ impl Admission {
             self.next_session = session.wrapping_add(1).max(1);
             self.peer = Some(Peer {
                 source, manifest, session, attempt: pkt.attempt,
-                last_sequence: pkt.sequence,
+                last_sequence: pkt.sequence, last_rx: now_ms, last_refresh: now_ms,
                 reservation: Some(Reservation { since: now_ms, offered_revision: room.revision() }),
             });
             return self.snapshot(room);
@@ -143,7 +185,7 @@ impl Admission {
     pub fn receive(&mut self, room: &mut Lobby, source: Endpoint, now_ms: u32,
                    bytes: &[u8]) -> Result<Option<Packet>, Error> {
         let pkt = Packet::decode(bytes)?;
-        self.expire(now_ms);
+        self.expire_contact(room, now_ms);
         match pkt.message {
             Message::Hello(m) => return self.hello(room, source, pkt, m, now_ms).map(Some),
             Message::Accept | Message::Ready(_) | Message::Leave => {}
@@ -172,7 +214,10 @@ impl Admission {
             }
             _ => return Err(Error::NotAdmitted),
         }
-        self.peer = Some(Peer { last_sequence: pkt.sequence, reservation: None, ..p });
+        self.peer = Some(Peer {
+            last_sequence: pkt.sequence, reservation: None,
+            last_rx: now_ms, last_refresh: now_ms, ..p
+        });
         self.snapshot(room).map(Some)
     }
 }

@@ -1,10 +1,16 @@
-//! MP-04 pre-match datagrams. This module has no platform, UI or I/O dependencies.
+//! Pre-match datagrams. This module has no platform, UI or I/O dependencies.
 //! All integers are little endian. The 24-byte header contains magic, version,
 //! kind, payload length (u16), then session, join attempt, sequence and room
 //! revision (u32 each). A match round and simulation tick belong to later
 //! gameplay messages. Never serialize platform structs or Rust enum layouts.
 
 mod admission;
+mod guest;
+pub use guest::{Guest, Phase};
+
+/// Monotonic milliseconds. Both directions periodically resend absolute state.
+pub const REFRESH_MS: u32 = 500;
+pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, Endpoint, RESERVATION_MS};
 
 use super::{Bots, Rules};

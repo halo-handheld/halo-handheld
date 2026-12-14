@@ -1,4 +1,4 @@
-# Multiplayer handoff · MP-04 complete
+# Multiplayer handoff · MP-05 complete
 
 **Resume at MP-05.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
@@ -21,6 +21,17 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-05 · Independent host and guest lobbies
+
+[Guest state machine](crates/halo-menu/src/lobby/protocol/guest.rs) and [host admission](crates/halo-menu/src/lobby/protocol/admission.rs) now exchange protocol v1 datagrams through a [deterministic test transport](crates/halo-menu/tests/mp05_link.rs). No socket or PSP build was used. The live menu remains setup-only.
+
+- Give each console its own Lobby and Controller. Create a fresh guest with a new nonzero attempt ID and a selected host endpoint. Poll both peers on idle frames using wrapping monotonic milliseconds. Send any immediate replies returned by receive. Only an accepted State establishes membership.
+- Guest confirmation applies to the exact offered rules. A changed offer needs another confirmation. Both sides repeat absolute state at 500 ms intervals when needed. Guest input stays local until the host catches up. Host readiness remains authoritative for launch. Reset readiness on revision changes.
+- Five seconds of silence closes the pre-match link. Use separate deadlines during map loading. A dropped Leave releases the seat by timeout. Hosts remember the four most recent departed endpoint and attempt pairs, preventing delayed Hello retries from reserving their old seats. Cancelling before receiving any offer leaves the unknown reservation to expire.
+- All 41 focused host tests passed. Run the MP-03 command sequence with the additional filter `mp05_` for eight transport cases. No radio, real peer, emulator or hardware behavior has been verified.
+
+**Next checkpoint — MP-06.** Integrate native ad hoc group discovery and cleanup separately from gameplay. Keep the diagnostic and game identifiers distinct. Start with a small testable lifecycle change and preserve the setup-only launch guard. Check the user's build instructions before hardware or emulator validation.
+
 ## MP-04 · Pre-match protocol and host admission
 
 The [codec](crates/halo-menu/src/lobby/protocol.rs) and [host admission logic](crates/halo-menu/src/lobby/protocol/admission.rs) are independent of rendering and sockets. They are not wired to the live game. Keep the existing setup-only launch guard. No PSP build or radio test was performed.
@@ -28,10 +39,9 @@ The [codec](crates/halo-menu/src/lobby/protocol.rs) and [host admission logic](c
 - Protocol v1 uses 24–37 byte little-endian lobby messages. The header carries magic, version, type, payload length, session, join attempt, sender sequence and room revision. Round IDs and simulation ticks belong to the later gameplay protocol.
 - Send Hello with a fresh nonzero attempt and manifest. A compatible Offer reserves one endpoint for five seconds. Accept must echo the host session, attempt and last offered revision. Only State means the guest has been admitted. Repeating Hello with the same attempt recovers a lost reply without extending the reservation.
 - Keep one Admission per host lobby. Supply a fresh session seed and monotonically advancing milliseconds. Call expire during idle polls. Call check_rules before host edits and disconnect on peer loss. A zero map fingerprint means missing. MP-04 tests supply sample manifests. Real content fingerprints and platform peer identification are still pending.
-- Send absolute Ready values. Advance sequence per sender, including retries. Both peers need to filter by endpoint, session, attempt and message order. The host does this today. Local identity checks are not internet authentication.
+- Send absolute Ready values. Advance sequence per sender, including retries. Both peers need to filter by endpoint, session, attempt and message order. Both endpoints now perform these checks. Local identity checks are not internet authentication.
 - All 33 focused host tests passed, including nine [protocol tests](crates/halo-menu/src/lobby/protocol/tests.rs). Use the four MP-03 filters below. The lobby:: filter includes all protocol tests.
 
-**Next commit — MP-05 only.** Add the guest-side state and a deterministic in-memory transport. Use two independent lobby controllers. Drop the first Offer and State, reorder Ready and Unready, change rules during admission, cancel, disconnect and rejoin. Check that both rosters and readiness converge. Keep PSP networking off.
 
 ## MP-03 · Menu and 480 × 272 lobby
 
@@ -75,7 +85,6 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-05 | Drive two lobby controllers over a local test transport. | Simulated join, rule change, cancellation, disconnect and rejoin converge under duplicate and dropped messages. |
 | MP-06 | Connect native ad hoc discovery and teardown independently of gameplay. | The diagnostic and game use distinct IDs. Validate in the emulator and on the PSP pair when available. |
 | MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |
 | MP-08 | Connect synchronized loads, 1v1, scoring and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
