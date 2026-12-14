@@ -1051,7 +1051,8 @@ impl SharedAssets {
                     }
                 }
 
-                // Scaled round blob shadow underneath vehicle (Phase 6 model rule)
+                // Scaled round blob shadow underneath vehicle (skip past 55 wu where sub-pixel!)
+                if vd2 <= 55.0 * 55.0 {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -1073,6 +1074,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_BLOB.len() / 3) as u32;
+                }
             }
         }
 
@@ -1190,7 +1192,7 @@ impl SharedAssets {
             }
             vis_bips[j] = key;
         }
-        let max_char_tris: u32 = if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
+        let max_char_tris: u32 = if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_800 } else if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {

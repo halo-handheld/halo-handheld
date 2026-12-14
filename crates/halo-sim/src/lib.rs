@@ -150,8 +150,8 @@ pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
     reload_ticks: 72,
     damage: 75.0,            // 1-shot strips full Spartan shield; headshot 3.0x = instant kill!
     range_wu: 220.0,         // Cross-canyon Blood Gulch hitscan reach
-    tag_aim_assist_rad: 0.036,
-    psp_aim_assist_rad: 0.068,
+    tag_aim_assist_rad: 0.016,
+    psp_aim_assist_rad: 0.028,
 };
 
 /// Authentic Halo CE Covenant Needler (`weapons\needler\needler`):
@@ -373,7 +373,7 @@ impl Biped {
     /// Humans & Spartans (Master Chief, Marines, Crewmen, Captain, MP Spartans) bleed red blood.
     #[inline]
     pub fn has_alien_blood(&self) -> bool {
-        matches!(self.model_id, 3 | 4 | 11 | 15)
+        !self.is_player && matches!(self.model_id, 3 | 4 | 11 | 15)
     }
 
     /// Solid horizontal collision cylinder radius (world units, matching Halo CE `bipd` tags).
@@ -772,6 +772,7 @@ impl World {
         player.active = true;
         player.sleeping = false;
         player.is_player = true;
+        player.model_id = 14; // Spartan (human red blood & Spartan armor!)
         player.team = TEAM_HUMAN;
         player.pos = spawn_pos;
         player.yaw = spawn_facing;
@@ -851,6 +852,7 @@ impl World {
         player.active = true;
         player.sleeping = false;
         player.is_player = true;
+        player.model_id = 14; // Spartan (human red blood & Spartan armor!)
         player.team = TEAM_HUMAN;
         player.pos = spawn_pos;
         player.yaw = spawn_facing;
@@ -1935,10 +1937,19 @@ impl World {
                     }
                 }
             };
-            let eff_angle = match b.zoom_level {
-                2 => max_angle * 0.42,
-                1 => max_angle * 0.72,
-                _ => max_angle,
+            let eff_angle = if wkind == WeaponKind::SniperRifle {
+                // Authentic Halo CE Sniper optical zoom: magnetism shrinks inversely with 5x/10x scope zoom!
+                match b.zoom_level {
+                    2 => max_angle * 0.14, // ~0.22 deg inside 10x inner scope circle
+                    1 => max_angle * 0.25, // ~0.40 deg inside 5x inner scope circle
+                    _ => max_angle,
+                }
+            } else {
+                match b.zoom_level {
+                    2 => max_angle * 0.35,
+                    1 => max_angle * 0.50,
+                    _ => max_angle,
+                }
             };
             let min_cos = 1.0 - 0.5 * eff_angle * eff_angle;
             let mut best_target: Option<(usize, [f32; 3], f32)> = None;
@@ -2153,7 +2164,8 @@ impl World {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
                         continue;
                     }
-                    let (z_lo, z_hi, hr, _, _, _) = tb.hit_capsule();
+                    let (z_lo, z_hi, base_hr, _, _, _) = tb.hit_capsule();
+                    let hr = if wkind == WeaponKind::SniperRifle { base_hr * 0.68 } else { base_hr };
                     let z0 = tb.pos[2] + z_lo;
                     let seg_len = (z_hi - z_lo).max(0.01);
                     let wx = eye[0] - tb.pos[0];
@@ -3542,7 +3554,7 @@ impl World {
                         } else if owner_idx != self.player_index {
                             // Weapon-authentic bot-vs-bot / AI-vs-AI damage so firefights produce brisk realistic kills!
                             match shooter_wk {
-                                4 => 45.0, // Sniper Rifle: 2-3 shot kills between bots
+                                4 => 34.0, // Sniper Rifle: balanced high-impact shots between bots
                                 1 => 15.0, // M6D Pistol
                                 2 | 3 => 11.5, // Plasma Rifle / Pistol
                                 _ => 9.5,  // Assault Rifle
@@ -3698,25 +3710,26 @@ impl World {
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
+        // Mirror-symmetric Red & Blue Blood Gulch formations + identical weapon mix [AR, Pistol, Sniper, PR, AR, Pistol, PR, AR]!
         let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([91.8, -152.0, 0.55], 2.15, 0),
-            ([84.2, -144.0, 0.48], 2.10, 1),
-            ([98.5, -147.0, 0.48], 2.25, 4),
-            ([98.49, -157.64, 1.75], 1.33, 2),
-            ([89.0, -159.0, 0.55], 2.15, 0),
-            ([82.0, -151.0, 0.48], 2.05, 1),
-            ([100.96, -146.25, 0.50], 2.44, 0),
-            ([86.5, -138.0, 1.35], 2.10, 2),
+            ([84.2, -144.0, 0.50], 2.15, 0),
+            ([78.5, -135.5, 0.61], 2.15, 1),
+            ([89.0, -150.0, 0.97], 2.15, 4),
+            ([86.5, -138.0, 1.36], 2.10, 2),
+            ([91.8, -152.0, 0.50], 2.15, 0),
+            ([82.0, -151.0, 0.50], 2.05, 1),
+            ([98.5, -147.0, 0.50], 2.25, 2),
+            ([98.49, -157.64, 1.78], 2.15, 0),
         ];
         let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([76.5, -132.0, 0.55], -0.95, 0),
-            ([69.0, -121.0, 0.55], -0.95, 1),
-            ([60.5, -112.0, 1.98], -0.90, 0),
-            ([50.0, -96.5, 0.52], -1.00, 0),
-            ([43.91, -80.68, 1.75], -1.05, 4),
-            ([46.5, -88.0, 0.50], -0.95, 2),
-            ([54.0, -92.0, 0.50], -0.90, 1),
-            ([39.59, -89.48, 0.50], -0.87, 0),
+            ([54.0, -96.0, 0.50], -0.95, 0),
+            ([60.5, -108.0, 2.26], -0.95, 1),
+            ([49.5, -90.0, 0.50], -1.00, 4),
+            ([56.0, -102.0, 0.50], -0.95, 2),
+            ([46.5, -88.0, 0.50], -0.95, 0),
+            ([50.0, -96.5, 0.50], -1.00, 1),
+            ([39.59, -89.48, 0.50], -0.87, 2),
+            ([43.91, -80.68, 1.78], -1.05, 0),
         ];
 
         let (p_pos, p_yaw) = if p_team == 0 {
@@ -3864,12 +3877,12 @@ impl World {
         let t2_spawns: [([f32; 3], f32, u8); 8] = [
             ([6.70, 15.43, -0.17], 0.00, 0),
             ([3.03, 10.55, -0.10], 1.63, 1),
-            ([3.04, 17.07, -0.10], -1.52, 0),
-            ([5.76, 17.05, -0.10], -1.58, 2),
-            ([5.74, 10.53, -0.10], 1.59, 0),
-            ([-2.09, 16.87, -0.10], 0.00, 1),
-            ([2.35, 19.38, -0.17], 1.57, 0),
-            ([1.97, 9.50, -0.17], -1.52, 2),
+            ([3.04, 17.07, -0.10], -1.52, 2),
+            ([5.76, 17.05, -0.10], -1.58, 0),
+            ([5.74, 10.53, -0.10], 1.59, 1),
+            ([-2.09, 16.87, -0.10], 0.00, 0),
+            ([2.35, 19.38, -0.17], 1.57, 2),
+            ([1.97, 9.50, -0.17], -1.52, 0),
         ];
         let mut count = 0usize;
         let mut next_name: u8 = 1;
@@ -8662,5 +8675,89 @@ mod tier2_opence_parity_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn player_emits_red_human_blood_and_zoomed_sniper_hitbox_is_tight() {
+        let floor = [
+            make_collision_tri([-100.0, -100.0, 0.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0]),
+            make_collision_tri([-100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        // 1. Player is a human Spartan (model_id == 14) and MUST emit RED blood on death, never alien purple!
+        assert_eq!(w.player().model_id, 14);
+        assert!(!w.player().has_alien_blood(), "Player must NEVER bleed alien purple blood!");
+        w.bipeds[0].health = 0.0;
+        w.record_kill_and_blood(1, 0, col);
+        assert!(
+            w.blood_decals.iter().any(|d| d.active && d.kind == DECAL_BLOOD_RED),
+            "Player death must leave RED human blood stain"
+        );
+        assert!(
+            w.blood_decals.iter().all(|d| !d.active || d.kind != DECAL_BLOOD_ALIEN),
+            "Player death must NEVER leave alien purple blood stain!"
+        );
+
+        // 2. Sniper Rifle zoomed 10x must MISS when aimed 1.1 deg (0.019 rad) off-target at 35 wu,
+        //    and HIT cleanly when aimed dead-on inside the tight scope reticle!
+        let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
+        ws.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 16 };
+        ws.bipeds[0].active_weapon = 0;
+        ws.bipeds[0].zoom_level = 2; // 10x zoom!
+        ws.bipeds[0].scoped = true;
+        let ti = ws.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [35.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        let start_sh = ws.bipeds[ti].shield;
+        let start_hp = ws.bipeds[ti].health;
+        // Aim 0.019 rad (~1.1 deg = ~0.66 wu off-center at 35 wu) to the left -> MUST MISS!
+        ws.bipeds[0].yaw = 0.019;
+        ws.bipeds[0].pitch = -0.002;
+        ws.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert!(
+            !ws.last_shot_hit && (ws.bipeds[ti].shield - start_sh).abs() < 0.01 && (ws.bipeds[ti].health - start_hp).abs() < 0.01,
+            "10x zoomed Sniper shot 1.1 deg wide must MISS! hit={} sh={} hp={}",
+            ws.last_shot_hit, ws.bipeds[ti].shield, ws.bipeds[ti].health
+        );
+        // Aim dead-on (yaw = 0.0) after cooldown -> MUST HIT cleanly!
+        for _ in 0..20 {
+            ws.tick_controls_world(ControlValues::default(), col);
+        }
+        ws.bipeds[0].yaw = 0.0;
+        ws.bipeds[0].pitch = -0.002;
+        ws.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert!(ws.last_shot_hit, "Dead-on 10x Sniper shot must register cleanly!");
+    }
+
+    #[test]
+    fn mp_bloodgulch_red_and_blue_bot_teams_are_symmetric_and_balanced() {
+        let floor = [
+            make_collision_tri([20.0, -180.0, 0.45], [120.0, -180.0, 0.45], [120.0, -60.0, 0.45]),
+            make_collision_tri([20.0, -180.0, 0.45], [120.0, -60.0, 0.45], [20.0, -60.0, 0.45]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([95.0, -157.5, 1.75], 2.15);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.mp_config.team1_bots = 4;
+        w.mp_config.team2_bots = 4;
+        w.mp_config.score_limit = 50;
+        let spawned = w.spawn_bloodgulch_bots();
+        assert_eq!(spawned, 8);
+        // Move inactive player out of sight so we test pure 4v4 Red vs Blue bot symmetry
+        w.bipeds[0].pos = [115.0, -175.0, 0.45];
+        w.bipeds[0].active = false;
+        let view = ai::AiViewParams::from_player(&w);
+        for _ in 0..2700 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, &[], &[], view, true);
+            w.step_multiplayer_slayer_with_col(Some(col));
+        }
+        let r = w.mp_scores[0];
+        let b = w.mp_scores[1];
+        assert!(r >= 4 && b >= 4, "Both teams must actively score kills! got Red={r} Blue={b}");
+        let hi = r.max(b) as f32;
+        let lo = r.min(b).max(1) as f32;
+        assert!(hi / lo <= 2.2, "Red vs Blue AI must be reasonably balanced, not a blowout! got Red={r} Blue={b}");
     }
 }

@@ -2064,14 +2064,18 @@ unsafe fn psp_main_inner() {
                 // smoothly dissolving distant mountain-rise pine trees & ridges while halving far prop/BSP GE load!
                 (0.48f32, 28.0f32 * zoom_mul, 94.0f32 * zoom_mul, 102.0f32 * zoom_mul)
             } else {
-                let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
-                    72.0f32
-                } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                    142.0f32
+                if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                    // Blood Gulch PSP optimization: desert canyon haze dissolves distant back-base clutter past 104 wu
+                    // while keeping both bases & mid-canyon crisp (and Sniper 5x/10x zooms cleanly through via zoom_mul!).
+                    (0.48f32, 46.0f32 * zoom_mul, 104.0f32 * zoom_mul, 112.0f32 * zoom_mul)
                 } else {
-                    165.0f32
-                };
-                (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+                    let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                        72.0f32
+                    } else {
+                        165.0f32
+                    };
+                    (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+                }
             }
         } else {
             (0.32f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
@@ -2516,7 +2520,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2561,7 +2565,8 @@ unsafe fn psp_main_inner() {
                             }
                         } else if let Some(verts) = cluster_vertices(bytes, cl) {
                             sys::sceGuDisable(GuState::Texture2D);
-                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
+                            let clip_pad = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 0.65 } else { 1.2 };
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + clip_pad) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
                                     verts, cl.center, cl.scale, &frustum.planes,
                                 );
@@ -2671,7 +2676,9 @@ let tx = &textures[b.texture_index as usize];
                     sys::sceGuTexOffset(0.0, 0.0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let (sw_out, sw_in) = if active_mission_id == 3 {
+                        let (sw_out, sw_in) = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                            (72.0f32, 60.0f32)
+                        } else if active_mission_id == 3 {
                             (70.0f32, 58.0f32)
                         } else {
                             (95.0f32, 82.0f32)
@@ -2715,7 +2722,7 @@ let tx = &textures[b.texture_index as usize];
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if hs_cam_active { 92.0 } else { 58.0 };
+                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 54.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
                                 && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_000 }
                                     || over_map_cap);
@@ -3093,6 +3100,8 @@ let tx = &textures[b.texture_index as usize];
                 // Fixed world-object triangle cap (independent of map chunk count -> zero map-driven popping!).
                 let prop_budget: u32 = if !is_outdoor {
                     24_000u32
+                } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                    6_200u32
                 } else if active_mission_id == 3 && in_cin {
                     10_000u32
                 } else if in_cin {

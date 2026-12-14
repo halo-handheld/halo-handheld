@@ -2483,7 +2483,8 @@ pub unsafe fn draw_held_weapons(
 
     let mut bound_tex = u16::MAX;
     let mut tris = 0u32;
-    let fog_sq = fog_end * fog_end;
+    let hw_lim = fog_end.min(38.0);
+    let fog_sq = hw_lim * hw_lim;
 
     for hw in held {
         let dx = hw.pos[0] - cam_pos[0];
