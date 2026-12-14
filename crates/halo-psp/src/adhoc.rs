@@ -5,6 +5,8 @@ use psp::sys::{self, NetModule, SceNetAdhocctlScanInfo as Scan};
 
 #[path = "adhoc/link.rs"]
 pub mod link;
+#[path = "adhoc/peers.rs"]
+pub mod peers;
 
 pub const PORT: u16 = 27313;
 const PRODUCT: [u8; 9] = *b"HBMP00001";
@@ -22,6 +24,7 @@ pub enum Error {
     LinkLost,
     Timeout,
     BadScan,
+    BadPeers,
     InvalidSelection,
     InvalidPeer,
     Protocol(halo_menu::lobby::protocol::Error),

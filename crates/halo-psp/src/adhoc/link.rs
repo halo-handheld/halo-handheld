@@ -28,7 +28,11 @@ impl Link {
         let stack = radio.stack.as_ref().ok_or(Error::Closed)?;
         if stack.socket.is_none() { return Err(Error::Closed); }
         if let Peer::Guest(guest) = &peer {
-            if !stack.remote(guest.host()) { return Err(Error::InvalidPeer); }
+            if !stack.remote(guest.host())
+                || !radio.peers()?.entries().iter().any(|p| p.endpoint == guest.host())
+            {
+                return Err(Error::InvalidPeer);
+            }
         }
         Ok(Self { radio, peer })
     }
@@ -118,7 +122,7 @@ impl Link {
 }
 
 impl Stack {
-    fn remote(&self, endpoint: Endpoint) -> bool {
+    pub(super) fn remote(&self, endpoint: Endpoint) -> bool {
         endpoint.port == PORT && endpoint.mac != self.local_mac
             && endpoint.mac != [0; 6] && endpoint.mac[0] & 1 == 0
     }

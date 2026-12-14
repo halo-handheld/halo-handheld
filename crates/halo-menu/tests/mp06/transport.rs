@@ -33,7 +33,9 @@ fn connected(host: bool) -> Radio {
 
 fn guest() -> Link {
     let client = Guest::new(REMOTE, CONTENT, 70, 0).unwrap();
-    Link::new(connected(false), Peer::Guest(client)).unwrap()
+    let link = Link::new(connected(false), Peer::Guest(client)).unwrap();
+    assert_eq!(calls(), ["peers"]);
+    link
 }
 
 fn host() -> Link {
@@ -264,4 +266,70 @@ fn mp06b_wlan_loss_clears_both_ready_flags_and_prevents_launch() {
     assert!(!room.has_guest() && !room.is_ready(Seat::Host) && !room.is_ready(Seat::Guest));
     assert!(room.can_start(Seat::Host).is_err());
     assert_eq!(calls(), CLEAN);
+}
+
+#[test]
+fn mp06c_peer_list_uses_wide_time_and_excludes_stale_self_and_duplicate_addresses() {
+    use super::NOW_US;
+    let _guard = setup();
+    let radio = connected(false);
+    device(|d| d.peers = vec![
+        ([4; 6], b"SELF", NOW_US), ([6; 6], b"DUP1", NOW_US), ([6; 6], b"DUP2", NOW_US),
+        ([8; 6], b"  NAME\x01\0after", NOW_US - 2000), ([10; 6], b"OLD", NOW_US - 5_000_000),
+        ([12; 6], b"GONE", 0), ([14; 6], b"FUTURE", NOW_US + 1),
+        ([16; 6], b"OVERLY LONG NICKNAME", NOW_US - 4_999_999),
+    ]);
+    let peers = radio.peers().unwrap();
+    let found = peers.entries();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].endpoint, REMOTE);
+    assert_eq!(found[0].nickname(), "NAME?");
+    assert_eq!(found[1].nickname(), "OVERLY LONG NICK");
+    device(|d| d.peers.clear());
+    assert!(radio.peers().unwrap().entries().is_empty());
+}
+
+#[test]
+fn mp06c_recheck_selected_peer_after_reorder_and_disappearance() {
+    use super::NOW_US;
+    let _guard = setup();
+    for gone in [false, true] {
+        let radio = connected(false);
+        device(|d| d.peers = vec![(OTHER.mac, b"SAME", NOW_US), (REMOTE.mac, b"SAME", NOW_US)]);
+        let selected = radio.peers().unwrap().entries()[1];
+        device(|d| {
+            if gone { d.peers.pop(); } else { d.peers.reverse(); }
+        });
+        let client = Guest::new(selected.endpoint, CONTENT, 70, 0).unwrap();
+        let result = Link::new(radio, Peer::Guest(client));
+        if gone {
+            assert_eq!(result.err(), Some(Error::InvalidPeer));
+            quiet();
+            assert!(calls().ends_with(&CLEAN));
+        } else {
+            let mut link = result.unwrap();
+            link.tick(&mut Lobby::new(), 0, false).unwrap();
+            assert_eq!(outgoing(), hello());
+        }
+    }
+}
+
+#[test]
+fn mp06c_malformed_or_truncated_peer_lists_never_choose_a_host() {
+    use super::NOW_US;
+    let _guard = setup();
+    let radio = connected(false);
+    device(|d| d.peers.push((OTHER.mac, b"SECOND", NOW_US)));
+    for fault in 1..=4 {
+        device(|d| d.peer_fault = fault);
+        assert_eq!(radio.peers().err(), Some(Error::BadPeers));
+    }
+    device(|d| {
+        d.peer_fault = 0;
+        d.peers = vec![([8; 6], b"EXCESS", NOW_US); 12];
+    });
+    assert_eq!(radio.peers().err(), Some(Error::BadPeers));
+    device(|d| d.fail = Some("peers"));
+    assert_eq!(radio.peers().err(), Some(Error::Sdk("peers", -91)));
+    quiet();
 }

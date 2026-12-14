@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-06b complete
+# Multiplayer handoff · MP-06c complete
 
-**Resume at MP-06c.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-06d.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,18 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-06c · Peer selection and installed map compatibility
+
+The [peer list](crates/halo-psp/src/adhoc/peers.rs) and [pack preflight](crates/halo-psp/src/mp_content.rs) are available to the menu adapter. The live menu is still setup-only. No PSP build, emulator session or hardware changes were made.
+
+- Prepare `mp_content::Catalog` once on explicit network entry before starting WLAN. Borrow aligned, unused staging memory (16 KiB in tests). Keep the catalog until the user exits or explicitly retries. One file is open at a time. Show the file and reason from a failed map. Do not overwrite a resident map, read packs per frame or repeat the scan during a handshake.
+- Pass `catalog.manifest()` to both roles. Each map digest covers the ID, filenames, lengths and complete bytes of BSP, shared and prop packs. This conservative check rejects visual changes inside those files too. Audio is excluded. Missing or invalid packs disable only that map. Preserve full loader validation. Network capability starts with human-only FFA. Bump the independent simulation revision for incompatible changes.
+- Once connected, refresh `radio.peers()` periodically. Show a nickname with an address suffix and retain the selected endpoint across refreshes. A missing, stale or duplicate MAC cannot be selected. `Link::new` checks again before the first greeting. The selected station still has to complete admission.
+- The pinned binding has a 32-bit timestamp. The [PPSSPP peer layout](https://www.ppsspp.org/docs/development/adhoc/adhocctl/) specifies 152 bytes with a 64-bit timestamp at offset 144. We parse that layout directly and reject unexpected lengths. Verify it on the PSP pair, including peer loss, and time the preflight on a Memory Stick.
+- All 65 focused host tests passed. Use the MP-03 filters plus `mp05_`, `mp06_`, `mp06b_` and `mp06c_`. Set `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` to exercise both installed maps. The eight new cases span [peer selection](crates/halo-menu/tests/mp06/transport.rs) and [content checks](crates/halo-menu/tests/mp06c_content.rs).
+
+**Next checkpoint — MP-06d.** Connect Host, Join and Cancel to the lobby flow. Keep launch blocked and offline settings isolated. Use the cached manifest for map availability and supported options.
+
 ## MP-06b · Nonblocking lobby transport
 
 The [PDP adapter](crates/halo-psp/src/adhoc/link.rs) carries MP-05 messages for both roles. Live menu wiring, PSP compilation, emulator testing and radio validation remain pending. The multiplayer launch guard is unchanged.
@@ -29,8 +41,6 @@ The [PDP adapter](crates/halo-psp/src/adhoc/link.rs) carries MP-05 messages for 
 - Call `link.tick(&mut room, now_ms, confirm)` once per menu frame after input. Only set confirm on a button edge for an offer already shown. Inspect `link.peer()` for offers, admission, refusal, timeout or host rule compatibility. Stop ticking on refusal, timeout or error. Use `link.cancel(&mut room, now_ms)` to leave immediately.
 - A frame attempts up to four nonblocking receives. Lobby messages are at most 37 bytes. A full send queue relies on the normal protocol retries. [PPSSPP's PDP notes](https://www.ppsspp.org/docs/development/adhoc/pdp-ptp/) document that a datagram larger than the receive buffer stays queued. Above 1,200 bytes we reopen the PDP socket once and stop reading for that frame. This discards queued traffic. Verify port reuse and recovery on hardware.
 - All 57 focused host tests passed. Use the MP-03 filters plus `mp05_`, `mp06_` and `mp06b_`. The eight [transport tests](crates/halo-menu/tests/mp06/transport.rs) run the adapter against simulated PSP calls with a separate protocol peer. They cover both roles, malformed traffic, retries, cancellation, and WLAN loss after both players are ready.
-
-**Next checkpoint — MP-06c.** Resolve the host endpoint from actual group peers and obtain compatible map fingerprints from installed packs. Keep peer selection explicit and cache fingerprints outside the frame loop. The following checkpoint connects this information to the menu.
 
 ## MP-06a · Native radio lifecycle
 
@@ -103,7 +113,6 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-06c | Identify selectable peers and fingerprint installed multiplayer packs. | Ignore stale and ambiguous peers. Reject missing or mismatched content before admission. |
 | MP-06d | Connect Host, Join and Cancel to discovery and admission. | Keep launch blocked. Validate discovery, handshake and repeated cleanup on the emulator and PSP pair when authorized and available. |
 | MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |
 | MP-08 | Connect synchronized loads, 1v1, scoring and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |

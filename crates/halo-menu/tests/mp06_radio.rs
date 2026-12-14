@@ -33,8 +33,11 @@ struct Device {
     tx: Vec<(Endpoint, Vec<u8>)>,
     blocked: bool,
     reported_len: Option<i32>,
+    peers: Vec<([u8; 6], &'static [u8], u64)>,
+    peer_fault: u8,
 }
 
+const NOW_US: u64 = (1 << 33) + 1234;
 thread_local! { static DEVICE: RefCell<Device> = RefCell::default(); }
 fn device<T>(f: impl FnOnce(&mut Device) -> T) -> T {
     DEVICE.with(|d| f(&mut d.borrow_mut()))
@@ -44,7 +47,7 @@ fn device<T>(f: impl FnOnce(&mut Device) -> T) -> T {
 fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    device(|d| *d = Device::default());
+    device(|d| *d = Device { peers: vec![([8; 6], b"REMOTE", NOW_US)], ..Device::default() });
     guard
 }
 
@@ -54,6 +57,32 @@ fn calls() -> Vec<&'static str> { device(|d| std::mem::take(&mut d.calls)) }
 #[allow(non_snake_case)]
 mod sys {
     use super::*;
+    pub unsafe fn sceKernelGetSystemTimeWide() -> i64 { NOW_US as i64 }
+    pub unsafe fn sceNetAdhocctlGetPeerList(len: *mut i32, buf: *mut c_void) -> i32 {
+        device(|d| {
+            let n = d.peers.len().min(*len as usize / 152);
+            let records = std::slice::from_raw_parts_mut(buf.cast::<u8>(), n * 152);
+            for (i, (mac, name, last)) in d.peers.iter().take(n).enumerate() {
+                let row = &mut records[i * 152..][..152];
+                if i + 1 < n {
+                    let next = (buf as u32).wrapping_add(((i + 1) * 152) as u32);
+                    row[..4].copy_from_slice(&next.to_le_bytes());
+                }
+                row[4..4 + name.len()].copy_from_slice(name);
+                row[132..138].copy_from_slice(mac);
+                row[144..].copy_from_slice(&last.to_le_bytes());
+            }
+            *len = (n * 152) as i32;
+            match d.peer_fault {
+                1 => *len = 148,
+                2 => records[..4].copy_from_slice(&(buf as u32).to_le_bytes()),
+                3 => records[..4].copy_from_slice(&(buf as u32).wrapping_add(1).to_le_bytes()),
+                4 => records[..4].fill(0),
+                _ => {}
+            }
+        });
+        record("peers")
+    }
 
     pub enum NetModule { NetCommon, NetAdhoc }
     pub struct SceNetAdhocctlAdhocId {
