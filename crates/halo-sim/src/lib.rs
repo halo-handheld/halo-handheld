@@ -360,6 +360,34 @@ impl Biped {
         matches!(self.model_id, 3 | 4 | 11 | 15)
     }
 
+    /// Solid horizontal collision cylinder radius (world units, matching Halo CE `bipd` tags).
+    #[inline]
+    pub fn collision_radius(&self) -> f32 {
+        match self.model_id {
+            4 => 0.21,  // Grunt
+            15 => 0.36, // Hunter
+            _ => PLAYER_RADIUS, // 0.24 wu: Spartan, Elite, Marine, Jackal, Crewman, Captain, Johnson
+        }
+    }
+
+    /// Solid vertical collision cylinder height (world units).
+    #[inline]
+    pub fn collision_height(&self) -> f32 {
+        if self.crouching {
+            match self.model_id {
+                4 => 0.38,
+                15 => 0.80,
+                _ => PLAYER_HEIGHT_CROUCH,
+            }
+        } else {
+            match self.model_id {
+                4 => 0.48,  // Grunt
+                15 => 0.96, // Hunter
+                _ => PLAYER_HEIGHT_STAND,
+            }
+        }
+    }
+
     #[inline]
     pub fn is_shield_recharging(&self) -> bool {
         self.active
@@ -3125,6 +3153,7 @@ impl World {
         self.step_machines();
         self.resolve_door_collisions(col);
         self.resolve_vehicle_collisions();
+        self.resolve_biped_collisions(col);
         self.step_pickups(cv.use_action);
         // Tier 2 (OpenCE C1-C5): 10-tick safe-checkpoint evaluator + periodic corpse GC
         let safe_now = self.is_safe_to_save();
@@ -5085,6 +5114,272 @@ impl World {
                     ammo_reserve: 1,
                     is_dynamic_drop: true,
                 };
+            }
+        }
+    }
+
+    /// Solid character-vs-character cylinder collision (Halo CE biped pill separation + head-standing)
+    /// across both dynamic `self.bipeds[]` (Spartans, Marines, Elites, Grunts, Jackals, Hunters)
+    /// and active scripted `PROP_MODEL_BIPED` NPCs (Captain Keyes, Tech Officer, Crewmen, Johnson).
+    /// Enforces a strict wall-segment guard so characters can NEVER be pushed through BSP walls!
+    pub fn resolve_biped_collisions(&mut self, col: CollisionWorld<'_>) {
+        let in_cinematic = self.hs_vm.cinematic_active
+            || self.hs_vm.camera_control
+            || self.hs_vm.player_in_cryotube;
+        let has_bsp = !col.tris.is_empty();
+        let bsp_only = col.without_props();
+
+        let mut solid = [false; MAX_BIPEDS];
+        for i in 0..MAX_BIPEDS {
+            let b = &self.bipeds[i];
+            if !b.active || b.health <= 0.0 || b.riding_obj_name_idx >= 0 {
+                continue;
+            }
+            if b.is_player && in_cinematic {
+                continue;
+            }
+            if self.biped_vehicle(i).is_some() {
+                continue;
+            }
+            solid[i] = true;
+        }
+
+        // 1. Dynamic Biped vs Biped (2 passes resolves multi-character crowds cleanly in hallways)
+        for _pass in 0..2 {
+            for i in 0..MAX_BIPEDS {
+                if !solid[i] {
+                    continue;
+                }
+                for j in (i + 1)..MAX_BIPEDS {
+                    if !solid[j] {
+                        continue;
+                    }
+                    let pi = self.bipeds[i].pos;
+                    let pj = self.bipeds[j].pos;
+                    let ri = self.bipeds[i].collision_radius();
+                    let rj = self.bipeds[j].collision_radius();
+                    let min_d = ri + rj;
+                    let dx = pi[0] - pj[0];
+                    if dx.abs() >= min_d {
+                        continue;
+                    }
+                    let dy = pi[1] - pj[1];
+                    if dy.abs() >= min_d {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= min_d * min_d {
+                        continue;
+                    }
+                    let hi = self.bipeds[i].collision_height();
+                    let hj = self.bipeds[j].collision_height();
+
+                    // Classic Halo CE head-standing: landing/standing cleanly on top of another character's head
+                    let head_r = min_d * 0.92;
+                    if d2 < head_r * head_r {
+                        if pi[2] >= pj[2] + hj - 0.14
+                            && pi[2] <= pj[2] + hj + 0.08
+                            && self.bipeds[i].vel[2] <= 0.0
+                        {
+                            self.bipeds[i].pos[2] = pj[2] + hj;
+                            self.bipeds[i].vel[2] = 0.0;
+                            self.bipeds[i].on_ground = true;
+                            continue;
+                        }
+                        if pj[2] >= pi[2] + hi - 0.14
+                            && pj[2] <= pi[2] + hi + 0.08
+                            && self.bipeds[j].vel[2] <= 0.0
+                        {
+                            self.bipeds[j].pos[2] = pi[2] + hi;
+                            self.bipeds[j].vel[2] = 0.0;
+                            self.bipeds[j].on_ground = true;
+                            continue;
+                        }
+                    }
+
+                    // Require vertical overlap
+                    if pi[2] + hi <= pj[2] + 0.02 || pj[2] + hj <= pi[2] + 0.02 {
+                        continue;
+                    }
+
+                    let d = sqrtf_approx(d2);
+                    let (nx, ny) = if d > 1e-4 {
+                        (dx / d, dy / d)
+                    } else {
+                        let (sa, ca) = sim_sin_cos((i as f32) * 1.7 + (j as f32) * 0.9);
+                        (ca, sa)
+                    };
+                    let pen = min_d - d;
+
+                    // Authentic Halo CE mass split:
+                    // - Player vs Enemy: solid combat body-block (player takes 78% pushback, enemy 22%)
+                    // - Player vs Friendly: solid feel (60/40) while letting player nudge a Marine out of tight doors
+                    // - AI vs AI: symmetric 50/50
+                    let pi_pl = self.bipeds[i].is_player;
+                    let pj_pl = self.bipeds[j].is_player;
+                    let same_team = self.bipeds[i].team == self.bipeds[j].team;
+                    let (mut wi, mut wj) = if pi_pl && !pj_pl {
+                        if same_team { (0.70f32, 0.30f32) } else { (0.95f32, 0.05f32) }
+                    } else if pj_pl && !pi_pl {
+                        if same_team { (0.30f32, 0.70f32) } else { (0.05f32, 0.95f32) }
+                    } else {
+                        (0.50f32, 0.50f32)
+                    };
+
+                    // Zero-wall-clipping guard: never shove a character across a BSP wall!
+                    let cand_i = [pi[0] + nx * pen * wi, pi[1] + ny * pen * wi, pi[2]];
+                    let cand_j = [pj[0] - nx * pen * wj, pj[1] - ny * pen * wj, pj[2]];
+                    let wall_i = has_bsp && check_wall_segment(pi, cand_i, bsp_only).is_some();
+                    let wall_j = has_bsp && check_wall_segment(pj, cand_j, bsp_only).is_some();
+                    if wall_i && !wall_j {
+                        wi = 0.0;
+                        let full_j = [pj[0] - nx * pen, pj[1] - ny * pen, pj[2]];
+                        wj = if check_wall_segment(pj, full_j, bsp_only).is_some() { wj } else { 1.0 };
+                    } else if wall_j && !wall_i {
+                        wj = 0.0;
+                        let full_i = [pi[0] + nx * pen, pi[1] + ny * pen, pi[2]];
+                        wi = if check_wall_segment(pi, full_i, bsp_only).is_some() { wi } else { 1.0 };
+                    } else if wall_i && wall_j {
+                        wi = 0.0;
+                        wj = 0.0;
+                    }
+
+                    let push_i = pen * wi;
+                    let push_j = pen * wj;
+                    if push_i > 0.0 {
+                        self.bipeds[i].pos[0] += nx * push_i;
+                        self.bipeds[i].pos[1] += ny * push_i;
+                        if !pi_pl && push_i > 0.012 {
+                            self.bipeds[i].sleeping = false;
+                        }
+                    }
+                    if push_j > 0.0 {
+                        self.bipeds[j].pos[0] -= nx * push_j;
+                        self.bipeds[j].pos[1] -= ny * push_j;
+                        if !pj_pl && push_j > 0.012 {
+                            self.bipeds[j].sleeping = false;
+                        }
+                    }
+
+                    // Cancel inward relative velocity along collision normal so movement slides smoothly around characters
+                    let vi = self.bipeds[i].vel;
+                    let vj = self.bipeds[j].vel;
+                    let rel_vn = (vi[0] - vj[0]) * nx + (vi[1] - vj[1]) * ny;
+                    if rel_vn < 0.0 {
+                        let vi_s = if wi > 0.0 { wi } else { 1.0 };
+                        let vj_s = if wj > 0.0 { wj } else { 1.0 };
+                        if wi > 0.0 || wall_i {
+                            self.bipeds[i].vel[0] -= nx * rel_vn * vi_s;
+                            self.bipeds[i].vel[1] -= ny * rel_vn * vi_s;
+                        }
+                        if wj > 0.0 || wall_j {
+                            self.bipeds[j].vel[0] += nx * rel_vn * vj_s;
+                            self.bipeds[j].vel[1] += ny * rel_vn * vj_s;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic Bipeds vs active scripted `PROP_MODEL_BIPED` characters (Keyes, Tech Officer, Bridge Crewmen)
+        if !col.prop_bytes.is_empty() && !in_cinematic {
+            use pack_format::prop_pack::{
+                parse_prop_header, prop_models, prop_placements, PROP_FLAG_NOT_PLACED_AUTO,
+                PROP_KIND_SCENERY, PROP_MODEL_BIPED,
+            };
+            if let Some(hdr) = parse_prop_header(col.prop_bytes) {
+                let models = prop_models(col.prop_bytes, hdr);
+                let placements = prop_placements(col.prop_bytes, hdr);
+                let npc_r = PLAYER_RADIUS;
+                let npc_h = PLAYER_HEIGHT_STAND;
+                for pl in placements {
+                    if pl.kind != PROP_KIND_SCENERY || pl.model_index == u16::MAX {
+                        continue;
+                    }
+                    let Some(m) = models.get(pl.model_index as usize) else { continue };
+                    if (m.flags & PROP_MODEL_BIPED) == 0 {
+                        continue;
+                    }
+                    let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
+                    if not_auto {
+                        if pl.name_index < 0 || !self.hs_vm.is_object_created(pl.name_index as u16) {
+                            continue;
+                        }
+                    } else if pl.name_index >= 0 && self.hs_vm.is_object_destroyed(pl.name_index as u16) {
+                        continue;
+                    }
+                    let ov = if pl.name_index >= 0 {
+                        self.hs_vm.get_obj_override(pl.name_index as u16)
+                    } else {
+                        None
+                    };
+                    if let Some(o) = ov {
+                        if o.attached_to != u16::MAX || o.seated {
+                            continue;
+                        }
+                    }
+                    let has_tp = ov.map_or(false, |o| o.has_pos);
+                    if !has_tp && (pl.bsp_mask & col.bsp_mask) == 0 {
+                        continue;
+                    }
+                    let cpos = if let Some(o) = ov {
+                        if o.has_pos {
+                            o.pos
+                        } else {
+                            [pl.pos[0] + o.rec_delta[0], pl.pos[1] + o.rec_delta[1], pl.pos[2] + o.rec_delta[2]]
+                        }
+                    } else {
+                        pl.pos
+                    };
+                    for bi in 0..MAX_BIPEDS {
+                        if !solid[bi] {
+                            continue;
+                        }
+                        let bp = self.bipeds[bi].pos;
+                        let br = self.bipeds[bi].collision_radius();
+                        let bh = self.bipeds[bi].collision_height();
+                        let min_d = br + npc_r;
+                        let dx = bp[0] - cpos[0];
+                        if dx.abs() >= min_d {
+                            continue;
+                        }
+                        let dy = bp[1] - cpos[1];
+                        if dy.abs() >= min_d {
+                            continue;
+                        }
+                        let d2 = dx * dx + dy * dy;
+                        if d2 >= min_d * min_d {
+                            continue;
+                        }
+                        let head_r = min_d * 0.92;
+                        if d2 < head_r * head_r
+                            && bp[2] >= cpos[2] + npc_h - 0.14
+                            && bp[2] <= cpos[2] + npc_h + 0.08
+                            && self.bipeds[bi].vel[2] <= 0.0
+                        {
+                            self.bipeds[bi].pos[2] = cpos[2] + npc_h;
+                            self.bipeds[bi].vel[2] = 0.0;
+                            self.bipeds[bi].on_ground = true;
+                            continue;
+                        }
+                        if bp[2] + bh <= cpos[2] + 0.02 || cpos[2] + npc_h <= bp[2] + 0.02 {
+                            continue;
+                        }
+                        let d = sqrtf_approx(d2);
+                        let (nx, ny) = if d > 1e-4 { (dx / d, dy / d) } else { (1.0, 0.0) };
+                        let pen = min_d - d;
+                        let cand = [bp[0] + nx * pen, bp[1] + ny * pen, bp[2]];
+                        if !has_bsp || check_wall_segment(bp, cand, bsp_only).is_none() {
+                            self.bipeds[bi].pos[0] = cand[0];
+                            self.bipeds[bi].pos[1] = cand[1];
+                        }
+                        let vn = self.bipeds[bi].vel[0] * nx + self.bipeds[bi].vel[1] * ny;
+                        if vn < 0.0 {
+                            self.bipeds[bi].vel[0] -= nx * vn;
+                            self.bipeds[bi].vel[1] -= ny * vn;
+                        }
+                    }
+                }
             }
         }
     }
@@ -7098,5 +7393,99 @@ mod tier2_opence_parity_tests {
         assert!(saw_a30_01_start, "levels\\a30\\music\\a30_01 should start on LZ wake");
         assert!(saw_a30_01_alt, "a30_01 alternate should trigger on dropship drop");
         assert!(saw_a30_01_hash_stop, "sound_looping_stop must emit exact hash 0xc14fa645 for a30_01");
+    }
+
+    #[test]
+    fn character_collision_blocks_walkthrough_supports_headstand_and_preserves_walls() {
+        use pack_format::prop_pack::*;
+        extern crate std;
+        let floor = [
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+            // Solid wall at x = -1.0
+            make_collision_tri([-1.0, -10.0, 0.0], [-1.0, 10.0, 0.0], [-1.0, 10.0, 4.0]),
+            make_collision_tri([-1.0, -10.0, 0.0], [-1.0, 10.0, 4.0], [-1.0, -10.0, 4.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Player walking straight into an enemy Elite is solidly blocked (never passes through!)
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let ei = w.spawn_enemy(3, [1.2, 0.0, 0.0], core::f32::consts::PI, None).unwrap();
+        let mut fwd = ControlValues::default();
+        fwd.move_forward = 1.0;
+        for _ in 0..45 {
+            w.tick_controls_world(fwd, col);
+        }
+        let px = w.player().pos[0];
+        let ex = w.bipeds[ei].pos[0];
+        assert!(ex - px >= 0.44, "Player must NOT walk through enemy! px={px:.3} ex={ex:.3}");
+
+        // 2. Dead bodies are walkthrough (once killed, player walks right past)
+        w.bipeds[ei].health = 0.0;
+        w.bipeds[ei].on_ground = true;
+        for _ in 0..30 {
+            w.tick_controls_world(fwd, col);
+        }
+        assert!(w.player().pos[0] > ex + 0.5, "Player should walk over dead corpses cleanly");
+
+        // 3. Head-standing: dropping onto another living character's head supports the player
+        let mut w2 = World::new([2.0, 0.0, 0.72], 0.0);
+        let _mi = w2.spawn_ai_actor(5, 0, 0, [2.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w2.bipeds[0].vel[2] = -0.5;
+        w2.bipeds[0].on_ground = false;
+        w2.resolve_biped_collisions(col);
+        assert!(w2.player().on_ground, "Landing on top of a character's head should ground the player");
+        assert!((w2.player().pos[2] - PLAYER_HEIGHT_STAND).abs() < 0.02, "Head-stand Z should equal standing height");
+
+        // 4. Zero-wall-clipping guard: enemy squeezing player against wall at x = -1.0 NEVER pushes player past x = -1.0
+        let mut w3 = World::new([-0.74, 0.0, 0.0], 0.0);
+        let ej = w3.spawn_enemy(3, [-0.55, 0.0, 0.0], core::f32::consts::PI, None).unwrap();
+        w3.resolve_biped_collisions(col);
+        assert!(w3.player().pos[0] > -0.99, "Character collision must NEVER push player through a BSP wall! x={}", w3.player().pos[0]);
+        assert!(w3.bipeds[ej].pos[0] - w3.player().pos[0] >= 0.44, "Enemy should yield away from wall instead! dx={}", w3.bipeds[ej].pos[0] - w3.player().pos[0]);
+
+        // 5. Scripted `PROP_MODEL_BIPED` NPC (e.g. Captain Keyes / Crewman in props.hpak) blocks player too!
+        let mut pbuf: std::vec::Vec<u8> = std::vec::Vec::new();
+        let hsz = core::mem::size_of::<PropPackHeader>();
+        pbuf.resize(hsz, 0);
+        let models_off = pbuf.len() as u32;
+        let mut mdl = PackPropModel::default();
+        mdl.flags = PROP_MODEL_BIPED;
+        mdl.radius = 0.65;
+        let mb = unsafe { core::slice::from_raw_parts(&mdl as *const _ as *const u8, core::mem::size_of::<PackPropModel>()) };
+        pbuf.extend_from_slice(mb);
+        while pbuf.len() % 4 != 0 { pbuf.push(0); }
+        let placements_off = pbuf.len() as u32;
+        let pl = PackPropPlacement {
+            kind: PROP_KIND_SCENERY, subtype: 0, model_index: 0, name_index: -1, bsp_mask: 0xFFFF,
+            pos: [3.0, 0.0, 0.0], rot: [0.0; 3], radius: 0.65, transition_ticks: 0, open_hold_ticks: 0, flags: 0, power_group: -1, pos_group: -1,
+        };
+        let lb = unsafe { core::slice::from_raw_parts(&pl as *const _ as *const u8, core::mem::size_of::<PackPropPlacement>()) };
+        pbuf.extend_from_slice(lb);
+        let hdr = PropPackHeader {
+            magic: PROP_PACK_MAGIC,
+            version: PROP_PACK_VERSION,
+            model_count: 1,
+            models_off,
+            tex_count: 0,
+            tex_off: placements_off,
+            placement_count: 1,
+            placements_off,
+            name_count: 0,
+            names_off: placements_off,
+            pickup_model_idx: [u16::MAX; 9],
+            _pad_u16: 0,
+            gameplay: PackGameplayGlobals::default(),
+            starting_profile: PackStartingProfile::default(),
+        };
+        let hb = unsafe { core::slice::from_raw_parts(&hdr as *const _ as *const u8, hsz) };
+        pbuf[..hsz].copy_from_slice(hb);
+
+        let col_npc = CollisionWorld::from_flat(&floor).with_props(&pbuf, 1);
+        let mut w4 = World::new([2.7, 0.0, 0.0], 0.0);
+        w4.bipeds[0].vel[0] = 2.0;
+        w4.resolve_biped_collisions(col_npc);
+        assert!(w4.player().pos[0] <= 2.53, "Scripted PROP_MODEL_BIPED NPC must push player out! x={}", w4.player().pos[0]);
+        assert!(w4.player().vel[0] <= 0.01, "Inward velocity into scripted NPC must be cancelled! vx={}", w4.player().vel[0]);
     }
 }
