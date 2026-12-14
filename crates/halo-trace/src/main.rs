@@ -223,7 +223,7 @@ fn main() {
         world.snap_hs_bipeds_and_riders(&col_world, &sc_bytes, prop_pls);
         if !cutscene_freezes {
             world.tick_pad(pad_tick, col_world);
-            world.step_multiplayer_slayer();
+            world.step_multiplayer_slayer_with_col(Some(col_world));
         }
         // Mirror halo-psp `player_in_cryotube` scripted seat tracking (e.g. b30 Echo 419 `p-riderlf`)
         if world.hs_vm.loaded && world.hs_vm.player_in_cryotube && world.hs_vm.cryotube_name_idx >= 0 {

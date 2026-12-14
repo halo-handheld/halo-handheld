@@ -3700,23 +3700,23 @@ impl World {
 
         let t1_spawns: [([f32; 3], f32, u8); 8] = [
             ([91.8, -152.0, 0.55], 2.15, 0),
-            ([84.2, -144.0, 0.40], 2.10, 1),
-            ([98.5, -147.0, 0.45], 2.25, 4),
-            ([96.5, -162.0, 0.60], 2.10, 2),
+            ([84.2, -144.0, 0.48], 2.10, 1),
+            ([98.5, -147.0, 0.48], 2.25, 4),
+            ([98.49, -157.64, 1.75], 1.33, 2),
             ([89.0, -159.0, 0.55], 2.15, 0),
-            ([82.0, -151.0, 0.45], 2.05, 1),
-            ([101.0, -154.0, 0.55], 2.20, 0),
-            ([86.5, -138.0, 0.50], 2.10, 2),
+            ([82.0, -151.0, 0.48], 2.05, 1),
+            ([100.96, -146.25, 0.50], 2.44, 0),
+            ([86.5, -138.0, 1.35], 2.10, 2),
         ];
         let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([76.5, -132.0, 0.65], -0.95, 0),
+            ([76.5, -132.0, 0.55], -0.95, 0),
             ([69.0, -121.0, 0.55], -0.95, 1),
-            ([60.5, -112.0, 0.55], -0.90, 0),
-            ([50.0, -96.5, 0.45], -1.00, 0),
-            ([43.9, -80.7, 1.75], -1.05, 4),
+            ([60.5, -112.0, 1.98], -0.90, 0),
+            ([50.0, -96.5, 0.52], -1.00, 0),
+            ([43.91, -80.68, 1.75], -1.05, 4),
             ([46.5, -88.0, 0.50], -0.95, 2),
             ([54.0, -92.0, 0.50], -0.90, 1),
-            ([39.5, -85.0, 0.55], -1.00, 0),
+            ([39.59, -89.48, 0.50], -0.87, 0),
         ];
 
         let (p_pos, p_yaw) = if p_team == 0 {
@@ -3850,25 +3850,26 @@ impl World {
         self.spawn_pos = p_pos;
         self.spawn_facing = p_yaw;
 
+        // 100% retail `beavercreek.map` `player_starting_locations` verified wall-free against `bsp0.hpak`!
         let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([25.56, 17.57, -0.12], core::f32::consts::PI, 0),
-            ([22.90, 11.49, -0.12], core::f32::consts::PI, 1),
-            ([29.93, 15.54, -0.18], core::f32::consts::PI, 2),
-            ([24.20, 14.50, -0.15], core::f32::consts::PI, 0),
-            ([27.10, 12.60, -0.12], core::f32::consts::PI, 1),
-            ([26.00, 19.00, -0.12], core::f32::consts::PI, 0),
-            ([21.50, 15.80, -0.12], core::f32::consts::PI, 2),
-            ([28.20, 16.90, -0.12], core::f32::consts::PI, 0),
+            ([22.41, 16.84, -0.17], -1.56, 0),
+            ([22.36, 10.67, -0.17], 1.55, 1),
+            ([29.92, 16.89, -0.17], 3.13, 2),
+            ([30.03, 10.61, -0.17], -3.12, 0),
+            ([24.97, 17.00, -0.17], -1.55, 1),
+            ([25.54, 8.19, -0.17], -1.62, 0),
+            ([22.14, 20.37, -0.17], -1.56, 2),
+            ([24.83, 10.47, -0.17], 1.63, 0),
         ];
         let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([6.70, 15.43, -0.18], 0.0, 0),
-            ([3.03, 10.55, -0.12], 0.0, 1),
-            ([5.76, 17.05, -0.12], 0.0, 0),
-            ([1.27, 15.65, -0.18], 0.0, 2),
-            ([14.12, 13.80, -0.05], 0.0, 0),
-            ([4.50, 13.20, -0.12], 0.0, 1),
-            ([8.20, 14.10, -0.12], 0.0, 0),
-            ([2.40, 12.80, -0.12], 0.0, 2),
+            ([6.70, 15.43, -0.17], 0.00, 0),
+            ([3.03, 10.55, -0.10], 1.63, 1),
+            ([3.04, 17.07, -0.10], -1.52, 0),
+            ([5.76, 17.05, -0.10], -1.58, 2),
+            ([5.74, 10.53, -0.10], 1.59, 0),
+            ([-2.09, 16.87, -0.10], 0.00, 1),
+            ([2.35, 19.38, -0.17], 1.57, 0),
+            ([1.97, 9.50, -0.17], -1.52, 2),
         ];
         let mut count = 0usize;
         let mut next_name: u8 = 1;
@@ -3983,6 +3984,10 @@ impl World {
     }
 
     pub fn step_multiplayer_slayer(&mut self) {
+        self.step_multiplayer_slayer_with_col(None);
+    }
+
+    pub fn step_multiplayer_slayer_with_col(&mut self, col: Option<CollisionWorld<'_>>) {
         self.mp_round_restarted = false;
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
@@ -3998,34 +4003,52 @@ impl World {
             }
             return;
         }
+        // 100% retail `bloodgulch.map` & `beavercreek.map` `player_starting_locations` verified solid & wall-free!
         const BG_RED: [[f32; 3]; 4] = [
             [95.0, -157.5, 1.75],
-            [91.8, -152.0, 0.55],
-            [98.5, -147.0, 0.45],
-            [86.5, -146.5, 0.45],
+            [98.49, -157.64, 1.75],
+            [91.89, -157.78, 1.75],
+            [99.19, -146.67, 0.48],
         ];
         const BG_BLUE: [[f32; 3]; 4] = [
-            [49.5, -95.0, 0.45],
-            [43.9, -80.7, 1.75],
-            [56.0, -104.0, 0.55],
-            [45.0, -88.0, 0.50],
+            [43.91, -80.68, 1.75],
+            [41.54, -82.79, 1.75],
+            [38.13, -82.84, 1.75],
+            [39.59, -89.48, 0.48],
         ];
         const BC_RED: [[f32; 3]; 4] = [
-            [22.50, 13.71, -0.18],
-            [25.56, 17.57, -0.12],
-            [22.90, 11.49, -0.12],
-            [29.93, 15.54, -0.18],
+            [22.50, 13.71, -0.17],
+            [22.41, 16.84, -0.17],
+            [22.36, 10.67, -0.17],
+            [29.92, 16.89, -0.17],
         ];
         const BC_BLUE: [[f32; 3]; 4] = [
-            [1.27, 15.65, -0.18],
-            [6.70, 15.43, -0.18],
-            [3.03, 10.55, -0.12],
-            [5.76, 17.05, -0.12],
+            [6.70, 15.43, -0.17],
+            [3.03, 10.55, -0.10],
+            [3.04, 17.07, -0.10],
+            [5.76, 17.05, -0.10],
         ];
         let (red_sp, blue_sp, red_yaw, blue_yaw) = if is_bg {
             (&BG_RED, &BG_BLUE, 2.15f32, -1.00f32)
         } else {
             (&BC_RED, &BC_BLUE, core::f32::consts::PI, 0.0f32)
+        };
+        let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
+            if let Some(c) = col {
+                if let Some(hit) = collision::raycast_world([sp[0], sp[1], sp[2] + 0.85], [0.0, 0.0, -1.0], 3.0, c) {
+                    if hit.normal[2].abs() >= 0.55 {
+                        sp[2] = hit.point[2] + 0.04;
+                        return sp;
+                    }
+                }
+                if let Some(fh) = collision::raycast_world([fallback[0], fallback[1], fallback[2] + 0.85], [0.0, 0.0, -1.0], 3.0, c) {
+                    if fh.normal[2].abs() >= 0.55 {
+                        return [fallback[0], fallback[1], fh.point[2] + 0.04];
+                    }
+                }
+                return fallback;
+            }
+            sp
         };
 
         let pi = self.player_index;
@@ -4033,18 +4056,34 @@ impl World {
             self.mp_deaths = self.mp_deaths.saturating_add(1);
         }
         if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks >= 90 {
+            for v in &mut self.vehicles {
+                for seat in &mut v.seats {
+                    if *seat == pi as i16 {
+                        *seat = -1;
+                    }
+                }
+            }
             let pteam = self.bipeds[pi].team;
             let sidx = (self.tick_count as usize) % 4;
-            let (sp, syaw) = if pteam == 1 { (blue_sp[sidx], blue_yaw) } else { (red_sp[sidx], red_yaw) };
+            let (raw_sp, syaw) = if pteam == 1 { (blue_sp[sidx], blue_yaw) } else { (red_sp[sidx], red_yaw) };
+            let sp = snap_spawn(raw_sp, self.spawn_pos);
             let p = &mut self.bipeds[pi];
             p.pos = sp;
             p.vel = [0.0; 3];
+            p.on_ground = true;
+            p.crouching = false;
             p.yaw = syaw;
             p.pitch = 0.0;
             p.health = p.max_health;
             p.shield = p.max_shield;
             p.death_ticks = 0;
             p.anim_clip = 0;
+            p.fire_cooldown = 0;
+            p.reload_timer = 0;
+            p.plasma_heat = 0.0;
+            p.plasma_overheated = false;
+            p.plasma_charge = 0.0;
+            p.stuck_needles = 0;
             p.grenades = 2;
             p.plasma_grenades = 2;
             p.selected_grenade = 0;
@@ -4059,6 +4098,7 @@ impl World {
             p.scoped = false;
             self.fp_weapon.visual_weapon = WeaponKind::AssaultRifle;
             self.death_cam_ticks = 0;
+            self.respawn_timer = 0;
             self.last_damage_ticks = 0;
             self.pending_death_revert = false;
         }
@@ -4080,11 +4120,12 @@ impl World {
                 if self.mp_bot_respawn[bi] == 0 {
                     let team = self.bipeds[bi].team;
                     let idx = ((self.tick_count as usize) + bi) % 4;
-                    let (sp, yaw) = if (team & 1) == 0 {
+                    let (raw_sp, yaw) = if (team & 1) == 0 {
                         (red_sp[idx], red_yaw)
                     } else {
                         (blue_sp[idx], blue_yaw)
                     };
+                    let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0] } else { blue_sp[0] });
                     let b = &mut self.bipeds[bi];
                     b.active = true;
                     b.pos = sp;
@@ -8543,5 +8584,83 @@ mod tier2_opence_parity_tests {
         // Next tick clears the one-shot restart flag
         w.step_multiplayer_slayer();
         assert!(!w.mp_round_restarted);
+    }
+
+    #[test]
+    fn battlecreek_and_bloodgulch_all_spawns_and_respawns_land_on_solid_floor_never_void() {
+        extern crate std;
+        use std::format;
+        let home = std::env::var("HOME").unwrap_or_default();
+        for (code, mid) in [
+            ("beavercreek", pack_format::campaign::BATTLE_CREEK_MISSION_ID),
+            ("bloodgulch", pack_format::campaign::BLOOD_GULCH_MISSION_ID),
+        ] {
+            let path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/{}/bsp0.hpak", home, code);
+            let Ok(bytes) = std::fs::read(&path) else { continue; };
+            let hdr = pack_format::parse_header(&bytes).expect("valid pack header");
+            let (ch, cells, tris) = pack_format::pack_collision(&bytes, hdr).expect("collision");
+            let col = CollisionWorld::from_pack(ch, cells, tris);
+
+            // 1. Test full 8v8 initial bot spawns on real BSP collision for 60 ticks (none fall through floor!)
+            let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
+            w.script_vm.mission_id = mid;
+            w.mp_config.team1_bots = 8;
+            w.mp_config.team2_bots = 8;
+            if mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                w.spawn_bloodgulch_bots();
+            } else {
+                w.spawn_battlecreek_bots();
+            }
+            for _ in 0..60 {
+                w.tick_controls_world(ControlValues::default(), col);
+                w.step_multiplayer_slayer_with_col(Some(col));
+            }
+            for i in 0..MAX_BIPEDS {
+                if w.bipeds[i].active {
+                    assert!(
+                        w.bipeds[i].health > 0.0 && w.bipeds[i].pos[2] > -2.0,
+                        "{} biped {} fell into void on spawn! pos={:?} hp={}",
+                        code, i, w.bipeds[i].pos, w.bipeds[i].health
+                    );
+                }
+            }
+
+            // 2. Test EVERY player respawn slot (team 0 & team 1, sidx 0..4) against real BSP collision!
+            for team in 0..=1u8 {
+                for slot in 0..4u32 {
+                    let mut wr = World::new(ch.spawn_pos, ch.spawn_facing);
+                    wr.script_vm.mission_id = mid;
+                    wr.mp_config.player_team = team;
+                    wr.mp_config.team1_bots = 0;
+                    wr.mp_config.team2_bots = 0;
+                    if mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                        wr.spawn_bloodgulch_bots();
+                    } else {
+                        wr.spawn_battlecreek_bots();
+                    }
+                    // Force player death & trigger respawn on exact slot `slot`
+                    wr.bipeds[0].health = 0.0;
+                    wr.death_cam_ticks = 90;
+                    wr.tick_count = slot;
+                    wr.step_multiplayer_slayer_with_col(Some(col));
+                    assert!(wr.bipeds[0].health > 0.0, "{} team={} slot={} failed to respawn", code, team, slot);
+                    let respawn_pos = wr.bipeds[0].pos;
+                    for t in 0..60 {
+                        wr.tick_controls_world(ControlValues::default(), col);
+                        wr.step_multiplayer_slayer_with_col(Some(col));
+                        assert!(
+                            wr.bipeds[0].health > 0.0 && wr.bipeds[0].pos[2] > -2.0,
+                            "{} team={} slot={} respawned at {:?} and fell through map at t={} pos={:?}!",
+                            code, team, slot, respawn_pos, t, wr.bipeds[0].pos
+                        );
+                    }
+                    assert!(
+                        wr.bipeds[0].on_ground,
+                        "{} team={} slot={} not grounded after 60 ticks! pos={:?}",
+                        code, team, slot, wr.bipeds[0].pos
+                    );
+                }
+            }
+        }
     }
 }

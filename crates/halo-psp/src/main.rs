@@ -1655,7 +1655,7 @@ unsafe fn psp_main_inner() {
                 rec_inp_push(pad_tick);
             }
             world.tick_pad(pad_tick, col_world);
-            world.step_multiplayer_slayer();
+            world.step_multiplayer_slayer_with_col(Some(col_world));
             if world.mp_round_restarted {
                 prop_renderer::reload_map_pickups(world);
             }
