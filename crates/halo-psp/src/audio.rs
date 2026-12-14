@@ -102,6 +102,13 @@ static mut UI_ENTRIES: [PackSoundEntry; 4] = [PackSoundEntry {
 static mut UI_PRESENT: [bool; 4] = [false; 4];
 static UI_THEME_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Dedicated mixer voice slots exclusively reserved for streaming music & dialogue.
+/// Non-stream SFX / UI clicks only allocate from `FIRST_SFX_VOICE_SLOT..MAX_VOICES` so a
+/// stale `FINISHED_MASK_ATOM` bit or SFX burst can NEVER overwrite or kill active music!
+const MUSIC_VOICE_SLOT: usize = 0;
+const DIALOG_VOICE_SLOT: usize = 1;
+const FIRST_SFX_VOICE_SLOT: usize = 2;
+
 #[derive(Clone, Copy)]
 struct VoiceCmd {
     slot: u8,
@@ -112,6 +119,7 @@ struct VoiceCmd {
     channels: u8,
     stream_slot: u8,
     sound_id: u16,
+    stream_gen: u32,
     data_off: usize,
     data_end: usize,
     left_q15: i32,
@@ -128,6 +136,7 @@ impl VoiceCmd {
         channels: 1,
         stream_slot: 0,
         sound_id: 0,
+        stream_gen: 0,
         data_off: 0,
         data_end: 0,
         left_q15: 0,
@@ -144,6 +153,7 @@ struct MixerVoice {
     channels: u8,
     stream_slot: u8,
     _sound_id: u16,
+    stream_gen: u32,
     data_off: usize,
     data_end: usize,
     cursor_byte: usize,
@@ -164,6 +174,7 @@ impl MixerVoice {
         channels: 1,
         stream_slot: 0,
         _sound_id: 0,
+        stream_gen: 0,
         data_off: 0,
         data_end: 0,
         cursor_byte: 0,
@@ -183,6 +194,7 @@ struct StreamChannel {
     channels: u8,
     sound_id: u16,
     current_hash: u32,
+    stream_gen: u32,
     fd: SceUid,
     data_start: i64,
     data_end: i64,
@@ -208,6 +220,7 @@ impl StreamChannel {
             channels: 1,
             sound_id: 0,
             current_hash: 0,
+            stream_gen: 0,
             fd: SceUid(-1),
             data_start: 20,
             data_end: 0,
@@ -296,7 +309,29 @@ unsafe fn push_cmd_locked(cmd: VoiceCmd) {
     if a.cmd_count < a.cmd_queue.len() {
         a.cmd_queue[a.cmd_count] = cmd;
         a.cmd_count += 1;
+    } else if cmd.is_stream || (cmd.slot as usize) < FIRST_SFX_VOICE_SLOT {
+        // Never drop a music/dialogue stream command during a heavy SFX burst: evict last SFX cmd.
+        for i in (0..a.cmd_queue.len()).rev() {
+            if !a.cmd_queue[i].is_stream && (a.cmd_queue[i].slot as usize) >= FIRST_SFX_VOICE_SLOT {
+                a.cmd_queue[i] = cmd;
+                return;
+            }
+        }
     }
+}
+
+/// Permanently reserve slots 0 (`MUSIC_VOICE_SLOT`) and 1 (`DIALOG_VOICE_SLOT`) inside
+/// `VoiceAllocator` so SFX / UI clicks only ever allocate slots `2..MAX_VOICES`.
+#[inline]
+fn reserve_stream_voice_slots(a: &mut AudioShared) {
+    a.allocator.slots[MUSIC_VOICE_SLOT].active = true;
+    a.allocator.slots[MUSIC_VOICE_SLOT].sound_id = SoundId::MusicLoop;
+    a.allocator.slots[MUSIC_VOICE_SLOT].class = SoundClass::Music;
+    a.allocator.slots[MUSIC_VOICE_SLOT].is_stream = true;
+    a.allocator.slots[DIALOG_VOICE_SLOT].active = true;
+    a.allocator.slots[DIALOG_VOICE_SLOT].sound_id = SoundId::DialogIntro;
+    a.allocator.slots[DIALOG_VOICE_SLOT].class = SoundClass::Dialogue;
+    a.allocator.slots[DIALOG_VOICE_SLOT].is_stream = true;
 }
 
 pub struct AudioInitInfo {
@@ -320,8 +355,10 @@ pub fn init_mission_audio(
         }
     }
     unsafe {
-        (&mut (*AUDIO.get()).map_prefix)[..plen].copy_from_slice(&bank_path[..plen]);
-        (*AUDIO.get()).map_prefix_len = plen;
+        let a = &mut *AUDIO.get();
+        a.map_prefix[..plen].copy_from_slice(&bank_path[..plen]);
+        a.map_prefix_len = plen;
+        reserve_stream_voice_slots(a);
     }
     load_script_audio_index(map_dir);
     let suffix = b"/sounds.hbnk\0";
@@ -463,12 +500,16 @@ pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: 
             a.allocator.release(i);
             push_cmd_locked(VoiceCmd { slot: i as u8, stop: true, ..VoiceCmd::EMPTY });
         }
+        reserve_stream_voice_slots(a);
         for s in 0..2 {
             fds_to_close[s] = a.streams[s].fd;
             a.streams[s].fd = SceUid(-1);
             a.streams[s].active = false;
             a.streams[s].eof = true;
             a.streams[s].pending_open = false;
+            a.streams[s].current_hash = 0;
+            a.streams[s].pending_hash = 0;
+            a.streams[s].stream_gen = a.streams[s].stream_gen.wrapping_add(1);
             a.streams[s].ring.reset();
         }
         a.bank_ptr = core::ptr::null();
@@ -578,12 +619,13 @@ pub fn submit_tick_events(
             spin_unlock();
             return;
         }
-        // Release voices that finished playing on the mixer thread
-        for i in 0..MAX_VOICES {
+        // Release SFX voices that finished playing on the mixer thread (slots 0..1 are dedicated streams!)
+        for i in FIRST_SFX_VOICE_SLOT..MAX_VOICES {
             if (finished & (1u32 << i)) != 0 {
                 a.allocator.release(i);
             }
         }
+        reserve_stream_voice_slots(a);
 
         for ev in events {
             let sid = ev.sound_id as usize;
@@ -591,24 +633,42 @@ pub fn submit_tick_events(
                 continue;
             }
             let entry = a.entries[sid];
+            let is_stream = (entry.flags & SOUND_FLAG_STREAM) != 0;
 
             if ev.is_stop {
-                for i in 0..MAX_VOICES {
-                    if a.allocator.slots[i].active && a.allocator.slots[i].sound_id == ev.sound_id {
-                        a.allocator.release(i);
-                        push_cmd_locked(VoiceCmd { slot: i as u8, stop: true, ..VoiceCmd::EMPTY });
+                if is_stream {
+                    let s_slot = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                    if a.streams[s_slot].sound_id == entry.sound_id {
+                        a.streams[s_slot].stream_gen = a.streams[s_slot].stream_gen.wrapping_add(1);
+                        a.streams[s_slot].active = false;
+                        a.streams[s_slot].eof = true;
+                        a.streams[s_slot].pending_open = false;
+                        if s_slot == MUSIC_VOICE_SLOT {
+                            a.streams[0].current_hash = 0;
+                            a.streams[0].pending_hash = 0;
+                            CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
+                        }
+                        push_cmd_locked(VoiceCmd { slot: s_slot as u8, stop: true, ..VoiceCmd::EMPTY });
+                    }
+                } else {
+                    for i in FIRST_SFX_VOICE_SLOT..MAX_VOICES {
+                        if a.allocator.slots[i].active && a.allocator.slots[i].sound_id == ev.sound_id {
+                            a.allocator.release(i);
+                            push_cmd_locked(VoiceCmd { slot: i as u8, stop: true, ..VoiceCmd::EMPTY });
+                        }
                     }
                 }
                 continue;
             }
 
-            let is_stream = (entry.flags & SOUND_FLAG_STREAM) != 0;
             let is_looping = (entry.flags & SOUND_FLAG_LOOPING) != 0;
             let class = SoundClass::from_u8(entry.class);
 
             if is_stream {
-                let slot_idx = if matches!(ev.sound_id, SoundId::MusicLoop) { 0usize } else { 1usize };
-                if a.streams[slot_idx].active && a.streams[slot_idx].sound_id == entry.sound_id {
+                let slot_idx = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                if (a.streams[slot_idx].active || a.streams[slot_idx].pending_open)
+                    && a.streams[slot_idx].sound_id == entry.sound_id
+                {
                     continue;
                 }
             }
@@ -626,26 +686,20 @@ pub fn submit_tick_events(
                 continue;
             }
 
-            let Some(vi) = a.allocator.allocate(ev.sound_id, class, is_stream, gain, pan, tick) else {
-                continue;
-            };
             let (lq, rq) = gain_pan_to_q15(gain, pan);
 
             if is_stream {
-                let s_slot = if matches!(ev.sound_id, SoundId::MusicLoop) { 0usize } else { 1usize };
-                for oi in 0..MAX_VOICES {
-                    if oi != vi && a.allocator.slots[oi].active && a.allocator.slots[oi].is_stream {
-                        let oi_slot = if matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop) { 0 } else { 1 };
-                        if oi_slot == s_slot {
-                            a.allocator.release(oi);
-                            push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
-                        }
-                    }
-                }
+                let s_slot = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                push_cmd_locked(VoiceCmd { slot: s_slot as u8, stop: true, ..VoiceCmd::EMPTY });
                 let suf = stream_suffix_for(ev.sound_id);
                 let plen = a.map_prefix_len;
                 let prefix_copy = a.map_prefix;
                 let st = &mut a.streams[s_slot];
+                st.stream_gen = st.stream_gen.wrapping_add(1);
+                st.active = false;
+                st.eof = false;
+                st.current_hash = 0;
+                st.pending_hash = 0;
                 let total = (plen + suf.len()).min(st.pending_path.len());
                 st.pending_path[..plen].copy_from_slice(&prefix_copy[..plen]);
                 let copy_suf = total.saturating_sub(plen);
@@ -653,7 +707,7 @@ pub fn submit_tick_events(
                 st.pending_path_len = total;
                 st.pending_sub_off = 0;
                 st.pending_sub_len = 0;
-                st.pending_voice_idx = vi as u8;
+                st.pending_voice_idx = s_slot as u8;
                 st.pending_gain_l = lq;
                 st.pending_gain_r = rq;
                 st.sound_id = entry.sound_id;
@@ -661,6 +715,9 @@ pub fn submit_tick_events(
                 st.channels = entry.channels;
                 st.pending_open = true;
             } else {
+                let Some(vi) = a.allocator.allocate(ev.sound_id, class, false, gain, pan, tick) else {
+                    continue;
+                };
                 let off = entry.data_offset as usize;
                 let end = off.saturating_add(entry.data_bytes as usize).min(a.bank_len);
                 if end <= off {
@@ -676,6 +733,7 @@ pub fn submit_tick_events(
                     channels: entry.channels,
                     stream_slot: 0,
                     sound_id: entry.sound_id,
+                    stream_gen: 0,
                     data_off: off,
                     data_end: end,
                     left_q15: lq,
@@ -684,7 +742,7 @@ pub fn submit_tick_events(
             }
         }
 
-        // Step 7.7 `voice-stress` mode: keep all 16 voices continuously active with real ADPCM SFX!
+        // Step 7.7 `voice-stress` mode: keep SFX voices continuously active with real ADPCM SFX!
         if voice_stress {
             let stress_ids = [
                 SoundId::AssaultRifleFire,
@@ -696,7 +754,7 @@ pub fn submit_tick_events(
                 SoundId::ShieldHit,
                 SoundId::Footstep,
             ];
-            for i in 0..MAX_VOICES {
+            for i in FIRST_SFX_VOICE_SLOT..MAX_VOICES {
                 if !a.allocator.slots[i].active {
                     let sid = stress_ids[i % stress_ids.len()];
                     let entry = a.entries[sid as usize];
@@ -720,6 +778,7 @@ pub fn submit_tick_events(
                                 channels: entry.channels,
                                 stream_slot: 0,
                                 sound_id: entry.sound_id,
+                                stream_gen: 0,
                                 data_off: off,
                                 data_end: end,
                                 left_q15: lq,
@@ -797,6 +856,7 @@ pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
         }
         spin_lock();
         let a = &mut *AUDIO.get();
+        reserve_stream_voice_slots(a);
         if let Some(vi) = a.allocator.allocate(SoundId::ShieldHit, SoundClass::UiShield, false, 0.85, 0.0, tick) {
             let (lq, rq) = gain_pan_to_q15(0.85, 0.0);
             push_cmd_locked(VoiceCmd {
@@ -808,6 +868,7 @@ pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
                 channels: entry.channels,
                 stream_slot: 0,
                 sound_id: entry.sound_id,
+                stream_gen: 0,
                 data_off: off,
                 data_end: end,
                 left_q15: lq,
@@ -824,39 +885,35 @@ pub fn set_title_music_active(active: bool, tick: u32) {
     if prev == active {
         return;
     }
+    let _ = tick;
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
-        // Stop any existing music voice on stream slot 0
-        for oi in 0..MAX_VOICES {
-            if a.allocator.slots[oi].active
-                && a.allocator.slots[oi].is_stream
-                && matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
-            {
-                a.allocator.release(oi);
-                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
-            }
-        }
+        reserve_stream_voice_slots(a);
+        push_cmd_locked(VoiceCmd { slot: MUSIC_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+        let st = &mut a.streams[0];
+        st.stream_gen = st.stream_gen.wrapping_add(1);
+        st.active = false;
+        st.eof = false;
+        st.current_hash = 0;
+        st.pending_hash = 0;
         if active {
-            if let Some(vi) = a.allocator.allocate(SoundId::MusicLoop, SoundClass::Music, true, 0.82, 0.0, tick) {
-                let (lq, rq) = gain_pan_to_q15(0.82, 0.0);
-                let path = b"ms0:/PSP/GAME/HALO/packs/ui/music.hstr\0";
-                let st = &mut a.streams[0];
-                st.pending_path[..path.len()].copy_from_slice(path);
-                st.pending_path_len = path.len();
-                st.pending_sub_off = 0;
-                st.pending_sub_len = 0;
-                st.pending_voice_idx = vi as u8;
-                st.pending_gain_l = lq;
-                st.pending_gain_r = rq;
-                st.sound_id = SoundId::MusicLoop as u16;
-                st.looping = true;
-                st.channels = 2;
-                st.pending_open = true;
-            }
+            let (lq, rq) = gain_pan_to_q15(0.82, 0.0);
+            let path = b"ms0:/PSP/GAME/HALO/packs/ui/music.hstr\0";
+            st.pending_path[..path.len()].copy_from_slice(path);
+            st.pending_path_len = path.len();
+            st.pending_sub_off = 0;
+            st.pending_sub_len = 0;
+            st.pending_voice_idx = MUSIC_VOICE_SLOT as u8;
+            st.pending_gain_l = lq;
+            st.pending_gain_r = rq;
+            st.sound_id = SoundId::MusicLoop as u16;
+            st.looping = true;
+            st.channels = 2;
+            st.pending_open = true;
         } else {
-            a.streams[0].active = false;
-            a.streams[0].pending_open = false;
+            st.pending_open = false;
+            CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
         }
     }
     spin_unlock();
@@ -919,14 +976,15 @@ pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
     let Some(entry) = found else {
         return;
     };
-    let s_slot: usize = if is_music { 0 } else { 1 };
+    let _ = tick;
+    let s_slot: usize = if is_music { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
     let sid = if is_music { SoundId::MusicLoop } else { SoundId::DialogIntro };
-    let class = if is_music { SoundClass::Music } else { SoundClass::Dialogue };
     let vol = if is_music { 0.72f32 } else { 0.96f32 };
 
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
+        reserve_stream_voice_slots(a);
         // Deduplicate: if this exact looping music track is ALREADY active or pending on slot 0, don't glitch/restart it!
         if is_music && entry.is_loop != 0 {
             let st0 = &a.streams[0];
@@ -935,61 +993,73 @@ pub fn play_script_sound(hash: u32, is_music: bool, tick: u32) {
                 return;
             }
             MUSIC_RESTARTS_ATOM.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_music {
             CUR_MUSIC_HASH_ATOM.store(hash, Ordering::Relaxed);
         }
-        // Stop any existing stream voice on this stream slot AND quiesce `st.active` BEFORE mutating pending fields!
-        a.streams[s_slot].active = false;
-        a.streams[s_slot].eof = false;
-        for oi in 0..MAX_VOICES {
-            if a.allocator.slots[oi].active && a.allocator.slots[oi].is_stream {
-                let oi_slot = if matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop) { 0 } else { 1 };
-                if oi_slot == s_slot {
-                    a.allocator.release(oi);
-                    push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
-                }
-            }
-        }
-        if let Some(vi) = a.allocator.allocate(sid, class, true, vol, 0.0, tick) {
-            let (lq, rq) = gain_pan_to_q15(vol, 0.0);
-            let suf = b"/script_audio.hpak\0";
-            let plen = a.map_prefix_len;
-            let prefix_copy = a.map_prefix;
-            let st = &mut a.streams[s_slot];
-            let total = (plen + suf.len()).min(st.pending_path.len());
-            st.pending_path[..plen].copy_from_slice(&prefix_copy[..plen]);
-            let copy_suf = total.saturating_sub(plen);
-            st.pending_path[plen..plen + copy_suf].copy_from_slice(&suf[..copy_suf]);
-            st.pending_path_len = total;
-            st.pending_hash = hash;
-            st.pending_sub_off = entry.sub_offset;
-            st.pending_sub_len = entry.sub_bytes;
-            st.pending_voice_idx = vi as u8;
-            st.pending_gain_l = lq;
-            st.pending_gain_r = rq;
-            st.sound_id = sid as u16;
-            st.pending_open = true;
-        }
+        // Stop any existing stream voice on this dedicated slot AND bump generation so in-flight opens/mixes retire cleanly!
+        push_cmd_locked(VoiceCmd { slot: s_slot as u8, stop: true, ..VoiceCmd::EMPTY });
+        let (lq, rq) = gain_pan_to_q15(vol, 0.0);
+        let suf = b"/script_audio.hpak\0";
+        let plen = a.map_prefix_len;
+        let prefix_copy = a.map_prefix;
+        let st = &mut a.streams[s_slot];
+        st.stream_gen = st.stream_gen.wrapping_add(1);
+        st.active = false;
+        st.eof = false;
+        let total = (plen + suf.len()).min(st.pending_path.len());
+        st.pending_path[..plen].copy_from_slice(&prefix_copy[..plen]);
+        let copy_suf = total.saturating_sub(plen);
+        st.pending_path[plen..plen + copy_suf].copy_from_slice(&suf[..copy_suf]);
+        st.pending_path_len = total;
+        st.pending_hash = hash;
+        st.pending_sub_off = entry.sub_offset;
+        st.pending_sub_len = entry.sub_bytes;
+        st.pending_voice_idx = s_slot as u8;
+        st.pending_gain_l = lq;
+        st.pending_gain_r = rq;
+        st.sound_id = sid as u16;
+        st.pending_open = true;
     }
     spin_unlock();
 }
 
-/// Stop the active cutscene/mission music stream (slot 0).
+/// Stop the active cutscene/mission music stream (slot 0) unconditionally.
 pub fn stop_script_music() {
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
-        for oi in 0..MAX_VOICES {
-            if a.allocator.slots[oi].active
-                && a.allocator.slots[oi].is_stream
-                && matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
-            {
-                a.allocator.release(oi);
-                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
-            }
+        push_cmd_locked(VoiceCmd { slot: MUSIC_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+        let st = &mut a.streams[0];
+        st.stream_gen = st.stream_gen.wrapping_add(1);
+        st.active = false;
+        st.eof = true;
+        st.pending_open = false;
+        st.current_hash = 0;
+        st.pending_hash = 0;
+        CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
+    }
+    spin_unlock();
+}
+
+/// Stop slot 0 music ONLY if its active or pending track hash matches `hash` (exact Halo CE `sound_looping_stop`).
+pub fn stop_script_music_if_hash(hash: u32) {
+    spin_lock();
+    unsafe {
+        let a = &mut *AUDIO.get();
+        let st = &mut a.streams[0];
+        let matches_active = st.active && st.current_hash == hash;
+        let matches_pending = st.pending_open && st.pending_hash == hash;
+        if matches_active || matches_pending {
+            push_cmd_locked(VoiceCmd { slot: MUSIC_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+            st.stream_gen = st.stream_gen.wrapping_add(1);
+            st.active = false;
+            st.eof = true;
+            st.pending_open = false;
+            st.current_hash = 0;
+            st.pending_hash = 0;
+            CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
         }
-        a.streams[0].active = false;
-        a.streams[0].eof = true;
-        a.streams[0].pending_open = false;
     }
     spin_unlock();
 }
@@ -999,18 +1069,14 @@ pub fn stop_script_dialog() {
     spin_lock();
     unsafe {
         let a = &mut *AUDIO.get();
-        for oi in 0..MAX_VOICES {
-            if a.allocator.slots[oi].active
-                && a.allocator.slots[oi].is_stream
-                && !matches!(a.allocator.slots[oi].sound_id, SoundId::MusicLoop)
-            {
-                a.allocator.release(oi);
-                push_cmd_locked(VoiceCmd { slot: oi as u8, stop: true, ..VoiceCmd::EMPTY });
-            }
-        }
-        a.streams[1].active = false;
-        a.streams[1].eof = true;
-        a.streams[1].pending_open = false;
+        push_cmd_locked(VoiceCmd { slot: DIALOG_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+        let st = &mut a.streams[1];
+        st.stream_gen = st.stream_gen.wrapping_add(1);
+        st.active = false;
+        st.eof = true;
+        st.pending_open = false;
+        st.current_hash = 0;
+        st.pending_hash = 0;
     }
     spin_unlock();
 }
@@ -1066,6 +1132,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
             let mut open_gr = 0i32;
             let mut open_sid = 0u16;
             let mut open_hash = 0u32;
+            let mut open_gen = 0u32;
             let mut old_fd = SceUid(-1);
 
             spin_lock();
@@ -1081,6 +1148,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     open_gr = st.pending_gain_r;
                     open_sid = st.sound_id;
                     open_hash = st.pending_hash;
+                    open_gen = st.stream_gen;
                     old_fd = st.fd;
                     st.fd = SceUid(-1);
                     st.pending_open = false;
@@ -1163,53 +1231,71 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                                 } else {
                                     cur += r as i64;
                                 }
+                                let mut cancelled = false;
                                 spin_lock();
-                                unsafe { (*AUDIO.get()).streams[slot].ring.push(&read_tmp[..usable]); }
+                                unsafe {
+                                    let st = &mut (*AUDIO.get()).streams[slot];
+                                    if st.stream_gen == open_gen {
+                                        st.ring.push(&read_tmp[..usable]);
+                                    } else {
+                                        cancelled = true;
+                                    }
+                                }
                                 spin_unlock();
+                                if cancelled {
+                                    break;
+                                }
                                 prefilled += usable;
                             }
 
+                            let mut committed = false;
                             spin_lock();
                             unsafe {
                                 let st = &mut (*AUDIO.get()).streams[slot];
-                                st.fd = fd;
-                                st.channels = ch;
-                                st.looping = looping;
-                                st.current_hash = open_hash;
-                                st.data_start = d_start;
-                                st.data_end = d_end;
-                                st.cur_pos = cur;
-                                st.eof = hit_eof;
-                                st.active = true;
-                                push_cmd_locked(VoiceCmd {
-                                    slot: open_vi as u8,
-                                    stop: false,
-                                    use_ui_bank: false,
-                                    is_stream: true,
-                                    is_looping: looping,
-                                    channels: ch,
-                                    stream_slot: slot as u8,
-                                    sound_id: open_sid,
-                                    data_off: 0,
-                                    data_end: 0,
-                                    left_q15: open_gl,
-                                    right_q15: open_gr,
-                                });
+                                if st.stream_gen == open_gen {
+                                    st.fd = fd;
+                                    st.channels = ch;
+                                    st.looping = looping;
+                                    st.current_hash = open_hash;
+                                    st.data_start = d_start;
+                                    st.data_end = d_end;
+                                    st.cur_pos = cur;
+                                    st.eof = hit_eof;
+                                    st.active = true;
+                                    push_cmd_locked(VoiceCmd {
+                                        slot: open_vi as u8,
+                                        stop: false,
+                                        use_ui_bank: false,
+                                        is_stream: true,
+                                        is_looping: looping,
+                                        channels: ch,
+                                        stream_slot: slot as u8,
+                                        sound_id: open_sid,
+                                        stream_gen: open_gen,
+                                        data_off: 0,
+                                        data_end: 0,
+                                        left_q15: open_gl,
+                                        right_q15: open_gr,
+                                    });
+                                    committed = true;
+                                }
                             }
                             spin_unlock();
-                            did_work = true;
-                            continue;
+                            if committed {
+                                did_work = true;
+                                continue;
+                            }
                         }
                     }
                     unsafe { sys::sceIoClose(fd); }
                 }
             }
 
-            let (fd, free_sp, looping, ch, data_start, data_end, mut cur_pos, active, eof) = {
+            let (fd, free_sp, looping, ch, data_start, data_end, mut cur_pos, active, eof, refill_gen) = {
                 spin_lock();
                 let res = unsafe {
                     let st = &(*AUDIO.get()).streams[slot];
-                    (st.fd, st.ring.free_space(), st.looping, st.channels, st.data_start, st.data_end, st.cur_pos, st.active, st.eof)
+                    (st.fd, st.ring.free_space(), st.looping, st.channels, st.data_start, st.data_end, st.cur_pos, st.active, st.eof, st.stream_gen)
                 };
                 spin_unlock();
                 res
@@ -1237,7 +1323,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     spin_lock();
                     unsafe {
                         let st = &mut (*AUDIO.get()).streams[slot];
-                        if st.active && !st.pending_open {
+                        if st.active && !st.pending_open && st.stream_gen == refill_gen {
                             st.cur_pos = cur_pos;
                             st.ring.push(&read_tmp[..usable]);
                         }
@@ -1249,7 +1335,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     spin_lock();
                     unsafe {
                         let st = &mut (*AUDIO.get()).streams[slot];
-                        if st.active && !st.pending_open {
+                        if st.active && !st.pending_open && st.stream_gen == refill_gen {
                             st.cur_pos = data_start;
                         }
                     }
@@ -1257,7 +1343,12 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     did_work = true;
                 } else {
                     spin_lock();
-                    unsafe { (*AUDIO.get()).streams[slot].eof = true; }
+                    unsafe {
+                        let st = &mut (*AUDIO.get()).streams[slot];
+                        if st.stream_gen == refill_gen {
+                            st.eof = true;
+                        }
+                    }
                     spin_unlock();
                 }
             }
@@ -1286,7 +1377,7 @@ unsafe fn refill_voice_block(v: &mut MixerVoice, bank_ptr: *const u8) -> bool {
         spin_lock();
         {
             let st = &mut (*AUDIO.get()).streams[slot];
-            if !st.active {
+            if !st.active || st.stream_gen != v.stream_gen {
                 finished_eof = true;
             } else if v.channels == 2 {
                 got = st.ring.pop_exact(&mut blk72);
@@ -1297,6 +1388,10 @@ unsafe fn refill_voice_block(v: &mut MixerVoice, bank_ptr: *const u8) -> bool {
                 if st.eof {
                     st.ring.underruns = st.ring.underruns.saturating_sub(1);
                     st.active = false;
+                    if slot == 0 {
+                        st.current_hash = 0;
+                        CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
+                    }
                     finished_eof = true;
                 } else {
                     total_underruns = (*AUDIO.get()).streams[0].ring.underruns
@@ -1420,6 +1515,7 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     channels: c.channels,
                     stream_slot: c.stream_slot,
                     _sound_id: c.sound_id,
+                    stream_gen: c.stream_gen,
                     data_off: c.data_off,
                     data_end: c.data_end,
                     cursor_byte: c.data_off,

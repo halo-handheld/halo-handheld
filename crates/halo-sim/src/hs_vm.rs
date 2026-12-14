@@ -225,6 +225,8 @@ pub struct HsObjOverride {
     pub plane_fwd: [f32; 3],
     pub plane_up: [f32; 3],
     pub plane_ang_vel: [f32; 3],
+    /// Exact OpenCE `vehicle->vehicle.flags & FLAG(1)` (`vehicle_hover` lock: zero gravity/drift until released)
+    pub hover_locked: bool,
 }
 
 impl HsObjOverride {
@@ -269,6 +271,7 @@ impl HsObjOverride {
         plane_fwd: [1.0, 0.0, 0.0],
         plane_up: [0.0, 0.0, 1.0],
         plane_ang_vel: [0.0; 3],
+        hover_locked: false,
     };
 }
 
@@ -340,6 +343,7 @@ pub struct HsStepActions {
     pub play_dialog_hashes: [u32; 4],
     pub play_dialog_count: usize,
     pub play_music_hash: Option<u32>,
+    pub stop_music_hash: Option<u32>,
     pub music_start: bool,
     pub music_stop: bool,
     pub music_alternate: Option<bool>,
@@ -375,6 +379,7 @@ impl Default for HsStepActions {
             play_dialog_hashes: [0; 4],
             play_dialog_count: 0,
             play_music_hash: None,
+            stop_music_hash: None,
             music_start: false,
             music_stop: false,
             music_alternate: None,
@@ -811,6 +816,12 @@ impl HsVm {
             o.yaw = yaw;
             o.has_pos = true;
             o.has_yaw = true;
+            o.vel = [0.0; 3];
+            o.rec_speed = 0.0;
+            o.plane_init = false;
+            o.plane_hover = 0.0;
+            o.plane_ang_vel = [0.0; 3];
+            o.hover_locked = false;
         }
     }
 
@@ -926,20 +937,23 @@ impl HsVm {
             o.rec_total = total_ticks.max(1);
             o.rec_delete_on_end = delete_on_end;
             o.rec_hover_on_end = hover_on_end;
-            o.rec_delta = [0.0; 3];
-            o.rec_speed = 0.0;
+            o.hover_locked = false;
             o.cut_anim_idx = u16::MAX;
             o.cut_anim_tick = 0;
             o.cut_anim_total = 0;
             o.is_moving = false;
-            o.vel = [0.0; 3];
-            o.has_roll = false;
-            o.roll = 0.0;
-            o.plane_init = false;
-            o.plane_hover = 0.0;
-            o.plane_fwd = [1.0, 0.0, 0.0];
-            o.plane_up = [0.0, 0.0, 1.0];
-            o.plane_ang_vel = [0.0; 3];
+            if !o.plane_init {
+                // Fresh start (not chaining an already-flying aircraft): zero motion & attitude state.
+                o.rec_delta = [0.0; 3];
+                o.rec_speed = 0.0;
+                o.vel = [0.0; 3];
+                o.has_roll = false;
+                o.roll = 0.0;
+                o.plane_hover = 0.0;
+                o.plane_fwd = [1.0, 0.0, 0.0];
+                o.plane_up = [0.0, 0.0, 1.0];
+                o.plane_ang_vel = [0.0; 3];
+            }
         }
     }
 
@@ -1327,9 +1341,25 @@ impl HsVm {
                     // Ground recordings also contain view pitch. A jeep cannot
                     // switch to aircraft physics on a look-up or look-down event.
                     let ground = placement.is_some_and(|pl| pl.flags & PROP_FLAG_GROUND_VEHICLE != 0);
+                    let obj_name_s = view.object_names.get(o.name_idx as usize)
+                        .and_then(|n| core::str::from_utf8(&n.name).ok())
+                        .map(|n| n.trim_end_matches('\0'))
+                        .unwrap_or("");
+                    let contains_ci = |hay: &str, needle: &[u8]| -> bool {
+                        let hb = hay.as_bytes();
+                        if needle.len() > hb.len() { return false; }
+                        hb.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                    };
+                    let is_lifepod = contains_ci(obj_name_s, b"pod") || contains_ci(obj_name_s, b"lifeboat");
+                    let is_c_dropship = contains_ci(obj_name_s, b"cship") || contains_ci(obj_name_s, b"dropship");
                     let is_aircraft = is_vehicle && !ground && ((ra.flags & 1) != 0 || pitch.abs() > 0.04 || (k0.ctrl_flags & 0x0003) != 0);
-                    let is_diving_pod = is_aircraft && pitch < -0.15 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0;
-                    let (dx, dy, dz) = if is_aircraft && !is_diving_pod {
+                    // Only crashing Bumblebee lifepods use the nose-dive glide model — NEVER hijack Covenant Spirit dropships or Pelicans!
+                    let is_diving_pod = is_aircraft && is_lifepod && pitch < -0.15 && tx.abs() < 0.05 && (k0.ctrl_flags & 0x0003) == 0;
+                    let (dx, dy, dz) = if is_aircraft && !is_diving_pod && o.hover_locked {
+                        o.vel = [0.0; 3];
+                        o.rec_speed = 0.0;
+                        (0.0, 0.0, 0.0)
+                    } else if is_aircraft && !is_diving_pod {
                         // Exact OpenCE `_vehicle_type_human_plane` (`vehicles.c:1492-1620`) +
                         // `physics_variable_speed_update_seek` (`physics_variables.c:41-116`) +
                         // exact `pelican.phys` anisotropic air drag (`fpar=0.0200, fleft=0.0443, fup=0.0470`)!
@@ -1375,9 +1405,10 @@ impl HsVm {
                         const MAX_REV: f32 = 0.10;
                         const ACC: f32 = 0.03;
                         const DEC: f32 = 0.01;
-                        const AIR_PAR: f32 = 0.0200;
-                        const AIR_LEFT: f32 = 0.0443;
-                        const AIR_UP: f32 = 0.0470;
+                        // Exact retail `vehicles\pelican\pelican.phys` anisotropic air drag
+                        const AIR_PAR: f32 = 0.02000;
+                        const AIR_LEFT: f32 = 0.04435;
+                        const AIR_UP: f32 = 0.04696;
                         const K_ANG: f32 = 0.4166667; // 0.05 / (moment=0.3 * 0.4)
 
                         let crouch = (k0.ctrl_flags & 0x0001) != 0;
@@ -1395,7 +1426,8 @@ impl HsVm {
                         let mut thr = (o.rec_speed.clamp(0.0, MAX_FWD)) / MAX_FWD;
                         thr *= thr;
                         let factor = (if crouch { 0.25 } else if jump { 1.0 } else { 0.75 }) * (1.0 - thr);
-                        o.plane_hover += (factor - o.plane_hover) * 0.05;
+                        // Exact OpenCE `vehicles.c:1522` + `real_math.h` `interpolate_scalar(..., 0.05f)` (linear step clamp!)
+                        o.plane_hover += (factor - o.plane_hover).clamp(-0.05, 0.05);
 
                         let (sy, cy) = crate::sim_sin_cos(yaw);
                         let (sp, cp) = crate::sim_sin_cos(pitch);
@@ -1406,28 +1438,20 @@ impl HsVm {
                         }
                         // OpenCE `vehicles.c:1566`: banking roll from lateral cross velocity!
                         let bank_ang = (o.vel[1] * df[0] - o.vel[0] * df[1]) * (core::f32::consts::FRAC_PI_2 / MAX_FWD);
-                        let (sb, cb) = crate::sim_sin_cos(bank_ang.clamp(-1.15, 1.15));
+                        let (sb, cb) = crate::sim_sin_cos(if is_c_dropship { bank_ang } else { bank_ang.clamp(-1.15, 1.15) });
                         du = norm3(rot_axis(du, df, sb, cb)).0;
 
                         let mut fwd = o.plane_fwd;
                         let mut up = o.plane_up;
                         let left = cross3(up, fwd);
                         let vf = dot3(o.vel, fwd);
-                        let vl = dot3(o.vel, left);
-                        let vu = dot3(o.vel, up);
                         let drive = (o.rec_speed - vf) * thr * 0.05;
                         let lift = ((vf / MAX_FWD).abs() * 1.05 + o.plane_hover * 1.3) * G;
-                        for k in 0..3 {
-                            let drag = -(AIR_PAR * vf * fwd[k] + AIR_LEFT * vl * left[k] + AIR_UP * vu * up[k]);
-                            let grav = if k == 2 { -G } else { 0.0 };
-                            o.vel[k] += lift * up[k] + drive * fwd[k] + grav + drag;
-                        }
 
                         // OpenCE `vehicles.c:1580`: 3D rotational torque toward `(df, du)`
                         let l1 = cross3(du, df);
                         let tr = dot3(fwd, df) + dot3(left, l1) + dot3(up, du);
                         let cos_a = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
-                        // Fast accurate acos(x) via atan2(sqrt(1-x^2), x)
                         let sin_a = crate::sqrtf_approx((1.0 - cos_a * cos_a).max(0.0));
                         let ang = crate::lib_atan2(sin_a, cos_a);
                         let ax_raw = [
@@ -1437,9 +1461,97 @@ impl HsVm {
                         ];
                         let (ax, axl) = norm3(ax_raw);
                         let eff_ang = if axl < 1e-5 { 0.0 } else { ang };
-                        for k in 0..3 {
-                            let scaled_k = ax[k] * (eff_ang * (1.0 / 30.0));
-                            o.plane_ang_vel[k] += (scaled_k - o.plane_ang_vel[k]) * K_ANG - 0.04 * o.plane_ang_vel[k];
+
+                        if is_c_dropship {
+                            // Exact 11-mass-point OpenCE `physics_update_old` (`physics.c:2023-2214`) using
+                            // retail `vehicles\c_dropship\c_dropship.phys` (radius=4.0, moment=0.3, mass=10000,
+                            // COM=(+0.42362, 0.0, +2.29236), air_friction=0.020). Reproduces exact weathervane
+                            // pitch stability & MOI so `lz_cship` hovers squarely over the open LZ plateau!
+                            // Tuple: (mass_frac, [rx, ry, rz] relative to COM, radius, friction_type: 0=pt,2=left,3=up)
+                            const CSHIP_MPS: [(f32, [f32; 3], f32, u8); 11] = [
+                                (0.0892857, [-1.32362, -2.08,  0.10764], 0.90, 3), // right arm back
+                                (0.0892857, [ 0.30638, -2.08,  0.10764], 0.90, 3), // right arm midb
+                                (0.0892857, [ 1.92638, -2.08,  0.10764], 0.90, 3), // right arm mida
+                                (0.0892857, [ 3.47638, -2.08,  0.10764], 0.90, 3), // right arm front
+                                (0.0892857, [ 3.47638,  2.08,  0.10764], 0.90, 3), // left arm front
+                                (0.0892857, [ 1.92638,  2.08,  0.10764], 0.90, 3), // left arm mida
+                                (0.0892857, [ 0.30638,  2.08,  0.10764], 0.90, 3), // left arm midb
+                                (0.0892857, [-1.32362,  2.08,  0.10764], 0.90, 3), // left arm back
+                                (0.1785714, [-1.96362,  0.00, -0.04236], 1.60, 2), // body
+                                (0.0892857, [-4.04362,  0.00, -0.49236], 0.90, 2), // rear
+                                (0.0178571, [-4.00362,  0.00, -1.47236], 0.70, 0), // gun
+                            ];
+                            // Work in unit-mass normalized forces/torques (divide out total_mass=10000 cleanly!)
+                            // Magic torque scale / total_mass = radius^2 * 0.05 = 16.0 * 0.05 = 0.80.
+                            let mut total_acc = [
+                                lift * up[0] + drive * fwd[0],
+                                lift * up[1] + drive * fwd[1],
+                                lift * up[2] + drive * fwd[2] - G,
+                            ];
+                            let mut total_tq = [
+                                (ax[0] * (eff_ang * (1.0 / 30.0)) - o.plane_ang_vel[0]) * 0.80,
+                                (ax[1] * (eff_ang * (1.0 / 30.0)) - o.plane_ang_vel[1]) * 0.80,
+                                (ax[2] * (eff_ang * (1.0 / 30.0)) - o.plane_ang_vel[2]) * 0.80,
+                            ];
+                            let mut wr_cache = [[0.0f32; 3]; 11];
+                            for (mi, &(mf, lr, _mrad, ft)) in CSHIP_MPS.iter().enumerate() {
+                                let wr = [
+                                    lr[0] * fwd[0] + lr[1] * left[0] + lr[2] * up[0],
+                                    lr[0] * fwd[1] + lr[1] * left[1] + lr[2] * up[1],
+                                    lr[0] * fwd[2] + lr[1] * left[2] + lr[2] * up[2],
+                                ];
+                                wr_cache[mi] = wr;
+                                let wx = cross3(o.plane_ang_vel, wr);
+                                let mv = [o.vel[0] + wx[0], o.vel[1] + wx[1], o.vel[2] + wx[2]];
+                                let s_air = -mf * 0.02000;
+                                let mut f = [mv[0] * s_air, mv[1] * s_air, mv[2] * s_air];
+                                // fpar = 2.0, fper = 1.0 for ft=2 (left) and ft=3 (up)
+                                if ft == 2 {
+                                    let dp = dot3(f, left);
+                                    f = [f[0] + left[0] * dp, f[1] + left[1] * dp, f[2] + left[2] * dp];
+                                } else if ft == 3 {
+                                    let dp = dot3(f, up);
+                                    f = [f[0] + up[0] * dp, f[1] + up[1] * dp, f[2] + up[2] * dp];
+                                }
+                                total_acc[0] += f[0];
+                                total_acc[1] += f[1];
+                                total_acc[2] += f[2];
+                                let tq = cross3(wr, f);
+                                total_tq[0] += tq[0];
+                                total_tq[1] += tq[1];
+                                total_tq[2] += tq[2];
+                            }
+                            for k in 0..3 {
+                                o.vel[k] += total_acc[k];
+                            }
+                            let (t_ax, t_mag) = norm3(total_tq);
+                            if t_mag > 1e-7 {
+                                let mut moi = 0.0f32;
+                                for (mi, &(mf, _lr, mrad, _ft)) in CSHIP_MPS.iter().enumerate() {
+                                    let wr = wr_cache[mi];
+                                    let proj = dot3(wr, t_ax);
+                                    let perp_sq = (dot3(wr, wr) - proj * proj).max(0.0);
+                                    moi += (perp_sq + mrad * mrad * 0.4) * mf * 0.3;
+                                }
+                                if moi > 1e-6 {
+                                    let inv_moi = 1.0 / moi;
+                                    for k in 0..3 {
+                                        o.plane_ang_vel[k] += total_tq[k] * inv_moi;
+                                    }
+                                }
+                            }
+                        } else {
+                            let vl = dot3(o.vel, left);
+                            let vu = dot3(o.vel, up);
+                            for k in 0..3 {
+                                let drag = -(AIR_PAR * vf * fwd[k] + AIR_LEFT * vl * left[k] + AIR_UP * vu * up[k]);
+                                let grav = if k == 2 { -G } else { 0.0 };
+                                o.vel[k] += lift * up[k] + drive * fwd[k] + grav + drag;
+                            }
+                            for k in 0..3 {
+                                let scaled_k = ax[k] * (eff_ang * (1.0 / 30.0));
+                                o.plane_ang_vel[k] += (scaled_k - o.plane_ang_vel[k]) * K_ANG - 0.04 * o.plane_ang_vel[k];
+                            }
                         }
                         let (ra, spd) = norm3(o.plane_ang_vel);
                         if spd > 1e-5 {
@@ -1553,7 +1665,11 @@ impl HsVm {
                     o.is_moving = false;
                     // Keep coast velocity on diving aircraft (`vel[2] < -0.05`) so crashing pods never stop dead in mid-air!
                     // recorded_animations.c sets hover on completion, even during a dive.
-                    if o.rec_hover_on_end || o.vel[2] >= -0.05 {
+                    if o.rec_hover_on_end {
+                        o.hover_locked = true;
+                        o.rec_speed = 0.0;
+                        o.vel = [0.0; 3];
+                    } else if o.vel[2] >= -0.05 {
                         o.rec_speed = 0.0;
                         o.vel = [0.0; 3];
                     }
@@ -2594,10 +2710,13 @@ impl HsVm {
                 if let Some(vn) = nodes.get(a0 as usize) {
                     let vidx = (vn.data & 0xFFFF) as u16;
                     let hov = self.eval_pure(a1, bytes, hdr, nodes, view, acts, depth + 1).as_bool();
-                    if vidx < 512 && hov {
+                    if vidx < 512 {
                         if let Some(i) = self.find_or_alloc_override(vidx) {
-                            self.obj_overrides[i].vel = [0.0; 3];
-                            self.obj_overrides[i].rec_speed = 0.0;
+                            self.obj_overrides[i].hover_locked = hov;
+                            if hov {
+                                self.obj_overrides[i].vel = [0.0; 3];
+                                self.obj_overrides[i].rec_speed = 0.0;
+                            }
                         }
                     }
                 }
@@ -3557,6 +3676,12 @@ impl HsVm {
                 HsVal::VOID
             }
             hs_op::SOUND_LOOPING_STOP => {
+                if let Some(n) = nodes.get(a0 as usize) {
+                    let sp = hs_str(bytes, hdr, n.str_off);
+                    if !sp.is_empty() && !sp.eq_ignore_ascii_case("none") {
+                        acts.stop_music_hash = Some(pack_format::prop_pack::fnv1a_lower(sp.as_bytes()));
+                    }
+                }
                 acts.music_stop = true;
                 HsVal::VOID
             }

@@ -3512,13 +3512,14 @@ impl World {
                 let ot = obj_types.get(o.name_idx as usize).copied().unwrap_or(0);
                 // A transport can descend under inertia with no horizontal stick input.
                 // The motion flag only tracks the pilot's stick, not actual velocity.
-                if !o.is_moving && !(ot == 1 && o.rec_hover_on_end && o.vel[2] < 0.0) {
+                let active_aircraft_descent = ot == 1 && !o.hover_locked
+                    && ((o.plane_init && o.rec_anim_idx != u16::MAX) || (o.rec_hover_on_end && o.vel[2] < 0.0));
+                if !o.is_moving && !active_aircraft_descent {
                     continue;
                 }
                 if ot == 1 {
-                    // Keep the existing clearance above level collision. A loaded
-                    // transport approaching a hover can pass beyond the cooked BSP
-                    // edge. Hold altitude across that gap until terrain resumes.
+                    // Keep the existing clearance above level collision (matches OpenCE mass-point ground
+                    // contact for Spirit/Pelican dropships descending onto uneven LZ terrain).
                     let cur_pos = if o.has_pos {
                         o.pos
                     } else if let Some(pl) = placements.iter().find(|p| p.name_index == o.name_idx as i16) {
@@ -3526,11 +3527,11 @@ impl World {
                     } else {
                         continue;
                     };
-                    let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 2.0];
+                    let origin = [cur_pos[0], cur_pos[1], cur_pos[2] + 6.0];
                     let occupied_descent = !o.plane_init && o.rec_hover_on_end && o.vel[2] < 0.0
                         && self.bipeds.iter().any(|b| b.active && b.riding_obj_name_idx == o.name_idx as i16);
-                    if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 20.0, *col_world) {
-                        let min_z = (origin[2] - hit.t) + if o.plane_init { 0.85 } else { 1.8 };
+                    if let Some(hit) = collision::raycast_world(origin, [0.0, 0.0, -1.0], 26.0, *col_world) {
+                        let min_z = (origin[2] - hit.t) + if o.plane_init { 1.0 } else { 1.8 };
                         if cur_pos[2] < min_z {
                             if o.has_pos {
                                 o.pos[2] = min_z;
@@ -6977,4 +6978,125 @@ mod tier2_opence_parity_tests {
         assert_eq!(w.bipeds[ally].kills, 1, "AI melee kill must credit kills on scoreboard!");
     }
 
+    #[test]
+    fn a30_lz_cship_lands_on_solid_lz_plateau_without_sinking() {
+        extern crate std;
+        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+        let Ok(a30_sc) = std::fs::read(std::format!("{base}/a30/scripts.hpak")) else { return; };
+        let Ok(a30_pr) = std::fs::read(std::format!("{base}/a30/props.hpak")) else { return; };
+        let Ok(a30_sh) = std::fs::read(std::format!("{base}/a30/shared.hpak")) else { return; };
+        let Ok(a30_sa) = std::fs::read(std::format!("{base}/a30/script_audio.hpak")) else { return; };
+        let Ok(bsp) = std::fs::read(std::format!("{base}/a30/bsp0.hpak")) else { return; };
+
+        let phdr = pack_format::prop_pack::parse_prop_header(&a30_pr).unwrap();
+        let names = pack_format::prop_pack::prop_names(&a30_pr, phdr);
+        let pls = pack_format::prop_pack::prop_placements(&a30_pr, phdr);
+        let shdr = pack_format::parse_shared_header(&a30_sh).unwrap();
+        let (encs, squads, spawns, fps) = pack_format::shared_encounters(&a30_sh, shdr).unwrap();
+        let sa = pack_format::parse_script_audio_header(&a30_sa).map(|(_, e)| e).unwrap_or(&[]);
+        let (ch, cells, ground) = pack_format::pack_collision(&bsp, pack_format::validate_bsp(&bsp).unwrap()).unwrap();
+        let col = collision::CollisionWorld::from_pack(ch, cells, ground).with_props(&a30_pr, 1);
+
+        let id_cship = names
+            .iter()
+            .position(|n| core::str::from_utf8(&n.name).unwrap_or("").trim_end_matches('\0').eq_ignore_ascii_case("lz_cship"))
+            .expect("lz_cship object name") as u16;
+
+        let bumblebee_pos = [31.65f32, -103.46, 58.71];
+        let mut w = World::new(bumblebee_pos, 1.655);
+        w.load_script_pack(&a30_sc);
+
+        let mut walked = false;
+        let mut hover_pose: Option<([f32; 3], f32)> = None;
+        let mut hover_ticks_checked = 0u32;
+        let mut max_exit_z = 0.0f32;
+        let mut unloaded_cov_positions: std::vec::Vec<[f32; 3]> = std::vec::Vec::new();
+
+        // Also capture music timeline for a30 parity
+        let mut saw_intro_music = false;
+        let mut saw_a30_01_start = false;
+        let mut saw_a30_01_alt = false;
+        let mut saw_a30_01_hash_stop = false;
+
+        for _t in 0..3400u32 {
+            if !w.hs_vm.cinematic_active && !w.hs_vm.camera_control && !walked {
+                walked = true;
+                let pi = w.player_index;
+                w.bipeds[pi].pos = [12.0, -98.0, 58.0];
+            }
+            let acts = w.step_hs_vm_with_assets(&a30_sc, encs, squads, spawns, fps, names, pls, sa, 16, false);
+            w.snap_hs_bipeds_and_riders(&col, &a30_sc, pls);
+            // Apply AI commands (including UnloadFromDropship) just like runtime!
+            for ci in 0..acts.ai_cmd_count {
+                if let hs_vm::HsAiCmdKind::UnloadFromDropship { obj_name_idx, pos } = acts.ai_cmds[ci].kind {
+                    if obj_name_idx == id_cship {
+                        unloaded_cov_positions.push(pos);
+                    }
+                }
+            }
+            if acts.play_music_hash == Some(0x6b245890) {
+                saw_intro_music = true;
+            }
+            if acts.play_music_hash == Some(0xc14fa645) {
+                saw_a30_01_start = true;
+            }
+            if acts.music_alternate == Some(true) {
+                saw_a30_01_alt = true;
+            }
+            if acts.music_stop && acts.stop_music_hash == Some(0xc14fa645) {
+                saw_a30_01_hash_stop = true;
+            }
+
+            if w.hs_vm.is_object_created(id_cship) {
+                if let Some((p, _yaw)) = w.hs_vm.resolve_obj_world_pose(id_cship, pls) {
+                    if let Some(ov) = w.hs_vm.get_obj_override(id_cship) {
+                        // Local terrain floor directly under the dropship (below any overhanging cliff/arch)
+                        let local_floor = collision::raycast_world([p[0], p[1], p[2] + 4.0], [0.0, 0.0, -1.0], 24.0, col)
+                            .map(|h| (p[2] + 4.0) - h.t);
+                        if ov.rec_anim_idx == u16::MAX && ov.open_target >= 0.5 && ov.hover_locked {
+                            let fz = local_floor.expect("lz_cship must hover over solid LZ terrain, not off the cliff!");
+                            assert!(fz > 55.0, "lz_cship floor {fz:.2} must be on the LZ plateau (>55 wu) at {p:?}");
+                            assert!(p[2] >= fz + 0.8 && p[2] <= fz + 4.5,
+                                "lz_cship must hover cleanly above plateau without sinking: z={:.2}, floor={:.2}", p[2], fz);
+                            assert!(ov.vel[2].abs() < 0.001, "lz_cship must not sink during hover: vel={:?}", ov.vel);
+                            if let Some((prev_p, _)) = hover_pose {
+                                assert!((p[2] - prev_p[2]).abs() < 0.01, "lz_cship drifted vertically during hover");
+                            } else {
+                                hover_pose = Some((p, fz));
+                            }
+                            hover_ticks_checked += 1;
+                        }
+                        if ov.rec_anim_idx == 24 {
+                            max_exit_z = max_exit_z.max(p[2]);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (hp, hfz) = hover_pose.expect("lz_cship must reach hover & open doors at LZ");
+        let dx = hp[0] - bumblebee_pos[0];
+        let dy = hp[1] - bumblebee_pos[1];
+        let dist_to_pod = crate::sqrtf_approx(dx * dx + dy * dy);
+        std::eprintln!("[a30 cship test] hover_pos=({:.2},{:.2},{:.2}) floor={:.2} dist_to_bumblebee={:.2} hover_ticks={} unloaded={} max_exit_z={:.1}",
+            hp[0], hp[1], hp[2], hfz, dist_to_pod, hover_ticks_checked, unloaded_cov_positions.len(), max_exit_z);
+        assert!(hp[0] >= 30.0 && hp[0] <= 50.0 && hp[1] >= -108.0 && hp[1] <= -92.0,
+            "lz_cship must land inside LZ clearing near Bumblebee, got {hp:?}");
+        assert!(dist_to_pod < 18.0, "lz_cship should land close to crashed Bumblebee, got {dist_to_pod:.2} wu");
+        assert!(hover_ticks_checked >= 100, "lz_cship should hold steady hover during unload, got {hover_ticks_checked} ticks");
+        assert!(!unloaded_cov_positions.is_empty(), "lz_cship must unload Covenant troops");
+        for up in &unloaded_cov_positions {
+            let ufloor = collision::raycast_world([up[0], up[1], up[2] + 4.0], [0.0, 0.0, -1.0], 24.0, col)
+                .map(|h| (up[2] + 4.0) - h.t)
+                .expect("unloaded Covenant must be over solid LZ ground");
+            assert!(ufloor > 55.0, "unloaded Covenant dropped off cliff! pos={up:?} floor={ufloor:.2}");
+        }
+        assert!(max_exit_z > 95.0, "lz_cship should climb cleanly on exit, max_exit_z={max_exit_z:.1}");
+
+        // Verify a30 retail music cues & hash-matched stop
+        assert!(saw_intro_music, "a30_insertion_music should start at intro");
+        assert!(saw_a30_01_start, "levels\\a30\\music\\a30_01 should start on LZ wake");
+        assert!(saw_a30_01_alt, "a30_01 alternate should trigger on dropship drop");
+        assert!(saw_a30_01_hash_stop, "sound_looping_stop must emit exact hash 0xc14fa645 for a30_01");
+    }
 }

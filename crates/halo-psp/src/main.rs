@@ -1509,7 +1509,11 @@ unsafe fn psp_main_inner() {
                     } else {
                         // Stream real retail Xbox cutscene & tutorial dialogue + music from `script_audio.hpak`!
                         if hs_acts.music_stop {
-                            audio::stop_script_music();
+                            if let Some(sh) = hs_acts.stop_music_hash {
+                                audio::stop_script_music_if_hash(sh);
+                            } else {
+                                audio::stop_script_music();
+                            }
                         }
                         if let Some(mh) = hs_acts.play_music_hash {
                             audio::play_script_sound(mh, true, frame_idx);
