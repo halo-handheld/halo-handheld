@@ -1,6 +1,6 @@
-# Multiplayer handoff · Portable core complete
+# Multiplayer handoff · MP-06d implemented
 
-**Resume at MP-06d.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-07.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,18 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-06d · Connected menu and setup-only launch guard
+
+The [shared menu driver](crates/halo-menu/src/lobby/network.rs) owns discovery, host selection, the offer and the connected room. The [PSP backend](crates/halo-psp/src/mp_backend.rs) supplies a catalog, seeds and errors. [PSP main](crates/halo-psp/src/main.rs) attaches an idle driver and calls it after pad input. The historical notes below describe earlier snapshots. Only the headless preview still uses the radio-free setup screen.
+
+- **Host Ad Hoc** checks installed packs, opens a room and shows its code. The initial network capability is two humans in free-for-all with bots off. A host may edit shared maps and scores. Both seats must agree again after a change. Local Practice keeps its own profile and bot options.
+- **Join Ad Hoc** shows up to 16 rooms in pages of five. Use Cross on the desired group, then the player and finally the displayed offer. Square rescans without a new card read. If a selected player disappears, choose a player again with a direction. A held Cross cannot accept unseen rules or toggle Ready on admission.
+- **Circle** cancels discovery or an outstanding offer. In a room it opens leave confirmation. Network failure releases the link. Start stays locked even with both players ready. No match simulation, map load, bot synchronization or online service is connected.
+- Preflight uses 16 KiB of dedicated scratch outside the main stack and one open file at a time. It runs synchronously after the checking screen appears. Measure the duration on a real Memory Stick. Recheck room code, peer-list stride and timestamps, switch-off recovery, repeated socket binding and late callbacks on devices.
+- The complete host suite passed 205 tests with `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test`. A separate run with the installed files passed 76 focused checks including [eight menu cases](crates/halo-menu/tests/mp06/menu.rs) against recorded SDK calls. Set `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` and run filters `portable_`, `lobby::`, `mp05_`, `mp06_`, `mp06b_`, `mp06c_`, `mp06d_`, `multiplayer_ui`, `phase9_menu_tests` and `difficulty_launch`. Observe the project temperature rule for each run. No PSP binary was built, staged or run.
+
+**Next code checkpoint — MP-07.** Separate the two human input and respawn paths from bot ownership. Check the latest main simulation changes before editing. Keep the device checks above open until tested.
+
 ## Portable core before MP-06d
 
 [Adapter guide](crates/halo-net/README.md) covers the shared model, PSP adapter and future handhelds. The protocol, host, guest, lobby and datagram driver now live in `halo-net`. Menu input and rendering stay in `halo-menu`. Use the shared `Link<T>`, `Discovery` and `Transport` APIs in place of the earlier PSP-specific examples below. Protocol v1 stays compatible. Map digests and per-map problems use typed `Maps<T>`. Use the negotiated manifest for host edits.
@@ -36,8 +48,6 @@ The [peer list](crates/halo-psp/src/adhoc/peers.rs) and [pack preflight](crates/
 - Once connected, refresh `radio.peers()` periodically. Show a nickname with an address suffix and retain the selected endpoint across refreshes. A missing, stale or duplicate MAC cannot be selected. `Link::new` checks again before the first greeting. The selected station still has to complete admission.
 - The pinned binding has a 32-bit timestamp. The [PPSSPP peer layout](https://www.ppsspp.org/docs/development/adhoc/adhocctl/) specifies 152 bytes with a 64-bit timestamp at offset 144. We parse that layout directly and reject unexpected lengths. Verify it on the PSP pair, including peer loss, and time the preflight on a Memory Stick.
 - All 65 focused host tests passed. Use the MP-03 filters plus `mp05_`, `mp06_`, `mp06b_` and `mp06c_`. Set `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` to exercise both installed maps. The eight new cases span [peer selection](crates/halo-menu/tests/mp06/transport.rs) and [content checks](crates/halo-menu/tests/mp06c_content.rs).
-
-**Next checkpoint — MP-06d.** Connect Host, Join and Cancel to the lobby flow. Keep launch blocked and offline settings isolated. Use the cached manifest for map availability and supported options.
 
 ## MP-06b · Nonblocking lobby transport
 
@@ -59,7 +69,7 @@ The [PSP adapter](crates/halo-psp/src/adhoc.rs) is declared in the game crate. N
 
 ## MP-05 · Independent host and guest lobbies
 
-[Guest state machine](crates/halo-menu/src/lobby/protocol/guest.rs) and [host admission](crates/halo-menu/src/lobby/protocol/admission.rs) now exchange protocol v1 datagrams through a [deterministic test transport](crates/halo-menu/tests/mp05_link.rs). No socket or PSP build was used. The live menu remains setup-only.
+[Guest state machine](crates/halo-net/src/lobby/protocol/guest.rs) and [host admission](crates/halo-net/src/lobby/protocol/admission.rs) now exchange protocol v1 datagrams through a [deterministic test transport](crates/halo-menu/tests/mp05_link.rs). No socket or PSP build was used. The live menu remains setup-only.
 
 - Give each console its own Lobby and Controller. Create a fresh guest with a new nonzero attempt ID and a selected host endpoint. Poll both peers on idle frames using wrapping monotonic milliseconds. Send any immediate replies returned by receive. Only an accepted State establishes membership.
 - Guest confirmation applies to the exact offered rules. A changed offer needs another confirmation. Both sides repeat absolute state at 500 ms intervals when needed. Guest input stays local until the host catches up. Host readiness remains authoritative for launch. Reset readiness on revision changes.
@@ -68,13 +78,13 @@ The [PSP adapter](crates/halo-psp/src/adhoc.rs) is declared in the game crate. N
 
 ## MP-04 · Pre-match protocol and host admission
 
-The [codec](crates/halo-menu/src/lobby/protocol.rs) and [host admission logic](crates/halo-menu/src/lobby/protocol/admission.rs) are independent of rendering and sockets. They are not wired to the live game. Keep the existing setup-only launch guard. No PSP build or radio test was performed.
+The [codec](crates/halo-net/src/lobby/protocol.rs) and [host admission logic](crates/halo-net/src/lobby/protocol/admission.rs) are independent of rendering and sockets. They are not wired to the live game. Keep the existing setup-only launch guard. No PSP build or radio test was performed.
 
 - Protocol v1 uses 24–37 byte little-endian lobby messages. The header carries magic, version, type, payload length, session, join attempt, sender sequence and room revision. Round IDs and simulation ticks belong to the later gameplay protocol.
 - Send Hello with a fresh nonzero attempt and manifest. A compatible Offer reserves one endpoint for five seconds. Accept must echo the host session, attempt and last offered revision. Only State means the guest has been admitted. Repeating Hello with the same attempt recovers a lost reply without extending the reservation.
 - Keep one Admission per host lobby. Supply a fresh session seed and monotonically advancing milliseconds. Call expire during idle polls. Call check_rules before host edits and disconnect on peer loss. A zero map fingerprint means missing. MP-04 tests supply sample manifests. Real content fingerprints and platform peer identification are still pending.
 - Send absolute Ready values. Advance sequence per sender, including retries. Both peers need to filter by endpoint, session, attempt and message order. Both endpoints now perform these checks. Local identity checks are not internet authentication.
-- All 33 focused host tests passed, including nine [protocol tests](crates/halo-menu/src/lobby/protocol/tests.rs). Use the four MP-03 filters below. The lobby:: filter includes all protocol tests.
+- All 33 focused host tests passed, including nine [protocol tests](crates/halo-net/src/lobby/protocol/tests.rs). Use the four MP-03 filters below. The lobby:: filter includes all protocol tests.
 
 
 ## MP-03 · Menu and 480 × 272 lobby
@@ -100,7 +110,7 @@ All 18 focused tests passed, including 7 new [pad tests](crates/halo-menu/src/lo
 
 ## MP-01 · Host lobby rules
 
-[halo-menu/src/lobby.rs](crates/halo-menu/src/lobby.rs) is a small, allocation-free host state machine exported by [halo-menu](crates/halo-menu/src/lib.rs). MP-03 uses it in the setup menu. Network gameplay remains pending.
+[halo-net/src/lobby.rs](crates/halo-net/src/lobby.rs) is a small, allocation-free host state machine exported by [halo-menu](crates/halo-menu/src/lib.rs). MP-03 uses it in the setup menu. Network gameplay remains pending.
 
 - New room defaults to Battle Creek, Slayer, 15 points and Bots Off. Both human seats are required. Optional presets allow one or two FFA bots or a balanced pair in Team Slayer.
 - Only the host can commit valid rules and freeze a launch. A changed roster or rule revision clears both confirmations. A departure reopens the guest seat, including during loading.
@@ -119,7 +129,7 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-06d | Connect Host, Join and Cancel to discovery and admission. | Keep launch blocked. Validate discovery, handshake and repeated cleanup on the emulator and PSP pair when authorized and available. |
+| MP-06 validation | Deferred until device testing is authorized. | Verify the menu, radio handshake, 480×272 layout, cancellation and repeat joins on PPSSPP and two PSPs. Keep match launch blocked. |
 | MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |
 | MP-08 | Connect synchronized loads, 1v1, scoring and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
 

@@ -3,7 +3,9 @@ use halo_menu::lobby::view::{draw_frontend, Draw};
 use halo_menu::{MenuAction, MenuScreen, MenuState};
 use halo_sim::controls::{btn::*, ControlsConfig};
 use pack_format::campaign::{BATTLE_CREEK_MISSION_ID as CREEK, BLOOD_GULCH_MISSION_ID as GULCH};
-use pack_format::ui_pack::{parse_ui_header, ui_font_glyphs, UI_FONT_FIRST_CHAR};
+#[path = "mp06/layout.rs"]
+mod layout;
+use layout::check_layout;
 
 const BOTH: u16 = (1 << CREEK) | (1 << GULCH);
 
@@ -99,58 +101,6 @@ fn multiplayer_ui_local_practice_still_launches_the_chosen_map() {
     let difficulty = m.selected_difficulty;
     assert_eq!(m.update(CROSS, &mut ControlsConfig::default_config(), false),
                MenuAction::StartMission(CREEK, difficulty));
-}
-
-fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
-    let mut lines = Vec::new();
-    let mut panels = Vec::new();
-    let mut highlights = 0;
-    draw_frontend(m, |item| {
-        let (x, y, large, label) = match item {
-            Draw::Header(label) => (0, 16, true, label),
-            Draw::Text(x, y, _, label) => (x, y, false, label),
-            Draw::Panel(x, y, r, b) | Draw::Focus(x, y, r, b) => {
-                assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
-                if matches!(item, Draw::Focus(..)) {
-                    highlights += 1;
-                    assert!(panels.iter().any(|&(l,t,w,h)| x >= l && y >= t && r <= w && b <= h));
-                } else {
-                    panels.push((x,y,r,b));
-                }
-                return;
-            }
-        };
-        assert!(label.is_ascii() && label.len() <= 60);
-        let (width, top, bottom) = if let Some(bytes) = pack {
-            let desc = &parse_ui_header(bytes).unwrap().fonts[if large { 0 } else { 1 }];
-            let glyphs = ui_font_glyphs(bytes, desc).unwrap();
-            let (mut w, mut lo, mut hi) = (0i16, 272i16, 0i16);
-            for b in label.bytes() {
-                let g = glyphs[(b - UI_FONT_FIRST_CHAR) as usize];
-                if g.h > 0 && g.w > 0 {
-                    let gy = y + desc.ascent - g.oy as i16;
-                    lo = lo.min(gy);
-                    hi = hi.max(gy + g.h as i16 + 1);
-                }
-                w += g.advance as i16;
-            }
-            (w, lo, hi)
-        } else {
-            (8 * label.len() as i16, y, y + 8)
-        };
-        let x = if large { ((480 - width) / 2).max(28) } else { x };
-        let right = x + width;
-        assert!(x >= 0 && right <= 480 && top >= 0 && bottom <= 272, "off-screen {label}");
-        if !large && y < 240 {
-            assert!(panels.iter().any(|&(l,t,r,b)| x >= l && y >= t && right <= r && y < b),
-                    "outside panel: {label} at {x}..{right}");
-        }
-        for &(a, t, b, h, ref other) in &lines {
-            assert!(right <= a || x >= b || bottom <= t || top >= h, "{label} overlaps {other}");
-        }
-        lines.push((x, top, right, bottom, label.to_owned()));
-    });
-    assert_eq!(highlights, 1);
 }
 
 #[test]

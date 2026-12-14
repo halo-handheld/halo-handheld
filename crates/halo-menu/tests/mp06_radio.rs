@@ -3,6 +3,15 @@
 extern crate self as psp;
 #[path = "../../halo-psp/src/adhoc.rs"]
 mod adhoc;
+#[path = "../../halo-psp/src/mp_content.rs"]
+mod mp_content;
+#[path = "../../halo-psp/src/mp_backend.rs"]
+mod mp_backend;
+#[path = "mp06/card.rs"]
+mod card;
+use card::build_mission_path;
+#[path = "mp06/menu.rs"]
+mod menu;
 
 use adhoc::{group_name, Error, Phase, Radio, Room};
 use adhoc::Endpoint;
@@ -57,6 +66,7 @@ fn calls() -> Vec<&'static str> { device(|d| std::mem::take(&mut d.calls)) }
 #[allow(non_snake_case)]
 mod sys {
     use super::*;
+    pub use super::card::sys::*;
     pub unsafe fn sceKernelGetSystemTimeWide() -> i64 { NOW_US as i64 }
     pub unsafe fn sceNetAdhocctlGetPeerList(len: *mut i32, buf: *mut c_void) -> i32 {
         device(|d| {

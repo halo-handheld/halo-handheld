@@ -8,10 +8,8 @@
 #![cfg_attr(target_os = "psp", feature(asm_experimental_arch))]
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
-// Menu integration follows preflight tests. Never start WLAN at boot.
-#[allow(dead_code)]
 mod adhoc;
-#[allow(dead_code)]
+mod mp_backend;
 mod mp_content;
 mod hud;
 mod near_clip;
@@ -1258,6 +1256,11 @@ unsafe fn psp_main_inner() {
         MenuScreen::None
     };
     let mut menu = MenuState::new(start_screen, installed_mask, has_chk);
+    // Exclusive to the main thread for this game lifetime. Keep card scratch
+    // out of the PSP stack and separate from live mission and rendering data.
+    static mut MP_SCRATCH: mp_backend::Scratch = mp_backend::Scratch::new();
+    let platform = mp_backend::Platform::new(&mut *core::ptr::addr_of_mut!(MP_SCRATCH));
+    let mut multiplayer = halo_menu::lobby::network::Network::attach(&mut menu, platform);
     menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
     {
@@ -1394,6 +1397,10 @@ unsafe fn psp_main_inner() {
         } else {
             menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, in_any_cutscene)
         };
+        if previous_screen == MenuScreen::AdHocLobby || menu.screen == MenuScreen::AdHocLobby {
+            let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
+            multiplayer.frame(&mut menu, pad_tick, now_ms);
+        }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
         if let MenuAction::StartMission(id, diff) = menu_act {

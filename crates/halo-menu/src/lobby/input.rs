@@ -1,7 +1,7 @@
 //! Pad-driven lobby UI. Drafts belong to one controller, while the room owns
 //! confirmed rules and readiness. No rendering, sockets or campaign settings.
 
-use super::{Block, Bots, Launch, Lobby, Rules, Seat};
+use super::{Manifest, Block, Bots, Launch, Lobby, Rules, Seat};
 use crate::MenuPad;
 use halo_sim::controls::btn;
 use pack_format::campaign::{Difficulty, MpMode};
@@ -32,6 +32,8 @@ pub enum Effect {
     Load(Launch),
     Leave,
     Blocked(Block),
+    Unsupported,
+    LaunchUnavailable,
 }
 
 pub struct Controller {
@@ -42,6 +44,7 @@ pub struct Controller {
     draft: Rules,
     draft_revision: u32,
     available_maps: u16,
+    network: Option<Manifest>,
 }
 
 impl Controller {
@@ -52,7 +55,7 @@ impl Controller {
         pad.pressed(entry.buttons, entry.lx, entry.ly, true);
         Self {
             seat, pad, page: Page::Room, cursor: 0,
-            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
+            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX, network: None,
         }
     }
 
@@ -60,6 +63,18 @@ impl Controller {
         self.available_maps = mask;
         self
     }
+
+    pub(super) fn reseed(&mut self, input: InputTick) {
+        self.pad = MenuPad::new();
+        self.pad.pressed(input.buttons, input.lx, input.ly, true);
+    }
+
+    pub(super) fn restrict(&mut self, manifest: Manifest) {
+        self.available_maps = manifest.available();
+        self.network = Some(manifest);
+    }
+
+    pub(super) fn limits(&self) -> Option<Manifest> { self.network }
 
     pub fn seat(&self) -> Seat { self.seat }
     pub fn page(&self) -> Page { self.page }
@@ -107,6 +122,9 @@ impl Controller {
     }
 
     fn commit(&self, room: &mut Lobby, rules: Rules) -> Effect {
+        if let Some(limits) = self.network {
+            if limits.supports(rules).is_err() { return Effect::Unsupported; }
+        }
         let before = room.revision();
         match room.apply_rules(self.seat, rules) {
             Err(reason) => Effect::Blocked(reason),
@@ -130,6 +148,12 @@ impl Controller {
         let row = self.focused();
         let cross = press & btn::CROSS != 0;
         if self.page == Page::Room && (press & btn::START != 0 || (cross && row == Row::Start)) {
+            if self.network.is_some() {
+                return match room.can_start(self.seat) {
+                    Ok(()) => Effect::LaunchUnavailable,
+                    Err(reason) => Effect::Blocked(reason),
+                };
+            }
             return match room.begin_load(self.seat) {
                 Ok(launch) => Effect::Load(launch),
                 Err(reason) => Effect::Blocked(reason),
@@ -178,6 +202,9 @@ impl Controller {
                 adjust(&mut next, row, !cross && horizontal == btn::LEFT);
                 if self.available_maps & (next.map.mask()) == 0 {
                     return Effect::Blocked(Block::MapUnavailable);
+                }
+                if self.network.is_some_and(|m| !m.capabilities.supports(next)) {
+                    return Effect::Unsupported;
                 }
                 self.draft = next;
                 Effect::DraftChanged

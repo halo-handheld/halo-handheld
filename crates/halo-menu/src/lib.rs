@@ -138,6 +138,7 @@ pub struct MenuState {
     pub status_len: usize,
     pub status_ticks: u16,
     pad: MenuPad,
+    network: Option<lobby::network::Display>,
     room: Option<(lobby::Lobby, lobby::input::Controller)>,
 }
 
@@ -164,6 +165,7 @@ impl MenuState {
             status_len: 0,
             status_ticks: 0,
             pad: MenuPad::new(),
+            network: None,
             room: None,
         }
     }
@@ -303,6 +305,9 @@ impl MenuState {
         // Keep the outer edge detector current while the lobby owns focus,
         // otherwise a held confirmation can reopen the lobby on exit.
         if self.screen == MenuScreen::AdHocLobby {
+            if let Some(display) = &mut self.network {
+                if display.capture(pressed) { return MenuAction::Stay; }
+            }
             self.update_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] });
             return MenuAction::Stay;
         }
@@ -454,6 +459,7 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Forward;
                 } else if pressed & btn::CROSS != 0 {
                     match self.cursor {
+                        1 | 2 if self.network.is_some() => self.begin_network(self.cursor == 1),
                         1 => self.open_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] }),
                         2 => {
                             self.set_status("JOIN UNAVAILABLE - NETWORKING PENDING");

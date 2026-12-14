@@ -1,4 +1,4 @@
-//! Offline setup only. No peer can be admitted until the transport is wired in.
+//! Shared pad handling for preview and connected rooms.
 use super::input::{Controller, Effect};
 use super::{Lobby, Rules, Seat};
 use crate::{MenuScreen, MenuSfx, MenuState};
@@ -27,7 +27,7 @@ impl MenuState {
         self.last_sfx = MenuSfx::Forward;
     }
 
-    fn leave_lobby(&mut self) {
+    pub(super) fn leave_lobby(&mut self) {
         self.room = None;
         self.screen = MenuScreen::MultiplayerHome;
         self.cursor = 1;
@@ -47,8 +47,25 @@ impl MenuState {
             Effect::Moved | Effect::DraftChanged => MenuSfx::Cursor,
             Effect::Opened | Effect::Ready(_) | Effect::RulesChanged => MenuSfx::Forward,
             Effect::Back => MenuSfx::Back,
-            Effect::Leave => return self.leave_lobby(),
+            Effect::Leave => {
+                if let Some(display) = &mut self.network { display.cancel = true; }
+                else { return self.leave_lobby(); }
+                MenuSfx::Back
+            }
+            Effect::Unsupported => {
+                self.set_status("UNSUPPORTED IN THIS ROOM");
+                MenuSfx::Error
+            }
+            Effect::LaunchUnavailable => {
+                self.set_status("MATCH PLAY LOCKED");
+                MenuSfx::Error
+            }
             Effect::Blocked(reason) => {
+                if reason == super::Block::MapUnavailable {
+                    if let Some(display) = &mut self.network {
+                        display.missing = Some(room.rules().map.other());
+                    }
+                }
                 self.set_status(super::view::block_message(reason));
                 MenuSfx::Error
             }

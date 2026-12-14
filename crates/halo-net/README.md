@@ -26,3 +26,9 @@ The PSP currently hashes complete local packs. Its checks are deliberately conse
 HPLB v1 carries the simulation revision, two ordered map digests and capability flags. Address formats and display names stay local. Preserve the golden bytes or negotiate a new protocol version. Bump the simulation revision for incompatible gameplay changes. These compatibility checks do not authenticate internet users.
 
 Sharing the protocol does not establish a radio path. Cross-device play needs mutually reachable endpoints, for example compatible IP adapters on a LAN or a relay. Native PSP ad hoc remains a separately tested backend. No connectivity to another handheld platform has been demonstrated.
+
+## Reusing the menu
+
+[Network](../halo-menu/src/lobby/network.rs) is the optional menu coordinator. Implement its Backend trait to supply the adapter, local manifest, fresh seeds and user-facing failures. Attach once to a menu, feed input to MenuState, then service Network with the same sample and monotonic milliseconds. Service the exit frame as well. The first screen appears before storage I/O. The coordinator retains the manifest for scans, subscribes to no external threads and drops its adapter on exit.
+
+The [PSP backend](../halo-psp/src/mp_backend.rs) and [menu integration tests](../halo-menu/tests/mp06/menu.rs) demonstrate the frame order. A different frontend can drive the shared Link directly. Keep platform button codes, sound, fonts and screen sizes out of the shared protocol.
