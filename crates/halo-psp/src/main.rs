@@ -8,6 +8,9 @@
 #![cfg_attr(target_os = "psp", feature(asm_experimental_arch))]
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
+// MP-06a. Menu integration follows transport tests. Never start WLAN at boot.
+#[allow(dead_code)]
+mod adhoc;
 mod hud;
 mod near_clip;
 mod fp_renderer;

@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-05 complete
+# Multiplayer handoff · MP-06a complete
 
-**Resume at MP-05.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-06b.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,17 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-06a · Native radio lifecycle
+
+The [PSP adapter](crates/halo-psp/src/adhoc.rs) is declared in the game crate. No menu action opens it yet. Offline startup and the multiplayer launch guard are unchanged.
+
+- Open one `Radio::host(code, now_ms)` or `Radio::scan(now_ms)` on explicit user input. The game uses product `HBMP00001`, group `HP` plus six uppercase hex digits and port 27313. Link Check keeps `HBLC00001`, `LINKCHK` and 27312. Display the host code with `group_name(code)`.
+- Poll once per menu frame with wrapping monotonic milliseconds. Scans wait for the completion event. Up to 16 records are read and filtered by game group format and normal mode. Show `rooms()` and call `join(index, now_ms)` only for the user's selection. A connected socket still needs the MP-05 handshake. Never fill a player slot from a BSSID or a group name.
+- Drop the radio on cancel or exit. Fatal errors release the stack immediately. Scanning and connecting each have a ten-second deadline. The menu can wait indefinitely at a completed room list. Use a fresh instance to rescan. [PPSSPP's ad hoc control notes](https://www.ppsspp.org/docs/development/adhoc/adhocctl/) describe asynchronous shutdown and differences in group selection. Check rapid cancel and retry on actual devices before treating this as verified.
+- All 49 focused host tests passed, including eight [radio tests](crates/halo-menu/tests/mp06_radio.rs) that compile the adapter against simulated SDK calls. Use the MP-03 filters below plus `mp05_` and `mp06_`. PSP compilation, real SDK timing, emulator discovery and hardware validation remain pending.
+
+**Next checkpoint — MP-06b.** Add bounded, nonblocking PDP send and receive for MP-05. Cover no-data polls, malformed or oversized packets, endpoint filtering and cancellation in host tests. Keep the PSP build on hold.
+
 ## MP-05 · Independent host and guest lobbies
 
 [Guest state machine](crates/halo-menu/src/lobby/protocol/guest.rs) and [host admission](crates/halo-menu/src/lobby/protocol/admission.rs) now exchange protocol v1 datagrams through a [deterministic test transport](crates/halo-menu/tests/mp05_link.rs). No socket or PSP build was used. The live menu remains setup-only.
@@ -29,8 +40,6 @@ The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), t
 - Guest confirmation applies to the exact offered rules. A changed offer needs another confirmation. Both sides repeat absolute state at 500 ms intervals when needed. Guest input stays local until the host catches up. Host readiness remains authoritative for launch. Reset readiness on revision changes.
 - Five seconds of silence closes the pre-match link. Use separate deadlines during map loading. A dropped Leave releases the seat by timeout. Hosts remember the four most recent departed endpoint and attempt pairs, preventing delayed Hello retries from reserving their old seats. Cancelling before receiving any offer leaves the unknown reservation to expire.
 - All 41 focused host tests passed. Run the MP-03 command sequence with the additional filter `mp05_` for eight transport cases. No radio, real peer, emulator or hardware behavior has been verified.
-
-**Next checkpoint — MP-06.** Integrate native ad hoc group discovery and cleanup separately from gameplay. Keep the diagnostic and game identifiers distinct. Start with a small testable lifecycle change and preserve the setup-only launch guard. Check the user's build instructions before hardware or emulator validation.
 
 ## MP-04 · Pre-match protocol and host admission
 
@@ -85,7 +94,8 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-06 | Connect native ad hoc discovery and teardown independently of gameplay. | The diagnostic and game use distinct IDs. Validate in the emulator and on the PSP pair when available. |
+| MP-06b | Carry lobby messages over bounded PDP calls. | The host test transport exercises both directions and recovers from idle polls and malformed packets. |
+| MP-06c | Connect Host, Join and Cancel with real pack fingerprints and peer selection. | Keep launch blocked. Validate discovery, handshake and repeated cleanup on the emulator and PSP pair when authorized and available. |
 | MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |
 | MP-08 | Connect synchronized loads, 1v1, scoring and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
 
