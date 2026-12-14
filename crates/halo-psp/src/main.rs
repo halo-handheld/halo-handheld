@@ -2026,10 +2026,10 @@ unsafe fn psp_main_inner() {
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
 
         let zoom_mul = match player.zoom_level { 2 => 2.6f32, 1 => 1.5f32, _ => if player.scoped { 1.5f32 } else { 1.0f32 } };
-        // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog; Silent Cartographer (b30)
-        // keeps authentic Halo CE ocean coastal mist active during both the aerial opening cutscene and island gameplay
-        // so distant backside island terrain & props dissolve smoothly into mist instead of overwhelming the PSP GE!
-        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || (hs_cam_active && active_mission_id != 3);
+        // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog; Halo (a30) keeps alpine valley
+        // horizon mist active (smoothing distant mountain-rise pine trees & cutting GE load) and Silent Cartographer
+        // (b30) keeps authentic Halo CE ocean coastal mist active during both cutscene and island gameplay!
+        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || (hs_cam_active && active_mission_id != 1 && active_mission_id != 3);
         let (mut near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if hs_cam_active && is_outdoor && active_mission_id == 3 {
@@ -2041,6 +2041,9 @@ unsafe fn psp_main_inner() {
                 // Inside Echo 419 approaching beach (t=10.5..34s): exact same fog_end as beach gameplay -> zero transition pop!
                 (0.04f32, 48.0f32, 138.0f32, 148.0f32)
             }
+        } else if hs_cam_active && is_outdoor && active_mission_id == 1 {
+            // Halo (a30) canyon flyover cutscene: gentle alpine mist softens distant mountain-ridge trees
+            (0.04f32, 58.0f32, 155.0f32, 172.0f32)
         } else if hs_cam_active && is_outdoor {
             (0.04f32, 140.0f32, 280.0f32, 360.0f32)
         } else if hs_cam_active {
@@ -2049,6 +2052,10 @@ unsafe fn psp_main_inner() {
         } else if is_outdoor {
             if active_mission_id == 3 {
                 (0.48f32, 48.0f32 * zoom_mul, 138.0f32 * zoom_mul, 148.0f32 * zoom_mul)
+            } else if active_mission_id == 1 {
+                // Halo (a30): alpine valley mist starts past close combat (28 wu) and reaches 100% opaque at 94 wu,
+                // smoothly dissolving distant mountain-rise pine trees & ridges while halving far prop/BSP GE load!
+                (0.48f32, 28.0f32 * zoom_mul, 94.0f32 * zoom_mul, 102.0f32 * zoom_mul)
             } else {
                 let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
                     72.0f32
