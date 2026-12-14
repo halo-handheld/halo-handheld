@@ -5,7 +5,9 @@ extern crate self as psp;
 mod adhoc;
 
 use adhoc::{group_name, Error, Phase, Radio, Room};
+use halo_menu::lobby::protocol::Endpoint;
 use std::{cell::RefCell, ffi::c_void, mem::size_of, ptr, sync::{Mutex, MutexGuard}};
+use std::collections::VecDeque;
 
 fn clear_fpu_traps() {}
 
@@ -27,6 +29,10 @@ struct Device {
     found: Vec<(Room, i32)>,
     selected: Option<Room>,
     malformed: u8,
+    rx: VecDeque<(Endpoint, Vec<u8>)>,
+    tx: Vec<(Endpoint, Vec<u8>)>,
+    blocked: bool,
+    reported_len: Option<i32>,
 }
 
 thread_local! { static DEVICE: RefCell<Device> = RefCell::default(); }
@@ -135,9 +141,43 @@ mod sys {
         assert_eq!((port, size, flag), (27313, 8192, 0));
         match record("PDP") { 0 => 7, err => err }
     }
+    const WOULD_BLOCK: i32 = 0x80410709u32 as i32;
+
+    pub unsafe fn sceNetAdhocPdpSend(id: i32, mac: *mut u8, port: u16, data: *mut c_void,
+                                    len: u32, timeout: u32, nonblock: i32) -> i32 {
+        assert_eq!((id, timeout, nonblock), (7, 0, 1));
+        let rc = record("send");
+        if rc < 0 { return rc; }
+        device(|d| {
+            if d.blocked { return WOULD_BLOCK; }
+            let dst = Endpoint { mac: mac.cast::<[u8; 6]>().read(), port };
+            d.tx.push((dst, std::slice::from_raw_parts(data.cast(), len as usize).to_vec()));
+            0
+        })
+    }
+    pub unsafe fn sceNetAdhocPdpRecv(id: i32, mac: *mut u8, port: *mut u16, data: *mut c_void,
+                                    len: *mut c_void, timeout: u32, nonblock: i32) -> i32 {
+        assert_eq!((id, timeout, nonblock), (7, 0, 1));
+        let rc = record("recv");
+        if rc < 0 { return rc; }
+        device(|d| {
+            let Some((source, bytes)) = d.rx.front() else { return WOULD_BLOCK };
+            mac.cast::<[u8; 6]>().write(source.mac);
+            *port = source.port;
+            let capacity = len.cast::<i32>().read();
+            assert_eq!(capacity, 1200);
+            len.cast::<i32>().write(d.reported_len.take().unwrap_or(bytes.len() as i32));
+            if bytes.len() > capacity as usize { return 0x80400706u32 as i32; }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());
+            d.rx.pop_front();
+            0
+        })
+    }
     pub unsafe fn sceNetAdhocPdpDelete(id: i32, flag: i32) -> i32 {
         assert_eq!((id, flag), (7, 0));
-        record("-PDP")
+        let rc = record("-PDP");
+        if rc == 0 { device(|d| d.rx.clear()); }
+        rc
     }
     pub unsafe fn sceNetAdhocctlDisconnect() -> i32 { record("-group") }
     pub unsafe fn sceNetAdhocctlDelHandler(id: i32) -> i32 {
@@ -151,6 +191,9 @@ mod sys {
         record(match module { NetModule::NetCommon => "-common", NetModule::NetAdhoc => "-module" })
     }
 }
+
+#[path = "mp06/transport.rs"]
+mod transport;
 
 const CLEAN: [&str; 8] = [
     "-PDP", "-group", "-handler", "-control", "-adhoc", "-net", "-module", "-common",

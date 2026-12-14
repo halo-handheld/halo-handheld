@@ -3,6 +3,9 @@
 use core::{ffi::c_void, mem::size_of, ptr, sync::atomic::{AtomicU32, Ordering}};
 use psp::sys::{self, NetModule, SceNetAdhocctlScanInfo as Scan};
 
+#[path = "adhoc/link.rs"]
+pub mod link;
+
 pub const PORT: u16 = 27313;
 const PRODUCT: [u8; 9] = *b"HBMP00001";
 const MAX_ROOMS: usize = 16;
@@ -20,6 +23,8 @@ pub enum Error {
     Timeout,
     BadScan,
     InvalidSelection,
+    InvalidPeer,
+    Protocol(halo_menu::lobby::protocol::Error),
     Closed,
 }
 type Result<T> = core::result::Result<T, Error>;
@@ -89,6 +94,7 @@ struct Stack {
     handler: Option<i32>,
     active: bool,
     socket: Option<i32>,
+    local_mac: [u8; 6],
 }
 
 impl Stack {
@@ -120,6 +126,14 @@ impl Stack {
             ))?);
         }
         Ok(stack)
+    }
+
+    fn bind(&mut self) -> Result<()> {
+        let mut mac = self.local_mac;
+        self.socket = Some(checked("PDP", unsafe {
+            sys::sceNetAdhocPdpCreate(mac.as_mut_ptr(), PORT, 8192, 0)
+        })?);
+        Ok(())
     }
 
     fn event(&self) -> Result<u32> {
@@ -234,11 +248,8 @@ impl Radio {
                 if self.phase == Phase::Connected {
                     if state != 1 { return Err(Error::LinkLost); }
                 } else if state == 1 {
-                    let mut mac = [0; 6];
-                    checked("MAC", unsafe { sys::sceWlanGetEtherAddr(mac.as_mut_ptr()) })?;
-                    stack.socket = Some(checked("PDP", unsafe {
-                        sys::sceNetAdhocPdpCreate(mac.as_mut_ptr(), PORT, 8192, 0)
-                    })?);
+                    checked("MAC", unsafe { sys::sceWlanGetEtherAddr(stack.local_mac.as_mut_ptr()) })?;
+                    stack.bind()?;
                     self.phase = Phase::Connected;
                 } else if expired {
                     return Err(Error::Timeout);

@@ -42,6 +42,7 @@ impl Guest {
     }
 
     pub fn phase(&self) -> Phase { self.phase }
+    pub fn host(&self) -> Endpoint { self.host }
 
     fn active(&self) -> bool {
         matches!(self.phase, Phase::Joining | Phase::Offered(_) | Phase::Accepting(_) | Phase::Joined)
