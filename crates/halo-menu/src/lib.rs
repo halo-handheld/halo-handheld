@@ -19,6 +19,8 @@ pub enum MenuScreen {
     None,
     MainMenu,
     MissionSelect,
+    MultiplayerHome,
+    AdHocLobby,
     MultiplayerSelect,
     MultiplayerSetup,
     DifficultySelect,
@@ -136,6 +138,7 @@ pub struct MenuState {
     pub status_len: usize,
     pub status_ticks: u16,
     pad: MenuPad,
+    room: Option<(lobby::Lobby, lobby::input::Controller)>,
 }
 
 impl MenuState {
@@ -161,6 +164,7 @@ impl MenuState {
             status_len: 0,
             status_ticks: 0,
             pad: MenuPad::new(),
+            room: None,
         }
     }
 
@@ -173,6 +177,8 @@ impl MenuState {
     pub fn is_frontend(&self) -> bool {
         match self.screen {
             MenuScreen::MainMenu
+            | MenuScreen::MultiplayerHome
+            | MenuScreen::AdHocLobby
             | MenuScreen::MultiplayerSelect
             | MenuScreen::MultiplayerSetup
             | MenuScreen::DifficultySelect => true,
@@ -249,6 +255,8 @@ impl MenuState {
             MenuScreen::None => 0,
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
+            MenuScreen::MultiplayerHome => 4,
+            MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 3,                      // Blood Gulch, Battle Creek, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
@@ -290,6 +298,13 @@ impl MenuState {
 
         if self.status_ticks > 0 {
             self.status_ticks -= 1;
+        }
+
+        // Keep the outer edge detector current while the lobby owns focus,
+        // otherwise a held confirmation can reopen the lobby on exit.
+        if self.screen == MenuScreen::AdHocLobby {
+            self.update_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] });
+            return MenuAction::Stay;
         }
 
         // In gameplay: Start (or R / PC Enter) skips active cutscene; Start opens Pause Menu (Step 9.1!)
@@ -378,7 +393,7 @@ impl MenuState {
                         }
                         2 => {
                             self.return_screen = MenuScreen::MainMenu;
-                            self.screen = MenuScreen::MultiplayerSelect;
+                            self.screen = MenuScreen::MultiplayerHome;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Forward;
                         }
@@ -427,10 +442,34 @@ impl MenuState {
                     }
                 }
             }
+            MenuScreen::AdHocLobby => {} // handled before the generic menu cursor
+            MenuScreen::MultiplayerHome => {
+                if back || (confirm && self.cursor == 3) {
+                    self.screen = MenuScreen::MainMenu;
+                    self.cursor = 2;
+                    self.last_sfx = MenuSfx::Back;
+                } else if confirm && self.cursor == 0 {
+                    self.screen = MenuScreen::MultiplayerSelect;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Forward;
+                } else if pressed & btn::CROSS != 0 {
+                    match self.cursor {
+                        1 => self.open_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] }),
+                        2 => {
+                            self.set_status("JOIN UNAVAILABLE - NETWORKING PENDING");
+                            self.last_sfx = MenuSfx::Error;
+                        }
+                        _ => {}
+                    }
+                }
+                if self.screen != MenuScreen::MultiplayerHome || self.last_sfx == MenuSfx::Cursor {
+                    self.status_ticks = 0;
+                }
+            }
             MenuScreen::MultiplayerSelect => {
                 if back {
-                    self.screen = self.return_screen;
-                    self.cursor = 2;
+                    self.screen = MenuScreen::MultiplayerHome;
+                    self.cursor = 0;
                     self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     match self.cursor {
@@ -451,8 +490,8 @@ impl MenuState {
                             }
                         }
                         _ => {
-                            self.screen = self.return_screen;
-                            self.cursor = 2;
+                            self.screen = MenuScreen::MultiplayerHome;
+                            self.cursor = 0;
                             self.last_sfx = MenuSfx::Back;
                         }
                     }

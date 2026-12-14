@@ -41,6 +41,7 @@ pub struct Controller {
     cursor: usize,
     draft: Rules,
     draft_revision: u32,
+    available_maps: u16,
 }
 
 impl Controller {
@@ -51,8 +52,13 @@ impl Controller {
         pad.pressed(entry.buttons, entry.lx, entry.ly, true);
         Self {
             seat, pad, page: Page::Room, cursor: 0,
-            draft: Rules::DUEL, draft_revision: 0,
+            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
         }
+    }
+
+    pub fn with_available_maps(mut self, mask: u16) -> Self {
+        self.available_maps = mask;
+        self
     }
 
     pub fn seat(&self) -> Seat { self.seat }
@@ -168,7 +174,12 @@ impl Controller {
             }
             Row::Map | Row::Mode | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
                 if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
-                adjust(&mut self.draft, row, !cross && horizontal == btn::LEFT);
+                let mut next = self.draft;
+                adjust(&mut next, row, !cross && horizontal == btn::LEFT);
+                if self.available_maps & (1 << next.map_id) == 0 {
+                    return Effect::Blocked(Block::MapUnavailable);
+                }
+                self.draft = next;
                 Effect::DraftChanged
             }
             Row::Leave if cross && self.page == Page::ConfirmLeave => Effect::Leave,

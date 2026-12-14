@@ -3,6 +3,8 @@
 //! Local practice uses its own MpMatchConfig and never passes through this module.
 
 pub mod input;
+mod frontend;
+pub mod view;
 
 use pack_format::campaign::{Difficulty, MpMatchConfig, MpMode, BATTLE_CREEK_MISSION_ID};
 
@@ -57,6 +59,7 @@ pub enum Block {
     HostOnly,
     MissingGuest,
     InvalidRules,
+    MapUnavailable,
     StaleRevision,
     NotReady,
     Loading,

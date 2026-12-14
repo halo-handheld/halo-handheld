@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-02 complete
+# Multiplayer handoff · MP-03 complete
 
-**Resume at MP-03.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-04.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,9 +21,20 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-03 · Menu and 480 × 272 lobby
+
+Multiplayer now routes through Local Practice, Host Ad Hoc (setup only), Join Ad Hoc (unavailable) and Back. The local map and bot launcher is unchanged. No radio discovery, peer or network launch exists yet. Keep Join disabled until the transport works.
+
+- [Frontend](crates/halo-menu/src/lobby/frontend.rs) owns the room lifecycle. A fresh host defaults to Battle Creek with zero bots, falls back to Blood Gulch if it is the only installed multiplayer map and rejects uninstalled maps. A guest seat stays open even when the optional bot presets are selected.
+- [Layout](crates/halo-menu/src/lobby/view.rs) emits the roster, focused actions, blocked reason, rules and exit confirmation. [PSP menu adapter](crates/halo-psp/src/menu_ui.rs) uses the existing panel, font and highlight functions. The main checkout has moved since the fork. Reconcile the PSP menu changes at integration.
+- [Five MP-03 tests](crates/halo-menu/tests/multiplayer_ui.rs) and 19 regression tests passed. Repeat with filters `multiplayer_ui`, `lobby::`, `phase9_menu_tests`, `difficulty_launch` and `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` for the installed font metrics. Without this variable the layout test checks the fallback font only.
+- Host previews used real draw commands, local UI fonts and selection art against a plain backdrop. PSP compilation, live ring rendering, PPSSPP verification and hardware testing remain deferred. No EBOOT was built or staged.
+
+**Next commit — MP-04 only.** Work on versioned message encoding and admission tests. Keep it separate from the UI and PSP runtime. Do not remove the setup-only launch guard until both players can load in sync.
+
 ## MP-02 · Lobby controls
 
-[Controller](crates/halo-menu/src/lobby/input.rs) now owns per-seat focus, rule drafts, input edges and leave confirmation. It uses the same directional repeat and analog thresholds as the offline menu. It has no reference to offline settings. It is host-tested only. No network, game menu integration, rendering or PSP build yet.
+[Controller](crates/halo-menu/src/lobby/input.rs) now owns per-seat focus, rule drafts, input edges and leave confirmation. It uses the same directional repeat and analog thresholds as the offline menu. It has no reference to offline settings. MP-03 connects it to the host setup screen.
 
 - Construct with `Controller::new(seat, entry_sample)` using the actual tick that opened the room. Supply centered axes (128, 128) for a neutral stick. Feed one sample per tick to `update`. The guest controller currently exercises a shared host-side lobby in tests. Future network code must route guest intent to the host.
 - Render `page()`, `rows()`, `focused()` and `displayed_rules(&room)`. Use `room.can_start(controller.seat())` for the blocked reason. Keep an empty guest seat visible. Never invent a peer or start a solo match through this path.
@@ -34,7 +45,7 @@ All 18 focused tests passed, including 7 new [pad tests](crates/halo-menu/src/lo
 
 ## MP-01 · Host lobby rules
 
-[halo-menu/src/lobby.rs](crates/halo-menu/src/lobby.rs) is a small, allocation-free host state machine exported by [halo-menu](crates/halo-menu/src/lib.rs). The live game does not call it yet. There are no changes to offline menus, rendering or networking.
+[halo-menu/src/lobby.rs](crates/halo-menu/src/lobby.rs) is a small, allocation-free host state machine exported by [halo-menu](crates/halo-menu/src/lib.rs). MP-03 uses it in the setup menu. Network gameplay remains pending.
 
 - New room defaults to Battle Creek, Slayer, 15 points and Bots Off. Both human seats are required. Optional presets allow one or two FFA bots or a balanced pair in Team Slayer.
 - Only the host can commit valid rules and freeze a launch. A changed roster or rule revision clears both confirmations. A departure reopens the guest seat, including during loading.
@@ -53,7 +64,6 @@ python3 tools/dev.py temp
 
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
-| MP-03 | Add screen navigation and a 480 × 272 lobby renderer. | The open human seat and blocked Start reason are visible. Never fabricate a guest. Defer visual signoff until an emulator run is authorized. |
 | MP-04 | Define a bounded two-peer message codec and session admission rules. | Host round-trip tests reject malformed, stale and reordered messages, including old readiness for the same revision. |
 | MP-05 | Drive two lobby controllers over a local test transport. | Simulated join, rule change, cancellation, disconnect and rejoin converge under duplicate and dropped messages. |
 | MP-06 | Connect native ad hoc discovery and teardown independently of gameplay. | The diagnostic and game use distinct IDs. Validate in the emulator and on the PSP pair when available. |

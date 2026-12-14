@@ -132,7 +132,7 @@ pub unsafe fn draw_menu(
             let items = [
                 "CAMPAIGN",
                 "MISSION SELECT",
-                "MULTIPLAYER (BOTS)",
+                "MULTIPLAYER",
                 "CONTROLS & SETTINGS",
                 if menu.has_checkpoint {
                     "LOAD CHECKPOINT"
@@ -240,9 +240,26 @@ pub unsafe fn draw_menu(
             );
         }
 
+        MenuScreen::MultiplayerHome | MenuScreen::AdHocLobby => {
+            use halo_menu::lobby::view::{draw_frontend, Draw, Ink};
+            draw_frontend(menu, |item| match item {
+                Draw::Header(text) => draw_screen_header(text),
+                Draw::Panel(x, y, right, bottom) => draw_halo_panel(x, y, right, bottom),
+                Draw::Focus(x, y, right, bottom) => draw_selection_bar(x, y, right, bottom),
+                Draw::Text(x, y, ink, text) => {
+                    let color = match ink {
+                        Ink::Label => COL_HALO_TEXT,
+                        Ink::Selected => COL_HALO_SEL_TEXT,
+                        Ink::Header => COL_HALO_HEADER,
+                        Ink::Muted => COL_HALO_MUTED,
+                        Ink::Gold => COL_HALO_GOLD,
+                    };
+                    draw_text_small(x, y, color, text);
+                }
+            });
+        }
         MenuScreen::MultiplayerSelect => {
-            draw_halo_panel(48, 22, 432, 62);
-            draw_text_large(96, 34, COL_HALO_HEADER, "MULTIPLAYER (SLAYER BOTS)");
+            draw_screen_header("LOCAL PRACTICE");
 
             draw_halo_panel(48, 78, 432, 222);
             let sy = 96 + (menu.cursor as i16) * 28;
