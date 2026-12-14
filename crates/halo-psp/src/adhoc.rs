@@ -8,6 +8,12 @@ pub mod link;
 #[path = "adhoc/peers.rs"]
 pub mod peers;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint {
+    pub mac: [u8; 6],
+    pub port: u16,
+}
+
 pub const PORT: u16 = 27313;
 const PRODUCT: [u8; 9] = *b"HBMP00001";
 const MAX_ROOMS: usize = 16;
@@ -27,7 +33,7 @@ pub enum Error {
     BadPeers,
     InvalidSelection,
     InvalidPeer,
-    Protocol(halo_menu::lobby::protocol::Error),
+    Protocol(halo_net::lobby::protocol::Error),
     Closed,
 }
 type Result<T> = core::result::Result<T, Error>;
@@ -43,8 +49,7 @@ fn wlan() -> Result<()> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase { Scanning, Rooms, Connecting, Connected }
+pub use halo_net::discovery::Stage as Phase;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Room {

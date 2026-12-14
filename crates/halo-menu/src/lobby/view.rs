@@ -3,7 +3,7 @@
 use super::input::{Controller, Page, Row};
 use super::{Block, Bots, Lobby, Rules, Seat};
 use crate::{MenuScreen, MenuState};
-use pack_format::campaign::{MpMode, BATTLE_CREEK_MISSION_ID};
+use pack_format::campaign::MpMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink { Label, Selected, Header, Muted, Gold }
@@ -32,7 +32,7 @@ pub(super) fn block_message(reason: Block) -> &'static str {
 }
 
 fn map_name(r: Rules) -> &'static str {
-    if r.map_id == BATTLE_CREEK_MISSION_ID { "BATTLE CREEK" } else { "BLOOD GULCH" }
+    if r.map == super::Map::BattleCreek { "BATTLE CREEK" } else { "BLOOD GULCH" }
 }
 
 fn mode(r: Rules) -> &'static str {

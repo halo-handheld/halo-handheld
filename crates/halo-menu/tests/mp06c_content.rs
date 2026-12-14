@@ -3,7 +3,7 @@ extern crate self as psp;
 #[path = "../../halo-psp/src/mp_content.rs"]
 mod content;
 use content::{Catalog, Failure};
-use halo_menu::lobby::{protocol::{Admission, Endpoint, Guest, Message, Refusal, MAX_PACKET},
+use halo_menu::lobby::{protocol::{Admission, Map, Guest, Message, Refusal, MAX_PACKET},
                        Lobby, Rules};
 use std::{cell::RefCell, collections::HashMap, ffi::{c_void, CStr}, path::PathBuf};
 
@@ -118,8 +118,8 @@ fn prepare() -> Catalog {
 fn mp06c_digest_covers_all_files_handles_partial_reads_and_caches_manifest() {
     install(None);
     let first = prepare().manifest();
-    assert_ne!(first.battle_creek, 0);
-    assert_ne!(first.battle_creek, first.blood_gulch);
+    assert_ne!(first.maps[Map::BattleCreek], 0);
+    assert_ne!(first.maps[Map::BattleCreek], first.maps[Map::BloodGulch]);
     card(|c| c.max_read = Some(31));
     let cached = Catalog::prepare(&mut Scratch([0; 16384]).0[..1024]);
     let reads = card(|c| c.reads);
@@ -130,8 +130,8 @@ fn mp06c_digest_covers_all_files_handles_partial_reads_and_caches_manifest() {
         let path = format!("beavercreek/{file}");
         card(|c| c.files.get_mut(&path).unwrap()[8192] ^= 1);
         let remote = prepare().manifest();
-        assert_ne!(remote.battle_creek, first.battle_creek);
-        assert_eq!(remote.blood_gulch, first.blood_gulch);
+        assert_ne!(remote.maps[Map::BattleCreek], first.maps[Map::BattleCreek]);
+        assert_eq!(remote.maps[Map::BloodGulch], first.maps[Map::BloodGulch]);
         assert_eq!(first.check(remote, Rules::DUEL), Err(Refusal::Map));
         card(|c| c.files.get_mut(&path).unwrap()[8192] ^= 1);
     }
@@ -151,9 +151,9 @@ fn mp06c_one_missing_or_invalid_map_does_not_disable_the_other() {
             }
         });
         let packs = prepare();
-        assert_eq!(packs.battle_creek.unwrap_err().file, "shared.hpak");
-        assert_eq!(packs.manifest().battle_creek, 0);
-        assert_ne!(packs.manifest().blood_gulch, 0);
+        assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().file, "shared.hpak");
+        assert_eq!(packs.manifest().maps[Map::BattleCreek], 0);
+        assert_ne!(packs.manifest().maps[Map::BloodGulch], 0);
     }
 }
 
@@ -164,12 +164,12 @@ fn mp06c_card_errors_release_descriptor_and_retry_with_no_stale_digest() {
                              ("seek", Failure::Size), ("close", Failure::Close(-12))] {
         card(|c| c.fault = Some(name));
         let packs = prepare();
-        assert_eq!(packs.battle_creek.unwrap_err().reason, expected);
-        assert_eq!(packs.manifest().blood_gulch, 0);
+        assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().reason, expected);
+        assert_eq!(packs.manifest().maps[Map::BloodGulch], 0);
     }
     card(|c| c.fault = None);
-    assert!(prepare().battle_creek.is_ok());
-    assert_eq!(Catalog::prepare(&mut [0; 1]).battle_creek.unwrap_err().reason, Failure::Scratch);
+    assert!(prepare().maps[Map::BattleCreek].is_ok());
+    assert_eq!(Catalog::prepare(&mut [0; 1]).maps[Map::BattleCreek].unwrap_err().reason, Failure::Scratch);
 }
 
 #[test]
@@ -183,10 +183,10 @@ fn mp06c_admission_rejects_same_size_pack_change_without_reserving_the_seat() {
         (1, prepare().manifest(), Message::Reject(Refusal::Map)),
         (2, original, Message::Offer(room.rules())),
     ] {
-        let mut guest = Guest::new(Endpoint { mac: [4; 6], port: 27313 }, content, attempt, 0).unwrap();
+        let mut guest = Guest::new(1u8, content, attempt, 0).unwrap();
         let mut buf = [0; MAX_PACKET];
         let hello = guest.poll(&mut Lobby::new(), 0).unwrap();
-        let reply = host.receive(&mut room, Endpoint { mac: [8; 6], port: 27313 },
+        let reply = host.receive(&mut room, 2u8,
                                  0, hello.encode(&mut buf).unwrap()).unwrap().unwrap();
         assert_eq!(reply.message, expected);
         assert!(!room.has_guest());
@@ -198,7 +198,7 @@ fn mp06c_installed_pack_preflight_when_test_directory_is_supplied() {
     let Some(root) = std::env::var_os("HALO_TEST_PACKS") else { return };
     install(Some(root.into()));
     let packs = prepare();
-    assert_ne!(packs.battle_creek.unwrap(), 0);
-    assert_ne!(packs.blood_gulch.unwrap(), 0);
+    assert_ne!(packs.maps[Map::BattleCreek].unwrap(), 0);
+    assert_ne!(packs.maps[Map::BloodGulch].unwrap(), 0);
     assert_eq!(prepare().manifest(), packs.manifest());
 }

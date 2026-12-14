@@ -1,0 +1,266 @@
+//! Host-side state for a two-human ad hoc room. The caller owns peer admission,
+//! checks the session and maps the sender to a seat before applying an action.
+//! Local practice uses its own MpMatchConfig and never passes through this module.
+
+pub mod protocol;
+mod content;
+pub use content::{Capabilities, Manifest, Map, Maps};
+
+use pack_format::campaign::{Difficulty, MpMode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    Host,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bots {
+    Off,
+    One(Difficulty),
+    Two(Difficulty),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    pub map: Map,
+    pub mode: MpMode,
+    pub score_limit: u16,
+    pub bots: Bots,
+}
+
+impl Rules {
+    pub const DUEL: Self = Self {
+        map: Map::BattleCreek,
+        mode: MpMode::SlayerFfa,
+        score_limit: 15,
+        bots: Bots::Off,
+    };
+
+    fn valid(self) -> bool {
+        matches!(self.score_limit, 15 | 25 | 50)
+            && !matches!((self.mode, self.bots), (MpMode::TeamSlayer, Bots::One(_)))
+    }
+
+    /// The two map spawn pools are separate from human seats. With two bots,
+    /// use one start from each pool. FFA still scores each participant alone.
+    pub const fn bot_counts(self) -> [u8; 2] {
+        match self.bots {
+            Bots::Off => [0, 0],
+            Bots::One(_) => [1, 0],
+            Bots::Two(_) => [1, 1],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    HostOnly,
+    MissingGuest,
+    InvalidRules,
+    MapUnavailable,
+    StaleRevision,
+    NotReady,
+    Loading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub revision: u32,
+    pub rules: Rules,
+}
+
+/// One room, from creation until launch or cancellation. Readiness is an
+/// absolute value, never a toggle, so duplicated confirmations are harmless.
+pub struct Lobby {
+    revision: u32,
+    rules: Rules,
+    guest_present: bool,
+    ready: [bool; 2],
+    loading: bool,
+}
+
+impl Lobby {
+    pub const fn new() -> Self {
+        Self {
+            revision: 1,
+            rules: Rules::DUEL,
+            guest_present: false,
+            ready: [false; 2],
+            loading: false,
+        }
+    }
+
+    pub fn revision(&self) -> u32 { self.revision }
+    pub fn rules(&self) -> Rules { self.rules }
+    pub fn loading(&self) -> bool { self.loading }
+    pub fn has_guest(&self) -> bool { self.guest_present }
+    pub fn is_ready(&self, seat: Seat) -> bool { self.ready[seat as usize] }
+
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.ready = [false; 2];
+        self.loading = false;
+    }
+
+    /// Call on an actual membership change. An occupied seat must be vacated
+    /// before admitting a different peer, even if both use the same nickname.
+    pub fn set_guest_present(&mut self, present: bool) {
+        if self.guest_present != present {
+            self.guest_present = present;
+            self.invalidate();
+        }
+    }
+
+    pub fn apply_rules(&mut self, seat: Seat, rules: Rules) -> Result<(), Block> {
+        if seat != Seat::Host { return Err(Block::HostOnly); }
+        if self.loading { return Err(Block::Loading); }
+        if !rules.valid() { return Err(Block::InvalidRules); }
+        if rules != self.rules {
+            self.rules = rules;
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    pub fn set_ready(&mut self, seat: Seat, revision: u32, ready: bool) -> Result<(), Block> {
+        if revision != self.revision { return Err(Block::StaleRevision); }
+        if self.loading { return Err(Block::Loading); }
+        if !self.guest_present { return Err(Block::MissingGuest); }
+        self.ready[seat as usize] = ready;
+        Ok(())
+    }
+
+    pub fn can_start(&self, seat: Seat) -> Result<(), Block> {
+        if seat != Seat::Host { return Err(Block::HostOnly); }
+        if self.loading { return Err(Block::Loading); }
+        if !self.guest_present { return Err(Block::MissingGuest); }
+        if self.ready != [true; 2] { return Err(Block::NotReady); }
+        Ok(())
+    }
+
+    /// Freeze the exact rules that were confirmed. Loading is still separate
+    /// from gameplay. Both map loads must finish before a countdown can begin.
+    pub fn begin_load(&mut self, seat: Seat) -> Result<Launch, Block> {
+        self.can_start(seat)?;
+        self.loading = true;
+        Ok(Launch { revision: self.revision, rules: self.rules })
+    }
+
+    pub fn cancel_load(&mut self, revision: u32) {
+        if self.loading && revision == self.revision {
+            self.invalidate();
+        }
+    }
+}
+
+impl Default for Lobby {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Seat::{Guest, Host};
+
+    fn paired() -> Lobby {
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room
+    }
+
+    fn ready_both(room: &mut Lobby) {
+        for seat in [Host, Guest] {
+            room.set_ready(seat, room.revision(), true).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_room_is_a_duel_independent_of_offline_defaults() {
+        let mut room = Lobby::new();
+        assert_eq!(room.rules().map, Map::BattleCreek);
+        assert_eq!(room.rules().mode, MpMode::SlayerFfa);
+        assert_eq!(room.rules().score_limit, 15);
+        assert_eq!(room.rules().bot_counts(), [0, 0]);
+        assert_eq!(room.begin_load(Host), Err(Block::MissingGuest));
+        assert_eq!(room.set_ready(Guest, room.revision(), true), Err(Block::MissingGuest));
+    }
+
+    #[test]
+    fn launch_once_only_after_both_confirm() {
+        let mut room = paired();
+        let rev = room.revision();
+        room.set_ready(Host, rev, true).unwrap();
+        room.set_ready(Host, rev, true).unwrap();
+        assert_eq!(room.begin_load(Host), Err(Block::NotReady));
+        room.set_ready(Guest, rev, true).unwrap();
+        room.set_ready(Guest, rev, false).unwrap();
+        assert_eq!(room.begin_load(Host), Err(Block::NotReady));
+        room.set_ready(Guest, rev, true).unwrap();
+        assert_eq!(room.begin_load(Guest), Err(Block::HostOnly));
+        assert_eq!(room.begin_load(Host), Ok(Launch { revision: rev, rules: Rules::DUEL }));
+        assert_eq!(room.begin_load(Host), Err(Block::Loading));
+        assert_eq!(room.apply_rules(Host, Rules::DUEL), Err(Block::Loading));
+        assert_eq!(room.set_ready(Guest, rev, false), Err(Block::Loading));
+    }
+
+    #[test]
+    fn bots_never_fill_a_human_seat_and_off_clears_both_counts() {
+        let mut room = Lobby::new();
+        let mut rules = Rules { bots: Bots::One(Difficulty::Normal), ..Rules::DUEL };
+        room.apply_rules(Host, rules).unwrap();
+        assert_eq!(room.rules().bot_counts(), [1, 0]);
+        rules.bots = Bots::Two(Difficulty::Normal);
+        rules.mode = MpMode::TeamSlayer;
+        room.apply_rules(Host, rules).unwrap();
+        assert_eq!(room.rules().bot_counts(), [1, 1]);
+        assert_eq!(room.begin_load(Host), Err(Block::MissingGuest));
+        room.set_guest_present(true);
+        ready_both(&mut room);
+        let old = room.revision();
+        room.apply_rules(Host, Rules::DUEL).unwrap();
+        assert!(!room.is_ready(Guest) && !room.is_ready(Host));
+        assert_eq!(room.set_ready(Guest, old, true), Err(Block::StaleRevision));
+        ready_both(&mut room);
+        assert_eq!(room.begin_load(Host).unwrap().rules.bot_counts(), [0, 0]);
+    }
+
+    #[test]
+    fn invalid_guest_and_noop_edits_preserve_the_agreement() {
+        let mut room = paired();
+        ready_both(&mut room);
+        let rev = room.revision();
+        assert_eq!(room.apply_rules(Guest, Rules::DUEL), Err(Block::HostOnly));
+        for rules in [
+            Rules { score_limit: 0, ..Rules::DUEL },
+            Rules { score_limit: 16, ..Rules::DUEL },
+            Rules { mode: MpMode::TeamSlayer, bots: Bots::One(Difficulty::Easy), ..Rules::DUEL },
+        ] {
+            assert_eq!(room.apply_rules(Host, rules), Err(Block::InvalidRules));
+        }
+        room.apply_rules(Host, Rules::DUEL).unwrap();
+        room.set_guest_present(true);
+        assert_eq!(room.revision(), rev);
+        assert_eq!(room.can_start(Host), Ok(()));
+    }
+
+    #[test]
+    fn disconnect_during_loading_requires_two_fresh_confirmations() {
+        let mut room = paired();
+        ready_both(&mut room);
+        let old = room.begin_load(Host).unwrap();
+        room.set_guest_present(false);
+        assert!(!room.has_guest());
+        assert_eq!(room.rules(), Rules::DUEL);
+        assert_eq!(room.can_start(Host), Err(Block::MissingGuest));
+        room.set_guest_present(true);
+        assert_eq!(room.set_ready(Guest, old.revision, true), Err(Block::StaleRevision));
+        assert_eq!(room.can_start(Host), Err(Block::NotReady));
+        ready_both(&mut room);
+        let new = room.begin_load(Host).unwrap();
+        room.cancel_load(old.revision);
+        assert_eq!(room.can_start(Host), Err(Block::Loading));
+        room.cancel_load(new.revision);
+        assert_eq!(room.can_start(Host), Err(Block::NotReady));
+    }
+}

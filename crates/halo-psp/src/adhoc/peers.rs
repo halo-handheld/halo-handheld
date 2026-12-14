@@ -1,7 +1,9 @@
 //! Candidates for an explicit host choice after joining a group. A group
 //! BSSID, a nickname, and enumeration order are all insufficient to pick one.
 use super::{checked, sys, Error, Radio, Result, PORT};
-use halo_menu::lobby::protocol::{Endpoint, CONTACT_TIMEOUT_MS};
+use super::Endpoint;
+use halo_net::discovery::Label;
+use halo_net::lobby::protocol::CONTACT_TIMEOUT_MS;
 
 // The pinned rust-psp PeerInfo ends in a u32. Firmware writes a u64 at
 // offset 144. Use the PSP wire layout even on a 64-bit test host.
@@ -13,14 +15,7 @@ struct Records([u8; RECORD * (LIMIT + 1)]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub endpoint: Endpoint,
-    label: [u8; 16],
-}
-
-impl Candidate {
-    pub fn nickname(&self) -> &str {
-        let end = self.label.iter().position(|&b| b == 0).unwrap_or(self.label.len());
-        core::str::from_utf8(&self.label[..end]).unwrap_or("").trim()
-    }
+    pub label: Label,
 }
 
 pub struct Candidates {
@@ -50,7 +45,7 @@ impl Radio {
         }
         let now = unsafe { sys::sceKernelGetSystemTimeWide() } as u64;
         let mut out = Candidates {
-            entries: [Candidate { endpoint: Endpoint { mac: [0; 6], port: PORT }, label: [0; 16] }; LIMIT],
+            entries: [Candidate { endpoint: Endpoint { mac: [0; 6], port: PORT }, label: Label::EMPTY }; LIMIT],
             count: 0,
         };
         let data = &buf.0[..bytes as usize];
@@ -77,12 +72,7 @@ impl Radio {
             {
                 continue;
             }
-            let mut label = [0; 16];
-            for (dst, &c) in label.iter_mut().zip(&row[4..132]) {
-                if c == 0 { break; }
-                *dst = if (32..=126).contains(&c) { c } else { b'?' };
-            }
-            out.entries[out.count] = Candidate { endpoint, label };
+            out.entries[out.count] = Candidate { endpoint, label: Label::new(&row[4..132]) };
             out.count += 1;
         }
         if offset != data.len() { return Err(Error::BadPeers); }

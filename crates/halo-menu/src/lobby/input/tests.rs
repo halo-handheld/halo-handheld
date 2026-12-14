@@ -1,4 +1,5 @@
 use super::*;
+use crate::lobby::Map;
 use crate::{MenuScreen, MenuState};
 
 fn pad(buttons: u32) -> InputTick {
@@ -96,7 +97,7 @@ fn apply_commits_once_and_discard_preserves_offline_and_room_settings() {
     focus(&mut host, &mut room, Row::Rules);
     tap(&mut host, &mut room, btn::CROSS);
     tap(&mut host, &mut room, btn::RIGHT);
-    assert_eq!(host.displayed_rules(&room).map_id, BLOOD_GULCH_MISSION_ID);
+    assert_eq!(host.displayed_rules(&room).map, Map::BloodGulch);
     assert_eq!(guest.displayed_rules(&room), Rules::DUEL);
     assert_eq!(tap(&mut host, &mut room, btn::START), Effect::None);
     tap(&mut host, &mut room, btn::CIRCLE);

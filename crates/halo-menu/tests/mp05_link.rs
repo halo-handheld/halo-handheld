@@ -2,17 +2,17 @@
 //! between independent controllers. Tests choose when (or if) to deliver each.
 use halo_menu::lobby::{
     input::{Controller, Effect},
-    protocol::{Admission, Endpoint, Error, Guest, Manifest, Message, Packet, Phase, Refusal,
+    protocol::{Admission, Maps, Capabilities, Error, Guest, Manifest, Message, Packet, Phase, Refusal,
                CONTACT_TIMEOUT_MS, MAX_PACKET, REFRESH_MS},
     Bots, Lobby, Rules, Seat,
 };
 use halo_sim::controls::btn::{CIRCLE, CROSS, DOWN};
 use pack_format::InputTick;
 
-const HOST: Endpoint = Endpoint { mac: [2; 6], port: 9001 };
-const GUEST: Endpoint = Endpoint { mac: [4; 6], port: 9001 };
+const HOST: u16 = 1;
+const GUEST: u16 = 2;
 const CONTENT: Manifest = Manifest {
-    simulation: 7, battle_creek: 11, blood_gulch: 10, team_slayer: true, bots: true,
+    simulation: 7, maps: Maps::new(11, 10), capabilities: Capabilities::ALL,
 };
 
 type Datagram = Vec<u8>;
@@ -44,8 +44,8 @@ impl Console {
 
 struct Link {
     now: u32,
-    server: Admission,
-    client: Guest,
+    server: Admission<u16>,
+    client: Guest<u16>,
     host: Console,
     guest: Console,
 }
@@ -275,7 +275,7 @@ fn mp05_bad_sources_and_duplicate_snapshots_cannot_keep_a_dead_host_alive() {
 #[test]
 fn mp05_rejection_and_cancel_before_offer_are_terminal() {
     let mut link = Link::new();
-    let bad = Manifest { battle_creek: 0, ..CONTENT };
+    let bad = Manifest { maps: Maps::new(0, 10), ..CONTENT };
     link.client = Guest::new(HOST, bad, 80, 0).unwrap();
     let hello = link.outbound();
     let reject = link.to_host(&hello).unwrap().unwrap();

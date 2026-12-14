@@ -5,7 +5,7 @@ extern crate self as psp;
 mod adhoc;
 
 use adhoc::{group_name, Error, Phase, Radio, Room};
-use halo_menu::lobby::protocol::Endpoint;
+use adhoc::Endpoint;
 use std::{cell::RefCell, ffi::c_void, mem::size_of, ptr, sync::{Mutex, MutexGuard}};
 use std::collections::VecDeque;
 

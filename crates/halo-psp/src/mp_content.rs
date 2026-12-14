@@ -1,9 +1,9 @@
 //! Read each installed multiplayer pack once before opening WLAN. Keep only
 //! Catalog for the menu visit. No pack reads in the lobby or network tick.
 use core::mem::size_of;
-use halo_menu::lobby::protocol::Manifest;
+use halo_net::lobby::{Manifest, Maps, Map, Capabilities};
 use pack_format::{
-    campaign::{mission_by_id, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID},
+    campaign::mission_by_id,
     prop_pack::{self, PackObjectName, PackPropModel, PackPropPlacement, PackPropTex, PropPackHeader},
     PackCluster, PackCollisionHeader, PackModel, PackModelTexture, PackTexture,
 };
@@ -32,8 +32,7 @@ pub struct Problem {
 type Digest = Result<u32, Problem>;
 
 pub struct Catalog {
-    pub battle_creek: Digest,
-    pub blood_gulch: Digest,
+    pub maps: Maps<Digest>,
 }
 
 impl Catalog {
@@ -41,19 +40,16 @@ impl Catalog {
     /// a live map slot. A problem with one installation leaves the other usable.
     pub fn prepare(scratch: &mut [u8]) -> Self {
         Self {
-            battle_creek: fingerprint(BATTLE_CREEK_MISSION_ID, scratch),
-            blood_gulch: fingerprint(BLOOD_GULCH_MISSION_ID, scratch),
+            maps: Maps::from_fn(|map| fingerprint(map, scratch)),
         }
     }
 
     pub fn manifest(&self) -> Manifest {
         Manifest {
             simulation: SIMULATION_REVISION,
-            battle_creek: self.battle_creek.unwrap_or(0),
-            blood_gulch: self.blood_gulch.unwrap_or(0),
+            maps: self.maps.map(|result| result.unwrap_or(0)),
             // Initial network capability is two humans in free-for-all.
-            team_slayer: false,
-            bots: false,
+            capabilities: Capabilities::DUEL,
         }
     }
 }
@@ -65,7 +61,8 @@ fn update(mut hash: u32, bytes: &[u8]) -> u32 {
     hash
 }
 
-fn fingerprint(id: u8, scratch: &mut [u8]) -> Digest {
+fn fingerprint(map: Map, scratch: &mut [u8]) -> Digest {
+    let id = map as u8;
     let mut hash = update(0x811c_9dc5, &[id]);
     let mut buf = [0; 96];
     for file in PACKS {

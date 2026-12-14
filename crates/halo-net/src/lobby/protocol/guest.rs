@@ -2,7 +2,7 @@
 //! drives only its Guest controller when joined, and supplies a fresh attempt ID
 //! on reconnect. No clock, allocation, queues or socket I/O inside the protocol.
 
-use super::{newer, Endpoint, Error, Manifest, Message, Packet, Refusal, Rules,
+use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             CONTACT_TIMEOUT_MS, REFRESH_MS};
 use crate::lobby::{Lobby, Seat};
 
@@ -17,8 +17,8 @@ pub enum Phase {
     TimedOut,
 }
 
-pub struct Guest {
-    host: Endpoint,
+pub struct Guest<A> {
+    host: A,
     local: Manifest,
     phase: Phase,
     attempt: u32,
@@ -31,8 +31,8 @@ pub struct Guest {
     sent_ready: bool,
 }
 
-impl Guest {
-    pub fn new(host: Endpoint, local: Manifest, attempt: u32, now: u32) -> Result<Self, Error> {
+impl<A: Copy + Eq> Guest<A> {
+    pub fn new(host: A, local: Manifest, attempt: u32, now: u32) -> Result<Self, Error> {
         if attempt == 0 { return Err(Error::Fields); }
         Ok(Self {
             host, local, attempt, phase: Phase::Joining, session: 0, revision: 0,
@@ -42,7 +42,7 @@ impl Guest {
     }
 
     pub fn phase(&self) -> Phase { self.phase }
-    pub fn host(&self) -> Endpoint { self.host }
+    pub fn host(&self) -> A { self.host }
 
     fn active(&self) -> bool {
         matches!(self.phase, Phase::Joining | Phase::Offered(_) | Phase::Accepting(_) | Phase::Joined)
@@ -105,7 +105,7 @@ impl Guest {
 
     /// Return an immediate reply only when the host repeats an already
     /// accepted offer. Changed terms always require a fresh confirmation.
-    pub fn receive(&mut self, room: &mut Lobby, source: Endpoint, now: u32, bytes: &[u8])
+    pub fn receive(&mut self, room: &mut Lobby, source: A, now: u32, bytes: &[u8])
         -> Result<Option<Packet>, Error>
     {
         self.expire(room, now);

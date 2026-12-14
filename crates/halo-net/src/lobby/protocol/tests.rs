@@ -2,10 +2,10 @@ use super::*;
 use crate::lobby::{Lobby, Seat};
 
 const BUILD: Manifest = Manifest {
-    simulation: 7, battle_creek: 11, blood_gulch: 10, team_slayer: true, bots: true,
+    simulation: 7, maps: Maps::new(11, 10), capabilities: Capabilities::ALL,
 };
-const A: Endpoint = Endpoint { mac: [2; 6], port: 9876 };
-const B: Endpoint = Endpoint { mac: [4; 6], port: 9876 };
+const A: u16 = 12;
+const B: u16 = 14;
 
 fn hello() -> Packet {
     Packet { session: 0, attempt: 5, sequence: 1, revision: 0, message: Message::Hello(BUILD) }
@@ -15,14 +15,14 @@ fn answer(offer: Packet, sequence: u32, message: Message) -> Packet {
     Packet { sequence, message, ..offer }
 }
 
-fn send(host: &mut Admission, room: &mut Lobby, src: Endpoint, ms: u32, pkt: Packet)
+fn send(host: &mut Admission<u16>, room: &mut Lobby, src: u16, ms: u32, pkt: Packet)
     -> Result<Option<Packet>, Error>
 {
     let mut buf = [0; MAX_PACKET];
     host.receive(room, src, ms, pkt.encode(&mut buf)?)
 }
 
-fn admitted() -> (Admission, Lobby, Packet) {
+fn admitted() -> (Admission<u16>, Lobby, Packet) {
     let mut host = Admission::new(BUILD, 900);
     let mut room = Lobby::new();
     let offer = send(&mut host, &mut room, A, 1, hello()).unwrap().unwrap();
@@ -135,18 +135,18 @@ fn incompatible_peers_do_not_reserve_the_seat() {
     let mut room = Lobby::new();
     for (manifest, reason) in [
         (Manifest { simulation: 8, ..BUILD }, Refusal::Simulation),
-        (Manifest { battle_creek: 0, ..BUILD }, Refusal::Map),
-        (Manifest { battle_creek: 88, ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(0, 10), ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(88, 10), ..BUILD }, Refusal::Map),
     ] {
         let p = Packet { message: Message::Hello(manifest), ..hello() };
         let refusal = send(&mut host, &mut room, B, 0, p).unwrap().unwrap();
         assert_eq!(refusal.message, Message::Reject(reason));
     }
-    let limited = Manifest { bots: false, team_slayer: false, blood_gulch: 0, ..BUILD };
+    let limited = Manifest { capabilities: Capabilities::DUEL, maps: Maps::new(11, 0), ..BUILD };
     let pkt = Packet { message: Message::Hello(limited), ..hello() };
     send(&mut host, &mut room, A, 1, pkt).unwrap();
     assert_eq!(host.check_rules(Rules::DUEL), Ok(()));
-    assert_eq!(host.check_rules(Rules { map_id: 10, ..Rules::DUEL }), Err(Refusal::Map));
+    assert_eq!(host.check_rules(Rules { map: Map::BloodGulch, ..Rules::DUEL }), Err(Refusal::Map));
     assert_eq!(host.check_rules(Rules { bots: Bots::One(Difficulty::Normal), ..Rules::DUEL }),
                Err(Refusal::UnsupportedRules));
     assert_eq!(host.check_rules(Rules { mode: MpMode::TeamSlayer, ..Rules::DUEL }),
@@ -158,8 +158,8 @@ fn bind_endpoint_and_attempt_and_ignore_old_ready_within_same_revision() {
     let (mut host, mut room, state) = admitted();
     let latest = answer(state, 5, Message::Ready(false));
     assert_eq!(send(&mut host, &mut room, B, 3, latest), Err(Error::WrongPeer));
-    let other_port = Endpoint { port: 1, ..A };
-    assert_eq!(send(&mut host, &mut room, other_port, 3, latest), Err(Error::WrongPeer));
+    let other_peer = 15;
+    assert_eq!(send(&mut host, &mut room, other_peer, 3, latest), Err(Error::WrongPeer));
     let other = Packet { attempt: 66, ..latest };
     assert_eq!(send(&mut host, &mut room, A, 3, other), Err(Error::WrongSession));
     send(&mut host, &mut room, A, 3, latest).unwrap();

@@ -15,7 +15,7 @@ impl MenuState {
                 self.last_sfx = MenuSfx::Error;
                 return;
             }
-            let rules = Rules { map_id: BLOOD_GULCH_MISSION_ID, ..Rules::DUEL };
+            let rules = Rules { map: super::Map::BloodGulch, ..Rules::DUEL };
             if room.apply_rules(Seat::Host, rules).is_err() {
                 self.last_sfx = MenuSfx::Error;
                 return;

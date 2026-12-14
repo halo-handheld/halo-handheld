@@ -47,7 +47,15 @@ dependencies = [
 name = "halo-menu"
 version = "0.1.0"
 dependencies = [
+ "halo-net",
  "halo-sim",
+ "pack-format",
+]
+
+[[package]]
+name = "halo-net"
+version = "0.1.0"
+dependencies = [
  "pack-format",
 ]
 
@@ -60,6 +68,7 @@ name = "halo-psp"
 version = "0.1.0"
 dependencies = [
  "halo-menu",
+ "halo-net",
  "halo-prof",
  "halo-sim",
  "pack-format",

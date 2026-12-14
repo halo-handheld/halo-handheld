@@ -1,47 +1,11 @@
 //! Host admission for one guest. No socket operations or UI side effects.
 //! Endpoint and nonce checks isolate local sessions. They are not authentication.
 
-use super::{newer, Bots, Error, Manifest, Message, MpMode, Packet, Refusal, Rules,
+use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             CONTACT_TIMEOUT_MS, REFRESH_MS};
 use crate::lobby::{Lobby, Seat};
-use pack_format::campaign::{BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID};
 
 pub const RESERVATION_MS: u32 = 5_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    pub mac: [u8; 6],
-    pub port: u16,
-}
-
-impl Manifest {
-    fn map(self, id: u8) -> u32 {
-        match id {
-            BATTLE_CREEK_MISSION_ID => self.battle_creek,
-            BLOOD_GULCH_MISSION_ID => self.blood_gulch,
-            _ => 0,
-        }
-    }
-
-    pub(super) fn supports(self, rules: Rules) -> Result<(), Refusal> {
-        if self.simulation == 0 { return Err(Refusal::Simulation); }
-        if self.map(rules.map_id) == 0 { return Err(Refusal::Map); }
-        if !rules.valid()
-            || (rules.mode == MpMode::TeamSlayer && !self.team_slayer)
-            || (rules.bots != Bots::Off && !self.bots)
-        {
-            return Err(Refusal::UnsupportedRules);
-        }
-        Ok(())
-    }
-
-    pub fn check(self, remote: Self, rules: Rules) -> Result<(), Refusal> {
-        if self.simulation != remote.simulation { return Err(Refusal::Simulation); }
-        if self.map(rules.map_id) != remote.map(rules.map_id) { return Err(Refusal::Map); }
-        self.supports(rules)?;
-        remote.supports(rules)
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Reservation {
@@ -50,8 +14,8 @@ struct Reservation {
 }
 
 #[derive(Clone, Copy)]
-struct Peer {
-    source: Endpoint,
+struct Peer<A> {
+    source: A,
     manifest: Manifest,
     attempt: u32,
     session: u32,
@@ -64,17 +28,17 @@ struct Peer {
 
 /// Keep one instance paired with the same lobby until the host closes it.
 /// The caller supplies a fresh seed on each host creation and monotonic ms.
-pub struct Admission {
+pub struct Admission<A> {
     local: Manifest,
-    peer: Option<Peer>,
+    peer: Option<Peer<A>>,
     // A Hello carries no session ID. Remember recent exits so an old retry
     // cannot reserve the empty seat before the next real attempt.
-    retired: [Option<(Endpoint, u32)>; 4],
+    retired: [Option<(A, u32)>; 4],
     next_session: u32,
     sequence: u32,
 }
 
-impl Admission {
+impl<A: Copy + Eq> Admission<A> {
     pub fn new(local: Manifest, seed: u32) -> Self {
         Self {
             local, peer: None, retired: [None; 4],
@@ -103,7 +67,7 @@ impl Admission {
     /// refresh repairs a missed rules change when the guest still sends the
     /// previous revision. Switch to a load-specific timeout after launch.
     pub fn poll(&mut self, room: &mut Lobby, now: u32)
-        -> Result<Option<(Endpoint, Packet)>, Error>
+        -> Result<Option<(A, Packet)>, Error>
     {
         self.expire_contact(room, now);
         let Some(peer) = self.peer.as_mut() else { return Ok(None) };
@@ -113,6 +77,10 @@ impl Admission {
         let target = peer.source;
         peer.last_refresh = now;
         Ok(Some((target, self.snapshot(room)?)))
+    }
+
+    pub fn compatible(&self) -> Manifest {
+        self.peer.map_or(self.local, |p| self.local.shared(p.manifest))
     }
 
     /// Apply the same compatibility checks when the host proposes a rule edit.
@@ -151,7 +119,7 @@ impl Admission {
         Ok(self.reply(session, attempt, room.revision(), message))
     }
 
-    fn hello(&mut self, room: &Lobby, source: Endpoint, pkt: Packet, manifest: Manifest,
+    fn hello(&mut self, room: &Lobby, source: A, pkt: Packet, manifest: Manifest,
              now_ms: u32) -> Result<Packet, Error> {
         if self.retired.contains(&Some((source, pkt.attempt))) {
             return Err(Error::WrongSession);
@@ -182,7 +150,7 @@ impl Admission {
 
     /// Decode before touching the room. Reply only to the supplied source.
     /// A valid Leave returns None. Invalid traffic must be dropped silently.
-    pub fn receive(&mut self, room: &mut Lobby, source: Endpoint, now_ms: u32,
+    pub fn receive(&mut self, room: &mut Lobby, source: A, now_ms: u32,
                    bytes: &[u8]) -> Result<Option<Packet>, Error> {
         let pkt = Packet::decode(bytes)?;
         self.expire_contact(room, now_ms);

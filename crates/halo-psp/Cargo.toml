@@ -10,6 +10,7 @@ default = ["profiler"]
 profiler = []
 
 [dependencies]
+halo-net.workspace = true
 psp.workspace = true
 pack-format.workspace = true
 halo-prof.workspace = true

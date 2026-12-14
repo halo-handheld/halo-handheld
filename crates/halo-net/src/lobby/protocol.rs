@@ -11,7 +11,8 @@ pub use guest::{Guest, Phase};
 /// Monotonic milliseconds. Both directions periodically resend absolute state.
 pub const REFRESH_MS: u32 = 500;
 pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
-pub use admission::{Admission, Endpoint, RESERVATION_MS};
+pub use admission::{Admission, RESERVATION_MS};
+pub use super::{Manifest, Maps, Capabilities, Map};
 
 use super::{Bots, Rules};
 use pack_format::campaign::{Difficulty, MpMode};
@@ -25,17 +26,6 @@ pub const MAX_PACKET: usize = HEADER + 13;
 pub enum Error {
     Length, Magic, Version, Kind, Fields, Rules,
     Closed, WrongDirection, WrongPeer, WrongSession, StaleRevision, OldSequence, NotAdmitted,
-}
-
-/// Zero map digest means the map is unavailable. Fingerprints are supplied
-/// by the session owner, never read from the Memory Stick in the packet path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Manifest {
-    pub simulation: u32,
-    pub battle_creek: u32,
-    pub blood_gulch: u32,
-    pub team_slayer: bool,
-    pub bots: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +71,7 @@ fn write_rules(r: Rules) -> Result<[u8; 5], Error> {
         Bots::Two(d) => (2, d as u8),
     };
     let team = r.mode == MpMode::TeamSlayer;
-    Ok([r.map_id, team as u8, r.score_limit as u8, count, difficulty])
+    Ok([r.map as u8, team as u8, r.score_limit as u8, count, difficulty])
 }
 
 fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
@@ -96,7 +86,7 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
         (2, d @ 0..=3) => Bots::Two(Difficulty::from_u8(d)),
         _ => return Err(Error::Rules),
     };
-    let rules = Rules { map_id: bytes[0], mode, score_limit: bytes[2] as u16, bots };
+    let rules = Rules { map: Map::from_id(bytes[0]).ok_or(Error::Rules)?, mode, score_limit: bytes[2] as u16, bots };
     if !rules.valid() { return Err(Error::Rules); }
     Ok(rules)
 }
@@ -117,9 +107,9 @@ impl Packet {
         let (kind, len): (u8, u16) = match self.message {
             Message::Hello(m) => {
                 data[..4].copy_from_slice(&m.simulation.to_le_bytes());
-                data[4..8].copy_from_slice(&m.battle_creek.to_le_bytes());
-                data[8..12].copy_from_slice(&m.blood_gulch.to_le_bytes());
-                data[12] = m.team_slayer as u8 | ((m.bots as u8) << 1);
+                data[4..8].copy_from_slice(&m.maps[Map::BattleCreek].to_le_bytes());
+                data[8..12].copy_from_slice(&m.maps[Map::BloodGulch].to_le_bytes());
+                data[12] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
                 (1, 13)
             }
             Message::Offer(r) => {
@@ -161,9 +151,8 @@ impl Packet {
             (1, 13) => {
                 if data[12] & !3 != 0 { return Err(Error::Fields); }
                 Message::Hello(Manifest {
-                    simulation: word(24), battle_creek: word(28), blood_gulch: word(32),
-                    team_slayer: data[12] & 1 != 0,
-                    bots: data[12] & 2 != 0,
+                    simulation: word(24), maps: Maps::new(word(28), word(32)),
+                    capabilities: Capabilities { team_slayer: data[12] & 1 != 0, bots: data[12] & 2 != 0 },
                 })
             }
             (2, 5) => Message::Offer(read_rules(data)?),

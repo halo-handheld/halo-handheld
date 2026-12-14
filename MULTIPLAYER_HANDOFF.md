@@ -1,4 +1,4 @@
-# Multiplayer handoff · MP-06c complete
+# Multiplayer handoff · Portable core complete
 
 **Resume at MP-06d.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
@@ -20,6 +20,12 @@ git log --oneline main..HEAD
 ```
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
+
+## Portable core before MP-06d
+
+[Adapter guide](crates/halo-net/README.md) covers the shared model, PSP adapter and future handhelds. The protocol, host, guest, lobby and datagram driver now live in `halo-net`. Menu input and rendering stay in `halo-menu`. Use the shared `Link<T>`, `Discovery` and `Transport` APIs in place of the earlier PSP-specific examples below. Protocol v1 stays compatible. Map digests and per-map problems use typed `Maps<T>`. Use the negotiated manifest for host edits.
+
+All 68 focused host tests passed including three `portable_` cases. The mixed-address test uses a memory link. Native cross-device connectivity and a common simulation digest across different asset cooks remain future work.
 
 ## MP-06c · Peer selection and installed map compatibility
 

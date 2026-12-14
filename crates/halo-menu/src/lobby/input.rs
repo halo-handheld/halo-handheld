@@ -4,7 +4,7 @@
 use super::{Block, Bots, Launch, Lobby, Rules, Seat};
 use crate::MenuPad;
 use halo_sim::controls::btn;
-use pack_format::campaign::{Difficulty, MpMode, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID};
+use pack_format::campaign::{Difficulty, MpMode};
 use pack_format::InputTick;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +124,7 @@ impl Controller {
             self.room_page(Row::Rules);
             return Effect::Blocked(Block::StaleRevision);
         }
-        if room.loading { return Effect::None; }
+        if room.loading() { return Effect::None; }
         if press & btn::CIRCLE != 0 { return self.back(); }
 
         let row = self.focused();
@@ -176,7 +176,7 @@ impl Controller {
                 if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
                 let mut next = self.draft;
                 adjust(&mut next, row, !cross && horizontal == btn::LEFT);
-                if self.available_maps & (1 << next.map_id) == 0 {
+                if self.available_maps & (next.map.mask()) == 0 {
                     return Effect::Blocked(Block::MapUnavailable);
                 }
                 self.draft = next;
@@ -199,11 +199,7 @@ fn toggle_bots(bots: Bots) -> Bots {
 fn adjust(rules: &mut Rules, row: Row, left: bool) {
     match row {
         Row::Map => {
-            rules.map_id = if rules.map_id == BATTLE_CREEK_MISSION_ID {
-                BLOOD_GULCH_MISSION_ID
-            } else {
-                BATTLE_CREEK_MISSION_ID
-            };
+            rules.map = rules.map.other();
         }
         Row::Mode => {
             rules.mode = rules.mode.toggle();

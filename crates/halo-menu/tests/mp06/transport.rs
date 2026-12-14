@@ -1,17 +1,20 @@
 //! One console runs the native adapter against the recording SDK. The
 //! opposite console only sees the byte strings that crossed that boundary.
-use super::{adhoc::{link::{Link, Peer}, PORT}, calls, device, handler, setup, Endpoint,
+use super::{adhoc::PORT, calls, device, handler, setup, Endpoint,
             Error, Phase, Radio, CLEAN, SECOND};
 use halo_menu::lobby::{
-    protocol::{Admission, Guest, Manifest, Message, Packet, Phase as GuestPhase, MAX_PACKET},
+    protocol::{Admission, Guest, Maps, Capabilities, Manifest, Message, Packet, Phase as GuestPhase, MAX_PACKET},
     Lobby, Seat,
 };
+
+use halo_net::transport::Peer;
+type Link = halo_net::transport::Link<Radio>;
 
 const LOCAL: Endpoint = Endpoint { mac: [4; 6], port: PORT };
 const REMOTE: Endpoint = Endpoint { mac: [8; 6], port: PORT };
 const OTHER: Endpoint = Endpoint { mac: [6; 6], port: PORT };
 const CONTENT: Manifest = Manifest {
-    simulation: 7, battle_creek: 11, blood_gulch: 10, team_slayer: true, bots: true,
+    simulation: 7, maps: Maps::new(11, 10), capabilities: Capabilities::ALL,
 };
 
 fn connected(host: bool) -> Radio {
@@ -283,8 +286,8 @@ fn mp06c_peer_list_uses_wide_time_and_excludes_stale_self_and_duplicate_addresse
     let found = peers.entries();
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].endpoint, REMOTE);
-    assert_eq!(found[0].nickname(), "NAME?");
-    assert_eq!(found[1].nickname(), "OVERLY LONG NICK");
+    assert_eq!(found[0].label.text(), "NAME?");
+    assert_eq!(found[1].label.text(), "OVERLY LONG NICK");
     device(|d| d.peers.clear());
     assert!(radio.peers().unwrap().entries().is_empty());
 }
