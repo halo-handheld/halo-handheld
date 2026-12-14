@@ -7,6 +7,8 @@
 
 #![no_std]
 
+pub mod lobby;
+
 use halo_sim::controls::{
     action_name, btn, Action, AimAssistMode, Binding, ControlPreset, ControlsConfig, RemapError,
 };
