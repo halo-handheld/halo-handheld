@@ -117,7 +117,11 @@ fn mp07_remote_fall_never_takes_over_local_camera_audio_or_bot_timers() {
         b.on_ground = false;
         idle(&mut d, 1);
         assert_eq!(d.humans[remote].respawn, Some(RESPAWN_TICKS - 1));
-        assert_eq!(d.world().audio_queue.count, 0);
+        let events = d.world().audio_queue.slice();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sound_id, pack_format::SoundId::ChiefDeathViolent);
+        assert!(!events[0].is_2d);
+        assert_eq!(events[0].pos, d.world().bipeds[remote].pos);
         assert_eq!(d.world().audio_queue.shield_low_timer, 0);
         assert_eq!(d.world().death_cam_ticks, 0);
         assert_eq!(d.world().respawn_timer, 0);
@@ -129,6 +133,27 @@ fn mp07_remote_fall_never_takes_over_local_camera_audio_or_bot_timers() {
         assert_eq!(d.world().bipeds[remote].deaths, 1);
         assert!(d.world().bipeds[remote].health > 0.);
         assert_two_humans(&d);
+    }
+}
+
+#[test]
+fn mp07_local_fall_keeps_the_viewer_camera_and_audio_for_either_seat() {
+    for local in SEATS {
+        let mut world = World::new([0.; 3], 0.);
+        let tris = floor();
+        let mut d = duel(&mut world, &tris, local);
+        let b = &mut d.world.bipeds[slot(local)];
+        b.pos[2] = -50.;
+        b.on_ground = false;
+        idle(&mut d, 1);
+        let events = d.world().audio_queue.slice();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_2d);
+        assert_eq!(events[0].sound_id, pack_format::SoundId::ChiefDeathViolent);
+        assert_eq!(d.world().death_cam_ticks, 1);
+        assert_eq!(d.world().mp_deaths, 1);
+        assert_eq!(d.world().respawn_timer, RESPAWN_TICKS - 1);
+        assert!(d.world().bipeds[1 - slot(local)].health > 0.);
     }
 }
 

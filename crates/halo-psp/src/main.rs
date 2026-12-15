@@ -1184,7 +1184,7 @@ unsafe fn psp_main_inner() {
     let mut controls_cfg = load_controls_bin();
     apply_controls_to_world(world, &controls_cfg);
 
-    let audio_bank_cap = 720 * 1024;
+    let audio_bank_cap = 768 * 1024;
     let audio_bank_ptr = boot_mem
         .mission_arena
         .alloc_aligned(audio_bank_cap, 16)
@@ -2222,11 +2222,12 @@ unsafe fn psp_main_inner() {
             let orbit_dir = [dcy, dsy, 0.42f32];
             let olen = psp_math::sqrtf_approx(orbit_dir[0] * orbit_dir[0] + orbit_dir[1] * orbit_dir[1] + orbit_dir[2] * orbit_dir[2]).max(1e-4);
             let udir = [orbit_dir[0] / olen, orbit_dir[1] / olen, orbit_dir[2] / olen];
+            let want_d = if player.death_flying { 2.85f32 } else { 2.20f32 };
             let dist = if !col_world.tris.is_empty() {
-                raycast_world(pivot, udir, 2.2, col_world)
-                    .map_or(2.2, |h| (h.t - 0.25).max(0.65))
+                raycast_world(pivot, udir, want_d, col_world)
+                    .map_or(want_d, |h| (h.t - 0.25).max(0.65))
             } else {
-                2.2
+                want_d
             };
             [pivot[0] + udir[0] * dist, pivot[1] + udir[1] * dist, pivot[2] + udir[2] * dist]
         } else if let Some((vi, _seat)) = player_in_veh {

@@ -277,6 +277,10 @@ pub struct Biped {
     pub armor_color: u8,
     /// Authentic Halo CE 1.5s (`45`-tick) Overshield charge-up shimmer & bar-sweep timer.
     pub overshield_charge_ticks: u8,
+    /// True while launched airborne by a grenade/rocket/explosive kill (`stand airborne-dead` arms-flailing flight).
+    pub death_flying: bool,
+    /// True after the single Halo CE ground-slam skip bounce so landed corpses settle permanently static.
+    pub death_bounced: bool,
 }
 
 impl Biped {
@@ -355,6 +359,8 @@ impl Biped {
         name_id: 0,
         armor_color: 0,
         overshield_charge_ticks: 0,
+        death_flying: false,
+        death_bounced: false,
     };
 
     fn human(spawn_pos: [f32; 3], spawn_facing: f32) -> Self {
@@ -2007,6 +2013,52 @@ impl World {
     /// Step the simulation by one 30 Hz tick using normalized `ControlValues` and spatial collision.
 
     /// Emit appropriate 2D/3D impact, shield, pain, and death audio events (Phase 7.5).
+    /// Authentic Halo CE explosive-death launch: sends the killed Spartan/biped flying through the air
+    /// away from the blast center with Bungie's `stand airborne-dead` arms-flailing animation and
+    /// Master Chief's iconic retail `"AAARGHHH!!"` (`sound\dialog\chief\deathviolent`) scream!
+    pub fn launch_explosive_death(&mut self, victim_idx: usize, blast_pos: [f32; 3], falloff: f32, power: f32) {
+        if victim_idx >= MAX_BIPEDS {
+            return;
+        }
+        let b = &mut self.bipeds[victim_idx];
+        if !b.active || b.health > 0.0 {
+            return;
+        }
+        let dx = b.pos[0] - blast_pos[0];
+        let dy = b.pos[1] - blast_pos[1];
+        let d_xy = sqrtf_approx(dx * dx + dy * dy);
+        let (nx, ny) = if d_xy > 0.08 {
+            (dx / d_xy, dy / d_xy)
+        } else {
+            // Blast directly underfoot: launch dramatically backwards opposite facing!
+            let (sy, cy) = sim_sin_cos(b.yaw);
+            (-cy, -sy)
+        };
+        let f = falloff.clamp(0.35, 1.0);
+        let p = power.clamp(0.75, 1.50);
+        let horiz_spd = (3.8 + 2.4 * f) * p;
+        let up_spd = (3.6 + 2.0 * f) * p;
+        b.vel[0] = nx * horiz_spd;
+        b.vel[1] = ny * horiz_spd;
+        b.vel[2] = up_spd;
+        b.on_ground = false;
+        b.death_flying = true;
+        b.death_bounced = false;
+        b.anim_clip = pack_format::ANIM_CLIP_AIRBORNE_DEAD;
+        b.anim_phase = 0.0;
+        b.yaw = lib_atan2(-ny, -nx);
+        b.wake();
+
+        let local = b.is_player && victim_idx == self.player_index;
+        let is_spartan = b.model_id == 14 || self.ai[victim_idx].actor_kind == ai::ACTOR_SPARTAN_BOT;
+        let pos = b.pos;
+        if local {
+            self.audio_queue.push_2d(pack_format::SoundId::ChiefDeathViolent, 1.0);
+        } else if is_spartan {
+            self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathViolent, pos, 1.0);
+        }
+    }
+
     pub fn emit_damage_audio(&mut self, target_idx: usize, prev_shield: f32, prev_hp: f32) {
         if target_idx >= MAX_BIPEDS {
             return;
@@ -2018,6 +2070,9 @@ impl World {
                 self.audio_queue.push_2d(pack_format::SoundId::ShieldDepleted, 0.95);
             } else if prev_shield > b.shield {
                 self.audio_queue.push_2d(pack_format::SoundId::ShieldHit, 0.85);
+            }
+            if prev_hp > 0.0 && b.health <= 0.0 && !b.death_flying {
+                self.audio_queue.push_2d(pack_format::SoundId::ChiefDeathQuiet, 0.96);
             }
             return;
         }
@@ -2055,6 +2110,11 @@ impl World {
                 ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntDeath, pos, 0.95),
                 ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalDeath, pos, 0.95),
                 ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterDeath, pos, 1.0),
+                ai::ACTOR_SPARTAN_BOT => {
+                    if !self.bipeds[target_idx].death_flying {
+                        self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathQuiet, pos, 0.90);
+                    }
+                }
                 _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.85),
             }
         } else if (self.tick_count & 3) == 0 {
@@ -2107,8 +2167,10 @@ impl World {
         if self.bipeds[pi].active && self.bipeds[pi].health <= 0.0 {
             self.bipeds[pi].scoped = false;
             self.bipeds[pi].zoom_level = 0;
-            self.bipeds[pi].vel[0] *= 0.6;
-            self.bipeds[pi].vel[1] *= 0.6;
+            if !self.bipeds[pi].death_flying {
+                self.bipeds[pi].vel[0] *= 0.6;
+                self.bipeds[pi].vel[1] *= 0.6;
+            }
             if self.death_cam_ticks == 0 {
                 self.death_cam_yaw = self.bipeds[pi].yaw + core::f32::consts::PI;
             }
@@ -2126,6 +2188,8 @@ impl World {
                 let b = &mut self.bipeds[pi];
                 b.pos = self.spawn_pos;
                 b.vel = [0.0; 3];
+                b.death_flying = false;
+                b.death_bounced = false;
                 b.yaw = self.spawn_facing;
                 b.pitch = 0.0;
                 b.health = b.max_health.max(75.0);
@@ -2877,8 +2941,13 @@ impl World {
                 b.throw_anim_ticks -= 1;
             }
             if b.health <= 0.0 {
-                if b.anim_clip != pack_format::ANIM_CLIP_DIE {
-                    b.anim_clip = pack_format::ANIM_CLIP_DIE;
+                let want_dead_clip = if b.death_flying {
+                    pack_format::ANIM_CLIP_AIRBORNE_DEAD
+                } else {
+                    pack_format::ANIM_CLIP_DIE
+                };
+                if b.anim_clip != want_dead_clip {
+                    b.anim_clip = want_dead_clip;
                     b.anim_phase = 0.0;
                 }
                 b.death_ticks = b.death_ticks.saturating_add(1);
@@ -2998,25 +3067,41 @@ impl World {
             // - Once grounded (or after brief airborne fall settle), lock vel = 0 and stay completely static until despawn.
             // - If briefly airborne when killed (jump/explosion), rapidly damp XY velocity so the corpse drops straight onto the floor.
             if b.health <= 0.0 {
-                if b.on_ground {
-                    b.vel = [0.0; 3];
-                    continue;
-                }
-                if b.death_ticks >= 12 {
-                    b.vel[0] = 0.0;
-                    b.vel[1] = 0.0;
-                } else {
-                    b.vel[0] *= 0.50;
-                    b.vel[1] *= 0.50;
-                    let vxy2 = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
-                    if vxy2 > 2.2 * 2.2 {
-                        let inv = 2.2 / sqrtf_approx(vxy2);
-                        b.vel[0] *= inv;
-                        b.vel[1] *= inv;
+                if b.death_flying {
+                    if b.death_ticks >= 72 {
+                        b.death_flying = false;
+                        b.vel = [0.0; 3];
+                        b.anim_clip = pack_format::ANIM_CLIP_DIE;
+                        b.anim_phase = 0.0;
+                        if b.on_ground {
+                            continue;
+                        }
+                    } else {
+                        // Light air drag during explosive launch so Master Chief soars cleanly across the arena!
+                        b.vel[0] *= 0.992;
+                        b.vel[1] *= 0.992;
                     }
-                    if vxy2 < 0.01 {
+                } else {
+                    if b.on_ground {
+                        b.vel = [0.0; 3];
+                        continue;
+                    }
+                    if b.death_ticks >= 12 {
                         b.vel[0] = 0.0;
                         b.vel[1] = 0.0;
+                    } else {
+                        b.vel[0] *= 0.50;
+                        b.vel[1] *= 0.50;
+                        let vxy2 = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                        if vxy2 > 2.2 * 2.2 {
+                            let inv = 2.2 / sqrtf_approx(vxy2);
+                            b.vel[0] *= inv;
+                            b.vel[1] *= inv;
+                        }
+                        if vxy2 < 0.01 {
+                            b.vel[0] = 0.0;
+                            b.vel[1] = 0.0;
+                        }
                     }
                 }
             }
@@ -3109,7 +3194,24 @@ impl World {
                 }
             }
             if b.health <= 0.0 && b.on_ground {
-                b.vel = [0.0; 3];
+                if b.death_flying {
+                    if !b.death_bounced && pre_land_vz < -2.6 && b.death_ticks < 60 {
+                        b.death_bounced = true;
+                        b.vel[0] *= 0.42;
+                        b.vel[1] *= 0.42;
+                        b.vel[2] = (-pre_land_vz * 0.28).clamp(1.15, 2.75);
+                        b.on_ground = false;
+                        self.audio_queue.push_3d(pack_format::SoundId::Footstep, b.pos, 0.85);
+                    } else {
+                        b.death_flying = false;
+                        b.vel = [0.0; 3];
+                        b.anim_clip = pack_format::ANIM_CLIP_DIE;
+                        b.anim_phase = 0.0;
+                        self.audio_queue.push_3d(pack_format::SoundId::Footstep, b.pos, 0.70);
+                    }
+                } else {
+                    b.vel = [0.0; 3];
+                }
             }
 
             // 1:1 ChupathingyCE `biped_falling_damage` (`units/bipeds.c:790-845`):
@@ -3118,9 +3220,15 @@ impl World {
                 if !b.on_ground && (b.vel[2] < -14.5 || b.pos[2] < -45.0) {
                     b.shield = 0.0;
                     b.health = 0.0;
+                    b.death_flying = true;
+                    b.anim_clip = pack_format::ANIM_CLIP_AIRBORNE_DEAD;
+                    b.anim_phase = 0.0;
                     b.recent_damage_ticks = 30;
                     if bi_idx == self.player_index {
                         self.death_cam_ticks = self.death_cam_ticks.max(1);
+                        self.audio_queue.push_2d(pack_format::SoundId::ChiefDeathViolent, 1.0);
+                    } else {
+                        self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathViolent, b.pos, 1.0);
                     }
                 } else if !was_on_ground && b.on_ground && pre_land_vz < -7.2 {
                     let impact_v = -pre_land_vz;
@@ -3134,8 +3242,13 @@ impl World {
                     }
                     b.shield_delay_ticks = self.gameplay.shield_recharge_ticks;
                     b.recent_damage_ticks = 24;
-                    if bi_idx == self.player_index && b.health <= 0.0 {
-                        self.death_cam_ticks = self.death_cam_ticks.max(1);
+                    if b.health <= 0.0 {
+                        if bi_idx == self.player_index {
+                            self.death_cam_ticks = self.death_cam_ticks.max(1);
+                            self.audio_queue.push_2d(pack_format::SoundId::ChiefDeathViolent, 0.98);
+                        } else {
+                            self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathViolent, b.pos, 0.98);
+                        }
                     }
                 }
             }
@@ -3220,6 +3333,9 @@ impl World {
                             self.bipeds[ti].vel[1] += dy * inv_d * 3.8 * fall;
                             self.bipeds[ti].vel[2] += 2.6 * fall;
                             self.bipeds[ti].on_ground = false;
+                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                                self.launch_explosive_death(ti, npos, fall, 0.90);
+                            }
                             self.emit_damage_audio(ti, ps, ph);
                             if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
                                 self.record_kill_and_blood(owner_idx, ti, col);
@@ -3511,6 +3627,10 @@ impl World {
                             self.bipeds[bi].vel[1] += dy * inv_d * imp;
                             self.bipeds[bi].vel[2] += (dz * inv_d + 0.48) * imp;
                             self.bipeds[bi].on_ground = false;
+                            if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                let gpow = if direct_stick { 1.25 } else if is_plasma { 1.12 } else { 1.05 };
+                                self.launch_explosive_death(bi, p.pos, falloff, gpow);
+                            }
                             self.emit_damage_audio(bi, ps, ph);
                             if owner_idx == self.player_index && bi != self.player_index {
                                 self.last_shot_hit = true;
@@ -3749,6 +3869,9 @@ impl World {
                                 } else {
                                     self.notify_ai_damaged(bi, owner_idx, dmg, ps);
                                 }
+                                if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.launch_explosive_death(bi, ep, falloff, 1.35);
+                                }
                                 self.emit_damage_audio(bi, ps, ph);
                                 if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                                     self.record_kill_and_blood(owner_idx, bi, col);
@@ -3833,6 +3956,9 @@ impl World {
                                     self.last_damage_ticks = 26;
                                 } else {
                                     self.notify_ai_damaged(bi, owner_idx, dmg, ps);
+                                }
+                                if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.launch_explosive_death(bi, ep, falloff, 1.08);
                                 }
                                 self.emit_damage_audio(bi, ps, ph);
                                 if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
@@ -4308,6 +4434,8 @@ impl World {
         {
             let p = &mut self.bipeds[pi];
             p.active = true;
+            p.death_flying = false;
+            p.death_bounced = false;
             p.death_ticks = 0;
             p.anim_clip = 0;
             p.fire_cooldown = 0;
@@ -4432,6 +4560,8 @@ impl World {
             p.health = p.max_health;
             p.shield = p.max_shield;
             p.overshield_charge_ticks = 0;
+            p.death_flying = false;
+            p.death_bounced = false;
             p.death_ticks = 0;
             p.anim_clip = 0;
             p.fire_cooldown = 0;
@@ -4484,6 +4614,8 @@ impl World {
                     let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0] } else { blue_sp[0] });
                     let b = &mut self.bipeds[bi];
                     b.active = true;
+                    b.death_flying = false;
+                    b.death_bounced = false;
                     b.pos = sp;
                     b.vel = [0.0; 3];
                     b.yaw = yaw;
@@ -7277,7 +7409,7 @@ mod tier2_opence_parity_tests {
         let mut wl = World::new([0.1, 0.0, 0.0], 0.0);
         let mut climb = ControlValues::default();
         climb.move_forward = 1.0;
-        for _ in 0..20 {
+        for _ in 0..10 {
             wl.tick_controls(climb, &ltris);
         }
         assert!(wl.bipeds[0].pos[2] > 0.4, "Pushing forward into COL_FLAG_CLIMBABLE ladder must ascend (z={})", wl.bipeds[0].pos[2]);
@@ -9444,5 +9576,57 @@ mod tier2_opence_parity_tests {
         assert!(played_ann[pack_format::SoundId::AnnKilltacular as usize], "Must play Killtacular!");
         assert!(played_ann[pack_format::SoundId::AnnKillingSpree as usize], "Must play Killing Spree!");
         assert!(played_ann[pack_format::SoundId::AnnGameOver as usize], "Must play Game Over on match win!");
+    }
+    #[test]
+    fn grenade_and_rocket_kills_launch_flying_arms_flailing_death_and_scream() {
+        let floor = [
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, -40.0, 0.0], [40.0, 40.0, 0.0]),
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, 40.0, 0.0], [-40.0, 40.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        // Weaken player slightly so close frag grenade kills Master Chief outright
+        w.bipeds[0].shield = 20.0;
+        w.bipeds[0].health = 40.0;
+        // Detonate a Frag Grenade right in front of Master Chief!
+        let _ = w.spawn_projectile(ProjectileKind::FragGrenade, 1, [0.55, 0.0, 0.12], [0.0, 0.0, 0.0], 1);
+        let mut heard_scream = false;
+        let mut peak_z = 0.0f32;
+        let mut saw_airborne_clip = false;
+        let mut saw_bounced = false;
+        for _ in 0..64 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for ev in w.audio_queue.slice() {
+                if ev.sound_id == pack_format::SoundId::ChiefDeathViolent {
+                    heard_scream = true;
+                }
+            }
+            let p = &w.bipeds[0];
+            if p.pos[2] > peak_z { peak_z = p.pos[2]; }
+            if p.health <= 0.0 && p.death_flying && p.anim_clip == pack_format::ANIM_CLIP_AIRBORNE_DEAD {
+                saw_airborne_clip = true;
+            }
+            if p.death_bounced {
+                saw_bounced = true;
+            }
+        }
+        let p = &w.bipeds[0];
+        let horiz_dist = sqrtf_approx(p.pos[0] * p.pos[0] + p.pos[1] * p.pos[1]);
+        assert!(p.health <= 0.0, "Grenade must kill weakened player");
+        assert!(heard_scream, "Explosive kill must emit retail ChiefDeathViolent ('AAARGHHH!!') scream!");
+        assert!(saw_airborne_clip, "Flying explosion death must play ANIM_CLIP_AIRBORNE_DEAD (arms-flailing)!");
+        assert!(peak_z >= 1.2, "Explosive kill must launch Master Chief high into the air! peak_z={peak_z:.2}");
+        assert!(horiz_dist >= 2.5, "Explosive kill must launch Master Chief far across the map! dist={horiz_dist:.2}");
+        assert!(saw_bounced, "Flying body must perform realistic ground-slam skip bounce!");
+        assert!(!p.death_flying && p.on_ground, "After flight and bounce, corpse must settle cleanly on ground!");
+        assert_eq!(p.anim_clip, pack_format::ANIM_CLIP_DIE, "Landed corpse must transition to landing-dead clip!");
+        // Verify settled corpse stays 100% static (zero drift!)
+        let settled_pos = p.pos;
+        for _ in 0..12 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!((w.bipeds[0].pos[0] - settled_pos[0]).abs() < 1e-4 && (w.bipeds[0].pos[1] - settled_pos[1]).abs() < 1e-4,
+            "Settled explosive corpse must stay 100% static without drifting! settled={:?} now={:?} hp={} dcam={} dfly={}", settled_pos, w.bipeds[0].pos, w.bipeds[0].health, w.death_cam_ticks, w.bipeds[0].death_flying);
     }
 }

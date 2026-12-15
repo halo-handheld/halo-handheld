@@ -30,6 +30,8 @@ The [BSP writer](crates/halo-cook/src/main.rs) appends a [528-byte Slayer table]
 - Host tests used in-memory copies of the existing BSPs. All 230 tests passed after integrating main through `310c80d` in `efb5a74`, including six new MP-08a tests. The [map test](crates/halo-menu/tests/mp06c_content.rs) round-tripped all 22 Battle Creek and 16 Blood Gulch rows and simulated 30 ticks per map. Run the commands under MP-07 with filter `mp08a_` or omit the filter for the full suite.
 - The installed files are unchanged. When device work resumes, regenerate BSP 0 for both multiplayer maps from this branch and use matching packs on both devices. No PSP build, cook to disk, staging, WLAN test or install was performed. Lobby Start remains locked.
 
+The second integration includes Gemini’s main commit `7eb77d3`. A remote fall now plays a spatial sound at the other player’s position. Only the local seat receives the death camera and local audio. All 232 host tests passed after reconciliation, including both local seat assignments. MP-08a is committed at `213c5ba`. No changes were made to the main checkout.
+
 **Next checkpoint MP-08b** will coordinate both loaders, recheck the chosen content against the agreed manifest and handle cancellation, timeouts and late messages. Keep an earlier round’s messages from starting a new round.
 
 ## MP-07 · Two human slots in one simulation

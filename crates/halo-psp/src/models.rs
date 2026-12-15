@@ -1130,7 +1130,7 @@ impl SharedAssets {
         let mut char_planned_tris = 0u32;
         for (i, b) in world.bipeds.iter().enumerate() {
             let p_veh = if i == world.player_index { world.biped_vehicle(i) } else { None };
-            if (i == world.player_index && p_veh.is_none()) || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
+            if (i == world.player_index && p_veh.is_none() && b.health > 0.0) || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
                 continue;
             }
             let edx = b.pos[0] - cam_pos[0];
@@ -1260,7 +1260,12 @@ impl SharedAssets {
                 let cr_scl = ScePspFVector3 { x: 1.0, y: 1.0, z: 0.78 };
                 sys::sceGumScale(&cr_scl);
             }
-            if flinch != 0.0 {
+            if b.health <= 0.0 && b.death_flying && !b.on_ground {
+                // Iconic Halo CE explosion launch backward tumble & flailing sway!
+                let (fs, fc) = halo_sim::sim_sin_cos(b.anim_phase * 7.5);
+                sys::sceGumRotateY(-0.58 - 0.16 * fs);
+                sys::sceGumRotateX(0.18 * fc);
+            } else if flinch != 0.0 {
                 sys::sceGumRotateY(flinch);
             }
             let mut btint = if d2 <= 14.0 * 14.0 {
@@ -1308,7 +1313,11 @@ impl SharedAssets {
                 }
             }
             let (draw_clip, draw_phase) = if b.health <= 0.0 {
-                (pack_format::ANIM_CLIP_DIE, b.death_ticks as f32 / 30.0)
+                if b.death_flying {
+                    (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
+                } else {
+                    (pack_format::ANIM_CLIP_DIE, b.anim_phase)
+                }
             } else if seated_info.is_some() {
                 (pack_format::ANIM_CLIP_IDLE, 0.0)
             } else {
