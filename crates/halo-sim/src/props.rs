@@ -80,10 +80,15 @@ pub struct SimPickup {
     pub model_index: u16,
     pub bsp_mask: u16,
     pub pos: [f32; 3],
+    pub spawn_pos: [f32; 3],
     pub yaw: f32,
     pub ammo_loaded: u16,
     pub ammo_reserve: u16,
     pub is_dynamic_drop: bool,
+    /// MP timed pickup respawn countdown (ticks at 30 Hz; `0` = not waiting to respawn).
+    pub respawn_ticks: u16,
+    /// True once snapped cleanly onto the BSP floor directly below `pos` (prevents mid-air floating).
+    pub grounded: bool,
 }
 
 impl SimPickup {
@@ -94,10 +99,13 @@ impl SimPickup {
         model_index: u16::MAX,
         bsp_mask: 0xFFFF,
         pos: [0.0; 3],
+        spawn_pos: [0.0; 3],
         yaw: 0.0,
         ammo_loaded: 0,
         ammo_reserve: 0,
         is_dynamic_drop: false,
+        respawn_ticks: 0,
+        grounded: false,
     };
 }
 
@@ -107,9 +115,10 @@ pub struct PickupHudState {
     pub prompt_active: bool,
     pub prompt_weapon_sub: u8,
     pub prompt_pickup_idx: u16,
-    /// `0=none, 1=HealthPack, 2=Overshield, 3=Ammo, 4=FragGrenade, 5=WeaponSwap`
+    /// `0=none, 1=HealthPack, 2=Overshield, 3=Ammo, 4=FragGrenade, 5=WeaponSwap, 6=PlasmaGrenade`
     pub flash_kind: u8,
     pub flash_weapon_sub: u8,
+    pub flash_equip_sub: u8,
     pub flash_ticks: u8,
 }
 
@@ -120,6 +129,7 @@ impl PickupHudState {
         prompt_pickup_idx: 0,
         flash_kind: 0,
         flash_weapon_sub: 0,
+        flash_equip_sub: 0,
         flash_ticks: 0,
     };
 }
