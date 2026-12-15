@@ -105,21 +105,32 @@ pub struct ControlValues {
     pub skip_cutscene: bool,
 }
 
+/// The 12 non-system PSP face/shoulder/dpad/start/select button masks for uniform tap/hold/chord tracking.
+const PSP_BUTTONS: [u32; 12] = [
+    btn::SELECT,
+    btn::START,
+    btn::UP,
+    btn::RIGHT,
+    btn::DOWN,
+    btn::LEFT,
+    btn::L,
+    btn::R,
+    btn::TRIANGLE,
+    btn::CIRCLE,
+    btn::CROSS,
+    btn::SQUARE,
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct BindingTable {
     pub bindings: [Binding; ACTION_COUNT],
     pub crouch_toggle: bool,
     pub stick_moves: bool,
     pub deadzone: f32,
-    // Internal per-button hold duration trackers for tap/hold resolution
-    hold_l: u8,
-    l_chord_used: bool,
-    hold_dleft: u8,
-    dleft_fired_hold: bool,
-    hold_dright: u8,
-    dright_fired_hold: bool,
-    hold_select: u8,
-    select_fired_hold: bool,
+    // Internal per-button hold/chord state across all 12 physical PSP buttons (zero alloc, remap-safe!)
+    btn_hold: [u8; 12],
+    btn_hold_fired: [bool; 12],
+    btn_chord_used: [bool; 12],
     prev_buttons: u32,
     crouch_state: bool,
 }
@@ -151,16 +162,73 @@ impl BindingTable {
             crouch_toggle: false,
             stick_moves: false,
             deadzone: 0.18,
-            hold_l: 0,
-            l_chord_used: false,
-            hold_dleft: 0,
-            dleft_fired_hold: false,
-            hold_dright: 0,
-            dright_fired_hold: false,
-            hold_select: 0,
-            select_fired_hold: false,
+            btn_hold: [0; 12],
+            btn_hold_fired: [false; 12],
+            btn_chord_used: [false; 12],
             prev_buttons: 0,
             crouch_state: false,
+        }
+    }
+
+    /// True if `action` uses `HoldThreshold` AND shares its primary button with another active binding
+    /// (requiring a >= 300 ms hold instead of an instant press).
+    pub fn action_requires_hold(&self, action: Action) -> bool {
+        let idx = action as usize;
+        let b = self.bindings[idx];
+        if b.primary == 0 || b.secondary != 0 || b.trigger != TriggerKind::HoldThreshold {
+            return false;
+        }
+        for i in 0..ACTION_COUNT {
+            if i == idx {
+                continue;
+            }
+            let ob = self.bindings[i];
+            if ob.secondary == 0 && ob.primary == b.primary {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if `action` uses `TapOnRelease` AND shares its primary button with a `HoldThreshold` or `Chord`.
+    pub fn action_shares_hold_or_chord(&self, action: Action) -> bool {
+        let idx = action as usize;
+        let b = self.bindings[idx];
+        if b.primary == 0 || b.secondary != 0 {
+            return false;
+        }
+        for i in 0..ACTION_COUNT {
+            if i == idx {
+                continue;
+            }
+            let ob = self.bindings[i];
+            if ob.trigger == TriggerKind::HoldThreshold && ob.primary == b.primary {
+                return true;
+            }
+            if ob.secondary != 0 && (ob.primary == b.primary || ob.secondary == b.primary) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Dynamic HUD verb for prompts ("Hold" when shared hold-threshold, "Press" otherwise).
+    pub fn action_verb(&self, action: Action) -> &'static str {
+        if self.action_requires_hold(action) { "Hold" } else { "Press" }
+    }
+
+    /// Dynamic Controls-screen trigger prefix ("HOLD ", "TAP ", or "") for shared vs dedicated buttons.
+    pub fn action_trigger_prefix(&self, action: Action) -> &'static str {
+        let b = self.bindings[action as usize];
+        if b.primary == 0 || b.secondary != 0 {
+            return "";
+        }
+        if self.action_requires_hold(action) {
+            "HOLD "
+        } else if b.trigger == TriggerKind::TapOnRelease && self.action_shares_hold_or_chord(action) {
+            "TAP "
+        } else {
+            ""
         }
     }
 
@@ -222,6 +290,8 @@ impl BindingTable {
     }
 
     /// Translate one tick's raw PSP pad state into normalized `ControlValues`.
+    /// Every action is driven purely from `self.bindings` via uniform per-button tap/hold/chord tracking,
+    /// so remapping `Use`, `Flashlight`, `Reload`, `ScopeZoom`, `ChangeWeapon`, etc. works on ANY button!
     pub fn update(&mut self, tick: InputTick) -> ControlValues {
         let cur = tick.buttons & !btn::SYSTEM_MASK;
         let pressed = cur & !self.prev_buttons;
@@ -229,7 +299,7 @@ impl BindingTable {
 
         let mut cv = ControlValues::default();
 
-        // Analog stick & face button mapping (StickAims vs StickMoves)
+        // 1. Analog stick & movement/look face buttons (StickAims vs StickMoves)
         let sx = (tick.lx as f32 - 128.0) / 128.0;
         let sy = (tick.ly as f32 - 128.0) / 128.0;
         let b_fwd = self.bindings[Action::MoveForward as usize].primary;
@@ -260,68 +330,107 @@ impl BindingTable {
             if (cur & b_left) != 0 { cv.move_right -= 1.0; }
         }
 
-        // Melee (default: instant Left D-Pad Press; also supports remapped 2-button Chord!)
-        // Fire (R immediate Continuous), Grenade (L tap < 9 ticks), Reload (L hold >= 9 ticks)
+        // 2. Evaluate chord bindings first so their component buttons suppress tap/hold on release
         let b_melee = self.bindings[Action::Melee as usize];
         let b_fire = self.bindings[Action::Fire as usize].primary;
         let b_gren = self.bindings[Action::ThrowGrenade as usize].primary;
-        let b_reload = self.bindings[Action::Reload as usize];
-        let b_use = self.bindings[Action::Use as usize];
-        let b_chwep = self.bindings[Action::ChangeWeapon as usize];
         let b_chgren = self.bindings[Action::ChangeGrenade as usize];
 
-        let l_down = (cur & b_gren) != 0;
-        let r_down = (cur & b_fire) != 0;
-        let r_pressed = (pressed & b_fire) != 0;
-
+        let mut chord_mask_used: u32 = 0;
         let melee_is_lr_chord = b_melee.secondary != 0
             && b_melee.primary == b_gren
             && b_melee.secondary == b_fire;
         if b_melee.secondary != 0 {
             if (cur & b_melee.primary) != 0 && (pressed & b_melee.secondary) != 0 {
                 cv.melee = true;
-                if b_melee.primary == b_gren {
-                    self.l_chord_used = true;
-                }
+                chord_mask_used |= b_melee.primary | b_melee.secondary;
+            } else if (cur & b_melee.primary) != 0 && (cur & b_melee.secondary) != 0 {
+                chord_mask_used |= b_melee.primary | b_melee.secondary;
             }
         } else if b_melee.primary != 0 && (pressed & b_melee.primary) != 0 {
             cv.melee = true;
         }
 
+        if b_chgren.secondary != 0 {
+            if (cur & b_chgren.primary) != 0 && (pressed & b_chgren.secondary) != 0 {
+                cv.change_grenade = true;
+                chord_mask_used |= b_chgren.primary | b_chgren.secondary;
+            } else if (cur & b_chgren.primary) != 0 && (cur & b_chgren.secondary) != 0 {
+                chord_mask_used |= b_chgren.primary | b_chgren.secondary;
+            }
+        }
+
+        let l_down = (cur & b_gren) != 0;
+        let r_down = (cur & b_fire) != 0;
+        let r_pressed = (pressed & b_fire) != 0;
         if melee_is_lr_chord {
             if !cv.melee && (r_down || r_pressed) && !l_down {
                 cv.fire = true;
             }
         } else if r_down || r_pressed {
-            // Dedicated single-button Melee -> R fires immediately with zero delay even while holding L!
             cv.fire = true;
         }
 
-        // L + D-Right chord for ChangeGrenade (when bound as a chord)
-        if b_chgren.secondary != 0 && (cur & b_chgren.primary) != 0 && (pressed & b_chgren.secondary) != 0 {
-            cv.change_grenade = true;
-            if b_chgren.primary == b_gren {
-                self.l_chord_used = true;
+        // 3. Advance uniform per-button tap/hold state across all 12 physical PSP buttons
+        let mut held_trigger_mask: u32 = 0;
+        let mut tapped_trigger_mask: u32 = 0;
+        for (bi, &mask) in PSP_BUTTONS.iter().enumerate() {
+            if (chord_mask_used & mask) != 0 {
+                self.btn_chord_used[bi] = true;
+                self.btn_hold[bi] = 0;
+                self.btn_hold_fired[bi] = true;
+            }
+            if (cur & mask) != 0 {
+                if !self.btn_chord_used[bi] {
+                    self.btn_hold[bi] = self.btn_hold[bi].saturating_add(1);
+                    if self.btn_hold[bi] >= HOLD_TICKS && !self.btn_hold_fired[bi] {
+                        held_trigger_mask |= mask;
+                        self.btn_hold_fired[bi] = true;
+                    }
+                }
+            } else {
+                if (released & mask) != 0
+                    && self.btn_hold[bi] > 0
+                    && self.btn_hold[bi] < HOLD_TICKS
+                    && !self.btn_hold_fired[bi]
+                    && !self.btn_chord_used[bi]
+                {
+                    tapped_trigger_mask |= mask;
+                }
+                self.btn_hold[bi] = 0;
+                self.btn_hold_fired[bi] = false;
+                self.btn_chord_used[bi] = false;
             }
         }
 
-        // L button: tap-on-release ThrowGrenade; hold >= HOLD_TICKS = Reload (if Reload shares L!)
-        let reload_on_l = b_reload.primary == b_gren && b_reload.primary != 0;
-        if l_down {
-            self.hold_l = self.hold_l.saturating_add(1);
-            if reload_on_l && self.hold_l >= HOLD_TICKS && !self.l_chord_used {
-                cv.reload = true;
-                self.l_chord_used = true;
+        // Helper: evaluate any single-button action from its own Binding (tap/hold/press/continuous)
+        let eval_action = |table: &BindingTable, act: Action| -> bool {
+            let b = table.bindings[act as usize];
+            if b.primary == 0 || b.secondary != 0 {
+                return false;
             }
-        } else {
-            if (released & b_gren) != 0 && !self.l_chord_used && self.hold_l > 0 && self.hold_l < HOLD_TICKS {
-                cv.throw_grenade = true;
+            match b.trigger {
+                TriggerKind::Continuous => (cur & b.primary) != 0,
+                TriggerKind::Press => (pressed & b.primary) != 0,
+                TriggerKind::HoldThreshold => {
+                    if table.action_requires_hold(act) {
+                        (held_trigger_mask & b.primary) != 0
+                    } else {
+                        (pressed & b.primary) != 0
+                    }
+                }
+                TriggerKind::TapOnRelease => {
+                    if table.action_shares_hold_or_chord(act) {
+                        (tapped_trigger_mask & b.primary) != 0
+                    } else {
+                        (pressed & b.primary) != 0
+                    }
+                }
+                TriggerKind::Chord | TriggerKind::AnalogStick => false,
             }
-            self.hold_l = 0;
-            self.l_chord_used = false;
-        }
+        };
 
-        // Jump & Crouch
+        // 4. Jump & Crouch
         let b_jump = self.bindings[Action::Jump as usize].primary;
         let b_crouch = self.bindings[Action::Crouch as usize].primary;
         cv.jump = (pressed & b_jump) != 0;
@@ -334,80 +443,18 @@ impl BindingTable {
             cv.crouch = (cur & b_crouch) != 0;
         }
 
-        // Tap vs Hold helper for paired button bindings (D-Right: ChangeWeapon/Use, Select: Zoom/Flashlight, custom remaps)
-        let eval_tap_hold = |mask: u32, hold_cnt: &mut u8, fired_hold: &mut bool| -> (bool, bool) {
-            let mut tap = false;
-            let mut hold = false;
-            if mask == 0 {
-                *hold_cnt = 0;
-                *fired_hold = false;
-                return (false, false);
-            }
-            if (cur & mask) != 0 {
-                *hold_cnt = hold_cnt.saturating_add(1);
-                if *hold_cnt >= HOLD_TICKS && !*fired_hold {
-                    hold = true;
-                    *fired_hold = true;
-                }
-            } else {
-                if (released & mask) != 0 && *hold_cnt > 0 && *hold_cnt < HOLD_TICKS && !*fired_hold {
-                    tap = true;
-                }
-                *hold_cnt = 0;
-                *fired_hold = false;
-            }
-            (tap, hold)
-        };
-
-        // If user remapped Reload away from L, evaluate Reload (+ paired Use if same button)
-        if !reload_on_l && b_reload.primary != 0 {
-            let (rel_tap, rel_hold) = eval_tap_hold(
-                b_reload.primary,
-                &mut self.hold_dleft,
-                &mut self.dleft_fired_hold,
-            );
-            cv.reload = if b_reload.trigger == TriggerKind::Press {
-                (pressed & b_reload.primary) != 0
-            } else {
-                rel_tap
-            };
-            if b_use.primary == b_reload.primary {
-                cv.use_action = rel_hold;
-            }
+        // 5. All single-button / paired tap-hold actions driven 100% by active bindings!
+        cv.throw_grenade = eval_action(self, Action::ThrowGrenade);
+        cv.reload = eval_action(self, Action::Reload);
+        cv.use_action = eval_action(self, Action::Use);
+        cv.change_weapon = eval_action(self, Action::ChangeWeapon);
+        if b_chgren.secondary == 0 {
+            cv.change_grenade = eval_action(self, Action::ChangeGrenade);
         }
+        cv.scope_zoom = eval_action(self, Action::ScopeZoom);
+        cv.flashlight = eval_action(self, Action::Flashlight);
 
-        // D-pad Right: Tap = ChangeWeapon, Hold = Use (or ChangeGrenade if remapped to same button)
-        let suppress_dright = cv.change_grenade || (b_chgren.secondary != 0 && (cur & b_chgren.primary) != 0 && (cur & b_chgren.secondary) != 0);
-        if suppress_dright {
-            self.hold_dright = 0;
-            self.dright_fired_hold = true;
-        } else {
-            let (ch_wep, right_hold) = eval_tap_hold(
-                b_chwep.primary,
-                &mut self.hold_dright,
-                &mut self.dright_fired_hold,
-            );
-            cv.change_weapon = ch_wep;
-            if b_use.primary == b_chwep.primary {
-                cv.use_action = right_hold;
-            } else if b_chgren.secondary == 0 && b_chgren.primary == b_chwep.primary {
-                cv.change_grenade = right_hold;
-            }
-        }
-        // Standalone Use binding if remapped to its own button
-        if b_use.primary != 0 && b_use.primary != b_chwep.primary && b_use.primary != b_reload.primary {
-            cv.use_action = (pressed & b_use.primary) != 0;
-        }
-
-        let (zoom, flash) = eval_tap_hold(
-            self.bindings[Action::ScopeZoom as usize].primary,
-            &mut self.hold_select,
-            &mut self.select_fired_hold,
-        );
-        cv.scope_zoom = zoom;
-        cv.flashlight = flash;
-
-        // Start: Pause & Cutscene Skip
+        // 6. Start: Pause & Cutscene Skip
         let b_pause = self.bindings[Action::Pause as usize].primary;
         if (pressed & b_pause) != 0 {
             cv.pause = true;
@@ -529,6 +576,57 @@ mod tests {
         assert_eq!(swapped, Some(Action::Crouch));
         assert_eq!(t.bindings[Action::Jump as usize], crouch_b);
         assert_eq!(t.bindings[Action::Crouch as usize], old_jump);
+    }
+
+    #[test]
+    fn remapping_use_to_select_updates_hold_verb_and_swaps_flashlight_cleanly() {
+        let mut t = BindingTable::stick_aims_preset();
+        assert_eq!(button_name(t.bindings[Action::Use as usize].primary), "D-RIGHT");
+        assert_eq!(t.action_verb(Action::Use), "Hold");
+
+        // User remaps ACTION / USE onto SELECT (which shares with ScopeZoom Tap and swaps Flashlight to D-RIGHT!)
+        let swapped = t.remap(
+            Action::Use,
+            Binding { primary: btn::SELECT, secondary: 0, trigger: TriggerKind::HoldThreshold },
+        ).expect("remap Use -> SELECT");
+        assert_eq!(swapped, Some(Action::Flashlight));
+        assert_eq!(button_name(t.bindings[Action::Use as usize].primary), "SELECT");
+        assert_eq!(t.action_verb(Action::Use), "Hold");
+        assert_eq!(button_name(t.bindings[Action::Flashlight as usize].primary), "D-RIGHT");
+        assert_eq!(t.action_verb(Action::Flashlight), "Hold");
+
+        // Tap SELECT -> ScopeZoom ONLY (not Use, not Flashlight!)
+        let c1 = t.update(InputTick { buttons: btn::SELECT, ..neutral() });
+        assert!(!c1.use_action && !c1.scope_zoom && !c1.flashlight);
+        let c2 = t.update(neutral());
+        assert!(c2.scope_zoom && !c2.use_action && !c2.flashlight, "Tap SELECT must zoom only");
+
+        // Hold SELECT (>= 9 ticks) -> Use ONLY (not ScopeZoom, not Flashlight!)
+        let mut got_use = false;
+        let mut got_flash = false;
+        for _ in 0..HOLD_TICKS {
+            let c = t.update(InputTick { buttons: btn::SELECT, ..neutral() });
+            got_use |= c.use_action;
+            got_flash |= c.flashlight;
+        }
+        assert!(got_use && !got_flash, "Hold SELECT must trigger Use and NOT Flashlight");
+        assert!(!t.update(neutral()).scope_zoom);
+
+        // Hold D-RIGHT (>= 9 ticks) -> Flashlight ONLY (not Use, not ChangeWeapon!)
+        let mut right_flash = false;
+        let mut right_use = false;
+        for _ in 0..HOLD_TICKS {
+            let c = t.update(InputTick { buttons: btn::RIGHT, ..neutral() });
+            right_flash |= c.flashlight;
+            right_use |= c.use_action;
+        }
+        assert!(right_flash && !right_use, "Swapped Hold D-RIGHT must trigger Flashlight and NOT Use");
+        assert!(!t.update(neutral()).change_weapon);
+
+        // Moving ScopeZoom off SELECT makes Use standalone -> Press verb & fires immediately on tick 1!
+        let _ = t.remap(Action::ScopeZoom, Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::TapOnRelease });
+        assert_eq!(t.action_verb(Action::Use), "Press");
+        assert!(t.update(InputTick { buttons: btn::SELECT, ..neutral() }).use_action, "Unshared Use must trigger immediately on press");
     }
 }
 

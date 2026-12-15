@@ -1051,7 +1051,8 @@ impl SharedAssets {
                     }
                 }
 
-                // Scaled round blob shadow underneath vehicle (Phase 6 model rule)
+                // Scaled round blob shadow underneath vehicle (skip past 55 wu where sub-pixel!)
+                if vd2 <= 55.0 * 55.0 {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -1073,6 +1074,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_BLOB.len() / 3) as u32;
+                }
             }
         }
 
@@ -1190,7 +1192,7 @@ impl SharedAssets {
             }
             vis_bips[j] = key;
         }
-        let max_char_tris: u32 = if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
+        let max_char_tris: u32 = if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_800 } else if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
@@ -1508,7 +1510,9 @@ impl SharedAssets {
                     }
                     // Authentic Halo CE subtle gunfire: short translucent hairline bullet tracers,
                     // compact plasma teardrops, and crisp needle shards with smooth 0%-alpha tapered tails!
-                    let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Needle {
+                    let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Rocket {
+                        (0xFF30_A4FFu32, 0.055f32, 0.068f32)
+                    } else if p.kind == ProjectileKind::Needle {
                         (0xCCFF_58FFu32, 0.020f32, 0.011f32)
                     } else if p.kind == ProjectileKind::PlasmaBolt {
                         (0xC4FF_D450u32, 0.015f32, 0.014f32)
@@ -1747,7 +1751,7 @@ impl SharedAssets {
             return Some(0);
         }
         let id = match player.weapons[player.active_weapon as usize].kind {
-            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle => ModelId::AssaultRifleFp,
+            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle | WeaponKind::RocketLauncher => ModelId::AssaultRifleFp,
             WeaponKind::Pistol | WeaponKind::PlasmaPistol | WeaponKind::Needler => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;

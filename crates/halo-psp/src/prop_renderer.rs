@@ -331,6 +331,7 @@ pub unsafe fn load_map_props(
     };
     SNIPER_MODEL_IDX = u16::MAX;
     NEEDLER_MODEL_IDX = u16::MAX;
+    ROCKET_MODEL_IDX = u16::MAX;
     let pls = prop_placements(slice, hdr);
     {
         for pl in pls {
@@ -339,12 +340,23 @@ pub unsafe fn load_map_props(
                     SNIPER_MODEL_IDX = pl.model_index;
                 } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_NEEDLER && NEEDLER_MODEL_IDX == u16::MAX {
                     NEEDLER_MODEL_IDX = pl.model_index;
+                } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_ROCKET && ROCKET_MODEL_IDX == u16::MAX {
+                    ROCKET_MODEL_IDX = pl.model_index;
                 }
             }
         }
     }
     PROP_PACK.len = sz;
     world.load_props_pack(slice, apply_unarmed_profile)
+}
+
+/// Zero-I/O reload of map pickups/weapons from the resident `PROP_PACK` RAM slab (used on MP new-round auto-restart).
+pub unsafe fn reload_map_pickups(world: &mut World) {
+    if PROP_PACK.buf_ptr.is_null() || PROP_PACK.len == 0 {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, PROP_PACK.len);
+    let _ = world.load_props_pack(slice, false);
 }
 
 /// Tier 3: Live dynamic point light (muzzle flash, plasma bolt, explosion, Chief flashlight).
@@ -2427,6 +2439,7 @@ pub unsafe fn draw_world_props(
 
 static mut SNIPER_MODEL_IDX: u16 = u16::MAX;
 static mut NEEDLER_MODEL_IDX: u16 = u16::MAX;
+static mut ROCKET_MODEL_IDX: u16 = u16::MAX;
 
 #[inline]
 fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
@@ -2470,7 +2483,8 @@ pub unsafe fn draw_held_weapons(
 
     let mut bound_tex = u16::MAX;
     let mut tris = 0u32;
-    let fog_sq = fog_end * fog_end;
+    let hw_lim = fog_end.min(38.0);
+    let fog_sq = hw_lim * hw_lim;
 
     for hw in held {
         let dx = hw.pos[0] - cam_pos[0];
@@ -2487,6 +2501,7 @@ pub unsafe fn draw_held_weapons(
             3 => hdr.pickup_model_idx[3], // Plasma Pistol
             4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
+            6 => if ROCKET_MODEL_IDX != u16::MAX { ROCKET_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             _ => hdr.pickup_model_idx[0],
         };
         if midx == u16::MAX {

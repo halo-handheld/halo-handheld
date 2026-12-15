@@ -1308,10 +1308,13 @@ pub enum SoundId {
     HunterDeath = 36,
     NeedlerFire = 37,
     NeedlerSupercombine = 38,
+    RocketFire = 39,
+    /// External 3D shield-pop burst when another Spartan/Elite/Jackal's shield breaks (never 2D HUD beep!).
+    ShieldPopExt = 40,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 39;
+    pub const COUNT: usize = 41;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1354,6 +1357,8 @@ impl SoundId {
             36 => Some(Self::HunterDeath),
             37 => Some(Self::NeedlerFire),
             38 => Some(Self::NeedlerSupercombine),
+            39 => Some(Self::RocketFire),
+            40 => Some(Self::ShieldPopExt),
             _ => None,
         }
     }
@@ -1370,7 +1375,8 @@ impl SoundId {
             | Self::PistolReload
             | Self::FragThrow
             | Self::WarthogChaingun
-            | Self::SniperFire => SoundClass::PlayerWeapon,
+            | Self::SniperFire
+            | Self::RocketFire => SoundClass::PlayerWeapon,
             Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
                 SoundClass::UiShield
             }
@@ -1387,9 +1393,11 @@ impl SoundId {
             | Self::HunterPain
             | Self::HunterDeath
             | Self::MarinePain => SoundClass::AiSpeech,
-            Self::PlasmaRifleHit | Self::FragBounce | Self::MeleeImpact | Self::BulletImpact => {
-                SoundClass::Impact
-            }
+            Self::PlasmaRifleHit
+            | Self::FragBounce
+            | Self::MeleeImpact
+            | Self::BulletImpact
+            | Self::ShieldPopExt => SoundClass::Impact,
             Self::Footstep => SoundClass::Footstep,
         }
     }
@@ -1399,11 +1407,12 @@ impl SoundId {
     pub const fn default_range(self) -> (f32, f32) {
         match self {
             Self::MusicLoop | Self::DialogIntro | Self::DialogCombat => (0.0, 0.0),
-            Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
-                (0.0, 0.0)
-            }
+            Self::ShieldLow | Self::ShieldCharge => (0.0, 0.0),
+            Self::ShieldPopExt => (3.0, 24.0),
+            Self::ShieldHit | Self::ShieldDepleted => (2.5, 22.0),
             Self::FragExplode | Self::NeedlerSupercombine => (6.0, 55.0),
             Self::SniperFire => (5.0, 95.0),
+            Self::RocketFire => (6.0, 85.0),
             Self::PelicanEngine => (15.0, 75.0),
             Self::BansheeEngine => (5.0, 45.0),
             Self::WarthogEngine => (4.0, 35.0),

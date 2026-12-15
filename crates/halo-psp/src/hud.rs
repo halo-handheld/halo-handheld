@@ -20,6 +20,7 @@ use halo_prof::StackBuf;
 use halo_sim::script::{
     BANNER_CHAPTER, BANNER_CHECKPOINT, BANNER_MISSION_COMPLETE, BANNER_OBJECTIVE,
 };
+use halo_sim::controls::{button_name, Action, BindingTable};
 use halo_sim::{sim_sin_cos, WeaponKind, World};
 use pack_format::campaign::mission_by_id;
 use pack_format::hud_pack::HudSpriteId;
@@ -202,6 +203,19 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let col = if slot < w.mag_ammo { 0xFFFF_58FF } else { 0x5588_2888 };
                     draw_rect(sx, by0 + 2, sx + 3, by1, col);
                     draw_rect(sx + 1, by0, sx + 2, by0 + 2, col);
+                }
+                sys::sceGuEnable(GuState::Texture2D);
+            }
+            WeaponKind::RocketLauncher => {
+                // Iconic Halo CE M41 SPNKr 2-tube rocket silhouettes (warhead nosecone + body + tail fins!)
+                sys::sceGuDisable(GuState::Texture2D);
+                for slot in 0..2u16 {
+                    let sx = 16i16 + (slot as i16) * 34;
+                    let sy = 24i16;
+                    let col = if slot < w.mag_ammo { visor_tint } else { HALO_CYAN_DIM };
+                    draw_rect(sx + 4, sy, sx + 10, sy + 3, col);       // nosecone tip
+                    draw_rect(sx + 2, sy + 3, sx + 12, sy + 11, col);  // warhead body
+                    draw_rect(sx, sy + 11, sx + 14, sy + 14, col);     // tail fins
                 }
                 sys::sceGuEnable(GuState::Texture2D);
             }
@@ -450,6 +464,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
                 WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
                 WeaponKind::Needler => (HudSpriteId::ReticlePlasmaPistol, 17i16),
+                WeaponKind::RocketLauncher => (HudSpriteId::ReticleWarthog, 20i16),
             }
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
@@ -579,6 +594,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
             draw_text_hud_compact(312, 67, HALO_CYAN_BRIGHT, "2X");
+            if w.kind == WeaponKind::RocketLauncher {
+                draw_text_hud_compact(150, 67, HALO_CYAN_BRIGHT, "M41 SPNKr");
+            }
         }
     }
 
@@ -666,6 +684,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 2 => "Picked up Plasma Rifle",
                 3 => "Picked up Plasma Pistol",
                 4 => "Picked up Sniper Rifle",
+                5 => "Picked up Needler",
+                6 => "Picked up Rocket Launcher",
                 _ => "Picked up Assault Rifle",
             },
             _ => "",
@@ -676,15 +696,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_text_hud_compact(14, py_flash, HALO_CYAN_BRIGHT, fmsg);
         }
     } else if world.pickup_hud.prompt_active && p.health > 0.0 {
-        let pmsg = match world.pickup_hud.prompt_weapon_sub {
-            1 => "Hold [D-RIGHT] to pick up Pistol",
-            2 => "Hold [D-RIGHT] to pick up Plasma Rifle",
-            3 => "Hold [D-RIGHT] to pick up Plasma Pistol",
-            4 => "Hold [D-RIGHT] to pick up Sniper Rifle",
-            5 => "Hold [D-RIGHT] to pick up Needler",
-            _ => "Hold [D-RIGHT] to pick up Assault Rifle",
+        let wname = match world.pickup_hud.prompt_weapon_sub {
+            1 => "Pistol",
+            2 => "Plasma Rifle",
+            3 => "Plasma Pistol",
+            4 => "Sniper Rifle",
+            5 => "Needler",
+            6 => "Rocket Launcher",
+            _ => "Assault Rifle",
         };
-        draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pmsg);
+        let use_b = world.controls.bindings[Action::Use as usize].primary;
+        let use_verb = world.controls.action_verb(Action::Use);
+        let mut pbuf = StackBuf::<64>::new();
+        let _ = write!(&mut pbuf, "{} [{}] to pick up {}", use_verb, button_name(use_b), wname);
+        draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pbuf.as_str());
     }
 
     if p.health <= 0.0 {
@@ -702,11 +727,16 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             let dy = v.pos[1] - p.pos[1];
             let dz = v.pos[2] - p.pos[2];
             if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
-                let msg = match v.kind {
-                    halo_sim::vehicle::VehicleKind::Warthog => "Hold [D-RIGHT] to drive Warthog",
-                    halo_sim::vehicle::VehicleKind::Ghost => "Hold [D-RIGHT] to pilot Ghost",
-                    _ => "Hold [D-RIGHT] to pilot Banshee",
+                let vact = match v.kind {
+                    halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
+                    halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
+                    _ => "pilot Banshee",
                 };
+                let use_b = world.controls.bindings[Action::Use as usize].primary;
+                let use_verb = world.controls.action_verb(Action::Use);
+                let mut vbuf = StackBuf::<64>::new();
+                let _ = write!(&mut vbuf, "{} [{}] to {}", use_verb, button_name(use_b), vact);
+                let msg = vbuf.as_str();
                 let tw = ((measure_text(msg, false) as f32) * 0.78) as i16;
                 draw_text_hud_compact(240 - tw / 2, 232, HALO_CYAN_BRIGHT, msg);
                 break;
@@ -714,10 +744,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Phase 10E: Retail `hmt ` HUD help prompt with clean 2-line word wrap & zero overlap!
+    // Phase 10E: Retail `hmt ` HUD help prompt dynamically adapted to player's active controls + 2-line wrap!
     if world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active {
-        let ht = world.hs_vm.help_str();
-        if !ht.is_empty() {
+        let raw_ht = world.hs_vm.help_str();
+        if !raw_ht.is_empty() {
+            let mut hbuf = StackBuf::<128>::new();
+            format_help_with_controls(raw_ht, &world.controls, &mut hbuf);
+            let ht = hbuf.as_str();
             let col = if world.hs_vm.help_flash && ((world.tick_count / 10) & 1) == 0 {
                 0xF0FF_F4A0
             } else {
@@ -853,6 +886,7 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::Pistol => w.mag_ammo <= 2,
         WeaponKind::SniperRifle => w.mag_ammo <= 1,
         WeaponKind::Needler => w.mag_ammo <= 5,
+        WeaponKind::RocketLauncher => w.mag_ammo == 0,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
 }
@@ -970,5 +1004,53 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let scol = if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol };
         draw_text_hud_compact(414, y, scol, sb.as_str());
     }
-    draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
+    if world.mp_winner >= 0 {
+        let secs = (((world.mp_round_end_ticks as u32) + 29) / 30).max(1);
+        let mut ftr = StackBuf::<48>::new();
+        let _ = write!(ftr, "NEW ROUND IN {}s...     [START] MENU", secs);
+        draw_text_hud_compact(146, 236, HALO_AMBER, ftr.as_str());
+    } else {
+        draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
+    }
+}
+
+/// Dynamically rewrites cooked Halo CE tutorial button tokens (`[D-Right]`, `[D-Up]`, `[D-Left]`,
+/// `[D-Down]`, `[R]`, `[L]`) to whatever PSP buttons the player bound in Controls!
+fn format_help_with_controls(raw: &str, controls: &BindingTable, out: &mut StackBuf<128>) {
+    let mentions_switch = raw.contains("switch") || raw.contains("Switch") || raw.contains("weapon") || raw.contains("Weapon");
+    let mentions_reload = raw.contains("reload") || raw.contains("Reload");
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let rest = &raw[i..];
+            let repl: Option<(usize, Action)> = if rest.starts_with("[D-Right]") || rest.starts_with("[D-RIGHT]") {
+                Some((9, if mentions_switch { Action::ChangeWeapon } else { Action::Use }))
+            } else if rest.starts_with("[D-Up]") || rest.starts_with("[D-UP]") {
+                Some((6, Action::Jump))
+            } else if rest.starts_with("[D-Down]") || rest.starts_with("[D-DOWN]") {
+                Some((8, Action::Crouch))
+            } else if rest.starts_with("[D-Left]") || rest.starts_with("[D-LEFT]") {
+                Some((8, if mentions_reload { Action::Reload } else { Action::Melee }))
+            } else if rest.starts_with("[R]") {
+                Some((3, Action::Fire))
+            } else if rest.starts_with("[L]") {
+                Some((3, if mentions_reload { Action::Reload } else { Action::ThrowGrenade }))
+            } else {
+                None
+            };
+            if let Some((tok_len, act)) = repl {
+                let mask = controls.bindings[act as usize].primary;
+                let _ = write!(out, "[{}]", button_name(mask));
+                i += tok_len;
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            let _ = out.write_char(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
 }

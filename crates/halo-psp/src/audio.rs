@@ -628,9 +628,17 @@ pub fn submit_tick_events(
         reserve_stream_voice_slots(a);
 
         for ev in events {
-            let sid = ev.sound_id as usize;
-            if sid >= SoundId::COUNT || !a.entry_present[sid] {
+            let mut sid = ev.sound_id as usize;
+            if sid >= SoundId::COUNT {
                 continue;
+            }
+            if !a.entry_present[sid] {
+                // Backwards-compatible fallback for older un-recooked banks: use external shield hit SFX for ShieldPopExt
+                if ev.sound_id == SoundId::ShieldPopExt && a.entry_present[SoundId::BulletImpact as usize] {
+                    sid = SoundId::BulletImpact as usize;
+                } else {
+                    continue;
+                }
             }
             let entry = a.entries[sid];
             let is_stream = (entry.flags & SOUND_FLAG_STREAM) != 0;
@@ -673,12 +681,18 @@ pub fn submit_tick_events(
                 }
             }
 
+            let (min_d, max_d) = if !ev.is_2d && (entry.max_dist <= 0.0 || entry.max_dist <= entry.min_dist) {
+                let (dmin, dmax) = ev.sound_id.default_range();
+                if dmax > dmin && dmax > 0.0 { (dmin, dmax) } else { (3.0, 24.0) }
+            } else {
+                (entry.min_dist, entry.max_dist)
+            };
             let (gain, pan) = compute_spatial_gain_pan(
                 listener_pos,
                 listener_right,
                 ev.pos,
-                entry.min_dist,
-                entry.max_dist,
+                min_d,
+                max_d,
                 ev.is_2d,
                 ev.volume,
             );

@@ -1375,9 +1375,12 @@ unsafe fn psp_main_inner() {
 
 
 
+        let use_is_select = world.controls.bindings[halo_sim::controls::Action::Use as usize].primary
+            == halo_sim::controls::btn::SELECT;
         if !menu.is_open()
             && pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id)
             && (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0
+            && !(use_is_select && world.pickup_hud.prompt_active)
         {
             select_hold_ticks = select_hold_ticks.saturating_add(1);
         } else {
@@ -1639,7 +1642,8 @@ unsafe fn psp_main_inner() {
             &[]
         };
         let cutscene_freezes_game = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
-        let ai_stats = if cutscene_freezes_game {
+        let mp_intermission = world.mp_winner >= 0;
+        let ai_stats = if cutscene_freezes_game || mp_intermission {
             halo_sim::ai::AiStepStats::default()
         } else {
             let sc_bytes = script_loader::loaded_script_bytes();
@@ -1663,7 +1667,10 @@ unsafe fn psp_main_inner() {
                 rec_inp_push(pad_tick);
             }
             world.tick_pad(pad_tick, col_world);
-            world.step_multiplayer_slayer();
+            world.step_multiplayer_slayer_with_col(Some(col_world));
+            if world.mp_round_restarted {
+                prop_renderer::reload_map_pickups(world);
+            }
         }
         // 1:1 Halo CE Scripted Vehicle Seat (`unit_enter_vehicle (player0) cryotube_1 ct-driver` or
         // `insertion_pelican_1 p-riderlf`): runs EVEN during cinematics so Echo 419 carries Chief across the ocean!
@@ -2069,14 +2076,18 @@ unsafe fn psp_main_inner() {
                 // smoothly dissolving distant mountain-rise pine trees & ridges while halving far prop/BSP GE load!
                 (0.48f32, 28.0f32 * zoom_mul, 94.0f32 * zoom_mul, 102.0f32 * zoom_mul)
             } else {
-                let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
-                    72.0f32
-                } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                    142.0f32
+                if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                    // Blood Gulch PSP optimization: desert canyon haze dissolves distant back-base clutter past 104 wu
+                    // while keeping both bases & mid-canyon crisp (and Sniper 5x/10x zooms cleanly through via zoom_mul!).
+                    (0.48f32, 46.0f32 * zoom_mul, 104.0f32 * zoom_mul, 112.0f32 * zoom_mul)
                 } else {
-                    165.0f32
-                };
-                (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+                    let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                        72.0f32
+                    } else {
+                        165.0f32
+                    };
+                    (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
+                }
             }
         } else {
             (0.32f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
@@ -2521,7 +2532,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2566,7 +2577,8 @@ unsafe fn psp_main_inner() {
                             }
                         } else if let Some(verts) = cluster_vertices(bytes, cl) {
                             sys::sceGuDisable(GuState::Texture2D);
-                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
+                            let clip_pad = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 0.65 } else { 1.2 };
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + clip_pad) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
                                     verts, cl.center, cl.scale, &frustum.planes,
                                 );
@@ -2676,7 +2688,9 @@ let tx = &textures[b.texture_index as usize];
                     sys::sceGuTexOffset(0.0, 0.0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let (sw_out, sw_in) = if active_mission_id == 3 {
+                        let (sw_out, sw_in) = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                            (72.0f32, 60.0f32)
+                        } else if active_mission_id == 3 {
                             (70.0f32, 58.0f32)
                         } else {
                             (95.0f32, 82.0f32)
@@ -2720,7 +2734,7 @@ let tx = &textures[b.texture_index as usize];
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if hs_cam_active { 92.0 } else { 58.0 };
+                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 54.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
                                 && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_000 }
                                     || over_map_cap);
@@ -3009,6 +3023,7 @@ let tx = &textures[b.texture_index as usize];
                     WeaponKind::PlasmaRifle => ([0.16, 0.56, 0.78], 6.0),
                     WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
                     WeaponKind::Needler => ([0.72, 0.24, 0.78], 5.5),
+                    WeaponKind::RocketLauncher => ([1.0, 0.52, 0.14], 8.5),
                     _ => ([0.68, 0.44, 0.16], 5.5),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
@@ -3028,8 +3043,9 @@ let tx = &textures[b.texture_index as usize];
             }
             for pr in &world.projectiles {
                 if dyn_light_cnt >= 4 { break; }
-                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod) {
+                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod | halo_sim::ProjectileKind::Rocket) {
                     let (rad, col_rgb) = match pr.kind {
+                        halo_sim::ProjectileKind::Rocket => (9.5, [1.0, 0.52, 0.14]),
                         halo_sim::ProjectileKind::FuelRod => (8.0, [0.18, 0.92, 0.24]),
                         halo_sim::ProjectileKind::OverchargedPlasma => (6.0, [0.22, 0.88, 0.34]),
                         _ => (5.0, [0.16, 0.54, 0.78]),
@@ -3096,6 +3112,8 @@ let tx = &textures[b.texture_index as usize];
                 // Fixed world-object triangle cap (independent of map chunk count -> zero map-driven popping!).
                 let prop_budget: u32 = if !is_outdoor {
                     24_000u32
+                } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                    6_200u32
                 } else if active_mission_id == 3 && in_cin {
                     10_000u32
                 } else if in_cin {
@@ -3265,6 +3283,7 @@ let tx = &textures[b.texture_index as usize];
                 WeaponKind::PlasmaPistol => "PP",
                 WeaponKind::SniperRifle => "SN",
                 WeaponKind::Needler => "ND",
+                WeaponKind::RocketLauncher => "RL",
             };
             if !menu.is_open() {
                 draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);

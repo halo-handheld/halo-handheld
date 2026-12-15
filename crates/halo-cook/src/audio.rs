@@ -83,6 +83,8 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::DialogIntro => (&[r"sound\dialog\a10\a10_080_cryotech", r"sound\dialog\a30\a30_040_cortana"], false, false),
         SoundId::DialogCombat => (&[r"sound\dialog\a10\a10_682_cortana", r"sound\dialog\a30\a30_060_cortana"], false, false),
         SoundId::SniperFire => (&[r"sound\sfx\weapons\sniper rifle\fire", r"sound\sfx\weapons\pistol\fire"], false, false),
+        SoundId::RocketFire => (&[r"sound\sfx\weapons\rocket launcher\fire", r"sound\sfx\weapons\grenade\frag_expl"], false, false),
+        SoundId::ShieldPopExt => (&[r"sound\sfx\weapons\shield fx\deplete", r"sound\sfx\weapons\plasma rifle\sparks_plasma", r"sound\sfx\weapons\shield fx\hits"], false, false),
     }
 }
 

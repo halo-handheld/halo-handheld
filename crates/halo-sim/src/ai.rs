@@ -300,9 +300,28 @@ pub fn compute_nav_waypoint_with_doors_col(
     }
 
     let start = if *cached_node >= 0 && (*cached_node as usize) < nav_nodes.len() {
-        let c = nav_nodes[*cached_node as usize].centroid;
-        if dist_sq_3(c, from_pos) < 1.96 && (c[2] - from_pos[2]).abs() < 0.6 {
-            *cached_node as usize
+        let ci = *cached_node as usize;
+        let c = nav_nodes[ci].centroid;
+        let mut best_i = ci;
+        let mut best_d2 = dist_sq_3(c, from_pos);
+        // O(4) neighbor hop: walking across adjacent nav polygons avoids scanning 4,900..22,000 nodes!
+        let ncnt = (nav_nodes[ci].neighbor_count as usize).min(4);
+        for k in 0..ncnt {
+            let nb = nav_nodes[ci].neighbors[k] as usize;
+            if nb < nav_nodes.len() {
+                let nc = nav_nodes[nb].centroid;
+                if (nc[2] - from_pos[2]).abs() < 0.85 {
+                    let nd2 = dist_sq_3(nc, from_pos);
+                    if nd2 < best_d2 {
+                        best_d2 = nd2;
+                        best_i = nb;
+                    }
+                }
+            }
+        }
+        if best_d2 < 3.24 && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 0.85 {
+            *cached_node = best_i as i16;
+            best_i
         } else {
             let n = find_nearest_nav_node(from_pos, nav_nodes);
             *cached_node = n;
@@ -316,7 +335,7 @@ pub fn compute_nav_waypoint_with_doors_col(
         n as usize
     };
 
-    const MAX_ASTAR: usize = 96;
+    const MAX_ASTAR: usize = 48;
     let mut node_id = [u16::MAX; MAX_ASTAR];
     let mut g_cost = [f32::MAX; MAX_ASTAR];
     let mut f_cost = [f32::MAX; MAX_ASTAR];
@@ -823,7 +842,9 @@ impl World {
             let tier = if !scheduler_enabled {
                 count_30hz += 1;
                 AiTier::Hz30
-            } else if count_30hz < MAX_30HZ_AI && (is_mp_map || d2 <= RANGE_15M_WU_SQ || in_view) {
+            } else if count_30hz < (if is_mp_map && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 6 } else { MAX_30HZ_AI })
+                && (is_mp_map || d2 <= RANGE_15M_WU_SQ || in_view)
+            {
                 count_30hz += 1;
                 AiTier::Hz30
             } else if is_mp_map || d2 <= RANGE_40M_WU_SQ
@@ -948,12 +969,20 @@ impl World {
 
         // OpenCE `actor_perception.c`: run LOS every tick when alerted/magic-sighted or seeking target,
         // and every 2nd tick otherwise so outdoor valley ambushes engage immediately!
-        let do_los_scan = !scheduler_enabled
-            || self.ai[idx].alert_ticks > 0
-            || has_magic_player
-            || has_magic_enc
-            || ((self.tick_count as usize + idx) & 1) == 0
-            || self.ai[idx].target_idx < 0;
+        let do_los_scan = if is_mp_bot && scheduler_enabled {
+            // Blood Gulch / Battle Creek PSP perf: staggered 4-tick scan (~133ms reaction) when searching,
+            // 6-tick refresh when already locked -> cuts open-canyon raycast CPU by ~85%!
+            let stride = if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 6usize } else { 4usize };
+            ((self.tick_count as usize + idx) % stride) == 0
+        } else {
+            !scheduler_enabled
+                || has_magic_player
+                || has_magic_enc
+                || self.ai[idx].target_idx < 0
+                || !self.ai[idx].seen_target
+                || self.ai[idx].alert_ticks > 0
+                || ((self.tick_count as usize + idx) & 1) == 0
+        };
 
         // AI vision raycasts against BSP terrain/walls + closed doors (`col.without_props()`),
         // NEVER trees/bushes/scenery foliage props (which blinded Covenant across `a30`!).
@@ -1024,7 +1053,8 @@ impl World {
                         }
                     }
                     if ti == self.player_index {
-                        score += (ally_attackers as f32) * 6.5;
+                        // Avoid Blue bots over-focusing the player while Red bots flank them!
+                        score += 3.5 + (ally_attackers as f32) * 7.5;
                     } else {
                         score += (ally_attackers as f32) * 2.4;
                     }
@@ -1044,7 +1074,8 @@ impl World {
                     }
                 }
             }
-            for &(ti, _score, dist, t_eye) in &cands {
+            let max_probes = if is_mp_bot && scheduler_enabled { 2 } else { 4 };
+            for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;
                 }
@@ -1580,7 +1611,7 @@ impl World {
                         let speed = (fdist * 1.15).clamp(4.8, 8.6);
                         let gpos = [my_eye[0] + fdx * inv_d * 0.35, my_eye[1] + fdy * inv_d * 0.35, my_eye[2] + 0.12];
                         let gvel = [fdx * inv_d * speed, fdy * inv_d * speed, (fdz * inv_d * speed) + 2.05];
-                        let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                        let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
                         let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
@@ -1750,12 +1781,15 @@ impl World {
                         self.bipeds[idx].vel[0] *= 0.35;
                         self.bipeds[idx].vel[1] *= 0.35;
                         None
+                    } else if prev_behavior == AiBehavior::TakeCover && self.ai[idx].has_waypoint && ((self.tick_count as usize + idx) % 18) != 0 {
+                        // Reuse cached cover destination between repath intervals (avoids 12 canyon raycasts/tick!)
+                        Some(self.ai[idx].next_waypoint)
                     } else {
                         let dx = my_pos[0] - target_pos[0];
                         let dy = my_pos[1] - target_pos[1];
                         let base_ang = lib_atan2(dy, dx);
                         let t_eye = [target_pos[0], target_pos[1], target_pos[2] + 0.62];
-                        let offsets: [f32; 6] = [0.0, 0.9, -0.9, 1.65, -1.65, 2.3];
+                        let offsets: [f32; 3] = [0.0, 1.25, -1.25];
                         let mut best_cov = [my_pos[0] + cy * 3.0, my_pos[1] + sy * 3.0, my_pos[2]];
                         let mut found_los_break = false;
                         for &ang_off in &offsets {
@@ -1767,8 +1801,8 @@ impl World {
                             let cdz = t_eye[2] - c_eye[2];
                             let cd = sqrtf_approx(cdx * cdx + cdy * cdy + cdz * cdz).max(0.1);
                             if !col.tris.is_empty()
-                                && crate::collision::check_wall_segment(my_pos, cand, col.without_props()).is_none()
-                                && raycast_blocked_world(c_eye, [cdx / cd, cdy / cd, cdz / cd], (cd - 0.3).max(0.1), col)
+                                && crate::collision::check_wall_segment(my_pos, cand, los_col).is_none()
+                                && raycast_blocked_world(c_eye, [cdx / cd, cdy / cd, cdz / cd], (cd - 0.3).max(0.1), los_col)
                             {
                                 best_cov = cand;
                                 found_los_break = true;
@@ -1779,6 +1813,8 @@ impl World {
                             let (sa, ca) = sim_sin_cos(base_ang + (self.ai[idx].strafe_dir as f32) * 0.7);
                             best_cov = [my_pos[0] + ca * 3.8, my_pos[1] + sa * 3.8, my_pos[2]];
                         }
+                        self.ai[idx].next_waypoint = best_cov;
+                        self.ai[idx].has_waypoint = true;
                         Some(best_cov)
                     }
                 }
@@ -1983,12 +2019,24 @@ impl World {
 
         if let Some(gp) = goal_pos {
             let mut nav_node = self.ai[idx].nav_node;
-            let waypoint = if new_behavior != AiBehavior::Attack
+            let use_nav = new_behavior != AiBehavior::Attack
                 && danger_grenade.is_none()
                 && dist_sq_3(my_pos, gp) > 2.5 * 2.5
-                && !nav_nodes.is_empty()
-            {
-                compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
+                && !nav_nodes.is_empty();
+            let waypoint = if use_nav {
+                let reached_cached = !self.ai[idx].has_waypoint
+                    || dist_sq_3(my_pos, self.ai[idx].next_waypoint) < 1.1 * 1.1
+                    || dist_sq_3(my_pos, self.ai[idx].next_waypoint) > 45.0 * 45.0;
+                let need_repath = !scheduler_enabled
+                    || reached_cached
+                    || new_behavior != prev_behavior
+                    || self.ai[idx].stuck_ticks >= 12
+                    || ((self.tick_count as usize + idx * 3) % 15) == 0;
+                if need_repath {
+                    compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
+                } else {
+                    self.ai[idx].next_waypoint
+                }
             } else {
                 gp
             };
@@ -2190,7 +2238,7 @@ impl World {
                     let speed = (dist * 1.15).clamp(4.8, 8.6);
                     let gpos = [my_eye[0] + dx * inv_d * 0.35, my_eye[1] + dy * inv_d * 0.35, my_eye[2] + 0.1];
                     let gvel = [dx * inv_d * speed, dy * inv_d * speed, (dz * inv_d * speed) + 1.85];
-                    let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
                     self.emit_sound(gpos, 10.0, my_team);
                     stats.grenades_thrown += 1;
@@ -2447,8 +2495,12 @@ impl World {
                             pack_format::campaign::Difficulty::Legendary => (0.60f32, 0.62f32, 1u8),
                         }
                     } else if is_mp_bot {
-                        // Preserved brisk MP Bot-vs-Bot duel tuning!
-                        (0.24f32, 0.34f32, if weapon_kind == 4 { 0u8 } else { 3u8 })
+                        // Balanced brisk MP Bot-vs-Bot duel tuning (paced cadence for Sniper bots)!
+                        if weapon_kind == 4 {
+                            (0.28f32, 0.65f32, 0u8)
+                        } else {
+                            (0.24f32, 0.36f32, 3u8)
+                        }
                     } else {
                         // Campaign AI-vs-AI (Marines vs Covenant): authentic paced Halo CE firefights!
                         (0.75f32, 0.85f32, 0u8)
