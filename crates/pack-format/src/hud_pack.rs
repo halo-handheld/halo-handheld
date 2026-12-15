@@ -62,10 +62,21 @@ pub enum HudSpriteId {
     DigitDash = 39,
     DigitM = 40,
     RadarDiscBg = 41,
+    // Top-right Multiplayer Gametype & Team Indicator Box (Halo CE MP HUD parity)
+    MpBadgeBg = 42,
+    MpBadgeOutline = 43,
+    MpIconSlayer = 44,
+    MpIconCtf = 45,
+    MpIconKoth = 46,
+    MpIconOddball = 47,
+    MpIconRace = 48,
+    // Authentic Bungie Retail Scope Magnification Labels (`ui\hud\bitmaps\sniper\hud_reticles_scope`)
+    ScopeZoom2x = 49,
+    ScopeZoom10x = 50,
 }
 
 impl HudSpriteId {
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 51;
 
     pub const fn digit(d: u8) -> Self {
         match d {

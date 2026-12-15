@@ -353,6 +353,22 @@ impl MpMode {
             Self::SlayerFfa => Self::TeamSlayer,
         }
     }
+
+    /// Authentic Bungie Halo CE multiplayer gametype HUD icon (`ui\shell\bitmaps\game_type_grafix`).
+    pub const fn hud_icon(self) -> crate::hud_pack::HudSpriteId {
+        match self {
+            Self::TeamSlayer | Self::SlayerFfa => crate::hud_pack::HudSpriteId::MpIconSlayer,
+        }
+    }
+}
+
+/// Vivid Halo CE team/armor icon tint (`0xAABBGGRR`) derived from `MP_COLOR_RGB` for the top-right MP badge.
+pub const fn mp_badge_tint_abgr(color_idx: usize) -> u32 {
+    let rgb = MP_COLOR_RGB[color_idx % MP_COLOR_COUNT];
+    let r = (rgb[0] * 255.0) as u32;
+    let g = (rgb[1] * 255.0) as u32;
+    let b = (rgb[2] * 255.0) as u32;
+    0xF800_0000 | (b << 16) | (g << 8) | r
 }
 
 /// 8 classic Halo CE PC Spartan armor team colors (`0..8`).

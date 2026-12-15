@@ -122,8 +122,132 @@ fn write_raw<T: Copy>(buf: &mut Vec<u8>, val: &T) {
     buf.extend_from_slice(bytes);
 }
 
-/// Cook `packs/ui/hud.hpak` from `a10.map` (or any campaign map containing standard `ui\hud` tags).
+
+/// Generate crisp 1:1 `56x28` rounded slanted `\` parallelogram background & 1px outline matching
+/// Halo CE's top-right multiplayer gametype indicator box beside the curved Shield & Health bar.
+fn build_mp_badge_frame() -> (DecodedBitmap, DecodedBitmap) {
+    let w = 56u32;
+    let h = 28u32;
+    let mut bg = vec![0u8; (w * h * 4) as usize];
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let k = 0.45f32;
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let half_w = 20.0f32;
+    let half_h = 12.2f32;
+    let rad = 2.6f32;
+    let inv_n = 1.0f32 / (1.0 + k * k).sqrt();
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let sx = x as f32 - (cx + k * dy);
+            let dx_perp = (sx.abs() - (half_w - rad)) * inv_n;
+            let dy_perp = dy.abs() - (half_h - rad);
+            let sd = if dx_perp > 0.0 && dy_perp > 0.0 {
+                (dx_perp * dx_perp + dy_perp * dy_perp).sqrt() - rad
+            } else {
+                dx_perp.max(dy_perp) - rad
+            };
+            let o = ((y * w + x) * 4) as usize;
+            let a_bg = ((-sd).clamp(0.0, 1.0) * 255.0).round() as u8;
+            bg[o] = 255;
+            bg[o + 1] = 255;
+            bg[o + 2] = 255;
+            bg[o + 3] = a_bg;
+            let d_ring = (sd + 0.15).abs();
+            let a_out = (((0.98 - d_ring) / 0.72).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[o] = 255;
+            out[o + 1] = 255;
+            out[o + 2] = 255;
+            out[o + 3] = a_out;
+        }
+    }
+    (
+        DecodedBitmap { width: w, height: h, rgba: bg },
+        DecodedBitmap { width: w, height: h, rgba: out },
+    )
+}
+
+/// Extract a crisp alpha-masked gametype silhouette from Bungie's retail `ui.map`
+/// `ui\shell\bitmaps\game_type_grafix` (`sub 0=CTF, 1=KOTH, 2=Slayer, 3=Oddball, 4=Race`).
+fn extract_gtg_icon(src: &DecodedBitmap, sub_idx: usize) -> Option<DecodedBitmap> {
+    let w = src.width.min(140);
+    let h = src.height.min(114);
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let mut mask = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let bg_b = 40.0f32 + (y as f32 / (h.saturating_sub(1).max(1) as f32)) * 70.0;
+        for x in 0..w {
+            let so = ((y * src.width + x) * 4) as usize;
+            let b = src.rgba[so + 2] as f32;
+            let a = src.rgba[so + 3];
+            if a < 16 {
+                continue;
+            }
+            let alpha = match sub_idx {
+                // Oddball (3) & Race (4): extract bright cyan skull / lightning bolt + subtle ring/diamond
+                3 | 4 => {
+                    if b > bg_b + 40.0 {
+                        (((b - (bg_b + 25.0)) / 75.0) * 255.0).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    }
+                }
+                // Slayer (2): solid black Spartan silhouette + outer rim, leaving the chest bullseye
+                // ring semi-translucent so the iconic target ring stands out clearly in team color!
+                2 => {
+                    let in_chest = (58..=82).contains(&x) && (22..=44).contains(&y);
+                    if b < 32.0 {
+                        (((32.0 - b) / 24.0) * 255.0).clamp(0.0, 255.0) as u8
+                    } else if !in_chest && b > bg_b + 65.0 {
+                        (((b - (bg_b + 55.0)) / 80.0) * 220.0).clamp(0.0, 220.0) as u8
+                    } else if in_chest && b > bg_b + 65.0 {
+                        45
+                    } else {
+                        0
+                    }
+                }
+                // CTF (0) & KOTH (1): solid black body + bright cyan flagpole/crown prongs
+                _ => {
+                    if b < 32.0 {
+                        (((32.0 - b) / 24.0) * 255.0).clamp(0.0, 255.0) as u8
+                    } else if b > bg_b + 55.0 {
+                        (((b - (bg_b + 45.0)) / 75.0) * 255.0).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    }
+                }
+            };
+            if alpha > 0 {
+                let doff = ((y * w + x) * 4) as usize;
+                mask[doff] = 255;
+                mask[doff + 1] = 255;
+                mask[doff + 2] = 255;
+                mask[doff + 3] = alpha;
+            }
+        }
+    }
+    let cropped = crop_alpha_tight(&DecodedBitmap { width: w, height: h, rgba: mask }, 1);
+    let th = if sub_idx == 2 { 24u32 } else { 22u32 };
+    let tw = if sub_idx == 2 {
+        14u32
+    } else {
+        (((cropped.width as f32) * (th as f32) / (cropped.height.max(1) as f32)).round() as u32)
+            .clamp(12, 32)
+    };
+    Some(downsample_rgba(&cropped, tw, th))
+}
+
+/// Cook `packs/ui/hud.hpak` from `a10.map` (or any campaign/MP map containing standard `ui\hud` tags).
 pub fn cook_hud_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>), String> {
+    cook_hud_pack_with_ui(map, None)
+}
+
+/// Cook `packs/ui/hud.hpak`, optionally also reading `ui.map`'s `ui\shell\bitmaps\game_type_grafix`
+/// to pack all 5 authentic Bungie multiplayer gametype HUD icons (Slayer, CTF, KOTH, Oddball, Race).
+pub fn cook_hud_pack_with_ui(map: &HaloMap, ui_map: Option<&HaloMap>) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>), String> {
     let atlas_w = 512usize;
     let atlas_h = 256usize;
     let mut atlas_rgba = vec![0u8; atlas_w * atlas_h * 4];
@@ -213,6 +337,9 @@ pub fn cook_hud_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>)
     push_full(&mut items, HudSpriteId::ReticleWarthog, "ui\\hud\\bitmaps\\combined\\hud_reticles", 4, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ReticleBanshee, "ui\\hud\\bitmaps\\combined\\hud_reticles", 6, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ScopeMask, "ui\\hud\\bitmaps\\pistol\\pistol_scope_mask", 0, true, Some((96, 96)), AlphaMode::PureWhiteAlpha);
+    // Authentic Bungie retail "2x" and "10x" scope magnification overlays (`hud_reticles_scope`)
+    push_rect(&mut items, HudSpriteId::ScopeZoom2x, "ui\\hud\\bitmaps\\sniper\\hud_reticles_scope", 0, (0, 0, 31, 24), None, AlphaMode::PureWhiteAlpha);
+    push_rect(&mut items, HudSpriteId::ScopeZoom10x, "ui\\hud\\bitmaps\\sniper\\hud_reticles_scope", 0, (0, 24, 43, 48), None, AlphaMode::PureWhiteAlpha);
 
     // 5. Directional Damage Arc & Orange Navpoint Arrow
     push_rect(&mut items, HudSpriteId::DamageArc, "ui\\hud\\bitmaps\\combined\\hud_damage_arrows", 0, (0, 0, 231, 40), Some((116, 20)), AlphaMode::PureWhiteAlpha);
@@ -237,6 +364,41 @@ pub fn cook_hud_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>)
     ];
     for (did, rc) in num_rects {
         push_rect(&mut items, did, "ui\\hud\\bitmaps\\combined\\hud_counter_numbers", 0, rc, None, AlphaMode::PureWhiteAlpha);
+    }
+
+    // 7. Top-right Multiplayer Gametype & Team Indicator Box (`MpBadgeBg`, `MpBadgeOutline`,
+    //    plus authentic Bungie retail icons for Slayer, CTF, KOTH, Oddball, and Race!)
+    {
+        let (mp_bg, mp_out) = build_mp_badge_frame();
+        items.push((HudSpriteId::MpBadgeBg, mp_bg, AlphaMode::PureWhiteAlpha));
+        items.push((HudSpriteId::MpBadgeOutline, mp_out, AlphaMode::PureWhiteAlpha));
+
+        let gtg_specs: [(HudSpriteId, usize, Option<(u32, u32, u32, u32)>); 5] = [
+            // (sprite_id, game_type_grafix sub_index, optional fallback rect in hud_waypoints)
+            (HudSpriteId::MpIconCtf, 0, Some((34, 0, 68, 34))),
+            (HudSpriteId::MpIconKoth, 1, Some((34, 34, 68, 68))),
+            (HudSpriteId::MpIconSlayer, 2, None),
+            (HudSpriteId::MpIconOddball, 3, Some((0, 34, 34, 68))),
+            (HudSpriteId::MpIconRace, 4, Some((68, 0, 102, 34))),
+        ];
+        for (sid, gtg_sub, wp_fallback) in gtg_specs {
+            let from_ui = ui_map
+                .and_then(|um| um.decode_bitmap_by_path("ui\\shell\\bitmaps\\game_type_grafix", gtg_sub))
+                .and_then(|bm| extract_gtg_icon(&bm, gtg_sub));
+            if let Some(icon_bm) = from_ui {
+                items.push((sid, icon_bm, AlphaMode::PureWhiteAlpha));
+            } else if let Some(rc) = wp_fallback {
+                push_rect(
+                    &mut items,
+                    sid,
+                    "ui\\hud\\bitmaps\\combined\\hud_waypoints",
+                    0,
+                    rc,
+                    Some((22, 22)),
+                    AlphaMode::PureWhiteAlpha,
+                );
+            }
+        }
     }
 
     // Sort tallest-first for compact shelf packing inside 512x256!

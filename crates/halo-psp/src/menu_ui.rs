@@ -354,6 +354,16 @@ pub unsafe fn draw_menu(
                 };
                 draw_text_small(44, y, col, txt);
             }
+            // Live-tinted Halo CE slanted MP gametype badge preview in bottom-right panel corner
+            let preview_color = if is_ffa || cfg.player_team == 0 {
+                cfg.team1_color
+            } else {
+                cfg.team2_color
+            };
+            if crate::hud_assets::begin_hud_atlas() {
+                crate::hud::draw_mp_gametype_badge(386, 204, cfg.mode, preview_color);
+                crate::hud_assets::end_hud_atlas();
+            }
             draw_text_small(30, 250, COL_HALO_MUTED, "[LEFT/RIGHT] ADJUST   [X] SELECT   [O] BACK");
         }
         MenuScreen::Scoreboard => {}

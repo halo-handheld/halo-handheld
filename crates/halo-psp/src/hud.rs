@@ -13,7 +13,7 @@
 use crate::font::{draw_rect, draw_text_hud_compact, measure_text};
 use crate::hud_assets::{
     begin_hud_atlas, draw_hud_distance, draw_hud_number, draw_sprite, draw_sprite_oriented,
-    draw_sprite_subuv, end_hud_atlas,
+    draw_sprite_subuv, end_hud_atlas, sprite_rect,
 };
 use core::fmt::Write;
 use halo_prof::StackBuf;
@@ -75,6 +75,17 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
     }
     let in_veh = world.biped_vehicle(world.player_index);
+
+    // Authentic Halo CE M6D Pistol (and M41 SPNKr) 2x circular scope mask rendered BEFORE the
+    // HUD visor so the darkened outer vignette dims the 3D scene while all HUD bars, MP badge,
+    // motion tracker, "2x" label, and blue Pistol reticle stay bright & crisp on top!
+    let circular_2x_scope = (p.scoped || p.zoom_level > 0)
+        && !world.fp_weapon.unarmed
+        && in_veh.is_none()
+        && w.kind != WeaponKind::SniperRifle;
+    if circular_2x_scope {
+        draw_circular_scope_mask(240.0, 136.0, 94.0, 0x8406_0404, 0xF800_0000);
+    }
 
     if begin_hud_atlas() {
         // -----------------------------------------------------------------
@@ -409,6 +420,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             );
         }
 
+        // Authentic Halo CE Top-Right Slanted Parallelogram MP Gametype & Team Indicator Box
+        // positioned immediately to the left of the Shield & Health visor (`x: 308..364, y: 6..34`).
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
+            draw_mp_gametype_badge(308, 6, world.mp_config.mode, p.armor_color);
+        }
+
         // -----------------------------------------------------------------
         // 3. Bottom-Left: Exact Pixel-Center-Locked Circular Motion Tracker
         //    `RadarDish` (64x64) has geometric center at exact pixel `(31, 34)`
@@ -512,7 +529,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         } else {
             match w.kind {
                 WeaponKind::AssaultRifle => (HudSpriteId::ReticleAr, 18i16),
-                WeaponKind::Pistol => (HudSpriteId::ReticlePistol, if p.scoped { 14i16 } else { 12i16 }),
+                WeaponKind::Pistol => (HudSpriteId::ReticlePistol, if p.scoped { 10i16 } else { 12i16 }),
                 WeaponKind::PlasmaRifle => (HudSpriteId::ReticlePlasmaRifle, 18i16),
                 WeaponKind::PlasmaPistol => (HudSpriteId::ReticlePlasmaPistol, 18i16),
                 WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
@@ -522,6 +539,10 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
             draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
+        }
+        // Authentic Bungie retail "2x" magnification badge right outside bottom-right curve of the circle
+        if circular_2x_scope {
+            draw_sprite(HudSpriteId::ScopeZoom2x, 307, 204, 326, 219, 0xBCFF_A432);
         }
 
         // -----------------------------------------------------------------
@@ -627,28 +648,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_text_hud_compact(378, 40, HALO_CYAN_BRIGHT, ztxt);
             draw_text_hud_compact(74, 40, HALO_CYAN_BRIGHT, "SRS99C-S2 AM");
         } else {
-            // Razor-sharp 2x M6D Pistol Tactical Scope
-            draw_rect(144, 62, 174, 64, sc);
-            draw_rect(144, 62, 146, 86, sc);
-            draw_rect(306, 62, 336, 64, sc);
-            draw_rect(334, 62, 336, 86, sc);
-            draw_rect(144, 208, 174, 210, sc);
-            draw_rect(144, 186, 146, 210, sc);
-            draw_rect(306, 208, 336, 210, sc);
-            draw_rect(334, 186, 336, 210, sc);
-            draw_rect(158, 136, 218, 137, st);
-            draw_rect(262, 136, 322, 137, st);
-            draw_rect(240, 74, 241, 114, st);
-            draw_rect(240, 158, 241, 198, st);
-            for off in [-32i16, -22, 22, 32] {
-                draw_rect(236, 136 + off, 245, 137 + off, st);
-            }
+            // M6D Pistol 2x Scope uses the authentic circular dark outer vignette + crisp black
+            // rim (`draw_circular_scope_mask`) + Bungie retail "2x" sprite + blue Pistol circle reticle.
             sys::sceGuDisable(GuState::Blend);
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
-            draw_text_hud_compact(312, 67, HALO_CYAN_BRIGHT, "2X");
             if w.kind == WeaponKind::RocketLauncher {
-                draw_text_hud_compact(150, 67, HALO_CYAN_BRIGHT, "M41 SPNKr");
+                draw_text_hud_compact(154, 48, 0xB8FF_A432, "M41 SPNKr");
             }
         }
     }
@@ -1276,4 +1282,158 @@ fn format_help_with_controls(raw: &str, controls: &BindingTable, out: &mut Stack
             break;
         }
     }
+}
+
+/// Draw Halo CE's iconic slanted parallelogram Multiplayer Gametype & Team Indicator Box
+/// (`56x28`, translucent slate-blue interior, team/armor-colored Bungie gametype icon, crisp 1px white outline).
+/// Caller must have `begin_hud_atlas()` active!
+pub unsafe fn draw_mp_gametype_badge(
+    bx0: i16,
+    by0: i16,
+    mode: pack_format::campaign::MpMode,
+    armor_color: u8,
+) {
+    let bw = 56i16;
+    let bh = 28i16;
+    let bx1 = bx0 + bw;
+    let by1 = by0 + bh;
+    // 1. Translucent Halo CE dark slate-blue slanted parallelogram backdrop
+    draw_sprite(HudSpriteId::MpBadgeBg, bx0, by0, bx1, by1, 0x826C_442C);
+    // 2. Centered authentic Bungie gametype icon (Slayer Spartan w/ bullseye, CTF, KOTH, Oddball, Race)
+    //    tinted in the player's vivid live team/armor color
+    let icon_id = mode.hud_icon();
+    if let Some(rc) = sprite_rect(icon_id) {
+        let iw = rc.w as i16;
+        let ih = rc.h as i16;
+        let ix0 = bx0 + (bw - iw) / 2;
+        let iy0 = by0 + (bh - ih) / 2;
+        let tint = pack_format::campaign::mp_badge_tint_abgr(armor_color as usize);
+        draw_sprite(icon_id, ix0, iy0, ix0 + iw, iy0 + ih, tint);
+    }
+    // 3. Crisp 1px bright silver-white slanted parallelogram outline
+    draw_sprite(HudSpriteId::MpBadgeOutline, bx0, by0, bx1, by1, 0xE6FF_F4EA);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScopeVert2D {
+    color: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+/// Draw Halo CE's authentic circular 2x Pistol Scope mask:
+/// 1. Translucent dark outer vignette spanning the full 480x272 screen outside radius `r_inner`
+///    (every vertex clamped strictly inside `[0..480, 0..272]` for real PSP GE guardband safety).
+/// 2. Razor-sharp ~1.6px solid black circular rim around the bright untinted central lens.
+unsafe fn draw_circular_scope_mask(
+    cx: f32,
+    cy: f32,
+    r_inner: f32,
+    outer_abgr: u32,
+    ring_abgr: u32,
+) {
+    use core::ffi::c_void;
+    use core::ptr;
+    use psp::sys::{GuPrimitive, VertexType};
+
+    const SEGS_PER_SIDE: usize = 16;
+    const TOTAL_SEGS: usize = SEGS_PER_SIDE * 4;
+    const VERTS: usize = (TOTAL_SEGS + 1) * 2;
+    const PI: f32 = core::f32::consts::PI;
+    const A0: f32 = 0.515_549_0; // atan2(136.0, 240.0) -> exact 480x272 corner rays
+    let corners: [f32; 5] = [A0, PI - A0, PI + A0, 2.0 * PI - A0, 2.0 * PI + A0];
+
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::AlphaTest);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(
+        BlendOp::Add,
+        BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha,
+        0,
+        0,
+    );
+
+    // Pass 1: Full-screen translucent dark outer mask with exact circular hole at `r_inner`
+    let outer_v = sys::sceGuGetMemory((VERTS * core::mem::size_of::<ScopeVert2D>()) as i32)
+        as *mut ScopeVert2D;
+    if !outer_v.is_null() {
+        let mut vi = 0usize;
+        for side in 0..4usize {
+            let a_start = corners[side];
+            let a_end = corners[side + 1];
+            let steps = if side == 3 { SEGS_PER_SIDE + 1 } else { SEGS_PER_SIDE };
+            for k in 0..steps {
+                let t = (k as f32) / (SEGS_PER_SIDE as f32);
+                let ang = a_start + (a_end - a_start) * t;
+                let (s, c) = sim_sin_cos(ang);
+                let ix = (cx + r_inner * c).clamp(0.0, 480.0);
+                let iy = (cy + r_inner * s).clamp(0.0, 272.0);
+                let (ox, oy) = match side {
+                    0 => ((cx + 136.0 * (c / s.max(0.001))).clamp(0.0, 480.0), 272.0),
+                    1 => (0.0, (cy + 240.0 * (s / (-c).max(0.001))).clamp(0.0, 272.0)),
+                    2 => ((cx + 136.0 * (c / (-s).max(0.001))).clamp(0.0, 480.0), 0.0),
+                    _ => (480.0, (cy + 240.0 * (s / c.max(0.001))).clamp(0.0, 272.0)),
+                };
+                outer_v.add(vi).write(ScopeVert2D { color: outer_abgr, x: ix, y: iy, z: 0.0 });
+                outer_v.add(vi + 1).write(ScopeVert2D { color: outer_abgr, x: ox, y: oy, z: 0.0 });
+                vi += 2;
+            }
+        }
+        sys::sceGuDrawArray(
+            GuPrimitive::TriangleStrip,
+            VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_2D,
+            vi as i32,
+            ptr::null(),
+            outer_v as *const c_void,
+        );
+    }
+
+    // Pass 2: Crisp 1.6px solid black circular outline around the bright lens perimeter
+    let ring_v = sys::sceGuGetMemory((VERTS * core::mem::size_of::<ScopeVert2D>()) as i32)
+        as *mut ScopeVert2D;
+    if !ring_v.is_null() {
+        let r0 = r_inner - 0.75;
+        let r1 = r_inner + 0.85;
+        let mut vi = 0usize;
+        for side in 0..4usize {
+            let a_start = corners[side];
+            let a_end = corners[side + 1];
+            let steps = if side == 3 { SEGS_PER_SIDE + 1 } else { SEGS_PER_SIDE };
+            for k in 0..steps {
+                let t = (k as f32) / (SEGS_PER_SIDE as f32);
+                let ang = a_start + (a_end - a_start) * t;
+                let (s, c) = sim_sin_cos(ang);
+                ring_v.add(vi).write(ScopeVert2D {
+                    color: ring_abgr,
+                    x: (cx + r0 * c).clamp(0.0, 480.0),
+                    y: (cy + r0 * s).clamp(0.0, 272.0),
+                    z: 0.0,
+                });
+                ring_v.add(vi + 1).write(ScopeVert2D {
+                    color: ring_abgr,
+                    x: (cx + r1 * c).clamp(0.0, 480.0),
+                    y: (cy + r1 * s).clamp(0.0, 272.0),
+                    z: 0.0,
+                });
+                vi += 2;
+            }
+        }
+        sys::sceGuDrawArray(
+            GuPrimitive::TriangleStrip,
+            VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_2D,
+            vi as i32,
+            ptr::null(),
+            ring_v as *const c_void,
+        );
+    }
+
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
 }

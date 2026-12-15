@@ -3221,7 +3221,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if !show_pelican_fp && (player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
+            if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;
@@ -3365,30 +3365,55 @@ unsafe fn psp_main_inner() {
                 WeaponKind::RocketLauncher => "RL",
             };
             if !menu.is_open() {
-                draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);
+                let is_mp_dbg = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
+                let dbg_x1 = if is_mp_dbg { 302 } else { 366 };
+                draw_debug_banner_bg(102, 0, dbg_x1, 19, 0xC008_1018);
                 let mut l1 = halo_prof::StackBuf::<48>::new();
-                let _ = write!(
-                    l1,
-                    "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
-                    fps_est,
-                    cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
-                    triangles_drawn,
-                    near_plane
-                );
+                if is_mp_dbg {
+                    let _ = write!(
+                        l1,
+                        "FPS:{:.0} C:{:.1} T:{}",
+                        fps_est,
+                        cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                        triangles_drawn,
+                    );
+                } else {
+                    let _ = write!(
+                        l1,
+                        "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
+                        fps_est,
+                        cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                        triangles_drawn,
+                        near_plane
+                    );
+                }
                 font::draw_text_msx(106, 1, 0xFF60_FFFF, l1.as_str());
 
                 let mut l2 = halo_prof::StackBuf::<48>::new();
-                let _ = write!(
-                    l2,
-                    "({:.0},{:.0},{:.1}) G:{} {}:{} B:{}",
-                    player.pos[0],
-                    player.pos[1],
-                    player.pos[2],
-                    player.on_ground as u8,
-                    w_short,
-                    sim_w.mag_ammo,
-                    active_bipeds_cnt
-                );
+                if is_mp_dbg {
+                    let _ = write!(
+                        l2,
+                        "({:.0},{:.0},{:.0}) {}:{} B:{}",
+                        player.pos[0],
+                        player.pos[1],
+                        player.pos[2],
+                        w_short,
+                        sim_w.mag_ammo,
+                        active_bipeds_cnt
+                    );
+                } else {
+                    let _ = write!(
+                        l2,
+                        "({:.0},{:.0},{:.1}) G:{} {}:{} B:{}",
+                        player.pos[0],
+                        player.pos[1],
+                        player.pos[2],
+                        player.on_ground as u8,
+                        w_short,
+                        sim_w.mag_ammo,
+                        active_bipeds_cnt
+                    );
+                }
                 font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
