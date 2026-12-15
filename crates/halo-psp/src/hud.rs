@@ -13,7 +13,7 @@
 use crate::font::{draw_rect, draw_text_hud_compact, measure_text};
 use crate::hud_assets::{
     begin_hud_atlas, draw_hud_distance, draw_hud_number, draw_sprite, draw_sprite_oriented,
-    draw_sprite_subuv, end_hud_atlas,
+    draw_sprite_subuv, end_hud_atlas, sprite_rect,
 };
 use core::fmt::Write;
 use halo_prof::StackBuf;
@@ -407,6 +407,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 hy1,
                 health_col,
             );
+        }
+
+        // Authentic Halo CE Top-Right Slanted Parallelogram MP Gametype & Team Indicator Box
+        // positioned immediately to the left of the Shield & Health visor (`x: 308..364, y: 6..34`).
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
+            draw_mp_gametype_badge(308, 6, world.mp_config.mode, p.armor_color);
         }
 
         // -----------------------------------------------------------------
@@ -1276,4 +1282,34 @@ fn format_help_with_controls(raw: &str, controls: &BindingTable, out: &mut Stack
             break;
         }
     }
+}
+
+/// Draw Halo CE's iconic slanted parallelogram Multiplayer Gametype & Team Indicator Box
+/// (`56x28`, translucent slate-blue interior, team/armor-colored Bungie gametype icon, crisp 1px white outline).
+/// Caller must have `begin_hud_atlas()` active!
+pub unsafe fn draw_mp_gametype_badge(
+    bx0: i16,
+    by0: i16,
+    mode: pack_format::campaign::MpMode,
+    armor_color: u8,
+) {
+    let bw = 56i16;
+    let bh = 28i16;
+    let bx1 = bx0 + bw;
+    let by1 = by0 + bh;
+    // 1. Translucent Halo CE dark slate-blue slanted parallelogram backdrop
+    draw_sprite(HudSpriteId::MpBadgeBg, bx0, by0, bx1, by1, 0x826C_442C);
+    // 2. Centered authentic Bungie gametype icon (Slayer Spartan w/ bullseye, CTF, KOTH, Oddball, Race)
+    //    tinted in the player's vivid live team/armor color
+    let icon_id = mode.hud_icon();
+    if let Some(rc) = sprite_rect(icon_id) {
+        let iw = rc.w as i16;
+        let ih = rc.h as i16;
+        let ix0 = bx0 + (bw - iw) / 2;
+        let iy0 = by0 + (bh - ih) / 2;
+        let tint = pack_format::campaign::mp_badge_tint_abgr(armor_color as usize);
+        draw_sprite(icon_id, ix0, iy0, ix0 + iw, iy0 + ih, tint);
+    }
+    // 3. Crisp 1px bright silver-white slanted parallelogram outline
+    draw_sprite(HudSpriteId::MpBadgeOutline, bx0, by0, bx1, by1, 0xE6FF_F4EA);
 }

@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio, cook_ui_audio}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_ui, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -159,11 +159,20 @@ fn main() {
         return;
     }
 
-    // Phase 10B: Cook shared single-atlas Bungie visor HUD pack (`hud.hpak`) from any campaign `.map`
+    // Phase 10B: Cook shared single-atlas Bungie visor HUD pack (`hud.hpak`) from any campaign/MP `.map`
+    // (automatically loads sibling `ui.map` when present to cook authentic Bungie MP gametype icons!)
     if hud_only {
         if let Some(dir) = out_dir {
             fs::create_dir_all(&dir).unwrap();
-            let (hud_bytes, hud_stats, _rgba) = cook_hud_pack(&map).unwrap_or_else(|e| {
+            let ui_map = Path::new(&map_path)
+                .parent()
+                .map(|p| p.join("ui.map"))
+                .filter(|p| p.exists())
+                .and_then(|p| HaloMap::open(&p).ok());
+            if ui_map.is_some() {
+                println!("Loaded sibling ui.map for Bungie MP gametype HUD icons (Slayer/CTF/KOTH/Oddball/Race)");
+            }
+            let (hud_bytes, hud_stats, _rgba) = cook_hud_pack_with_ui(&map, ui_map.as_ref()).unwrap_or_else(|e| {
                 eprintln!("HUD pack cook failed: {}", e);
                 process::exit(1);
             });

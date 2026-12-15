@@ -3353,30 +3353,55 @@ unsafe fn psp_main_inner() {
                 WeaponKind::RocketLauncher => "RL",
             };
             if !menu.is_open() {
-                draw_debug_banner_bg(102, 0, 366, 19, 0xC008_1018);
+                let is_mp_dbg = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
+                let dbg_x1 = if is_mp_dbg { 302 } else { 366 };
+                draw_debug_banner_bg(102, 0, dbg_x1, 19, 0xC008_1018);
                 let mut l1 = halo_prof::StackBuf::<48>::new();
-                let _ = write!(
-                    l1,
-                    "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
-                    fps_est,
-                    cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
-                    triangles_drawn,
-                    near_plane
-                );
+                if is_mp_dbg {
+                    let _ = write!(
+                        l1,
+                        "FPS:{:.0} C:{:.1} T:{}",
+                        fps_est,
+                        cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                        triangles_drawn,
+                    );
+                } else {
+                    let _ = write!(
+                        l1,
+                        "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
+                        fps_est,
+                        cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                        triangles_drawn,
+                        near_plane
+                    );
+                }
                 font::draw_text_msx(106, 1, 0xFF60_FFFF, l1.as_str());
 
                 let mut l2 = halo_prof::StackBuf::<48>::new();
-                let _ = write!(
-                    l2,
-                    "({:.0},{:.0},{:.1}) G:{} {}:{} B:{}",
-                    player.pos[0],
-                    player.pos[1],
-                    player.pos[2],
-                    player.on_ground as u8,
-                    w_short,
-                    sim_w.mag_ammo,
-                    active_bipeds_cnt
-                );
+                if is_mp_dbg {
+                    let _ = write!(
+                        l2,
+                        "({:.0},{:.0},{:.0}) {}:{} B:{}",
+                        player.pos[0],
+                        player.pos[1],
+                        player.pos[2],
+                        w_short,
+                        sim_w.mag_ammo,
+                        active_bipeds_cnt
+                    );
+                } else {
+                    let _ = write!(
+                        l2,
+                        "({:.0},{:.0},{:.1}) G:{} {}:{} B:{}",
+                        player.pos[0],
+                        player.pos[1],
+                        player.pos[2],
+                        player.on_ground as u8,
+                        w_short,
+                        sim_w.mag_ammo,
+                        active_bipeds_cnt
+                    );
+                }
                 font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
