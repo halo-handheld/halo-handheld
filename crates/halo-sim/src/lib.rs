@@ -93,57 +93,183 @@ pub struct WeaponSpec {
     pub fire_cooldown_ticks: u8,
     pub reload_ticks: u8,
     pub damage: f32,
+    /// Hard maximum firing / projectile reach in Halo world units (retail `.proj` `maximum_range`).
     pub range_wu: f32,
+    /// Unscoped retail Halo CE `.weap` `autoaim_distance` (`0x3E8`).
+    /// Per Bungie `game/aim_assist.c:142-193` & `interface/hud_weapon.c:779`:
+    /// - Red Reticle Range (RRR, `autoaim_level == 1.0`) = `0.5 * autoaim_range_wu * zoom_mag`
+    /// - Outer magnetism attenuation cutoff (`autoaim_level -> 0.0`) = `autoaim_range_wu * zoom_mag`
+    pub autoaim_range_wu: f32,
     /// Original Halo weapon tag aim-assist cone half-angle (radians).
     pub tag_aim_assist_rad: f32,
     /// Raised PSP single-stick aim-assist cone half-angle (radians, Step 2.9).
     pub psp_aim_assist_rad: f32,
+    /// Whether aim-assist bends shot trajectory toward target (false for Rockets per retail `autoaim_angle = 0`).
+    pub bend_magnetism: bool,
+    /// Distance damage falloff start/end (wu) and minimum multiplier (retail `.proj` `air_damage_range`).
+    pub falloff_start_wu: f32,
+    pub falloff_end_wu: f32,
+    pub falloff_min_scale: f32,
+    /// Retail Halo CE `.weap.triggers[0]` projectile error cone (min..max radians) & bloom ramp/decay.
+    pub spread_min_rad: f32,
+    pub spread_max_rad: f32,
+    pub bloom_per_shot: f32,
+    pub bloom_decay_per_tick: f32,
+    /// True when optical zoom eliminates spread (retail `_weapon_trigger_use_error_when_unzoomed_bit`).
+    pub zero_spread_when_scoped: bool,
 }
 
+impl WeaponSpec {
+    /// Optical zoom magnification for Halo CE Red Reticle & Auto-Aim scaling (`aim_assist.c:187`).
+    #[inline]
+    pub fn zoom_magnification(&self, zoom_level: u8) -> f32 {
+        match self.kind {
+            WeaponKind::SniperRifle => match zoom_level {
+                2 => 10.0,
+                1 => 2.0,
+                _ => 1.0,
+            },
+            WeaponKind::Pistol | WeaponKind::RocketLauncher => {
+                if zoom_level >= 1 { 2.0 } else { 1.0 }
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Exact Halo CE Red Reticle Range (RRR): max distance where `autoaim_level == 1.0`
+    /// (`hud_weapon.c:779`: `0.5 * autoaim_range_wu * zoom_mag`, clamped to `range_wu`).
+    #[inline]
+    pub fn red_reticle_range_wu(&self, zoom_level: u8) -> f32 {
+        let mag = self.zoom_magnification(zoom_level);
+        (self.autoaim_range_wu * 0.5 * mag).min(self.range_wu)
+    }
+
+    /// Outer auto-aim / magnetism cutoff (`autoaim_range_wu * zoom_mag`, clamped to `range_wu`).
+    /// Between `red_reticle_range_wu` and `effective_autoaim_range_wu`, magnetism attenuates
+    /// linearly `1.0 -> 0.0` while the reticle remains BLUE (Bungie `aim_assist.c:142-193`).
+    #[inline]
+    pub fn effective_autoaim_range_wu(&self, zoom_level: u8) -> f32 {
+        let mag = self.zoom_magnification(zoom_level);
+        (self.autoaim_range_wu * mag).min(self.range_wu)
+    }
+
+    /// Distance damage multiplier (`1.0` inside `falloff_start_wu`, linearly tapering to
+    /// `falloff_min_scale` at `falloff_end_wu`).
+    #[inline]
+    pub fn distance_damage_scale(&self, dist_wu: f32) -> f32 {
+        if self.falloff_end_wu <= self.falloff_start_wu || self.falloff_min_scale >= 1.0 {
+            return 1.0;
+        }
+        if dist_wu <= self.falloff_start_wu {
+            return 1.0;
+        }
+        if dist_wu >= self.falloff_end_wu {
+            return self.falloff_min_scale;
+        }
+        let t = (dist_wu - self.falloff_start_wu) / (self.falloff_end_wu - self.falloff_start_wu);
+        1.0 + t * (self.falloff_min_scale - 1.0)
+    }
+}
+
+/// Retail Halo CE MA5B Assault Rifle (`bloodgulch.map`):
+/// `autoaim_range = 25.0 wu` -> RRR `12.5 wu`, magnetism ends `25.0 wu`, `.proj maximum_range = 40.0 wu`,
+/// sustained bloom `2.0°..6.5°`, falloff past `15.0 wu` down to `45%` at `40.0 wu`.
 pub const WEAPON_AR: WeaponSpec = WeaponSpec {
     kind: WeaponKind::AssaultRifle,
     mag_size: 60,
     fire_cooldown_ticks: 2, // 15 rounds/sec at 30 Hz
     reload_ticks: 87,
     damage: 11.0,
-    range_wu: 35.0,
-    tag_aim_assist_rad: 0.052, // ~3.0 deg
-    psp_aim_assist_rad: 0.095, // ~5.4 deg (Step 2.9 PSP override)
+    range_wu: 40.0,
+    autoaim_range_wu: 25.0,
+    tag_aim_assist_rad: 0.052, // ~3.0 deg (0.5 * 6.0 deg retail autoaim_angle)
+    psp_aim_assist_rad: 0.095, // ~5.4 deg (Step 2.9 PSP single-stick override)
+    bend_magnetism: true,
+    falloff_start_wu: 15.0,
+    falloff_end_wu: 40.0,
+    falloff_min_scale: 0.45,
+    spread_min_rad: 0.0349,    // 2.0 deg retail trigger error_angle lower bound
+    spread_max_rad: 0.1134,    // 6.5 deg retail trigger error_angle upper bound
+    bloom_per_shot: 0.22,      // ~0.15s ramp to full spray
+    bloom_decay_per_tick: 0.10,
+    zero_spread_when_scoped: false,
 };
 
+/// Retail Halo CE M6D Pistol (`bloodgulch.map`):
+/// `autoaim_range = 30.0 wu` -> RRR `15.0 wu` hip / `30.0 wu` @ 2x zoom, `.proj maximum_range = 40.0 wu`,
+/// pinpoint `0.2°` tap-fire blooming to `2.0°` when holding trigger full-auto.
 pub const WEAPON_PISTOL: WeaponSpec = WeaponSpec {
     kind: WeaponKind::Pistol,
     mag_size: 12,
     fire_cooldown_ticks: 8, // ~3.75 rounds/sec
     reload_ticks: 65,
     damage: 25.0,
-    range_wu: 60.0,
-    tag_aim_assist_rad: 0.044, // ~2.5 deg
-    psp_aim_assist_rad: 0.087, // ~5.0 deg (Step 2.9 PSP override)
+    range_wu: 40.0,
+    autoaim_range_wu: 30.0,
+    tag_aim_assist_rad: 0.026, // ~1.5 deg (0.5 * 3.0 deg retail autoaim_angle)
+    psp_aim_assist_rad: 0.068, // ~3.9 deg PSP hip-fire assist (~1.95 deg @ 2x)
+    bend_magnetism: true,
+    falloff_start_wu: 0.0,
+    falloff_end_wu: 0.0,
+    falloff_min_scale: 1.0,
+    spread_min_rad: 0.0035,    // 0.20 deg retail tap accuracy
+    spread_max_rad: 0.0349,    // 2.00 deg retail full-auto bloom
+    bloom_per_shot: 0.55,
+    bloom_decay_per_tick: 0.08,
+    zero_spread_when_scoped: false,
 };
 
+/// Retail Halo CE Plasma Rifle (`bloodgulch.map`):
+/// `autoaim_range = 25.0 wu` -> RRR `12.5 wu`, `.proj air_damage_range = 20.0..50.0 wu`,
+/// spread `0.5°..5.0°`.
 pub const WEAPON_PLASMA_RIFLE: WeaponSpec = WeaponSpec {
     kind: WeaponKind::PlasmaRifle,
     mag_size: 100,
     fire_cooldown_ticks: 4,
     reload_ticks: 58,
     damage: 11.0,
-    range_wu: 42.0,
-    tag_aim_assist_rad: 0.055,
-    psp_aim_assist_rad: 0.095,
+    range_wu: 50.0,
+    autoaim_range_wu: 25.0,
+    tag_aim_assist_rad: 0.044, // ~2.5 deg (0.5 * 5.0 deg retail)
+    psp_aim_assist_rad: 0.085,
+    bend_magnetism: true,
+    falloff_start_wu: 20.0,
+    falloff_end_wu: 50.0,
+    falloff_min_scale: 0.45,
+    spread_min_rad: 0.0087,    // 0.50 deg
+    spread_max_rad: 0.0873,    // 5.00 deg
+    bloom_per_shot: 0.25,
+    bloom_decay_per_tick: 0.07,
+    zero_spread_when_scoped: false,
 };
 
+/// Retail Halo CE Plasma Pistol (`bloodgulch.map`):
+/// `autoaim_range = 20.0 wu` -> RRR `10.0 wu`, `.proj maximum_range = 50.0 wu` (charged `40.0 wu`),
+/// `.proj air_damage_range = 20.0..50.0 wu`.
 pub const WEAPON_PLASMA_PISTOL: WeaponSpec = WeaponSpec {
     kind: WeaponKind::PlasmaPistol,
     mag_size: 100,
     fire_cooldown_ticks: 6,
     reload_ticks: 34,
     damage: 9.0,
-    range_wu: 38.0,
-    tag_aim_assist_rad: 0.055,
-    psp_aim_assist_rad: 0.095,
+    range_wu: 50.0,
+    autoaim_range_wu: 20.0,
+    tag_aim_assist_rad: 0.044, // ~2.5 deg (0.5 * 5.0 deg retail)
+    psp_aim_assist_rad: 0.085,
+    bend_magnetism: true,
+    falloff_start_wu: 20.0,
+    falloff_end_wu: 50.0,
+    falloff_min_scale: 0.45,
+    spread_min_rad: 0.0087,    // 0.50 deg
+    spread_max_rad: 0.0349,    // 2.00 deg
+    bloom_per_shot: 0.30,
+    bloom_decay_per_tick: 0.08,
+    zero_spread_when_scoped: false,
 };
 
+/// Retail Halo CE SRS99C-S2 AM Sniper Rifle (`bloodgulch.map`):
+/// `autoaim_range = 35.0 wu` -> RRR `17.5 wu` hip / `35.0 wu` @ 2x / `175.0 wu` @ 10x,
+/// full cross-map `220.0 wu` reach, zero damage falloff, `0.50°` hip spread / `0.00°` scoped!
 pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
     kind: WeaponKind::SniperRifle,
     mag_size: 4,
@@ -151,36 +277,67 @@ pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
     reload_ticks: 72,
     damage: 75.0,            // 1-shot strips full Spartan shield; headshot 3.0x = instant kill!
     range_wu: 220.0,         // Cross-canyon Blood Gulch hitscan reach
+    autoaim_range_wu: 35.0,
     tag_aim_assist_rad: 0.016,
     psp_aim_assist_rad: 0.028,
+    bend_magnetism: true,
+    falloff_start_wu: 0.0,
+    falloff_end_wu: 0.0,
+    falloff_min_scale: 1.0,
+    spread_min_rad: 0.0087,    // 0.50 deg hip-fire error (retail 0x7C)
+    spread_max_rad: 0.0087,
+    bloom_per_shot: 0.0,
+    bloom_decay_per_tick: 0.15,
+    zero_spread_when_scoped: true,
 };
 
 /// Authentic Halo CE Covenant Needler (`weapons\needler\needler`):
 /// 20-crystal magazine, accelerating fire rate (5->4->3 ticks), homing pink crystal projectiles,
-/// and iconic 7-needle Pink Supercombine explosion!
+/// retail `autoaim_range = 25.0 wu` (RRR `12.5 wu`) capped by `.proj maximum_range = 20.0 wu`!
 pub const WEAPON_NEEDLER: WeaponSpec = WeaponSpec {
     kind: WeaponKind::Needler,
     mag_size: 20,
     fire_cooldown_ticks: 4,
     reload_ticks: 54,
     damage: 5.0,
-    range_wu: 36.0,
-    tag_aim_assist_rad: 0.085,
-    psp_aim_assist_rad: 0.135,
+    range_wu: 20.0,
+    autoaim_range_wu: 25.0,
+    tag_aim_assist_rad: 0.052, // ~3.0 deg (0.5 * 6.0 deg retail)
+    psp_aim_assist_rad: 0.105,
+    bend_magnetism: true,
+    falloff_start_wu: 0.0,
+    falloff_end_wu: 0.0,
+    falloff_min_scale: 1.0,
+    spread_min_rad: 0.0349,    // 2.00 deg
+    spread_max_rad: 0.0698,    // 4.00 deg
+    bloom_per_shot: 0.22,
+    bloom_decay_per_tick: 0.08,
+    zero_spread_when_scoped: false,
 };
 
 /// Authentic Halo CE M41 SSR MAV/AW SPNKr Rocket Launcher (`weapons\rocket launcher\rocket launcher`):
 /// 2-rocket twin-tube magazine (8 reserve max), 2x optical scope zoom, 12.0 wu/s rocket projectile,
-/// and massive 4.4 wu explosive splash radius that flips Warthogs & obliterates squads!
+/// retail `autoaim_range = 35.0 wu` (RRR `17.5 wu` hip / `35.0 wu` @ 2x), `.proj maximum_range = 128.0 wu`,
+/// and zero trajectory bending (`bend_magnetism: false`, retail `autoaim_angle = 0.0°`).
 pub const WEAPON_ROCKET: WeaponSpec = WeaponSpec {
     kind: WeaponKind::RocketLauncher,
     mag_size: 2,
     fire_cooldown_ticks: 28,
     reload_ticks: 111,
     damage: 250.0,
-    range_wu: 140.0,
-    tag_aim_assist_rad: 0.048,
-    psp_aim_assist_rad: 0.082,
+    range_wu: 128.0,
+    autoaim_range_wu: 35.0,
+    tag_aim_assist_rad: 0.035,
+    psp_aim_assist_rad: 0.062,
+    bend_magnetism: false,
+    falloff_start_wu: 0.0,
+    falloff_end_wu: 0.0,
+    falloff_min_scale: 1.0,
+    spread_min_rad: 0.0,
+    spread_max_rad: 0.0,
+    bloom_per_shot: 0.0,
+    bloom_decay_per_tick: 0.10,
+    zero_spread_when_scoped: true,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +375,9 @@ pub struct Biped {
     pub needle_owner: u16,
     /// Sustained Needler fire counter for authentic Halo CE 5 -> 4 -> 3 tick fire-rate ramp.
     pub needler_ramp: u8,
+    /// Authentic Halo CE weapon trigger error bloom (`0.0..=1.0`, `weapons.c:3507`), interpolated
+    /// between `spread_min_rad` and `spread_max_rad` on sustained fire and decaying on release.
+    pub weapon_bloom: f32,
     pub grenades: u8,
     pub active_weapon: u8, // 0 or 1
     pub weapons: [WeaponSlot; 2],
@@ -307,6 +467,7 @@ impl Biped {
         needle_fuse_ticks: 0,
         needle_owner: 0,
         needler_ramp: 0,
+        weapon_bloom: 0.0,
         grenades: 4,
         active_weapon: 0,
         weapons: [
@@ -654,6 +815,33 @@ pub(crate) fn lib_atan2(y: f32, x: f32) -> f32 {
         2.3561945 - 0.7853982 * r
     };
     if y < 0.0 { -angle } else { angle }
+}
+
+/// Perturb unit direction `dir` inside a circular cone of half-angle `max_rad` (radians),
+/// matching Bungie `weapons.c:2583` (`random_vector_in_cone3d`).
+fn apply_spread_cone(dir: [f32; 3], max_rad: f32, u_rad: f32, u_ang: f32) -> [f32; 3] {
+    if max_rad <= 1e-5 {
+        return dir;
+    }
+    let up = if dir[2].abs() < 0.92 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let rx = dir[1] * up[2] - dir[2] * up[1];
+    let ry = dir[2] * up[0] - dir[0] * up[2];
+    let rz = dir[0] * up[1] - dir[1] * up[0];
+    let rlen = sqrtf_approx(rx * rx + ry * ry + rz * rz).max(1e-5);
+    let right = [rx / rlen, ry / rlen, rz / rlen];
+    let ux = right[1] * dir[2] - right[2] * dir[1];
+    let uy = right[2] * dir[0] - right[0] * dir[2];
+    let uz = right[0] * dir[1] - right[1] * dir[0];
+
+    let r = sqrtf_approx(u_rad.clamp(0.0, 1.0)) * max_rad;
+    let theta = u_ang * core::f32::consts::TAU;
+    let (st, ct) = sim_sin_cos(theta);
+    let (sr, cr) = sim_sin_cos(r);
+    let sx = dir[0] * cr + (right[0] * ct + ux * st) * sr;
+    let sy = dir[1] * cr + (right[1] * ct + uy * st) * sr;
+    let sz = dir[2] * cr + (right[2] * ct + uz * st) * sr;
+    let slen = sqrtf_approx(sx * sx + sy * sy + sz * sz).max(1e-5);
+    [sx / slen, sy / slen, sz / slen]
 }
 
 pub fn sim_sin_cos(mut x: f32) -> (f32, f32) {
@@ -2231,6 +2419,7 @@ impl World {
                 b.active_weapon ^= 1;
                 let new_k = b.weapons[b.active_weapon as usize].kind;
                 b.reload_timer = 0;
+                b.weapon_bloom = 0.0;
                 b.scoped = false; // un-scope when switching weapons
                 b.zoom_level = 0;
                 swapped_weapons = Some((old_k, new_k));
@@ -2282,9 +2471,15 @@ impl World {
                 } else {
                     spec.reload_ticks
                 };
+                b.weapon_bloom = 0.0;
                 b.zoom_level = 0;
                 b.scoped = false;
                 started_reload = Some((wslot.kind, was_empty));
+            }
+            // Shoot-to-cancel reload: pulling Fire mid-reload with rounds still in the old magazine
+            // immediately cancels the reload without refilling ammo and lets the player fire right away!
+            if cv.fire && b.reload_timer > 0 && !unarmed && wslot.mag_ammo > 0 {
+                b.reload_timer = 0;
             }
             if b.reload_timer > 0 {
                 b.reload_timer -= 1;
@@ -2336,9 +2531,18 @@ impl World {
                     _ => max_angle,
                 }
             };
+            // Exact Halo CE Red Reticle Range (RRR) & outer auto-aim cutoff (Bungie `aim_assist.c:142-193`
+            // & `hud_weapon.c:779`):
+            // - Reticle turns RED (`aim_assist_active = true`) ONLY when target is inside `eff_rrr`
+            //   (`0.5 * autoaim_range_wu * zoom_mag`, capped by `spec.range_wu`) AND inside `eff_angle`.
+            // - Between `eff_rrr` and `eff_autoaim_range`, reticle stays BLUE while bullet magnetism
+            //   attenuates linearly `1.0 -> 0.0`. Beyond `eff_autoaim_range`, magnetism is `0.0`!
+            let eff_rrr = spec.red_reticle_range_wu(b.zoom_level);
+            let eff_autoaim_range = spec.effective_autoaim_range_wu(b.zoom_level);
             let min_cos = 1.0 - 0.5 * eff_angle * eff_angle;
-            let mut best_target: Option<(usize, [f32; 3], f32)> = None;
-            if max_angle > 0.0 {
+            // (target_idx, target_dir, dot, dist_attenuation)
+            let mut best_target: Option<(usize, [f32; 3], f32, f32)> = None;
+            if max_angle > 0.0 && eff_autoaim_range > 0.1 {
                 for (ti, tb) in self.bipeds.iter().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
                         continue;
@@ -2358,24 +2562,51 @@ impl World {
                         let dy = tcenter[1] - eye[1];
                         let dz = tcenter[2] - eye[2];
                         let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if dist < 0.1 || dist > spec.range_wu {
+                        if dist < 0.1 || dist >= eff_autoaim_range {
                             continue;
                         }
                         let dir = [dx / dist, dy / dist, dz / dist];
                         let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                        if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
-                            // Full cover occlusion check: don't highlight or magnetize enemies behind buildings, rocks, trees, doors or vehicles!
-                            if !self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.05), col) {
-                                best_target = Some((ti, dir, d));
+                        if d >= min_cos {
+                            let dist_atten = if dist <= eff_rrr {
+                                1.0
+                            } else {
+                                ((eff_autoaim_range - dist) / (eff_autoaim_range - eff_rrr).max(0.01)).clamp(0.0, 1.0)
+                            };
+                            let better = match best_target {
+                                None => true,
+                                Some((_, _, bd, ba)) => {
+                                    dist_atten > ba + 1e-4 || ((dist_atten - ba).abs() <= 1e-4 && d > bd)
+                                }
+                            };
+                            if better {
+                                // Full cover occlusion check: don't highlight or magnetize enemies behind buildings, rocks, trees, doors or vehicles!
+                                if !self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.05), col) {
+                                    best_target = Some((ti, dir, d, dist_atten));
+                                }
                             }
                         }
                     }
                 }
             }
-            if let Some((_ti, target_dir, _)) = best_target {
-                self.aim_assist_active = true;
-                // Magnetism pulls shot ray directly onto target inside cone
-                aim_dir = target_dir;
+            if let Some((_ti, target_dir, _, dist_atten)) = best_target {
+                if dist_atten >= 1.0 - 1e-4 {
+                    self.aim_assist_active = true;
+                }
+                if spec.bend_magnetism {
+                    if dist_atten >= 1.0 - 1e-4 {
+                        // Full Red Reticle Range magnetism snaps cleanly inside weapon cone
+                        aim_dir = target_dir;
+                    } else if dist_atten > 0.0 {
+                        // Outer soft-attenuation zone (Bungie `aim_assist.c:622`): partial blend while reticle stays BLUE
+                        let blend = dist_atten * 0.65;
+                        let bx = aim_dir[0] + (target_dir[0] - aim_dir[0]) * blend;
+                        let by = aim_dir[1] + (target_dir[1] - aim_dir[1]) * blend;
+                        let bz = aim_dir[2] + (target_dir[2] - aim_dir[2]) * blend;
+                        let bl = sqrtf_approx(bx * bx + by * by + bz * bz).max(1e-5);
+                        aim_dir = [bx / bl, by / bl, bz / bl];
+                    }
+                }
             }
 
             if let Some((old_k, new_k)) = swapped_weapons {
@@ -2513,22 +2744,46 @@ impl World {
                 };
                 self.audio_queue.push_2d(fsid, if emp_release_fire || wkind == WeaponKind::RocketLauncher { 1.0 } else { 0.92 });
 
-                // Authentic Halo CE M41 SPNKr Rocket Launcher: launches 12.0 wu/s explosive warhead (`ProjectileKind::Rocket`)!
+                // Retail Halo CE weapon error bloom (`weapons.c:2571-2584`):
+                // - Scoped Sniper (`zero_spread_when_scoped`) and EMP blast have 0° spread.
+                // - First cold-trigger shot (`prev_bloom == 0`) inside full Red Reticle lock fires on the locked ray;
+                //   sustained fire & out-of-RRR shots apply the authentic `.weap.triggers` spread cone!
+                let prev_bloom = self.bipeds[pi].weapon_bloom;
+                let spread_rad = if (spec.zero_spread_when_scoped && self.bipeds[pi].scoped) || emp_release_fire {
+                    0.0
+                } else if prev_bloom <= 0.001 && self.aim_assist_active {
+                    0.0
+                } else {
+                    spec.spread_min_rad + prev_bloom.clamp(0.0, 1.0) * (spec.spread_max_rad - spec.spread_min_rad)
+                };
+                if spec.bloom_per_shot > 0.0 {
+                    self.bipeds[pi].weapon_bloom = (prev_bloom + spec.bloom_per_shot).min(1.0);
+                }
+                let shot_dir = if spread_rad > 1e-5 {
+                    let u_r = self.next_rand_f32();
+                    let u_a = self.next_rand_f32();
+                    apply_spread_cone(aim_dir, spread_rad, u_r, u_a)
+                } else {
+                    aim_dir
+                };
+
+                // Authentic Halo CE M41 SPNKr Rocket Launcher: launches 12.0 wu/s explosive warhead (`ProjectileKind::Rocket`)
+                // capped to retail `.proj maximum_range = 128.0 wu` (`320` ticks)!
                 if wkind == WeaponKind::RocketLauncher {
                     self.emit_sound(eye, 45.0, TEAM_HUMAN);
-                    let rvel = [aim_dir[0] * 12.0, aim_dir[1] * 12.0, aim_dir[2] * 12.0];
-                    match self.safe_muzzle_pos(eye, aim_dir, 0.62, 0.05, col) {
+                    let rvel = [shot_dir[0] * 12.0, shot_dir[1] * 12.0, shot_dir[2] * 12.0];
+                    match self.safe_muzzle_pos(eye, shot_dir, 0.62, 0.05, col) {
                         Ok(muzzle) => {
-                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, muzzle, rvel, 240);
-                            self.spawn_particle(muzzle, [aim_dir[0] * 1.8, aim_dir[1] * 1.8, 0.35], 0xF028_98FF, 0.14, 6);
-                            self.spawn_particle(muzzle, [-aim_dir[0] * 0.6, -aim_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
+                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, muzzle, rvel, 320);
+                            self.spawn_particle(muzzle, [shot_dir[0] * 1.8, shot_dir[1] * 1.8, 0.35], 0xF028_98FF, 0.14, 6);
+                            self.spawn_particle(muzzle, [-shot_dir[0] * 0.6, -shot_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
                         }
                         Err(wh) => {
                             // Fired point-blank into a wall/rock: spawn just in front of impact with 1-tick fuse so it detonates on this side!
                             let mp = [
-                                wh.point[0] - aim_dir[0] * 0.06,
-                                wh.point[1] - aim_dir[1] * 0.06,
-                                wh.point[2] - aim_dir[2] * 0.06,
+                                wh.point[0] - shot_dir[0] * 0.06,
+                                wh.point[1] - shot_dir[1] * 0.06,
+                                wh.point[2] - shot_dir[2] * 0.06,
                             ];
                             let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, mp, rvel, 1);
                         }
@@ -2536,21 +2791,23 @@ impl World {
                     self.hs_vm.add_explosion_shake(0.28);
                 } else if wkind == WeaponKind::Needler {
                     self.emit_sound(eye, 24.0, TEAM_HUMAN);
-                    let nvel = [aim_dir[0] * 14.5, aim_dir[1] * 14.5, aim_dir[2] * 14.5];
-                    match self.safe_muzzle_pos(eye, aim_dir, 0.45, 0.06, col) {
+                    let nvel = [shot_dir[0] * 14.5, shot_dir[1] * 14.5, shot_dir[2] * 14.5];
+                    match self.safe_muzzle_pos(eye, shot_dir, 0.45, 0.06, col) {
                         Ok(muzzle) => {
-                            let _ = self.spawn_projectile(ProjectileKind::Needle, pi as u16, muzzle, nvel, 95);
-                            self.spawn_particle(muzzle, [aim_dir[0] * 1.2, aim_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
+                            // Retail Halo CE Needler `.proj maximum_range = 20.0 wu` (`14.5 wu/s * 42/30 = 20.3 wu`)!
+                            let _ = self.spawn_projectile(ProjectileKind::Needle, pi as u16, muzzle, nvel, 42);
+                            self.spawn_particle(muzzle, [shot_dir[0] * 1.2, shot_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
                         }
                         Err(wh) => {
                             self.spawn_particle(wh.point, [wh.normal[0] * 0.9, wh.normal[1] * 0.9, wh.normal[2] * 0.9], 0xFFFF_48FF, 0.06, 5);
                         }
                     }
                 } else {
-
-                let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
+                // Retail EMP charged plasma bolt caps at `40.0 wu`; all other weapons cap at retail `spec.range_wu`!
+                let eff_fire_range = if emp_release_fire { 40.0f32.min(spec.range_wu) } else { spec.range_wu };
+                let world_hit = self.raycast_all(eye, shot_dir, eff_fire_range, col);
                 self.emit_sound(eye, 32.0, TEAM_HUMAN);
-                let world_hit_t = world_hit.map(|h| h.t).unwrap_or(spec.range_wu);
+                let world_hit_t = world_hit.map(|h| h.t).unwrap_or(eff_fire_range);
 
                 // Exact per-species vertical capsule raycast (head + torso + legs) with front-surface entry distance
                 // so short Grunts, tall Hunters, and enemies backed up against rocks/walls always register cleanly!
@@ -2566,8 +2823,8 @@ impl World {
                     let wx = eye[0] - tb.pos[0];
                     let wy = eye[1] - tb.pos[1];
                     let wz = eye[2] - z0;
-                    let b_dot = aim_dir[2];
-                    let d_w = aim_dir[0] * wx + aim_dir[1] * wy + aim_dir[2] * wz;
+                    let b_dot = shot_dir[2];
+                    let d_w = shot_dir[0] * wx + shot_dir[1] * wy + shot_dir[2] * wz;
                     let denom = 1.0 - b_dot * b_dot;
                     let s_seg = if denom > 1e-5 {
                         ((wz - b_dot * d_w) / denom).clamp(0.0, seg_len)
@@ -2579,7 +2836,7 @@ impl World {
                     let qx = tb.pos[0] - eye[0];
                     let qy = tb.pos[1] - eye[1];
                     let qz = (z0 + s_seg) - eye[2];
-                    let proj = qx * aim_dir[0] + qy * aim_dir[1] + qz * aim_dir[2];
+                    let proj = qx * shot_dir[0] + qy * shot_dir[1] + qz * shot_dir[2];
                     if proj <= 0.0 {
                         continue;
                     }
@@ -2604,16 +2861,16 @@ impl World {
                         let frac = (si as f32) / (steps as f32);
                         let dist_s = (0.8 + frac * (trail_end - 0.8)).max(0.8);
                         let tp = [
-                            eye[0] + aim_dir[0] * dist_s,
-                            eye[1] + aim_dir[1] * dist_s,
-                            eye[2] + aim_dir[2] * dist_s - 0.04,
+                            eye[0] + shot_dir[0] * dist_s,
+                            eye[1] + shot_dir[1] * dist_s,
+                            eye[2] + shot_dir[2] * dist_s - 0.04,
                         ];
                         self.spawn_particle(tp, [0.0, 0.0, 0.12], 0xD8FF_F4DC, 0.045, 16);
                     }
                 }
                 // FP muzzle flash is rendered in 3D camera space using real Bungie `flash h ar fp` / `flash h pistol` bitmaps.
                 if let Some((ti, hit_t)) = hit_biped {
-                    let hp = [eye[0] + aim_dir[0] * hit_t, eye[1] + aim_dir[1] * hit_t, eye[2] + aim_dir[2] * hit_t];
+                    let hp = [eye[0] + shot_dir[0] * hit_t, eye[1] + shot_dir[1] * hit_t, eye[2] + shot_dir[2] * hit_t];
                     let prev_sh = self.bipeds[ti].shield;
                     let prev_hp = self.bipeds[ti].health;
                     let (_, _, _, head_off, _, _) = self.bipeds[ti].hit_capsule();
@@ -2652,10 +2909,11 @@ impl World {
                             self.record_kill_and_blood(pi, ti, col);
                         }
                     } else if blocked_by_jackal_shield {
+                        let falloff = spec.distance_damage_scale(hit_t);
                         let sh_chip = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
-                            spec.damage * 1.65
+                            spec.damage * falloff * 1.65
                         } else {
-                            spec.damage * 0.28
+                            spec.damage * falloff * 0.28
                         };
                         self.bipeds[ti].shield = (self.bipeds[ti].shield - sh_chip).max(0.0);
                         self.bipeds[ti].shield_delay_ticks = 180;
@@ -2673,7 +2931,7 @@ impl World {
                         if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
                             self.bipeds[ti].flinch_ticks = self.bipeds[ti].flinch_ticks.max(24);
                         }
-                        let mut dmg = spec.damage;
+                        let mut dmg = spec.damage * spec.distance_damage_scale(hit_t);
                         // 1:1 Halo CE Hunter (`ACTOR_HUNTER == 8`): heavy front armor deflects bullets (0.15x),
                         // while exposed orange Lekgolo worm flesh on its back takes massive weak-spot damage (1-shot M6D Pistol)!
                         if self.ai[ti].actor_kind == ai::ACTOR_HUNTER {
@@ -3051,6 +3309,10 @@ impl World {
             }
             if b.needler_ramp > 0 && b.fire_cooldown == 0 && !offline.is_some_and(|cv| cv.fire) {
                 b.needler_ramp = b.needler_ramp.saturating_sub(1);
+            }
+            if b.weapon_bloom > 0.0 && !cv.fire {
+                let dec = b.current_weapon_spec().bloom_decay_per_tick;
+                b.weapon_bloom = (b.weapon_bloom - dec).max(0.0);
             }
             if let Some(bp) = emit_bot_charge_fx {
                 if shield_fx_cnt < shield_fx_pts.len() {
@@ -3624,8 +3886,12 @@ impl World {
                     p.fuse_ticks -= 1;
                     self.projectiles[i] = p;
                 } else {
-                    let blast_r = if is_plasma { 2.85f32 } else { 2.65f32 };
-                    let base_dmg = if is_plasma { 155.0f32 } else { 135.0f32 };
+                    // Exact retail Xbox Halo CE (`bloodgulch.map` `.jpt!` + OpenCE `damage.c:2580-2603`):
+                    // - Plasma Grenade: tighter `2.00 wu` cutoff (`0.50 wu` core) + guaranteed `260` direct stick kill!
+                    // - Frag Grenade: `2.50 wu` cutoff (`0.45 wu` lethal underfoot core), smoothly dropping to `0.0`
+                    //   at `cutoff_r` (no artificial 15% damage floor past the edge!).
+                    let (core_r, blast_r) = if is_plasma { (0.50f32, 2.00f32) } else { (0.50f32, 2.50f32) };
+                    let base_dmg = 155.0f32;
                     for bi in 0..MAX_BIPEDS {
                         if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                             continue;
@@ -3644,7 +3910,12 @@ impl World {
                             self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
                         };
                         if !blast_blocked && (direct_stick || d < blast_r) {
-                            let falloff = if direct_stick { 1.0 } else { (1.0 - d / blast_r).max(0.15) };
+                            let falloff = if direct_stick || d <= core_r {
+                                1.0
+                            } else {
+                                let t = ((blast_r - d) / (blast_r - core_r)).clamp(0.0, 1.0);
+                                t * (0.60 + 0.40 * t)
+                            };
                             let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
                             let ps = self.bipeds[bi].shield;
                             let ph = self.bipeds[bi].health;
@@ -3682,8 +3953,8 @@ impl World {
                         let dy = self.vehicles[vi].pos[1] - p.pos[1];
                         let dz = self.vehicles[vi].pos[2] - p.pos[2];
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if d < blast_r * 1.4 {
-                            let f = 1.0 - d / (blast_r * 1.4);
+                        if d < blast_r * 1.25 {
+                            let f = 1.0 - d / (blast_r * 1.25);
                             let inv_d = if d > 0.08 { 1.0 / d } else { 0.0 };
                             self.vehicles[vi].vel[0] += dx * inv_d * 5.2 * f;
                             self.vehicles[vi].vel[1] += dy * inv_d * 5.2 * f;
@@ -3701,8 +3972,8 @@ impl World {
                         let pdy = pp[1] - p.pos[1];
                         let pdz = pp[2] - p.pos[2];
                         let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
-                        if pd < 9.0 {
-                            self.hs_vm.add_explosion_shake((1.0 - pd / 9.0) * 1.15);
+                        if pd < 6.0 {
+                            self.hs_vm.add_explosion_shake((1.0 - pd / 6.0) * 0.85);
                         }
                     }
                     self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
@@ -3746,7 +4017,7 @@ impl World {
                         let dy = tc[1] - p.pos[1];
                         let dz = tc[2] - p.pos[2];
                         let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 > 22.0 * 22.0 || d2 < 0.02 {
+                        if d2 > 20.0 * 20.0 || d2 < 0.02 {
                             continue;
                         }
                         let inv_d = 1.0 / sqrtf_approx(d2);
@@ -3896,7 +4167,7 @@ impl World {
                     if let Some(ep) = rocket_detonate {
                         // Authentic Halo CE M41 SPNKr Rocket Launcher explosion (`rocket launcher\explosion.jpt!`:
                         // 1.0 wu full-damage inner core -> 4.4 wu outer blast, 250 peak dmg, launches vehicles)!
-                        let blast_r = 4.4f32;
+                        let blast_r = 3.0f32;
                         for bi in 0..MAX_BIPEDS {
                             if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                                 continue;
@@ -3915,10 +4186,10 @@ impl World {
                                 self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
                             };
                             if d < blast_r && !rl_blocked {
-                                let falloff = if d <= 1.0 {
+                                let falloff = if d <= 0.65 {
                                     1.0
                                 } else {
-                                    (1.0 - (d - 1.0) / (blast_r - 1.0)).max(0.15)
+                                    ((blast_r - d) / (blast_r - 0.65)).clamp(0.0, 1.0)
                                 };
                                 let dmg = if bi == owner_idx {
                                     135.0 * falloff
@@ -4522,6 +4793,7 @@ impl World {
             p.fire_cooldown = 0;
             p.fire_anim_ticks = 0;
             p.reload_timer = 0;
+            p.weapon_bloom = 0.0;
             p.melee_cooldown = 0;
             p.plasma_heat = 0.0;
             p.plasma_overheated = false;
@@ -4647,6 +4919,7 @@ impl World {
             p.anim_clip = 0;
             p.fire_cooldown = 0;
             p.reload_timer = 0;
+            p.weapon_bloom = 0.0;
             p.plasma_heat = 0.0;
             p.plasma_overheated = false;
             p.plasma_charge = 0.0;
@@ -9921,6 +10194,262 @@ mod tier2_opence_parity_tests {
                 }
             }
             assert!(bg_rocks >= 10, "Expected >= 10 Blood Gulch boulders verified, got {}", bg_rocks);
+        }
+    }
+
+    #[test]
+    fn halo_ce_weapon_range_red_reticle_falloff_and_bloom_calibration() {
+        let floor = [
+            make_collision_tri([-150.0, -50.0, 0.0], [260.0, -50.0, 0.0], [260.0, 50.0, 0.0]),
+            make_collision_tri([-150.0, -50.0, 0.0], [260.0, 50.0, 0.0], [-150.0, 50.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // Helper: place player at origin facing +X with weapon `wk` and `zoom`, enemy at `[dist, 0, 0]`, tick once.
+        let check_rrr = |wk: WeaponKind, zoom: u8, dist: f32| -> bool {
+            let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+            w.bipeds[0].weapons[0] = WeaponSlot { kind: wk, mag_ammo: 60, reserve_ammo: 120 };
+            w.bipeds[0].active_weapon = 0;
+            w.bipeds[0].zoom_level = zoom;
+            w.bipeds[0].scoped = zoom > 0;
+            // Aim slightly down toward target chest (`z=0.42` vs eye `z=0.62`)
+            w.bipeds[0].pitch = (-0.20f32 / dist).atan();
+            let _ = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [dist, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+            w.tick_controls_world(ControlValues::default(), col);
+            w.aim_assist_active
+        };
+
+        // 1. Exact Halo CE Red Reticle Ranges (`0.5 * autoaim_range_wu * zoom_mag` per `aim_assist.c` + `hud_weapon.c:779`):
+        // Assault Rifle: RRR = 12.5 wu -> RED at 11 wu, BLUE at 15 wu & 30 wu!
+        assert!(check_rrr(WeaponKind::AssaultRifle, 0, 11.0), "AR reticle must be RED inside 12.5 wu");
+        assert!(!check_rrr(WeaponKind::AssaultRifle, 0, 15.0), "AR reticle must be BLUE past 12.5 wu");
+        assert!(!check_rrr(WeaponKind::AssaultRifle, 0, 30.0), "AR reticle must NEVER be red at 30 wu");
+
+        // M6D Pistol: RRR = 15.0 wu hip, 30.0 wu @ 2x scope!
+        assert!(check_rrr(WeaponKind::Pistol, 0, 13.5), "Pistol hip reticle must be RED at 13.5 wu");
+        assert!(!check_rrr(WeaponKind::Pistol, 0, 20.0), "Pistol hip reticle must be BLUE at 20 wu");
+        assert!(check_rrr(WeaponKind::Pistol, 1, 26.0), "Pistol 2x scoped reticle must be RED at 26 wu");
+        assert!(!check_rrr(WeaponKind::Pistol, 1, 34.0), "Pistol 2x scoped reticle must be BLUE past 30 wu");
+
+        // Plasma Pistol: RRR = 10.0 wu; Needler: RRR = 12.5 wu
+        assert!(check_rrr(WeaponKind::PlasmaPistol, 0, 9.0), "Plasma Pistol must be RED at 9 wu");
+        assert!(!check_rrr(WeaponKind::PlasmaPistol, 0, 12.0), "Plasma Pistol must be BLUE past 10 wu");
+        assert!(check_rrr(WeaponKind::Needler, 0, 11.0), "Needler must be RED at 11 wu");
+        assert!(!check_rrr(WeaponKind::Needler, 0, 15.0), "Needler must be BLUE past 12.5 wu");
+
+        // Rocket Launcher: RRR = 17.5 wu hip / 35.0 wu @ 2x scope
+        assert!(check_rrr(WeaponKind::RocketLauncher, 0, 16.0), "Rocket hip must be RED at 16 wu");
+        assert!(!check_rrr(WeaponKind::RocketLauncher, 0, 22.0), "Rocket hip must be BLUE at 22 wu");
+        assert!(check_rrr(WeaponKind::RocketLauncher, 1, 30.0), "Rocket 2x must be RED at 30 wu");
+        assert!(!check_rrr(WeaponKind::RocketLauncher, 1, 42.0), "Rocket 2x must be BLUE past 35 wu");
+
+        // Sniper Rifle: RRR = 17.5 wu hip / 35.0 wu @ 2x / 175.0 wu @ 10x!
+        assert!(!check_rrr(WeaponKind::SniperRifle, 0, 25.0), "Sniper UNSCOPED must be BLUE at 25 wu!");
+        assert!(check_rrr(WeaponKind::SniperRifle, 1, 25.0), "Sniper 2x must be RED at 25 wu");
+        assert!(!check_rrr(WeaponKind::SniperRifle, 1, 50.0), "Sniper 2x must be BLUE past 35 wu");
+        assert!(check_rrr(WeaponKind::SniperRifle, 2, 120.0), "Sniper 10x must be RED at 120 wu across Blood Gulch!");
+
+        // 2. Hard maximum firing range cutoffs (retail `.proj maximum_range`):
+        // AR & Pistol CANNOT hit targets at 45 wu (`> 40.0 wu`), whereas Sniper hits cleanly at 95 wu!
+        for wk in [WeaponKind::AssaultRifle, WeaponKind::Pistol] {
+            let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+            w.bipeds[0].weapons[0] = WeaponSlot { kind: wk, mag_ammo: 60, reserve_ammo: 120 };
+            w.bipeds[0].active_weapon = 0;
+            w.bipeds[0].pitch = (-0.20f32 / 45.0).atan();
+            let ti = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [45.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+            let sh0 = w.bipeds[ti].shield;
+            for _ in 0..10 {
+                w.bipeds[0].fire_cooldown = 0;
+                w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+                assert!(!w.last_shot_hit, "{:?} must NEVER hit beyond 40.0 wu max range!", wk);
+            }
+            assert!((w.bipeds[ti].shield - sh0).abs() < 0.01, "{:?} must deal 0 dmg past 40.0 wu!", wk);
+        }
+        // Sniper Rifle hits dead-on at 95 wu (cross-Blood-Gulch)!
+        {
+            let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
+            ws.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 16 };
+            ws.bipeds[0].active_weapon = 0;
+            ws.bipeds[0].zoom_level = 2;
+            ws.bipeds[0].scoped = true;
+            ws.bipeds[0].pitch = (-0.15f32 / 95.0).atan();
+            let ti = ws.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [95.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+            ws.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+            assert!(ws.last_shot_hit, "Sniper 10x must hit cleanly at 95 wu across Blood Gulch!");
+            assert!(ws.bipeds[ti].shield < 1.0, "Sniper must deal full 75+ damage at 95 wu with zero falloff!");
+        }
+
+        // 3. Needler projectile hard flight cap (~20.3 wu, matching retail `20.0 wu`)!
+        {
+            let mut wn = World::new([0.0, 0.0, 0.0], 0.0);
+            wn.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::Needler, mag_ammo: 20, reserve_ammo: 60 };
+            wn.bipeds[0].active_weapon = 0;
+            wn.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+            let mut max_x = 0.0f32;
+            for _ in 0..60 {
+                wn.tick_controls_world(ControlValues::default(), col);
+                for p in &wn.projectiles {
+                    if p.active && p.kind == ProjectileKind::Needle {
+                        max_x = max_x.max(p.pos[0]);
+                    }
+                }
+            }
+            assert!(max_x >= 18.0 && max_x <= 22.0, "Needler must travel ~20 wu retail max range, got {:.1} wu", max_x);
+            assert!(!wn.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::Needle), "Needler must despawn after ~20 wu!");
+        }
+
+        // 4. Distance damage falloff + sustained bloom ramp & decay!
+        assert!((WEAPON_AR.distance_damage_scale(10.0) - 1.0).abs() < 1e-4, "AR full dmg inside 15 wu");
+        assert!((WEAPON_AR.distance_damage_scale(40.0) - 0.45).abs() < 1e-4, "AR 45% dmg at 40 wu");
+        assert!((WEAPON_PLASMA_RIFLE.distance_damage_scale(18.0) - 1.0).abs() < 1e-4, "PR full dmg inside 20 wu");
+        assert!((WEAPON_PLASMA_RIFLE.distance_damage_scale(50.0) - 0.45).abs() < 1e-4, "PR 45% dmg at 50 wu");
+        assert!((WEAPON_SNIPER.distance_damage_scale(180.0) - 1.0).abs() < 1e-4, "Sniper zero falloff");
+        {
+            let mut wb = World::new([0.0, 0.0, 0.0], 0.0);
+            for _ in 0..10 {
+                wb.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+            }
+            assert!(wb.bipeds[0].weapon_bloom >= 0.85, "Sustained AR fire must bloom rapidly, got {}", wb.bipeds[0].weapon_bloom);
+            for _ in 0..15 {
+                wb.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(wb.bipeds[0].weapon_bloom <= 0.01, "Releasing trigger must decay bloom cleanly, got {}", wb.bipeds[0].weapon_bloom);
+        }
+    }
+
+    #[test]
+    fn grenade_blast_radius_and_falloff_match_retail_halo_ce() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Frag Grenade (`bloodgulch.map` cutoff = 2.50 wu):
+        // - Underfoot (0.30 wu): lethal kill (`>= 150` total dmg)
+        // - Mid splash (1.25 wu): strips shields & leaves full Spartan alive (iconic frag+pistol combo!)
+        // - Outside 2.50 wu (2.60 wu): ZERO damage!
+        {
+            let mut w = World::new([-15.0, 0.0, 0.0], 0.0);
+            let b_feet = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.30, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_mid = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [1.25, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_out = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [2.60, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let _ = w.spawn_projectile(ProjectileKind::FragGrenade, 0, [0.0, 0.0, 0.12], [0.0; 3], 1);
+            for _ in 0..4 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(w.bipeds[b_feet].health <= 0.0, "Frag directly underfoot must kill!");
+            assert!(w.bipeds[b_mid].shield <= 1.0 && w.bipeds[b_mid].health > 20.0,
+                "Frag at 1.25 wu must strip shields without 1-shotting full Spartan! sh={} hp={}",
+                w.bipeds[b_mid].shield, w.bipeds[b_mid].health);
+            assert!((w.bipeds[b_out].shield - 75.0).abs() < 0.01 && (w.bipeds[b_out].health - 75.0).abs() < 0.01,
+                "Frag outside retail 2.50 wu cutoff must deal ZERO damage! sh={} hp={}",
+                w.bipeds[b_out].shield, w.bipeds[b_out].health);
+        }
+
+        // 2. Plasma Grenade (`bloodgulch.map` cutoff = 2.00 wu — tighter than Frag!):
+        // - Direct stick: guaranteed kill (`260` dmg)
+        // - Outside 2.00 wu (2.10 wu): ZERO damage!
+        {
+            let mut w = World::new([-15.0, 0.0, 0.0], 0.0);
+            let b_stuck = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_out = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [2.10, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let pi = w.spawn_projectile(ProjectileKind::PlasmaGrenade, 0, [0.0, 0.0, 0.40], [0.0; 3], 1).unwrap();
+            w.projectiles[pi].stuck_biped = b_stuck as i16;
+            w.projectiles[pi].stuck_offset = [0.0, 0.0, 0.40];
+            for _ in 0..4 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(w.bipeds[b_stuck].health <= 0.0, "Stuck Plasma Grenade must always kill!");
+            assert!((w.bipeds[b_out].shield - 75.0).abs() < 0.01 && (w.bipeds[b_out].health - 75.0).abs() < 0.01,
+                "Plasma Grenade outside retail 2.00 wu cutoff must deal ZERO damage! sh={} hp={}",
+                w.bipeds[b_out].shield, w.bipeds[b_out].health);
+        }
+    }
+
+    #[test]
+    fn shoot_to_cancel_reload_fires_immediately_with_old_mag_ammo() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 18, reserve_ammo: 240 };
+        w.bipeds[0].active_weapon = 0;
+
+        // Start a tactical mid-mag reload (18 rounds left in mag)
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        assert!(w.bipeds[0].reload_timer > 40, "Reload must start cleanly");
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadFull);
+        for _ in 0..10 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.bipeds[0].reload_timer > 20, "Still mid-reload");
+
+        // Pull trigger mid-reload -> MUST cancel reload immediately and shoot right away using OLD mag (18 -> 17)!
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].reload_timer, 0, "Firing mid-reload must immediately cancel reload!");
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 17, "Cancelled reload must fire from OLD mag (18 -> 17), not full 60!");
+        assert_eq!(w.bipeds[0].weapons[0].reserve_ammo, 240, "Cancelled reload must NOT consume reserve ammo!");
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Firing, "FP weapon must immediately transition to Firing!");
+
+        // Empty-mag reload (`mag_ammo == 0`) must NOT cancel when pulling trigger!
+        w.bipeds[0].weapons[0].mag_ammo = 0;
+        w.bipeds[0].fire_cooldown = 0;
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        assert!(w.bipeds[0].reload_timer > 40);
+        let rt_before = w.bipeds[0].reload_timer;
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].reload_timer, rt_before - 1, "Empty reload must keep counting down when fire is pressed");
+    }
+
+    #[test]
+    fn battlecreek_all_red_and_blue_teammates_exit_base_entrances_without_getting_stuck() {
+        extern crate std;
+        let bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bsp_path) else { return };
+        let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+        let (chdr, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+        let col = CollisionWorld::from_pack(chdr, cells, tris);
+
+        let mut w = World::new([22.50, 13.71, -0.18], core::f32::consts::PI);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.mp_config.team1_bots = 4;
+        w.mp_config.team2_bots = 4;
+        w.spawn_battlecreek_bots();
+        // Move player aside so player doesn't stand idle blocking Red Base front doorway during AI test
+        w.bipeds[0].pos = [14.0, 13.7, -0.25];
+
+        let mut red_exited = [false; MAX_BIPEDS];
+        let mut blue_exited = [false; MAX_BIPEDS];
+        let mut red_ids = std::vec::Vec::new();
+        let mut blue_ids = std::vec::Vec::new();
+        for bi in 1..MAX_BIPEDS {
+            if w.bipeds[bi].active {
+                if w.bipeds[bi].team == 0 { red_ids.push(bi); } else { blue_ids.push(bi); }
+            }
+        }
+        assert_eq!(red_ids.len(), 4);
+        assert_eq!(blue_ids.len(), 4);
+
+        for _ in 0..240 {
+            let view = crate::ai::AiViewParams::from_player(&w);
+            w.step_ai(col, &[], &[], view, false);
+            w.tick_controls_world(ControlValues::default(), col);
+            for &bi in &red_ids {
+                if w.bipeds[bi].pos[0] < 20.5 { red_exited[bi] = true; }
+            }
+            for &bi in &blue_ids {
+                // Blue Base exterior doorway plane is X=6.36 (mirror of Red Base X=20.95)
+                if w.bipeds[bi].pos[0] > 6.9 { blue_exited[bi] = true; }
+            }
+        }
+        for &bi in &red_ids {
+            assert!(red_exited[bi], "Red teammate bot {} got stuck inside Red Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
+        }
+        for &bi in &blue_ids {
+            assert!(blue_exited[bi], "Blue bot {} got stuck inside Blue Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
         }
     }
 

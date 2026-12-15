@@ -1078,36 +1078,9 @@ impl SharedAssets {
             }
         }
 
-        // 0b. Standard Halo CE 3rd-person Master Chief death body using real skinned Bungie `stand landing-dead` clip!
-        if world.death_cam_ticks > 0 {
-            if let Some(cm) = cyborg_m.or(marine_m) {
-                let p = world.player();
-                let t_die = world.death_cam_ticks as f32 / 30.0;
-                sys::sceGumMatrixMode(MatrixMode::Model);
-                sys::sceGumLoadIdentity();
-                let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] };
-                sys::sceGumTranslate(&pos);
-                sys::sceGumRotateZ(p.yaw);
-                let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
-                tris += self.draw_skinned_model(
-                    cm,
-                    false,
-                    pack_format::ANIM_CLIP_DIE,
-                    t_die,
-                    if is_mp { 1 } else { 0 },
-                    0,
-                    false,
-                    0,
-                    false,
-                    0.0,
-                    None,
-                    &mut bound_tex,
-                    tex_changes,
-                );
-            }
-        }
-
-        // 1. Enemies (culled by distance + frustum, Step 3.8)
+        // 1. Bipeds — including dead 3rd-person Master Chief (rendered ONCE here with exact MP team
+        //    armor_color, ANIM_CLIP_AIRBORNE_DEAD explosion flight -> ANIM_CLIP_DIE landing, & ground shadow,
+        //    eliminating the legacy duplicate 0b corpse draw!).
         let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
         let bfog = fog_end + 1.0;
         let max_bip_d2: f32 = bfog * bfog;
@@ -1130,30 +1103,36 @@ impl SharedAssets {
         let mut char_planned_tris = 0u32;
         for (i, b) in world.bipeds.iter().enumerate() {
             let p_veh = if i == world.player_index { world.biped_vehicle(i) } else { None };
-            if (i == world.player_index && p_veh.is_none() && b.health > 0.0) || !b.active || (b.health <= 0.0 && b.death_ticks > 240) {
+            let is_dead_player = i == world.player_index && b.health <= 0.0;
+            if (i == world.player_index && p_veh.is_none() && b.health > 0.0)
+                || !b.active
+                || (b.health <= 0.0 && !is_dead_player && b.death_ticks > 240)
+            {
                 continue;
             }
             let edx = b.pos[0] - cam_pos[0];
             let edy = b.pos[1] - cam_pos[1];
             let edz = b.pos[2] - cam_pos[2];
             let d2 = edx * edx + edy * edy + edz * edz;
-            if d2 > max_bip_d2 {
+            if !is_dead_player && d2 > max_bip_d2 {
                 continue;
             }
-            let emin = [b.pos[0] - 0.35, b.pos[1] - 0.35, b.pos[2]];
-            let emax = [b.pos[0] + 0.35, b.pos[1] + 0.35, b.pos[2] + 0.85];
-            let mut visible = true;
-            for pl in frustum_planes {
-                let px = if pl[0] >= 0.0 { emax[0] } else { emin[0] };
-                let py = if pl[1] >= 0.0 { emax[1] } else { emin[1] };
-                let pz = if pl[2] >= 0.0 { emax[2] } else { emin[2] };
-                if pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0 {
-                    visible = false;
-                    break;
+            if !is_dead_player {
+                let emin = [b.pos[0] - 0.35, b.pos[1] - 0.35, b.pos[2]];
+                let emax = [b.pos[0] + 0.35, b.pos[1] + 0.35, b.pos[2] + 0.85];
+                let mut visible = true;
+                for pl in frustum_planes {
+                    let px = if pl[0] >= 0.0 { emax[0] } else { emin[0] };
+                    let py = if pl[1] >= 0.0 { emax[1] } else { emin[1] };
+                    let pz = if pl[2] >= 0.0 { emax[2] } else { emin[2] };
+                    if pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0 {
+                        visible = false;
+                        break;
+                    }
                 }
-            }
-            if !visible {
-                continue;
+                if !visible {
+                    continue;
+                }
             }
             if i < 32 {
                 crate::persist::mark_visible(crate::persist::OBJ_BASE_BIPED + i);

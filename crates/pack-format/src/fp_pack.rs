@@ -46,12 +46,24 @@ pub enum FpClipKind {
     Posing = 9,
 }
 
+/// Semantic FP weapon bone roles (stored in `FpNode.role`, zero struct-size overhead).
+pub const FP_NODE_ROLE_NONE: u8 = 0;
+/// Needler crystal spikes (`1..=16` matching Bungie `frame needle01..needle16` & `eneedle13`).
+pub const FP_NODE_ROLE_NEEDLE_MIN: u8 = 1;
+pub const FP_NODE_ROLE_NEEDLE_MAX: u8 = 16;
+/// Plasma Rifle heat-vent wings & rods (`frame wing_left/right`, `frame rod_left/right`).
+pub const FP_NODE_ROLE_PR_WING_LEFT: u8 = 20;
+pub const FP_NODE_ROLE_PR_WING_RIGHT: u8 = 21;
+pub const FP_NODE_ROLE_PR_ROD_LEFT: u8 = 22;
+pub const FP_NODE_ROLE_PR_ROD_RIGHT: u8 = 23;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FpNode {
     pub parent: i16,
     pub is_weapon: u8,
-    pub _pad: u8,
+    /// Semantic bone role (`FP_NODE_ROLE_*`: Needler spikes `1..=16`, Plasma Rifle wings/rods `20..=23`).
+    pub role: u8,
     /// Pre-computed inverse bind rotation `(x, y, z, w)` in standard quaternion convention.
     pub inv_bind_rot: [f32; 4],
     /// Pre-computed inverse bind translation `-(inv_bind_rot * bind_pos)`.

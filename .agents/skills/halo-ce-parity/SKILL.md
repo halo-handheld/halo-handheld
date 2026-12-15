@@ -107,3 +107,18 @@ See `.agents/skills/game-port-parity-oracle/SKILL.md` for the complete generaliz
 - **Tick-by-Tick Oracle Diff (Option 1):** `python3 tools/oracle_diff.py --map <a10|a30|b30> --ticks 1800` compares Mac OpenCE (`.oracle/opence/build/macos/halo`, gitignored) tick-for-tick against `target/release/halo-trace` (running real `halo-sim`) on identical `.inp` replays and Blam! PRNG seed (`1664525 * s + 1013904223`, with separate `local_rng_state` for visual shake).
 - **Zero-Wall-Clipping Invariant:** `wall_crossings == 0` is enforced across player, all AI/NPCs, door pushouts, and cutscene walkers (`crates/halo-sim/src/collision.rs :: sweep_and_resolve_biped_world`, `ai.rs :: compute_nav_waypoint_with_doors_col`, `lib.rs`, `tools/harness.py`, `tools/oracle_diff.py`).
 - **Structural Visual Comparison (Option 3):** `python3 tools/visual_pose_compare.py` grades multi-scale SSIM, 8×6 spatial NCC, Sobel edge overlap, 3×2 regional chroma, and horizon profile against both OpenCE headless renders and retail Xbox captures (`tools/halo_ce_ref/<map>/`), producing a 3-panel diff sheet.
+
+---
+
+## 6. Weapon Range, Red Reticle Range (RRR), Spread & Explosive Blast Parity
+
+Every Halo CE weapon MUST enforce tag-accurate maximum range, Red Reticle Range (`RRR = 0.5 * autoaim_range * zoom_mag`), magnetism attenuation (`RRR -> autoaim_range * zoom_mag`), distance damage falloff, dynamic spread/bloom, solid-cover LOS blocking (BSP + rocks/trees/buildings), and zero-floor explosive blast radii — NEVER infinite range or cross-map red reticle on close/mid weapons:
+
+- **Assault Rifle (MA5B):** `range_wu = 40.0`, `RRR = 12.5 wu`, magnetism fades `12.5 -> 25.0 wu`, falloff `15.0 -> 40.0 wu (100% -> 45%)`, bloom `2.0° -> 6.5°`.
+- **M6D Pistol:** `range_wu = 40.0`, `RRR = 15.0 wu` (`30.0 wu` @ 2×), no falloff, spread `0.20° -> 2.00°`.
+- **Plasma Rifle / Plasma Pistol:** `range_wu = 50.0`, `RRR = 12.5 / 10.0 wu`, falloff `20.0 -> 50.0 wu (100% -> 45%)`, battery `0–100%` on HUD + cyan→amber→crimson heat/overheat color shift on both HUD and 3D weapon (plus flaring Plasma Rifle wings/rods).
+- **Sniper Rifle:** `range_wu = 220.0`, `RRR = 17.5 / 35.0 / 175.0 wu` (`1× / 2× / 10×`), `0.50°` hip / `0.0°` scoped, tight hitbox.
+- **Needler:** `range_wu = 20.0`, `RRR = 12.5 wu`, homing needles, 16 `needle01..16` crystal bones deplete as fired and spike up on reload.
+- **Rocket Launcher:** `range_wu = 128.0`, `RRR = 17.5 / 35.0 wu`, `3.0 wu` linear splash.
+- **Explosives & Reload:** Frag `2.50 wu` / Plasma `2.00 wu` blast cutoffs (`0` damage outside radius); firing mid-reload with `mag_ammo > 0` immediately cancels reload and fires with remaining old magazine ammo.
+- **Verification:** Always keep `weapon_ranges_and_red_reticle_match_retail_halo_ce`, `grenade_blast_radius_and_falloff_match_retail_halo_ce`, and `shoot_to_cancel_reload_fires_immediately_with_old_mag_ammo` passing in `cargo test`.

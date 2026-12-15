@@ -150,6 +150,15 @@ Resolved the silent firmware crash that froze/powered off real PSP-3000 hardware
   - `MISSION_PORTING_PLAN.md` — Repeatable 7-phase + 4-gate blueprint for porting any Halo CE mission to full parity.
   - `.agents/skills/` — Bundled `halo-ce-parity`, `game-porting`, and `psp-developer` skills (synced in-repo for every agent).
 
+
+### 5.10 Weapon Ballistics, Range Parity & First-Person Combat Polish
+- **Retail Weapon Range, RRR, Falloff & Spread Calibration (`crates/halo-sim/src/lib.rs`):** Calibrated all 7 weapons (`AR 40 wu / 12.5 wu RRR / 15–40 wu falloff / 2.0°–6.5° bloom`, `Pistol 40 wu / 15 wu RRR`, `Plasma Rifle & Pistol 50 wu`, `Needler 20 wu`, `Rocket 128 wu`, `Sniper 220 wu`) and explosive blast cutoffs (`Frag 2.50 wu`, `Plasma 2.00 wu`, `Rocket 3.0 wu`) directly to retail Xbox `bloodgulch.map` `.weap`/`.proj`/`.jpt!` tags and OpenCE (`aim_assist.c`, `hud_weapon.c:779`), with full BSP + rock/tree cover blocking and automated unit-test locks.
+- **Authentic Weapon Feedback (`crates/halo-sim/src/lib.rs`, `crates/halo-psp/src/{hud.rs,fp_renderer.rs}`, `crates/halo-cook/src/fp_pack.rs`):**
+  - **Shoot-to-Cancel Reload:** Firing during reload with `mag_ammo > 0` immediately cancels reload without consuming reserve ammo and fires with the remaining rounds.
+  - **Plasma Rifle & Pistol Battery/Heat Parity:** Accurate `0–100%` battery readout on HUD plus dynamic cyan → amber → blazing pulsing crimson-red overheat tint on both HUD and 3D weapon coils/hull, plus physically flaring Plasma Rifle wing/rod vents (`FpNode.role 20..23`) and emerald-green Plasma Pistol EMP overcharge glow.
+  - **Needler 16-Crystal Spike Animation:** All 16 retail crystal bones (`needle01..needle16`, `FpNode.role 1..16`) visibly deplete as rounds fire, stay gone during reload, and staggered spring-pop back up at `u = 0.58..0.88`.
+- **Balanced Normal MP Bots & Battle Creek Base Exit Routing (`crates/halo-sim/src/ai.rs`):** Tuned Normal MP bots for fair, engaging gunfights and added exact `beavercreek/bsp0.hpak` interior baffle clearance, doorway tunnel centerline steering, and single-file doorway yield so teammates flow smoothly out of both Red and Blue bases without jamming.
+
 ---
 
 ## 6. Playable Levels & Verification Matrix

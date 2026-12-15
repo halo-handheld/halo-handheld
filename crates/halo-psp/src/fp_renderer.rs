@@ -14,13 +14,15 @@ use halo_sim::World;
 use pack_format::fp_pack::{
     fp_clip_base_poses, fp_clip_frame_i16, fp_clips, fp_nodes, fp_part_verts, fp_parts,
     fp_texture_pixels, fp_textures, fp_weapon_by_id, parse_fp_header, FpPackHeader, FpTexDesc,
-    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_FMT_RGB565, FP_MAX_NODES, FP_POS_DEQUANT,
-    FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_NONE,
+    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_FMT_RGB565, FP_MAX_NODES, FP_NODE_ROLE_NEEDLE_MAX,
+    FP_NODE_ROLE_NEEDLE_MIN, FP_NODE_ROLE_PR_ROD_LEFT, FP_NODE_ROLE_PR_ROD_RIGHT,
+    FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT, FP_POS_DEQUANT,
+    FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN, FP_SPECIAL_NONE,
 };
 use psp::sys::{
-    self, BlendFactor, BlendOp, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags, IoWhence,
-    MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
-    TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
+    self, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
+    IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4,
+    TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
 };
 
 static mut FP_PACK_PTR: *const u8 = ptr::null();
@@ -52,6 +54,12 @@ fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
         a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
     ]
+}
+
+#[inline]
+fn q_from_x_angle(rad: f32) -> [f32; 4] {
+    let (s, c) = halo_sim::sim_sin_cos(rad * 0.5);
+    [s, 0.0, 0.0, c]
 }
 
 #[inline]
@@ -356,7 +364,76 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             ]
         };
 
-        let local = RigidPose { rot, pos };
+        let role = nodes[n].role;
+        let mut local = RigidPose { rot, pos };
+        let mut needle_scale: f32 = 1.0;
+
+        // 1. Halo CE Plasma Rifle (`wid == 2`) physical heat-vent wing & rod flare on high heat / overheat!
+        if weap.weapon_id == 2 && role >= FP_NODE_ROLE_PR_WING_LEFT && role <= FP_NODE_ROLE_PR_ROD_RIGHT {
+            let vent = if p.plasma_overheated {
+                1.0f32
+            } else {
+                ((p.plasma_heat - 0.30) / 0.70).clamp(0.0, 1.0)
+            };
+            if vent > 0.01 {
+                match role {
+                    FP_NODE_ROLE_PR_ROD_LEFT => {
+                        local.pos[1] += 0.015 * vent;
+                        local.pos[2] += 0.008 * vent;
+                    }
+                    FP_NODE_ROLE_PR_ROD_RIGHT => {
+                        local.pos[1] -= 0.015 * vent;
+                        local.pos[2] += 0.008 * vent;
+                    }
+                    FP_NODE_ROLE_PR_WING_LEFT => {
+                        local.rot = q_mul(local.rot, q_from_x_angle(0.32 * vent));
+                    }
+                    FP_NODE_ROLE_PR_WING_RIGHT => {
+                        local.rot = q_mul(local.rot, q_from_x_angle(-0.32 * vent));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Iconic Halo CE Needler (`wid == 5`) live pink crystal spikes (`needle01..16` & `eneedle13`):
+        //    - Deplete one-by-one as magazine fires `20 -> 0` (spent needles disappear completely!).
+        //    - During reload (`ReloadFull`/`ReloadEmpty`), ALL spikes are gone (`u < 0.58`), then pop up
+        //      in a snappy staggered spring wave (`0.58..0.88`) just like Halo CE!
+        if weap.weapon_id == 5 && role >= FP_NODE_ROLE_NEEDLE_MIN && role <= FP_NODE_ROLE_NEEDLE_MAX {
+            let slot = (role - FP_NODE_ROLE_NEEDLE_MIN) as usize; // 0..16
+            let wslot = p.weapons[p.active_weapon as usize];
+            let reloading = matches!(world.fp_weapon.state, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty);
+            let extend = if reloading {
+                let u = (world.fp_weapon.state_ticks as f32 / (world.fp_weapon.state_duration.max(1) as f32)).clamp(0.0, 1.0);
+                let after_ammo = (wslot.mag_ammo.saturating_add(wslot.reserve_ammo)).min(20) as usize;
+                let target_spikes = if after_ammo == 0 { 0 } else { ((after_ammo * 16 + 19) / 20).min(16) };
+                if slot >= target_spikes || u < 0.58 {
+                    0.0f32
+                } else {
+                    let start = 0.58 + (slot as f32 / 16.0) * 0.16;
+                    let t = ((u - start) / 0.11).clamp(0.0, 1.0);
+                    if t <= 0.0 {
+                        0.0
+                    } else if t < 0.72 {
+                        (t / 0.72) * 1.16
+                    } else {
+                        1.16 - 0.16 * ((t - 0.72) / 0.28)
+                    }
+                }
+            } else {
+                let cur_mag = wslot.mag_ammo as usize;
+                let vis_spikes = if cur_mag == 0 { 0 } else { ((cur_mag * 16 + 19) / 20).min(16) };
+                if slot < vis_spikes { 1.0f32 } else { 0.0f32 }
+            };
+            needle_scale = extend;
+            if extend > 0.02 && extend < 1.15 {
+                // Slide crystal vertically out of the top housing during spike-up wave!
+                let retract = (1.0 - extend).clamp(-0.16, 1.0);
+                local.pos[2] -= retract * 0.055;
+            }
+        }
+
         let par = nodes[n].parent;
         anim_g[n] = if par >= 0 && (par as usize) < n {
             pose_mul(anim_g[par as usize], local)
@@ -364,12 +441,31 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             local
         };
 
-        let inv_bind = RigidPose {
-            rot: nodes[n].inv_bind_rot,
-            pos: nodes[n].inv_bind_pos,
-        };
-        let delta = pose_mul(anim_g[n], inv_bind);
-        ge_bones[n] = delta_to_ge_bone_matrix(delta, weap.center, weap.scale);
+        if needle_scale <= 0.02 {
+            // Collapse spent / unloaded Needler crystal bone cleanly to zero inside weapon body
+            let par_p = if par >= 0 && (par as usize) < n { anim_g[par as usize].pos } else { anim_g[n].pos };
+            let inv_sx = if weap.scale[0].abs() > 1e-6 { 1.0 / weap.scale[0] } else { 1.0 };
+            let inv_sy = if weap.scale[1].abs() > 1e-6 { 1.0 / weap.scale[1] } else { 1.0 };
+            let inv_sz = if weap.scale[2].abs() > 1e-6 { 1.0 / weap.scale[2] } else { 1.0 };
+            ge_bones[n] = ScePspFMatrix4 {
+                x: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+                y: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+                z: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+                w: ScePspFVector4 {
+                    x: (par_p[0] - weap.center[0]) * inv_sx,
+                    y: (par_p[1] - weap.center[1]) * inv_sy,
+                    z: (par_p[2] - weap.center[2]) * inv_sz,
+                    w: 1.0,
+                },
+            };
+        } else {
+            let inv_bind = RigidPose {
+                rot: nodes[n].inv_bind_rot,
+                pos: nodes[n].inv_bind_pos,
+            };
+            let delta = pose_mul(anim_g[n], inv_bind);
+            ge_bones[n] = delta_to_ge_bone_matrix(delta, weap.center, weap.scale);
+        }
     }
 
     // Exact retail Halo CE 16:9 Hor+ vertical FOV (48.11 deg -> 70 deg 4:3 equiv) so Master Chief's
@@ -487,6 +583,89 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             verts.as_ptr() as *const c_void,
         );
         tris_drawn += (verts.len() / 3) as u32;
+
+        // Live Halo CE Plasma Rifle (`wid==2`) & Plasma Pistol (`wid==3`) 3D heat/overcharge gun color shift!
+        // Only tints weapon meshes (`is_weapon != 0`), never Master Chief's armored hands!
+        let is_weap_part = bc > 0 && nodes[(part.bone_map[0] as usize).min(ncnt - 1)].is_weapon != 0;
+        if is_weap_part && (weap.weapon_id == 2 || weap.weapon_id == 3) && part.blend == 0 {
+            let heat_t = if p.plasma_overheated {
+                1.0f32
+            } else {
+                ((p.plasma_heat - 0.20) / 0.80).clamp(0.0, 1.0)
+            };
+            let charge_t = if weap.weapon_id == 3 {
+                ((p.plasma_charge - 0.12) / 0.88).clamp(0.0, 1.0)
+            } else {
+                0.0f32
+            };
+            if heat_t > 0.02 || charge_t > 0.02 {
+                let pulse = if p.plasma_overheated {
+                    0.76 + 0.24 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.45).0
+                } else if charge_t > 0.80 {
+                    0.82 + 0.18 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.65).0
+                } else {
+                    1.0
+                };
+                let is_emissive = part.special == FP_SPECIAL_EMISSIVE_CYAN;
+                let (src_fix, dst_fix) = if heat_t >= charge_t {
+                    // Shift cool cyan coils/gauge & hull through warm amber -> blazing crimson-red on overheat!
+                    let (sr, sg, sb, dr, dg, db) = if is_emissive {
+                        let r = (245.0 * heat_t * pulse).clamp(0.0, 255.0) as u32;
+                        let g = ((165.0 * (1.0 - heat_t) + 34.0 * heat_t) * heat_t * pulse).clamp(0.0, 255.0) as u32;
+                        let b = (14.0 * heat_t).clamp(0.0, 255.0) as u32;
+                        let dr = (105.0 * (1.0 - 0.55 * heat_t)) as u32;
+                        let dg = (110.0 * (1.0 - 0.80 * heat_t)) as u32;
+                        let db = (255.0 * (1.0 - 0.92 * heat_t)) as u32;
+                        (r, g, b, dr, dg, db)
+                    } else {
+                        let r = (128.0 * heat_t * pulse).clamp(0.0, 255.0) as u32;
+                        let g = ((64.0 * (1.0 - heat_t) + 22.0 * heat_t) * heat_t * pulse).clamp(0.0, 255.0) as u32;
+                        let b = 4u32;
+                        let dr = (255.0 - 25.0 * heat_t) as u32;
+                        let dg = (255.0 - 85.0 * heat_t) as u32;
+                        let db = (255.0 - 135.0 * heat_t) as u32;
+                        (r, g, b, dr, dg, db)
+                    };
+                    ((sb << 16) | (sg << 8) | sr, (db << 16) | (dg << 8) | dr)
+                } else {
+                    // Plasma Pistol EMP overcharge: pulsing radioactive emerald-green energy glow!
+                    let (sr, sg, sb, dr, dg, db) = if is_emissive {
+                        let r = (70.0 * charge_t * pulse) as u32;
+                        let g = (245.0 * charge_t * pulse) as u32;
+                        let b = (85.0 * charge_t * pulse) as u32;
+                        (r, g, b, 90u32, 130u32, 90u32)
+                    } else {
+                        let r = (24.0 * charge_t * pulse) as u32;
+                        let g = (95.0 * charge_t * pulse) as u32;
+                        let b = (32.0 * charge_t * pulse) as u32;
+                        (r, g, b, 235u32, 255u32, 225u32)
+                    };
+                    ((sb << 16) | (sg << 8) | sr, (db << 16) | (dg << 8) | dr)
+                };
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, src_fix, dst_fix);
+                sys::sceGuDepthFunc(DepthFunc::Equal);
+                sys::sceGuDepthMask(1);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::WEIGHT_8BIT
+                        | VertexType::WEIGHTS8
+                        | VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::Texture2D);
+                tris_drawn += (verts.len() / 3) as u32;
+            }
+        }
     }
 
     // Real Bungie Xbox FP muzzle flash (`flash h ar fp` / `flash h pistol` / `flash c generic muzzle`)
@@ -537,15 +716,22 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                     let a = ((110.0 + 140.0 * p.plasma_charge) as u32).min(250);
                     (r, (a << 24) | 0x0048_FF64)
                 } else if plasma_heating && p.fire_anim_ticks < flash_thresh {
-                    // Intensifying electric-blue Plasma Rifle vent/muzzle glow as trigger is held!
+                    // Intensifying Halo CE Plasma Rifle vent/muzzle glow: cyan -> amber -> blazing red on overheat!
                     let pulse = if p.plasma_overheated {
                         0.75 + 0.25 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.4).0
                     } else {
                         1.0
                     };
-                    let r = (0.014 + 0.040 * p.plasma_heat) * pulse;
-                    let a = ((70.0 + 150.0 * p.plasma_heat) as u32).min(230);
-                    (r, (a << 24) | 0x00FF_B038)
+                    let r = (0.016 + 0.044 * p.plasma_heat) * pulse;
+                    let a = ((80.0 + 155.0 * p.plasma_heat) as u32).min(238);
+                    let rgb_abgr = if p.plasma_overheated || p.plasma_heat >= 0.72 {
+                        0x0020_34FF // Blazing hot crimson-red!
+                    } else if p.plasma_heat >= 0.38 {
+                        0x0024_9CFF // Warm amber-orange!
+                    } else {
+                        0x00FF_B038 // Cool electric cyan!
+                    };
+                    (r, (a << 24) | rgb_abgr)
                 } else if weap.weapon_id == 0 {
                     (if is_peak { 0.068 } else { 0.048 }, if is_peak { 0xE8D8_F2FF } else { 0x90A0_D4FF })
                 } else if weap.weapon_id == 2 {

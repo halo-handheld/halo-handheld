@@ -519,19 +519,80 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
         Some(PTS[(wp as usize) % PTS.len()])
     } else if mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
         const PTS: [[f32; 3]; 8] = [
-            [22.5, 13.7, -0.18], // Red Base courtyard
-            [17.0, 17.5, -0.18], // Red north flank
-            [17.0, 10.0, -0.18], // Red south flank
-            [13.5, 13.7, -0.35], // Creek center bridge
-            [11.3, 18.5, -0.18], // North boulder overlook
-            [11.3, 8.6, -0.18],  // South boulder overlook
-            [6.7, 15.4, -0.18],  // Blue Base front
-            [3.0, 10.6, -0.15],  // Blue Base flank
+            [19.2, 13.75, -0.18], // Red Base outside front entrance
+            [17.0, 17.5, -0.18],  // Red north flank
+            [17.0, 10.0, -0.18],  // Red south flank
+            [13.5, 13.7, -0.35],  // Creek center bridge
+            [11.3, 18.5, -0.18],  // North boulder overlook
+            [11.3, 8.6, -0.18],   // South boulder overlook
+            [8.8, 13.75, -0.18],  // Blue Base outside front entrance
+            [14.2, 13.7, -0.25],  // Mid-creek control
         ];
         Some(PTS[(wp as usize) % PTS.len()])
     } else {
         None
     }
+}
+
+/// Exact Battle Creek (`beavercreek/bsp0.hpak`) doorway portal router:
+/// Both Red Base (`X > 21.4`) and Blue Base (`X < 6.6`) have a solid interior baffle wall
+/// (`X = 22.88` / `X = 5.25`) directly behind a narrow `Y = 13.5..14.0` front doorway, connected
+/// to the back rooms only via side corridors (`Y = 17.05` north, `Y = 10.65` south).
+/// Funneling bots through these exact verified portals prevents teammates from ever jamming at the entrance!
+fn route_battlecreek_waypoint(my_pos: [f32; 3], goal: [f32; 3]) -> [f32; 3] {
+    // Verified exact `beavercreek/bsp0.hpak` base & trapezoidal doorway geometry:
+    // - Red Base: baffle wall at X=22.88 (clear at X<=22.52), side corridors Y=17.05 / 10.65,
+    //   front doorway X=[20.95..22.00], jambs Y=[13.45..14.05] -> exact center Y=13.75!
+    // - Blue Base: baffle wall at X=5.25 (clear at X>=5.58), side corridors Y=17.05 / 10.65,
+    //   front doorway X=[6.16..6.36], jambs Y=[13.59..13.99] -> exact center Y=13.79!
+    let in_red_base = my_pos[0] > 20.8 && my_pos[1] >= 9.5 && my_pos[1] <= 17.9;
+    let in_blue_base = my_pos[0] < 6.9 && my_pos[1] >= 9.5 && my_pos[1] <= 17.9;
+    let goal_in_red = goal[0] > 21.6 && goal[1] >= 9.8 && goal[1] <= 17.6;
+    let goal_in_blue = goal[0] < 6.4 && goal[1] >= 9.8 && goal[1] <= 17.6;
+
+    if in_red_base && !goal_in_red {
+        // Behind/beside interior baffle wall (X > 22.55): finish clearing the baffle corner before turning to Y=13.75!
+        if my_pos[0] > 22.55 {
+            let side_y = if my_pos[1] >= 13.75 { 17.05 } else { 10.65 };
+            if (my_pos[1] - side_y).abs() > 0.95 && my_pos[0] < 26.2 {
+                return [my_pos[0].max(24.5), side_y, my_pos[2]];
+            }
+            return [22.36, side_y, -0.17];
+        }
+        // In front hallway (22.05 <= X <= 22.55): align toward Y = 13.75, then push cleanly out the doorway!
+        if my_pos[0] >= 22.08 && (my_pos[1] - 13.75).abs() > 0.22 {
+            return [22.36, 13.75, -0.18];
+        }
+        return [19.20, 13.75, -0.18];
+    }
+    if !in_red_base && goal_in_red && my_pos[0] > 18.0 {
+        if my_pos[0] < 20.85 && (my_pos[1] - 13.75).abs() > 0.20 {
+            return [19.60, 13.75, -0.18];
+        }
+        return [22.36, 13.75, -0.18];
+    }
+    if in_blue_base && !goal_in_blue {
+        // Behind/beside interior baffle wall (X < 5.55): finish clearing the baffle corner before turning to Y=13.79!
+        if my_pos[0] < 5.55 {
+            let side_y = if my_pos[1] >= 13.79 { 17.05 } else { 10.65 };
+            if (my_pos[1] - side_y).abs() > 0.95 && my_pos[0] > 1.8 {
+                return [my_pos[0].min(3.5), side_y, my_pos[2]];
+            }
+            return [5.72, side_y, -0.10];
+        }
+        // In front hallway (5.55 <= X <= 6.08): align toward Y = 13.79, then push cleanly out the doorway!
+        if my_pos[0] <= 6.08 && (my_pos[1] - 13.79).abs() > 0.22 {
+            return [5.72, 13.79, -0.12];
+        }
+        return [8.80, 13.79, -0.18];
+    }
+    if !in_blue_base && goal_in_blue && my_pos[0] < 10.0 {
+        if my_pos[0] > 6.85 && (my_pos[1] - 13.79).abs() > 0.20 {
+            return [8.40, 13.79, -0.18];
+        }
+        return [5.72, 13.79, -0.12];
+    }
+    goal
 }
 
 impl World {
@@ -2083,6 +2144,19 @@ impl World {
                 } else {
                     self.ai[idx].next_waypoint
                 }
+            } else if self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                let effective_goal = if let Some((_ti, _d, tpos)) = best_seen {
+                    let me_in_red = my_pos[0] > 20.8 && my_pos[1] >= 9.5 && my_pos[1] <= 17.9;
+                    let me_in_blue = my_pos[0] < 6.9 && my_pos[1] >= 9.5 && my_pos[1] <= 17.9;
+                    if (me_in_red && tpos[0] < 20.5) || (me_in_blue && tpos[0] > 7.5) {
+                        tpos
+                    } else {
+                        gp
+                    }
+                } else {
+                    gp
+                };
+                route_battlecreek_waypoint(my_pos, effective_goal)
             } else {
                 gp
             };
@@ -2122,12 +2196,21 @@ impl World {
                     let ox = my_pos[0] - self.bipeds[oi].pos[0];
                     let oy = my_pos[1] - self.bipeds[oi].pos[1];
                     let od2 = ox * ox + oy * oy;
-                    let sep_r = if self.bipeds[oi].team == my_team && is_mp_bot { 2.25f32 } else { 0.95f32 };
+                    let in_bc_choke = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                        && (my_pos[0] > 19.0 || my_pos[0] < 9.0);
+                    let (sep_r, sep_w) = if in_bc_choke {
+                        // Tight corridor/doorway spacing so teammates file smoothly through Battle Creek base entrances!
+                        (0.55f32, 0.28f32)
+                    } else if self.bipeds[oi].team == my_team && is_mp_bot {
+                        (2.25f32, 1.35f32)
+                    } else {
+                        (0.95f32, 1.35f32)
+                    };
                     if od2 > 1e-4 && od2 < sep_r * sep_r {
                         let od = sqrtf_approx(od2);
                         let push = (sep_r - od) / sep_r;
-                        sep_x += (ox / od) * push * 1.35;
-                        sep_y += (oy / od) * push * 1.35;
+                        sep_x += (ox / od) * push * sep_w;
+                        sep_y += (oy / od) * push * sep_w;
                     }
                 }
                 dx = dx / d + sep_x;
@@ -2139,7 +2222,55 @@ impl World {
                 } else {
                     self.ai[idx].stuck_ticks = 0;
                 }
-                if self.ai[idx].stuck_ticks >= 6 {
+                let in_bc_door_zone = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                    && my_pos[1] >= 12.6
+                    && my_pos[1] <= 14.9
+                    && ((my_pos[0] >= 20.7 && my_pos[0] <= 22.7) || (my_pos[0] >= 5.4 && my_pos[0] <= 7.1));
+                let in_bc_door_tunnel = in_bc_door_zone
+                    && my_pos[1] >= 13.2
+                    && my_pos[1] <= 14.35
+                    && ((my_pos[0] >= 20.7 && my_pos[0] <= 22.25) || (my_pos[0] >= 5.85 && my_pos[0] <= 7.0));
+                // Single-file doorway traffic yield: if another teammate is already inside/closer to the
+                // doorway center `[door_x, door_y]` (with deterministic `oi < idx` tie-breaker!), briefly hold
+                // back along the hallway so teammates file smoothly one-by-one instead of deadlocking head-on!
+                let mut yield_for_door = false;
+                if in_bc_door_zone {
+                    let (door_x, door_y) = if my_pos[0] > 14.0 { (21.55f32, 13.75f32) } else { (6.50f32, 13.79f32) };
+                    let my_d2 = (my_pos[0] - door_x) * (my_pos[0] - door_x) + (my_pos[1] - door_y) * (my_pos[1] - door_y);
+                    for oi in 0..MAX_BIPEDS {
+                        if oi == idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                            continue;
+                        }
+                        let op = self.bipeds[oi].pos;
+                        let sep2 = (op[0] - my_pos[0]) * (op[0] - my_pos[0]) + (op[1] - my_pos[1]) * (op[1] - my_pos[1]);
+                        if sep2 < 0.90 * 0.90 {
+                            let od2 = (op[0] - door_x) * (op[0] - door_x) + (op[1] - door_y) * (op[1] - door_y);
+                            if od2 + 0.02 < my_d2 || ((od2 - my_d2).abs() <= 0.02 && oi < idx) {
+                                yield_for_door = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if yield_for_door {
+                    // Step slightly aside / wait 1 beat while the leading teammate clears the doorway
+                    let door_y = if my_pos[0] > 14.0 { 13.75f32 } else { 13.79f32 };
+                    dx = 0.0;
+                    dy = if my_pos[1] >= door_y { 0.45 } else { -0.45 };
+                    spd *= 0.35;
+                } else if in_bc_door_tunnel {
+                    // Inside the narrow Battle Creek trapezoidal base doorway: lock onto exact doorway centerline!
+                    let door_y = if my_pos[0] > 14.0 { 13.75 } else { 13.79 };
+                    let y_err = door_y - my_pos[1];
+                    let out_x = if my_pos[0] > 14.0 { -1.0f32 } else { 1.0f32 };
+                    let want_x = if (waypoint[0] - my_pos[0]).abs() > 0.15 {
+                        if waypoint[0] < my_pos[0] { -1.0 } else { 1.0 }
+                    } else {
+                        out_x
+                    };
+                    dx = if y_err.abs() > 0.05 { want_x * 0.20 } else { want_x };
+                    dy = (y_err * 9.0).clamp(-1.8, 1.8);
+                } else if self.ai[idx].stuck_ticks >= 6 {
                     if self.ai[idx].stuck_ticks == 6 || self.ai[idx].stuck_ticks == 18 {
                         self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
                         if is_mp_bot && self.ai[idx].stuck_ticks >= 18 {
@@ -2539,17 +2670,25 @@ impl World {
                     }
                 }
 
-                // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + playfighting modifier!)
+                // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + weapon max firing range!)
+                let max_weapon_fire_wu = match weapon_kind {
+                    0 | 1 => 40.0f32, // Retail AR & Pistol `.proj maximum_range = 40.0 wu`
+                    2 | 3 => 50.0f32, // Retail Plasma Rifle & Pistol `50.0 wu`
+                    5 => 20.0f32,     // Retail Needler `.proj maximum_range = 20.0 wu`
+                    4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
+                    _ => 45.0f32,
+                };
                 if self.ai[idx].fire_cd == 0
                     && self.ai[idx].react_ticks == 0
                     && self.ai[idx].surprise_ticks == 0
                     && self.bipeds[idx].flinch_ticks == 0
+                    && dist <= max_weapon_fire_wu
                     && dyaw.abs() < 0.55
                 {
                     let max_p_shots = if is_mp_bot {
                         match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => 2usize,
-                            pack_format::campaign::Difficulty::Normal => 3usize,
+                            pack_format::campaign::Difficulty::Easy => 1usize,
+                            pack_format::campaign::Difficulty::Normal => 2usize,
                             pack_format::campaign::Difficulty::Heroic => 4usize,
                             pack_format::campaign::Difficulty::Legendary => 5usize,
                         }
@@ -2567,17 +2706,17 @@ impl World {
                     }
                     let (mut spread_mul, pause_mul, extra_burst) = if ti == self.player_index {
                         if is_mp_bot {
-                            // Crisp, intelligent Halo CE MP bot duels (Normal bots actively challenge & return fire!)
+                            // Balanced Halo CE MP bot duels: Normal is fair & approachable while Heroic/Legendary bite hard!
                             let mut tup = match self.difficulty {
-                                pack_format::campaign::Difficulty::Easy => (1.35f32, 1.15f32, 0u8),
-                                pack_format::campaign::Difficulty::Normal => (0.62f32, 0.66f32, 1u8),
-                                pack_format::campaign::Difficulty::Heroic => (0.44f32, 0.52f32, 2u8),
-                                pack_format::campaign::Difficulty::Legendary => (0.30f32, 0.40f32, 2u8),
+                                pack_format::campaign::Difficulty::Easy => (1.55f32, 1.25f32, 0u8),
+                                pack_format::campaign::Difficulty::Normal => (0.94f32, 0.92f32, 0u8),
+                                pack_format::campaign::Difficulty::Heroic => (0.50f32, 0.56f32, 2u8),
+                                pack_format::campaign::Difficulty::Legendary => (0.32f32, 0.42f32, 2u8),
                             };
-                            // Tighten counter-sniper accuracy when firing up at elevated/long-range campers!
+                            // Still challenge elevated/long-range campers without turning Normal bots into laser beams!
                             if dz > 1.2 || dist > 20.0 {
-                                tup.0 *= 0.62;
-                                tup.1 *= 0.82;
+                                tup.0 *= 0.78;
+                                tup.1 *= 0.88;
                             }
                             tup
                         } else {
@@ -2644,7 +2783,7 @@ impl World {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let life_ticks: u16 = if weapon_kind == 4 { 100 } else { 96 };
+                    let life_ticks: u16 = ((max_weapon_fire_wu / bolt_speed.max(1.0)) * 30.0).clamp(12.0, 150.0) as u16;
                     let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
                         Ok(m) => {
                             let _ = self.spawn_projectile(pkind, idx as u16, m, pvel, life_ticks);
