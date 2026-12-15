@@ -1596,7 +1596,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         "weapons\\plasma rifle\\plasma rifle",
         "weapons\\plasma pistol\\plasma pistol",
         "powerups\\health pack\\healthpack",
-        "powerups\\active camoflage\\active camoflage",
+        "powerups\\over shield\\over shield",
         "weapons\\frag grenade\\frag grenade",
         "powerups\\assault rifle ammo\\assault rifle ammo",
         "powerups\\pistol ammo\\pistol ammo",

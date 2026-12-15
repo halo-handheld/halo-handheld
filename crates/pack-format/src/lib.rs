@@ -1311,10 +1311,23 @@ pub enum SoundId {
     RocketFire = 39,
     /// External 3D shield-pop burst when another Spartan/Elite/Jackal's shield breaks (never 2D HUD beep!).
     ShieldPopExt = 40,
+    /// Authentic Halo CE Overshield pickup chime (`sound\sfx\ui\pickup_dbl_shield`).
+    OvershieldPickup = 41,
+    /// Authentic Halo CE Health Pack pickup chime (`sound\sfx\ui\pickup_health`).
+    HealthPackPickup = 42,
+    /// Retail Halo CE Jeff Steitzer multiplayer announcer lines (`sound\dialog\multiplayer1\*`).
+    AnnSlayer = 43,
+    AnnTeamSlayer = 44,
+    AnnDoubleKill = 45,
+    AnnTripleKill = 46,
+    AnnKilltacular = 47,
+    AnnKillingSpree = 48,
+    AnnRunningRiot = 49,
+    AnnGameOver = 50,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 41;
+    pub const COUNT: usize = 51;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1359,13 +1372,32 @@ impl SoundId {
             38 => Some(Self::NeedlerSupercombine),
             39 => Some(Self::RocketFire),
             40 => Some(Self::ShieldPopExt),
+            41 => Some(Self::OvershieldPickup),
+            42 => Some(Self::HealthPackPickup),
+            43 => Some(Self::AnnSlayer),
+            44 => Some(Self::AnnTeamSlayer),
+            45 => Some(Self::AnnDoubleKill),
+            46 => Some(Self::AnnTripleKill),
+            47 => Some(Self::AnnKilltacular),
+            48 => Some(Self::AnnKillingSpree),
+            49 => Some(Self::AnnRunningRiot),
+            50 => Some(Self::AnnGameOver),
             _ => None,
         }
     }
 
     pub const fn default_class(self) -> SoundClass {
         match self {
-            Self::DialogIntro | Self::DialogCombat => SoundClass::Dialogue,
+            Self::DialogIntro
+            | Self::DialogCombat
+            | Self::AnnSlayer
+            | Self::AnnTeamSlayer
+            | Self::AnnDoubleKill
+            | Self::AnnTripleKill
+            | Self::AnnKilltacular
+            | Self::AnnKillingSpree
+            | Self::AnnRunningRiot
+            | Self::AnnGameOver => SoundClass::Dialogue,
             Self::MusicLoop => SoundClass::Music,
             Self::AssaultRifleFire
             | Self::AssaultRifleDryFire
@@ -1377,9 +1409,12 @@ impl SoundId {
             | Self::WarthogChaingun
             | Self::SniperFire
             | Self::RocketFire => SoundClass::PlayerWeapon,
-            Self::ShieldHit | Self::ShieldLow | Self::ShieldDepleted | Self::ShieldCharge => {
-                SoundClass::UiShield
-            }
+            Self::ShieldHit
+            | Self::ShieldLow
+            | Self::ShieldDepleted
+            | Self::ShieldCharge
+            | Self::OvershieldPickup
+            | Self::HealthPackPickup => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
             Self::WarthogEngine | Self::BansheeEngine | Self::PelicanEngine => SoundClass::Vehicle,
             Self::PlasmaRifleFire | Self::PlasmaPistolFire | Self::NeedlerFire => SoundClass::AiWeapon,
@@ -1406,8 +1441,21 @@ impl SoundId {
     /// when a `snd!` tag leaves `min_dist == 0 && max_dist == 0`.
     pub const fn default_range(self) -> (f32, f32) {
         match self {
-            Self::MusicLoop | Self::DialogIntro | Self::DialogCombat => (0.0, 0.0),
-            Self::ShieldLow | Self::ShieldCharge => (0.0, 0.0),
+            Self::MusicLoop
+            | Self::DialogIntro
+            | Self::DialogCombat
+            | Self::AnnSlayer
+            | Self::AnnTeamSlayer
+            | Self::AnnDoubleKill
+            | Self::AnnTripleKill
+            | Self::AnnKilltacular
+            | Self::AnnKillingSpree
+            | Self::AnnRunningRiot
+            | Self::AnnGameOver => (0.0, 0.0),
+            Self::ShieldLow
+            | Self::ShieldCharge
+            | Self::OvershieldPickup
+            | Self::HealthPackPickup => (0.0, 0.0),
             Self::ShieldPopExt => (3.0, 24.0),
             Self::ShieldHit | Self::ShieldDepleted => (2.5, 22.0),
             Self::FragExplode | Self::NeedlerSupercombine => (6.0, 55.0),

@@ -85,6 +85,16 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::SniperFire => (&[r"sound\sfx\weapons\sniper rifle\fire", r"sound\sfx\weapons\pistol\fire"], false, false),
         SoundId::RocketFire => (&[r"sound\sfx\weapons\rocket launcher\fire", r"sound\sfx\weapons\grenade\frag_expl"], false, false),
         SoundId::ShieldPopExt => (&[r"sound\sfx\weapons\shield fx\deplete", r"sound\sfx\weapons\plasma rifle\sparks_plasma", r"sound\sfx\weapons\shield fx\hits"], false, false),
+        SoundId::OvershieldPickup => (&[r"sound\sfx\ui\pickup_dbl_shield", r"sound\sfx\ui\shield_charge"], false, false),
+        SoundId::HealthPackPickup => (&[r"sound\sfx\ui\pickup_health", r"sound\sfx\ui\shield_charge"], false, false),
+        SoundId::AnnSlayer => (&[r"sound\dialog\multiplayer1\slayer"], false, false),
+        SoundId::AnnTeamSlayer => (&[r"sound\dialog\multiplayer1\team_slayer"], false, false),
+        SoundId::AnnDoubleKill => (&[r"sound\dialog\multiplayer1\double_kill"], false, false),
+        SoundId::AnnTripleKill => (&[r"sound\dialog\multiplayer1\triple_kill"], false, false),
+        SoundId::AnnKilltacular => (&[r"sound\dialog\multiplayer1\killtacular"], false, false),
+        SoundId::AnnKillingSpree => (&[r"sound\dialog\multiplayer1\killing_spree"], false, false),
+        SoundId::AnnRunningRiot => (&[r"sound\dialog\multiplayer1\running_riot"], false, false),
+        SoundId::AnnGameOver => (&[r"sound\dialog\multiplayer1\game_over"], false, false),
     }
 }
 

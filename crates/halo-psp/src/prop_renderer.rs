@@ -1542,13 +1542,15 @@ pub unsafe fn draw_world_props(
             (2.0 * md.radius.max(0.2) * focal_px) / dist
         };
         let lod_level = crate::persist::select_prop_lod(pk_tid as usize, pk_px, &md.lods, md.lod_count);
-        let bob = if pk.is_dynamic_drop { 0.05 } else { 0.0 };
+        let is_overshield = !pk.is_weapon && pk.subtype == pack_format::prop_pack::EQIP_SUB_OVERSHIELD;
+        let bob = if is_overshield { 0.03 * halo_sim::sim_sin_cos(spin * 1.4).0 } else { 0.0 };
+        let pk_yaw = if is_overshield { pk.yaw + spin * 0.9 } else { pk.yaw };
         push_inst(DrawInst {
             model_idx: pk.model_index,
             priority: 0,
             dist_sq: d2,
             pos: [pk.pos[0], pk.pos[1], pk.pos[2] + bob],
-            rot: [if pk.is_dynamic_drop { pk.yaw + spin * 0.35 } else { pk.yaw }, 0.0, 0.0],
+            rot: [pk_yaw, 0.0, 0.0],
             open_pos: 0.0,
             scale: 1.0,
             anim_mode: 0,

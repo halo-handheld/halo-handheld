@@ -274,6 +274,8 @@ pub struct Biped {
     pub name_id: u8,
     /// Per-biped armor color index (`0..8`, used for MP team/FFA colors).
     pub armor_color: u8,
+    /// Authentic Halo CE 1.5s (`45`-tick) Overshield charge-up shimmer & bar-sweep timer.
+    pub overshield_charge_ticks: u8,
 }
 
 impl Biped {
@@ -351,6 +353,7 @@ impl Biped {
         deaths: 0,
         name_id: 0,
         armor_color: 0,
+        overshield_charge_ticks: 0,
     };
 
     pub fn wake(&mut self) {
@@ -626,6 +629,59 @@ impl Decal {
     };
 }
 
+pub const MAX_KILL_FEED: usize = 4;
+pub const MAX_MP_MEDALS: usize = 4;
+/// Authentic Halo CE 4.0-second multi-kill window (120 ticks at 30 Hz).
+pub const MP_MULTIKILL_WINDOW_TICKS: u16 = 120;
+
+pub const MEDAL_DOUBLE_KILL: u8 = 1;
+pub const MEDAL_TRIPLE_KILL: u8 = 2;
+pub const MEDAL_KILLTACULAR: u8 = 3;
+pub const MEDAL_KILLING_SPREE: u8 = 4;
+pub const MEDAL_RUNNING_RIOT: u8 = 5;
+
+/// One scrolling Halo CE multiplayer kill-feed row (`"<Victim> was killed by <Killer>"`).
+#[derive(Clone, Copy, Debug)]
+pub struct KillFeedEntry {
+    pub active: bool,
+    pub killer_name_id: u8,
+    pub victim_name_id: u8,
+    pub killer_is_player: bool,
+    pub victim_is_player: bool,
+    pub killer_color: u8,
+    pub victim_color: u8,
+    pub is_suicide: bool,
+    pub ttl_ticks: u16,
+}
+
+impl KillFeedEntry {
+    pub const EMPTY: Self = Self {
+        active: false,
+        killer_name_id: 0,
+        victim_name_id: 0,
+        killer_is_player: false,
+        victim_is_player: false,
+        killer_color: 0,
+        victim_color: 0,
+        is_suicide: false,
+        ttl_ticks: 0,
+    };
+}
+
+/// Active multiplayer kill-streak / multi-kill medal badge shown on HUD.
+#[derive(Clone, Copy, Debug)]
+pub struct MpMedalEvent {
+    pub kind: u8,
+    pub ttl_ticks: u16,
+}
+
+impl MpMedalEvent {
+    pub const EMPTY: Self = Self {
+        kind: 0,
+        ttl_ticks: 0,
+    };
+}
+
 pub struct World {
     pub tick_count: u32,
     pub difficulty: pack_format::campaign::Difficulty,
@@ -673,6 +729,7 @@ pub struct World {
     pub sniper_model_idx: u16,
     pub needler_model_idx: u16,
     pub rocket_model_idx: u16,
+    pub overshield_model_idx: u16,
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
@@ -698,6 +755,25 @@ pub struct World {
     pub mp_round_number: u16,
     /// One-tick flag raised when `restart_mp_round` starts a fresh round so the renderer reloads map pickups from RAM.
     pub mp_round_restarted: bool,
+    /// Scrolling multiplayer kill feed (`"<Victim> was killed by <Killer>"`).
+    pub mp_kill_feed: [KillFeedEntry; MAX_KILL_FEED],
+    /// Active HUD kill-streak / multi-kill medal icons.
+    pub mp_medals: [MpMedalEvent; MAX_MP_MEDALS],
+    /// Player rapid multi-kill counter & 4.0s decay window (`120` ticks).
+    pub mp_multikill_count: u8,
+    pub mp_multikill_timer: u16,
+    /// Player consecutive kills in current life (`5` = Killing Spree, `10` = Running Riot).
+    pub mp_life_streak: u16,
+    /// Prominent personal kill callout (`"You killed <Victim>"`).
+    pub mp_you_killed_name_id: u8,
+    pub mp_you_killed_ticks: u16,
+    /// Personal death callout (`"You were killed by <Killer>"`).
+    pub mp_killed_by_name_id: u8,
+    pub mp_killed_by_ticks: u16,
+    /// Zero-alloc sequential Jeff Steitzer announcer voice queue (prevents overlapping lines).
+    pub announcer_queue: [u16; 4],
+    pub announcer_q_len: u8,
+    pub announcer_cd_ticks: u8,
 }
 
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
@@ -757,6 +833,7 @@ impl World {
         w.sniper_model_idx = u16::MAX;
         w.needler_model_idx = u16::MAX;
         w.rocket_model_idx = u16::MAX;
+        w.overshield_model_idx = u16::MAX;
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
         for bd in &mut w.blood_decals {
@@ -768,6 +845,18 @@ impl World {
         w.mp_round_end_ticks = 0;
         w.mp_round_number = 1;
         w.mp_round_restarted = false;
+        w.mp_kill_feed = [KillFeedEntry::EMPTY; MAX_KILL_FEED];
+        w.mp_medals = [MpMedalEvent::EMPTY; MAX_MP_MEDALS];
+        w.mp_multikill_count = 0;
+        w.mp_multikill_timer = 0;
+        w.mp_life_streak = 0;
+        w.mp_you_killed_name_id = 0;
+        w.mp_you_killed_ticks = 0;
+        w.mp_killed_by_name_id = 0;
+        w.mp_killed_by_ticks = 0;
+        w.announcer_queue = [0; 4];
+        w.announcer_q_len = 0;
+        w.announcer_cd_ticks = 0;
         let mut player = Biped::EMPTY;
         player.active = true;
         player.sleeping = false;
@@ -829,6 +918,7 @@ impl World {
             sniper_model_idx: u16::MAX,
             needler_model_idx: u16::MAX,
             rocket_model_idx: u16::MAX,
+            overshield_model_idx: u16::MAX,
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
@@ -847,6 +937,18 @@ impl World {
             mp_round_end_ticks: 0,
             mp_round_number: 1,
             mp_round_restarted: false,
+            mp_kill_feed: [KillFeedEntry::EMPTY; MAX_KILL_FEED],
+            mp_medals: [MpMedalEvent::EMPTY; MAX_MP_MEDALS],
+            mp_multikill_count: 0,
+            mp_multikill_timer: 0,
+            mp_life_streak: 0,
+            mp_you_killed_name_id: 0,
+            mp_you_killed_ticks: 0,
+            mp_killed_by_name_id: 0,
+            mp_killed_by_ticks: 0,
+            announcer_queue: [0; 4],
+            announcer_q_len: 0,
+            announcer_cd_ticks: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -991,10 +1093,26 @@ impl World {
         }
         let atk_pos = self.bipeds[attacker_idx].pos;
         let vpos = self.bipeds[victim_idx].pos;
+        let adx = atk_pos[0] - vpos[0];
+        let ady = atk_pos[1] - vpos[1];
+        let adz = atk_pos[2] - vpos[2];
+        let atk_d2 = adx * adx + ady * ady + adz * adz;
+        let is_sniper_ambush = (attacker_idx == self.player_index && (adz > 1.2 || atk_d2 > 14.0 * 14.0)) || adz > 2.2;
         self.ai[victim_idx].alert_ticks = self.ai[victim_idx].alert_ticks.max(300);
         self.ai[victim_idx].last_known_pos = atk_pos;
         self.ai[victim_idx].lost_sight_ticks = 0;
-        self.ai[victim_idx].target_idx = attacker_idx as i16;
+        if self.ai[victim_idx].target_idx < 0
+            || !self.ai[victim_idx].seen_target
+            || is_sniper_ambush
+            || attacker_idx == self.player_index
+        {
+            self.ai[victim_idx].target_idx = attacker_idx as i16;
+        }
+        if is_sniper_ambush || attacker_idx == self.player_index {
+            self.ai[victim_idx].revenge_idx = attacker_idx as i16;
+            self.ai[victim_idx].revenge_ticks = 240;
+        }
+        self.ai[victim_idx].react_ticks = self.ai[victim_idx].react_ticks.min(3);
         self.ai[victim_idx].perceived_danger = (self.ai[victim_idx].perceived_danger + 1.15).min(2.0);
         self.bipeds[victim_idx].wake();
         let ak = self.ai[victim_idx].actor_kind;
@@ -1006,31 +1124,147 @@ impl World {
             self.ai[victim_idx].evade_ticks = 16;
             self.ai[victim_idx].evade_cd = if ak == ai::ACTOR_ELITE { 88 } else { 55 };
             self.ai[victim_idx].strafe_dir = -self.ai[victim_idx].strafe_dir;
+            self.ai[victim_idx].strafe_ticks = 24;
+            if ak == ai::ACTOR_SPARTAN_BOT && is_sniper_ambush && self.bipeds[victim_idx].on_ground && self.ai[victim_idx].jump_cd == 0 {
+                self.bipeds[victim_idx].vel[2] = 2.85;
+                self.bipeds[victim_idx].on_ground = false;
+                self.ai[victim_idx].jump_cd = 85;
+            }
         }
-        // Campaign squad alert propagation (`ai_communication.c`): nearby squadmates notice ally under fire!
+        // Squad alert propagation (`ai_communication.c`): nearby teammates notice ally under fire / sniped!
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
-        if !is_mp {
-            let r2 = 14.0f32 * 14.0f32;
-            for oi in 0..MAX_BIPEDS {
-                if oi == victim_idx || oi == self.player_index || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
-                    continue;
-                }
-                if self.bipeds[oi].team == vteam && self.ai[oi].enabled && !self.ai[oi].seen_target {
-                    let dx = self.bipeds[oi].pos[0] - vpos[0];
-                    let dy = self.bipeds[oi].pos[1] - vpos[1];
-                    let dz = self.bipeds[oi].pos[2] - vpos[2];
-                    if dx * dx + dy * dy + dz * dz <= r2 {
-                        self.ai[oi].last_known_pos = atk_pos;
-                        self.ai[oi].lost_sight_ticks = 0;
-                        if self.ai[oi].alert_ticks < 200 {
-                            self.ai[oi].alert_ticks = 200;
+        let do_prop = !is_mp || is_sniper_ambush;
+        let r2 = if is_mp { 16.0f32 * 16.0f32 } else { 14.0f32 * 14.0f32 };
+        let mut mp_alerted = 0usize;
+        for oi in 0..MAX_BIPEDS {
+            if !do_prop {
+                break;
+            }
+            if oi == victim_idx || oi == self.player_index || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                continue;
+            }
+            if self.bipeds[oi].team == vteam && self.ai[oi].enabled && !self.ai[oi].seen_target {
+                let dx = self.bipeds[oi].pos[0] - vpos[0];
+                let dy = self.bipeds[oi].pos[1] - vpos[1];
+                let dz = self.bipeds[oi].pos[2] - vpos[2];
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    self.ai[oi].last_known_pos = atk_pos;
+                    self.ai[oi].lost_sight_ticks = 0;
+                    if self.ai[oi].alert_ticks < 210 {
+                        self.ai[oi].alert_ticks = 210;
+                    }
+                    if self.ai[oi].target_idx < 0 || (is_mp && atk_pos[2] - vpos[2] > 1.2) {
+                        self.ai[oi].target_idx = attacker_idx as i16;
+                        if is_mp {
+                            self.ai[oi].revenge_idx = attacker_idx as i16;
+                            self.ai[oi].revenge_ticks = self.ai[oi].revenge_ticks.max(150);
                         }
-                        if self.ai[oi].target_idx < 0 {
-                            self.ai[oi].target_idx = attacker_idx as i16;
+                    }
+                    self.bipeds[oi].wake();
+                    if is_mp {
+                        mp_alerted += 1;
+                        if mp_alerted >= 2 {
+                            break;
                         }
-                        self.bipeds[oi].wake();
                     }
                 }
+            }
+        }
+    }
+
+    pub fn push_kill_feed(&mut self, entry: KillFeedEntry) {
+        let mut i = MAX_KILL_FEED - 1;
+        while i > 0 {
+            self.mp_kill_feed[i] = self.mp_kill_feed[i - 1];
+            i -= 1;
+        }
+        self.mp_kill_feed[0] = entry;
+    }
+
+    pub fn push_mp_medal(&mut self, kind: u8) {
+        let mut i = MAX_MP_MEDALS - 1;
+        while i > 0 {
+            self.mp_medals[i] = self.mp_medals[i - 1];
+            i -= 1;
+        }
+        self.mp_medals[0] = MpMedalEvent { kind, ttl_ticks: 115 };
+    }
+
+    pub fn queue_announcer(&mut self, sid: pack_format::SoundId) {
+        let raw = sid as u16;
+        let len = self.announcer_q_len as usize;
+        if len < self.announcer_queue.len() {
+            self.announcer_queue[len] = raw;
+            self.announcer_q_len = (len + 1) as u8;
+        } else {
+            self.announcer_queue[self.announcer_queue.len() - 1] = raw;
+        }
+    }
+
+    fn reset_mp_hud_and_announce(&mut self) {
+        self.mp_kill_feed = [KillFeedEntry::EMPTY; MAX_KILL_FEED];
+        self.mp_medals = [MpMedalEvent::EMPTY; MAX_MP_MEDALS];
+        self.mp_multikill_count = 0;
+        self.mp_multikill_timer = 0;
+        self.mp_life_streak = 0;
+        self.mp_you_killed_name_id = 0;
+        self.mp_you_killed_ticks = 0;
+        self.mp_killed_by_name_id = 0;
+        self.mp_killed_by_ticks = 0;
+        self.announcer_queue = [0; 4];
+        self.announcer_q_len = 0;
+        self.announcer_cd_ticks = 16;
+        let start_voice = if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
+            pack_format::SoundId::AnnTeamSlayer
+        } else {
+            pack_format::SoundId::AnnSlayer
+        };
+        self.queue_announcer(start_voice);
+    }
+
+    pub fn step_announcer_and_mp_hud(&mut self) {
+        if self.mp_multikill_timer > 0 {
+            self.mp_multikill_timer -= 1;
+            if self.mp_multikill_timer == 0 {
+                self.mp_multikill_count = 0;
+            }
+        }
+        if self.mp_you_killed_ticks > 0 {
+            self.mp_you_killed_ticks -= 1;
+        }
+        if self.mp_killed_by_ticks > 0 {
+            self.mp_killed_by_ticks -= 1;
+        }
+        for e in &mut self.mp_kill_feed {
+            if e.active {
+                if e.ttl_ticks > 1 {
+                    e.ttl_ticks -= 1;
+                } else {
+                    *e = KillFeedEntry::EMPTY;
+                }
+            }
+        }
+        for m in &mut self.mp_medals {
+            if m.kind != 0 {
+                if m.ttl_ticks > 1 {
+                    m.ttl_ticks -= 1;
+                } else {
+                    *m = MpMedalEvent::EMPTY;
+                }
+            }
+        }
+        if self.announcer_cd_ticks > 0 {
+            self.announcer_cd_ticks -= 1;
+        } else if self.announcer_q_len > 0 {
+            let raw = self.announcer_queue[0];
+            let len = self.announcer_q_len as usize;
+            for i in 1..len {
+                self.announcer_queue[i - 1] = self.announcer_queue[i];
+            }
+            self.announcer_q_len -= 1;
+            if let Some(sid) = pack_format::SoundId::from_u16(raw) {
+                self.audio_queue.push_2d(sid, 1.0);
+                self.announcer_cd_ticks = 38;
             }
         }
     }
@@ -1046,27 +1280,95 @@ impl World {
         self.spawn_blood_splatter([vpos[0], vpos[1], vpos[2] + 0.40], is_alien, true, col);
 
         self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
+        self.bipeds[victim_idx].overshield_charge_ticks = 0;
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let victim_team = self.bipeds[victim_idx].team;
         let victim_ak = self.ai[victim_idx].actor_kind;
-        if killer_idx < MAX_BIPEDS && killer_idx != victim_idx {
+        let is_suicide = killer_idx >= MAX_BIPEDS || killer_idx == victim_idx;
+
+        if is_mp {
+            let entry = KillFeedEntry {
+                active: true,
+                killer_name_id: if is_suicide { self.bipeds[victim_idx].name_id } else { self.bipeds[killer_idx].name_id },
+                victim_name_id: self.bipeds[victim_idx].name_id,
+                killer_is_player: !is_suicide && killer_idx == self.player_index,
+                victim_is_player: victim_idx == self.player_index,
+                killer_color: if is_suicide { self.bipeds[victim_idx].armor_color } else { self.bipeds[killer_idx].armor_color },
+                victim_color: self.bipeds[victim_idx].armor_color,
+                is_suicide,
+                ttl_ticks: 180,
+            };
+            self.push_kill_feed(entry);
+            if victim_idx == self.player_index {
+                self.mp_life_streak = 0;
+                self.mp_multikill_count = 0;
+                self.mp_multikill_timer = 0;
+                if !is_suicide {
+                    self.mp_killed_by_name_id = self.bipeds[killer_idx].name_id;
+                    self.mp_killed_by_ticks = 105;
+                }
+            }
+        }
+
+        if !is_suicide {
             let killer_team = self.bipeds[killer_idx].team;
             if killer_team != victim_team {
                 self.bipeds[killer_idx].kills = self.bipeds[killer_idx].kills.saturating_add(1);
                 if killer_idx == self.player_index {
                     self.mp_kills = self.mp_kills.saturating_add(1);
+                    if is_mp {
+                        self.mp_you_killed_name_id = self.bipeds[victim_idx].name_id;
+                        self.mp_you_killed_ticks = 95;
+                        // Multi-kill window (4.0s / 120 ticks): Double Kill -> Triple Kill -> Killtacular!
+                        if self.mp_multikill_timer > 0 {
+                            self.mp_multikill_count = self.mp_multikill_count.saturating_add(1);
+                        } else {
+                            self.mp_multikill_count = 1;
+                        }
+                        self.mp_multikill_timer = MP_MULTIKILL_WINDOW_TICKS;
+                        match self.mp_multikill_count {
+                            2 => {
+                                self.push_mp_medal(MEDAL_DOUBLE_KILL);
+                                self.queue_announcer(pack_format::SoundId::AnnDoubleKill);
+                            }
+                            3 => {
+                                self.push_mp_medal(MEDAL_TRIPLE_KILL);
+                                self.queue_announcer(pack_format::SoundId::AnnTripleKill);
+                            }
+                            n if n >= 4 => {
+                                self.push_mp_medal(MEDAL_KILLTACULAR);
+                                self.queue_announcer(pack_format::SoundId::AnnKilltacular);
+                            }
+                            _ => {}
+                        }
+                        // Consecutive life kill streak: 5 = Killing Spree, 10 = Running Riot!
+                        self.mp_life_streak = self.mp_life_streak.saturating_add(1);
+                        if self.mp_life_streak == 5 {
+                            self.push_mp_medal(MEDAL_KILLING_SPREE);
+                            self.queue_announcer(pack_format::SoundId::AnnKillingSpree);
+                        } else if self.mp_life_streak == 10 {
+                            self.push_mp_medal(MEDAL_RUNNING_RIOT);
+                            self.queue_announcer(pack_format::SoundId::AnnRunningRiot);
+                        }
+                    }
                 }
                 if is_mp && self.mp_winner < 0 {
+                    let mut won = false;
                     if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
                         let ts = (killer_team as usize).min(1);
                         self.mp_scores[ts] = self.mp_scores[ts].saturating_add(1);
                         if self.mp_scores[ts] >= self.mp_config.score_limit {
                             self.mp_winner = ts as i8;
                             self.mp_round_end_ticks = MP_ROUND_END_HOLD_TICKS;
+                            won = true;
                         }
                     } else if self.bipeds[killer_idx].kills >= self.mp_config.score_limit {
                         self.mp_winner = killer_idx as i8;
                         self.mp_round_end_ticks = MP_ROUND_END_HOLD_TICKS;
+                        won = true;
+                    }
+                    if won {
+                        self.queue_announcer(pack_format::SoundId::AnnGameOver);
                     }
                 }
             }
@@ -1697,6 +1999,7 @@ impl World {
         if self.mp_winner >= 0 {
             // Freeze combat & movement cleanly while showing the post-game leaderboard countdown.
             self.audio_queue.clear_tick();
+            self.step_announcer_and_mp_hud();
             self.last_shot_hit = false;
             self.aim_assist_active = false;
             self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
@@ -1708,6 +2011,7 @@ impl World {
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
         let collision_tris = col.tris;
         self.audio_queue.clear_tick();
+        self.step_announcer_and_mp_hud();
         if !self.hs_vm.loaded {
             if self.tick_count == 1 && !self.audio_queue.music_playing {
                 self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
@@ -2470,9 +2774,7 @@ impl World {
                         self.bipeds[ti].vel[2] += 0.85;
                         self.bipeds[ti].on_ground = false;
                         if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
-                            self.ai[ti].alert_ticks = 300;
-                            self.ai[ti].target_idx = pi as i16;
-                            self.ai[ti].last_known_pos = self.bipeds[pi].pos;
+                            self.notify_ai_damaged(ti, pi, dmg, ps);
                         }
                         let hp = [
                             self.bipeds[ti].pos[0],
@@ -2594,7 +2896,14 @@ impl World {
             let mut emit_bot_depleted_spark: Option<[f32; 3]> = None;
             let is_mp_map = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
                 || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
-            if b.shield_delay_ticks > 0 {
+            if b.overshield_charge_ticks > 0 && b.health > 0.0 {
+                // Authentic Halo CE 1.5s (`45`-tick) Overshield surge shimmer (holds 3.0x without decaying during surge!)
+                b.overshield_charge_ticks -= 1;
+                b.shield_delay_ticks = 0;
+                if ((self.tick_count.wrapping_add(bi_idx as u32)) & 1) == 0 {
+                    emit_bot_charge_fx = Some(b.pos);
+                }
+            } else if b.shield_delay_ticks > 0 {
                 if is_mp_map && b.shield_delay_ticks > 150 {
                     b.shield_delay_ticks = 150;
                 }
@@ -2617,9 +2926,9 @@ impl World {
                 if !b.is_player && ((self.tick_count.wrapping_add(bi_idx as u32 * 3)) % 4) == 0 {
                     emit_bot_charge_fx = Some(b.pos);
                 }
-            } else if b.is_player && b.shield > b.max_shield && b.health > 0.0 {
-                // Authentic Halo CE Overshield decay back toward 1.0x shield
-                b.shield = (b.shield - 2.4 * DT).max(b.max_shield);
+            } else if b.shield > b.max_shield && b.health > 0.0 {
+                // Authentic Halo CE Overshield gradual decay back toward 1.0x shield (~100s full drain)
+                b.shield = (b.shield - 1.5 * DT).max(b.max_shield);
             }
             if b.shield_depleted_ticks > 0 {
                 b.shield_depleted_ticks -= 1;
@@ -3660,7 +3969,7 @@ impl World {
         self.resolve_door_collisions(col);
         self.resolve_vehicle_collisions();
         self.resolve_biped_collisions(col);
-        self.step_pickups(cv.use_action);
+        self.step_pickups(cv.use_action, col);
         // Tier 2 (OpenCE C1-C5): 10-tick safe-checkpoint evaluator + periodic corpse GC
         let safe_now = self.is_safe_to_save();
         self.script_vm.step_safe_checkpoint(safe_now);
@@ -3703,6 +4012,7 @@ impl World {
         self.mp_winner = -1;
         self.mp_round_end_ticks = 0;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
@@ -3824,6 +4134,7 @@ impl World {
         self.mp_winner = -1;
         self.mp_round_end_ticks = 0;
         self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
         self.last_damage_ticks = 0;
         self.fp_weapon.unarmed = false;
 
@@ -3957,8 +4268,12 @@ impl World {
         for pk in &mut self.pickups {
             if pk.is_dynamic_drop {
                 pk.active = false;
+                pk.respawn_ticks = 0;
             } else if pk.bsp_mask != 0 && pk.model_index != u16::MAX {
                 pk.active = true;
+                pk.pos = pk.spawn_pos;
+                pk.respawn_ticks = 0;
+                pk.grounded = false;
             }
         }
 
@@ -4089,6 +4404,7 @@ impl World {
             p.pitch = 0.0;
             p.health = p.max_health;
             p.shield = p.max_shield;
+            p.overshield_charge_ticks = 0;
             p.death_ticks = 0;
             p.anim_clip = 0;
             p.fire_cooldown = 0;
@@ -5027,6 +5343,7 @@ impl World {
         self.sniper_model_idx = u16::MAX;
         self.needler_model_idx = u16::MAX;
         self.rocket_model_idx = u16::MAX;
+        self.overshield_model_idx = hdr.pickup_model_idx[5];
         for pl in prop_placements(bytes, hdr) {
             if pl.kind == PROP_KIND_WEAPON && pl.model_index != u16::MAX {
                 if pl.subtype == WEAP_SUB_SNIPER && self.sniper_model_idx == u16::MAX {
@@ -5036,6 +5353,11 @@ impl World {
                 } else if pl.subtype == WEAP_SUB_ROCKET && self.rocket_model_idx == u16::MAX {
                     self.rocket_model_idx = pl.model_index;
                 }
+            } else if pl.kind == PROP_KIND_EQUIPMENT
+                && pl.subtype == EQIP_SUB_OVERSHIELD
+                && pl.model_index != u16::MAX
+            {
+                self.overshield_model_idx = pl.model_index;
             }
         }
         self.machines = [props::SimMachine::EMPTY; props::MAX_MACHINES];
@@ -5149,12 +5471,50 @@ impl World {
                     model_index: pl.model_index,
                     bsp_mask: pl.bsp_mask,
                     pos: pl.pos,
+                    spawn_pos: pl.pos,
                     yaw: pl.rot[0],
                     ammo_loaded: loaded,
                     ammo_reserve: reserve,
                     is_dynamic_drop: false,
+                    respawn_ticks: 0,
+                    grounded: false,
                 };
                 p_cnt += 1;
+            }
+        }
+        // Ensure a clearly accessible center-map Overshield also spawns on Battle Creek & Blood Gulch
+        // alongside the classic retail cave/ridge Overshield (grounded cleanly onto the BSP floor!).
+        if self.overshield_model_idx != u16::MAX && p_cnt < props::MAX_PICKUPS {
+            let extra_os = if self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                Some([14.40f32, 13.70, 0.35])
+            } else if self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                Some([68.40f32, -118.20, 2.20])
+            } else {
+                None
+            };
+            if let Some(pos) = extra_os {
+                let already_near = self.pickups[..p_cnt].iter().any(|pk| {
+                    pk.active && !pk.is_weapon && pk.subtype == EQIP_SUB_OVERSHIELD
+                        && (pk.pos[0] - pos[0]).abs() < 3.0 && (pk.pos[1] - pos[1]).abs() < 3.0
+                });
+                if !already_near {
+                    self.pickups[p_cnt] = props::SimPickup {
+                        active: true,
+                        is_weapon: false,
+                        subtype: EQIP_SUB_OVERSHIELD,
+                        model_index: self.overshield_model_idx,
+                        bsp_mask: 0xFFFF,
+                        pos,
+                        spawn_pos: pos,
+                        yaw: 0.0,
+                        ammo_loaded: 0,
+                        ammo_reserve: 0,
+                        is_dynamic_drop: false,
+                        respawn_ticks: 0,
+                        grounded: false,
+                    };
+                    p_cnt += 1;
+                }
             }
         }
         (m_cnt, p_cnt)
@@ -5740,34 +6100,42 @@ impl World {
         } else {
             (WEAP_SUB_PLASMA_PISTOL, self.pickup_model_idx[3], 65u16, 0u16)
         };
-        if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active) {
+        if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active && p.respawn_ticks == 0) {
+            let p0 = [pos[0], pos[1], pos[2] + 0.10];
             *slot = props::SimPickup {
                 active: true,
                 is_weapon: true,
                 subtype: wsub,
                 model_index: midx,
                 bsp_mask: bsp_bit,
-                pos: [pos[0], pos[1], pos[2] + 0.10],
+                pos: p0,
+                spawn_pos: p0,
                 yaw: (self.enemy_kills_count as f32) * 1.1,
                 ammo_loaded: loaded,
                 ammo_reserve: res,
                 is_dynamic_drop: true,
+                respawn_ticks: 0,
+                grounded: false,
             };
         }
         self.enemy_kills_count = self.enemy_kills_count.wrapping_add(1);
         if (self.enemy_kills_count % 3) == 0 {
-            if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active) {
+            if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active && p.respawn_ticks == 0) {
+                let g0 = [pos[0] + 0.28, pos[1] - 0.15, pos[2] + 0.08];
                 *slot = props::SimPickup {
                     active: true,
                     is_weapon: false,
                     subtype: EQIP_SUB_FRAG_GRENADE,
                     model_index: self.pickup_model_idx[6],
                     bsp_mask: bsp_bit,
-                    pos: [pos[0] + 0.28, pos[1] - 0.15, pos[2] + 0.08],
+                    pos: g0,
+                    spawn_pos: g0,
                     yaw: 0.0,
                     ammo_loaded: 0,
                     ammo_reserve: 1,
                     is_dynamic_drop: true,
+                    respawn_ticks: 0,
+                    grounded: false,
                 };
             }
         }
@@ -6039,8 +6407,72 @@ impl World {
         }
     }
 
-    fn step_pickups(&mut self, use_action: bool) {
+    /// Snap every active ungrounded pickup cleanly onto the BSP floor directly underneath it
+    /// so map weapons, grenades, health packs, Overshield, and dropped items NEVER float in mid-air.
+    pub fn ground_pickups(&mut self, col: CollisionWorld<'_>) {
         use pack_format::prop_pack::*;
+        if col.tris.is_empty() {
+            return;
+        }
+        let bsp_col = col.without_props();
+        for pk in &mut self.pickups {
+            if !pk.active || pk.grounded {
+                continue;
+            }
+            let rest_z = if !pk.is_weapon && pk.subtype == EQIP_SUB_OVERSHIELD {
+                0.18f32
+            } else if !pk.is_weapon && pk.subtype == EQIP_SUB_HEALTH_PACK {
+                0.04f32
+            } else {
+                0.06f32
+            };
+            let probe = [pk.pos[0], pk.pos[1], pk.pos[2] + 0.35];
+            if let Some(hit) = collision::raycast_world(probe, [0.0, 0.0, -1.0], 3.8, bsp_col) {
+                if hit.normal[2] > 0.35 {
+                    pk.pos[2] = hit.point[2] + rest_z;
+                    if !pk.is_dynamic_drop {
+                        pk.spawn_pos[2] = pk.pos[2];
+                    }
+                }
+            }
+            pk.grounded = true;
+        }
+    }
+
+    fn mp_pickup_respawn_ticks(is_weapon: bool, subtype: u8) -> u16 {
+        use pack_format::prop_pack::*;
+        if !is_weapon {
+            match subtype {
+                EQIP_SUB_OVERSHIELD => 1800, // 60 s authentic Halo CE Overshield respawn
+                EQIP_SUB_HEALTH_PACK | EQIP_SUB_FRAG_GRENADE => 900, // 30 s
+                _ => 1200, // 40 s
+            }
+        } else {
+            match subtype {
+                WEAP_SUB_ROCKET | WEAP_SUB_SNIPER => 1800, // 60 s power-weapon respawn
+                _ => 1200, // 40 s
+            }
+        }
+    }
+
+    fn step_pickups(&mut self, use_action: bool, col: CollisionWorld<'_>) {
+        use pack_format::prop_pack::*;
+        if !col.tris.is_empty() {
+            self.ground_pickups(col);
+        }
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        if is_mp {
+            for pk in &mut self.pickups {
+                if !pk.active && pk.respawn_ticks > 0 {
+                    pk.respawn_ticks -= 1;
+                    if pk.respawn_ticks == 0 && !pk.is_dynamic_drop && pk.model_index != u16::MAX {
+                        pk.active = true;
+                        pk.pos = pk.spawn_pos;
+                        pk.grounded = false;
+                    }
+                }
+            }
+        }
         if self.pickup_hud.flash_ticks > 0 {
             self.pickup_hud.flash_ticks -= 1;
             if self.pickup_hud.flash_ticks == 0 {
@@ -6079,27 +6511,41 @@ impl World {
                         if self.bipeds[pi].health < self.bipeds[pi].max_health - 0.1 {
                             self.bipeds[pi].health = self.bipeds[pi].max_health;
                             self.pickups[idx].active = false;
+                            if is_mp && !pk.is_dynamic_drop {
+                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
+                            }
                             self.pickup_hud.flash_kind = 1;
-                            self.pickup_hud.flash_ticks = 60;
-                            self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
+                            self.pickup_hud.flash_equip_sub = pk.subtype;
+                            self.pickup_hud.flash_ticks = 65;
+                            self.audio_queue.push_2d(pack_format::SoundId::HealthPackPickup, 0.85);
                         }
                     }
                     EQIP_SUB_OVERSHIELD => {
                         let os = self.bipeds[pi].max_shield * 3.0;
                         if self.bipeds[pi].shield < os - 1.0 {
                             self.bipeds[pi].shield = os;
+                            self.bipeds[pi].overshield_charge_ticks = 45;
+                            self.bipeds[pi].shield_delay_ticks = 0;
                             self.pickups[idx].active = false;
+                            if is_mp && !pk.is_dynamic_drop {
+                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
+                            }
                             self.pickup_hud.flash_kind = 2;
-                            self.pickup_hud.flash_ticks = 75;
-                            self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.95);
+                            self.pickup_hud.flash_equip_sub = pk.subtype;
+                            self.pickup_hud.flash_ticks = 90;
+                            self.audio_queue.push_2d(pack_format::SoundId::OvershieldPickup, 0.98);
                         }
                     }
                     EQIP_SUB_FRAG_GRENADE => {
                         if self.bipeds[pi].grenades < 4 {
                             self.bipeds[pi].grenades = (self.bipeds[pi].grenades + 1).min(4);
                             self.pickups[idx].active = false;
+                            if is_mp && !pk.is_dynamic_drop {
+                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
+                            }
                             self.pickup_hud.flash_kind = 4;
-                            self.pickup_hud.flash_ticks = 45;
+                            self.pickup_hud.flash_equip_sub = pk.subtype;
+                            self.pickup_hud.flash_ticks = 55;
                             self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
                         }
                     }
@@ -6129,8 +6575,12 @@ impl World {
                                 };
                                 w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(max_res);
                                 self.pickups[idx].active = false;
+                                if is_mp && !pk.is_dynamic_drop {
+                                    self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
+                                }
                                 self.pickup_hud.flash_kind = 3;
-                                self.pickup_hud.flash_ticks = 45;
+                                self.pickup_hud.flash_equip_sub = pk.subtype;
+                                self.pickup_hud.flash_ticks = 55;
                                 break;
                             }
                         }
@@ -6151,12 +6601,22 @@ impl World {
                             let rem = avail - take;
                             if rem == 0 {
                                 self.pickups[idx].active = false;
+                                if is_mp && !pk.is_dynamic_drop {
+                                    self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(true, pk.subtype);
+                                }
                             } else {
                                 self.pickups[idx].ammo_loaded = rem.min(pk.ammo_loaded);
                                 self.pickups[idx].ammo_reserve = rem.saturating_sub(self.pickups[idx].ammo_loaded);
                             }
                             self.pickup_hud.flash_kind = 3;
-                            self.pickup_hud.flash_ticks = 45;
+                            self.pickup_hud.flash_equip_sub = match wk {
+                                WeaponKind::Pistol => EQIP_SUB_PISTOL_AMMO,
+                                WeaponKind::SniperRifle => EQIP_SUB_SNIPER_AMMO,
+                                WeaponKind::Needler => EQIP_SUB_NEEDLER_AMMO,
+                                WeaponKind::RocketLauncher => EQIP_SUB_ROCKET_AMMO,
+                                _ => EQIP_SUB_AR_AMMO,
+                            };
+                            self.pickup_hud.flash_ticks = 55;
                         }
                         break;
                     }
@@ -6190,6 +6650,7 @@ impl World {
                     self.fp_weapon.set_unarmed(false, new_k);
                 } else {
                     let old_sub = old_slot.kind as u8;
+                    let drop_pos = [ppos[0], ppos[1], ppos[2] + 0.08];
                     self.pickups[swap_idx] = props::SimPickup {
                         active: true,
                         is_weapon: true,
@@ -6204,18 +6665,21 @@ impl World {
                             self.pickup_model_idx[(old_sub as usize).min(3)]
                         },
                         bsp_mask: bsp_bit,
-                        pos: [ppos[0], ppos[1], ppos[2] + 0.12],
+                        pos: drop_pos,
+                        spawn_pos: drop_pos,
                         yaw: self.bipeds[pi].yaw,
                         ammo_loaded: old_slot.mag_ammo,
                         ammo_reserve: old_slot.reserve_ammo,
                         is_dynamic_drop: true,
+                        respawn_ticks: 0,
+                        grounded: false,
                     };
                     self.fp_weapon.on_weapon_swap(old_slot.kind, new_k);
                 }
                 self.pickup_hud.prompt_active = false;
                 self.pickup_hud.flash_kind = 5;
                 self.pickup_hud.flash_weapon_sub = new_pk.subtype;
-                self.pickup_hud.flash_ticks = 60;
+                self.pickup_hud.flash_ticks = 65;
             }
         }
     }
@@ -6317,6 +6781,7 @@ mod phase10d_props_tests {
             ammo_loaded: 0,
             ammo_reserve: 0,
             is_dynamic_drop: false,
+            ..props::SimPickup::EMPTY
         };
         w.tick_pad(idle, CollisionWorld::from_flat(&floor));
         assert!((w.bipeds[0].health - w.bipeds[0].max_health).abs() < 0.01, "Health Pack must restore 100% health");
@@ -6333,6 +6798,7 @@ mod phase10d_props_tests {
             ammo_loaded: 0,
             ammo_reserve: 0,
             is_dynamic_drop: false,
+            ..props::SimPickup::EMPTY
         };
         w.tick_pad(idle, CollisionWorld::from_flat(&floor));
         assert!(w.bipeds[0].shield > w.bipeds[0].max_shield * 2.5, "Overshield must boost shield to ~3x");
@@ -6348,6 +6814,7 @@ mod phase10d_props_tests {
             ammo_loaded: 88,
             ammo_reserve: 0,
             is_dynamic_drop: false,
+            ..props::SimPickup::EMPTY
         };
         w.tick_pad(idle, CollisionWorld::from_flat(&floor));
         assert!(w.pickup_hud.prompt_active, "Standing near uncarried Plasma Rifle must show pickup prompt");
@@ -8458,6 +8925,7 @@ mod tier2_opence_parity_tests {
             ammo_loaded: 2,
             ammo_reserve: 4,
             is_dynamic_drop: false,
+            ..props::SimPickup::EMPTY
         };
         let mut ucv = ControlValues::default();
         ucv.use_action = true;
@@ -8759,5 +9227,195 @@ mod tier2_opence_parity_tests {
         let hi = r.max(b) as f32;
         let lo = r.min(b).max(1) as f32;
         assert!(hi / lo <= 2.2, "Red vs Blue AI must be reasonably balanced, not a blowout! got Red={r} Blue={b}");
+    }
+    #[test]
+    fn mp_normal_bot_detects_and_returns_fire_at_elevated_sniper() {
+        let floor = [
+            make_collision_tri([-40.0, -40.0, 0.0], [60.0, -40.0, 0.0], [60.0, 40.0, 0.0]),
+            make_collision_tri([-40.0, -40.0, 0.0], [60.0, 40.0, 0.0], [-40.0, 40.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        // Player camping 28 wu away & +4.8 wu high with zoomed Sniper Rifle
+        let mut w = World::new([28.0, 0.0, 4.8], core::f32::consts::PI);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        w.bipeds[0].team = 0;
+        w.bipeds[0].zoom_level = 1;
+        w.bipeds[0].scoped = true;
+        let bi = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 0, [0.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        // Simulate sniper tagging the bot on the ground from high cliff
+        let prev_sh = w.bipeds[bi].shield;
+        w.bipeds[bi].apply_damage(25.0);
+        w.notify_ai_damaged(bi, 0, 25.0, prev_sh);
+        assert_eq!(w.ai[bi].revenge_idx, 0);
+        assert!(w.ai[bi].revenge_ticks >= 200);
+
+        let view = ai::AiViewParams::from_player(&w);
+        let mut fired_upward = false;
+        let mut saw_positive_pitch = false;
+        for _ in 0..90 {
+            w.bipeds[0].pos = [28.0, 0.0, 4.8];
+            w.bipeds[0].vel = [0.0; 3];
+            w.tick_controls_world(ControlValues::default(), col);
+            let st = w.step_ai(col, &[], &[], view, true);
+            if st.shots_fired > 0 {
+                if w.bipeds[bi].pitch > 0.08 {
+                    saw_positive_pitch = true;
+                }
+                if w.projectiles.iter().any(|pr| pr.active && pr.owner_biped == bi as u16 && pr.vel[2] > 0.5) {
+                    fired_upward = true;
+                }
+            }
+        }
+        assert!(saw_positive_pitch, "Normal MP bot must aim upward at elevated sniper! pitch={}", w.bipeds[bi].pitch);
+        assert!(fired_upward, "Normal MP bot must actively return upward fire at elevated sniper camper!");
+    }
+
+    #[test]
+    fn ground_pickups_snaps_floating_items_to_bsp_floor() {
+        let floor = [
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0]),
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([-6.0, 0.0, 0.0], 0.0);
+        w.pickups[0] = props::SimPickup {
+            active: true,
+            is_weapon: true,
+            subtype: pack_format::prop_pack::WEAP_SUB_SNIPER,
+            model_index: 4,
+            bsp_mask: 0xFFFF,
+            pos: [2.0, 0.0, 1.85], // floating 1.85 wu above floor!
+            spawn_pos: [2.0, 0.0, 1.85],
+            ..props::SimPickup::EMPTY
+        };
+        w.pickups[1] = props::SimPickup {
+            active: true,
+            is_weapon: false,
+            subtype: pack_format::prop_pack::EQIP_SUB_OVERSHIELD,
+            model_index: 5,
+            bsp_mask: 0xFFFF,
+            pos: [3.0, 1.0, 1.40], // floating 1.40 wu above floor!
+            spawn_pos: [3.0, 1.0, 1.40],
+            ..props::SimPickup::EMPTY
+        };
+        w.tick_controls_world(ControlValues::default(), col);
+        assert!((w.pickups[0].pos[2] - 0.06).abs() < 0.02, "Floating Sniper must snap cleanly onto floor! z={}", w.pickups[0].pos[2]);
+        assert!((w.pickups[1].pos[2] - 0.18).abs() < 0.02, "Floating Overshield must snap cleanly onto floor! z={}", w.pickups[1].pos[2]);
+        assert!(w.pickups[0].grounded && w.pickups[1].grounded);
+    }
+
+    #[test]
+    fn overshield_grants_3x_shield_sfx_hud_and_mp_timed_respawn() {
+        let floor = [
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0]),
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.pickups[0] = props::SimPickup {
+            active: true,
+            is_weapon: false,
+            subtype: pack_format::prop_pack::EQIP_SUB_OVERSHIELD,
+            model_index: 10,
+            bsp_mask: 0xFFFF,
+            pos: [0.1, 0.0, 0.18],
+            spawn_pos: [0.1, 0.0, 0.18],
+            ..props::SimPickup::EMPTY
+        };
+        w.tick_controls_world(ControlValues::default(), col);
+        let p = &w.bipeds[0];
+        assert!((p.shield - p.max_shield * 3.0).abs() < 0.5, "Overshield must grant 3x shield! got {}", p.shield);
+        assert_eq!(p.overshield_charge_ticks, 45);
+        assert_eq!(w.pickup_hud.flash_kind, 2, "Must flash Picked up Overshield");
+        assert!(w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::OvershieldPickup));
+        assert!(!w.pickups[0].active);
+        assert_eq!(w.pickups[0].respawn_ticks, 1800, "MP Overshield must respawn in 60s (1800 ticks)");
+        // Move player away & verify surge holds 3x, then decays smoothly, and Overshield respawns after 1800 ticks!
+        w.bipeds[0].pos = [5.0, 0.0, 0.0];
+        for _ in 0..45 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        let sh_after_surge = w.bipeds[0].shield;
+        assert!((sh_after_surge - w.bipeds[0].max_shield * 3.0).abs() < 0.5, "Overshield must hold full 3x during surge");
+        for _ in 0..60 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.bipeds[0].shield < sh_after_surge - 1.0 && w.bipeds[0].shield > w.bipeds[0].max_shield, "Overshield must decay slowly toward 1x");
+        for _ in 0..1700 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.pickups[0].active, "MP Overshield must respawn cleanly after 60 seconds!");
+    }
+
+    #[test]
+    fn mp_kill_feed_medals_and_jeff_steitzer_announcer_queue() {
+        let floor = [
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0]),
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.mp_config.score_limit = 10;
+        let _ = w.spawn_battlecreek_bots();
+        // Opening Team Slayer announcer voice must be queued!
+        let mut played_ann = [false; 64];
+        for _ in 0..25 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for ev in w.audio_queue.slice() {
+                if (ev.sound_id as usize) < played_ann.len() {
+                    played_ann[ev.sound_id as usize] = true;
+                }
+            }
+        }
+        assert!(played_ann[pack_format::SoundId::AnnTeamSlayer as usize], "Match start must play Team Slayer announcer!");
+
+        // Pick an enemy bot slot and score 10 rapid kills (triggers Double, Triple, Killtacular, Killing Spree, Running Riot, Game Over!)
+        let enemy_idx = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team != w.bipeds[0].team).unwrap();
+        let mut saw_double = false;
+        let mut saw_triple = false;
+        let mut saw_killtac = false;
+        let mut saw_spree = false;
+        let mut saw_riot = false;
+        for k in 1..=10 {
+            w.record_kill_and_blood(0, enemy_idx, col);
+            if k == 1 {
+                assert!(w.mp_kill_feed[0].active && w.mp_kill_feed[0].killer_is_player, "Kill feed must record kill");
+                assert!(w.mp_you_killed_ticks > 0, "Personal You killed X callout must trigger");
+            }
+            if w.mp_medals.iter().any(|m| m.kind == MEDAL_DOUBLE_KILL) { saw_double = true; }
+            if w.mp_medals.iter().any(|m| m.kind == MEDAL_TRIPLE_KILL) { saw_triple = true; }
+            if w.mp_medals.iter().any(|m| m.kind == MEDAL_KILLTACULAR) { saw_killtac = true; }
+            if w.mp_medals.iter().any(|m| m.kind == MEDAL_KILLING_SPREE) { saw_spree = true; }
+            if w.mp_medals.iter().any(|m| m.kind == MEDAL_RUNNING_RIOT) { saw_riot = true; }
+            // Step 15 ticks (well inside 120-tick multi-kill window) so announcer drains cleanly
+            for _ in 0..15 {
+                w.tick_controls_world(ControlValues::default(), col);
+                for ev in w.audio_queue.slice() {
+                    if (ev.sound_id as usize) < played_ann.len() {
+                        played_ann[ev.sound_id as usize] = true;
+                    }
+                }
+            }
+        }
+        // Drain remaining announcer queue (including Game Over while mp_winner >= 0!)
+        for _ in 0..160 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for ev in w.audio_queue.slice() {
+                if (ev.sound_id as usize) < played_ann.len() {
+                    played_ann[ev.sound_id as usize] = true;
+                }
+            }
+        }
+        assert!(saw_double && saw_triple && saw_killtac && saw_spree && saw_riot,
+            "All 5 Halo CE medals must trigger: dbl={saw_double} trp={saw_triple} kt={saw_killtac} spr={saw_spree} riot={saw_riot}");
+        assert!(played_ann[pack_format::SoundId::AnnDoubleKill as usize], "Must play Double Kill!");
+        assert!(played_ann[pack_format::SoundId::AnnTripleKill as usize], "Must play Triple Kill!");
+        assert!(played_ann[pack_format::SoundId::AnnKilltacular as usize], "Must play Killtacular!");
+        assert!(played_ann[pack_format::SoundId::AnnKillingSpree as usize], "Must play Killing Spree!");
+        assert!(played_ann[pack_format::SoundId::AnnGameOver as usize], "Must play Game Over on match win!");
     }
 }

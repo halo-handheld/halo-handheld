@@ -141,6 +141,9 @@ pub struct AiState {
     pub surprise_ticks: u8,
     /// Throttles firing-position LOS occlusion checks to keep `cpu_ai_ms` fast on PSP-3000.
     pub cover_recheck_cd: u8,
+    /// Recent attacker index (`-1` = none) & persistence ticks so bots immediately return fire at elevated snipers!
+    pub revenge_idx: i16,
+    pub revenge_ticks: u16,
 }
 
 impl AiState {
@@ -192,6 +195,8 @@ impl AiState {
         lunge_yaw: 0.0,
         surprise_ticks: 0,
         cover_recheck_cd: 0,
+        revenge_idx: -1,
+        revenge_ticks: 0,
     };
 }
 
@@ -458,7 +463,7 @@ fn actor_sight_range_wu(actor_kind: u8, weapon_kind: u8) -> f32 {
         return 55.0; // Sniper Rifle marksman (~168 m)
     }
     match actor_kind {
-        7 => 42.0,             // Spartan Bot (~128 m — full Blood Gulch / Battle Creek canyon vision)
+        7 => 42.0,             // Spartan Bot (~128 m base; extends to 82-98 wu vs elevated/revenge snipers!)
         2 => 40.0,             // Elite (exact `a30.map` actr max_vision = 40.0 wu)
         0 | 1 | 5 | 6 => 40.0, // Marine / Crewman / Captain (exact `a30.map` max_vision = 40.0 wu)
         _ => 36.0,             // Grunt / Jackal (`a30.map` max_vision = 40.0 wu, slight outdoor dropoff)
@@ -948,6 +953,10 @@ impl World {
         self.ai[idx].surprise_ticks = self.ai[idx].surprise_ticks.saturating_sub(dt_u8);
         self.ai[idx].cover_recheck_cd = self.ai[idx].cover_recheck_cd.saturating_sub(dt_u8);
         self.ai[idx].lunge_recover_ticks = self.ai[idx].lunge_recover_ticks.saturating_sub(dt_u8);
+        self.ai[idx].revenge_ticks = self.ai[idx].revenge_ticks.saturating_sub(dt_scale);
+        if self.ai[idx].revenge_ticks == 0 {
+            self.ai[idx].revenge_idx = -1;
+        }
         if self.ai[idx].flee_ticks == 0 {
             self.ai[idx].blind_panic = false;
         }
@@ -964,7 +973,14 @@ impl World {
         let has_magic_player = self.ai[idx].magic_sight_player_ticks > 0;
         let has_magic_enc = self.ai[idx].magic_sight_enc_ticks > 0 && self.ai[idx].magic_sight_enc >= 0;
         let sight_range = actor_sight_range_wu(actor_kind, weapon_kind);
-        let eff_sight = if has_magic_player || has_magic_enc { sight_range.max(60.0) } else { sight_range };
+        let has_revenge = self.ai[idx].revenge_ticks > 0 && self.ai[idx].revenge_idx >= 0;
+        let eff_sight = if has_magic_player || has_magic_enc {
+            sight_range.max(60.0)
+        } else if is_mp_bot && has_revenge {
+            95.0
+        } else {
+            sight_range
+        };
         let sight_range_sq = eff_sight * eff_sight;
 
         // OpenCE `actor_perception.c`: run LOS every tick when alerted/magic-sighted or seeking target,
@@ -972,8 +988,10 @@ impl World {
         let do_los_scan = if is_mp_bot && scheduler_enabled {
             // Blood Gulch / Battle Creek PSP perf: staggered 4-tick scan (~133ms reaction) when searching,
             // 6-tick refresh when already locked -> cuts open-canyon raycast CPU by ~85%!
+            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto snipers right away!
+            let fresh_hit = self.ai[idx].revenge_ticks >= 228;
             let stride = if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 6usize } else { 4usize };
-            ((self.tick_count as usize + idx) % stride) == 0
+            fresh_hit || ((self.tick_count as usize + idx) % stride) == 0
         } else {
             !scheduler_enabled
                 || has_magic_player
@@ -1006,7 +1024,18 @@ impl World {
                 let dy = t_eye[1] - my_eye[1];
                 let dz = t_eye[2] - my_eye[2];
                 let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 > sight_range_sq || d2 < 1e-6 {
+                let is_elevated_sniper = is_mp_bot
+                    && ((ti == self.player_index && (dz > 1.35 || tb.zoom_level > 0))
+                        || (ti != self.player_index && self.ai[ti].weapon_kind == 4 && dz > 1.6));
+                let is_revenge_tgt = has_revenge && ti == self.ai[idx].revenge_idx as usize;
+                let max_d_sq = if is_revenge_tgt {
+                    98.0 * 98.0
+                } else if is_elevated_sniper {
+                    82.0 * 82.0
+                } else {
+                    sight_range_sq
+                };
+                if d2 > max_d_sq || d2 < 1e-6 {
                     continue;
                 }
                 let is_magic_tgt = (has_magic_player && ti == self.player_index)
@@ -1052,9 +1081,17 @@ impl World {
                             ally_attackers += 1;
                         }
                     }
+                    if is_revenge_tgt && (is_elevated_sniper || ti == self.player_index) {
+                        // Immediately return fire at an elevated/sniper attacker or player who just shot this bot!
+                        score -= 16.0;
+                    } else if is_elevated_sniper {
+                        // Actively spot and counter-fire high-ground sniper campers!
+                        score -= 5.5;
+                    }
                     if ti == self.player_index {
-                        // Avoid Blue bots over-focusing the player while Red bots flank them!
-                        score += 3.5 + (ally_attackers as f32) * 7.5;
+                        // Fair balanced threat scoring (allows 2-3 bots to engage a sniper without 7-bot dogpiling!)
+                        let dp_pen = if is_revenge_tgt { 1.5 } else { 3.6 };
+                        score += (ally_attackers as f32) * dp_pen;
                     } else {
                         score += (ally_attackers as f32) * 2.4;
                     }
@@ -1074,7 +1111,7 @@ impl World {
                     }
                 }
             }
-            let max_probes = if is_mp_bot && scheduler_enabled { 2 } else { 4 };
+            let max_probes = if is_mp_bot && scheduler_enabled { 3 } else { 4 };
             for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;
@@ -1238,11 +1275,20 @@ impl World {
                     self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, my_pos, 0.85);
                 }
             } else if switched_tgt && !was_seen {
-                let base_react = match self.difficulty {
-                    pack_format::campaign::Difficulty::Easy => 18u8,
-                    pack_format::campaign::Difficulty::Normal => 13u8,
-                    pack_format::campaign::Difficulty::Heroic => 7u8,
-                    pack_format::campaign::Difficulty::Legendary => 3u8,
+                let base_react = if is_mp_bot && ti == self.player_index {
+                    match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 14u8,
+                        pack_format::campaign::Difficulty::Normal => 5u8,
+                        pack_format::campaign::Difficulty::Heroic => 3u8,
+                        pack_format::campaign::Difficulty::Legendary => 2u8,
+                    }
+                } else {
+                    match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 18u8,
+                        pack_format::campaign::Difficulty::Normal => 13u8,
+                        pack_format::campaign::Difficulty::Heroic => 7u8,
+                        pack_format::campaign::Difficulty::Legendary => 3u8,
+                    }
                 };
                 self.ai[idx].react_ticks = base_react + ((self.next_rand_u32() % 8) as u8);
             }
@@ -2152,10 +2198,10 @@ impl World {
                 let (bl, si, bp, bs, sp) = match weapon_kind {
                     4 => (1u8, 22u8, 78u8, 46.0f32, 0.105f32),
                     5 => (3u8, 6u8, 74u8, 12.0f32, 0.200f32),
-                    2 => (3u8, 6u8, 58u8, if vs_player { 10.5f32 } else { 14.5f32 }, 0.210f32),
-                    3 => (2u8, 9u8, 64u8, if vs_player { 9.0f32 } else { 13.0f32 }, 0.220f32),
-                    0 => (3u8, 5u8, 56u8, if vs_player { 18.0f32 } else { 26.0f32 }, 0.210f32),
-                    1 => (2u8, 10u8, 58u8, if vs_player { 21.0f32 } else { 30.0f32 }, 0.165f32),
+                    2 => (3u8, 6u8, 58u8, if vs_player { 13.5f32 } else { 14.5f32 }, if vs_player { 0.175f32 } else { 0.210f32 }),
+                    3 => (2u8, 9u8, 64u8, if vs_player { 11.5f32 } else { 13.0f32 }, if vs_player { 0.185f32 } else { 0.220f32 }),
+                    0 => (if vs_player { 4u8 } else { 3u8 }, if vs_player { 4u8 } else { 5u8 }, 56u8, 26.0f32, if vs_player { 0.170f32 } else { 0.210f32 }),
+                    1 => (if vs_player { 3u8 } else { 2u8 }, if vs_player { 8u8 } else { 10u8 }, 58u8, 30.0f32, if vs_player { 0.125f32 } else { 0.165f32 }),
                     _ => (3u8, 7u8, 56u8, if vs_player { 16.0f32 } else { 24.0f32 }, 0.200f32),
                 };
                 (bl, si, bp, bs, sp, 0.78f32)
@@ -2174,11 +2220,20 @@ impl World {
             };
 
             let diff_lead = if vs_player {
-                match self.difficulty {
-                    pack_format::campaign::Difficulty::Easy => 0.18f32,
-                    pack_format::campaign::Difficulty::Normal => 0.38f32,
-                    pack_format::campaign::Difficulty::Heroic => 0.70f32,
-                    pack_format::campaign::Difficulty::Legendary => 0.94f32,
+                if is_mp_bot {
+                    match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 0.32f32,
+                        pack_format::campaign::Difficulty::Normal => 0.72f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.86f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.96f32,
+                    }
+                } else {
+                    match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 0.18f32,
+                        pack_format::campaign::Difficulty::Normal => 0.38f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.70f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.94f32,
+                    }
                 }
             } else {
                 0.88f32
@@ -2477,22 +2532,47 @@ impl World {
                     && self.bipeds[idx].flinch_ticks == 0
                     && dyaw.abs() < 0.55
                 {
-                    let max_p_shots = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 1usize,
-                        pack_format::campaign::Difficulty::Normal => 2usize,
-                        pack_format::campaign::Difficulty::Heroic => 3usize,
-                        pack_format::campaign::Difficulty::Legendary => 4usize,
+                    let max_p_shots = if is_mp_bot {
+                        match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 2usize,
+                            pack_format::campaign::Difficulty::Normal => 3usize,
+                            pack_format::campaign::Difficulty::Heroic => 4usize,
+                            pack_format::campaign::Difficulty::Legendary => 5usize,
+                        }
+                    } else {
+                        match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 1usize,
+                            pack_format::campaign::Difficulty::Normal => 2usize,
+                            pack_format::campaign::Difficulty::Heroic => 3usize,
+                            pack_format::campaign::Difficulty::Legendary => 4usize,
+                        }
                     };
                     if ti == self.player_index && stats.player_shots_fired >= max_p_shots {
-                        self.ai[idx].fire_cd = 10 + (self.next_rand_u32() % 14) as u8;
+                        self.ai[idx].fire_cd = 8 + (self.next_rand_u32() % 10) as u8;
                         return;
                     }
                     let (mut spread_mul, pause_mul, extra_burst) = if ti == self.player_index {
-                        match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => (1.85f32, 1.55f32, 0u8),
-                            pack_format::campaign::Difficulty::Normal => (1.30f32, 1.15f32, 0u8),
-                            pack_format::campaign::Difficulty::Heroic => (0.88f32, 0.86f32, 1u8),
-                            pack_format::campaign::Difficulty::Legendary => (0.60f32, 0.62f32, 1u8),
+                        if is_mp_bot {
+                            // Crisp, intelligent Halo CE MP bot duels (Normal bots actively challenge & return fire!)
+                            let mut tup = match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => (1.35f32, 1.15f32, 0u8),
+                                pack_format::campaign::Difficulty::Normal => (0.62f32, 0.66f32, 1u8),
+                                pack_format::campaign::Difficulty::Heroic => (0.44f32, 0.52f32, 2u8),
+                                pack_format::campaign::Difficulty::Legendary => (0.30f32, 0.40f32, 2u8),
+                            };
+                            // Tighten counter-sniper accuracy when firing up at elevated/long-range campers!
+                            if dz > 1.2 || dist > 20.0 {
+                                tup.0 *= 0.62;
+                                tup.1 *= 0.82;
+                            }
+                            tup
+                        } else {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => (1.85f32, 1.55f32, 0u8),
+                                pack_format::campaign::Difficulty::Normal => (1.30f32, 1.15f32, 0u8),
+                                pack_format::campaign::Difficulty::Heroic => (0.88f32, 0.86f32, 1u8),
+                                pack_format::campaign::Difficulty::Legendary => (0.60f32, 0.62f32, 1u8),
+                            }
                         }
                     } else if is_mp_bot {
                         // Balanced brisk MP Bot-vs-Bot duel tuning (paced cadence for Sniper bots)!
@@ -2519,7 +2599,10 @@ impl World {
                     let spread = base_spread * spread_mul;
                     let spread_x = (self.next_rand_f32() - 0.5) * spread;
                     let spread_y = (self.next_rand_f32() - 0.5) * spread;
-                    let spread_z = (self.next_rand_f32() - 0.5) * (spread * 0.65);
+                    let z_scale = if is_mp_bot && dz.abs() > 1.0 { 0.42 } else { 0.65 };
+                    let spread_z = (self.next_rand_f32() - 0.5) * (spread * z_scale);
+                    let horiz_d = sqrtf_approx(dx * dx + dy * dy).max(0.1);
+                    self.bipeds[idx].pitch = lib_atan2(dz, horiz_d).clamp(-1.15, 1.15);
                     let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.01);
                     let dir = [
                         dx / len + spread_x,

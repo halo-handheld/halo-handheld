@@ -279,7 +279,17 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let sx1 = 470i16;
         let sy0 = 7i16;
         let sy1 = 31i16;
-        let shield_frac = (p.shield / p.max_shield.max(1.0)).clamp(0.0, 1.0);
+        let raw_shield_ratio = (p.shield / p.max_shield.max(1.0)).clamp(0.0, 3.0);
+        let vis_ratio = if p.overshield_charge_ticks > 0 && raw_shield_ratio > 1.0 {
+            let sweep = 1.0 + 2.0 * (1.0 - (p.overshield_charge_ticks as f32 / 45.0));
+            sweep.min(raw_shield_ratio)
+        } else {
+            raw_shield_ratio
+        };
+        let shield_frac = vis_ratio.clamp(0.0, 1.0);
+        let os_layer2 = (vis_ratio - 1.0).clamp(0.0, 1.0); // 1x..2x emerald-green Overshield layer
+        let os_layer3 = (vis_ratio - 2.0).clamp(0.0, 1.0); // 2x..3x bright gold-white Overshield layer
+        let has_os = raw_shield_ratio > 1.01;
         let low_shield = shield_frac < 0.25;
         let shield_flash = low_shield && ((world.tick_count / 5) & 1) == 0;
         let shield_fill_col = if shield_flash {
@@ -289,7 +299,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         } else {
             HALO_CYAN_FILL
         };
-        let shield_out_col = if shield_flash { HALO_RED_ALERT } else { HALO_CYAN_BRIGHT };
+        let shield_out_col = if shield_flash {
+            HALO_RED_ALERT
+        } else if has_os {
+            0xFF78_FF88 // glowing Halo CE Overshield emerald rim
+        } else {
+            HALO_CYAN_BRIGHT
+        };
 
         draw_sprite(HudSpriteId::ShieldFill, sx0, sy0, sx1, sy1, HALO_CYAN_BG);
         let uf_shield = if shield_frac > 0.005 {
@@ -313,6 +329,43 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 sy1,
                 shield_fill_col,
             );
+            if os_layer2 > 0.005 {
+                let uf2 = 0.09 + 0.91 * os_layer2;
+                let fx2 = sx0 + (((sx1 - sx0) as f32) * uf2 + 0.5) as i16;
+                draw_sprite_subuv(
+                    HudSpriteId::ShieldFill,
+                    0.0,
+                    0.0,
+                    uf2,
+                    1.0,
+                    sx0,
+                    sy0,
+                    fx2,
+                    sy1,
+                    0xF44C_EE58, // Authentic Halo CE Overshield green layer
+                );
+            }
+            if os_layer3 > 0.005 {
+                let uf3 = 0.09 + 0.91 * os_layer3;
+                let fx3 = sx0 + (((sx1 - sx0) as f32) * uf3 + 0.5) as i16;
+                let col3 = if p.overshield_charge_ticks > 0 && ((world.tick_count / 3) & 1) == 0 {
+                    0xFAFF_FFFF
+                } else {
+                    0xF498_FFF6 // Authentic Halo CE 3x gold-white shimmer layer
+                };
+                draw_sprite_subuv(
+                    HudSpriteId::ShieldFill,
+                    0.0,
+                    0.0,
+                    uf3,
+                    1.0,
+                    sx0,
+                    sy0,
+                    fx3,
+                    sy1,
+                    col3,
+                );
+            }
             draw_sprite(HudSpriteId::ShieldOutline, sx0, sy0, sx1, sy1, shield_out_col);
         }
 
@@ -672,12 +725,19 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Phase 10D: Authentic Halo CE top-left pickup notification & Hold-LEFT weapon swap prompt
+    // Phase 10D: Authentic Halo CE top-left pickup notification ("Picked up <Item>") & weapon swap prompt
     if world.pickup_hud.flash_ticks > 0 {
         let fmsg = match world.pickup_hud.flash_kind {
             1 => "Picked up Health Pack",
-            2 => "Overshield Active",
-            3 => "Picked up Ammo",
+            2 => "Picked up Overshield",
+            3 => match world.pickup_hud.flash_equip_sub {
+                pack_format::prop_pack::EQIP_SUB_AR_AMMO => "Picked up Assault Rifle Ammo",
+                pack_format::prop_pack::EQIP_SUB_PISTOL_AMMO => "Picked up Pistol Ammo",
+                pack_format::prop_pack::EQIP_SUB_SNIPER_AMMO => "Picked up Sniper Ammo",
+                pack_format::prop_pack::EQIP_SUB_NEEDLER_AMMO => "Picked up Needler Ammo",
+                pack_format::prop_pack::EQIP_SUB_ROCKET_AMMO => "Picked up Rocket Ammo",
+                _ => "Picked up Ammo",
+            },
             4 => "Picked up Frag Grenade",
             5 => match world.pickup_hud.flash_weapon_sub {
                 1 => "Picked up Pistol",
@@ -693,7 +753,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         if !fmsg.is_empty() {
             let chk_vis = world.script_vm.banner_kind == BANNER_CHECKPOINT && world.script_vm.banner_ticks > 0;
             let py_flash = if chk_vis { 70 } else { 56 };
-            draw_text_hud_compact(14, py_flash, HALO_CYAN_BRIGHT, fmsg);
+            let fcol = if world.pickup_hud.flash_kind == 2 { 0xFF78_FF88 } else { HALO_CYAN_BRIGHT };
+            draw_text_hud_compact(14, py_flash, fcol, fmsg);
         }
     } else if world.pickup_hud.prompt_active && p.health > 0.0 {
         let wname = match world.pickup_hud.prompt_weapon_sub {
@@ -715,9 +776,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     if p.health <= 0.0 {
         let is_mp_map = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
             || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
-        let txt = if is_mp_map { "Respawning at Red Base..." } else { "Reverting to Checkpoint..." };
+        let txt = if is_mp_map {
+            if p.team == 1 { "Respawning at Blue Base..." } else { "Respawning at Red Base..." }
+        } else {
+            "Reverting to Checkpoint..."
+        };
         let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
-        draw_text_hud_compact(240 - tw / 2, 122, HALO_RED_ALERT, txt);
+        draw_text_hud_compact(240 - tw / 2, 102, HALO_RED_ALERT, txt);
     } else if in_veh.is_none() {
         for v in &world.vehicles {
             if !v.active || v.kind == halo_sim::vehicle::VehicleKind::Pelican || v.kind == halo_sim::vehicle::VehicleKind::CovenantDropship {
@@ -798,6 +863,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         sys::sceGuEnable(GuState::DepthTest);
         sys::sceGuEnable(GuState::CullFace);
         draw_text_hud_compact(sx, 256, 0xF0FF_EA96, stxt);
+
+        // Authentic Halo CE MP Kill Feed ("<Victim> was killed by <Killer>"),
+        // personal kill banner ("You killed <Name>"), and Kill-Streak Medal Icons!
+        if world.mp_winner < 0 {
+            draw_mp_combat_feed_and_medals(world);
+        }
+
         if world.mp_winner >= 0 {
             draw_mp_scoreboard(world);
         }
@@ -888,6 +960,157 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::Needler => w.mag_ammo <= 5,
         WeaponKind::RocketLauncher => w.mag_ammo == 0,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
+    }
+}
+
+unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
+    use halo_sim::{
+        MEDAL_DOUBLE_KILL, MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT,
+        MEDAL_TRIPLE_KILL,
+    };
+    let (rim, fill, accent) = match kind {
+        MEDAL_DOUBLE_KILL => (0xFFE8_C060, 0xE896_4818, 0xFF60_EAFF),   // Cobalt & Gold (2 stars)
+        MEDAL_TRIPLE_KILL => (0xFFF0_D070, 0xE8B4_3810, 0xFF50_F0FF),   // Royal Blue & Gold (3 stars)
+        MEDAL_KILLTACULAR => (0xFF70_EAFF, 0xE8A8_2868, 0xFF80_FFFF),   // Purple & Gold (4-star diamond)
+        MEDAL_KILLING_SPREE => (0xFF58_D8FF, 0xE820_28B0, 0xFF50_E8FF), // Crimson & Gold (Spree chevron)
+        MEDAL_RUNNING_RIOT => (0xFF40_B8FF, 0xE818_48D8, 0xFF68_FFFF),  // Fiery Red-Orange (Double chevron)
+        _ => (0xFFE0_C060, 0xE060_3818, 0xFFFF_FFFF),
+    };
+    // Crisp 18x18 octagonal Halo CE medallion shield
+    draw_rect(x + 2, y, x + 16, y + 18, rim);
+    draw_rect(x, y + 2, x + 18, y + 16, rim);
+    draw_rect(x + 3, y + 2, x + 15, y + 16, fill);
+    draw_rect(x + 2, y + 3, x + 16, y + 15, fill);
+    // Inner emblem stars / chevrons
+    let draw_star = |cx: i16, cy: i16, c: u32| {
+        draw_rect(cx - 1, cy - 2, cx + 2, cy + 3, c);
+        draw_rect(cx - 2, cy - 1, cx + 3, cy + 2, c);
+    };
+    match kind {
+        MEDAL_DOUBLE_KILL => {
+            draw_star(x + 6, y + 9, accent);
+            draw_star(x + 12, y + 9, accent);
+        }
+        MEDAL_TRIPLE_KILL => {
+            draw_star(x + 9, y + 5, accent);
+            draw_star(x + 5, y + 12, accent);
+            draw_star(x + 13, y + 12, accent);
+        }
+        MEDAL_KILLTACULAR => {
+            draw_star(x + 9, y + 4, accent);
+            draw_star(x + 4, y + 9, accent);
+            draw_star(x + 14, y + 9, accent);
+            draw_star(x + 9, y + 14, accent);
+        }
+        MEDAL_KILLING_SPREE => {
+            // Bold upward chevron + center gold star
+            draw_rect(x + 4, y + 11, x + 14, y + 13, accent);
+            draw_rect(x + 6, y + 9, x + 12, y + 11, accent);
+            draw_star(x + 9, y + 6, 0xFF80_FFFF);
+        }
+        MEDAL_RUNNING_RIOT => {
+            // Twin blaze chevrons + crown
+            draw_rect(x + 4, y + 12, x + 14, y + 14, accent);
+            draw_rect(x + 5, y + 8, x + 13, y + 10, accent);
+            draw_star(x + 9, y + 5, 0xFFFF_FFFF);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
+    use halo_sim::{
+        MEDAL_DOUBLE_KILL, MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT,
+        MEDAL_TRIPLE_KILL,
+    };
+    use pack_format::campaign::MP_BOT_NAMES;
+
+    let name_for = |nid: u8, is_player: bool| -> &'static str {
+        if is_player {
+            "Master Chief"
+        } else {
+            MP_BOT_NAMES[(nid as usize) % MP_BOT_NAMES.len()]
+        }
+    };
+
+    // 1. Personal kill / death banner ("You killed <Victim>" / "You were killed by <Killer>")
+    if world.mp_you_killed_ticks > 0 {
+        let vname = MP_BOT_NAMES[(world.mp_you_killed_name_id as usize) % MP_BOT_NAMES.len()];
+        let mut kb = StackBuf::<48>::new();
+        let _ = write!(&mut kb, "You killed {}", vname);
+        draw_text_hud_compact(14, 72, 0xFF90_F4FF, kb.as_str());
+    } else if world.mp_killed_by_ticks > 0 {
+        let kname = MP_BOT_NAMES[(world.mp_killed_by_name_id as usize) % MP_BOT_NAMES.len()];
+        let mut kb = StackBuf::<48>::new();
+        let _ = write!(&mut kb, "You were killed by {}", kname);
+        draw_text_hud_compact(14, 72, 0xFF78_94FF, kb.as_str());
+    }
+
+    // 2. Kill-streak & multi-kill medal badges + callout banner (mid-left, crisp & non-overlapping)
+    let mut active_medals = [0u8; halo_sim::MAX_MP_MEDALS];
+    let mut mcnt = 0usize;
+    for m in &world.mp_medals {
+        if m.kind != 0 && m.ttl_ticks > 0 && mcnt < active_medals.len() {
+            active_medals[mcnt] = m.kind;
+            mcnt += 1;
+        }
+    }
+    if mcnt > 0 {
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuDisable(GuState::CullFace);
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        for i in 0..mcnt {
+            draw_mp_medal_icon(14 + (i as i16) * 22, 88, active_medals[i]);
+        }
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::CullFace);
+
+        let top_txt = match active_medals[0] {
+            MEDAL_DOUBLE_KILL => "DOUBLE KILL!",
+            MEDAL_TRIPLE_KILL => "TRIPLE KILL!",
+            MEDAL_KILLTACULAR => "KILLTACULAR!",
+            MEDAL_KILLING_SPREE => "KILLING SPREE!",
+            MEDAL_RUNNING_RIOT => "RUNNING RIOT!",
+            _ => "",
+        };
+        if !top_txt.is_empty() {
+            let tx = 14 + (mcnt as i16) * 22 + 4;
+            let tcol = match active_medals[0] {
+                MEDAL_KILLING_SPREE | MEDAL_RUNNING_RIOT => 0xFF60_D0FF,
+                MEDAL_KILLTACULAR => 0xFF80_FFFF,
+                _ => 0xFF70_EAFF,
+            };
+            draw_text_hud_compact(tx, 93, tcol, top_txt);
+        }
+    }
+
+    // 3. Scrolling Halo CE Kill Feed ("<Victim> was killed by <Killer>") above motion tracker
+    let mut fy = 136i16;
+    for e in &world.mp_kill_feed {
+        if !e.active || e.ttl_ticks == 0 {
+            continue;
+        }
+        let vname = name_for(e.victim_name_id, e.victim_is_player);
+        let kname = name_for(e.killer_name_id, e.killer_is_player);
+        let mut line = StackBuf::<64>::new();
+        if e.is_suicide {
+            let _ = write!(&mut line, "{} committed suicide", vname);
+        } else {
+            let _ = write!(&mut line, "{} was killed by {}", vname, kname);
+        }
+        let txt = line.as_str();
+        let col = if e.killer_is_player {
+            0xF4A8_F4FF // crisp cyan-white highlight when player scored the kill
+        } else if e.victim_is_player {
+            0xF470_80FF // warm red-coral highlight when player died
+        } else {
+            0xE0E0_E8F0 // subtle crisp Halo CE feed grey-white for bot-vs-bot kills
+        };
+        draw_text_hud_compact(14, fy, col, txt);
+        fy += 11;
     }
 }
 

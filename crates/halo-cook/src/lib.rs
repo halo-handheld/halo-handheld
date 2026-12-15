@@ -412,6 +412,16 @@ pub fn cook_bsp_with_pathfinding(
                                     px[2] = ((px[2] as u16 * 42 / 100) + 48 + crest).min(255) as u8;
                                     px[3] = (196 + (crest / 2)).min(232) as u8;
                                 }
+                            } else if sp_low.contains("beaver") {
+                                // Authentic Halo CE Battle Creek crystal alpine creek blue-teal (sandy bed shimmers beneath ripples!)
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                    let foam = lum.saturating_sub(152) / 3;
+                                    px[0] = ((px[0] as u16 * 18 / 100) + 10 + foam).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 36 / 100) + 38 + foam).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 44 / 100) + 56 + foam).min(255) as u8;
+                                    px[3] = (152 + (foam / 2)).min(196) as u8;
+                                }
                             } else {
                                 // Authentic Halo CE a30 translucent dark twilight slate-teal river
                                 for px in rgba_mod.chunks_exact_mut(4) {
@@ -642,8 +652,9 @@ pub fn cook_bsp_with_pathfinding(
                 });
             }
         }
-        let is_b30_ocean = mat.shader_class == "swat"
-            && mat.shader_path.to_ascii_lowercase().contains("b30");
+        let sh_water_low = mat.shader_path.to_ascii_lowercase();
+        let is_b30_ocean = mat.shader_class == "swat" && sh_water_low.contains("b30");
+        let is_beaver_creek = mat.shader_class == "swat" && sh_water_low.contains("beaver");
         let tri_uv = if is_b30_ocean {
             // Bungie's b30 water BSP UVs map the island-wide `water mask` [0..1]; use world-space planar
             // tiling (1 ripple tile per ~7.1 wu) so `waves water detail` shows crisp rolling ocean swells!
@@ -651,6 +662,13 @@ pub fn cook_bsp_with_pathfinding(
                 [p[0][0] * 0.048, p[0][1] * 0.048],
                 [p[1][0] * 0.048, p[1][1] * 0.048],
                 [p[2][0] * 0.048, p[2][1] * 0.048],
+            ]
+        } else if is_beaver_creek {
+            // World-space planar tiling along Battle Creek's stream so `beavercreek_flow` ripples sharply!
+            [
+                [p[0][0] * 0.34, p[0][1] * 0.24],
+                [p[1][0] * 0.34, p[1][1] * 0.24],
+                [p[2][0] * 0.34, p[2][1] * 0.24],
             ]
         } else {
             [v0.uv, v1.uv, v2.uv]

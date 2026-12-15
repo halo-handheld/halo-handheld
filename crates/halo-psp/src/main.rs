@@ -1181,7 +1181,7 @@ unsafe fn psp_main_inner() {
     let mut controls_cfg = load_controls_bin();
     apply_controls_to_world(world, &controls_cfg);
 
-    let audio_bank_cap = 640 * 1024;
+    let audio_bank_cap = 720 * 1024;
     let audio_bank_ptr = boot_mem
         .mission_arena
         .alloc_aligned(audio_bank_cap, 16)
@@ -2609,24 +2609,22 @@ unsafe fn psp_main_inner() {
                     let mut bound_tex: u16 = u16::MAX - 1;
                     let mut bound_preset: u8 = 255;
                     let mut bound_cluster: u16 = u16::MAX;
+                    let mut translucent_start: usize = cmd_count;
 
-                    for cmd in &cmds[..cmd_count] {
+                    // Pass 1: Draw Opaque & AlphaTest BSP cluster batches BEFORE far_tiles terrain.
+                    for (ci_cmd, cmd) in cmds[..cmd_count].iter().enumerate() {
                         let cl = &clusters[cmd.cluster_idx as usize];
                         let Some(batches) = cluster_batches(bytes, cl) else { continue };
                         let b = &batches[cmd.batch_idx as usize];
+                        if b.preset >= SurfacePreset::Additive as u8 {
+                            translucent_start = ci_cmd;
+                            break;
+                        }
 
                         if b.preset != bound_preset {
                             let sp = SurfacePreset::from_u8(b.preset);
                             apply_surface_preset(sp, sky_abgr);
-                            // Zero-CPU-cost hardware UV scroll for outdoor ocean swells & beach surf (b30 & a30)!
-                            if is_outdoor && sp == SurfacePreset::AlphaBlend {
-                                let t_sec = (world.tick_count as f32) * (1.0 / 30.0);
-                                let u_off = (t_sec * 0.06) % 1.0;
-                                let v_off = (t_sec * 0.04) % 1.0;
-                                sys::sceGuTexOffset(u_off, v_off);
-                            } else {
-                                sys::sceGuTexOffset(0.0, 0.0);
-                            }
+                            sys::sceGuTexOffset(0.0, 0.0);
                             bound_preset = b.preset;
                         }
                         if b.texture_index != bound_tex {
@@ -2634,7 +2632,7 @@ unsafe fn psp_main_inner() {
                                 && (b.texture_index as usize) < MAX_CACHED_TEXTURES
                                 && !tex_pixel_ptrs[b.texture_index as usize].is_null()
                             {
-let tx = &textures[b.texture_index as usize];
+                                let tx = &textures[b.texture_index as usize];
                                 bind_bsp_texture(bytes, tx, tex_pixel_ptrs[b.texture_index as usize]);
                                 texture_changes += 1;
                             } else {
@@ -2677,7 +2675,7 @@ let tx = &textures[b.texture_index as usize];
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
                         let (sw_out, sw_in) = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                            (72.0f32, 60.0f32)
+                            (50.0f32, 40.0f32)
                         } else if active_mission_id == 3 {
                             (70.0f32, 58.0f32)
                         } else {
@@ -2722,13 +2720,13 @@ let tx = &textures[b.texture_index as usize];
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 54.0 } else { 58.0 };
+                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if hs_cam_active { 7_200 } else { 6_000 }
+                                && (near_tile_tris > if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else { 6_000 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
-                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= 10.0
-                                    || (over_map_cap && depth >= 72.0));
+                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 16.0 } else { 10.0 }
+                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else { 72.0 }));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -2910,6 +2908,86 @@ let tx = &textures[b.texture_index as usize];
                             sys::sceGuColor(0xFFFF_FFFF);
                             sys::sceGuEnable(GuState::CullFace);
                         }
+                    }
+
+                    // Pass 2: Draw Additive & AlphaBlend BSP batches (Battle Creek water, a30 river,
+                    // b30 ocean & beach surf, waterfalls, windows) AFTER ALL opaque far_tiles terrain!
+                    if translucent_start < cmd_count {
+                        let mut t_bound_tex: u16 = u16::MAX - 1;
+                        let mut t_bound_preset: u8 = 255;
+                        let mut t_bound_cluster: u16 = u16::MAX;
+                        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                        sys::sceGuTexScale(32.0, 32.0);
+                        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                        for cmd in &cmds[translucent_start..cmd_count] {
+                            let cl = &clusters[cmd.cluster_idx as usize];
+                            let Some(batches) = cluster_batches(bytes, cl) else { continue };
+                            let b = &batches[cmd.batch_idx as usize];
+
+                            if b.preset != t_bound_preset {
+                                let sp = SurfacePreset::from_u8(b.preset);
+                                apply_surface_preset(sp, sky_abgr);
+                                if is_outdoor && sp == SurfacePreset::AlphaBlend {
+                                    let t_sec = (world.tick_count as f32) * (1.0 / 30.0);
+                                    if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                                        let u_off = (t_sec * 0.03) % 1.0;
+                                        let v_off = (t_sec * 0.18) % 1.0;
+                                        sys::sceGuTexOffset(u_off, v_off);
+                                    } else {
+                                        let u_off = (t_sec * 0.06) % 1.0;
+                                        let v_off = (t_sec * 0.04) % 1.0;
+                                        sys::sceGuTexOffset(u_off, v_off);
+                                    }
+                                } else {
+                                    sys::sceGuTexOffset(0.0, 0.0);
+                                }
+                                t_bound_preset = b.preset;
+                            }
+                            if b.texture_index != t_bound_tex {
+                                if (b.texture_index as usize) < textures.len()
+                                    && (b.texture_index as usize) < MAX_CACHED_TEXTURES
+                                    && !tex_pixel_ptrs[b.texture_index as usize].is_null()
+                                {
+                                    let tx = &textures[b.texture_index as usize];
+                                    bind_bsp_texture(bytes, tx, tex_pixel_ptrs[b.texture_index as usize]);
+                                    texture_changes += 1;
+                                } else {
+                                    sys::sceGuDisable(GuState::Texture2D);
+                                }
+                                t_bound_tex = b.texture_index;
+                            }
+                            if let Some(verts) = batch_vertices(bytes, b) {
+                                if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
+                                    triangles_drawn += near_clip::draw_clipped_pack_tris(
+                                        verts, cl.center, cl.scale, &frustum.planes,
+                                    );
+                                    t_bound_cluster = u16::MAX;
+                                } else {
+                                    if cmd.cluster_idx != t_bound_cluster {
+                                        sys::sceGumMatrixMode(MatrixMode::Model);
+                                        sys::sceGumLoadIdentity();
+                                        let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
+                                        let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
+                                        sys::sceGumTranslate(&trans);
+                                        sys::sceGumScale(&scl);
+                                        t_bound_cluster = cmd.cluster_idx;
+                                    }
+                                    sys::sceGumDrawArray(
+                                        GuPrimitive::Triangles,
+                                        VertexType::TEXTURE_16BIT
+                                            | VertexType::COLOR_5650
+                                            | VertexType::VERTEX_16BIT
+                                            | VertexType::TRANSFORM_3D,
+                                        verts.len() as i32,
+                                        ptr::null_mut(),
+                                        verts.as_ptr() as *const c_void,
+                                    );
+                                    triangles_drawn += (verts.len() / 3) as u32;
+                                }
+                            }
+                        }
+                        sys::sceGuTexOffset(0.0, 0.0);
+                        apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
                     }
 
                     // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run 2x hardware detail pass on nearby clusters!
@@ -3101,7 +3179,7 @@ let tx = &textures[b.texture_index as usize];
                 let prop_budget: u32 = if !is_outdoor {
                     24_000u32
                 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                    6_200u32
+                    4_600u32
                 } else if active_mission_id == 3 && in_cin {
                     10_000u32
                 } else if in_cin {
