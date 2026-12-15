@@ -95,6 +95,8 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::AnnKillingSpree => (&[r"sound\dialog\multiplayer1\killing_spree"], false, false),
         SoundId::AnnRunningRiot => (&[r"sound\dialog\multiplayer1\running_riot"], false, false),
         SoundId::AnnGameOver => (&[r"sound\dialog\multiplayer1\game_over"], false, false),
+        SoundId::ChiefDeathViolent => (&[r"sound\dialog\chief\deathviolent", r"sound\dialog\chief\deathquiet"], false, false),
+        SoundId::ChiefDeathQuiet => (&[r"sound\dialog\chief\deathquiet", r"sound\dialog\chief\deathviolent"], false, false),
     }
 }
 

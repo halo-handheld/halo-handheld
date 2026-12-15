@@ -753,6 +753,8 @@ pub const ANIM_CLIP_IDLE: u8 = 0;
 pub const ANIM_CLIP_WALK: u8 = 1;
 pub const ANIM_CLIP_FIRE: u8 = 2;
 pub const ANIM_CLIP_DIE: u8 = 3;
+/// Retail Bungie `stand airborne-dead` arms-flailing explosion flight animation.
+pub const ANIM_CLIP_AIRBORNE_DEAD: u8 = 4;
 
 /// PSP GE hardware 8-bone skinned vertex (`WEIGHT_8BIT | WEIGHTS8 | TEXTURE_16BIT | COLOR_5650 | VERTEX_16BIT`, 20 bytes).
 /// Weights are unsigned `0..=128` where `128 == 1.0`.
@@ -1324,10 +1326,14 @@ pub enum SoundId {
     AnnKillingSpree = 48,
     AnnRunningRiot = 49,
     AnnGameOver = 50,
+    /// Retail Halo CE Master Chief explosive/violent death scream (`sound\dialog\chief\deathviolent`).
+    ChiefDeathViolent = 51,
+    /// Retail Halo CE Master Chief bullet/quiet death groan (`sound\dialog\chief\deathquiet`).
+    ChiefDeathQuiet = 52,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 51;
+    pub const COUNT: usize = 53;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1382,6 +1388,8 @@ impl SoundId {
             48 => Some(Self::AnnKillingSpree),
             49 => Some(Self::AnnRunningRiot),
             50 => Some(Self::AnnGameOver),
+            51 => Some(Self::ChiefDeathViolent),
+            52 => Some(Self::ChiefDeathQuiet),
             _ => None,
         }
     }
@@ -1427,7 +1435,9 @@ impl SoundId {
             | Self::JackalDeath
             | Self::HunterPain
             | Self::HunterDeath
-            | Self::MarinePain => SoundClass::AiSpeech,
+            | Self::MarinePain
+            | Self::ChiefDeathViolent
+            | Self::ChiefDeathQuiet => SoundClass::AiSpeech,
             Self::PlasmaRifleHit
             | Self::FragBounce
             | Self::MeleeImpact
@@ -1479,7 +1489,9 @@ impl SoundId {
             | Self::JackalDeath
             | Self::HunterPain
             | Self::HunterDeath
-            | Self::MarinePain => (2.5, 28.0),
+            | Self::MarinePain
+            | Self::ChiefDeathViolent
+            | Self::ChiefDeathQuiet => (3.0, 32.0),
             Self::Footstep => (1.0, 12.0),
             _ => (2.0, 22.0),
         }
