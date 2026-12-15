@@ -2539,11 +2539,19 @@ impl World {
                     }
                 }
 
-                // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + playfighting modifier!)
+                // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + weapon max firing range!)
+                let max_weapon_fire_wu = match weapon_kind {
+                    0 | 1 => 40.0f32, // Retail AR & Pistol `.proj maximum_range = 40.0 wu`
+                    2 | 3 => 50.0f32, // Retail Plasma Rifle & Pistol `50.0 wu`
+                    5 => 20.0f32,     // Retail Needler `.proj maximum_range = 20.0 wu`
+                    4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
+                    _ => 45.0f32,
+                };
                 if self.ai[idx].fire_cd == 0
                     && self.ai[idx].react_ticks == 0
                     && self.ai[idx].surprise_ticks == 0
                     && self.bipeds[idx].flinch_ticks == 0
+                    && dist <= max_weapon_fire_wu
                     && dyaw.abs() < 0.55
                 {
                     let max_p_shots = if is_mp_bot {
@@ -2644,7 +2652,7 @@ impl World {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let life_ticks: u16 = if weapon_kind == 4 { 100 } else { 96 };
+                    let life_ticks: u16 = ((max_weapon_fire_wu / bolt_speed.max(1.0)) * 30.0).clamp(12.0, 150.0) as u16;
                     let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
                         Ok(m) => {
                             let _ = self.spawn_projectile(pkind, idx as u16, m, pvel, life_ticks);
