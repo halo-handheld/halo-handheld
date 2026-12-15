@@ -404,7 +404,7 @@ impl World {
                         self.vehicles[vi].turret_yaw = ty;
                         self.vehicles[vi].turret_pitch = tp;
                         if cv.fire && self.vehicles[vi].fire_cooldown == 0 {
-                            self.fire_warthog_chaingun(vi, pi, ty, tp);
+                            self.fire_warthog_chaingun(vi, pi, ty, tp, col);
                         }
                     } else if gunner >= 0 && (gunner as usize) < MAX_BIPEDS {
                         // AI Marine Gunner tracks & fires at nearest Covenant within 14 wu!
@@ -436,8 +436,18 @@ impl World {
                                 let tp = (dz / dist).clamp(-0.6, 0.7);
                                 self.vehicles[vi].turret_yaw = ty;
                                 self.vehicles[vi].turret_pitch = tp;
-                                if self.vehicles[vi].fire_cooldown == 0 {
-                                    self.fire_warthog_chaingun(vi, gi, ty, tp);
+                                let g_orig = [vpos[0], vpos[1], muzzle_z];
+                                let g_len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
+                                let g_dir = [dx / g_len, dy / g_len, dz / g_len];
+                                let g_blocked = self.raycast_all_blocked_ignoring_vehicle(
+                                    g_orig,
+                                    g_dir,
+                                    (g_len - 0.35).max(0.1),
+                                    col,
+                                    Some(vi),
+                                );
+                                if !g_blocked && self.vehicles[vi].fire_cooldown == 0 {
+                                    self.fire_warthog_chaingun(vi, gi, ty, tp, col);
                                 }
                             }
                         }
@@ -606,15 +616,18 @@ impl World {
         self.vehicles[vi] = v;
     }
 
-    fn fire_warthog_chaingun(&mut self, vi: usize, shooter_idx: usize, ty: f32, tp: f32) {
+    fn fire_warthog_chaingun(&mut self, vi: usize, shooter_idx: usize, ty: f32, tp: f32, col: CollisionWorld<'_>) {
         self.vehicles[vi].fire_cooldown = 3; // 600 rpm continuous LAAG bursts
         let (sy, cy) = sim_sin_cos(ty);
         let (sp, cp) = sim_sin_cos(tp);
         let dir = [cy * cp, sy * cp, sp];
         let vpos = self.vehicles[vi].pos;
-        let muzzle = [vpos[0] + dir[0] * 0.65, vpos[1] + dir[1] * 0.65, vpos[2] + 0.85 + dir[2] * 0.4];
+        let pivot = [vpos[0], vpos[1], vpos[2] + 0.85];
+        let muzzle = [pivot[0] + dir[0] * 0.65, pivot[1] + dir[1] * 0.65, pivot[2] + dir[2] * 0.4];
         let vel = [dir[0] * 16.0, dir[1] * 16.0, dir[2] * 16.0];
-        let _ = self.spawn_projectile(ProjectileKind::Bullet, shooter_idx as u16, muzzle, vel, 40);
+        if !self.raycast_all_blocked_ignoring_vehicle(pivot, dir, 0.68, col, Some(vi)) {
+            let _ = self.spawn_projectile(ProjectileKind::Bullet, shooter_idx as u16, muzzle, vel, 40);
+        }
         self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, muzzle, 0.95);
         self.spawn_particle(muzzle, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
         self.emit_sound(muzzle, 14.0, TEAM_HUMAN);
@@ -664,13 +677,16 @@ impl World {
                         v.pos[1] + fwd[1] * 0.78 + right[1] * side,
                         v.pos[2] + 0.36,
                     ];
-                    let _ = self.spawn_projectile(
-                        ProjectileKind::PlasmaBolt,
-                        self.player_index as u16,
-                        m,
-                        [dir[0] * 14.5, dir[1] * 14.5, dir[2] * 14.5],
-                        45,
-                    );
+                    let gpivot = [v.pos[0] + right[0] * side, v.pos[1] + right[1] * side, v.pos[2] + 0.36];
+                    if !self.raycast_all_blocked_ignoring_vehicle(gpivot, dir, 0.80, col, Some(vi)) {
+                        let _ = self.spawn_projectile(
+                            ProjectileKind::PlasmaBolt,
+                            self.player_index as u16,
+                            m,
+                            [dir[0] * 14.5, dir[1] * 14.5, dir[2] * 14.5],
+                            45,
+                        );
+                    }
                     self.spawn_particle(m, [0.0, 0.0, 0.12], 0xFFFF_E850, 0.06, 2);
                 }
                 self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, v.pos, 0.90);
@@ -768,13 +784,15 @@ impl World {
             if cv.fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
                 let m = [v.pos[0] + dir[0] * 0.9, v.pos[1] + dir[1] * 0.9, v.pos[2] + dir[2] * 0.9];
-                let _ = self.spawn_projectile(
-                    ProjectileKind::PlasmaBolt,
-                    self.player_index as u16,
-                    m,
-                    [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0],
-                    45,
-                );
+                if !self.raycast_all_blocked_ignoring_vehicle(v.pos, dir, 0.92, col, Some(vi)) {
+                    let _ = self.spawn_projectile(
+                        ProjectileKind::PlasmaBolt,
+                        self.player_index as u16,
+                        m,
+                        [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0],
+                        45,
+                    );
+                }
                 self.spawn_particle(m, [0.0, 0.0, 0.1], 0xFFFF_E040, 0.055, 2);
             }
         } else if v.has_waypoint {

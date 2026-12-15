@@ -2364,8 +2364,8 @@ impl World {
                         let dir = [dx / dist, dy / dist, dz / dist];
                         let d = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
                         if d >= min_cos && best_target.map_or(true, |(_, _, bd)| d > bd) {
-                            // Wall occlusion check: don't highlight or magnetize enemies behind walls!
-                            if !collision::raycast_blocked_world(eye, dir, dist - 0.25, col) {
+                            // Full cover occlusion check: don't highlight or magnetize enemies behind buildings, rocks, trees, doors or vehicles!
+                            if !self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.05), col) {
                                 best_target = Some((ti, dir, d));
                             }
                         }
@@ -2516,26 +2516,36 @@ impl World {
                 // Authentic Halo CE M41 SPNKr Rocket Launcher: launches 12.0 wu/s explosive warhead (`ProjectileKind::Rocket`)!
                 if wkind == WeaponKind::RocketLauncher {
                     self.emit_sound(eye, 45.0, TEAM_HUMAN);
-                    let muzzle = [
-                        eye[0] + aim_dir[0] * 0.62,
-                        eye[1] + aim_dir[1] * 0.62,
-                        eye[2] + aim_dir[2] * 0.62 - 0.05,
-                    ];
                     let rvel = [aim_dir[0] * 12.0, aim_dir[1] * 12.0, aim_dir[2] * 12.0];
-                    let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, muzzle, rvel, 240);
+                    match self.safe_muzzle_pos(eye, aim_dir, 0.62, 0.05, col) {
+                        Ok(muzzle) => {
+                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, muzzle, rvel, 240);
+                            self.spawn_particle(muzzle, [aim_dir[0] * 1.8, aim_dir[1] * 1.8, 0.35], 0xF028_98FF, 0.14, 6);
+                            self.spawn_particle(muzzle, [-aim_dir[0] * 0.6, -aim_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
+                        }
+                        Err(wh) => {
+                            // Fired point-blank into a wall/rock: spawn just in front of impact with 1-tick fuse so it detonates on this side!
+                            let mp = [
+                                wh.point[0] - aim_dir[0] * 0.06,
+                                wh.point[1] - aim_dir[1] * 0.06,
+                                wh.point[2] - aim_dir[2] * 0.06,
+                            ];
+                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, mp, rvel, 1);
+                        }
+                    }
                     self.hs_vm.add_explosion_shake(0.28);
-                    self.spawn_particle(muzzle, [aim_dir[0] * 1.8, aim_dir[1] * 1.8, 0.35], 0xF028_98FF, 0.14, 6);
-                    self.spawn_particle(muzzle, [-aim_dir[0] * 0.6, -aim_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
                 } else if wkind == WeaponKind::Needler {
                     self.emit_sound(eye, 24.0, TEAM_HUMAN);
-                    let muzzle = [
-                        eye[0] + aim_dir[0] * 0.45,
-                        eye[1] + aim_dir[1] * 0.45,
-                        eye[2] + aim_dir[2] * 0.45 - 0.06,
-                    ];
                     let nvel = [aim_dir[0] * 14.5, aim_dir[1] * 14.5, aim_dir[2] * 14.5];
-                    let _ = self.spawn_projectile(ProjectileKind::Needle, pi as u16, muzzle, nvel, 95);
-                    self.spawn_particle(muzzle, [aim_dir[0] * 1.2, aim_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
+                    match self.safe_muzzle_pos(eye, aim_dir, 0.45, 0.06, col) {
+                        Ok(muzzle) => {
+                            let _ = self.spawn_projectile(ProjectileKind::Needle, pi as u16, muzzle, nvel, 95);
+                            self.spawn_particle(muzzle, [aim_dir[0] * 1.2, aim_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
+                        }
+                        Err(wh) => {
+                            self.spawn_particle(wh.point, [wh.normal[0] * 0.9, wh.normal[1] * 0.9, wh.normal[2] * 0.9], 0xFFFF_48FF, 0.06, 5);
+                        }
+                    }
                 } else {
 
                 let world_hit = self.raycast_all(eye, aim_dir, spec.range_wu, col);
@@ -2578,7 +2588,10 @@ impl World {
                     if perp_sq <= hr2 {
                         let half_chord = sqrtf_approx((hr2 - perp_sq).max(0.0));
                         let entry_t = (proj - half_chord).max(0.05);
-                        if entry_t < world_hit_t && hit_biped.map_or(true, |(_, bt)| entry_t < bt) {
+                        // Cover check: if the ray struck a building wall, rock, or tree in front of the
+                        // target's capsule axis (`proj > world_hit_t`), the cover blocks the bullet!
+                        let behind_cover = world_hit.is_some() && proj > world_hit_t;
+                        if !behind_cover && entry_t < world_hit_t && hit_biped.map_or(true, |(_, bt)| entry_t < bt) {
                             hit_biped = Some((ti, entry_t));
                         }
                     }
@@ -2723,6 +2736,13 @@ impl World {
                         self.shatter_glass_tri(wh.tri_idx, wh.point, collision_tris);
                     } else {
                         self.add_decal(wh.point, wh.normal);
+                        self.spawn_particle(
+                            wh.point,
+                            [wh.normal[0] * 1.1, wh.normal[1] * 1.1, wh.normal[2] * 1.1 + 0.35],
+                            0xFFE8_E0B8,
+                            0.045,
+                            5,
+                        );
                         self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
                     }
                 }
@@ -2815,7 +2835,7 @@ impl World {
                     if fwd_dot < 0.40 && dist > 0.75 {
                         continue;
                     }
-                    if dist > 0.45 && collision::raycast_blocked_world(eye, dir, (dist - 0.25).max(0.1), col) {
+                    if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
                         continue;
                     }
                     let score = dist - fwd_dot * 0.65;
@@ -3615,7 +3635,15 @@ impl World {
                         let dz = (self.bipeds[bi].pos[2] + 0.35) - p.pos[2];
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         let direct_stick = is_plasma && p.stuck_biped == bi as i16;
-                        if direct_stick || d < blast_r {
+                        let blast_blocked = !direct_stick && d > 0.35 && {
+                            let bo = [p.pos[0], p.pos[1], p.pos[2] + 0.14];
+                            let bx = self.bipeds[bi].pos[0] - bo[0];
+                            let by = self.bipeds[bi].pos[1] - bo[1];
+                            let bz = (self.bipeds[bi].pos[2] + 0.42) - bo[2];
+                            let bd = sqrtf_approx(bx * bx + by * by + bz * bz).max(0.05);
+                            self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
+                        };
+                        if !blast_blocked && (direct_stick || d < blast_r) {
                             let falloff = if direct_stick { 1.0 } else { (1.0 - d / blast_r).max(0.15) };
                             let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
                             let ps = self.bipeds[bi].shield;
@@ -3761,27 +3789,54 @@ impl World {
                     let world_hit = self.raycast_all(p.pos, dir, step_len + 0.04, col);
                     let max_bt = world_hit.map_or(step_len + 0.04, |h| h.t);
 
-                    // Check opposing bipeds along segment
+                    // Check opposing bipeds along segment using exact vertical capsule + strict cover occlusion
+                    // so bullets/plasma/rockets hitting the front of a building wall, rock, or tree NEVER wall-bang!
                     let mut hit_b: Option<(usize, f32)> = None;
                     for (bi, tb) in self.bipeds.iter().enumerate() {
                         if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
                             continue;
                         }
-                        let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.42];
-                        let oc = [tc[0] - p.pos[0], tc[1] - p.pos[1], tc[2] - p.pos[2]];
-                        let proj = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
-                        if proj < -0.25 || proj > max_bt + 0.25 {
+                        let (z_lo, z_hi, base_hr, _, _, _) = tb.hit_capsule();
+                        let hit_r = if bi == self.player_index && owner_idx != self.player_index {
+                            base_hr.min(0.24)
+                        } else {
+                            base_hr.max(0.32)
+                        };
+                        let z0 = tb.pos[2] + z_lo;
+                        let seg_len = (z_hi - z_lo).max(0.01);
+                        let wx = p.pos[0] - tb.pos[0];
+                        let wy = p.pos[1] - tb.pos[1];
+                        let wz = p.pos[2] - z0;
+                        let b_dot = dir[2];
+                        let d_w = dir[0] * wx + dir[1] * wy + dir[2] * wz;
+                        let denom = 1.0 - b_dot * b_dot;
+                        let s_seg = if denom > 1e-5 {
+                            ((wz - b_dot * d_w) / denom).clamp(0.0, seg_len)
+                        } else if b_dot < 0.0 {
+                            seg_len
+                        } else {
+                            0.0
+                        };
+                        let qx = tb.pos[0] - p.pos[0];
+                        let qy = tb.pos[1] - p.pos[1];
+                        let qz = (z0 + s_seg) - p.pos[2];
+                        let proj = qx * dir[0] + qy * dir[1] + qz * dir[2];
+                        if proj < -hit_r || proj > max_bt + hit_r {
                             continue;
                         }
-                        let clamped = proj.clamp(0.0, max_bt);
-                        let dx = p.pos[0] + dir[0] * clamped - tc[0];
-                        let dy = p.pos[1] + dir[1] * clamped - tc[1];
-                        let dz = p.pos[2] + dir[2] * clamped - tc[2];
-                        let hit_r = if bi == self.player_index && owner_idx != self.player_index { 0.24f32 } else { 0.36f32 };
-                        if dx * dx + dy * dy + dz * dz <= hit_r * hit_r
-                            && hit_b.map_or(true, |(_, bt)| clamped < bt)
-                        {
-                            hit_b = Some((bi, clamped));
+                        let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
+                        let hr2 = hit_r * hit_r;
+                        if perp_sq <= hr2 {
+                            let half_chord = sqrtf_approx((hr2 - perp_sq).max(0.0));
+                            let entry_t = (proj - half_chord).max(0.0);
+                            // Reject if solid building/rock/tree sits in front of the biped's capsule axis!
+                            let behind_cover = world_hit.is_some() && proj > max_bt;
+                            if !behind_cover
+                                && entry_t < max_bt
+                                && hit_b.map_or(true, |(_, bt)| entry_t < bt)
+                            {
+                                hit_b = Some((bi, entry_t));
+                            }
                         }
                     }
 
@@ -3808,7 +3863,13 @@ impl World {
                         } else if let Some(vp) = rocket_veh_hit {
                             Some(vp)
                         } else if let Some(wh) = world_hit {
-                            Some(wh.point)
+                            // Pull detonation origin 0.08 wu off the impact plane along surface normal so
+                            // explosion splash occlusion rays start cleanly on this side of thin walls/rocks!
+                            Some([
+                                wh.point[0] + wh.normal[0] * 0.08,
+                                wh.point[1] + wh.normal[1] * 0.08,
+                                wh.point[2] + wh.normal[2] * 0.08,
+                            ])
                         } else if p.fuse_ticks == 0 {
                             Some(p.pos)
                         } else {
@@ -3822,7 +3883,11 @@ impl World {
                         if let Some((_bi, ht)) = hit_b {
                             Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
                         } else {
-                            world_hit.map(|wh| wh.point)
+                            world_hit.map(|wh| [
+                                wh.point[0] + wh.normal[0] * 0.08,
+                                wh.point[1] + wh.normal[1] * 0.08,
+                                wh.point[2] + wh.normal[2] * 0.08,
+                            ])
                         }
                     } else {
                         None
@@ -3841,7 +3906,15 @@ impl World {
                             let dy = bp[1] - ep[1];
                             let dz = (bp[2] + 0.42) - ep[2];
                             let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                            if d < blast_r {
+                            let rl_blocked = d > 0.35 && {
+                                let bo = [ep[0], ep[1], ep[2] + 0.14];
+                                let bx = bp[0] - bo[0];
+                                let by = bp[1] - bo[1];
+                                let bz = (bp[2] + 0.42) - bo[2];
+                                let bd = sqrtf_approx(bx * bx + by * by + bz * bz).max(0.05);
+                                self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
+                            };
+                            if d < blast_r && !rl_blocked {
                                 let falloff = if d <= 1.0 {
                                     1.0
                                 } else {
@@ -3936,7 +4009,15 @@ impl World {
                             let dy = bp[1] - ep[1];
                             let dz = (bp[2] + 0.40) - ep[2];
                             let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                            if d < blast_r {
+                            let fr_blocked = d > 0.35 && {
+                                let bo = [ep[0], ep[1], ep[2] + 0.14];
+                                let bx = bp[0] - bo[0];
+                                let by = bp[1] - bo[1];
+                                let bz = (bp[2] + 0.42) - bo[2];
+                                let bd = sqrtf_approx(bx * bx + by * by + bz * bz).max(0.05);
+                                self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
+                            };
+                            if d < blast_r && !fr_blocked {
                                 let falloff = 1.0 - (d / blast_r);
                                 let dmg = if bi == self.player_index {
                                     max_player_dmg * falloff
@@ -5834,6 +5915,73 @@ impl World {
             }
         }
         best_hit
+    }
+
+    /// Fast early-out cover/LOS occlusion across BSP buildings + solid rocks/trees + closed doors + vehicles.
+    pub fn raycast_all_blocked(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+        col: CollisionWorld<'_>,
+    ) -> bool {
+        self.raycast_all_blocked_ignoring_vehicle(origin, dir, max_t, col, None)
+    }
+
+    pub fn raycast_all_blocked_ignoring_vehicle(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+        col: CollisionWorld<'_>,
+        ignore_veh: Option<usize>,
+    ) -> bool {
+        if collision::raycast_blocked_world(origin, dir, max_t, col) {
+            return true;
+        }
+        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        for m in &self.machines {
+            if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let (ctr, half) = self.door_obb(m, col.prop_bytes);
+            if raycast_obb(origin, dir, max_t, m.pos, m.rot[0], ctr, half).is_some() {
+                return true;
+            }
+        }
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if !v.active || ignore_veh == Some(vi) {
+                continue;
+            }
+            let (ctr, half) = v.collider_box();
+            if raycast_obb(origin, dir, max_t, v.pos, v.yaw, ctr, half).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Compute a projectile muzzle spawn position offset from `origin` along `dir` while verifying
+    /// no building wall, rock, tree trunk, door, or vehicle lies between `origin` and the muzzle
+    /// (prevents point-blank shots from teleporting through thin walls or cover!).
+    pub fn safe_muzzle_pos(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        offset: f32,
+        z_drop: f32,
+        col: CollisionWorld<'_>,
+    ) -> Result<[f32; 3], RayHit> {
+        let len = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).max(1e-5);
+        let ndir = [dir[0] / len, dir[1] / len, dir[2] / len];
+        if let Some(hit) = self.raycast_all(origin, ndir, offset + 0.04, col) {
+            return Err(hit);
+        }
+        Ok([
+            origin[0] + ndir[0] * offset,
+            origin[1] + ndir[1] * offset,
+            origin[2] + ndir[2] * offset - z_drop,
+        ])
     }
 
     fn resolve_door_collisions(&mut self, col: CollisionWorld<'_>) {
@@ -9629,4 +9777,151 @@ mod tier2_opence_parity_tests {
         assert!((w.bipeds[0].pos[0] - settled_pos[0]).abs() < 1e-4 && (w.bipeds[0].pos[1] - settled_pos[1]).abs() < 1e-4,
             "Settled explosive corpse must stay 100% static without drifting! settled={:?} now={:?} hp={} dcam={} dfly={}", settled_pos, w.bipeds[0].pos, w.bipeds[0].health, w.death_cam_ticks, w.bipeds[0].death_flying);
     }
+
+    #[test]
+    fn bullets_projectiles_blasts_and_ai_los_blocked_by_buildings_rocks_and_trees() {
+        extern crate std;
+        use pack_format::{PackCollisionCell, PackCollisionHeader, PackCollisionTri};
+
+        // 1. Build a gridded BSP with a floor + a thin solid building wall at x = 4.0 (z: 0..4, y: -4..4)
+        let floor1 = PackCollisionTri {
+            v0: [-10.0, -10.0, 0.0], flags: 0,
+            v1: [20.0, -10.0, 0.0], _p1: 0.0,
+            v2: [20.0, 10.0, 0.0], _p2: 0.0,
+            normal: [0.0, 0.0, 1.0], d: 0.0,
+        };
+        let floor2 = PackCollisionTri {
+            v0: [-10.0, -10.0, 0.0], flags: 0,
+            v1: [20.0, 10.0, 0.0], _p1: 0.0,
+            v2: [-10.0, 10.0, 0.0], _p2: 0.0,
+            normal: [0.0, 0.0, 1.0], d: 0.0,
+        };
+        let wall1 = PackCollisionTri {
+            v0: [4.0, -4.0, 0.0], flags: 0,
+            v1: [4.0, 4.0, 0.0], _p1: 0.0,
+            v2: [4.0, 4.0, 4.0], _p2: 0.0,
+            normal: [-1.0, 0.0, 0.0], d: 4.0,
+        };
+        let wall2 = PackCollisionTri {
+            v0: [4.0, -4.0, 0.0], flags: 0,
+            v1: [4.0, 4.0, 4.0], _p1: 0.0,
+            v2: [4.0, -4.0, 4.0], _p2: 0.0,
+            normal: [-1.0, 0.0, 0.0], d: 4.0,
+        };
+        let tris = [floor1, floor2, wall1, wall2];
+        let cells = [PackCollisionCell { start: 0, count: 4 }; 16];
+        let chdr = PackCollisionHeader {
+            tri_count: 4,
+            spawn_pos: [0.0, 0.0, 0.0],
+            spawn_facing: 0.0,
+            view_config: pack_format::ViewConfig::PILLAR_OF_AUTUMN,
+            grid_min: [-12.0, -12.0],
+            grid_inv_cell: [4.0 / 34.0, 4.0 / 24.0],
+            grid_dim: 4,
+        };
+        let col = CollisionWorld::from_pack(&chdr, &cells, &tris);
+
+        // Case A: Enemy standing RIGHT BEHIND thin building wall (wall at x=4.0, enemy at x=4.15)
+        let mut w = World::new([1.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = 0.0;
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
+        let ei = w.spawn_enemy(3, [4.15, 0.0, 0.0], 0.0, None).unwrap();
+        let sh0 = w.bipeds[ei].shield;
+        let hp0 = w.bipeds[ei].health;
+        let mut cv = ControlValues::default();
+        cv.fire = true;
+        w.tick_controls_world(cv, col);
+        assert_eq!(w.bipeds[ei].shield, sh0, "Hitscan sniper MUST NOT penetrate thin building wall!");
+        assert_eq!(w.bipeds[ei].health, hp0, "Hitscan sniper health damage MUST NOT penetrate thin building wall!");
+
+        // Case B: High-speed enemy projectile hitting front of thin wall MUST NOT wall-bang player 0.16 wu behind wall
+        let mut w2 = World::new([4.16, 0.0, 0.0], core::f32::consts::PI);
+        let init_sh = w2.bipeds[0].shield;
+        let bot = w2.spawn_enemy(3, [1.0, 0.0, 0.0], 0.0, None).unwrap();
+        let _ = w2.spawn_projectile(ProjectileKind::Bullet, bot as u16, [1.5, 0.0, 0.55], [46.0, 0.0, 0.0], 30);
+        for _ in 0..10 {
+            w2.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w2.bipeds[0].shield, init_sh, "Fast bullet hitting front of building wall MUST NOT wall-bang player behind wall!");
+
+        // Case C: Player pressed right against thin building wall (x = 3.85) firing Rocket Launcher MUST NOT teleport or splash through wall!
+        let mut w3 = World::new([3.85, 0.0, 0.0], 0.0);
+        w3.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 6 };
+        let ei3 = w3.spawn_enemy(3, [5.2, 0.0, 0.0], 0.0, None).unwrap();
+        let sh3 = w3.bipeds[ei3].shield;
+        let hp3 = w3.bipeds[ei3].health;
+        let mut cv3 = ControlValues::default();
+        cv3.fire = true;
+        w3.tick_controls_world(cv3, col);
+        for _ in 0..8 {
+            w3.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w3.bipeds[ei3].shield, sh3, "Point-blank rocket into building wall MUST NOT teleport or splash through wall!");
+        assert_eq!(w3.bipeds[ei3].health, hp3, "Point-blank rocket into building wall MUST NOT damage behind wall!");
+
+        // Case D: Real Battle Creek & Blood Gulch rocks & trees MUST block short-range raycast_world (span <= 16) AND raycast_blocked_world!
+        let bc_bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak";
+        let bc_prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/props.hpak";
+        if let (Ok(bsp_bytes), Ok(prop_bytes)) = (std::fs::read(bc_bsp_path), std::fs::read(bc_prop_path)) {
+            let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+            let (b_chdr, b_cells, b_tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+            let bc_col = CollisionWorld::from_pack(b_chdr, b_cells, b_tris).with_props(&prop_bytes, 1);
+
+            let phdr = pack_format::prop_pack::parse_prop_header(&prop_bytes).unwrap();
+            let models = pack_format::prop_pack::prop_models(&prop_bytes, phdr);
+            let placements = pack_format::prop_pack::prop_placements(&prop_bytes, phdr);
+
+            let mut rocks_tested = 0usize;
+            let mut trees_tested = 0usize;
+            for pl in placements {
+                if pl.kind != 0 || (pl.bsp_mask & 1) == 0 || pl.model_index == u16::MAX {
+                    continue;
+                }
+                let m = &models[pl.model_index as usize];
+                if pl.model_index == 3 {
+                    // Aim through the actual rock mass center (`pl.pos.z + m.center.z`) at short range (span <= 16!)
+                    let orig = [pl.pos[0] - (m.radius + 1.2), pl.pos[1], pl.pos[2] + m.center[2]];
+                    let max_t = m.radius * 2.0 + 2.4;
+                    let hit = collision::raycast_world(orig, [1.0, 0.0, 0.0], max_t, bc_col);
+                    assert!(hit.is_some(), "Short-range bullet MUST hit Battle Creek rock at {:?}", pl.pos);
+                    assert!(collision::raycast_blocked_world(orig, [1.0, 0.0, 0.0], max_t, bc_col), "LOS MUST be blocked by Battle Creek rock");
+                    rocks_tested += 1;
+                } else if pl.model_index == 0 || pl.model_index == 1 {
+                    // Both tall pine (`TREE_TRUNK`) AND leafy oak (`OPAQUE_MESH` trunk) MUST block bullets & LOS!
+                    let t_orig = [pl.pos[0] - 2.0, pl.pos[1], pl.pos[2] + 0.8];
+                    let hit = collision::raycast_world(t_orig, [1.0, 0.0, 0.0], 4.0, bc_col);
+                    assert!(hit.is_some(), "Short-range bullet MUST hit Battle Creek tree trunk m[{}] at {:?}", pl.model_index, pl.pos);
+                    assert!(collision::raycast_blocked_world(t_orig, [1.0, 0.0, 0.0], 4.0, bc_col), "LOS MUST be blocked by Battle Creek tree trunk");
+                    trees_tested += 1;
+                }
+            }
+            assert!(rocks_tested >= 5, "Expected >= 5 Battle Creek rocks verified, got {}", rocks_tested);
+            assert!(trees_tested >= 2, "Expected >= 2 Battle Creek tree trunks verified, got {}", trees_tested);
+        }
+        let bg_bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak";
+        let bg_prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/props.hpak";
+        if let (Ok(bsp_bytes), Ok(prop_bytes)) = (std::fs::read(bg_bsp_path), std::fs::read(bg_prop_path)) {
+            let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+            let (b_chdr, b_cells, b_tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+            let bg_col = CollisionWorld::from_pack(b_chdr, b_cells, b_tris).with_props(&prop_bytes, 1);
+            let phdr = pack_format::prop_pack::parse_prop_header(&prop_bytes).unwrap();
+            let models = pack_format::prop_pack::prop_models(&prop_bytes, phdr);
+            let placements = pack_format::prop_pack::prop_placements(&prop_bytes, phdr);
+            let mut bg_rocks = 0usize;
+            for pl in placements {
+                if pl.kind != 0 || (pl.bsp_mask & 1) == 0 || pl.model_index == u16::MAX { continue; }
+                let m = &models[pl.model_index as usize];
+                if matches!(pl.model_index, 1 | 2 | 3 | 5 | 7) {
+                    let orig = [pl.pos[0] - (m.radius + 1.2), pl.pos[1], pl.pos[2] + m.center[2]];
+                    let max_t = m.radius * 2.0 + 2.4;
+                    assert!(collision::raycast_world(orig, [1.0, 0.0, 0.0], max_t, bg_col).is_some(), "Bullet MUST hit Blood Gulch cover boulder m[{}] at {:?}", pl.model_index, pl.pos);
+                    assert!(collision::raycast_blocked_world(orig, [1.0, 0.0, 0.0], max_t, bg_col), "LOS MUST be blocked by Blood Gulch cover boulder");
+                    bg_rocks += 1;
+                }
+            }
+            assert!(bg_rocks >= 10, "Expected >= 10 Blood Gulch boulders verified, got {}", bg_rocks);
+        }
+    }
+
 }
