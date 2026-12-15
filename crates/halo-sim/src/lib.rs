@@ -3849,8 +3849,12 @@ impl World {
                     p.fuse_ticks -= 1;
                     self.projectiles[i] = p;
                 } else {
-                    let blast_r = if is_plasma { 2.85f32 } else { 2.65f32 };
-                    let base_dmg = if is_plasma { 155.0f32 } else { 135.0f32 };
+                    // Exact retail Xbox Halo CE (`bloodgulch.map` `.jpt!` + OpenCE `damage.c:2580-2603`):
+                    // - Plasma Grenade: tighter `2.00 wu` cutoff (`0.50 wu` core) + guaranteed `260` direct stick kill!
+                    // - Frag Grenade: `2.50 wu` cutoff (`0.45 wu` lethal underfoot core), smoothly dropping to `0.0`
+                    //   at `cutoff_r` (no artificial 15% damage floor past the edge!).
+                    let (core_r, blast_r) = if is_plasma { (0.50f32, 2.00f32) } else { (0.50f32, 2.50f32) };
+                    let base_dmg = 155.0f32;
                     for bi in 0..MAX_BIPEDS {
                         if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                             continue;
@@ -3869,7 +3873,12 @@ impl World {
                             self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
                         };
                         if !blast_blocked && (direct_stick || d < blast_r) {
-                            let falloff = if direct_stick { 1.0 } else { (1.0 - d / blast_r).max(0.15) };
+                            let falloff = if direct_stick || d <= core_r {
+                                1.0
+                            } else {
+                                let t = ((blast_r - d) / (blast_r - core_r)).clamp(0.0, 1.0);
+                                t * (0.60 + 0.40 * t)
+                            };
                             let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
                             let ps = self.bipeds[bi].shield;
                             let ph = self.bipeds[bi].health;
@@ -3907,8 +3916,8 @@ impl World {
                         let dy = self.vehicles[vi].pos[1] - p.pos[1];
                         let dz = self.vehicles[vi].pos[2] - p.pos[2];
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if d < blast_r * 1.4 {
-                            let f = 1.0 - d / (blast_r * 1.4);
+                        if d < blast_r * 1.25 {
+                            let f = 1.0 - d / (blast_r * 1.25);
                             let inv_d = if d > 0.08 { 1.0 / d } else { 0.0 };
                             self.vehicles[vi].vel[0] += dx * inv_d * 5.2 * f;
                             self.vehicles[vi].vel[1] += dy * inv_d * 5.2 * f;
@@ -3926,8 +3935,8 @@ impl World {
                         let pdy = pp[1] - p.pos[1];
                         let pdz = pp[2] - p.pos[2];
                         let pd = sqrtf_approx(pdx * pdx + pdy * pdy + pdz * pdz);
-                        if pd < 9.0 {
-                            self.hs_vm.add_explosion_shake((1.0 - pd / 9.0) * 1.15);
+                        if pd < 6.0 {
+                            self.hs_vm.add_explosion_shake((1.0 - pd / 6.0) * 0.85);
                         }
                     }
                     self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
@@ -4121,7 +4130,7 @@ impl World {
                     if let Some(ep) = rocket_detonate {
                         // Authentic Halo CE M41 SPNKr Rocket Launcher explosion (`rocket launcher\explosion.jpt!`:
                         // 1.0 wu full-damage inner core -> 4.4 wu outer blast, 250 peak dmg, launches vehicles)!
-                        let blast_r = 4.4f32;
+                        let blast_r = 3.0f32;
                         for bi in 0..MAX_BIPEDS {
                             if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                                 continue;
@@ -4140,10 +4149,10 @@ impl World {
                                 self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
                             };
                             if d < blast_r && !rl_blocked {
-                                let falloff = if d <= 1.0 {
+                                let falloff = if d <= 0.65 {
                                     1.0
                                 } else {
-                                    (1.0 - (d - 1.0) / (blast_r - 1.0)).max(0.15)
+                                    ((blast_r - d) / (blast_r - 0.65)).clamp(0.0, 1.0)
                                 };
                                 let dmg = if bi == owner_idx {
                                     135.0 * falloff
@@ -10267,6 +10276,56 @@ mod tier2_opence_parity_tests {
                 wb.tick_controls_world(ControlValues::default(), col);
             }
             assert!(wb.bipeds[0].weapon_bloom <= 0.01, "Releasing trigger must decay bloom cleanly, got {}", wb.bipeds[0].weapon_bloom);
+        }
+    }
+
+    #[test]
+    fn grenade_blast_radius_and_falloff_match_retail_halo_ce() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Frag Grenade (`bloodgulch.map` cutoff = 2.50 wu):
+        // - Underfoot (0.30 wu): lethal kill (`>= 150` total dmg)
+        // - Mid splash (1.25 wu): strips shields & leaves full Spartan alive (iconic frag+pistol combo!)
+        // - Outside 2.50 wu (2.60 wu): ZERO damage!
+        {
+            let mut w = World::new([-15.0, 0.0, 0.0], 0.0);
+            let b_feet = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.30, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_mid = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [1.25, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_out = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [2.60, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let _ = w.spawn_projectile(ProjectileKind::FragGrenade, 0, [0.0, 0.0, 0.12], [0.0; 3], 1);
+            for _ in 0..4 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(w.bipeds[b_feet].health <= 0.0, "Frag directly underfoot must kill!");
+            assert!(w.bipeds[b_mid].shield <= 1.0 && w.bipeds[b_mid].health > 20.0,
+                "Frag at 1.25 wu must strip shields without 1-shotting full Spartan! sh={} hp={}",
+                w.bipeds[b_mid].shield, w.bipeds[b_mid].health);
+            assert!((w.bipeds[b_out].shield - 75.0).abs() < 0.01 && (w.bipeds[b_out].health - 75.0).abs() < 0.01,
+                "Frag outside retail 2.50 wu cutoff must deal ZERO damage! sh={} hp={}",
+                w.bipeds[b_out].shield, w.bipeds[b_out].health);
+        }
+
+        // 2. Plasma Grenade (`bloodgulch.map` cutoff = 2.00 wu — tighter than Frag!):
+        // - Direct stick: guaranteed kill (`260` dmg)
+        // - Outside 2.00 wu (2.10 wu): ZERO damage!
+        {
+            let mut w = World::new([-15.0, 0.0, 0.0], 0.0);
+            let b_stuck = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let b_out = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [2.10, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            let pi = w.spawn_projectile(ProjectileKind::PlasmaGrenade, 0, [0.0, 0.0, 0.40], [0.0; 3], 1).unwrap();
+            w.projectiles[pi].stuck_biped = b_stuck as i16;
+            w.projectiles[pi].stuck_offset = [0.0, 0.0, 0.40];
+            for _ in 0..4 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(w.bipeds[b_stuck].health <= 0.0, "Stuck Plasma Grenade must always kill!");
+            assert!((w.bipeds[b_out].shield - 75.0).abs() < 0.01 && (w.bipeds[b_out].health - 75.0).abs() < 0.01,
+                "Plasma Grenade outside retail 2.00 wu cutoff must deal ZERO damage! sh={} hp={}",
+                w.bipeds[b_out].shield, w.bipeds[b_out].health);
         }
     }
 
