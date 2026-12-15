@@ -42,6 +42,80 @@ impl Fingerprint {
     pub fn value(self) -> u32 { self.0 }
 }
 
+/// Canonical order for the current handheld HPAK installation. Preflight
+/// and the incremental check of the loaded bytes must frame files identically.
+pub const FILES: [&str; 3] = ["bsp0.hpak", "shared.hpak", "props.hpak"];
+
+pub fn map_digest(mission: u8, files: [(u32, u32); 3]) -> u32 {
+    let mut hash = Fingerprint::EMPTY.extend(&[mission]);
+    for (name, (size, digest)) in FILES.into_iter().zip(files) {
+        hash = hash.extend(name.as_bytes()).extend(&size.to_le_bytes()).extend(&digest.to_le_bytes());
+    }
+    hash.value().max(1)
+}
+
+/// Verify the actual staged bytes without another card read or a second
+/// copy. Continue pumping the network between calls. The caller must still
+/// validate the loaded geometry and construct the duel before reporting success.
+pub struct MapCheck<'a> {
+    mission: u8,
+    files: [&'a [u8]; 3],
+    digests: [(u32, u32); 3],
+    index: usize,
+    offset: usize,
+    hash: Fingerprint,
+    base_hash: Option<Fingerprint>,
+}
+
+impl<'a> MapCheck<'a> {
+    pub const CHUNK: usize = 16 * 1024;
+
+    pub fn new(mission: u8, bsp: &'a [u8], shared: &'a [u8], props: &'a [u8]) -> Option<Self> {
+        let files = [bsp, shared, props];
+        if !MpMatchConfig::is_mp_mission(mission)
+            || files.iter().any(|bytes| bytes.is_empty() || bytes.len() > u32::MAX as usize) {
+            return None;
+        }
+        Some(Self {
+            mission, files, digests: [(0, 0); 3], index: 0, offset: 0, hash: Fingerprint::EMPTY,
+            base_hash: None,
+        })
+    }
+
+    pub fn step(&mut self) -> Option<u32> {
+        if let Some(file) = self.files.get(self.index) {
+            let end = self.offset.saturating_add(Self::CHUNK).min(file.len());
+            // Save the hash at the exact end of the geometry, even when
+            // the Slayer tail straddles two chunks. No second full BSP pass.
+            if self.index == 0 {
+                let at = file.len().saturating_sub(TAIL_BYTES);
+                if self.offset < at && at <= end {
+                    self.hash = self.hash.extend(&file[self.offset..at]);
+                    self.base_hash = Some(self.hash);
+                    self.offset = at;
+                }
+            }
+            self.hash = self.hash.extend(&file[self.offset..end]);
+            self.offset = end;
+            if end == file.len() {
+                self.digests[self.index] = (end as u32, self.hash.value());
+                self.index += 1;
+                self.offset = 0;
+                self.hash = Fingerprint::EMPTY;
+            }
+        }
+        (self.index == self.files.len()).then(|| map_digest(self.mission, self.digests))
+    }
+
+    pub fn checked_bsp(&self) -> Result<(&'a [u8], Table<'a>), Error> {
+        if self.index != self.files.len() { return Err(Error::Length); }
+        let hash = self.base_hash.ok_or(Error::Missing)?;
+        let bsp = self.files[0];
+        let (base, tail) = bsp.split_at(bsp.len() - TAIL_BYTES);
+        Ok((base, verify_tail(self.mission, base.len(), hash, tail)?))
+    }
+}
+
 /// Rows are decoded by value so the asset need not be aligned for float loads.
 #[derive(Debug)]
 pub struct Table<'a>(&'a [u8]);

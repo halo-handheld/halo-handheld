@@ -95,3 +95,6 @@ fn portable_negotiation_is_symmetric_and_rejects_unknown_simulations() {
     assert_eq!(GAME.check(absent, Rules::DUEL), Err(Refusal::Map));
     assert_eq!(GAME.shared(absent).available(), Map::BloodGulch.mask());
 }
+
+#[path = "portable/load.rs"]
+mod load;

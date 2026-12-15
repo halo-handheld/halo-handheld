@@ -2,8 +2,8 @@
 //! Endpoint and nonce checks isolate local sessions. They are not authentication.
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
-            CONTACT_TIMEOUT_MS, REFRESH_MS};
-use crate::lobby::{Lobby, Seat};
+            REFRESH_MS};
+use crate::lobby::{Block, Capabilities, Lobby, LoadTicket, Seat};
 
 pub const RESERVATION_MS: u32 = 5_000;
 
@@ -35,6 +35,7 @@ pub struct Admission<A> {
     // cannot reserve the empty seat before the next real attempt.
     retired: [Option<(A, u32)>; 4],
     next_session: u32,
+    next_round: u32,
     sequence: u32,
 }
 
@@ -42,7 +43,7 @@ impl<A: Copy + Eq> Admission<A> {
     pub fn new(local: Manifest, seed: u32) -> Self {
         Self {
             local, peer: None, retired: [None; 4],
-            next_session: seed.max(1), sequence: 0,
+            next_session: seed.max(1), next_round: 1, sequence: 0,
         }
     }
 
@@ -57,10 +58,27 @@ impl<A: Copy + Eq> Admission<A> {
     fn expire_contact(&mut self, room: &mut Lobby, now: u32) {
         self.expire(now);
         if let Some(peer) = self.peer {
-            if peer.reservation.is_none() && now.wrapping_sub(peer.last_rx) >= CONTACT_TIMEOUT_MS {
+            if peer.reservation.is_none() && now.wrapping_sub(peer.last_rx) >= room.contact_timeout() {
                 self.disconnect(room);
             }
         }
+        room.expire_load(now);
+    }
+
+    pub fn begin_load(&mut self, room: &mut Lobby, now: u32) -> Result<(), Block> {
+        self.expire_contact(room, now);
+        room.can_start(Seat::Host)?;
+        let rules = room.rules();
+        if !Capabilities::DUEL.supports(rules) { return Err(Block::InvalidRules); }
+        self.check_rules(rules).map_err(|_| Block::MapUnavailable)?;
+        let peer = self.peer.as_mut().filter(|p| p.reservation.is_none()).ok_or(Block::MissingGuest)?;
+        room.install_load(LoadTicket {
+            session: peer.session, attempt: peer.attempt, revision: room.revision(),
+            round: self.next_round, rules, digest: self.local.maps[rules.map], seat: Seat::Host,
+        }, now);
+        self.next_round = self.next_round.wrapping_add(1).max(1);
+        peer.last_refresh = now.wrapping_sub(REFRESH_MS);
+        Ok(())
     }
 
     /// Run during pre-match idle frames even if no datagrams arrive. A full
@@ -108,6 +126,8 @@ impl<A: Copy + Eq> Admission<A> {
         let message = if let Some(offer) = &mut p.reservation {
             offer.offered_revision = room.revision();
             Message::Offer(room.rules())
+        } else if let Some(load) = room.load_message() {
+            load
         } else {
             Message::State {
                 rules: room.rules(),
@@ -156,7 +176,7 @@ impl<A: Copy + Eq> Admission<A> {
         self.expire_contact(room, now_ms);
         match pkt.message {
             Message::Hello(m) => return self.hello(room, source, pkt, m, now_ms).map(Some),
-            Message::Accept | Message::Ready(_) | Message::Leave => {}
+            Message::Accept | Message::Ready(_) | Message::Progress { .. } | Message::Leave => {}
             _ => return Err(Error::WrongDirection),
         }
         let p = self.peer.ok_or(Error::NotAdmitted)?;
@@ -170,8 +190,13 @@ impl<A: Copy + Eq> Admission<A> {
         }
         if pkt.revision != room.revision() { return Err(Error::StaleRevision); }
         self.check_rules(room.rules()).map_err(|_| Error::Rules)?;
-        if room.loading { return Err(Error::Closed); }
+        if room.loading && !matches!(pkt.message, Message::Progress { .. }) {
+            return Err(Error::Closed);
+        }
         match pkt.message {
+            Message::Progress { round, digest, stage } if p.reservation.is_none() => {
+                room.progress(round, digest, stage)?;
+            }
             Message::Accept => {
                 let offer = p.reservation.ok_or(Error::NotAdmitted)?;
                 if offer.offered_revision != pkt.revision { return Err(Error::StaleRevision); }

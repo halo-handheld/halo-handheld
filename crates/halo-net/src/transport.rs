@@ -2,7 +2,7 @@
 //! A transport owns one session. Dropping it must release the underlying link.
 use crate::lobby::{
     protocol::{self, Admission, Guest, Packet, Phase, MAX_PACKET},
-    Lobby,
+    Block, Lobby,
 };
 
 const RX_PER_FRAME: usize = 4;
@@ -55,6 +55,16 @@ impl<T: Transport> Link<T> {
     }
 
     pub fn peer(&self) -> &Peer<T::Address> { &self.peer }
+
+    /// Only the admitted host can freeze the shared rules. Continue ticking
+    /// while the application's loader services Lobby::take_load.
+    pub fn begin_load(&mut self, room: &mut Lobby, now: u32) -> Result<(), Block> {
+        if self.transport.is_none() { return Err(Block::MissingGuest); }
+        match &mut self.peer {
+            Peer::Host(host) => host.begin_load(room, now),
+            Peer::Guest(_) => Err(Block::HostOnly),
+        }
+    }
 
     /// Run once after local input. Confirm refers only to a previously shown
     /// offer. It cannot accidentally accept one arriving during this tick.

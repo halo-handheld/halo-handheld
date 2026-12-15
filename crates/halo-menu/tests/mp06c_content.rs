@@ -160,7 +160,7 @@ fn mp08a_preflight_rejects_stale_truncated_or_swapped_starts_per_map() {
 fn mp08a_valid_but_different_pool_refuses_only_that_map_and_old_build_is_blocked() {
     install(None);
     let first = prepare().manifest();
-    assert_eq!(first.simulation, 2);
+    assert_eq!(first.simulation, halo_net::lobby::SIMULATION_REVISION);
     let mut old = first;
     old.simulation -= 1;
     assert_eq!(first.check(old, Rules::DUEL), Err(Refusal::Simulation));
@@ -232,4 +232,109 @@ fn mp08a_source_to_pack_to_lobby_and_duel_for_both_installed_maps() {
     let packs = prepare();
     for map in Map::ALL { assert_ne!(packs.maps[map].unwrap(), 0); }
     assert_eq!(prepare().manifest(), packs.manifest());
+}
+
+fn loading_pair(map: Map) -> (Admission<u8>, Lobby, Guest<u8>, Lobby) {
+    use halo_net::lobby::Seat;
+    let game = prepare().manifest();
+    let (mut h, mut g) = (Lobby::new(), Lobby::new());
+    h.apply_rules(Seat::Host, Rules { map, ..Rules::DUEL }).unwrap();
+    let mut host = Admission::new(game, 123);
+    let mut guest = Guest::new(1, game, 456, 0).unwrap().with_loader();
+    let mut buf = [0; MAX_PACKET];
+    let hello = guest.poll(&mut g, 0).unwrap();
+    let offer = host.receive(&mut h, 2, 1, hello.encode(&mut buf).unwrap()).unwrap().unwrap();
+    guest.receive(&mut g, 1, 2, offer.encode(&mut buf).unwrap()).unwrap();
+    let accept = guest.accept(3).unwrap();
+    let joined = host.receive(&mut h, 2, 4, accept.encode(&mut buf).unwrap()).unwrap().unwrap();
+    guest.receive(&mut g, 1, 5, joined.encode(&mut buf).unwrap()).unwrap();
+    h.set_ready(Seat::Host, h.revision(), true).unwrap();
+    g.set_ready(Seat::Guest, g.revision(), true).unwrap();
+    let ready = guest.poll(&mut g, 6).unwrap();
+    host.receive(&mut h, 2, 7, ready.encode(&mut buf).unwrap()).unwrap();
+    host.begin_load(&mut h, 8).unwrap();
+    let (_, request) = host.poll(&mut h, 9).unwrap().unwrap();
+    guest.receive(&mut g, 1, 10, request.encode(&mut buf).unwrap()).unwrap();
+    (host, h, guest, g)
+}
+
+#[test]
+fn mp08b_staged_bytes_must_match_preflight_and_cancelled_jobs_cannot_reset_world() {
+    use halo_net::lobby::LoadFailure;
+    use halo_sim::{World, multiplayer::DuelLoad};
+    for fault in ["bsp0.hpak", "shared.hpak", "props.hpak", "cancel", "missing"] {
+        install(None);
+        let (_, mut h, _, _) = loading_pair(Map::BattleCreek);
+        let ticket = h.take_load().unwrap();
+        let mut w = World::new([1.; 3], 0.);
+        w.tick_count = 71;
+        let reads = card(|c| c.reads);
+        card(|c| {
+            if fault == "missing" { c.files.get_mut("beavercreek/props.hpak").unwrap().clear(); }
+            else if fault != "cancel" { c.files.get_mut(&format!("beavercreek/{fault}")).unwrap()[8000] ^= 1; }
+            let [bsp, shared, props] = FILES.map(|name| &c.files[&format!("beavercreek/{name}")][..]);
+            let mut job = DuelLoad::new(ticket, bsp, shared, props);
+            let expected = match fault {
+                "cancel" => {
+                    assert!(job.step(&mut h, &mut w, 11).unwrap().is_none());
+                    h.cancel_load(ticket.revision);
+                    LoadFailure::Cancelled
+                }
+                "missing" => LoadFailure::Read,
+                _ => LoadFailure::Content,
+            };
+            let result = (12..20).find_map(|now| job.step(&mut h, &mut w, now).err());
+            assert_eq!(result, Some(expected));
+            assert_eq!(w.tick_count, 71);
+            assert!(!h.loading());
+        });
+        assert_eq!(reads, card(|c| c.reads));
+    }
+}
+
+#[test]
+fn mp08b_two_loaders_check_all_three_installed_packs_and_hold_tick_zero() {
+    use halo_sim::{World, multiplayer::DuelLoad};
+    let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
+    let root = std::env::var_os("HALO_TEST_PACKS").unwrap();
+    install(Some(root.into()));
+    for map in Map::ALL {
+        let id = map as u8;
+        let code = mission_by_id(id).code;
+        card(|c| {
+            let bytes = c.files.get_mut(&format!("{code}/bsp0.hpak")).unwrap();
+            if matches!(slayer::split(id, bytes), Err(slayer::Error::Missing)) {
+                let scenario = halo_tags::HaloMap::open(format!("{maps}/{code}.map")).unwrap();
+                halo_cook::append_slayer_starts(&scenario, 0, bytes).unwrap();
+            }
+        });
+        let (mut host, mut h, mut guest, mut g) = loading_pair(map);
+        let reads = card(|c| c.reads);
+        let mut worlds = [World::new([99.; 3], 0.), World::new([98.; 3], 0.)];
+        card(|c| {
+            let files = FILES.map(|name| &c.files[&format!("{code}/{name}")][..]);
+            let steps: usize = files.iter().map(|f| f.len().div_ceil(slayer::MapCheck::CHUNK)).sum();
+            let [bsp, shared, props] = files;
+            for (room, world) in [&mut h, &mut g].into_iter().zip(&mut worlds) {
+                let ticket = room.take_load().unwrap();
+                let mut job = DuelLoad::new(ticket, bsp, shared, props);
+                for _ in 1..steps {
+                    assert!(job.step(room, world, 20).unwrap().is_none());
+                }
+                let duel = job.step(room, world, 21).unwrap().expect("final chunk");
+                assert_eq!(duel.world().tick_count, 0);
+                assert_eq!(duel.world().player_index, ticket.seat as usize);
+                assert!(!room.load_status().unwrap().confirmed);
+            }
+        });
+        assert_eq!(worlds[0].world_state_hash(), worlds[1].world_state_hash());
+        assert_eq!(card(|c| c.reads), reads);
+        for now in [500, 1000] {
+            let mut buf = [0; MAX_PACKET];
+            let report = guest.poll(&mut g, now).unwrap();
+            let reply = host.receive(&mut h, 2, now, report.encode(&mut buf).unwrap()).unwrap().unwrap();
+            guest.receive(&mut g, 1, now, reply.encode(&mut buf).unwrap()).unwrap();
+        }
+        assert!(h.load_status().unwrap().confirmed && g.load_status().unwrap().confirmed);
+    }
 }

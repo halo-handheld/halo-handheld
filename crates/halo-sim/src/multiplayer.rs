@@ -2,7 +2,7 @@
 //! device-specific bindings, look inversion and network ordering have run.
 //! The local seat selects the camera and HUD. Simulation order is always fixed.
 use super::{Biped, CollisionWorld, ControlValues, World, collision, PLAYER_HEIGHT_STAND};
-use halo_net::lobby::{Capabilities, Rules, Seat};
+use halo_net::lobby::{Capabilities, LoadedMap, LoadFailure, LoadTicket, Lobby, Rules, Seat};
 use pack_format::{campaign::{MpMatchConfig, SlayerStart}, slayer};
 
 const SEATS: [Seat; 2] = [Seat::Host, Seat::Guest];
@@ -147,6 +147,79 @@ impl Starts {
     }
 }
 
+/// This view deliberately exposes no simulation step. Loader completion
+/// alone cannot advance a match. A cancelled ticket invalidates the view.
+pub struct PreparedDuel<'a> {
+    duel: Duel<'a>,
+    ticket: LoadTicket,
+}
+
+impl PreparedDuel<'_> {
+    pub fn world(&self) -> &World { self.duel.world() }
+
+    pub fn confirmed(&self, room: &Lobby) -> bool {
+        room.load_status().is_some_and(|s| s.ticket == self.ticket && s.confirmed)
+    }
+}
+
+/// A single ticket and the exact immutable pack slices staged for it. Service
+/// the link between calls and keep the returned duel idle until the host starts
+/// a countdown. Drop the prepared duel if the room invalidates its ticket.
+pub struct DuelLoad<'a> {
+    ticket: LoadTicket,
+    check: Option<slayer::MapCheck<'a>>,
+    shared: &'a [u8],
+    props: &'a [u8],
+}
+
+impl<'a> DuelLoad<'a> {
+    pub fn new(ticket: LoadTicket, bsp: &'a [u8], shared: &'a [u8], props: &'a [u8]) -> Self {
+        let check = slayer::MapCheck::new(ticket.rules.map as u8, bsp, shared, props);
+        Self { ticket, check, shared, props }
+    }
+
+    /// None means there are more bytes to check. The last step validates
+    /// the BSP and constructs the two spawn slots before reporting success.
+    pub fn step<'w>(
+        &mut self, room: &mut Lobby, world: &'w mut World, now: u32,
+    ) -> Result<Option<PreparedDuel<'w>>, LoadFailure> where 'a: 'w {
+        let ticket = self.ticket;
+        if !room.load_pending(ticket, now) {
+            return Err(room.load_failure().unwrap_or(LoadFailure::Cancelled));
+        }
+        let Some(check) = &mut self.check else {
+            room.finish_load(ticket, Err(LoadFailure::Read), now);
+            return Err(LoadFailure::Read);
+        };
+        let Some(digest) = check.step() else { return Ok(None) };
+        let checked = check.checked_bsp();
+        let actual = LoadedMap { map: ticket.rules.map, digest };
+        if digest != ticket.digest || !self.valid_tables() {
+            room.finish_load(ticket, Err(LoadFailure::Content), now);
+            return Err(LoadFailure::Content);
+        }
+        let duel = checked.map_err(DuelError::InvalidStarts)
+            .and_then(|(base, table)| Duel::from_parts(world, ticket.rules, ticket.seat, base, table, self.props))
+            .map_err(|_| {
+                room.finish_load(ticket, Err(LoadFailure::Content), now);
+                LoadFailure::Content
+            })?;
+        room.finish_load(ticket, Ok(actual), now);
+        Ok(Some(PreparedDuel { duel, ticket }))
+    }
+
+    fn valid_tables(&self) -> bool {
+        use pack_format::prop_pack;
+        let Some(sh) = pack_format::parse_shared_header(self.shared) else { return false };
+        let Some(ph) = prop_pack::parse_prop_header(self.props) else { return false };
+        sh.model_count != 0 && pack_format::shared_models(self.shared, sh).is_some()
+            && pack_format::shared_textures(self.shared, sh).is_some()
+            && prop_pack::prop_models(self.props, ph).len() == ph.model_count as usize
+            && prop_pack::prop_placements(self.props, ph).len() == ph.placement_count as usize
+            && prop_pack::prop_textures(self.props, ph).len() == ph.tex_count as usize
+    }
+}
+
 /// Exclusively borrows the existing world. Holding the duel prevents callers
 /// from also advancing the offline controller, checkpoint, bot or round loops.
 pub struct Duel<'a> {
@@ -172,9 +245,16 @@ impl<'a> Duel<'a> {
         world: &'a mut World, rules: Rules, local: Seat, pack: &'a [u8],
     ) -> Result<Self, DuelError> {
         let (base, table) = slayer::split(rules.map as u8, pack).map_err(DuelError::InvalidStarts)?;
+        Self::from_parts(world, rules, local, base, table, &[])
+    }
+
+    fn from_parts(
+        world: &'a mut World, rules: Rules, local: Seat, base: &'a [u8], table: slayer::Table<'_>,
+        props: &'a [u8],
+    ) -> Result<Self, DuelError> {
         let header = pack_format::validate_bsp(base).map_err(|_| DuelError::InvalidBsp)?;
         let (ch, cells, tris) = pack_format::pack_collision(base, header).ok_or(DuelError::InvalidBsp)?;
-        let col = CollisionWorld::from_pack(ch, cells, tris);
+        let col = CollisionWorld::from_pack(ch, cells, tris).with_props(props, 1);
         Self::start_rows(world, rules, local, table.iter(), col)
     }
 

@@ -4,7 +4,7 @@
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             CONTACT_TIMEOUT_MS, REFRESH_MS};
-use crate::lobby::{Lobby, Seat};
+use crate::lobby::{Capabilities, LoadFailure, LoadStage, LoadTicket, Lobby, Seat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -29,6 +29,7 @@ pub struct Guest<A> {
     last_rx: u32,
     last_tx: u32,
     sent_ready: bool,
+    loader: bool,
 }
 
 impl<A: Copy + Eq> Guest<A> {
@@ -37,8 +38,15 @@ impl<A: Copy + Eq> Guest<A> {
         Ok(Self {
             host, local, attempt, phase: Phase::Joining, session: 0, revision: 0,
             sequence: 0, last_host_sequence: None, last_rx: now,
-            last_tx: now.wrapping_sub(REFRESH_MS), sent_ready: false,
+            last_tx: now.wrapping_sub(REFRESH_MS), sent_ready: false, loader: false,
         })
+    }
+
+    /// Opt in only when the application can service load tickets. The setup
+    /// menu deliberately keeps its guest in lobby-only mode.
+    pub fn with_loader(mut self) -> Self {
+        self.loader = true;
+        self
     }
 
     pub fn phase(&self) -> Phase { self.phase }
@@ -78,10 +86,11 @@ impl<A: Copy + Eq> Guest<A> {
     }
 
     fn expire(&mut self, room: &mut Lobby, now: u32) {
-        if self.active() && now.wrapping_sub(self.last_rx) >= CONTACT_TIMEOUT_MS {
+        if self.active() && now.wrapping_sub(self.last_rx) >= room.contact_timeout() {
             self.phase = Phase::TimedOut;
             room.set_guest_present(false);
         }
+        room.expire_load(now);
     }
 
     /// Run after local input, including on idle frames. While accepting, a retry
@@ -94,6 +103,9 @@ impl<A: Copy + Eq> Guest<A> {
                 Some(self.send(now, Message::Hello(self.local)))
             }
             Phase::Joined => {
+                if let Some(progress) = room.load_message() {
+                    return due.then(|| self.send(now, progress));
+                }
                 let desired = room.is_ready(Seat::Guest);
                 if !due && self.sent_ready == desired { return None; }
                 self.sent_ready = desired;
@@ -142,6 +154,41 @@ impl<A: Copy + Eq> Guest<A> {
                     self.session = pkt.session;
                 }
             }
+            Message::Load { round, digest, rules } if self.phase == Phase::Joined => {
+                if pkt.revision != self.revision { return Err(Error::StaleRevision); }
+                if rules != room.rules() || !Capabilities::DUEL.supports(rules) {
+                    return Err(Error::Rules);
+                }
+                let ticket = LoadTicket {
+                    session: self.session, attempt: self.attempt, revision: self.revision,
+                    round, digest, rules, seat: Seat::Guest,
+                };
+                if let Some(active) = room.load_status() {
+                    if active.ticket != ticket { return Err(Error::StaleRound); }
+                } else if !self.loader {
+                    // Keep setup-only clients responsive even to unsolicited loads.
+                    reply = Some(self.send(now, Message::Progress {
+                        round, digest, stage: LoadStage::Abort(LoadFailure::Cancelled),
+                    }));
+                } else {
+                    room.install_load(ticket, now);
+                    if digest != self.local.maps[rules.map] {
+                        room.abort_load(LoadFailure::Content);
+                    } else if !self.sent_ready || !room.is_ready(Seat::Guest) {
+                        // A withdrawn Ready can cross a launch request in flight.
+                        // Repeat the cancellation even if the guest presses Ready again.
+                        room.abort_load(LoadFailure::Cancelled);
+                    } else {
+                        // Load also confirms host readiness after a lost State.
+                        room.ready = [true; 2];
+                    }
+                    self.last_tx = now.wrapping_sub(REFRESH_MS);
+                }
+            }
+            Message::Progress { round, digest, stage } if self.phase == Phase::Joined => {
+                if pkt.revision != self.revision { return Err(Error::StaleRevision); }
+                room.progress(round, digest, stage)?;
+            }
             Message::State { rules, host_ready, guest_ready } => {
                 if !matches!(self.phase, Phase::Accepting(_) | Phase::Joined) {
                     return Err(Error::NotAdmitted);
@@ -152,11 +199,17 @@ impl<A: Copy + Eq> Guest<A> {
                     room.rules = rules;
                     room.revision = pkt.revision;
                     room.guest_present = true;
+                    if room.barrier.take().is_some() {
+                        room.failure = Some(room.failure.unwrap_or(LoadFailure::Cancelled));
+                    } else {
+                        room.failure = None;
+                    }
                     room.loading = false;
                     room.ready = [host_ready, guest_ready];
                     self.sent_ready = guest_ready;
                     self.phase = Phase::Joined;
                 } else if self.phase == Phase::Joined && pkt.revision == self.revision {
+                    if room.loading { return Err(Error::Closed); }
                     if room.rules() != rules { return Err(Error::Rules); }
                     // A snapshot can predate the most recent pad press. Keep
                     // the guest's desired value and resend it until peers agree.

@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08a packaged Slayer starts
+# Multiplayer handoff · MP-08b synchronized map loading
 
-**Resume at MP-08b.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08c.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,18 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08b · Synchronized map loading
+
+Committed main through `5cbebe7` is integrated into this branch, including Gemini’s HUD and collision changes. Main itself was left alone. Earlier sections record historical milestones.
+
+- [Adapter instructions](crates/halo-net/README.md#coordinating-two-map-loads) cover the handshake. The [host and guest](crates/halo-net/src/lobby/load.rs) bind each loader to a session, join attempt, revision, round, rules, map digest and seat. HPLB keeps its v1 envelope and 37-byte maximum. Simulation revision 3 rejects older peers. Only a guest with an attached loader should opt in via `Guest::with_loader`.
+- [DuelLoad](crates/halo-sim/src/multiplayer.rs) verifies the three staged files in 16 KiB chunks using the same framing as card preflight. It reuses the geometry hash when checking the Slayer table. The last step validates the pack tables and initializes the two humans with BSP and prop collision. The returned `PreparedDuel` has no advance method. A local success cannot start play.
+- At 500 ms intervals the two peers retry status and acknowledgments. The project’s proposed 30-second loading deadline uses each device’s own clock. Failure or cancellation invalidates the round and clears readiness. A lost connection releases the guest seat. Measure card time on hardware before tuning this deadline.
+- All 241 host tests passed, including eight MP-08b checks. [Transport tests](crates/halo-net/tests/portable/load.rs) exercise retries, lost confirmations, timeout, stale callbacks, cancellation and wraparound. [Asset tests](crates/halo-menu/tests/mp06c_content.rs) used in-memory copies of the installed packs with the source Slayer tables. Both map pairs reached matching tick-zero worlds. Changing any one file or cancelling mid-check preserved the previous world. Repeat with the MP-07 environment below and filter `mp08b_`, or omit the filter for the full suite.
+- The PSP menu still blocks Start. The portable path consumes staged bytes. The device loader, countdown, gameplay and a loading screen are still pending. No new EBOOT, installed files, device WLAN test or live screenshots were produced.
+
+**Next checkpoint MP-08c** begins with the common start tick and acknowledgment, then input exchange and authoritative snapshots. Keep the host from advancing on a missing start acknowledgment. Test gaps, reordering and role swaps in paired replay before connecting the device launcher.
+
 ## MP-08a · Packaged Slayer starts and compatibility
 
 The [BSP writer](crates/halo-cook/src/main.rs) appends a [528-byte Slayer table](crates/pack-format/src/slayer.rs) to BSP 0 for Battle Creek and Blood Gulch. It stores up to 32 scenario rows in order, a version, mission, BSP, base length and checksum. Existing geometry offsets and campaign files stay unchanged. The [portable simulation](crates/halo-sim/src/multiplayer.rs) can now use `Duel::from_bsp` to validate the map, collision and starts before resetting the world.
@@ -31,8 +43,6 @@ The [BSP writer](crates/halo-cook/src/main.rs) appends a [528-byte Slayer table]
 - The installed files are unchanged. When device work resumes, regenerate BSP 0 for both multiplayer maps from this branch and use matching packs on both devices. No PSP build, cook to disk, staging, WLAN test or install was performed. Lobby Start remains locked.
 
 The second integration includes Gemini’s main commit `7eb77d3`. A remote fall now plays a spatial sound at the other player’s position. Only the local seat receives the death camera and local audio. All 232 host tests passed after reconciliation, including both local seat assignments. MP-08a is committed at `213c5ba`. No changes were made to the main checkout.
-
-**Next checkpoint MP-08b** will coordinate both loaders, recheck the chosen content against the agreed manifest and handle cancellation, timeouts and late messages. Keep an earlier round’s messages from starting a new round.
 
 ## MP-07 · Two human slots in one simulation
 
@@ -163,8 +173,7 @@ python3 tools/dev.py temp
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
 | MP-06 validation | Deferred until device testing is authorized. | Verify the menu, radio handshake, 480×272 layout, cancellation and repeat joins on PPSSPP and two PSPs. Keep match launch blocked. |
-| MP-08b | Add a load barrier and cancellation for both seats. | Neither seat can start alone and both return safely on failure. |
-| MP-08c | Exchange inputs and authoritative snapshots. | Paired replay survives gaps, duplicates, reordering and role swaps. |
+| MP-08c | Agree on a start tick, then exchange inputs and authoritative snapshots. | Paired replay survives gaps, duplicates, reordering and role swaps. |
 | MP-08d | Connect gameplay actions, participant scoring, results and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
 
 ## Integration

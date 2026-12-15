@@ -1,8 +1,8 @@
 //! Pre-match datagrams. This module has no platform, UI or I/O dependencies.
 //! All integers are little endian. The 24-byte header contains magic, version,
 //! kind, payload length (u16), then session, join attempt, sequence and room
-//! revision (u32 each). A match round and simulation tick belong to later
-//! gameplay messages. Never serialize platform structs or Rust enum layouts.
+//! revision (u32 each). Load messages also bind the round and map digest.
+//! Never serialize platform structs or Rust enum layouts.
 
 mod admission;
 mod guest;
@@ -14,7 +14,7 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{Bots, Rules};
+use super::{Bots, LoadFailure, LoadStage, Rules};
 use pack_format::campaign::{Difficulty, MpMode};
 
 const MAGIC: &[u8; 4] = b"HPLB";
@@ -25,7 +25,7 @@ pub const MAX_PACKET: usize = HEADER + 13;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Length, Magic, Version, Kind, Fields, Rules,
-    Closed, WrongDirection, WrongPeer, WrongSession, StaleRevision, OldSequence, NotAdmitted,
+    Closed, WrongDirection, WrongPeer, WrongSession, StaleRevision, StaleRound, OldSequence, NotAdmitted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,8 @@ pub enum Message {
     Ready(bool),
     Leave,
     Reject(Refusal),
+    Load { round: u32, digest: u32, rules: Rules },
+    Progress { round: u32, digest: u32, stage: LoadStage },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +99,9 @@ impl Packet {
         if self.attempt == 0 || initial != (self.session == 0) || (initial && self.revision != 0) {
             return Err(Error::Fields);
         }
+        if let Message::Load { round, digest, .. } | Message::Progress { round, digest, .. } = self.message {
+            if round == 0 || digest == 0 { return Err(Error::Fields); }
+        }
         Ok(())
     }
 
@@ -125,6 +130,28 @@ impl Packet {
             Message::Ready(ready) => { data[0] = ready as u8; (5, 1) }
             Message::Leave => (6, 0),
             Message::Reject(reason) => { data[0] = reason as u8; (7, 1) }
+            Message::Load { round, digest, rules } => {
+                data[..4].copy_from_slice(&round.to_le_bytes());
+                data[4..8].copy_from_slice(&digest.to_le_bytes());
+                data[8..13].copy_from_slice(&write_rules(rules)?);
+                (8, 13)
+            }
+            Message::Progress { round, digest, stage } => {
+                data[..4].copy_from_slice(&round.to_le_bytes());
+                data[4..8].copy_from_slice(&digest.to_le_bytes());
+                data[8] = match stage {
+                    LoadStage::Pending => 0,
+                    LoadStage::Loaded => 1,
+                    LoadStage::BothLoaded => 2,
+                    LoadStage::Confirmed => 3,
+                    LoadStage::Abort(LoadFailure::Cancelled) => 4,
+                    LoadStage::Abort(LoadFailure::Read) => 5,
+                    LoadStage::Abort(LoadFailure::Content) => 6,
+                    LoadStage::Abort(LoadFailure::Timeout) => 7,
+                    LoadStage::Abort(LoadFailure::PeerLeft) => 8,
+                };
+                (9, 9)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -176,7 +203,25 @@ impl Packet {
                 5 => Refusal::UnsupportedRules,
                 _ => return Err(Error::Fields),
             }),
-            (1..=7, _) => return Err(Error::Length),
+            (8, 13) => Message::Load {
+                round: word(24), digest: word(28), rules: read_rules(&data[8..])?,
+            },
+            (9, 9) => Message::Progress {
+                round: word(24), digest: word(28),
+                stage: match data[8] {
+                    0 => LoadStage::Pending,
+                    1 => LoadStage::Loaded,
+                    2 => LoadStage::BothLoaded,
+                    3 => LoadStage::Confirmed,
+                    4 => LoadStage::Abort(LoadFailure::Cancelled),
+                    5 => LoadStage::Abort(LoadFailure::Read),
+                    6 => LoadStage::Abort(LoadFailure::Content),
+                    7 => LoadStage::Abort(LoadFailure::Timeout),
+                    8 => LoadStage::Abort(LoadFailure::PeerLeft),
+                    _ => return Err(Error::Fields),
+                },
+            },
+            (1..=9, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

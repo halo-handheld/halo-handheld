@@ -4,12 +4,14 @@
 
 pub mod protocol;
 mod content;
+mod load;
+pub use load::{LoadedMap, LoadFailure, LoadStage, LoadStatus, LoadTicket, LOAD_TIMEOUT_MS};
 pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 2 requires map-bound Slayer starts.
-pub const SIMULATION_REVISION: u32 = 2;
+/// Shared by all platforms. Revision 3 adds round-bound loading acknowledgments.
+pub const SIMULATION_REVISION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
@@ -81,6 +83,8 @@ pub struct Lobby {
     guest_present: bool,
     ready: [bool; 2],
     loading: bool,
+    barrier: Option<load::Barrier>,
+    failure: Option<LoadFailure>,
 }
 
 impl Lobby {
@@ -90,7 +94,7 @@ impl Lobby {
             rules: Rules::DUEL,
             guest_present: false,
             ready: [false; 2],
-            loading: false,
+            loading: false, barrier: None, failure: None,
         }
     }
 
@@ -104,14 +108,18 @@ impl Lobby {
         self.revision = self.revision.wrapping_add(1);
         self.ready = [false; 2];
         self.loading = false;
+        self.barrier = None;
+        self.failure = None;
     }
 
     /// Call on an actual membership change. An occupied seat must be vacated
     /// before admitting a different peer, even if both use the same nickname.
     pub fn set_guest_present(&mut self, present: bool) {
         if self.guest_present != present {
+            let interrupted = self.barrier.is_some();
             self.guest_present = present;
             self.invalidate();
+            if interrupted { self.failure = Some(LoadFailure::PeerLeft); }
         }
     }
 
@@ -152,7 +160,8 @@ impl Lobby {
 
     pub fn cancel_load(&mut self, revision: u32) {
         if self.loading && revision == self.revision {
-            self.invalidate();
+            if self.barrier.is_some() { self.abort_load(LoadFailure::Cancelled); }
+            else { self.invalidate(); }
         }
     }
 }

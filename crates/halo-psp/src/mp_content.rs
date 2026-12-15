@@ -10,8 +10,6 @@ use pack_format::{
 };
 use psp::sys::{self, IoOpenFlags, IoWhence};
 
-const PACKS: [&str; 3] = ["bsp0.hpak", "shared.hpak", "props.hpak"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Scratch,
@@ -58,15 +56,14 @@ impl Catalog {
 // lengths and map ID. Retain only the resulting compatibility digest.
 fn fingerprint(map: Map, scratch: &mut [u8]) -> Digest {
     let id = map as u8;
-    let mut hash = Fingerprint::EMPTY.extend(&[id]);
+    let mut files = [(0, 0); slayer::FILES.len()];
     let mut buf = [0; 96];
-    for file in PACKS {
+    for (index, file) in slayer::FILES.into_iter().enumerate() {
         let path = crate::build_mission_path(mission_by_id(id).code, file, &mut buf);
-        let (size, digest) = read_pack(path, file, id, scratch)
+        files[index] = read_pack(path, file, id, scratch)
             .map_err(|reason| Problem { file, reason })?;
-        hash = hash.extend(file.as_bytes()).extend(&size.to_le_bytes()).extend(&digest.to_le_bytes());
     }
-    Ok(hash.value().max(1)) // Zero means unavailable in the lobby protocol.
+    Ok(slayer::map_digest(id, files))
 }
 
 fn read_pack(path: &[u8], file: &str, id: u8, scratch: &mut [u8]) -> Result<(u32, u32), Failure> {
