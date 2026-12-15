@@ -3,7 +3,7 @@
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
-use halo_net::play::{Body, Driver, Packet, Player, COUNTDOWN_TICKS};
+use halo_net::play::{Body, Driver, Packet, Player, RoundResult, COUNTDOWN_TICKS};
 
 const HZ: u32 = crate::TICK_HZ as u32;
 const START_MS: u32 = COUNTDOWN_TICKS * 1000 / HZ;
@@ -17,6 +17,7 @@ pub enum PlayPhase {
     Waiting,
     Countdown { remaining: u32 },
     Playing,
+    Results,
     Aborted,
 }
 
@@ -49,6 +50,10 @@ pub struct NetworkDuel<'a> {
     held: Movement,
     next_input: u32,
     pending_jump: bool,
+    pending_melee: bool,
+    result: Option<RoundResult>,
+    result_acked: bool,
+    last_result_tx: Option<u32>,
     previous_host: Option<Player>,
 }
 
@@ -61,13 +66,20 @@ impl<'a> PreparedDuel<'a> {
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
-            next_input: 0, pending_jump: false, previous_host: None,
+            next_input: 0, pending_jump: false, pending_melee: false, previous_host: None,
+            result: None, result_acked: false, last_result_tx: None,
         }
     }
 }
 
 impl Driver for NetworkDuel<'_> {
     fn ticket(&self) -> LoadTicket { self.ticket }
+
+    fn confirmed_result(&self) -> Option<RoundResult> {
+        if self.phase == PlayPhase::Results && (self.ticket.seat == Seat::Guest || self.result_acked) {
+            self.result
+        } else { None }
+    }
 
     fn receive(&mut self, now: u32, packet: Packet) {
         let Packet { start, tick, body } = packet;
@@ -90,6 +102,11 @@ impl Driver for NetworkDuel<'_> {
                 self.contact = Some(now);
                 self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - tick };
             }
+            (Seat::Host, PlayPhase::Results, Body::ResultAck { kills, deaths }) => {
+                if self.result.is_some_and(|r| r.tick == tick && r.kills == kills && r.deaths == deaths) {
+                    self.result_acked = true;
+                }
+            }
             (Seat::Host, PlayPhase::Playing, Body::Input { count, samples }) => {
                 let current = self.world().tick_count;
                 for (i, sample) in samples.into_iter().take(count as usize).enumerate() {
@@ -108,10 +125,15 @@ impl Driver for NetworkDuel<'_> {
                 if players.iter().any(|p| !(1..=self.duel.starts.len).contains(&(p.next_start as usize))) {
                     return;
                 }
+                if players.iter().enumerate().any(|(i, p)| {
+                    let b = &self.world().bipeds[i];
+                    p.kills < b.kills || p.deaths < b.deaths
+                }) { return; }
                 self.previous_host = (!first).then(|| self.player(Seat::Host));
                 self.restore(tick, players);
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
+                self.freeze_if_won(now);
                 self.last_accepted = accepted;
                 let target = tick.wrapping_add(LEAD);
                 if first || newer(target, self.next_input) { self.next_input = target; }
@@ -125,6 +147,7 @@ impl Driver for NetworkDuel<'_> {
         if self.phase == PlayPhase::Aborted || self.timed_out(now) {
             return self.abort(LoadFailure::Timeout);
         }
+        if self.phase == PlayPhase::Results { return Ok(self.retry_result(now)); }
         if self.phase != PlayPhase::Playing {
             return self.start_round(now);
         }
@@ -132,9 +155,11 @@ impl Driver for NetworkDuel<'_> {
             // A faster device must not outrun the host's receive window. If
             // full, repeat the last bundle unchanged until a snapshot arrives.
             self.pending_jump |= local.jump;
+            self.pending_melee |= local.melee;
             if self.next_input.wrapping_sub(self.world().tick_count) < MAX_PENDING {
-                let input = Movement { jump: self.pending_jump, ..local };
+                let input = Movement { jump: self.pending_jump, melee: self.pending_melee, ..local };
                 self.pending_jump = false;
+                self.pending_melee = false;
                 self.history.put(self.next_input, input);
                 self.next_input = self.next_input.wrapping_add(1);
             }
@@ -161,6 +186,7 @@ impl Driver for NetworkDuel<'_> {
         if self.duel.advance(Frame { tick, host: local, guest }).is_err() {
             return self.abort(LoadFailure::Cancelled);
         }
+        if self.freeze_if_won(now) { return Ok(self.retry_result(now)); }
         Ok((self.world().tick_count % 2 == 0).then(|| self.snapshot()))
     }
 }
@@ -170,8 +196,35 @@ impl NetworkDuel<'_> {
     pub fn world(&self) -> &World { self.duel.world() }
     pub fn last_accepted(&self) -> Option<u32> { self.last_accepted }
 
+    pub fn result(&self) -> Option<RoundResult> { self.result }
+
+    fn freeze_if_won(&mut self, now: u32) -> bool {
+        let scores = SEATS.map(|s| self.duel.player(s).kills);
+        let deaths = SEATS.map(|s| self.duel.player(s).deaths);
+        let Some(result) = RoundResult::from_totals(self.ticket, self.world().tick_count, scores, deaths)
+            else { return false };
+        self.duel.world.mp_winner = result.winner as i8;
+        self.result = Some(result);
+        self.phase = PlayPhase::Results;
+        self.contact = Some(now);
+        true
+    }
+
+    fn retry_result(&mut self, now: u32) -> Option<Packet> {
+        let r = self.result?;
+        if self.result_acked || self.last_result_tx.is_some_and(|t| now.wrapping_sub(t) < 200) {
+            return None;
+        }
+        self.last_result_tx = Some(now);
+        Some(if self.ticket.seat == Seat::Host {
+            self.snapshot()
+        } else {
+            Packet { start: self.start, tick: r.tick, body: Body::ResultAck { kills: r.kills, deaths: r.deaths } }
+        })
+    }
+
     pub fn connection_slow(&self, now: u32) -> bool {
-        self.phase == PlayPhase::Playing && self.contact.is_some_and(|t| now.wrapping_sub(t) >= 1500)
+        matches!(self.phase, PlayPhase::Playing | PlayPhase::Results) && self.contact.is_some_and(|t| now.wrapping_sub(t) >= 1500)
     }
 
     fn timed_out(&self, now: u32) -> bool {
@@ -227,7 +280,8 @@ impl NetworkDuel<'_> {
             ladder: b.on_ladder, crouching: b.crouching, coyote: h.coyote,
             jump_buffer: h.jump_buffer, respawn: h.respawn, deaths: h.deaths,
             kills: b.kills, shield_delay: b.shield_delay_ticks, death_ticks: b.death_ticks,
-            next_start: h.next_start as u8,
+            next_start: h.next_start as u8, melee_cooldown: b.melee_cooldown,
+            anim_clip: b.anim_clip, anim_phase: b.anim_phase,
         }
     }
 
@@ -248,6 +302,9 @@ impl NetworkDuel<'_> {
             b.kills = p.kills;
             b.shield_delay_ticks = p.shield_delay;
             b.death_ticks = p.death_ticks;
+            b.melee_cooldown = p.melee_cooldown;
+            b.anim_clip = p.anim_clip;
+            b.anim_phase = p.anim_phase;
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize };
         }

@@ -163,3 +163,107 @@ fn mp08c_installed_pair_survives_loss_reordering_and_swapped_devices() {
 fn mp08c_wrong_sender_ack_cancels_both_loaders_without_moving() {
     with_installed_maps(|map, code| run(map, code, 1, true));
 }
+
+#[test]
+fn mp08d_battle_creek_paired_replay() {
+    use halo_sim::collision::{CollisionWorld, check_wall_segment};
+    use std::io::Write;
+    with_installed_maps(|map, code| {
+        if map != Map::BattleCreek { return; }
+        let (host, mut h, guest, mut g) = loading_pair_at(map, 1, 2, 0);
+        let (hx, gx) = (Queue::default(), Queue::default());
+        let mut host = Link::new(Cable { address: 1, rx: &hx, tx: &gx }, Peer::Host(host)).unwrap();
+        let mut guest = Link::new(Cable { address: 2, rx: &gx, tx: &hx }, Peer::Guest(guest)).unwrap();
+        let mut wh = World::new([0.; 3], 0.);
+        let mut wg = World::new([0.; 3], 0.);
+        let mut log = std::env::var_os("HALO_DUEL_TRACE")
+            .map(|p| std::io::BufWriter::new(std::fs::File::create_new(p).unwrap()));
+        card(|c| {
+            let files = FILES.map(|name| &c.files[&format!("{code}/{name}")][..]);
+            let mut server = load(&mut h, &mut wh, files, 20);
+            let mut replica = load(&mut g, &mut wg, files, 20);
+            let (base, _) = pack_format::slayer::split(map as u8, files[0]).unwrap();
+            let hdr = pack_format::validate_bsp(base).unwrap();
+            let (_, nav, _) = pack_format::pack_pathfinding(base, hdr).unwrap();
+            let (ch, cells, tris) = pack_format::pack_collision(base, hdr).unwrap();
+            let col = CollisionWorld::from_pack(ch, cells, tris).with_props(files[2], 1);
+            let mut cache = [-1; 2];
+            let mut scores = [0; 2];
+            for frame in 0..700 {
+                let now = 30 + frame * 1000 / 30;
+                let tick = server.world().tick_count;
+                // Generate two local pad recordings. Only normalized control samples
+                // cross the cable. Neither seat writes positions, damage or scores.
+                let [left, right] = [0, 1].map(|i| {
+                    let view = if i == 0 { server.world() } else { replica.world() };
+                    let me = &view.bipeds[i];
+                    let them = &view.bipeds[1-i];
+                    if me.health <= 0. || them.health <= 0. { return Movement::default(); }
+                    let visible = check_wall_segment(me.eye_pos(), them.eye_pos(), col).is_none();
+                    // Cross the courtyard before converging. These are stick
+                    // targets, never spawn coordinates or corrections.
+                    let approach = tick < 133;
+                    let target = if approach {
+                        match (i, tick) {
+                            (0, 0..=68) => [5.7, 20.65, 0.],
+                            (0, 69..=103) => [7.55, 20.28, 0.],
+                            (0, _) => [7.5, 18.7, 0.],
+                            (_, 0..=54) => [9.25, 14.2, 0.],
+                            (_, 55..=100) => [7.6, 16.4, 0.],
+                            _ => [7.53, 17.25, 0.],
+                        }
+                    } else if visible { them.pos } else {
+                        halo_sim::ai::compute_nav_waypoint_with_doors_col(
+                            me.pos, them.pos, nav, &[], &mut cache[i], col)
+                    };
+                    let dx = target[0] - me.pos[0];
+                    let dy = target[1] - me.pos[1];
+                    let distance = dx.hypot(dy);
+                    let delta = dy.atan2(dx) - me.yaw;
+                    let turn = delta.sin().atan2(delta.cos());
+                    let close = distance < if approach { 0.21 } else { 1.65 };
+                    Movement {
+                        yaw: (turn * 850.).clamp(-110., 110.) as i8,
+                        forward: if turn.abs() > 1.05 || close { 0 } else { 112 },
+                        right: if close && !approach { if i == 0 { 42 } else { -28 } } else { 0 },
+                        jump: tick == 44 || (!visible && !approach && tick % 65 == 48),
+                        melee: !approach && visible && close && turn.abs() < 0.7 && tick % (21 + 7 * i as u32) == 0,
+                        ..Movement::default()
+                    }
+                });
+                host.tick_game(&mut h, now, &mut server, left).unwrap();
+                guest.tick_game(&mut g, now, &mut replica, right).unwrap();
+                let w = server.world();
+                if !matches!(server.phase(), PlayPhase::Playing | PlayPhase::Results) { continue; }
+                if w.tick_count == replica.world().tick_count {
+                    assert_eq!(w.world_state_hash(), replica.world().world_state_hash());
+                    for i in 0..2 {
+                        let (a, b) = (&w.bipeds[i], &replica.world().bipeds[i]);
+                        assert_eq!((a.anim_clip, a.anim_phase), (b.anim_clip, b.anim_phase));
+                        assert_eq!((a.kills, a.deaths, a.melee_cooldown), (b.kills, b.deaths, b.melee_cooldown));
+                    }
+                    assert_eq!(w.bipeds[1].kills, replica.world().mp_kills);
+                    assert_eq!(w.bipeds[1].deaths, replica.world().mp_deaths);
+                }
+                scores = [w.bipeds[0].kills, w.bipeds[1].kills];
+                if let Some(out) = log.as_mut() {
+                    write!(out, "{},{}", w.tick_count, replica.world().tick_count).unwrap();
+                    for p in &w.bipeds[..2] {
+                        write!(out, ",{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                            p.pos[0],p.pos[1],p.pos[2],p.yaw,p.pitch,p.anim_clip,p.anim_phase,
+                            p.health,p.shield,p.kills,p.deaths,p.melee_cooldown,p.death_ticks).unwrap();
+                    }
+                    for event in w.audio_queue.slice() {
+                        if !event.is_stop {
+                            write!(out, ",{}:{}", event.sound_id as u16, event.volume).unwrap();
+                        }
+                    }
+                    writeln!(out).unwrap();
+                }
+                if server.phase() == PlayPhase::Results { break; }
+            }
+            assert_eq!(server.world().wall_crossings, 0);
+            assert!(scores[0] + scores[1] > 0, "no points in paired replay");
+        });
+    });
+}

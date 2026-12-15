@@ -18,12 +18,12 @@ fn players() -> [Player; 2] {
 
 #[test]
 fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
-    let m = Movement { jump: true, pitch: -120, right: 52, ..Movement::default() };
+    let m = Movement { jump: true, melee: true, pitch: -120, right: 52, ..Movement::default() };
     for (sender, receiver, body, size) in [
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
         (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 47),
-        (Seat::Host, Seat::Guest, Body::Snapshot { accepted: Some(u32::MAX), players: players() }, 149),
+        (Seat::Host, Seat::Guest, Body::Snapshot { accepted: Some(u32::MAX), players: players() }, 157),
     ] {
         let packet = frame(body);
         let mut buf = [0; MAX_BYTES];
@@ -49,10 +49,11 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
     packet.tick = COUNTDOWN_TICKS;
     assert!(Packet::decode(host, packet.encode(guest, &mut buf).unwrap()).is_none());
     frame(Body::Input { count: 1, samples: [Movement::default(); 3] }).encode(guest, &mut buf).unwrap();
-    buf[36] = 4;
+    buf[36] = 8;
     assert!(Packet::decode(host, &buf[..37]).is_none());
     let valid = players();
     for bad in [
+        Player { anim_phase: f32::NAN, ..valid[0] }, Player { anim_clip: 5, ..valid[0] },
         Player { yaw: f32::NAN, ..valid[0] }, Player { health: 0., ..valid[0] },
         Player { velocity: [0., f32::INFINITY, 0.], ..valid[0] },
         Player { jump_buffer: 5, ..valid[0] }, Player { respawn: Some(91), ..valid[1] },
@@ -64,4 +65,27 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
         let p = frame(Body::Snapshot { accepted: Some(t), players: valid });
         assert!(Packet::decode(guest, p.encode(host, &mut buf).unwrap()).is_none());
     }
+}
+
+#[test]
+fn mp08d_result_requires_one_winner_and_consistent_round_and_deaths() {
+    let mut buf = [0; MAX_BYTES];
+    let host = ticket(Seat::Host);
+    let guest = ticket(Seat::Guest);
+    for (kills, deaths) in [([14, 14], [14, 14]), ([15, 15], [15, 15]),
+        ([16, 0], [0, 16]), ([0, 15], [14, 0])] {
+        let ack = frame(Body::ResultAck { kills, deaths });
+        assert_eq!(Packet::decode(host, ack.encode(guest, &mut buf).unwrap()), None);
+        let mut players = players();
+        for i in 0..2 { players[i].kills = kills[i]; players[i].deaths = deaths[i]; }
+        let snapshot = frame(Body::Snapshot { accepted: None, players });
+        let decoded = Packet::decode(guest, snapshot.encode(host, &mut buf).unwrap());
+        // A 14-14 tie is a legal mid-round snapshot but cannot close a round.
+        assert_eq!(decoded, (kills == [14, 14]).then_some(snapshot));
+    }
+    let ack = frame(Body::ResultAck { kills: [7, 15], deaths: [16, 7] });
+    let data = ack.encode(guest, &mut buf).unwrap();
+    assert_eq!(Packet::decode(host, data), Some(ack));
+    assert_eq!(Packet::decode(guest, data), None);
+    assert_eq!(Packet::decode(LoadTicket { round: host.round+1, ..host }, data), None);
 }

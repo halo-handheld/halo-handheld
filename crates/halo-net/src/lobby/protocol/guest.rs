@@ -201,10 +201,11 @@ impl<A: Copy + Eq> Guest<A> {
                 self.local.supports(rules).map_err(|_| Error::Rules)?;
                 if newer(pkt.revision, self.revision) {
                     // Admission and every rule change invalidate old Ready input.
+                    if room.rules != rules { room.result = None; }
                     room.rules = rules;
                     room.revision = pkt.revision;
                     room.guest_present = true;
-                    if room.barrier.take().is_some() {
+                    if room.barrier.take().is_some() && room.result.is_none() {
                         room.failure = Some(room.failure.unwrap_or(LoadFailure::Cancelled));
                     } else {
                         room.failure = None;

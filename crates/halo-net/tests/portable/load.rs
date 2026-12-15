@@ -232,3 +232,57 @@ fn mp08b_wire_sizes_truncation_reserved_values_and_zero_identifiers() {
         assert_eq!(pkt.encode(&mut data), Err(Error::Fields));
     }
 }
+
+#[test]
+fn mp08d_results_reopen_the_same_room_and_require_two_fresh_votes() {
+    use halo_net::play::{Body, Driver, Movement, Packet as PlayPacket, RoundResult, MAX_BYTES};
+    // This fixture supplies the finished simulation state. Exercise the real
+    // link, room revisions, admission, map loads and stale packet filters.
+    struct End(LoadTicket, RoundResult);
+    impl Driver for End {
+        fn ticket(&self) -> LoadTicket { self.0 }
+        fn confirmed_result(&self) -> Option<RoundResult> { Some(self.1) }
+        fn receive(&mut self, _: u32, _: PlayPacket) { panic!("old result reached a new driver") }
+        fn step(&mut self, _: u32, _: Movement) -> Result<Option<PlayPacket>, LoadFailure> { Ok(None) }
+    }
+    let mut p = Pair::new(true);
+    p.start();
+    let host = p.h.take_load().unwrap();
+    let guest = p.g.take_load().unwrap();
+    assert!(p.h.finish_load(host, loaded(host), p.time));
+    assert!(p.g.finish_load(guest, loaded(guest), p.guest_time()));
+    for _ in 0..4 { p.pump(REFRESH_MS); }
+    let result = RoundResult::from_totals(host, 991, [13, 15], [15, 13]).unwrap();
+    let now = p.guest_time();
+    p.guest.tick_game(&mut p.g, now, &mut End(guest, result), Movement::default()).unwrap();
+    p.host.tick_game(&mut p.h, p.time, &mut End(host, result), Movement::default()).unwrap();
+    assert!(!p.h.loading() && p.g.loading());
+    p.to_guest.borrow_mut().clear();
+    for _ in 0..2 { p.pump(REFRESH_MS); }
+    p.assert_recovered();
+    for room in [&p.h, &p.g] {
+        assert_eq!(room.last_result(), Some(result));
+        assert_eq!(room.load_failure(), None);
+        assert_eq!(room.rules(), host.rules);
+    }
+    p.h.set_ready(Seat::Host, p.h.revision(), true).unwrap();
+    assert_eq!(p.host.begin_load(&mut p.h, p.time), Err(Block::NotReady));
+    p.start();
+    let a = p.h.take_load().unwrap();
+    let b = p.g.take_load().unwrap();
+    assert_ne!(a.round, host.round);
+    assert_ne!(a.revision, host.revision);
+    assert_eq!((a.session, a.attempt, a.rules), (host.session, host.attempt, host.rules));
+    assert_eq!(b.round, a.round);
+    assert!(p.h.last_result().is_none() && p.g.last_result().is_none());
+    assert!(p.h.finish_load(a, loaded(a), p.time));
+    assert!(p.g.finish_load(b, loaded(b), p.guest_time()));
+    for _ in 0..4 { p.pump(REFRESH_MS); }
+    let ack = PlayPacket { start: 99, tick: result.tick,
+        body: Body::ResultAck { kills: result.kills, deaths: result.deaths } };
+    let mut buf = [0; MAX_BYTES];
+    p.to_host.borrow_mut().push_back(ack.encode(guest, &mut buf).unwrap().to_vec());
+    p.host.tick_game(&mut p.h, p.time, &mut End(a, result), Movement::default()).unwrap();
+    assert!(p.h.load_status().unwrap().confirmed);
+    assert_eq!(p.h.last_result(), None);
+}

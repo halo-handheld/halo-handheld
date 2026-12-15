@@ -149,6 +149,9 @@ impl<T: Transport> Link<T> {
                     Ok(None) => {}
                     Err(reason) => room.abort_load(reason),
                 }
+                if let Some(result) = driver.confirmed_result() {
+                    room.finish_round(ticket, result);
+                }
             }
         }
         Ok(())

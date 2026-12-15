@@ -36,7 +36,7 @@ The [PSP backend](../halo-psp/src/mp_backend.rs) and [menu integration tests](..
 
 ## Coordinating two map loads
 
-[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 introduced kinds 8 and 9. Revision 4 adds movement. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
+[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 introduced kinds 8 and 9. Revision 4 introduced movement. Revision 5 adds the melee action, animation state and round results. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
 
 1. A guest that can drive a loader opts in with `Guest::with_loader` before constructing the link. A setup-only guest declines load requests. After both seats are ready, the host calls `Link::begin_load`. Rules and readiness are frozen.
 2. Keep calling `Link::tick` on both ends. After each tick, call `Lobby::take_load`. It yields a ticket once. Use the ticket's map and local seat. Check `load_pending` before resuming asynchronous work. A delayed callback from another session, revision, seat or round cannot complete this ticket.
@@ -57,11 +57,21 @@ The [driver](../halo-sim/src/multiplayer/network.rs) implements a host and a gue
 | 1 Countdown | Host to guest | 32 | Elapsed host countdown ticks, repeated every six ticks |
 | 2 Ack | Guest to host | 32 | Echo of the received countdown tick |
 | 3 Input | Guest to host | 37, 42 or 47 | Newest input, followed by up to two prior samples |
-| 4 Snapshot | Host to guest | 149 | Start of the next simulation tick, with last consumed input and two player records |
+| 4 Snapshot | Host to guest | 157 | Start of the next simulation tick, with last consumed input and two player records |
+| 5 ResultAck | Guest to host | 40 | Frozen tick with the two kill totals followed by the two death totals as u16 |
 
-The 32-byte header carries four magic bytes, version and kind as single bytes, payload size as u16, then six u32 fields for session, join attempt, room revision, round, host start tick and packet tick. All multibyte fields use little endian. A movement sample has four signed axes and one flag byte. The snapshot has a one-byte presence flag, an input tick and two 56-byte [player records](src/play.rs) in seat order. Record floats are finite IEEE binary32. Sequence comparisons support wrapping ticks. A new full snapshot supersedes older snapshots.
+The 32-byte header carries four magic bytes, version and kind as single bytes, payload size as u16, then six u32 fields for session, join attempt, room revision, round, host start tick and packet tick. All multibyte fields use little endian. A movement sample has four signed axes and one flag byte. The snapshot has a one-byte presence flag, an input tick and two 60-byte [player records](src/play.rs) in seat order. Record floats are finite IEEE binary32. Sequence comparisons support wrapping ticks. A new full snapshot supersedes older snapshots.
 
 - The host waits three seconds and requires an echo of a beacon sent in the final second. Missing confirmation cancels the round. A guest may display zero but must wait for its first matching snapshot. Losing tick zero delays entry until the next full snapshot.
-- The guest targets two ticks ahead. At eight outstanding ticks it repeats the last bundle and retains a pending jump until space opens. The host accepts the first sample for each tick in a 16-tick window. It holds continuous controls through two gaps, clears jump immediately and then goes neutral.
-- The host simulates at 30 Hz and sends snapshots at 15 Hz. Read the authoritative copy through `world()`. Use `presentation(seat, now)` for the guest's local collision replay and remote interpolation. The renderer must avoid writing these poses back into the world. This prototype covers movement and fall recovery. Additional gameplay events, effects and results still need synchronization.
+- The guest targets two ticks ahead. At eight outstanding ticks it repeats the last bundle and retains a pending jump or melee press until space opens. The host accepts the first sample for each tick in a 16-tick window. It holds continuous controls through two gaps, clears both action edges immediately and then goes neutral.
+- The host simulates at 30 Hz and sends snapshots at 15 Hz. Read the authoritative copy through `world()`. Use `presentation(seat, now)` for the guest's local collision replay and remote interpolation. The renderer must avoid writing these poses back into the world. This prototype covers movement, melee, recovery and scoring. Other actions and visual effects still need synchronization.
 - Check `connection_slow(now)` for a warning after 1.5 seconds without fresh gameplay traffic. Five seconds of silence aborts the round even if lobby packets still arrive. The [paired replay](../halo-menu/tests/mp06/play.rs) uses in-memory datagrams and the two installed maps. It does not measure WLAN latency or PSP frame time.
+
+
+## Finishing a round and playing again
+
+The host updates both individual scores through the game simulation. A snapshot reaching the agreed score limit ends play immediately, including on an odd tick. There must be exactly one winner and the opposing death counts must cover the credited kills. The final snapshot includes the same motion and animation fields as every other snapshot. Receiving it twice cannot award another point.
+
+Continue calling `Link::tick_game` through `PlayPhase::Results`. Every 200 ms the host repeats the final snapshot and the guest echoes the exact tick, kills and deaths for that round. The normal five-second deadline still applies. Read `NetworkDuel::result` for the frozen scoreboard. Check `Lobby::load_failure` for interruption. Do not infer mutual confirmation from the local scoreboard alone.
+
+After a matching echo the host advances the room revision and clears readiness. The guest waits for this new room state. As each ticket disappears, discard its driver, resume `Link::tick` and use `Lobby::last_result` for the previous scoreboard. Both participants must explicitly ready up before the host can call `begin_load` again. Loading clears the old scoreboard and assigns a fresh round number. The same transport, admission and map rules can be retained. A changed rule set or departing guest clears the result.

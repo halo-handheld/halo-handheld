@@ -1,4 +1,4 @@
-//! Movement-only channel. Each round has one host-selected start tick.
+//! Duel channel. Each round has one host-selected start tick.
 //! Input and snapshot ticks double as sequence numbers. Addresses and clocks
 //! never cross this boundary. Integers and finite binary32 values are LE.
 use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
@@ -6,11 +6,11 @@ use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
-const PLAYER: usize = 56;
+const PLAYER: usize = 60;
 pub const MAX_BYTES: usize = HEADER + 5 + 2 * PLAYER;
 pub const COUNTDOWN_TICKS: u32 = 90;
 
-/// Quantized after mapping local controls. Jump is a one-tick edge.
+/// Quantized after mapping local controls. Jump and melee are one-tick edges.
 /// Crouch and the four signed axes are continuous.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Movement {
@@ -20,11 +20,12 @@ pub struct Movement {
     pub pitch: i8,
     pub jump: bool,
     pub crouch: bool,
+    pub melee: bool,
 }
 
 impl Movement {
     /// Never replay an edge when substituting a missing continuous sample.
-    pub fn held(self) -> Self { Self { jump: false, ..self } }
+    pub fn held(self) -> Self { Self { jump: false, melee: false, ..self } }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,6 +47,33 @@ pub struct Player {
     pub shield_delay: u16,
     pub death_ticks: u16,
     pub next_start: u8,
+    pub melee_cooldown: u8,
+    pub anim_clip: u8,
+    pub anim_phase: f32,
+}
+
+/// Immutable totals from the winning snapshot. These values never represent
+/// increments. Winner is derived from the agreed score limit, never a vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundResult {
+    pub round: u32,
+    pub tick: u32,
+    pub winner: Seat,
+    pub kills: [u16; 2],
+    pub deaths: [u16; 2],
+}
+
+impl RoundResult {
+    pub fn from_totals(ticket: LoadTicket, tick: u32, kills: [u16; 2], deaths: [u16; 2]) -> Option<Self> {
+        let limit = ticket.rules.score_limit;
+        let winner = match kills {
+            [a, b] if a == limit && b < limit => Seat::Host,
+            [a, b] if b == limit && a < limit => Seat::Guest,
+            _ => return None,
+        };
+        if deaths[1] < kills[0] || deaths[0] < kills[1] { return None; }
+        Some(Self { round: ticket.round, tick, winner, kills, deaths })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +84,7 @@ pub enum Body {
     Input { count: u8, samples: [Movement; 3] },
     /// World state at the start of tick N, after applying inputs through N-1.
     Snapshot { accepted: Option<u32>, players: [Player; 2] },
+    ResultAck { kills: [u16; 2], deaths: [u16; 2] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +98,7 @@ pub struct Packet {
 /// fixed update at 30 Hz and supplies controls after local device mapping.
 pub trait Driver {
     fn ticket(&self) -> LoadTicket;
+    fn confirmed_result(&self) -> Option<RoundResult> { None }
     fn receive(&mut self, now: u32, packet: Packet);
     fn step(&mut self, now: u32, local: Movement) -> Result<Option<Packet>, LoadFailure>;
 }
@@ -94,7 +124,9 @@ impl Player {
         ]) {
             out.copy_from_slice(&value.to_le_bytes());
         }
-        dst[54..56].fill(0);
+        dst[54] = self.melee_cooldown;
+        dst[55] = self.anim_clip;
+        dst[56..60].copy_from_slice(&self.anim_phase.to_le_bytes());
     }
 
     fn read(src: &[u8]) -> Option<Self> {
@@ -107,10 +139,12 @@ impl Player {
             grounded: src[40] & 1 != 0, ladder: src[40] & 2 != 0, crouching: src[40] & 4 != 0,
             coyote: src[41], jump_buffer: src[42], next_start: src[43],
             respawn: (short(44) != u16::MAX).then_some(short(44)),
-            deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52),
+            deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52), melee_cooldown: src[54],
+            anim_clip: src[55], anim_phase: float(56),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !7 != 0 || src[54..56] != [0, 0] || p.coyote > 4 || p.jump_buffer > 4
+        if src[40] & !7 != 0 || p.melee_cooldown > 20
+            || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS
             || !p.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
             || !p.velocity.iter().all(|v| v.is_finite() && v.abs() <= 1024.)
@@ -132,11 +166,17 @@ impl Packet {
         let (kind, len) = match self.body {
             Body::Countdown => (1, 0),
             Body::Ack => (2, 0),
+            Body::ResultAck { kills, deaths } => {
+                for (dst, n) in data.chunks_exact_mut(2).zip(kills.into_iter().chain(deaths)) {
+                    dst.copy_from_slice(&n.to_le_bytes());
+                }
+                (5, 8)
+            }
             Body::Input { count, samples } => {
                 if !(1..=3).contains(&count) { return None; }
                 for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
                     dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8,
-                                          s.jump as u8 | (s.crouch as u8) << 1]);
+                                          s.jump as u8 | (s.crouch as u8) << 1 | (s.melee as u8) << 2]);
                 }
                 (3, 5 * count as usize)
             }
@@ -173,9 +213,10 @@ impl Packet {
             (Seat::Host, 3, 5 | 10 | 15) => {
                 let mut samples = [Movement::default(); 3];
                 for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
-                    if src[4] & !3 != 0 { return None; }
+                    if src[4] & !7 != 0 { return None; }
                     *s = Movement { forward: src[0] as i8, right: src[1] as i8,
-                        yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0 };
+                        yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0,
+                        melee: src[4]&4 != 0 };
                 }
                 Body::Input { count: (data.len()/5) as u8, samples }
             }
@@ -185,9 +226,22 @@ impl Packet {
                     (1, t) if newer(tick, t) => Some(t),
                     _ => return None,
                 };
-                Body::Snapshot { accepted, players: [
+                let players = [
                     Player::read(&data[5..5+PLAYER])?, Player::read(&data[5+PLAYER..])?,
-                ] }
+                ];
+                let kills = players.map(|p| p.kills);
+                if players[0].deaths < kills[1] || players[1].deaths < kills[0] { return None; }
+                if kills.iter().any(|&x| x >= ticket.rules.score_limit) {
+                    RoundResult::from_totals(ticket, tick, kills, players.map(|p| p.deaths))?;
+                }
+                Body::Snapshot { accepted, players }
+            }
+            (Seat::Host, 5, 8) => {
+                let read = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+                let kills = [read(0), read(2)];
+                let deaths = [read(4), read(6)];
+                RoundResult::from_totals(ticket, tick, kills, deaths)?;
+                Body::ResultAck { kills, deaths }
             }
             _ => return None,
         };

@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 4 adds the countdown and movement channel.
-pub const SIMULATION_REVISION: u32 = 4;
+/// Shared by all platforms. Revision 5 adds melee and round result acknowledgments.
+pub const SIMULATION_REVISION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
@@ -85,6 +85,7 @@ pub struct Lobby {
     loading: bool,
     barrier: Option<load::Barrier>,
     failure: Option<LoadFailure>,
+    result: Option<crate::play::RoundResult>,
 }
 
 impl Lobby {
@@ -94,7 +95,7 @@ impl Lobby {
             rules: Rules::DUEL,
             guest_present: false,
             ready: [false; 2],
-            loading: false, barrier: None, failure: None,
+            loading: false, barrier: None, failure: None, result: None,
         }
     }
 
@@ -110,6 +111,19 @@ impl Lobby {
         self.loading = false;
         self.barrier = None;
         self.failure = None;
+        self.result = None;
+    }
+
+    pub fn last_result(&self) -> Option<crate::play::RoundResult> { self.result }
+
+    // The host reopens the room only after receiving an exact result echo.
+    // A guest stays in the old round until the new lobby revision arrives.
+    pub(crate) fn finish_round(&mut self, ticket: LoadTicket, result: crate::play::RoundResult) {
+        if result.round != ticket.round || !self.load_status().is_some_and(|s| s.confirmed && s.ticket == ticket) {
+            return;
+        }
+        if ticket.seat == Seat::Host { self.invalidate(); }
+        self.result = Some(result);
     }
 
     /// Call on an actual membership change. An occupied seat must be vacated

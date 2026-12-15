@@ -2283,6 +2283,14 @@ impl World {
                 );
             }
         }
+        // A remote human can have team index 1 and no AI record. Keep
+        // campaign dialogue and NPC drops out of a two-player round.
+        if self.bipeds[target_idx].is_player {
+            if died && !self.bipeds[target_idx].death_flying {
+                self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathQuiet, pos, 0.90);
+            }
+            return;
+        }
         if died {
             let ak = self.ai[target_idx].actor_kind;
             let wk = self.ai[target_idx].weapon_kind;
@@ -3061,113 +3069,121 @@ impl World {
                 }
             }
 
-            // Authentic 1:1 Halo CE Melee (default Left D-Pad):
-            // - Un-scopes and cancels any active reload immediately
-            // - Forward directional cone (2.10 wu reach, LOS-checked, picks closest/most-centered enemy in front)
-            // - Subtle melee lunge magnetism toward enemy in front within 0.7..2.25 wu
-            // - Weapon-authentic damage + instant 1-hit Back-Smack assassination from behind + knockback!
-            if cv.melee && self.bipeds[pi].melee_cooldown == 0 && !self.fp_weapon.unarmed {
-                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                self.bipeds[pi].melee_cooldown = 20;
-                self.bipeds[pi].reload_timer = 0;
-                self.bipeds[pi].zoom_level = 0;
-                self.bipeds[pi].scoped = false;
-                self.fp_weapon.on_melee(wkind);
-
-                let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
-                for (ti, tb) in self.bipeds.iter().enumerate() {
-                    if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
-                        continue;
-                    }
-                    let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
-                    let dx = tc[0] - eye[0];
-                    let dy = tc[1] - eye[1];
-                    let dz = tc[2] - eye[2];
-                    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                    if dist > 2.25 || dz.abs() > 1.35 {
-                        continue;
-                    }
-                    let inv_d = 1.0 / dist.max(0.05);
-                    let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
-                    let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                    if fwd_dot < 0.40 && dist > 0.75 {
-                        continue;
-                    }
-                    if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
-                        continue;
-                    }
-                    let score = dist - fwd_dot * 0.65;
-                    if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
-                        best_m = Some((ti, dist, dir, score));
-                    }
-                }
-
-                let mut melee_hit: Option<(usize, f32, f32)> = None;
-                if let Some((ti, dist, dir, _)) = best_m {
-                    if dist >= 0.70 {
-                        let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
-                        self.bipeds[pi].vel[0] += (dir[0] / hlen) * 3.4;
-                        self.bipeds[pi].vel[1] += (dir[1] / hlen) * 3.4;
-                    }
-                    if dist <= 2.10 {
-                        let ps = self.bipeds[ti].shield;
-                        let ph = self.bipeds[ti].health;
-                        let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
-                        let back_dot = dir[0] * tcy + dir[1] * tsy;
-                        let base_dmg = match wkind {
-                            WeaponKind::RocketLauncher => 60.0,
-                            WeaponKind::SniperRifle => 55.0,
-                            WeaponKind::Pistol | WeaponKind::PlasmaRifle => 50.0,
-                            _ => 45.0,
-                        };
-                        let dmg = if back_dot > 0.35 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
-                            (ps + ph + 25.0).max(250.0)
-                        } else {
-                            base_dmg
-                        };
-                        self.bipeds[ti].apply_damage(dmg);
-                        self.bipeds[ti].hit_flash_ticks = 8;
-                        let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
-                        self.bipeds[ti].vel[0] += (dir[0] / hlen) * 3.2;
-                        self.bipeds[ti].vel[1] += (dir[1] / hlen) * 3.2;
-                        self.bipeds[ti].vel[2] += 0.85;
-                        self.bipeds[ti].on_ground = false;
-                        if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
-                            self.notify_ai_damaged(ti, pi, dmg, ps);
-                        }
-                        let hp = [
-                            self.bipeds[ti].pos[0],
-                            self.bipeds[ti].pos[1],
-                            self.bipeds[ti].pos[2] + 0.48,
-                        ];
-                        self.spawn_particle(hp, [0.0, 0.0, 1.0], if back_dot > 0.35 { 0xFF30_D0FF } else { 0xFF60_F0FF }, 0.09, 8);
-                        if ps > 0.0 && self.bipeds[ti].shield <= 0.0 {
-                            for k in 0..5 {
-                                let a = (k as f32) * 1.2566;
-                                let (sa, ca) = sim_sin_cos(a);
-                                self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
-                            }
-                        }
-                        self.hs_vm.add_explosion_shake(0.18);
-                        melee_hit = Some((ti, ps, ph));
-                        self.last_shot_hit = true;
-                    }
-                }
-                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, if melee_hit.is_some() { 0.95 } else { 0.38 });
-                if let Some((ti, ps, ph)) = melee_hit {
-                    self.emit_damage_audio(ti, ps, ph);
-                    if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
-                        self.record_kill_and_blood(pi, ti, col);
-                    } else if self.bipeds[ti].shield <= 0.0 {
-                        let is_al = self.bipeds[ti].has_alien_blood();
-                        let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
-                        self.spawn_blood_splatter(hp, is_al, false, col);
-                    }
-                }
-            }
+            if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
         }
 
         self.integrate_world(col, Some(cv));
+    }
+
+    // One action path for both simulation modes. Camera and viewmodel
+    // feedback belong only to the participant viewing this world.
+    fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) {
+        let player_team = self.bipeds[pi].team;
+        let local = pi == self.player_index;
+        if self.bipeds[pi].melee_cooldown == 0 && (!local || !self.fp_weapon.unarmed) {
+            let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+            self.bipeds[pi].melee_cooldown = 20;
+            self.bipeds[pi].reload_timer = 0;
+            self.bipeds[pi].zoom_level = 0;
+            self.bipeds[pi].scoped = false;
+            if local { self.fp_weapon.on_melee(wkind); }
+
+            let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
+            for (ti, tb) in self.bipeds.iter().enumerate() {
+                if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
+                    continue;
+                }
+                let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
+                let dx = tc[0] - eye[0];
+                let dy = tc[1] - eye[1];
+                let dz = tc[2] - eye[2];
+                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                if dist > 2.25 || dz.abs() > 1.35 {
+                    continue;
+                }
+                let inv_d = 1.0 / dist.max(0.05);
+                let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+                let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
+                if fwd_dot < 0.40 && dist > 0.75 {
+                    continue;
+                }
+                if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
+                    continue;
+                }
+                let score = dist - fwd_dot * 0.65;
+                if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
+                    best_m = Some((ti, dist, dir, score));
+                }
+            }
+
+            let mut melee_hit: Option<(usize, f32, f32)> = None;
+            if let Some((ti, dist, dir, _)) = best_m {
+                if dist >= 0.70 {
+                    let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                    self.bipeds[pi].vel[0] += (dir[0] / hlen) * 3.4;
+                    self.bipeds[pi].vel[1] += (dir[1] / hlen) * 3.4;
+                }
+                if dist <= 2.10 {
+                    let ps = self.bipeds[ti].shield;
+                    let ph = self.bipeds[ti].health;
+                    let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
+                    let back_dot = dir[0] * tcy + dir[1] * tsy;
+                    let base_dmg = match wkind {
+                        WeaponKind::RocketLauncher => 60.0,
+                        WeaponKind::SniperRifle => 55.0,
+                        WeaponKind::Pistol | WeaponKind::PlasmaRifle => 50.0,
+                        _ => 45.0,
+                    };
+                    let dmg = if back_dot > 0.35 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
+                        (ps + ph + 25.0).max(250.0)
+                    } else {
+                        base_dmg
+                    };
+                    self.bipeds[ti].apply_damage(dmg);
+                    self.bipeds[ti].hit_flash_ticks = 8;
+                    let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                    self.bipeds[ti].vel[0] += (dir[0] / hlen) * 3.2;
+                    self.bipeds[ti].vel[1] += (dir[1] / hlen) * 3.2;
+                    self.bipeds[ti].vel[2] += 0.85;
+                    self.bipeds[ti].on_ground = false;
+                    if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
+                        self.notify_ai_damaged(ti, pi, dmg, ps);
+                    }
+                    let hp = [
+                        self.bipeds[ti].pos[0],
+                        self.bipeds[ti].pos[1],
+                        self.bipeds[ti].pos[2] + 0.48,
+                    ];
+                    self.spawn_particle(hp, [0.0, 0.0, 1.0], if back_dot > 0.35 { 0xFF30_D0FF } else { 0xFF60_F0FF }, 0.09, 8);
+                    if ps > 0.0 && self.bipeds[ti].shield <= 0.0 {
+                        for k in 0..5 {
+                            let a = (k as f32) * 1.2566;
+                            let (sa, ca) = sim_sin_cos(a);
+                            self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
+                        }
+                    }
+                    if local { self.hs_vm.add_explosion_shake(0.18); }
+                    melee_hit = Some((ti, ps, ph));
+                    if local { self.last_shot_hit = true; }
+                }
+            }
+            let volume = if melee_hit.is_some() { 0.95 } else { 0.38 };
+            if local {
+                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, volume);
+            } else {
+                self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, eye, volume);
+            }
+            if let Some((ti, ps, ph)) = melee_hit {
+                self.emit_damage_audio(ti, ps, ph);
+                if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                    self.record_kill_and_blood(pi, ti, col);
+                } else if self.bipeds[ti].shield <= 0.0 {
+                    let is_al = self.bipeds[ti].has_alien_blood();
+                    let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
+                    self.spawn_blood_splatter(hp, is_al, false, col);
+                }
+            }
+        }
     }
 
     // All owners submit movement before this single shared step. Offline use
@@ -3310,7 +3326,7 @@ impl World {
             if b.needler_ramp > 0 && b.fire_cooldown == 0 && !offline.is_some_and(|cv| cv.fire) {
                 b.needler_ramp = b.needler_ramp.saturating_sub(1);
             }
-            if b.weapon_bloom > 0.0 && !cv.fire {
+            if b.weapon_bloom > 0.0 && !offline.is_some_and(|cv| cv.fire) {
                 let dec = b.current_weapon_spec().bloom_decay_per_tick;
                 b.weapon_bloom = (b.weapon_bloom - dec).max(0.0);
             }

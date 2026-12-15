@@ -26,7 +26,7 @@ impl From<ControlValues> for Movement {
         Self {
             forward: axis(cv.move_forward), right: axis(cv.move_right),
             yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
-            jump: cv.jump, crouch: cv.crouch,
+            jump: cv.jump, crouch: cv.crouch, melee: cv.melee,
         }
     }
 }
@@ -37,7 +37,7 @@ impl From<Movement> for ControlValues {
         ControlValues {
             move_forward: axis(input.forward), move_right: axis(input.right),
             look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
-            jump: input.jump, crouch: input.crouch,
+            jump: input.jump, crouch: input.crouch, melee: input.melee,
             ..ControlValues::default()
         }
     }
@@ -218,6 +218,7 @@ pub struct Duel<'a> {
     world: &'a mut World,
     col: CollisionWorld<'a>,
     humans: [Human; 2],
+    footsteps: [u8; 2],
     starts: Starts,
 }
 
@@ -276,7 +277,7 @@ impl<'a> Duel<'a> {
             world.bipeds[slot(seat)] = spawn(seat, starts.entries[index]);
             Human { next_start: index + 1, ..Human::default() }
         });
-        Ok(Self { world, col, humans, starts })
+        Ok(Self { world, col, humans, starts, footsteps: [0; 2] })
     }
 
     pub fn world(&self) -> &World { self.world }
@@ -291,6 +292,7 @@ impl<'a> Duel<'a> {
         }
         if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
         w.audio_queue.clear_tick();
+        w.step_announcer_and_mp_hud();
         w.last_shot_hit = false;
         w.aim_assist_active = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
@@ -301,6 +303,24 @@ impl<'a> Duel<'a> {
             let cv = ControlValues::from(input);
             b.apply_look(cv, false);
             b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
+        }
+        // Resolve action edges only on the authoritative tick. Both players
+        // have updated their facing before any contacts are evaluated.
+        for (i, input) in [frame.host, frame.guest].into_iter().enumerate() {
+            let b = &mut w.bipeds[i];
+            let moving = b.health > 0. && b.on_ground && b.vel[0]*b.vel[0] + b.vel[1]*b.vel[1] > 0.35;
+            let timer = &mut self.footsteps[i];
+            if !moving { *timer = 4; }
+            else if *timer == 0 {
+                w.audio_queue.push_3d(pack_format::SoundId::Footstep, b.pos, 0.45);
+                *timer = 13;
+            } else { *timer -= 1; }
+            b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+            if !input.melee || b.health <= 0. || w.mp_winner >= 0 { continue; }
+            let eye = b.eye_pos();
+            let (sy, cy) = crate::sim_sin_cos(b.yaw);
+            let (sp, cp) = crate::sim_sin_cos(b.pitch);
+            w.player_melee(i, eye, [cy * cp, sy * cp, sp], self.col);
         }
         w.integrate_world(self.col, None);
         for seat in SEATS { self.update_life(seat); }

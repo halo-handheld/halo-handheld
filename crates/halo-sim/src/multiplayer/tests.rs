@@ -405,3 +405,73 @@ fn mp08c_guest_orders_snapshots_and_input_history_across_tick_wrap() {
     assert_eq!(guest.world().tick_count, 0);
     assert_eq!(emit(&mut guest, 442).tick, 2);
 }
+
+#[test]
+fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    for winner in SEATS {
+        let i = slot(winner);
+        let mut duel = duel(&mut wh, &tris, Seat::Host);
+        // Start the test one point short of the agreed limit. The real
+        // participant action below must register the last point exactly once.
+        duel.world.bipeds[i].kills = 14;
+        duel.world.bipeds[1-i].deaths = 14;
+        duel.humans[1-i].deaths = 14;
+        duel.world.bipeds[i].pos = [0., 0., 0.04];
+        duel.world.bipeds[1-i].pos = [1., 0., 0.04];
+        let mut guest = driver(&mut wg, &tris, Seat::Guest);
+        let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
+        let mut host = PreparedDuel { duel, ticket }.into_network();
+        let init = start_host(&mut host);
+        guest.receive(5, Packet { tick: 78, body: Body::Countdown, ..init });
+        emit(&mut guest, 5);
+        guest.receive(410, init);
+        let action = Movement { melee: true, ..Movement::default() };
+        assert!(!action.held().melee);
+        if winner == Seat::Guest {
+            let input = Packet { start: init.start, tick: 0, body: Body::Input { count: 1, samples: [action; 3] } };
+            host.receive(3010, input);
+            host.receive(3011, input);
+        }
+        let mv = if winner == Seat::Host { action } else { Movement::default() };
+        let lost = host.step(3033, mv).unwrap().unwrap();
+        assert_eq!(host.phase(), PlayPhase::Results);
+        assert_eq!(host.world().tick_count, 1);
+        assert_eq!(host.world().mp_winner, i as i8);
+        let sounds = host.world().audio_queue.slice();
+        assert!(sounds.iter().any(|e| e.sound_id == pack_format::SoundId::ChiefDeathQuiet
+            && e.is_2d == (winner == Seat::Guest)));
+        assert!(!sounds.iter().any(|e| matches!(e.sound_id,
+            pack_format::SoundId::EliteDeath | pack_format::SoundId::DialogCombat)));
+        assert_eq!(host.confirmed_result(), None);
+        assert_eq!(host.step(3200, action), Ok(None));
+        let retry = emit(&mut host, 3233);
+        assert_eq!(retry, lost);
+        let mut buf = [0; halo_net::play::MAX_BYTES];
+        let received = Packet::decode(guest.ticket(), retry.encode(ticket, &mut buf).unwrap()).unwrap();
+        guest.receive(650, received);
+        guest.receive(650, received);
+        guest.receive(651, init);
+        assert_eq!(guest.phase(), PlayPhase::Results);
+        assert_eq!(guest.world().mp_winner, i as i8);
+        assert_eq!(guest.world().bipeds[i].kills, 15);
+        assert_eq!(guest.world().bipeds[1-i].deaths, 15);
+        assert_eq!(guest.world().tick_count, 1);
+        let ack = emit(&mut guest, 652);
+        host.receive(3250, Packet { tick: 2, ..ack });
+        host.receive(3250, Packet { body: Body::ResultAck { kills: [15, 1], deaths: [1, 15] }, ..ack });
+        assert_eq!(host.confirmed_result(), None);
+        let repeated = emit(&mut guest, 852);
+        assert_eq!(repeated, ack);
+        let echoed = Packet::decode(ticket, repeated.encode(guest.ticket(), &mut buf).unwrap()).unwrap();
+        host.receive(3450, echoed);
+        host.receive(3450, echoed);
+        assert_eq!(host.confirmed_result(), guest.confirmed_result());
+        assert_eq!(host.confirmed_result().unwrap().winner, winner);
+        assert_eq!(host.step(3451, action), Ok(None));
+        assert_eq!(host.world().tick_count, 1);
+        assert_eq!(host.world().bipeds[i].kills, 15);
+    }
+}

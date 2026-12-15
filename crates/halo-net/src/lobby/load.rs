@@ -89,6 +89,7 @@ impl Lobby {
 
     pub(super) fn install_load(&mut self, ticket: LoadTicket, now: u32) {
         self.loading = true;
+        self.result = None;
         self.failure = None;
         self.barrier = Some(Barrier {
             status: LoadStatus { ticket, local_loaded: false, peer_loaded: false, confirmed: false },
