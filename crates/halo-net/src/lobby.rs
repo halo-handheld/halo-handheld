@@ -8,6 +8,9 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
+/// Shared by all platforms. Revision 2 requires map-bound Slayer starts.
+pub const SIMULATION_REVISION: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
     Host,

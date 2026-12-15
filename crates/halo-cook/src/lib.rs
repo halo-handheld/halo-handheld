@@ -261,6 +261,20 @@ fn align16(buf: &mut Vec<u8>) {
     }
 }
 
+/// Run once on the final geometry bytes. Campaign packs retain their original layout.
+pub fn append_slayer_starts(
+    map: &halo_tags::HaloMap, bsp: usize, pack: &mut Vec<u8>,
+) -> Result<usize, String> {
+    use pack_format::{campaign::{mission_by_code, MpMatchConfig}, slayer};
+    let Some(mission) = mission_by_code(&map.header.name) else { return Ok(0) };
+    if !MpMatchConfig::is_mp_mission(mission.id) || bsp != 0 { return Ok(0); }
+    let rows = map.slayer_starts(0)?;
+    let tail = slayer::encode(mission.id, pack, &rows)
+        .map_err(|err| format!("{} Slayer starts: {err:?}", mission.code))?;
+    pack.extend_from_slice(&tail);
+    Ok(rows.len())
+}
+
 pub fn cook_bsp(bsp: &BspSection, opts: &CookOptions) -> Result<(Vec<u8>, CookStats), String> {
     cook_bsp_with_pathfinding(bsp, opts, None)
 }

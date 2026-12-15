@@ -3,7 +3,7 @@
 //! The local seat selects the camera and HUD. Simulation order is always fixed.
 use super::{Biped, CollisionWorld, ControlValues, World, collision, PLAYER_HEIGHT_STAND};
 use halo_net::lobby::{Capabilities, Rules, Seat};
-use pack_format::campaign::{MpMatchConfig, SlayerStart};
+use pack_format::{campaign::{MpMatchConfig, SlayerStart}, slayer};
 
 const SEATS: [Seat; 2] = [Seat::Host, Seat::Guest];
 const RESPAWN_TICKS: u16 = 90;
@@ -61,6 +61,8 @@ pub struct Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuelError {
     UnsupportedRules,
+    InvalidStarts(slayer::Error),
+    InvalidBsp,
     NoSpawnPair,
     UnexpectedTick { expected: u32 },
     RoundOver,
@@ -88,18 +90,20 @@ fn spawn(seat: Seat, start: SlayerStart) -> Biped {
 /// Both retail BSPs have fewer than 32 eligible Slayer locations. Do floor
 /// queries once at load time. Retrying an occupied start only scans this pool.
 struct Starts {
-    entries: [SlayerStart; 32],
+    entries: [SlayerStart; slayer::MAX_STARTS],
     len: usize,
 }
 
 impl Starts {
-    fn load(source: &[SlayerStart], col: CollisionWorld<'_>) -> Result<Self, DuelError> {
-        let first = *source.first().ok_or(DuelError::NoSpawnPair)?;
-        let mut pool = Self { entries: [first; 32], len: 0 };
-        if source.len() > pool.entries.len() || col.tris.is_empty() {
+    fn load(
+        mut source: impl ExactSizeIterator<Item = SlayerStart>, col: CollisionWorld<'_>,
+    ) -> Result<Self, DuelError> {
+        if source.len() > slayer::MAX_STARTS || col.tris.is_empty() {
             return Err(DuelError::NoSpawnPair);
         }
-        for &start in source {
+        let first = source.next().ok_or(DuelError::NoSpawnPair)?;
+        let mut pool = Self { entries: [first; slayer::MAX_STARTS], len: 0 };
+        for start in core::iter::once(first).chain(source) {
             let [x, y, z] = start.position;
             // Reject malformed data before grid indexing or angle reduction.
             if !start.position.into_iter().all(f32::is_finite)
@@ -158,6 +162,25 @@ impl<'a> Duel<'a> {
     pub fn start(
         world: &'a mut World, rules: Rules, local: Seat,
         locations: &[SlayerStart], col: CollisionWorld<'a>,
+    ) -> Result<Self, DuelError> {
+        Self::start_rows(world, rules, local, locations.iter().copied(), col)
+    }
+
+    /// Validate the same bytes used for collision before publishing either
+    /// player. Handheld loaders must still compare the round's full manifest.
+    pub fn from_bsp(
+        world: &'a mut World, rules: Rules, local: Seat, pack: &'a [u8],
+    ) -> Result<Self, DuelError> {
+        let (base, table) = slayer::split(rules.map as u8, pack).map_err(DuelError::InvalidStarts)?;
+        let header = pack_format::validate_bsp(base).map_err(|_| DuelError::InvalidBsp)?;
+        let (ch, cells, tris) = pack_format::pack_collision(base, header).ok_or(DuelError::InvalidBsp)?;
+        let col = CollisionWorld::from_pack(ch, cells, tris);
+        Self::start_rows(world, rules, local, table.iter(), col)
+    }
+
+    fn start_rows(
+        world: &'a mut World, rules: Rules, local: Seat,
+        locations: impl ExactSizeIterator<Item = SlayerStart>, col: CollisionWorld<'a>,
     ) -> Result<Self, DuelError> {
         if !rules.valid() || !Capabilities::DUEL.supports(rules) {
             return Err(DuelError::UnsupportedRules);

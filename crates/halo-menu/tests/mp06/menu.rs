@@ -320,3 +320,21 @@ fn mp06d_host_restricts_drafts_to_shared_maps_and_paged_rooms_preserve_focus() {
     assert_eq!(device(|d| d.selected.unwrap().name), *b"HP000010");
     ui.tap(CIRCLE);
 }
+
+#[test]
+fn mp08a_missing_start_tables_show_a_pack_error_before_wlan() {
+    let _guard = setup();
+    let mut scratch = Scratch::new();
+    let mut ui = Console::new(&mut scratch);
+    card(|c| {
+        for (name, file) in &mut c.files {
+            if name.ends_with("/bsp0.hpak") {
+                file.truncate(file.len() - pack_format::slayer::TAIL_BYTES);
+            }
+        }
+    });
+    ui.tap(DOWN);
+    ui.tap(CROSS);
+    assert!(ui.has("UPDATE BSP0.HPAK STARTS"));
+    assert!(calls().is_empty());
+}

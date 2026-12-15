@@ -359,10 +359,18 @@ fn main() {
                 bsp_opts.view_config = ViewConfig::PILLAR_OF_AUTUMN;
             }
             let pf = extract_pathfinding(&map, bi).ok();
-            let (pack, stats) = cook_bsp_with_pathfinding(bsp, &bsp_opts, pf.as_ref()).unwrap_or_else(|e| {
+            let (mut pack, mut stats) = cook_bsp_with_pathfinding(bsp, &bsp_opts, pf.as_ref()).unwrap_or_else(|e| {
                 eprintln!("Cook failed for BSP {}: {}", bi, e);
                 process::exit(1);
             });
+            let starts = halo_cook::append_slayer_starts(&map, bi, &mut pack).unwrap_or_else(|e| {
+                eprintln!("Cook failed for BSP {}: {}", bi, e);
+                process::exit(1);
+            });
+            if starts != 0 {
+                println!("Packaged {starts} Slayer starts in BSP {bi}");
+            }
+            stats.pack_bytes = pack.len();
             let out_path = Path::new(&dir).join(format!("bsp{}.hpak", bi));
             fs::write(&out_path, &pack).unwrap();
             let mb = stats.pack_bytes as f64 / (1024.0 * 1024.0);

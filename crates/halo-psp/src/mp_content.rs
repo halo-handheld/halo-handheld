@@ -1,16 +1,15 @@
 //! Read each installed multiplayer pack once before opening WLAN. Keep only
 //! Catalog for the menu visit. No pack reads in the lobby or network tick.
 use core::mem::size_of;
-use halo_net::lobby::{Manifest, Maps, Map, Capabilities};
+use halo_net::lobby::{Manifest, Maps, Map, Capabilities, SIMULATION_REVISION};
 use pack_format::{
     campaign::mission_by_id,
+    slayer::{self, Fingerprint},
     prop_pack::{self, PackObjectName, PackPropModel, PackPropPlacement, PackPropTex, PropPackHeader},
     PackCluster, PackCollisionHeader, PackModel, PackModelTexture, PackTexture,
 };
 use psp::sys::{self, IoOpenFlags, IoWhence};
 
-// Bump independently of the packet format when network simulation changes.
-const SIMULATION_REVISION: u32 = 1;
 const PACKS: [&str; 3] = ["bsp0.hpak", "shared.hpak", "props.hpak"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +19,7 @@ pub enum Failure {
     Size,
     Read(i32),
     Header,
+    Starts(slayer::Error),
     Close(i32),
 }
 
@@ -54,27 +54,24 @@ impl Catalog {
     }
 }
 
-// FNV-1a is an inexpensive compatibility check, never authentication.
-// Include map identity and file boundaries before hashing the complete bytes.
-fn update(mut hash: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes { hash = (hash ^ b as u32).wrapping_mul(0x0100_0193); }
-    hash
-}
-
+// Hash each file once. Frame the three full-file hashes with their names,
+// lengths and map ID. Retain only the resulting compatibility digest.
 fn fingerprint(map: Map, scratch: &mut [u8]) -> Digest {
     let id = map as u8;
-    let mut hash = update(0x811c_9dc5, &[id]);
+    let mut hash = Fingerprint::EMPTY.extend(&[id]);
     let mut buf = [0; 96];
     for file in PACKS {
         let path = crate::build_mission_path(mission_by_id(id).code, file, &mut buf);
-        hash = read_pack(path, file, update(hash, file.as_bytes()), scratch)
+        let (size, digest) = read_pack(path, file, id, scratch)
             .map_err(|reason| Problem { file, reason })?;
+        hash = hash.extend(file.as_bytes()).extend(&size.to_le_bytes()).extend(&digest.to_le_bytes());
     }
-    Ok(hash.max(1)) // Zero means unavailable in the lobby protocol.
+    Ok(hash.value().max(1)) // Zero means unavailable in the lobby protocol.
 }
 
-fn read_pack(path: &[u8], file: &str, mut hash: u32, scratch: &mut [u8]) -> Result<u32, Failure> {
-    if scratch.len() < size_of::<PropPackHeader>() || scratch.as_ptr() as usize % 4 != 0 {
+fn read_pack(path: &[u8], file: &str, id: u8, scratch: &mut [u8]) -> Result<(u32, u32), Failure> {
+    if scratch.len() < size_of::<PropPackHeader>().max(slayer::TAIL_BYTES)
+        || scratch.as_ptr() as usize % 4 != 0 {
         return Err(Failure::Scratch);
     }
     let fd = unsafe { sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0) };
@@ -90,25 +87,43 @@ fn read_pack(path: &[u8], file: &str, mut hash: u32, scratch: &mut [u8]) -> Resu
         if size <= 0 || size > cap || unsafe { sys::sceIoLseek(fd, 0, IoWhence::Set) } != 0 {
             return Err(Failure::Size);
         }
-        hash = update(hash, &(size as u32).to_le_bytes());
-        let mut remaining = size as usize;
-        while remaining != 0 {
-            let count = remaining.min(scratch.len()).min(32 * 1024);
+        let read_exact = |dst: &mut [u8]| -> Result<(), Failure> {
             let mut got = 0;
-            while got < count {
+            while got < dst.len() {
                 let n = unsafe {
-                    sys::sceIoRead(fd, scratch[got..].as_mut_ptr().cast(), (count - got) as u32)
+                    sys::sceIoRead(fd, dst[got..].as_mut_ptr().cast(), (dst.len() - got) as u32)
                 };
-                if n <= 0 || n as usize > count - got { return Err(Failure::Read(n)); }
+                if n <= 0 || n as usize > dst.len() - got { return Err(Failure::Read(n)); }
                 got += n as usize;
             }
-            if remaining == size as usize && !valid_header(file, &scratch[..count], remaining) {
+            Ok(())
+        };
+        let is_bsp = file == "bsp0.hpak";
+        let body = if is_bsp {
+            (size as usize).checked_sub(slayer::TAIL_BYTES).filter(|&len| len > 0)
+                .ok_or(Failure::Starts(slayer::Error::Missing))?
+        } else {
+            size as usize
+        };
+        let mut hash = Fingerprint::EMPTY;
+        let mut remaining = body;
+        while remaining > 0 {
+            let count = remaining.min(scratch.len()).min(32 * 1024);
+            let bytes = &mut scratch[..count];
+            read_exact(bytes)?;
+            if remaining == body && !valid_header(file, bytes, body) {
                 return Err(Failure::Header);
             }
-            hash = update(hash, &scratch[..count]);
+            hash = hash.extend(bytes);
             remaining -= count;
         }
-        Ok(hash)
+        if is_bsp {
+            let tail = &mut scratch[..slayer::TAIL_BYTES];
+            read_exact(tail)?;
+            slayer::verify_tail(id, body, hash, tail).map_err(Failure::Starts)?;
+            hash = hash.extend(tail);
+        }
+        Ok((size as u32, hash.value()))
     })();
     let closed = unsafe { sys::sceIoClose(fd) };
     if closed < 0 && result.is_ok() { return Err(Failure::Close(closed)); }

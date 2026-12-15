@@ -47,8 +47,10 @@ dependencies = [
 name = "halo-menu"
 version = "0.1.0"
 dependencies = [
+ "halo-cook",
  "halo-net",
  "halo-sim",
+ "halo-tags",
  "pack-format",
 ]
 

@@ -3,6 +3,7 @@ extern crate self as psp;
 #[path = "../../halo-psp/src/mp_content.rs"]
 mod content;
 use content::{Catalog, Failure};
+use pack_format::{campaign::mission_by_id, slayer::{self, TAIL_BYTES}};
 use halo_menu::lobby::{protocol::{Admission, Map, Guest, Message, Refusal, MAX_PACKET},
                        Lobby, Rules};
 #[path = "mp06/card.rs"]
@@ -102,7 +103,133 @@ fn mp06c_installed_pack_preflight_when_test_directory_is_supplied() {
     let Some(root) = std::env::var_os("HALO_TEST_PACKS") else { return };
     install(Some(root.into()));
     let packs = prepare();
-    assert_ne!(packs.maps[Map::BattleCreek].unwrap(), 0);
-    assert_ne!(packs.maps[Map::BloodGulch].unwrap(), 0);
+    for map in Map::ALL {
+        let key = format!("{}/bsp0.hpak", mission_by_id(map as u8).code);
+        // Older installed packs can still play offline. Network preflight must
+        // flag their missing table explicitly, even if both consoles lack it.
+        let legacy = card(|c| matches!(slayer::split(map as u8, &c.files[&key]),
+                                       Err(slayer::Error::Missing)));
+        if legacy {
+            let issue = packs.maps[map].unwrap_err();
+            assert_eq!(issue.file, "bsp0.hpak");
+            assert_eq!(issue.reason, Failure::Starts(slayer::Error::Missing));
+            assert_eq!(packs.manifest().maps[map], 0);
+        } else {
+            assert_ne!(packs.maps[map].unwrap(), 0);
+        }
+    }
+    assert_eq!(prepare().manifest(), packs.manifest());
+}
+
+#[test]
+fn mp08a_preflight_rejects_stale_truncated_or_swapped_starts_per_map() {
+    let key = "beavercreek/bsp0.hpak";
+    for (fault, expected) in [
+        ("missing", slayer::Error::Missing), ("truncated", slayer::Error::Missing),
+        ("swapped", slayer::Error::WrongMap), ("bsp", slayer::Error::WrongMap),
+        ("version", slayer::Error::Version), ("count", slayer::Error::Count),
+        ("length", slayer::Error::Length), ("coordinate", slayer::Error::Checksum),
+        ("geometry", slayer::Error::Checksum),
+    ] {
+        install(None);
+        card(|c| {
+            let other = c.files["bloodgulch/bsp0.hpak"].clone();
+            let file = c.files.get_mut(key).unwrap();
+            let at = file.len() - TAIL_BYTES;
+            match fault {
+                "missing" => file.truncate(at),
+                "truncated" => { file.pop(); }
+                "swapped" => file[at..].copy_from_slice(&other[at..]),
+                "bsp" => file[at + 6] = 1,
+                "version" => file[at + 4] += 1,
+                "count" => file[at + 7] = 255,
+                "length" => file[at + 8] ^= 1,
+                "coordinate" => file[at + 12] ^= 1,
+                "geometry" => file[at - 1] ^= 1,
+                _ => unreachable!(),
+            }
+            c.max_read = Some(17);
+        });
+        let packs = prepare();
+        assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().reason, Failure::Starts(expected), "{fault}");
+        assert_eq!(packs.manifest().available(), Map::BloodGulch.mask());
+    }
+}
+
+#[test]
+fn mp08a_valid_but_different_pool_refuses_only_that_map_and_old_build_is_blocked() {
+    install(None);
+    let first = prepare().manifest();
+    assert_eq!(first.simulation, 2);
+    let mut old = first;
+    old.simulation -= 1;
+    assert_eq!(first.check(old, Rules::DUEL), Err(Refusal::Simulation));
+    card(|c| {
+        let bytes = c.files.get_mut("beavercreek/bsp0.hpak").unwrap();
+        let (base, table) = slayer::split(Map::BattleCreek as u8, bytes).unwrap();
+        let mut rows: Vec<_> = table.iter().collect();
+        rows[0].facing = 0.5;
+        let new_tail = slayer::encode(Map::BattleCreek as u8, base, &rows).unwrap();
+        let at = base.len();
+        bytes[at..].copy_from_slice(&new_tail);
+    });
+    let changed = prepare().manifest();
+    assert_eq!(changed.available(), first.available());
+    assert_eq!(first.check(changed, Rules::DUEL), Err(Refusal::Map));
+    assert_eq!(first.check(changed, Rules { map: Map::BloodGulch, ..Rules::DUEL }), Ok(()));
+}
+
+#[test]
+fn mp08a_source_to_pack_to_lobby_and_duel_for_both_installed_maps() {
+    use halo_net::lobby::Seat;
+    use halo_sim::{World, multiplayer::{Duel, DuelError, Frame}};
+    let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
+    let packs = std::env::var_os("HALO_TEST_PACKS").expect("set HALO_TEST_PACKS with HALO_AUDIT_MAPS");
+    install(Some(packs.into()));
+    for (map, count) in [(Map::BattleCreek, 22), (Map::BloodGulch, 16)] {
+        let id = map as u8;
+        let code = mission_by_id(id).code;
+        let scenario = halo_tags::HaloMap::open(format!("{maps}/{code}.map")).unwrap();
+        let key = format!("{code}/bsp0.hpak");
+        // Exercise the real writer on a private copy, even after a future recook.
+        card(|c| {
+            let bytes = c.files.get_mut(&key).unwrap();
+            match slayer::split(id, bytes) {
+                Ok((base, _)) => { let at = base.len(); bytes.truncate(at); }
+                Err(slayer::Error::Missing) => {}
+                Err(e) => panic!("bad installed table for {code}: {e:?}"),
+            }
+            let base_len = bytes.len();
+            assert_eq!(halo_cook::append_slayer_starts(&scenario, 0, bytes).unwrap(), count);
+            assert_eq!(bytes.len(), base_len + TAIL_BYTES);
+            // Existing offline BSP readers can still use the complete file.
+            pack_format::validate_bsp(bytes).unwrap();
+            let (base, table) = slayer::split(id, bytes).unwrap();
+            assert_eq!(base.len(), base_len);
+            assert_eq!(table.iter().collect::<Vec<_>>(), scenario.slayer_starts(0).unwrap());
+            let mut world = World::new([99.; 3], 0.);
+            world.tick_count = 101;
+            let rules = Rules { map, ..Rules::DUEL };
+            for (requested, pack, reason) in [
+                (map.other(), &bytes[..], slayer::Error::WrongMap),
+                (map, base, slayer::Error::Missing),
+            ] {
+                let bad = Rules { map: requested, ..rules };
+                assert!(matches!(Duel::from_bsp(&mut world, bad, Seat::Host, pack),
+                                 Err(DuelError::InvalidStarts(err)) if err == reason));
+                assert_eq!(world.tick_count, 101);
+            }
+            let mut duel = Duel::from_bsp(&mut world, rules, Seat::Guest, bytes).unwrap();
+            for tick in 0..30 {
+                duel.advance(Frame { tick, ..Frame::default() }).unwrap();
+            }
+            assert_eq!(duel.world().tick_count, 30);
+            assert_eq!(duel.world().wall_crossings, 0);
+            assert_ne!(duel.player(Seat::Host).pos, duel.player(Seat::Guest).pos);
+            assert!(duel.world().bipeds[..2].iter().all(|b| b.is_player && b.health > 0.));
+        });
+    }
+    let packs = prepare();
+    for map in Map::ALL { assert_ne!(packs.maps[map].unwrap(), 0); }
     assert_eq!(prepare().manifest(), packs.manifest());
 }

@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-07 human simulation
+# Multiplayer handoff · MP-08a packaged Slayer starts
 
-**Resume at MP-08a.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08b.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,9 +21,20 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08a · Packaged Slayer starts and compatibility
+
+The [BSP writer](crates/halo-cook/src/main.rs) appends a [528-byte Slayer table](crates/pack-format/src/slayer.rs) to BSP 0 for Battle Creek and Blood Gulch. It stores up to 32 scenario rows in order, a version, mission, BSP, base length and checksum. Existing geometry offsets and campaign files stay unchanged. The [portable simulation](crates/halo-sim/src/multiplayer.rs) can now use `Duel::from_bsp` to validate the map, collision and starts before resetting the world.
+
+- [PSP preflight](crates/halo-psp/src/mp_content.rs) checks the table during the existing file scan. It keeps the 16 KiB scratch allocation and one open file. A bad table disables only its map. An old BSP remains usable offline. Network setup reports `UPDATE BSP0.HPAK STARTS` if both tables are missing.
+- HPLB wire version stays at 1. Simulation revision 2 requires the new checks. Fully valid packs with different starts still produce different lobby digests. Each handheld will eventually need a shared simulation digest independent of rendering data.
+- Host tests used in-memory copies of the existing BSPs. All 230 tests passed after integrating main through `310c80d` in `efb5a74`, including six new MP-08a tests. The [map test](crates/halo-menu/tests/mp06c_content.rs) round-tripped all 22 Battle Creek and 16 Blood Gulch rows and simulated 30 ticks per map. Run the commands under MP-07 with filter `mp08a_` or omit the filter for the full suite.
+- The installed files are unchanged. When device work resumes, regenerate BSP 0 for both multiplayer maps from this branch and use matching packs on both devices. No PSP build, cook to disk, staging, WLAN test or install was performed. Lobby Start remains locked.
+
+**Next checkpoint MP-08b** will coordinate both loaders, recheck the chosen content against the agreed manifest and handle cancellation, timeouts and late messages. Keep an earlier round’s messages from starting a new round.
+
 ## MP-07 · Two human slots in one simulation
 
-Synced committed main through `a23406c` into this branch at `ffc78c4`. Gemini still has work in the main checkout. Compare this branch’s `World::integrate_world` with the end of `tick_controls_world` on main at reconciliation. In particular, preserve the new collision argument to `step_pickups` if present in main and keep that single-player call inside the offline branch.
+The main sync at `efb5a74` reconciled Gemini’s kill feed initialization and collision-aware `step_pickups` with the human constructor and offline tick.
 
 - [Duel](crates/halo-sim/src/multiplayer.rs) borrows the existing world and collision data. It validates FFA rules, bots off and two usable starts before resetting the world in place. Start it before applying map-specific settings. The host always owns slot 0 and the guest owns slot 1. The viewer selects the local HUD, camera and helmet sounds.
 - On each device, map controls and apply local look preferences before converting to `Movement`. One `Frame` contains both owners' movement, look, jump and crouch. Call `Duel::advance` once per 30 Hz simulation step. Duplicates and gaps leave the world unchanged. The network layer still needs missing-input handling. Avoid running the offline world tick or bot round loop alongside the duel.
@@ -42,8 +53,6 @@ python3 tools/dev.py temp
 CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test mp07_
 python3 tools/dev.py temp
 ```
-
-**Next checkpoint MP-08a** will package the filtered starts for the handheld loader and bind them to the selected map's content digest. Test a missing or stale pool before enabling any loading transition. Keep the room guard until a complete round works.
 
 ## MP-06d · Connected menu and setup-only launch guard
 
@@ -152,7 +161,6 @@ python3 tools/dev.py temp
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
 | MP-06 validation | Deferred until device testing is authorized. | Verify the menu, radio handshake, 480×272 layout, cancellation and repeat joins on PPSSPP and two PSPs. Keep match launch blocked. |
-| MP-08a | Package Slayer starts, validate map identity and update compatibility checks. | Host tests round-trip both pools and reject mismatched or missing content. |
 | MP-08b | Add a load barrier and cancellation for both seats. | Neither seat can start alone and both return safely on failure. |
 | MP-08c | Exchange inputs and authoritative snapshots. | Paired replay survives gaps, duplicates, reordering and role swaps. |
 | MP-08d | Connect gameplay actions, participant scoring, results and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |

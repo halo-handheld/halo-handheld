@@ -29,6 +29,7 @@ fn problem(issue: Problem) -> &'static str {
         ("bsp0.hpak", Failure::Open(_)) => "CANNOT OPEN BSP0.HPAK",
         ("shared.hpak", Failure::Open(_)) => "CANNOT OPEN SHARED.HPAK",
         ("props.hpak", Failure::Open(_)) => "CANNOT OPEN PROPS.HPAK",
+        ("bsp0.hpak", Failure::Starts(_)) => "UPDATE BSP0.HPAK STARTS",
         ("bsp0.hpak", _) => "CHECK BSP0.HPAK DATA",
         ("shared.hpak", _) => "CHECK SHARED.HPAK DATA",
         ("props.hpak", _) => "CHECK PROPS.HPAK DATA",

@@ -6,6 +6,7 @@ pub mod campaign;
 pub mod fp_pack;
 pub mod prop_pack;
 pub mod script_pack;
+pub mod slayer;
 pub mod hud_pack;
 pub mod ui_pack;
 

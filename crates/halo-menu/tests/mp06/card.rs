@@ -90,6 +90,13 @@ pub(super) fn install(root: Option<PathBuf>) {
                     buf[4..8].copy_from_slice(&version.to_le_bytes());
                     buf[8..12].copy_from_slice(&1u32.to_le_bytes());
                     buf[12..16].copy_from_slice(&1024u32.to_le_bytes());
+                    if file == "bsp0.hpak" {
+                        use pack_format::{campaign::{mission_by_code, SlayerStart}, slayer};
+                        let id = mission_by_code(code).unwrap().id;
+                        let rows = [-4., 4.].map(|x| SlayerStart { position: [x, 0., 0.], facing: 0. });
+                        let tail = slayer::encode(id, &buf, &rows).unwrap();
+                        buf.extend_from_slice(&tail);
+                    }
                     buf
                 };
                 c.files.insert(name, data);

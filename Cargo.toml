@@ -45,6 +45,7 @@ halo-sim = { path = "crates/halo-sim" }
 halo-net = { path = "crates/halo-net" }
 halo-menu = { path = "crates/halo-menu" }
 halo-tags = { path = "crates/halo-tags" }
+halo-cook = { path = "crates/halo-cook" }
 
 [profile.release]
 opt-level = 3

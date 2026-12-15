@@ -9,3 +9,7 @@ publish.workspace = true
 halo-net.workspace = true
 pack-format.workspace = true
 halo-sim.workspace = true
+
+[dev-dependencies]
+halo-cook.workspace = true
+halo-tags.workspace = true
