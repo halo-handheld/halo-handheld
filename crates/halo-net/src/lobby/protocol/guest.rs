@@ -49,6 +49,11 @@ impl<A: Copy + Eq> Guest<A> {
         self
     }
 
+    pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
+        (self.phase == Phase::Joined && ticket.seat == Seat::Guest && ticket.attempt == self.attempt
+            && ticket.session == self.session && ticket.revision == self.revision).then_some(self.host)
+    }
+
     pub fn phase(&self) -> Phase { self.phase }
     pub fn host(&self) -> A { self.host }
 

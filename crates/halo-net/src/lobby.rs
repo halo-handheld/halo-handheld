@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 3 adds round-bound loading acknowledgments.
-pub const SIMULATION_REVISION: u32 = 3;
+/// Shared by all platforms. Revision 4 adds the countdown and movement channel.
+pub const SIMULATION_REVISION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

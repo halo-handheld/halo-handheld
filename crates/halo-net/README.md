@@ -8,6 +8,7 @@
 | [Content](src/lobby/content.rs) | Typed map identities, map-indexed digests and negotiated capabilities |
 | [Protocol](src/lobby/protocol.rs) | Versioned little-endian messages, host admission, guest confirmation and expiration |
 | [Transport](src/transport.rs) | Nonblocking datagrams, bounded receive work, scheduling and cancellation |
+| [Play](src/play.rs) | Countdown, normalized two-seat movement and snapshot packets |
 | [Discovery](src/discovery.rs) | Optional group browser, stable selection keys and display labels |
 | [PSP implementation](../halo-psp/src/adhoc/link.rs) | PDP sockets, port and MAC checks, peer enumeration and platform errors |
 
@@ -35,12 +36,32 @@ The [PSP backend](../halo-psp/src/mp_backend.rs) and [menu integration tests](..
 
 ## Coordinating two map loads
 
-[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 adds kinds 8 and 9. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
+[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 introduced kinds 8 and 9. Revision 4 adds movement. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
 
 1. A guest that can drive a loader opts in with `Guest::with_loader` before constructing the link. A setup-only guest declines load requests. After both seats are ready, the host calls `Link::begin_load`. Rules and readiness are frozen.
 2. Keep calling `Link::tick` on both ends. After each tick, call `Lobby::take_load`. It yields a ticket once. Use the ticket's map and local seat. Check `load_pending` before resuming asynchronous work. A delayed callback from another session, revision, seat or round cannot complete this ticket.
 3. Stage the selected content. The HPAK implementation uses [DuelLoad](../halo-sim/src/multiplayer.rs) to verify 16 KiB at a time against the preflight digest. The final step validates the tables, checks collision and finds both starts. Other adapters can report their validated identity through `finish_load`. Report read failures on the same ticket. A cached lobby digest alone cannot establish what was loaded.
-4. The guest repeats its status every 500 ms. When both loads succeed the host sends BothLoaded. The guest answers Confirmed and repeats the acknowledgment. The host requires that acknowledgment before it can schedule a countdown. Prepared worlds stay at tick zero. There is no start packet in this checkpoint.
+4. The guest repeats its status every 500 ms. When both loads succeed the host sends BothLoaded. The guest answers Confirmed and repeats the acknowledgment. The host requires that acknowledgment before it can schedule a countdown. Prepared worlds stay at tick zero until the countdown completes.
 5. Cancel with `Lobby::cancel_load(ticket.revision)` and keep servicing the link. The guest repeats cancellation until the host advances the room revision. Both players must ready up again. Each loader uses its own wrapping millisecond clock with a 30-second deadline. Refreshes do not extend that deadline. Drop staged work or the prepared world when its ticket disappears, fails or is replaced. A disconnected guest must rejoin.
 
 [Paired transport tests](tests/portable/load.rs) cover lost requests, acknowledgments and cancellation. [Pack tests](../halo-menu/tests/mp06c_content.rs) compare installed content in memory and check both seat assignments.
+
+## Driving a two-player round
+
+Use `PreparedDuel::into_network` after local loading. Switch that side to `Link::tick_game` once per 30 Hz simulation step. Supply local monotonic milliseconds and a normalized `Movement`. Keep using the same link. It checks the admitted sender and the confirmed load ticket, processes up to four incoming packets per step and continues lobby refreshes during play. Discard the driver when the ticket disappears, changes or fails. Continue servicing the room with `Link::tick` after a round cancellation.
+
+The [driver](../halo-sim/src/multiplayer/network.rs) implements a host and a guest. A host currently owns the first seat. A future dedicated server needs independent remote input queues and acknowledgment state for both seats. The portable wire format contains no MAC addresses, socket handles, local clocks or device button masks.
+
+| HPGM v1 kind | Direction | Bytes | Meaning of tick |
+| --- | --- | --- | --- |
+| 1 Countdown | Host to guest | 32 | Elapsed host countdown ticks, repeated every six ticks |
+| 2 Ack | Guest to host | 32 | Echo of the received countdown tick |
+| 3 Input | Guest to host | 37, 42 or 47 | Newest input, followed by up to two prior samples |
+| 4 Snapshot | Host to guest | 149 | Start of the next simulation tick, with last consumed input and two player records |
+
+The 32-byte header carries four magic bytes, version and kind as single bytes, payload size as u16, then six u32 fields for session, join attempt, room revision, round, host start tick and packet tick. All multibyte fields use little endian. A movement sample has four signed axes and one flag byte. The snapshot has a one-byte presence flag, an input tick and two 56-byte [player records](src/play.rs) in seat order. Record floats are finite IEEE binary32. Sequence comparisons support wrapping ticks. A new full snapshot supersedes older snapshots.
+
+- The host waits three seconds and requires an echo of a beacon sent in the final second. Missing confirmation cancels the round. A guest may display zero but must wait for its first matching snapshot. Losing tick zero delays entry until the next full snapshot.
+- The guest targets two ticks ahead. At eight outstanding ticks it repeats the last bundle and retains a pending jump until space opens. The host accepts the first sample for each tick in a 16-tick window. It holds continuous controls through two gaps, clears jump immediately and then goes neutral.
+- The host simulates at 30 Hz and sends snapshots at 15 Hz. Read the authoritative copy through `world()`. Use `presentation(seat, now)` for the guest's local collision replay and remote interpolation. The renderer must avoid writing these poses back into the world. This prototype covers movement and fall recovery. Additional gameplay events, effects and results still need synchronization.
+- Check `connection_slow(now)` for a warning after 1.5 seconds without fresh gameplay traffic. Five seconds of silence aborts the round even if lobby packets still arrive. The [paired replay](../halo-menu/tests/mp06/play.rs) uses in-memory datagrams and the two installed maps. It does not measure WLAN latency or PSP frame time.

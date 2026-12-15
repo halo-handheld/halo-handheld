@@ -260,3 +260,148 @@ fn mp07_supplied_scenario_starts_and_cooked_collision() {
         }
     }
 }
+
+use halo_net::play::{Body, Driver, Packet};
+
+fn driver<'a>(w: &'a mut World, tris: &'a [PackCollisionTri], seat: Seat) -> NetworkDuel<'a> {
+    let ticket = LoadTicket { session: 8, attempt: 7, revision: 6, round: 5, digest: 4,
+                              seat, rules: Rules::DUEL };
+    PreparedDuel { duel: duel(w, tris, seat), ticket }.into_network()
+}
+
+fn emit(game: &mut NetworkDuel<'_>, now: u32) -> Packet {
+    game.step(now, Movement::default()).unwrap().unwrap()
+}
+
+fn start_host(host: &mut NetworkDuel<'_>) -> Packet {
+    emit(host, 0);
+    let p = emit(host, 2600);
+    host.receive(2650, Packet { body: Body::Ack, ..p });
+    emit(host, 3000)
+}
+
+#[test]
+fn mp08c_only_recent_issued_beacons_acked_before_deadline_arm_the_host() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    for failure in ["lost", "early", "late", "unissued", "wrong start"] {
+        let mut host = driver(&mut w, &tris, Seat::Host);
+        let origin = u32::MAX - 400;
+        let first = emit(&mut host, origin);
+        let last = emit(&mut host, origin.wrapping_add(2600));
+        let mut ack = Packet { body: Body::Ack, ..last };
+        match failure {
+            "early" => ack.tick = first.tick,
+            "unissued" => ack.tick -= 6,
+            "wrong start" => ack.start += 1,
+            _ => {}
+        }
+        if failure != "lost" {
+            host.receive(origin.wrapping_add(if failure == "late" { 3000 } else { 2650 }), ack);
+        }
+        assert_eq!(host.step(origin.wrapping_add(3000), Movement::default()), Err(LoadFailure::Timeout));
+        assert_eq!(host.phase(), PlayPhase::Aborted);
+        assert_eq!(host.world().tick_count, 0);
+    }
+}
+
+#[test]
+fn mp08c_guest_requires_first_snapshot_and_expires_without_game_traffic() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut guest = driver(&mut w, &tris, Seat::Guest);
+    let p = Packet { start: 11, tick: 84, body: Body::Countdown };
+    guest.receive(9000, p);
+    assert_eq!(emit(&mut guest, 9000).body, Body::Ack);
+    assert_eq!(guest.step(9200, Movement::default()), Ok(None));
+    assert_eq!(guest.phase(), PlayPhase::Countdown { remaining: 0 });
+    guest.receive(13999, p);
+    assert_eq!(guest.step(14000, Movement::default()), Err(LoadFailure::Timeout));
+    assert_eq!(guest.world().tick_count, 0);
+}
+
+#[test]
+fn mp08c_first_input_wins_redundancy_fills_gaps_and_jump_is_never_held() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut host = driver(&mut w, &tris, Seat::Host);
+    let start = start_host(&mut host).start;
+    let jump = Movement { yaw: 127, jump: true, ..Movement::default() };
+    let idle = Movement::default();
+    let input = |tick, samples| Packet { start, tick, body: Body::Input { count: 3, samples } };
+    // The original sample is recovered from the following two. The next
+    // datagram tries to overwrite all three, including the jump edge.
+    host.receive(3010, input(2, [jump, jump.held(), jump.held()]));
+    host.receive(3011, input(2, [idle; 3]));
+    host.receive(3012, input(18, [jump; 3]));
+    for i in 0..6 {
+        let now = 3034 + i * 34;
+        if let Some(snapshot) = host.step(now, idle).unwrap() {
+            let Body::Snapshot { players, .. } = snapshot.body else { panic!() };
+            assert_eq!(players[1].jump_buffer, 0);
+        }
+        assert_eq!(host.last_accepted(), Some(i.min(2)));
+        let b = &host.world().bipeds[1];
+        if i >= 2 { assert!(b.vel[2] > 0.); }
+        assert!((b.yaw - (i+1).min(5) as f32 * 0.068).abs() < 0.00001);
+    }
+    host.receive(4400, input(2, [jump; 3]));
+    assert!(host.connection_slow(4510));
+    assert_eq!(host.step(8010, idle), Err(LoadFailure::Timeout));
+    assert_eq!(host.world().tick_count, 6);
+}
+
+#[test]
+fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    let mut last = None;
+    for i in 0..25 {
+        let input = Movement { jump: i == 8, ..Movement::default() };
+        let packet = guest.step(200+i*33, input).unwrap().unwrap();
+        if i >= 6 { assert_eq!(last, Some(packet)); }
+        last = Some(packet);
+    }
+    let packet = last.unwrap();
+    assert_eq!(packet.tick, 7);
+    host.receive(3900, packet);
+    assert!(host.step(3900, Movement::default()).unwrap().is_none());
+    guest.receive(1100, emit(&mut host, 3933));
+    for tick in [8, 9] {
+        let p = emit(&mut guest, 1100 + (tick-8)*33);
+        assert_eq!(p.tick, tick);
+        let Body::Input { samples, .. } = p.body else { panic!() };
+        assert_eq!(samples[0].jump, tick == 8);
+    }
+}
+
+#[test]
+fn mp08c_guest_orders_snapshots_and_input_history_across_tick_wrap() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(100, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 100);
+    let before = Packet { tick: u32::MAX-3, ..first };
+    guest.receive(300, before);
+    for i in 0..3 {
+        let p = emit(&mut guest, 300+i*33);
+        assert_eq!(p.tick, (u32::MAX-1).wrapping_add(i));
+        let Body::Input { count, .. } = p.body else { panic!() };
+        assert_eq!(count as u32, i+1);
+    }
+    guest.receive(440, first);
+    guest.receive(441, before);
+    assert_eq!(guest.world().tick_count, 0);
+    assert_eq!(emit(&mut guest, 442).tick, 2);
+}

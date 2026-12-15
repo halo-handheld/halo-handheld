@@ -47,6 +47,12 @@ impl<A: Copy + Eq> Admission<A> {
         }
     }
 
+    pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
+        let p = self.peer?;
+        (p.reservation.is_none() && ticket.seat == Seat::Host && ticket.attempt == p.attempt
+            && ticket.session == p.session).then_some(p.source)
+    }
+
     pub fn expire(&mut self, now_ms: u32) {
         if let Some(offer) = self.peer.and_then(|p| p.reservation) {
             if now_ms.wrapping_sub(offer.since) >= RESERVATION_MS {

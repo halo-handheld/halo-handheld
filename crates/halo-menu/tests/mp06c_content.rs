@@ -235,26 +235,31 @@ fn mp08a_source_to_pack_to_lobby_and_duel_for_both_installed_maps() {
 }
 
 fn loading_pair(map: Map) -> (Admission<u8>, Lobby, Guest<u8>, Lobby) {
+    loading_pair_at(map, 1, 2, 0)
+}
+
+fn loading_pair_at(map: Map, a: u8, b: u8, offset: u32) -> (Admission<u8>, Lobby, Guest<u8>, Lobby) {
     use halo_net::lobby::Seat;
+    let clock = |t| offset.wrapping_add(t);
     let game = prepare().manifest();
     let (mut h, mut g) = (Lobby::new(), Lobby::new());
     h.apply_rules(Seat::Host, Rules { map, ..Rules::DUEL }).unwrap();
     let mut host = Admission::new(game, 123);
-    let mut guest = Guest::new(1, game, 456, 0).unwrap().with_loader();
+    let mut guest = Guest::new(a, game, 456, offset).unwrap().with_loader();
     let mut buf = [0; MAX_PACKET];
-    let hello = guest.poll(&mut g, 0).unwrap();
-    let offer = host.receive(&mut h, 2, 1, hello.encode(&mut buf).unwrap()).unwrap().unwrap();
-    guest.receive(&mut g, 1, 2, offer.encode(&mut buf).unwrap()).unwrap();
-    let accept = guest.accept(3).unwrap();
-    let joined = host.receive(&mut h, 2, 4, accept.encode(&mut buf).unwrap()).unwrap().unwrap();
-    guest.receive(&mut g, 1, 5, joined.encode(&mut buf).unwrap()).unwrap();
+    let hello = guest.poll(&mut g, clock(0)).unwrap();
+    let offer = host.receive(&mut h, b, 1, hello.encode(&mut buf).unwrap()).unwrap().unwrap();
+    guest.receive(&mut g, a, clock(2), offer.encode(&mut buf).unwrap()).unwrap();
+    let accept = guest.accept(clock(3)).unwrap();
+    let joined = host.receive(&mut h, b, 4, accept.encode(&mut buf).unwrap()).unwrap().unwrap();
+    guest.receive(&mut g, a, clock(5), joined.encode(&mut buf).unwrap()).unwrap();
     h.set_ready(Seat::Host, h.revision(), true).unwrap();
     g.set_ready(Seat::Guest, g.revision(), true).unwrap();
-    let ready = guest.poll(&mut g, 6).unwrap();
-    host.receive(&mut h, 2, 7, ready.encode(&mut buf).unwrap()).unwrap();
+    let ready = guest.poll(&mut g, clock(6)).unwrap();
+    host.receive(&mut h, b, 7, ready.encode(&mut buf).unwrap()).unwrap();
     host.begin_load(&mut h, 8).unwrap();
     let (_, request) = host.poll(&mut h, 9).unwrap().unwrap();
-    guest.receive(&mut g, 1, 10, request.encode(&mut buf).unwrap()).unwrap();
+    guest.receive(&mut g, a, clock(10), request.encode(&mut buf).unwrap()).unwrap();
     (host, h, guest, g)
 }
 
@@ -292,9 +297,7 @@ fn mp08b_staged_bytes_must_match_preflight_and_cancelled_jobs_cannot_reset_world
     }
 }
 
-#[test]
-fn mp08b_two_loaders_check_all_three_installed_packs_and_hold_tick_zero() {
-    use halo_sim::{World, multiplayer::DuelLoad};
+fn with_installed_maps(mut check: impl FnMut(Map, &str)) {
     let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
     let root = std::env::var_os("HALO_TEST_PACKS").unwrap();
     install(Some(root.into()));
@@ -308,6 +311,14 @@ fn mp08b_two_loaders_check_all_three_installed_packs_and_hold_tick_zero() {
                 halo_cook::append_slayer_starts(&scenario, 0, bytes).unwrap();
             }
         });
+        check(map, code);
+    }
+}
+
+#[test]
+fn mp08b_two_loaders_check_all_three_installed_packs_and_hold_tick_zero() {
+    use halo_sim::{World, multiplayer::DuelLoad};
+    with_installed_maps(|map, code| {
         let (mut host, mut h, mut guest, mut g) = loading_pair(map);
         let reads = card(|c| c.reads);
         let mut worlds = [World::new([99.; 3], 0.), World::new([98.; 3], 0.)];
@@ -336,5 +347,8 @@ fn mp08b_two_loaders_check_all_three_installed_packs_and_hold_tick_zero() {
             guest.receive(&mut g, 1, now, reply.encode(&mut buf).unwrap()).unwrap();
         }
         assert!(h.load_status().unwrap().confirmed && g.load_status().unwrap().confirmed);
-    }
+    });
 }
+
+#[path = "mp06/play.rs"]
+mod play;

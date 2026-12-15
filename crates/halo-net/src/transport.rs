@@ -1,5 +1,6 @@
 //! Bounded lobby driver. The same state transitions run on every device.
 //! A transport owns one session. Dropping it must release the underlying link.
+use crate::play::{self, Driver, Movement};
 use crate::lobby::{
     protocol::{self, Admission, Guest, Packet, Phase, MAX_PACKET},
     Block, Lobby,
@@ -69,7 +70,19 @@ impl<T: Transport> Link<T> {
     /// Run once after local input. Confirm refers only to a previously shown
     /// offer. It cannot accidentally accept one arriving during this tick.
     pub fn tick(&mut self, room: &mut Lobby, now: u32, confirm: bool) -> Result<(), T::Error> {
-        let result = self.service(room, now, confirm);
+        self.drive(room, now, confirm, None)
+    }
+
+    /// One fixed 30 Hz update instead of tick while a prepared duel is active.
+    /// The same transport continues serving lobby leave, reset and heartbeat.
+    pub fn tick_game(&mut self, room: &mut Lobby, now: u32, game: &mut impl Driver,
+                     input: Movement) -> Result<(), T::Error> {
+        self.drive(room, now, false, Some((game, input)))
+    }
+
+    fn drive(&mut self, room: &mut Lobby, now: u32, confirm: bool,
+             game: Option<(&mut dyn Driver, Movement)>) -> Result<(), T::Error> {
+        let result = self.service(room, now, confirm, game);
         if result.is_err() {
             self.leave(room, now);
             self.transport = None;
@@ -81,7 +94,8 @@ impl<T: Transport> Link<T> {
         result
     }
 
-    fn service(&mut self, room: &mut Lobby, now: u32, confirm: bool) -> Result<(), T::Error> {
+    fn service(&mut self, room: &mut Lobby, now: u32, confirm: bool,
+               mut game: Option<(&mut dyn Driver, Movement)>) -> Result<(), T::Error> {
         let io = self.transport.as_mut().ok_or(Fault::Closed)?;
         io.maintain(now)?;
         if let Peer::Guest(guest) = &mut self.peer {
@@ -98,6 +112,17 @@ impl<T: Transport> Link<T> {
                 Received::Discarded => continue,
                 Received::Datagram(src, bytes) => (src, bytes),
             };
+            if play::Packet::is_game(bytes) {
+                if let Some((driver, _)) = &mut game {
+                    let ticket = driver.ticket();
+                    if route(&self.peer, room, ticket) == Some(src) {
+                        if let Some(packet) = play::Packet::decode(ticket, bytes) {
+                            driver.receive(now, packet);
+                        }
+                    }
+                }
+                continue;
+            }
             let reply = match &mut self.peer {
                 Peer::Host(host) => host.receive(room, src, now, bytes),
                 Peer::Guest(guest) => guest.receive(room, src, now, bytes),
@@ -110,6 +135,22 @@ impl<T: Transport> Link<T> {
             Peer::Guest(guest) => guest.poll(room, now).map(|pkt| (guest.host(), pkt)),
         };
         if let Some((dst, packet)) = refresh { send(io, dst, packet)?; }
+        // Poll may have expired the seat. Recheck before stepping or sending.
+        if let Some((driver, input)) = game {
+            let ticket = driver.ticket();
+            if let Some(dst) = route(&self.peer, room, ticket) {
+                match driver.step(now, input) {
+                    Ok(Some(packet)) => {
+                        let mut bytes = [0; play::MAX_BYTES];
+                        let data = packet.encode(ticket, &mut bytes)
+                            .ok_or(Fault::Protocol(protocol::Error::Fields))?;
+                        io.send(dst, data)?;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => room.abort_load(reason),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -133,4 +174,13 @@ fn send<T: Transport>(io: &mut T, dst: T::Address, packet: Packet) -> Result<(),
     let mut data = [0; MAX_PACKET];
     let bytes = packet.encode(&mut data).map_err(Fault::Protocol)?;
     io.send(dst, bytes)
+}
+
+fn route<A: Copy + Eq>(peer: &Peer<A>, room: &Lobby, ticket: crate::lobby::LoadTicket) -> Option<A> {
+    let state = room.load_status()?;
+    if !state.confirmed || state.ticket != ticket { return None; }
+    match peer {
+        Peer::Host(host) => host.game_target(ticket),
+        Peer::Guest(guest) => guest.game_target(ticket),
+    }
 }

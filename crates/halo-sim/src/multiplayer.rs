@@ -12,17 +12,9 @@ fn slot(seat: Seat) -> usize {
     match seat { Seat::Host => 0, Seat::Guest => 1 }
 }
 
-/// Quantized after mapping local controls. No device button masks or clocks.
-/// A jump is an edge for this tick. Crouch is a held state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Movement {
-    pub forward: i8,
-    pub right: i8,
-    pub yaw: i8,
-    pub pitch: i8,
-    pub jump: bool,
-    pub crouch: bool,
-}
+pub use halo_net::play::Movement;
+mod network;
+pub use network::{NetworkDuel, PlayPhase};
 
 impl From<ControlValues> for Movement {
     fn from(cv: ControlValues) -> Self {
@@ -39,13 +31,13 @@ impl From<ControlValues> for Movement {
     }
 }
 
-impl Movement {
-    fn controls(self) -> ControlValues {
+impl From<Movement> for ControlValues {
+    fn from(input: Movement) -> ControlValues {
         fn axis(v: i8) -> f32 { v.max(-127) as f32 / 127.0 }
         ControlValues {
-            move_forward: axis(self.forward), move_right: axis(self.right),
-            look_yaw: axis(self.yaw), look_pitch: axis(self.pitch),
-            jump: self.jump, crouch: self.crouch,
+            move_forward: axis(input.forward), move_right: axis(input.right),
+            look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
+            jump: input.jump, crouch: input.crouch,
             ..ControlValues::default()
         }
     }
@@ -306,7 +298,7 @@ impl<'a> Duel<'a> {
             let b = &mut w.bipeds[slot(seat)];
             if b.health <= 0.0 { continue; }
             let h = &mut self.humans[slot(seat)];
-            let cv = input.controls();
+            let cv = ControlValues::from(input);
             b.apply_look(cv, false);
             b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
         }

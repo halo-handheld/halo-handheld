@@ -1,0 +1,196 @@
+//! Movement-only channel. Each round has one host-selected start tick.
+//! Input and snapshot ticks double as sequence numbers. Addresses and clocks
+//! never cross this boundary. Integers and finite binary32 values are LE.
+use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
+
+const MAGIC: &[u8; 4] = b"HPGM";
+const VERSION: u8 = 1;
+const HEADER: usize = 32;
+const PLAYER: usize = 56;
+pub const MAX_BYTES: usize = HEADER + 5 + 2 * PLAYER;
+pub const COUNTDOWN_TICKS: u32 = 90;
+
+/// Quantized after mapping local controls. Jump is a one-tick edge.
+/// Crouch and the four signed axes are continuous.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Movement {
+    pub forward: i8,
+    pub right: i8,
+    pub yaw: i8,
+    pub pitch: i8,
+    pub jump: bool,
+    pub crouch: bool,
+}
+
+impl Movement {
+    /// Never replay an edge when substituting a missing continuous sample.
+    pub fn held(self) -> Self { Self { jump: false, ..self } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Player {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub shield: f32,
+    pub grounded: bool,
+    pub ladder: bool,
+    pub crouching: bool,
+    pub coyote: u8,
+    pub jump_buffer: u8,
+    pub respawn: Option<u16>,
+    pub deaths: u16,
+    pub kills: u16,
+    pub shield_delay: u16,
+    pub death_ticks: u16,
+    pub next_start: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Body {
+    Countdown,
+    Ack,
+    /// Newest sample first, followed by up to two previous ticks.
+    Input { count: u8, samples: [Movement; 3] },
+    /// World state at the start of tick N, after applying inputs through N-1.
+    Snapshot { accepted: Option<u32>, players: [Player; 2] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Packet {
+    pub start: u32,
+    pub tick: u32,
+    pub body: Body,
+}
+
+/// Called only for the currently confirmed pair. The application drives one
+/// fixed update at 30 Hz and supplies controls after local device mapping.
+pub trait Driver {
+    fn ticket(&self) -> LoadTicket;
+    fn receive(&mut self, now: u32, packet: Packet);
+    fn step(&mut self, now: u32, local: Movement) -> Result<Option<Packet>, LoadFailure>;
+}
+
+fn word(bytes: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(bytes[i..i+4].try_into().unwrap())
+}
+
+impl Player {
+    fn write(self, dst: &mut [u8]) {
+        let [x, y, z] = self.position;
+        let [a, b, c] = self.velocity;
+        for (out, value) in dst[..40].chunks_exact_mut(4)
+            .zip([x, y, z, a, b, c, self.yaw, self.pitch, self.health, self.shield]) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+        dst[40] = self.grounded as u8 | (self.ladder as u8) << 1 | (self.crouching as u8) << 2;
+        dst[41] = self.coyote;
+        dst[42] = self.jump_buffer;
+        dst[43] = self.next_start;
+        for (out, value) in dst[44..54].chunks_exact_mut(2).zip([
+            self.respawn.unwrap_or(u16::MAX), self.deaths, self.kills, self.shield_delay, self.death_ticks,
+        ]) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+        dst[54..56].fill(0);
+    }
+
+    fn read(src: &[u8]) -> Option<Self> {
+        let float = |i| f32::from_bits(word(src, i));
+        let short = |i: usize| u16::from_le_bytes([src[i], src[i+1]]);
+        let p = Self {
+            position: [float(0), float(4), float(8)],
+            velocity: [float(12), float(16), float(20)],
+            yaw: float(24), pitch: float(28), health: float(32), shield: float(36),
+            grounded: src[40] & 1 != 0, ladder: src[40] & 2 != 0, crouching: src[40] & 4 != 0,
+            coyote: src[41], jump_buffer: src[42], next_start: src[43],
+            respawn: (short(44) != u16::MAX).then_some(short(44)),
+            deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52),
+        };
+        // Keep untrusted floats out of angle reduction and collision grid indexing.
+        if src[40] & !7 != 0 || src[54..56] != [0, 0] || p.coyote > 4 || p.jump_buffer > 4
+            || p.next_start as usize > pack_format::slayer::MAX_STARTS
+            || !p.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
+            || !p.velocity.iter().all(|v| v.is_finite() && v.abs() <= 1024.)
+            || !p.yaw.is_finite() || p.yaw.abs() > 65536.
+            || !(-1.38..=1.38).contains(&p.pitch) || !(0.0..=1024.).contains(&p.health)
+            || !(0.0..=1024.).contains(&p.shield) || p.respawn.is_some_and(|v| v > 90)
+            || (p.health == 0.) != p.respawn.is_some() {
+            return None;
+        }
+        Some(p)
+    }
+}
+
+impl Packet {
+    pub fn is_game(bytes: &[u8]) -> bool { bytes.starts_with(MAGIC) }
+
+    pub fn encode<'a>(&self, ticket: LoadTicket, out: &'a mut [u8; MAX_BYTES]) -> Option<&'a [u8]> {
+        let data = &mut out[HEADER..];
+        let (kind, len) = match self.body {
+            Body::Countdown => (1, 0),
+            Body::Ack => (2, 0),
+            Body::Input { count, samples } => {
+                if !(1..=3).contains(&count) { return None; }
+                for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
+                    dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8,
+                                          s.jump as u8 | (s.crouch as u8) << 1]);
+                }
+                (3, 5 * count as usize)
+            }
+            Body::Snapshot { accepted, players } => {
+                data[0] = accepted.is_some() as u8;
+                data[1..5].copy_from_slice(&accepted.unwrap_or(0).to_le_bytes());
+                for (dst, p) in data[5..].chunks_exact_mut(PLAYER).zip(players) { p.write(dst); }
+                (4, 5 + 2 * PLAYER)
+            }
+        };
+        out[..4].copy_from_slice(MAGIC);
+        out[4] = VERSION;
+        out[5] = kind;
+        out[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+        for (dst, value) in out[8..HEADER].chunks_exact_mut(4).zip([
+            ticket.session, ticket.attempt, ticket.revision, ticket.round, self.start, self.tick,
+        ]) { dst.copy_from_slice(&value.to_le_bytes()); }
+        Some(&out[..HEADER + len])
+    }
+
+    pub fn decode(ticket: LoadTicket, bytes: &[u8]) -> Option<Self> {
+        if !(HEADER..=MAX_BYTES).contains(&bytes.len()) || !Self::is_game(bytes) || bytes[4] != VERSION
+            || u16::from_le_bytes([bytes[6], bytes[7]]) as usize != bytes.len() - HEADER
+            || word(bytes, 8) != ticket.session || word(bytes, 12) != ticket.attempt
+            || word(bytes, 16) != ticket.revision || word(bytes, 20) != ticket.round {
+            return None;
+        }
+        let start = word(bytes, 24);
+        let tick = word(bytes, 28);
+        let data = &bytes[HEADER..];
+        let body = match (ticket.seat, bytes[5], data.len()) {
+            (Seat::Guest, 1, 0) if tick < COUNTDOWN_TICKS => Body::Countdown,
+            (Seat::Host, 2, 0) if tick < COUNTDOWN_TICKS => Body::Ack,
+            (Seat::Host, 3, 5 | 10 | 15) => {
+                let mut samples = [Movement::default(); 3];
+                for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
+                    if src[4] & !3 != 0 { return None; }
+                    *s = Movement { forward: src[0] as i8, right: src[1] as i8,
+                        yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0 };
+                }
+                Body::Input { count: (data.len()/5) as u8, samples }
+            }
+            (Seat::Guest, 4, n) if n == 5 + 2 * PLAYER => {
+                let accepted = match (data[0], word(data, 1)) {
+                    (0, 0) => None,
+                    (1, t) if newer(tick, t) => Some(t),
+                    _ => return None,
+                };
+                Body::Snapshot { accepted, players: [
+                    Player::read(&data[5..5+PLAYER])?, Player::read(&data[5+PLAYER..])?,
+                ] }
+            }
+            _ => return None,
+        };
+        Some(Self { start, tick, body })
+    }
+}

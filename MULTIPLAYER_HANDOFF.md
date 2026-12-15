@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08b synchronized map loading
+# Multiplayer handoff · MP-08c countdown and network movement
 
-**Resume at MP-08c.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08d.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,18 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08c · Countdown and network movement
+
+[Link::tick_game](crates/halo-net/src/transport.rs) now drives [NetworkDuel](crates/halo-sim/src/multiplayer/network.rs) over the admitted connection after both loads are confirmed. [Adapter notes](crates/halo-net/README.md#driving-a-two-player-round) describe the frame order and HPGM v1 packets. Both peers need simulation revision 4.
+
+- The host announces a three-second countdown and waits for a matching acknowledgment from the last second. The guest waits for a full snapshot. A failed start clears readiness on both sides. Inputs, snapshots and lobby traffic share one bounded receive loop.
+- The host advances both players at 30 Hz. The guest sends up to three input samples per packet. The host sends 15 full movement snapshots per second. The guest replays pending movement on a copy for its own view and interpolates the host. A faster guest can queue at most eight ticks and keeps a pending jump while waiting.
+- All 250 host tests passed, including nine new checks. [Paired replay](crates/halo-menu/tests/mp06/play.rs) used in-memory copies of the Battle Creek and Blood Gulch packs with each endpoint hosting in turn. It dropped tick zero, lost consecutive inputs, delivered an older snapshot after a newer one, repeated a snapshot and compared world hashes on updates. It also tested the wrong sender, cancellation and different clock origins. [Driver tests](crates/halo-sim/src/multiplayer/tests.rs) and [packet tests](crates/halo-net/tests/play.rs) cover deadlines, bad fields, gaps, a fast guest and tick wrap. Repeat with the MP-07 environment below and filter `mp08c_`. Set both asset variables so the installed map cases run.
+- The PSP menu still blocks Start. The portable driver needs a device loader, launch flow and renderer integration. Match actions, results and rematch remain pending. No EBOOT was built, no packs were written, and no emulator session or device WLAN test was run. This checkpoint measures behavior in memory only.
+- The multiplayer worktree includes main through `5cbebe7`. Main had reached `a0286b7` at this checkpoint. Recheck the histories before integrating. The newer changes affect the shared simulation and should be reviewed before MP-08d gameplay work.
+
+**Next small step for MP-08d** — agree on a single participant score and round result in paired replay. Drop the first result packet, retry it, and verify that repeating the result cannot award a second point. Give the rematch a fresh round ID and reject delayed events from the previous round. Keep this separate from device deployment.
+
 ## MP-08b · Synchronized map loading
 
 Committed main through `5cbebe7` is integrated into this branch, including Gemini’s HUD and collision changes. Main itself was left alone. Earlier sections record historical milestones.
@@ -30,8 +42,6 @@ Committed main through `5cbebe7` is integrated into this branch, including Gemin
 - At 500 ms intervals the two peers retry status and acknowledgments. The project’s proposed 30-second loading deadline uses each device’s own clock. Failure or cancellation invalidates the round and clears readiness. A lost connection releases the guest seat. Measure card time on hardware before tuning this deadline.
 - All 241 host tests passed, including eight MP-08b checks. [Transport tests](crates/halo-net/tests/portable/load.rs) exercise retries, lost confirmations, timeout, stale callbacks, cancellation and wraparound. [Asset tests](crates/halo-menu/tests/mp06c_content.rs) used in-memory copies of the installed packs with the source Slayer tables. Both map pairs reached matching tick-zero worlds. Changing any one file or cancelling mid-check preserved the previous world. Repeat with the MP-07 environment below and filter `mp08b_`, or omit the filter for the full suite.
 - The PSP menu still blocks Start. The portable path consumes staged bytes. The device loader, countdown, gameplay and a loading screen are still pending. No new EBOOT, installed files, device WLAN test or live screenshots were produced.
-
-**Next checkpoint MP-08c** begins with the common start tick and acknowledgment, then input exchange and authoritative snapshots. Keep the host from advancing on a missing start acknowledgment. Test gaps, reordering and role swaps in paired replay before connecting the device launcher.
 
 ## MP-08a · Packaged Slayer starts and compatibility
 
@@ -173,8 +183,17 @@ python3 tools/dev.py temp
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
 | MP-06 validation | Deferred until device testing is authorized. | Verify the menu, radio handshake, 480×272 layout, cancellation and repeat joins on PPSSPP and two PSPs. Keep match launch blocked. |
-| MP-08c | Agree on a start tick, then exchange inputs and authoritative snapshots. | Paired replay survives gaps, duplicates, reordering and role swaps. |
 | MP-08d | Connect gameplay actions, participant scoring, results and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
+
+## Estimate for a private dedicated server
+
+Five milestones remain after MP-08c for a first direct-connect 1v1. Each milestone can take multiple small commits. This estimate prioritizes the two-player test ahead of bots, vehicles, matchmaking and public hosting.
+
+1. **Finish MP-08d.** Connect the match loop, gameplay, results and rematch to the ad hoc lobby and the device loader. Verify both directions and safe cancellation.
+2. **Verify native ad hoc.** Run Battle Creek on two PSPs, switch hosts, rematch and check frame time and memory. Record emulator tests separately.
+3. **Add an IP adapter.** Keep the existing ad hoc adapter. Support direct connection to a configured address over infrastructure Wi-Fi and verify the protocol on a LAN.
+4. **Run the simulation on a dedicated server.** Separate the current host role from seat zero. Assign both remote players a seat and an independent input queue, validate their session and map, and send each client its own acknowledgment. Run the shared world without a renderer. Verify that the server decides the result.
+5. **Test across two networks.** Use a private room, exercise delay, packet loss and disconnects, and compare scores, corrections and rematches. Keep public discovery, accounts and service operations separate.
 
 ## Integration
 

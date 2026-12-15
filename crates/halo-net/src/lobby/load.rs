@@ -96,7 +96,7 @@ impl Lobby {
         });
     }
 
-    pub(super) fn abort_load(&mut self, reason: LoadFailure) {
+    pub(crate) fn abort_load(&mut self, reason: LoadFailure) {
         let Some(b) = &mut self.barrier else { return };
         // Only the host can advance the revision. The guest repeats Abort
         // until the host's next full lobby state arrives.
