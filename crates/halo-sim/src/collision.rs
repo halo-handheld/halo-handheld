@@ -721,6 +721,9 @@ pub fn raycast_world(
                 test_tri_slice(origin, dir, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], s as u32, world.broken_glass, &mut best_t, &mut best_hit);
             }
         }
+        if !world.prop_bytes.is_empty() {
+            raycast_props(origin, dir, &mut best_t, &mut best_hit, world.prop_bytes, world.bsp_mask);
+        }
         return best_hit;
     }
 
@@ -847,20 +850,67 @@ fn test_tri_slice(
 
 /// Fast early-out line-of-sight occlusion test using 2D DDA across spatial grid cells.
 /// Returns `true` as soon as ANY triangle blocks `[0, max_t]`.
+#[inline]
+fn tri_slice_blocks(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+    rx_min: f32,
+    rx_max: f32,
+    ry_min: f32,
+    ry_max: f32,
+    rz_min: f32,
+    rz_max: f32,
+    tris: &[PackCollisionTri],
+    base_idx: u32,
+    broken_glass: &[u32],
+) -> bool {
+    for (local_i, tri) in tris.iter().enumerate() {
+        let abs_ti = base_idx + local_i as u32;
+        if (tri.flags & pack_format::COL_FLAG_BREAKABLE) != 0 && broken_glass.contains(&abs_ti) {
+            continue;
+        }
+        if (tri.v0[0] > rx_max && tri.v1[0] > rx_max && tri.v2[0] > rx_max)
+            || (tri.v0[0] < rx_min && tri.v1[0] < rx_min && tri.v2[0] < rx_min)
+            || (tri.v0[1] > ry_max && tri.v1[1] > ry_max && tri.v2[1] > ry_max)
+            || (tri.v0[1] < ry_min && tri.v1[1] < ry_min && tri.v2[1] < ry_min)
+            || (tri.v0[2] > rz_max && tri.v1[2] > rz_max && tri.v2[2] > rz_max)
+            || (tri.v0[2] < rz_min && tri.v1[2] < rz_min && tri.v2[2] < rz_min)
+        {
+            continue;
+        }
+        let e1 = sub(tri.v1, tri.v0);
+        let e2 = sub(tri.v2, tri.v0);
+        let p = cross(dir, e2);
+        let det = dot(e1, p);
+        if det.abs() < 1e-6 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = sub(origin, tri.v0);
+        let u = dot(tvec, p) * inv_det;
+        if u < 0.0 || u > 1.0 {
+            continue;
+        }
+        let q = cross(tvec, e1);
+        let v = dot(dir, q) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = dot(e2, q) * inv_det;
+        if t > 1e-4 && t < max_t {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn raycast_blocked_world(
     origin: [f32; 3],
     dir: [f32; 3],
     max_t: f32,
     world: CollisionWorld<'_>,
 ) -> bool {
-    let Some(hdr) = world.header else {
-        return raycast(origin, dir, max_t, world.tris).is_some();
-    };
-    let dim = hdr.grid_dim as i32;
-    if dim <= 0 || world.cells.len() < (dim * dim) as usize {
-        return raycast(origin, dir, max_t, world.tris).is_some();
-    }
-
     let end_p = [
         origin[0] + dir[0] * max_t,
         origin[1] + dir[1] * max_t,
@@ -873,85 +923,94 @@ pub fn raycast_blocked_world(
     let rz_min = origin[2].min(end_p[2]);
     let rz_max = origin[2].max(end_p[2]);
 
-    let mut cx = (((origin[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
-    let mut cy = (((origin[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
-    let end_x = (((end_p[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
-    let end_y = (((end_p[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
-
-    let cell_w = 1.0 / hdr.grid_inv_cell[0].max(1e-6);
-    let cell_h = 1.0 / hdr.grid_inv_cell[1].max(1e-6);
-    let step_x: i32 = if dir[0] > 1e-6 { 1 } else if dir[0] < -1e-6 { -1 } else { 0 };
-    let step_y: i32 = if dir[1] > 1e-6 { 1 } else if dir[1] < -1e-6 { -1 } else { 0 };
-    let t_delta_x = if step_x != 0 { (cell_w / dir[0]).abs() } else { 1e30 };
-    let t_delta_y = if step_y != 0 { (cell_h / dir[1]).abs() } else { 1e30 };
-    let mut t_max_x = if step_x > 0 {
-        (hdr.grid_min[0] + ((cx + 1) as f32) * cell_w - origin[0]) / dir[0]
-    } else if step_x < 0 {
-        (hdr.grid_min[0] + (cx as f32) * cell_w - origin[0]) / dir[0]
-    } else {
-        1e30
-    };
-    let mut t_max_y = if step_y > 0 {
-        (hdr.grid_min[1] + ((cy + 1) as f32) * cell_h - origin[1]) / dir[1]
-    } else if step_y < 0 {
-        (hdr.grid_min[1] + (cy as f32) * cell_h - origin[1]) / dir[1]
-    } else {
-        1e30
-    };
-
-    for _ in 0..(dim * 2 + 2) {
-        let cell = world.cells[(cy * dim + cx) as usize];
-        let s = cell.start as usize;
-        let e = (s + cell.count as usize).min(world.tris.len());
-        for tri in &world.tris[s..e] {
-            if (tri.v0[0] > rx_max && tri.v1[0] > rx_max && tri.v2[0] > rx_max)
-                || (tri.v0[0] < rx_min && tri.v1[0] < rx_min && tri.v2[0] < rx_min)
-                || (tri.v0[1] > ry_max && tri.v1[1] > ry_max && tri.v2[1] > ry_max)
-                || (tri.v0[1] < ry_min && tri.v1[1] < ry_min && tri.v2[1] < ry_min)
-                || (tri.v0[2] > rz_max && tri.v1[2] > rz_max && tri.v2[2] > rz_max)
-                || (tri.v0[2] < rz_min && tri.v1[2] < rz_min && tri.v2[2] < rz_min)
-            {
-                continue;
-            }
-            let e1 = sub(tri.v1, tri.v0);
-            let e2 = sub(tri.v2, tri.v0);
-            let p = cross(dir, e2);
-            let det = dot(e1, p);
-            if det.abs() < 1e-6 {
-                continue;
-            }
-            let inv_det = 1.0 / det;
-            let tvec = sub(origin, tri.v0);
-            let u = dot(tvec, p) * inv_det;
-            if u < 0.0 || u > 1.0 {
-                continue;
-            }
-            let q = cross(tvec, e1);
-            let v = dot(dir, q) * inv_det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = dot(e2, q) * inv_det;
-            if t > 1e-4 && t < max_t {
-                return true;
-            }
-        }
-        if cx == end_x && cy == end_y {
-            break;
-        }
-        if t_max_x.min(t_max_y) > max_t {
-            break;
-        }
-        if t_max_x < t_max_y {
-            cx += step_x;
-            t_max_x += t_delta_x;
+    let bsp_blocked = if let Some(hdr) = world.header {
+        let dim = hdr.grid_dim as i32;
+        if dim <= 0 || world.cells.len() < (dim * dim) as usize {
+            tri_slice_blocks(origin, dir, max_t, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, world.tris, 0, world.broken_glass)
         } else {
-            cy += step_y;
-            t_max_y += t_delta_y;
+            let gx0 = (((rx_min - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+            let gx1 = (((rx_max - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+            let gy0 = (((ry_min - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+            let gy1 = (((ry_max - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+            let span = (gx1 - gx0 + 1) * (gy1 - gy0 + 1);
+            if span <= 16 {
+                let mut hit = false;
+                'cell_scan: for gy in gy0..=gy1 {
+                    for gx in gx0..=gx1 {
+                        let cell = world.cells[(gy * dim + gx) as usize];
+                        let s = cell.start as usize;
+                        let e = (s + cell.count as usize).min(world.tris.len());
+                        if tri_slice_blocks(origin, dir, max_t, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], s as u32, world.broken_glass) {
+                            hit = true;
+                            break 'cell_scan;
+                        }
+                    }
+                }
+                hit
+            } else {
+                let mut cx = (((origin[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+                let mut cy = (((origin[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+                let end_x = (((end_p[0] - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+                let end_y = (((end_p[1] - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+
+                let cell_w = 1.0 / hdr.grid_inv_cell[0].max(1e-6);
+                let cell_h = 1.0 / hdr.grid_inv_cell[1].max(1e-6);
+                let step_x: i32 = if dir[0] > 1e-6 { 1 } else if dir[0] < -1e-6 { -1 } else { 0 };
+                let step_y: i32 = if dir[1] > 1e-6 { 1 } else if dir[1] < -1e-6 { -1 } else { 0 };
+                let t_delta_x = if step_x != 0 { (cell_w / dir[0]).abs() } else { 1e30 };
+                let t_delta_y = if step_y != 0 { (cell_h / dir[1]).abs() } else { 1e30 };
+                let mut t_max_x = if step_x > 0 {
+                    (hdr.grid_min[0] + ((cx + 1) as f32) * cell_w - origin[0]) / dir[0]
+                } else if step_x < 0 {
+                    (hdr.grid_min[0] + (cx as f32) * cell_w - origin[0]) / dir[0]
+                } else {
+                    1e30
+                };
+                let mut t_max_y = if step_y > 0 {
+                    (hdr.grid_min[1] + ((cy + 1) as f32) * cell_h - origin[1]) / dir[1]
+                } else if step_y < 0 {
+                    (hdr.grid_min[1] + (cy as f32) * cell_h - origin[1]) / dir[1]
+                } else {
+                    1e30
+                };
+
+                let mut hit = false;
+                for _ in 0..(dim * 2 + 2) {
+                    let cell = world.cells[(cy * dim + cx) as usize];
+                    let s = cell.start as usize;
+                    let e = (s + cell.count as usize).min(world.tris.len());
+                    if tri_slice_blocks(origin, dir, max_t, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, &world.tris[s..e], s as u32, world.broken_glass) {
+                        hit = true;
+                        break;
+                    }
+                    if cx == end_x && cy == end_y {
+                        break;
+                    }
+                    if t_max_x.min(t_max_y) > max_t {
+                        break;
+                    }
+                    if t_max_x < t_max_y {
+                        cx += step_x;
+                        t_max_x += t_delta_x;
+                    } else {
+                        cy += step_y;
+                        t_max_y += t_delta_y;
+                    }
+                    if cx < 0 || cx >= dim || cy < 0 || cy >= dim {
+                        break;
+                    }
+                }
+                hit
+            }
         }
-        if cx < 0 || cx >= dim || cy < 0 || cy >= dim {
-            break;
-        }
+    } else {
+        tri_slice_blocks(origin, dir, max_t, rx_min, rx_max, ry_min, ry_max, rz_min, rz_max, world.tris, 0, world.broken_glass)
+    };
+    if bsp_blocked {
+        return true;
+    }
+    if !world.prop_bytes.is_empty() {
+        return raycast_props_blocked(origin, dir, max_t, world.prop_bytes, world.bsp_mask);
     }
     false
 }
@@ -1328,7 +1387,7 @@ pub fn raycast_props(
         if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
             continue;
         }
-        let qr = pl.radius + 2.5;
+        let qr = pl.radius + 0.6;
         if pl.pos[0] + qr < rx_lo || pl.pos[0] - qr > rx_hi || pl.pos[1] + qr < ry_lo || pl.pos[1] - qr > ry_hi {
             continue;
         }
@@ -1490,6 +1549,170 @@ pub fn raycast_props(
             }
         }
     }
+}
+
+/// Fast early-out occlusion check against all solid static props (rocks, boulders, crates,
+/// Covenant barriers, opaque structures, and solid wooden tree trunks — NEVER leaf canopies/bushes).
+pub fn raycast_props_blocked(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_t: f32,
+    prop_bytes: &[u8],
+    bsp_mask: u16,
+) -> bool {
+    use pack_format::prop_pack::{
+        parse_prop_header, prop_models, prop_parts, prop_placements, prop_verts, PROP_BLEND_OPAQUE,
+    };
+    let Some(hdr) = parse_prop_header(prop_bytes) else {
+        return false;
+    };
+    let models = prop_models(prop_bytes, hdr);
+    let placements = prop_placements(prop_bytes, hdr);
+
+    let end_p = [
+        origin[0] + dir[0] * max_t,
+        origin[1] + dir[1] * max_t,
+        origin[2] + dir[2] * max_t,
+    ];
+    let rx_lo = origin[0].min(end_p[0]);
+    let rx_hi = origin[0].max(end_p[0]);
+    let ry_lo = origin[1].min(end_p[1]);
+    let ry_hi = origin[1].max(end_p[1]);
+
+    for pl in placements {
+        if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let qr = pl.radius + 0.6;
+        if pl.pos[0] + qr < rx_lo || pl.pos[0] - qr > rx_hi || pl.pos[1] + qr < ry_lo || pl.pos[1] - qr > ry_hi {
+            continue;
+        }
+        let Some(m) = models.get(pl.model_index as usize) else {
+            continue;
+        };
+        if !is_static_solid_prop(pl, m) {
+            continue;
+        }
+        let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
+        let broad_r = m.radius + center_mag + 0.5;
+        let oc = [pl.pos[0] - origin[0], pl.pos[1] - origin[1], pl.pos[2] - origin[2]];
+        let proj = dot(oc, dir);
+        if proj < -broad_r || proj > max_t + broad_r {
+            continue;
+        }
+        let clamped_t = proj.clamp(0.0, max_t);
+        let px = origin[0] + dir[0] * clamped_t - pl.pos[0];
+        let py = origin[1] + dir[1] * clamped_t - pl.pos[1];
+        let pz = origin[2] + dir[2] * clamped_t - pl.pos[2];
+        if px * px + py * py + pz * pz > broad_r * broad_r {
+            continue;
+        }
+
+        let (has_opaque, is_tree) = classify_prop_model(prop_bytes, m);
+        if is_tree {
+            let trunk_r = (m.scale[0].min(m.scale[1]) * 0.14).clamp(0.16, 0.28);
+            let a = dir[0] * dir[0] + dir[1] * dir[1];
+            if a > 1e-8 {
+                let fx = origin[0] - pl.pos[0];
+                let fy = origin[1] - pl.pos[1];
+                let b = 2.0 * (fx * dir[0] + fy * dir[1]);
+                let c = fx * fx + fy * fy - trunk_r * trunk_r;
+                let disc = b * b - 4.0 * a * c;
+                if disc >= 0.0 {
+                    let t = (-b - sqrtf_approx(disc)) / (2.0 * a);
+                    if t > 1e-4 && t < max_t {
+                        let hz = origin[2] + dir[2] * t;
+                        if hz >= pl.pos[2] - 0.5 && hz <= pl.pos[2] + m.center[2] + m.scale[2] {
+                            return true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !has_opaque {
+            continue;
+        }
+
+        let basis = prop_rot_basis(pl.rot);
+        let lorig = rot_world_to_local(&basis, sub(origin, pl.pos));
+        let ldir = rot_world_to_local(&basis, dir);
+        let bmin = [m.center[0] - m.scale[0], m.center[1] - m.scale[1], m.center[2] - m.scale[2]];
+        let bmax = [m.center[0] + m.scale[0], m.center[1] + m.scale[1], m.center[2] + m.scale[2]];
+        let Some((t_enter, t_exit)) = ray_aabb_interval(lorig, ldir, bmin, bmax, max_t) else {
+            continue;
+        };
+
+        let sx = m.scale[0];
+        let sy = m.scale[1];
+        let sz = m.scale[2];
+        let inv_qx = if sx > 1e-5 { 32767.0 / sx } else { 0.0 };
+        let inv_qy = if sy > 1e-5 { 32767.0 / sy } else { 0.0 };
+        let inv_qz = if sz > 1e-5 { 32767.0 / sz } else { 0.0 };
+        let sx_q = sx * INV_PROP_Q;
+        let sy_q = sy * INV_PROP_Q;
+        let sz_q = sz * INV_PROP_Q;
+
+        let p0 = [lorig[0] + ldir[0] * t_enter, lorig[1] + ldir[1] * t_enter, lorig[2] + ldir[2] * t_enter];
+        let p1 = [lorig[0] + ldir[0] * t_exit, lorig[1] + ldir[1] * t_exit, lorig[2] + ldir[2] * t_exit];
+        let qx0 = (((p0[0].min(p1[0]) - m.center[0]) * inv_qx) as i32 - 2).clamp(-32768, 32767);
+        let qx1 = (((p0[0].max(p1[0]) - m.center[0]) * inv_qx) as i32 + 2).clamp(-32768, 32767);
+        let qy0 = (((p0[1].min(p1[1]) - m.center[1]) * inv_qy) as i32 - 2).clamp(-32768, 32767);
+        let qy1 = (((p0[1].max(p1[1]) - m.center[1]) * inv_qy) as i32 + 2).clamp(-32768, 32767);
+        let qz0 = (((p0[2].min(p1[2]) - m.center[2]) * inv_qz) as i32 - 2).clamp(-32768, 32767);
+        let qz1 = (((p0[2].max(p1[2]) - m.center[2]) * inv_qz) as i32 + 2).clamp(-32768, 32767);
+
+        for part in prop_parts(prop_bytes, m) {
+            if part.blend != PROP_BLEND_OPAQUE {
+                continue;
+            }
+            let verts = prop_verts(prop_bytes, part);
+            let tri_count = verts.len() / 3;
+            for ti in 0..tri_count {
+                let a = &verts[ti * 3];
+                let b = &verts[ti * 3 + 1];
+                let c = &verts[ti * 3 + 2];
+                let ax = a.x as i32; let bx = b.x as i32; let cx = c.x as i32;
+                if (ax > qx1 && bx > qx1 && cx > qx1) || (ax < qx0 && bx < qx0 && cx < qx0) {
+                    continue;
+                }
+                let ay = a.y as i32; let by = b.y as i32; let cy = c.y as i32;
+                if (ay > qy1 && by > qy1 && cy > qy1) || (ay < qy0 && by < qy0 && cy < qy0) {
+                    continue;
+                }
+                let az = a.z as i32; let bz = b.z as i32; let cz = c.z as i32;
+                if (az > qz1 && bz > qz1 && cz > qz1) || (az < qz0 && bz < qz0 && cz < qz0) {
+                    continue;
+                }
+                let v0 = [m.center[0] + (a.x as f32) * sx_q, m.center[1] + (a.y as f32) * sy_q, m.center[2] + (a.z as f32) * sz_q];
+                let v1 = [m.center[0] + (b.x as f32) * sx_q, m.center[1] + (b.y as f32) * sy_q, m.center[2] + (b.z as f32) * sz_q];
+                let v2 = [m.center[0] + (c.x as f32) * sx_q, m.center[1] + (c.y as f32) * sy_q, m.center[2] + (c.z as f32) * sz_q];
+                let e1 = sub(v1, v0);
+                let e2 = sub(v2, v0);
+                let pv = cross(ldir, e2);
+                let det = dot(e1, pv);
+                if det.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = sub(lorig, v0);
+                let u = dot(tvec, pv) * inv_det;
+                if u < 0.0 || u > 1.0 {
+                    continue;
+                }
+                let qv = cross(tvec, e1);
+                let v = dot(ldir, qv) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = dot(e2, qv) * inv_det;
+                if t > 1e-4 && t < max_t {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[inline]

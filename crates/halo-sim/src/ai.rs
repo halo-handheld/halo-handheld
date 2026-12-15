@@ -1002,9 +1002,9 @@ impl World {
                 || ((self.tick_count as usize + idx) & 1) == 0
         };
 
-        // AI vision raycasts against BSP terrain/walls + closed doors (`col.without_props()`),
-        // NEVER trees/bushes/scenery foliage props (which blinded Covenant across `a30`!).
-        let los_col = col.without_props();
+        // AI vision raycasts against BSP buildings + solid rocks/tree trunks + closed doors + vehicles
+        // (leaf canopies & tiny bushes remain non-solid in `classify_prop_model`, while rocks & tree trunks provide real cover!).
+        let los_col = col;
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         if do_los_scan {
@@ -1117,8 +1117,8 @@ impl World {
                     break;
                 }
                 let dir = [(t_eye[0] - my_eye[0]) / dist, (t_eye[1] - my_eye[1]) / dist, (t_eye[2] - my_eye[2]) / dist];
-                let blocked = if !los_col.tris.is_empty() {
-                    raycast_blocked_world(my_eye, dir, (dist - 0.25).max(0.1), los_col)
+                let blocked = if !los_col.tris.is_empty() || !los_col.prop_bytes.is_empty() {
+                    self.raycast_all_blocked(my_eye, dir, (dist - 0.25).max(0.1), los_col)
                 } else {
                     false
                 };
@@ -2323,12 +2323,19 @@ impl World {
                         if self.ai[idx].charge_windup_ticks <= dt_u8 {
                             self.ai[idx].charge_windup_ticks = 0;
                             let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
+                            let fdir = [dx / len, dy / len, dz / len];
+                            if self.raycast_all_blocked(my_eye, fdir, (len - 0.25).max(0.1), col) {
+                                self.ai[idx].seen_target = false;
+                                return;
+                            }
                             let fvel = [
-                                (dx / len) * 12.5,
-                                (dy / len) * 12.5,
-                                (dz / len) * 12.5 + (dist * 0.13).clamp(0.3, 2.4),
+                                fdir[0] * 12.5,
+                                fdir[1] * 12.5,
+                                fdir[2] * 12.5 + (dist * 0.13).clamp(0.3, 2.4),
                             ];
-                            let _ = self.spawn_projectile(ProjectileKind::FuelRod, idx as u16, muzzle, fvel, 110);
+                            if let Ok(safe_m) = self.safe_muzzle_pos(my_eye, fdir, 0.55, 0.05, col) {
+                                let _ = self.spawn_projectile(ProjectileKind::FuelRod, idx as u16, safe_m, fvel, 110);
+                            }
                             self.bipeds[idx].fire_anim_ticks = 12;
                             self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, muzzle, 1.0);
                             self.emit_sound(muzzle, 24.0, my_team);
@@ -2418,8 +2425,15 @@ impl World {
                         if self.ai[idx].charge_windup_ticks <= dt_u8 {
                             self.ai[idx].charge_windup_ticks = 0;
                             let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
-                            let ovel = [(dx / len) * 8.4, (dy / len) * 8.4, (dz / len) * 8.4];
-                            let _ = self.spawn_projectile(ProjectileKind::OverchargedPlasma, idx as u16, muzzle, ovel, 115);
+                            let odir = [dx / len, dy / len, dz / len];
+                            if self.raycast_all_blocked(my_eye, odir, (len - 0.25).max(0.1), col) {
+                                self.ai[idx].seen_target = false;
+                                return;
+                            }
+                            let ovel = [odir[0] * 8.4, odir[1] * 8.4, odir[2] * 8.4];
+                            if let Ok(safe_m) = self.safe_muzzle_pos(my_eye, odir, 0.38, 0.06, col) {
+                                let _ = self.spawn_projectile(ProjectileKind::OverchargedPlasma, idx as u16, safe_m, ovel, 115);
+                            }
                             self.bipeds[idx].fire_anim_ticks = 10;
                             self.audio_queue.push_3d(pack_format::SoundId::PlasmaPistolFire, muzzle, 0.95);
                             self.emit_sound(muzzle, 16.0, my_team);
@@ -2604,17 +2618,24 @@ impl World {
                     let horiz_d = sqrtf_approx(dx * dx + dy * dy).max(0.1);
                     self.bipeds[idx].pitch = lib_atan2(dz, horiz_d).clamp(-1.15, 1.15);
                     let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.01);
-                    let dir = [
-                        dx / len + spread_x,
-                        dy / len + spread_y,
-                        dz / len + spread_z,
+                    let true_dir = [dx / len, dy / len, dz / len];
+                    // Fresh pre-trigger cover check (catches targets that ducked behind a building wall,
+                    // rock, or tree between throttled LOS scans so AI never fires blindly through cover!)
+                    if (!col.tris.is_empty() || !col.prop_bytes.is_empty())
+                        && self.raycast_all_blocked(my_eye, true_dir, (len - 0.25).max(0.1), col)
+                    {
+                        self.ai[idx].seen_target = false;
+                        self.ai[idx].burst_rem = 0;
+                        return;
+                    }
+                    let raw_dir = [
+                        true_dir[0] + spread_x,
+                        true_dir[1] + spread_y,
+                        true_dir[2] + spread_z,
                     ];
+                    let rlen = sqrtf_approx(raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).max(1e-4);
+                    let dir = [raw_dir[0] / rlen, raw_dir[1] / rlen, raw_dir[2] / rlen];
 
-                    let muzzle = [
-                        my_eye[0] + dir[0] * 0.35,
-                        my_eye[1] + dir[1] * 0.35,
-                        my_eye[2] + dir[2] * 0.35 - 0.08,
-                    ];
                     let pkind = if weapon_kind == 5 {
                         ProjectileKind::Needle
                     } else if weapon_kind == 2 || weapon_kind == 3 {
@@ -2624,13 +2645,32 @@ impl World {
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
                     let life_ticks: u16 = if weapon_kind == 4 { 100 } else { 96 };
-                    let _ = self.spawn_projectile(pkind, idx as u16, muzzle, pvel, life_ticks);
+                    let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
+                        Ok(m) => {
+                            let _ = self.spawn_projectile(pkind, idx as u16, m, pvel, life_ticks);
+                            m
+                        }
+                        Err(wh) => {
+                            self.spawn_particle(
+                                wh.point,
+                                [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8],
+                                0xFFE0_E0E0,
+                                0.045,
+                                4,
+                            );
+                            wh.point
+                        }
+                    };
                     if (self.tick_count & 7) == 0 {
                         self.emit_sound(muzzle, 26.0, my_team);
                     }
                     if weapon_kind == 4 {
+                        let trail_cap = self.raycast_all(muzzle, dir, 16.0, col).map_or(16.0, |h| h.t);
                         for si in 1..=5usize {
                             let d_s = (si as f32) * 3.0;
+                            if d_s >= trail_cap {
+                                break;
+                            }
                             self.spawn_particle(
                                 [muzzle[0] + dir[0] * d_s, muzzle[1] + dir[1] * d_s, muzzle[2] + dir[2] * d_s],
                                 [0.0, 0.0, 0.1],
