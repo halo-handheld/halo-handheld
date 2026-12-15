@@ -94,21 +94,48 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // -----------------------------------------------------------------
         let unarmed_hud = world.fp_weapon.unarmed;
         if !unarmed_hud {
+        let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
         let low_mag = w.mag_ammo == 0
             || (w.kind == WeaponKind::AssaultRifle && w.mag_ammo <= 12)
             || (w.kind == WeaponKind::Pistol && w.mag_ammo <= 3)
-            || (w.kind == WeaponKind::Needler && w.mag_ammo <= 5);
+            || (w.kind == WeaponKind::Needler && w.mag_ammo <= 5)
+            || (is_plasma && w.mag_ammo <= 15);
         let ammo_flash = low_mag && ((world.tick_count / 6) & 1) == 0;
-        let visor_tint = if ammo_flash { HALO_RED_ALERT } else { HALO_CYAN_BRIGHT };
+        // Live Halo CE Plasma Rifle / Plasma Pistol heat & overcharge HUD color shift (ABGR):
+        // Cool cyan -> warm amber (heat >= 0.35) -> hot red-orange (heat >= 0.70) -> flashing blazing red (overheated)!
+        let visor_tint = if is_plasma && p.plasma_overheated {
+            if ((world.tick_count >> 2) & 1) == 0 { 0xFF20_24FF } else { 0xFF18_70FF }
+        } else if is_plasma && p.plasma_heat >= 0.70 {
+            0xFF20_44FF // Blazing hot red-orange
+        } else if is_plasma && p.plasma_heat >= 0.35 {
+            0xFF18_B4FF // Warm amber-gold heat warning
+        } else if w.kind == WeaponKind::PlasmaPistol && p.plasma_charge >= 0.25 {
+            if p.plasma_charge >= 0.92 && ((world.tick_count >> 1) & 1) == 0 {
+                0xFFCC_FFAA
+            } else {
+                0xFF48_FF60 // Charged neon emerald-green
+            }
+        } else if ammo_flash {
+            HALO_RED_ALERT
+        } else {
+            HALO_CYAN_BRIGHT
+        };
 
         // Slanted weapon/ammo box (`x: 10..96, y: 7..21`, sleek 14px height!)
-        draw_sprite(HudSpriteId::WeaponBg, 10, 7, 96, 21, HALO_CYAN_BG);
+        let weap_bg_tint = if is_plasma && (p.plasma_overheated || p.plasma_heat >= 0.70) {
+            0xA010_1448 // Subtle hot-crimson backing when overheated
+        } else {
+            HALO_CYAN_BG
+        };
+        draw_sprite(HudSpriteId::WeaponBg, 10, 7, 96, 21, weap_bg_tint);
         draw_sprite(HudSpriteId::WeaponOutline, 10, 7, 96, 21, visor_tint);
-        // Right-aligned tight italic reserve ammo digits centered vertically (`y: 10..18`)
-        let res_x = if w.reserve_ammo >= 100 { 22 } else if w.reserve_ammo >= 10 { 29 } else { 36 };
-        draw_hud_number(res_x, 10, 10, 8, w.reserve_ammo as u32, 1, visor_tint);
+        // Right-aligned tight italic ammo digits (`y: 10..18`):
+        // Covenant battery weapons (Plasma Rifle / Plasma Pistol) display remaining battery % (`mag_ammo` 0..100)
+        // instead of `reserve_ammo` (which is always 0 for battery weapons)!
+        let display_ammo: u32 = if is_plasma { w.mag_ammo as u32 } else { w.reserve_ammo as u32 };
+        let res_x = if display_ammo >= 100 { 22 } else if display_ammo >= 10 { 29 } else { 36 };
+        draw_hud_number(res_x, 10, 10, 8, display_ammo, 1, visor_tint);
         // Weapon ammo icon (`x [bullet]` for UNSC, `x [plasma]` for Covenant!)
-        let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
         if is_plasma {
             draw_sprite(HudSpriteId::IconPlasma, 46, 10, 82, 18, visor_tint);
         } else {

@@ -16,10 +16,12 @@ use halo_tags::{
     HaloMap, ShaderSurfaceKind,
 };
 use pack_format::fp_pack::{
-    FpAnimClip, FpNode, FpPackHeader, FpPart, FpQuantPose, FpTexDesc, FpWeaponEntry, FP_POS_QUANT, FP_BLEND_ADDITIVE,
-    FP_BLEND_ALPHA, FP_BLEND_OPAQUE, FP_FMT_RGB565, FP_FMT_RGBA4444, FP_PACK_MAGIC,
-    FP_PACK_VERSION, FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN,
-    FP_SPECIAL_NONE,
+    FpAnimClip, FpNode, FpPackHeader, FpPart, FpQuantPose, FpTexDesc, FpWeaponEntry,
+    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_BLEND_OPAQUE, FP_FMT_RGB565, FP_FMT_RGBA4444,
+    FP_NODE_ROLE_NEEDLE_MAX, FP_NODE_ROLE_NEEDLE_MIN, FP_NODE_ROLE_NONE, FP_NODE_ROLE_PR_ROD_LEFT,
+    FP_NODE_ROLE_PR_ROD_RIGHT, FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT,
+    FP_PACK_MAGIC, FP_PACK_VERSION, FP_POS_QUANT, FP_SPECIAL_AR_DIGIT_ONES,
+    FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN, FP_SPECIAL_NONE,
 };
 use pack_format::PackSkinnedVertex;
 
@@ -403,10 +405,30 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             };
             let inv_rot = qconj(brot);
             let neg_p = qrot(inv_rot, [-bpos[0], -bpos[1], -bpos[2]]);
+            let nlow = an.name.to_ascii_lowercase();
+            let role = if wid == 5 && nlow.contains("needle") {
+                // Parse Bungie `frame needle01..needle16` & `frame eneedle13` -> role 1..=16!
+                let digits: String = nlow.chars().filter(|c| c.is_ascii_digit()).collect();
+                digits
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| v >= FP_NODE_ROLE_NEEDLE_MIN && v <= FP_NODE_ROLE_NEEDLE_MAX)
+                    .unwrap_or(FP_NODE_ROLE_NONE)
+            } else if wid == 2 && nlow.contains("wing_left") {
+                FP_NODE_ROLE_PR_WING_LEFT
+            } else if wid == 2 && nlow.contains("wing_right") {
+                FP_NODE_ROLE_PR_WING_RIGHT
+            } else if wid == 2 && nlow.contains("rod_left") {
+                FP_NODE_ROLE_PR_ROD_LEFT
+            } else if wid == 2 && nlow.contains("rod_right") {
+                FP_NODE_ROLE_PR_ROD_RIGHT
+            } else {
+                FP_NODE_ROLE_NONE
+            };
             fp_nodes_vec.push(FpNode {
                 parent: an.parent,
                 is_weapon,
-                _pad: 0,
+                role,
                 inv_bind_rot: inv_rot,
                 inv_bind_pos: neg_p,
             });
@@ -488,6 +510,15 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                         px[1] = 240;
                         px[2] = 255;
                         px[3] = (luma * 1.45).min(255.0) as u8;
+                    }
+                } else if wid == 5 && (low.contains("luminous") || low.contains("core")) {
+                    // Iconic Halo CE glowing pink-magenta Covenant Needler crystal spikes!
+                    for px in rgba.chunks_exact_mut(4) {
+                        let lum = (px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11).max(90.0);
+                        px[0] = ((lum * 1.55 + 40.0).min(255.0)) as u8;
+                        px[1] = ((lum * 0.45 + 15.0).min(255.0)) as u8;
+                        px[2] = ((lum * 1.65 + 45.0).min(255.0)) as u8;
+                        px[3] = 255;
                     }
                 } else if special == FP_SPECIAL_EMISSIVE_CYAN {
                     for px in rgba.chunks_exact_mut(4) {

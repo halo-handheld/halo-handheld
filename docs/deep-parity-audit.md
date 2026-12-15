@@ -122,3 +122,33 @@ Eliminated all 4 root causes of player/NPC/cutscene wall-walking:
 ### D. Option 3 — Structural Same-Camera-Pose Visual Comparator (`tools/visual_pose_compare.py`)
 - Built zero-dependency (stdlib + `ffmpeg`) 5-metric structural comparator (`Multi-scale SSIM`, `8×6 Spatial NCC`, `Sobel Edge Overlap`, `3×2 Regional Chroma`, `Vertical Horizon Profile`) auto-cropping letterbox bars and generating 3-panel `[Reference | PSP Port | 3× Amplified Diff]` sheets.
 - Verified headlessly against OpenCE Metal 4.1 GPU captures (`HALO_SCREENSHOT_DIR`) on `a30` opening canyon bridge (`Composite 64.6%`, `8×6 NCC 0.840`, `Sobel Edge 0.573`, `3×2 Chroma 0.968`, `Horizon 0.781`), immediately pinpointing the green quad artifact under the `a30` Forerunner bridge and letterbox-vs-HUD crop offset for next visual polish.
+
+---
+
+## 6. Weapon Range, Red Reticle Range (RRR), Spread & Explosive Blast Parity
+
+To guarantee firearms never behave like infinite-range lasers or trigger cross-map red reticles, ALL 7 weapons and 3 explosive blasts are calibrated directly to retail Xbox `bloodgulch.map` `.weap` / `.proj` / `.jpt!` tags and OpenCE (`source/game/aim_assist.c:142-193`, `source/interface/hud_weapon.c:779`, `source/items/weapons.c`, `source/objects/damage.c`) and enforced by deterministic host unit tests in `crates/halo-sim/src/lib.rs`:
+
+### A. Mandatory Weapon Range & Ballistics Table (`crates/halo-sim/src/lib.rs`)
+
+| Weapon | Max Range (`range_wu`) | Auto-Aim Cutoff (`autoaim_range_wu`) | Red Reticle Range (`RRR = 0.5 * autoaim * zoom`) | Damage Falloff | Spread / Bloom (min → max) | Retail / OpenCE Source |
+|---|---:|---:|---:|---|---|---|
+| **Assault Rifle (MA5B)** | **`40.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`15.0 → 40.0 wu` (`100% → 45%`)** | **`2.0° → 6.5°`** (rapid bloom) | `assault rifle.weap` + `bullet.proj` (`12.5 wu` RRR, heavy spray beyond close-mid) |
+| **M6D Pistol** | **`40.0 wu`** | `30.0 wu` (`60 wu` @ 2×) | **`15.0 wu`** (`30.0 wu` @ 2×) | None (`100%` to `40 wu`) | **`0.20° → 2.00°`** (tap crisp, auto blooms) | `pistol.weap` + `bullet.proj` |
+| **Plasma Rifle** | **`50.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 5.00°`** | `plasma rifle.weap` + `bolt.proj` |
+| **Plasma Pistol** | **`50.0 wu`** | `20.0 wu` | **`10.0 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 2.00°`** | `plasma pistol.weap` + `bolt.proj` |
+| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.50°`** hip / **`0.0°`** scoped | `sniper rifle.weap` + `sniper bullet.proj` |
+| **Needler** | **`20.0 wu`** | `25.0 wu` (clamped `20 wu`) | **`12.5 wu`** | None (`100%`, homing) | **`2.00° → 4.00°`** | `needler.weap` + `needle.proj` |
+| **Rocket Launcher (M19)** | **`128.0 wu`** | `35.0 wu` (`70 wu` @ 2×) | **`17.5 wu`** (`35.0 wu` @ 2×) | Splash **`3.0 wu`** linear to `0` | **`0.0°`** | `rocket launcher.weap` + `rocket.proj` |
+
+### B. Explosive Blast Radii & Non-Negotiable Combat Rules
+- **Solid-Cover Bullet & Reticle Blocking:** Both hitscan/projectile rays AND red-reticle acquisition MUST test solid BSP geometry AND opaque world props (buildings, rocks, trees) — bullets and RRR never pass through cover.
+- **Retail Explosive Cutoff (Zero Floor Beyond Radius):**
+  - **Frag Grenade:** `2.50 wu` max radius (lethal underfoot, strips shields at mid-splash, **`0` damage past `2.50 wu`**; `bloodgulch.map` `frag grenade explosion.jpt!`).
+  - **Plasma Grenade:** `2.00 wu` max radius (lethal when stuck or underfoot, **`0` damage past `2.00 wu`**).
+  - **Rocket Launcher:** `3.00 wu` max splash radius (`0` damage past `3.00 wu`).
+- **Authentic Weapon Feedback & Reload Parity:**
+  - **Shoot-to-Cancel Reload:** Firing mid-reload when `mag_ammo > 0` immediately cancels reload without consuming `reserve_ammo` and fires on the same tick using the remaining rounds in the magazine (`mag_ammo == 0` reloads cannot cancel).
+  - **Plasma Battery & Overheat Color:** HUD displays actual battery charge (`0–100%`), shifting HUD outline, digits, plasma icon/bar, 3D weapon coils/gauge/hull, and physically flaring Plasma Rifle wing/rod vents (`role 20..23`) from cool cyan → warm amber → blazing pulsing crimson-red on high heat/overheat (and neon emerald-green on Plasma Pistol EMP overcharge).
+  - **Needler Crystal Spikes:** All 16 retail `needle01..needle16` crystal bones (`role 1..16` in `fp_weapons.hpak`) visibly deplete as rounds fire (`20 → 0`), stay completely empty during reload (`u < 0.58`), and staggered spring-pop back out of the top housing (`u = 0.58..0.88`).
+- **Automated Regression Lock (`crates/halo-sim/src/lib.rs`):** Every host test run verifies `weapon_ranges_and_red_reticle_match_retail_halo_ce`, `grenade_blast_radius_and_falloff_match_retail_halo_ce`, `shoot_to_cancel_reload_fires_immediately_with_old_mag_ammo`, and `battlecreek_all_red_and_blue_teammates_exit_base_entrances_without_getting_stuck`.

@@ -165,6 +165,28 @@ Enforce ALL FOUR layers simultaneously:
    - Maintain a dedicated host regression test ramming both a player and an AI NPC at high speed
      directly into a thin 90° corner wall for 90+ ticks asserting `wall_crossings == 0`.
 
+### 3.5 Weapon Range, Reticle Acquisition & Explosive Ballistics Parity
+Never give close/mid-range firearms arbitrary infinite hitscan reach, cross-map red reticles,
+or oversized explosion radii — extract and lock every ballistic limit to the original game's
+weapon/projectile/damage tags and reference combat code:
+1. **Per-Weapon Maximum Range (`range_wu` / projectile lifetime):** Every hitscan and projectile
+   weapon (e.g., Assault Rifle vs. Sniper Rifle) MUST enforce its tag-authentic maximum reach,
+   distance damage falloff window, and dynamic spray/bloom error cone.
+2. **Red Reticle Range (RRR) vs. Aim-Assist Cutoff:** Compute reticle target acquisition directly
+   from the original engine's formula (e.g., Halo CE `hud_weapon.c:779` `RRR = 0.5 * autoaim_range * zoom_mag`,
+   magnetism tapering `1.0 -> 0.0` from `RRR` to `autoaim_range * zoom_mag` per `aim_assist.c:142-193`)
+   and require solid world + prop cover line-of-sight before turning red or registering hits.
+3. **Explosive Splash Radius & Falloff:** Match exact inner lethal radius, outer zero-damage cutoff,
+   and linear/curve falloff directly from the original damage-effect tags (e.g., Halo CE Frag `2.50 wu`,
+   Plasma `2.00 wu`, Rocket `3.0 wu`), never a flat floor past the cutoff.
+4. **Reload, Battery & Visual Weapon State Parity:** Match native reload cancellation rules (e.g.,
+   firing with remaining magazine rounds immediately cancels reload without consuming reserve),
+   accurate battery/heat/overcharge visuals on both HUD and 3D weapon, and ammo-driven model
+   elements (e.g., Needler crystal depletion & reload pop-up).
+5. **Automated Unit-Test Lock:** Keep deterministic host unit tests asserting exact range cutoffs,
+   RRR boundaries (inside vs. outside), damage falloff, blast cutoffs, solid-cover bullet blocking,
+   and reload cancellation on every build.
+
 ---
 
 ## 4. The 10-Pillar Deep Parity & Target-Hardware Grading Matrix
@@ -177,7 +199,7 @@ Every test run and milestone audit must grade ALL 10 pillars — never declare v
 | **2** | **Frame Pacing & Target Hardware Perf** | Stable target FPS (e.g., `>= 26` avg / `30` locked on PSP), `<= 1` consecutive slow frame, CPU within budget, AND **real-hardware CPU-vs-GPU/GE bottleneck verdict** (never optimize from emulator timings!). |
 | **3** | **Runtime & Hardware Glitches** | `0` NaNs/Infs, `0` out-of-world falls, `0` HUD desyncs, `0` object pops, `0` LOD flickers, valid near/far clip bounds, and clean target-hardware memory/cache/FPU/handle hygiene. |
 | **4** | **Spatial & Collision Integrity** | **`wall_crossings == 0`** across player, all AI/NPCs, and cutscene actors; clean door blocking; accurate vehicle entry/exit & ground snapping; authentic fall damage & death animations. |
-| **5** | **Character, AI & Combat Parity** | Authentic spawns/models (no placeholders), real AI perception/cover/flanking/grenades/retreat/difficulty tuning (not tanking blindly forward), weapon charge/zoom/melee/recoil, hit/shield/blood feedback. |
+| **5** | **Character, AI & Combat Parity** | Authentic spawns/models (no placeholders), real AI perception/cover/flanking/grenades/retreat/difficulty tuning (not tanking blindly forward), **tag-calibrated weapon max range, Red Reticle Range (RRR), damage falloff, spread/bloom, and explosive blast radius** (never infinite range or cross-map RRR on close/mid weapons), weapon charge/zoom/melee/shoot-to-cancel reload/ammo visuals, hit/shield/blood feedback. |
 | **6** | **Story, Mission & Script Parity** | Tick-accurate cutscene timing & camera cuts (`oracle_diff.py`), real lip-sync mouth aperture, tutorial prompts/button labels matching target controls, zone/BSP streaming switches, checkpoints, zero softlocks. |
 | **7** | **Structural Visual Parity (Option 3)** | `visual_pose_compare.py` passes **SSIM**, **8×6 Spatial NCC**, **Sobel Edge Overlap**, **3×2 Regional Chroma**, and **Vertical Horizon Correlation** against OpenCE/reference GPU AND retail footage. |
 | **8** | **Audio & Music Integrity** | `0` DMA/buffer underruns, bounded mixer cadence (e.g. `<= 55 ms` max gap), `0` infinite-looping one-shot foley, `0` rapid music restarts, authentic intro/loop/alt sections, clean stop on cutscene skip. |

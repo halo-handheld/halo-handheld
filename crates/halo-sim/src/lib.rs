@@ -2459,6 +2459,11 @@ impl World {
                 b.scoped = false;
                 started_reload = Some((wslot.kind, was_empty));
             }
+            // Shoot-to-cancel reload: pulling Fire mid-reload with rounds still in the old magazine
+            // immediately cancels the reload without refilling ammo and lets the player fire right away!
+            if cv.fire && b.reload_timer > 0 && !unarmed && wslot.mag_ammo > 0 {
+                b.reload_timer = 0;
+            }
             if b.reload_timer > 0 {
                 b.reload_timer -= 1;
                 if b.reload_timer == 0 {
@@ -10326,6 +10331,92 @@ mod tier2_opence_parity_tests {
             assert!((w.bipeds[b_out].shield - 75.0).abs() < 0.01 && (w.bipeds[b_out].health - 75.0).abs() < 0.01,
                 "Plasma Grenade outside retail 2.00 wu cutoff must deal ZERO damage! sh={} hp={}",
                 w.bipeds[b_out].shield, w.bipeds[b_out].health);
+        }
+    }
+
+    #[test]
+    fn shoot_to_cancel_reload_fires_immediately_with_old_mag_ammo() {
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 18, reserve_ammo: 240 };
+        w.bipeds[0].active_weapon = 0;
+
+        // Start a tactical mid-mag reload (18 rounds left in mag)
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        assert!(w.bipeds[0].reload_timer > 40, "Reload must start cleanly");
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadFull);
+        for _ in 0..10 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.bipeds[0].reload_timer > 20, "Still mid-reload");
+
+        // Pull trigger mid-reload -> MUST cancel reload immediately and shoot right away using OLD mag (18 -> 17)!
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].reload_timer, 0, "Firing mid-reload must immediately cancel reload!");
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 17, "Cancelled reload must fire from OLD mag (18 -> 17), not full 60!");
+        assert_eq!(w.bipeds[0].weapons[0].reserve_ammo, 240, "Cancelled reload must NOT consume reserve ammo!");
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Firing, "FP weapon must immediately transition to Firing!");
+
+        // Empty-mag reload (`mag_ammo == 0`) must NOT cancel when pulling trigger!
+        w.bipeds[0].weapons[0].mag_ammo = 0;
+        w.bipeds[0].fire_cooldown = 0;
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        assert!(w.bipeds[0].reload_timer > 40);
+        let rt_before = w.bipeds[0].reload_timer;
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].reload_timer, rt_before - 1, "Empty reload must keep counting down when fire is pressed");
+    }
+
+    #[test]
+    fn battlecreek_all_red_and_blue_teammates_exit_base_entrances_without_getting_stuck() {
+        extern crate std;
+        let bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bsp_path) else { return };
+        let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+        let (chdr, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+        let col = CollisionWorld::from_pack(chdr, cells, tris);
+
+        let mut w = World::new([22.50, 13.71, -0.18], core::f32::consts::PI);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.mp_config.team1_bots = 4;
+        w.mp_config.team2_bots = 4;
+        w.spawn_battlecreek_bots();
+        // Move player aside so player doesn't stand idle blocking Red Base front doorway during AI test
+        w.bipeds[0].pos = [14.0, 13.7, -0.25];
+
+        let mut red_exited = [false; MAX_BIPEDS];
+        let mut blue_exited = [false; MAX_BIPEDS];
+        let mut red_ids = std::vec::Vec::new();
+        let mut blue_ids = std::vec::Vec::new();
+        for bi in 1..MAX_BIPEDS {
+            if w.bipeds[bi].active {
+                if w.bipeds[bi].team == 0 { red_ids.push(bi); } else { blue_ids.push(bi); }
+            }
+        }
+        assert_eq!(red_ids.len(), 4);
+        assert_eq!(blue_ids.len(), 4);
+
+        for _ in 0..240 {
+            let view = crate::ai::AiViewParams::from_player(&w);
+            w.step_ai(col, &[], &[], view, false);
+            w.tick_controls_world(ControlValues::default(), col);
+            for &bi in &red_ids {
+                if w.bipeds[bi].pos[0] < 20.5 { red_exited[bi] = true; }
+            }
+            for &bi in &blue_ids {
+                // Blue Base exterior doorway plane is X=6.36 (mirror of Red Base X=20.95)
+                if w.bipeds[bi].pos[0] > 6.9 { blue_exited[bi] = true; }
+            }
+        }
+        for &bi in &red_ids {
+            assert!(red_exited[bi], "Red teammate bot {} got stuck inside Red Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
+        }
+        for &bi in &blue_ids {
+            assert!(blue_exited[bi], "Blue bot {} got stuck inside Blue Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
         }
     }
 
