@@ -3209,7 +3209,7 @@ unsafe fn psp_main_inner() {
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
-            if !show_pelican_fp && (player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
+            if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
                 triangles_drawn += w_tris;

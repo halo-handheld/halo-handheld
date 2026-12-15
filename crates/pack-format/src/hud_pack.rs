@@ -70,10 +70,13 @@ pub enum HudSpriteId {
     MpIconKoth = 46,
     MpIconOddball = 47,
     MpIconRace = 48,
+    // Authentic Bungie Retail Scope Magnification Labels (`ui\hud\bitmaps\sniper\hud_reticles_scope`)
+    ScopeZoom2x = 49,
+    ScopeZoom10x = 50,
 }
 
 impl HudSpriteId {
-    pub const COUNT: usize = 49;
+    pub const COUNT: usize = 51;
 
     pub const fn digit(d: u8) -> Self {
         match d {

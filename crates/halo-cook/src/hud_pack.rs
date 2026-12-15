@@ -337,6 +337,9 @@ pub fn cook_hud_pack_with_ui(map: &HaloMap, ui_map: Option<&HaloMap>) -> Result<
     push_full(&mut items, HudSpriteId::ReticleWarthog, "ui\\hud\\bitmaps\\combined\\hud_reticles", 4, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ReticleBanshee, "ui\\hud\\bitmaps\\combined\\hud_reticles", 6, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ScopeMask, "ui\\hud\\bitmaps\\pistol\\pistol_scope_mask", 0, true, Some((96, 96)), AlphaMode::PureWhiteAlpha);
+    // Authentic Bungie retail "2x" and "10x" scope magnification overlays (`hud_reticles_scope`)
+    push_rect(&mut items, HudSpriteId::ScopeZoom2x, "ui\\hud\\bitmaps\\sniper\\hud_reticles_scope", 0, (0, 0, 31, 24), None, AlphaMode::PureWhiteAlpha);
+    push_rect(&mut items, HudSpriteId::ScopeZoom10x, "ui\\hud\\bitmaps\\sniper\\hud_reticles_scope", 0, (0, 24, 43, 48), None, AlphaMode::PureWhiteAlpha);
 
     // 5. Directional Damage Arc & Orange Navpoint Arrow
     push_rect(&mut items, HudSpriteId::DamageArc, "ui\\hud\\bitmaps\\combined\\hud_damage_arrows", 0, (0, 0, 231, 40), Some((116, 20)), AlphaMode::PureWhiteAlpha);
