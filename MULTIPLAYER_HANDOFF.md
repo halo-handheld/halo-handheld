@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-06d implemented
+# Multiplayer handoff · MP-07 human simulation
 
-**Resume at MP-07.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08a.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,30 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-07 · Two human slots in one simulation
+
+Synced committed main through `a23406c` into this branch at `ffc78c4`. Gemini still has work in the main checkout. Compare this branch’s `World::integrate_world` with the end of `tick_controls_world` on main at reconciliation. In particular, preserve the new collision argument to `step_pickups` if present in main and keep that single-player call inside the offline branch.
+
+- [Duel](crates/halo-sim/src/multiplayer.rs) borrows the existing world and collision data. It validates FFA rules, bots off and two usable starts before resetting the world in place. Start it before applying map-specific settings. The host always owns slot 0 and the guest owns slot 1. The viewer selects the local HUD, camera and helmet sounds.
+- On each device, map controls and apply local look preferences before converting to `Movement`. One `Frame` contains both owners' movement, look, jump and crouch. Call `Duel::advance` once per 30 Hz simulation step. Duplicates and gaps leave the world unchanged. The network layer still needs missing-input handling. Avoid running the offline world tick or bot round loop alongside the duel.
+- Each human has separate jump state and a 90-tick respawn timer. The start pool uses BSP floor checks and the CE free-for-all distance rating. Ties rotate in scenario order. If every start is occupied, the player stays dead until one clears. This covers a two-human world without vehicles. The full retail spawn selection algorithm remains unverified.
+- [Scenario reader](crates/halo-tags/src/lib.rs) filters the four game-type fields in each 52-byte starting location. [Tests](crates/halo-sim/src/multiplayer/tests.rs) can read the source maps and collision packs directly. Reference points in the supplied engine source include `scenario/scenario_definitions.h`, `game/player_control.c` and `game/game_engine.c` functions `match_game_type` and `game_engine_get_distance_rating_for_spawn`.
+- The lobby still blocks Start. No synchronized load, gameplay packet exchange, combat, participant scoreboard or rematch is connected. Keep device builds, staging and live checks on hold. No protocol change in this checkpoint.
+
+All 220 host tests passed with both asset directories set, including eight MP-07 checks. Each map replay ran for 240 ticks with a guest death and respawn, exactly two human slots and zero recorded wall crossings. The source reader found 22 eligible starts in Battle Creek and 16 in Blood Gulch. Separate tests exercised independent controls, local seat swaps, duplicate and future ticks, wraparound, simultaneous deaths and blocked starts. These runs used a single host process. Radio, latency and hardware performance remain untested.
+
+To repeat the focused checks, use the existing source files and installed BSPs. Omit the `mp07_` filter to run the full host suite. Pause when the reported SoC average reaches 56°C and recheck before testing.
+
+```sh
+export HALO_AUDIT_MAPS="$HOME/Desktop/halo-psp-plan/extracted-rev2/maps"
+export HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"
+python3 tools/dev.py temp
+CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test mp07_
+python3 tools/dev.py temp
+```
+
+**Next checkpoint MP-08a** will package the filtered starts for the handheld loader and bind them to the selected map's content digest. Test a missing or stale pool before enabling any loading transition. Keep the room guard until a complete round works.
+
 ## MP-06d · Connected menu and setup-only launch guard
 
 The [shared menu driver](crates/halo-menu/src/lobby/network.rs) owns discovery, host selection, the offer and the connected room. The [PSP backend](crates/halo-psp/src/mp_backend.rs) supplies a catalog, seeds and errors. [PSP main](crates/halo-psp/src/main.rs) attaches an idle driver and calls it after pad input. The historical notes below describe earlier snapshots. Only the headless preview still uses the radio-free setup screen.
@@ -30,8 +54,6 @@ The [shared menu driver](crates/halo-menu/src/lobby/network.rs) owns discovery, 
 - **Circle** cancels discovery or an outstanding offer. In a room it opens leave confirmation. Network failure releases the link. Start stays locked even with both players ready. No match simulation, map load, bot synchronization or online service is connected.
 - Preflight uses 16 KiB of dedicated scratch outside the main stack and one open file at a time. It runs synchronously after the checking screen appears. Measure the duration on a real Memory Stick. Recheck room code, peer-list stride and timestamps, switch-off recovery, repeated socket binding and late callbacks on devices.
 - The complete host suite passed 205 tests with `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test`. A separate run with the installed files passed 76 focused checks including [eight menu cases](crates/halo-menu/tests/mp06/menu.rs) against recorded SDK calls. Set `HALO_TEST_PACKS="$HOME/.config/ppsspp/PSP/GAME/HALO/packs"` and run filters `portable_`, `lobby::`, `mp05_`, `mp06_`, `mp06b_`, `mp06c_`, `mp06d_`, `multiplayer_ui`, `phase9_menu_tests` and `difficulty_launch`. Observe the project temperature rule for each run. No PSP binary was built, staged or run.
-
-**Next code checkpoint — MP-07.** Separate the two human input and respawn paths from bot ownership. Check the latest main simulation changes before editing. Keep the device checks above open until tested.
 
 ## Portable core before MP-06d
 
@@ -130,8 +152,10 @@ python3 tools/dev.py temp
 | ID | Deliverable | Stop when |
 | --- | --- | --- |
 | MP-06 validation | Deferred until device testing is authorized. | Verify the menu, radio handshake, 480×272 layout, cancellation and repeat joins on PPSSPP and two PSPs. Keep match launch blocked. |
-| MP-07 | Split human input, ownership and respawn state from bots. | Two human streams advance a single world tick. Neither human enters the bot respawn path. |
-| MP-08 | Connect synchronized loads, 1v1, scoring and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
+| MP-08a | Package Slayer starts, validate map identity and update compatibility checks. | Host tests round-trip both pools and reject mismatched or missing content. |
+| MP-08b | Add a load barrier and cancellation for both seats. | Neither seat can start alone and both return safely on failure. |
+| MP-08c | Exchange inputs and authoritative snapshots. | Paired replay survives gaps, duplicates, reordering and role swaps. |
+| MP-08d | Connect gameplay actions, participant scoring, results and rematch. | Both devices finish a no-bot Battle Creek duel, agree on results and rematch. Profile before unlocking bots or online play. |
 
 ## Integration
 

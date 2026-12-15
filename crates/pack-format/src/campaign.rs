@@ -383,6 +383,14 @@ pub const MP_COLOR_ABGR: [u32; MP_COLOR_COUNT] = [
     0xFFF0_ECF0, // White
 ];
 
+/// A scenario start filtered for Slayer and the loaded BSP, in map order.
+/// Facing is in radians. Free-for-all uses both scenario teams' starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlayerStart {
+    pub position: [f32; 3],
+    pub facing: f32,
+}
+
 /// Customizable Halo CE PC Multiplayer match setup (shared by `halo-menu`, `halo-sim`, `halo-psp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MpMatchConfig {

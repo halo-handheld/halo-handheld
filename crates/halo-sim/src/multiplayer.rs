@@ -1,0 +1,260 @@
+//! Two human owners in one fixed-step world. A caller assembles a frame after
+//! device-specific bindings, look inversion and network ordering have run.
+//! The local seat selects the camera and HUD. Simulation order is always fixed.
+use super::{Biped, CollisionWorld, ControlValues, World, collision, PLAYER_HEIGHT_STAND};
+use halo_net::lobby::{Capabilities, Rules, Seat};
+use pack_format::campaign::{MpMatchConfig, SlayerStart};
+
+const SEATS: [Seat; 2] = [Seat::Host, Seat::Guest];
+const RESPAWN_TICKS: u16 = 90;
+
+fn slot(seat: Seat) -> usize {
+    match seat { Seat::Host => 0, Seat::Guest => 1 }
+}
+
+/// Quantized after mapping local controls. No device button masks or clocks.
+/// A jump is an edge for this tick. Crouch is a held state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Movement {
+    pub forward: i8,
+    pub right: i8,
+    pub yaw: i8,
+    pub pitch: i8,
+    pub jump: bool,
+    pub crouch: bool,
+}
+
+impl From<ControlValues> for Movement {
+    fn from(cv: ControlValues) -> Self {
+        fn axis(v: f32) -> i8 {
+            if !v.is_finite() { return 0; }
+            let scaled = v.clamp(-1.0, 1.0) * 127.0;
+            (scaled + if scaled < 0.0 { -0.5 } else { 0.5 }) as i8
+        }
+        Self {
+            forward: axis(cv.move_forward), right: axis(cv.move_right),
+            yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
+            jump: cv.jump, crouch: cv.crouch,
+        }
+    }
+}
+
+impl Movement {
+    fn controls(self) -> ControlValues {
+        fn axis(v: i8) -> f32 { v.max(-127) as f32 / 127.0 }
+        ControlValues {
+            move_forward: axis(self.forward), move_right: axis(self.right),
+            look_yaw: axis(self.yaw), look_pitch: axis(self.pitch),
+            jump: self.jump, crouch: self.crouch,
+            ..ControlValues::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub tick: u32,
+    pub host: Movement,
+    pub guest: Movement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuelError {
+    UnsupportedRules,
+    NoSpawnPair,
+    UnexpectedTick { expected: u32 },
+    RoundOver,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Human {
+    coyote: u8,
+    jump_buffer: u8,
+    // None = alive. Some(0) waits for the other player to clear a start.
+    respawn: Option<u16>,
+    deaths: u16,
+    next_start: usize,
+}
+
+fn spawn(seat: Seat, start: SlayerStart) -> Biped {
+    let mut b = Biped::human(start.position, start.facing);
+    b.on_ground = true;
+    // game_engine.c assigns each FFA participant their own team index.
+    b.team = slot(seat) as u8;
+    b.armor_color = b.team;
+    b
+}
+
+/// Both retail BSPs have fewer than 32 eligible Slayer locations. Do floor
+/// queries once at load time. Retrying an occupied start only scans this pool.
+struct Starts {
+    entries: [SlayerStart; 32],
+    len: usize,
+}
+
+impl Starts {
+    fn load(source: &[SlayerStart], col: CollisionWorld<'_>) -> Result<Self, DuelError> {
+        let first = *source.first().ok_or(DuelError::NoSpawnPair)?;
+        let mut pool = Self { entries: [first; 32], len: 0 };
+        if source.len() > pool.entries.len() || col.tris.is_empty() {
+            return Err(DuelError::NoSpawnPair);
+        }
+        for &start in source {
+            let [x, y, z] = start.position;
+            // Reject malformed data before grid indexing or angle reduction.
+            if !start.position.into_iter().all(f32::is_finite)
+                || !start.facing.is_finite() || start.facing.abs() > core::f32::consts::TAU {
+                continue;
+            }
+            let Some(hit) = collision::raycast_world(
+                [x, y, z + 0.85], [0.0, 0.0, -1.0], 3.0, col,
+            ) else { continue };
+            if hit.normal[2].abs() < 0.55 { continue; }
+            let position = [x, y, hit.point[2] + 0.04];
+            if collision::raycast_world(position, [0.0, 0.0, 1.0], PLAYER_HEIGHT_STAND, col).is_some() {
+                continue;
+            }
+            pool.entries[pool.len] = SlayerStart { position, ..start };
+            pool.len += 1;
+        }
+        Ok(pool)
+    }
+
+    fn pick(&self, cursor: usize, other: Option<[f32; 3]>) -> Option<(usize, SlayerStart)> {
+        // game_engine_get_distance_rating_for_spawn, one FFA opponent.
+        // Rating is zero through 2 units and rises to full at 5. Squared
+        // distances preserve this ordering. Ties follow rotating scenario order.
+        let mut best = None;
+        let mut best_d2 = 4.0;
+        for offset in 0..self.len {
+            let i = (cursor + offset) % self.len;
+            let start = self.entries[i];
+            let Some([x, y, z]) = other else { return Some((i, start)) };
+            let [a, b, c] = start.position;
+            let (dx, dy, dz) = (x - a, y - b, z - c);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > best_d2 {
+                best = Some((i, start));
+                if d2 >= 25.0 { break; }
+                best_d2 = d2;
+            }
+        }
+        best
+    }
+}
+
+/// Exclusively borrows the existing world. Holding the duel prevents callers
+/// from also advancing the offline controller, checkpoint, bot or round loops.
+pub struct Duel<'a> {
+    world: &'a mut World,
+    col: CollisionWorld<'a>,
+    humans: [Human; 2],
+    starts: Starts,
+}
+
+impl<'a> Duel<'a> {
+    /// Start a fresh round in-place. Validate both starts before clearing the
+    /// previous world. The loader supplies the selected map's Slayer rows and BSP.
+    pub fn start(
+        world: &'a mut World, rules: Rules, local: Seat,
+        locations: &[SlayerStart], col: CollisionWorld<'a>,
+    ) -> Result<Self, DuelError> {
+        if !rules.valid() || !Capabilities::DUEL.supports(rules) {
+            return Err(DuelError::UnsupportedRules);
+        }
+        let starts = Starts::load(locations, col)?;
+        let (i, j) = (0..starts.len).find_map(|i| {
+            starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
+        }).ok_or(DuelError::NoSpawnPair)?;
+        let indices = [i, j];
+        let initial = starts.entries[indices[slot(local)]];
+        world.reset_in_place(initial.position, initial.facing);
+        world.script_vm.mission_id = rules.map as u8;
+        world.player_index = slot(local);
+        world.mp_config = MpMatchConfig {
+            mode: rules.mode, score_limit: rules.score_limit,
+            team1_bots: 0, team2_bots: 0, player_team: slot(local) as u8,
+            ..MpMatchConfig::DEFAULT
+        };
+        let humans = SEATS.map(|seat| {
+            let index = indices[slot(seat)];
+            world.bipeds[slot(seat)] = spawn(seat, starts.entries[index]);
+            Human { next_start: index + 1, ..Human::default() }
+        });
+        Ok(Self { world, col, humans, starts })
+    }
+
+    pub fn world(&self) -> &World { self.world }
+    pub fn player(&self, seat: Seat) -> &Biped { &self.world.bipeds[slot(seat)] }
+    pub fn respawn_ticks(&self, seat: Seat) -> Option<u16> { self.humans[slot(seat)].respawn }
+
+    /// Consume exactly one complete pair. A stale or future frame has no effects.
+    pub fn advance(&mut self, frame: Frame) -> Result<(), DuelError> {
+        let w = &mut *self.world;
+        if frame.tick != w.tick_count {
+            return Err(DuelError::UnexpectedTick { expected: w.tick_count });
+        }
+        if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
+        w.audio_queue.clear_tick();
+        w.last_shot_hit = false;
+        w.aim_assist_active = false;
+        w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
+        for (seat, input) in [(Seat::Host, frame.host), (Seat::Guest, frame.guest)] {
+            let b = &mut w.bipeds[slot(seat)];
+            if b.health <= 0.0 { continue; }
+            let h = &mut self.humans[slot(seat)];
+            let cv = input.controls();
+            b.apply_look(cv, false);
+            b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
+        }
+        w.integrate_world(self.col, None);
+        for seat in SEATS { self.update_life(seat); }
+        Ok(())
+    }
+
+    fn update_life(&mut self, seat: Seat) {
+        let i = slot(seat);
+        let w = &mut *self.world;
+        let h = &mut self.humans[i];
+        if w.bipeds[i].health > 0.0 { return; }
+        let other = &w.bipeds[1 - i];
+        let occupied = (other.health > 0.0).then_some(other.pos);
+        let b = &mut w.bipeds[i];
+        let local = i == w.player_index;
+        if h.respawn.is_none() {
+            // A credited kill already incremented deaths. Falls have no killer.
+            h.deaths = b.deaths.max(h.deaths.saturating_add(1));
+            b.deaths = h.deaths;
+            h.coyote = 0;
+            h.jump_buffer = 0;
+            if local {
+                w.mp_deaths = h.deaths;
+                w.death_cam_ticks = 0;
+                w.death_cam_yaw = b.yaw + core::f32::consts::PI;
+            }
+        }
+        let remaining = h.respawn.unwrap_or(RESPAWN_TICKS).saturating_sub(1);
+        h.respawn = Some(remaining);
+        if local {
+            w.respawn_timer = remaining;
+            w.death_cam_ticks = w.death_cam_ticks.saturating_add(1);
+            w.death_cam_yaw += 0.022;
+        }
+        if remaining != 0 { return; }
+        let Some((index, start)) = self.starts.pick(h.next_start, occupied) else { return };
+        let kills = b.kills;
+        *b = spawn(seat, start);
+        b.kills = kills;
+        b.deaths = h.deaths;
+        h.next_start = index + 1;
+        h.respawn = None;
+        if local {
+            w.death_cam_ticks = 0;
+            w.last_damage_ticks = 0;
+            w.audio_queue.shield_low_timer = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

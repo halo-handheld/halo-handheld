@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 miniz_oxide.workspace = true
+pack-format.workspace = true

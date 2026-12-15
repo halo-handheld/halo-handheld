@@ -37,7 +37,7 @@ impl Rules {
         bots: Bots::Off,
     };
 
-    fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         matches!(self.score_limit, 15 | 25 | 50)
             && !matches!((self.mode, self.bots), (MpMode::TeamSlayer, Bots::One(_)))
     }

@@ -80,6 +80,8 @@ dependencies = [
 name = "halo-sim"
 version = "0.1.0"
 dependencies = [
+ "halo-net",
+ "halo-tags",
  "pack-format",
  "psp-math",
 ]
@@ -89,6 +91,7 @@ name = "halo-tags"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+ "pack-format",
 ]
 
 [[package]]

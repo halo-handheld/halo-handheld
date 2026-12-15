@@ -567,21 +567,48 @@ impl HaloMap {
     }
 
 
-    /// Read the first `player_starting_locations` entry from the `scnr` tag (`+0x354`, 52 bytes each).
+    // scenario_definitions.h, player_starting_location. Check the entire block
+    // before exposing any rows so a truncated map cannot yield a partial pool.
+    fn player_locations(&self) -> Result<&[u8], String> {
+        let scnr = self.tags.iter().find(|t| t.id == self.scenario_tag_id)
+            .ok_or("missing scenario")?;
+        let off = scnr.data_va.checked_sub(self.magic_delta).ok_or("invalid scenario VA")? as usize;
+        let scenario = self.data.get(off..).ok_or("missing scenario data")?;
+        let count = read_u32(scenario, 0x354)? as usize;
+        if count == 0 { return Ok(&[]); }
+        let start = read_u32(scenario, 0x358)?.checked_sub(self.magic_delta)
+            .ok_or("invalid player locations VA")? as usize;
+        let len = count.checked_mul(52).ok_or("invalid player location count")?;
+        self.data.get(start..).and_then(|data| data.get(..len))
+            .ok_or_else(|| "truncated player locations".into())
+    }
+
+    /// Campaign uses the first entry regardless of multiplayer game types.
     pub fn player_start(&self) -> Option<([f32; 3], f32)> {
-        let scnr = self.tags.iter().find(|t| t.id == self.scenario_tag_id)?;
-        let scnr_off = scnr.data_va.wrapping_sub(self.magic_delta) as usize;
-        let cnt = read_u32(&self.data, scnr_off + 0x354).ok()? as usize;
-        let va = read_u32(&self.data, scnr_off + 0x358).ok()?;
-        if cnt == 0 || va == 0 {
-            return None;
+        let row = self.player_locations().ok()?.get(..52)?;
+        Some(([read_f32(row, 0).ok()?, read_f32(row, 4).ok()?, read_f32(row, 8).ok()?],
+              read_f32(row, 12).ok()?))
+    }
+
+    pub fn slayer_starts(&self, bsp: i16) -> Result<Vec<pack_format::campaign::SlayerStart>, String> {
+        let mut starts = Vec::new();
+        for row in self.player_locations()?.chunks_exact(52) {
+            // game_engine.c match_game_type checks all four entries. Slayer
+            // matches explicit Slayer, all, all non-team, and all normal.
+            if read_u16(row, 18)? as i16 != bsp { continue; }
+            let mut eligible = false;
+            for offset in [20, 22, 24, 26] {
+                eligible |= matches!(read_u16(row, offset)?, 2 | 12..=14);
+            }
+            if !eligible { continue; }
+            let position = [read_f32(row, 0)?, read_f32(row, 4)?, read_f32(row, 8)?];
+            let facing = read_f32(row, 12)?;
+            if !position.into_iter().all(f32::is_finite) || !facing.is_finite() {
+                return Err("non-finite player location".into());
+            }
+            starts.push(pack_format::campaign::SlayerStart { position, facing });
         }
-        let off = va.wrapping_sub(self.magic_delta) as usize;
-        let x = read_f32(&self.data, off).ok()?;
-        let y = read_f32(&self.data, off + 4).ok()?;
-        let z = read_f32(&self.data, off + 8).ok()?;
-        let facing = read_f32(&self.data, off + 12).ok()?;
-        Some(([x, y, z], facing))
+        Ok(starts)
     }
 
     /// Extract all `sbsp` level sections referenced by the map's `scnr` tag (Step 1.2).
@@ -985,8 +1012,7 @@ mod tests {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    #[test]
-    fn reads_synthetic_xbox_map_header_and_tag_index() {
+    fn scenario_fixture() -> HaloMap {
         let mut data = vec![0u8; 4096];
         data[0..4].copy_from_slice(&MAP_MAGIC_HEAD);
         put_u32(&mut data, 4, XBOX_VERSION);
@@ -1014,7 +1040,37 @@ mod tests {
         put_u32(&mut data, tag_arr_off + 20, name_va + 32);
         data[name_off..name_off + 11].copy_from_slice(b"levels\\t\\t\0");
 
-        let map = HaloMap::from_bytes(&data).expect("valid synthetic map");
+        HaloMap::from_bytes(&data).expect("valid synthetic map")
+    }
+
+    #[test]
+    fn mp07_slayer_filter_reads_all_four_modes_and_rejects_truncated_blocks() {
+        let mut map = scenario_fixture();
+        let scenario = (map.tags[0].data_va - map.magic_delta) as usize;
+        let start = 3500;
+        put_u32(&mut map.data, scenario + 0x354, 6);
+        put_u32(&mut map.data, scenario + 0x358, map.magic_delta + start as u32);
+        for (i, mode) in [1u16, 2, 12, 13, 14, 2].into_iter().enumerate() {
+            let row = start + i * 52;
+            put_u32(&mut map.data, row, (i as f32).to_bits());
+            put_u32(&mut map.data, row + 12, 1.5f32.to_bits());
+            map.data[row + 18] = (i == 5) as u8;
+            let at = row + 20 + 2 * (i % 4);
+            map.data[at..at + 2].copy_from_slice(&mode.to_le_bytes());
+        }
+        assert_eq!(map.player_start(), Some(([0.; 3], 1.5)));
+        let rows = map.slayer_starts(0).unwrap();
+        assert_eq!(rows.iter().map(|r| r.position[0]).collect::<Vec<_>>(), [1., 2., 3., 4.]);
+        assert_eq!(map.slayer_starts(1).unwrap()[0].position[0], 5.);
+        map.data.truncate(start + 6 * 52 - 1);
+        assert!(map.slayer_starts(0).is_err());
+        put_u32(&mut map.data, scenario + 0x354, u32::MAX);
+        assert!(map.slayer_starts(0).is_err());
+    }
+
+    #[test]
+    fn reads_synthetic_xbox_map_header_and_tag_index() {
+        let map = scenario_fixture();
         assert_eq!(map.header.name, "test");
         assert_eq!(map.tags.len(), 1);
         assert_eq!(map.tags[0].class_str(), "scnr");

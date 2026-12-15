@@ -11,6 +11,7 @@ pub mod fp_weapon;
 pub mod groups;
 pub mod hs_vm;
 pub mod motion;
+pub mod multiplayer;
 pub mod props;
 pub mod script;
 pub mod vehicle;
@@ -352,6 +353,94 @@ impl Biped {
         name_id: 0,
         armor_color: 0,
     };
+
+    fn human(spawn_pos: [f32; 3], spawn_facing: f32) -> Self {
+        let mut player = Biped::EMPTY;
+        player.active = true;
+        player.sleeping = false;
+        player.is_player = true;
+        player.model_id = 14; // Spartan (human red blood & Spartan armor!)
+        player.team = TEAM_HUMAN;
+        player.pos = spawn_pos;
+        player.yaw = spawn_facing;
+        player
+    }
+
+    fn apply_look(&mut self, cv: ControlValues, invert_pitch: bool) -> (f32, f32) {
+        self.wake();
+
+        let look_scale = match self.zoom_level { 2 => 0.011, 1 => 0.030, _ => 0.068 };
+        let dyaw = cv.look_yaw * look_scale;
+        let dpitch = cv.look_pitch * look_scale * 0.85 * if invert_pitch { -1.0 } else { 1.0 };
+        self.yaw += dyaw;
+        self.pitch = (self.pitch + dpitch).clamp(-1.38, 1.38);
+        self.crouching = cv.crouch;
+        (dyaw, dpitch)
+    }
+
+    fn apply_movement(
+        &mut self,
+        cv: ControlValues,
+        gameplay: &pack_format::prop_pack::PackGameplayGlobals,
+        walk_allowed: bool,
+        coyote: &mut u8,
+        jump_buffer: &mut u8,
+    ) -> (f32, f32) {
+        let (sy, cy) = sim_sin_cos(self.yaw);
+        let fwd = [cy, sy];
+        let right = [sy, -cy];
+        let max_speed = if self.crouching { gameplay.crouch_speed } else { gameplay.run_forward };
+
+        let mf = if walk_allowed { cv.move_forward } else { 0.0 };
+        let mr = if walk_allowed { cv.move_right } else { 0.0 };
+        let mut wish_x = fwd[0] * mf + right[0] * mr;
+        let mut wish_y = fwd[1] * mf + right[1] * mr;
+        let wish_len = sqrtf_approx(wish_x * wish_x + wish_y * wish_y);
+        if wish_len > 1.0 {
+            wish_x /= wish_len;
+            wish_y /= wish_len;
+        }
+
+        let accel = if self.on_ground { 0.35 } else { 0.08 };
+        let target_vx = wish_x * max_speed;
+        let target_vy = wish_y * max_speed;
+        self.vel[0] += (target_vx - self.vel[0]) * accel;
+        self.vel[1] += (target_vy - self.vel[1]) * accel;
+
+        if walk_allowed && self.on_ladder {
+            // OpenCE climbable surface: push forward to ascend/descend based on look pitch, jump to detach!
+            if cv.jump {
+                self.vel[2] = PLAYER_JUMP_VEL * 0.85;
+                self.vel[0] = -fwd[0] * 1.4;
+                self.vel[1] = -fwd[1] * 1.4;
+                self.on_ladder = false;
+                self.on_ground = false;
+            } else {
+                let climb_dir = if self.pitch < -0.35 { -1.0 } else { 1.0 };
+                self.vel[2] = mf * climb_dir * 1.85;
+                self.vel[0] *= 0.45;
+                self.vel[1] *= 0.45;
+            }
+        } else {
+            if self.on_ground {
+                *coyote = 4;
+            } else {
+                *coyote = coyote.saturating_sub(1);
+            }
+            if cv.jump {
+                *jump_buffer = 4;
+            } else {
+                *jump_buffer = jump_buffer.saturating_sub(1);
+            }
+            if walk_allowed && *jump_buffer > 0 && (self.on_ground || *coyote > 0) {
+                self.vel[2] = PLAYER_JUMP_VEL;
+                self.on_ground = false;
+                *coyote = 0;
+                *jump_buffer = 0;
+            }
+        }
+        (sy, cy)
+    }
 
     pub fn wake(&mut self) {
         self.sleeping = false;
@@ -768,15 +857,7 @@ impl World {
         w.mp_round_end_ticks = 0;
         w.mp_round_number = 1;
         w.mp_round_restarted = false;
-        let mut player = Biped::EMPTY;
-        player.active = true;
-        player.sleeping = false;
-        player.is_player = true;
-        player.model_id = 14; // Spartan (human red blood & Spartan armor!)
-        player.team = TEAM_HUMAN;
-        player.pos = spawn_pos;
-        player.yaw = spawn_facing;
-        w.bipeds[0] = player;
+        w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
     }
 
     pub fn reset_in_place(&mut self, spawn_pos: [f32; 3], spawn_facing: f32) {
@@ -848,15 +929,7 @@ impl World {
             mp_round_number: 1,
             mp_round_restarted: false,
         };
-        let mut player = Biped::EMPTY;
-        player.active = true;
-        player.sleeping = false;
-        player.is_player = true;
-        player.model_id = 14; // Spartan (human red blood & Spartan armor!)
-        player.team = TEAM_HUMAN;
-        player.pos = spawn_pos;
-        player.yaw = spawn_facing;
-        w.bipeds[0] = player;
+        w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
         w
     }
 
@@ -1349,7 +1422,7 @@ impl World {
         let mut oldest_idx: Option<usize> = None;
         let mut oldest_ticks = 0u16;
         for (i, b) in self.bipeds.iter().enumerate() {
-            if i == self.player_index || !b.active || b.health > 0.0 {
+            if i == self.player_index || b.is_player || !b.active || b.health > 0.0 {
                 continue;
             }
             dead_count += 1;
@@ -1638,7 +1711,7 @@ impl World {
         }
         let b = &self.bipeds[target_idx];
         let pos = b.pos;
-        if b.is_player {
+        if b.is_player && target_idx == self.player_index {
             if prev_shield > 0.0 && b.shield <= 0.0 {
                 self.audio_queue.push_2d(pack_format::SoundId::ShieldDepleted, 0.95);
             } else if prev_shield > b.shield {
@@ -1648,7 +1721,7 @@ impl World {
         }
         let b_team = b.team;
         let died = prev_hp > 0.0 && b.health <= 0.0;
-        if prev_shield > 0.0 && b.shield <= 0.0 && !b.is_player {
+        if prev_shield > 0.0 && b.shield <= 0.0 {
             // Authentic Halo CE: other players/bots/Elites emit ONLY an external 3D distance-attenuated shield pop,
             // never the local player's 2D helmet HUD visor depletion alarm!
             self.audio_queue.push_3d(pack_format::SoundId::ShieldPopExt, pos, 0.85);
@@ -1767,14 +1840,7 @@ impl World {
         } else if self.bipeds[pi].active && !player_in_vehicle {
             self.death_cam_ticks = 0;
             let b = &mut self.bipeds[pi];
-            b.wake();
-
-            let look_scale = match b.zoom_level { 2 => 0.011, 1 => 0.030, _ => 0.068 };
-            let dyaw = cv.look_yaw * look_scale;
-            let dpitch = cv.look_pitch * look_scale * 0.85 * if self.hs_vm.invert_pitch { -1.0 } else { 1.0 };
-            b.yaw += dyaw;
-            b.pitch = (b.pitch + dpitch).clamp(-1.38, 1.38);
-            b.crouching = cv.crouch;
+            let (dyaw, dpitch) = b.apply_look(cv, self.hs_vm.invert_pitch);
             self.hs_vm.record_player_input(
                 dyaw,
                 dpitch,
@@ -1826,60 +1892,11 @@ impl World {
                 b.flashlight = !b.flashlight;
             }
 
-            let (sy, cy) = sim_sin_cos(b.yaw);
-            let fwd = [cy, sy];
-            let right = [sy, -cy];
-            let max_speed = if b.crouching { self.gameplay.crouch_speed } else { self.gameplay.run_forward };
-
             let walk_allowed = (!self.hs_vm.loaded || self.hs_vm.input_enabled) && !self.hs_vm.player_in_cryotube;
-            let mf = if walk_allowed { cv.move_forward } else { 0.0 };
-            let mr = if walk_allowed { cv.move_right } else { 0.0 };
-            let mut wish_x = fwd[0] * mf + right[0] * mr;
-            let mut wish_y = fwd[1] * mf + right[1] * mr;
-            let wish_len = sqrtf_approx(wish_x * wish_x + wish_y * wish_y);
-            if wish_len > 1.0 {
-                wish_x /= wish_len;
-                wish_y /= wish_len;
-            }
-
-            let accel = if b.on_ground { 0.35 } else { 0.08 };
-            let target_vx = wish_x * max_speed;
-            let target_vy = wish_y * max_speed;
-            b.vel[0] += (target_vx - b.vel[0]) * accel;
-            b.vel[1] += (target_vy - b.vel[1]) * accel;
-
-            if walk_allowed && b.on_ladder {
-                // OpenCE climbable surface: push forward to ascend/descend based on look pitch, jump to detach!
-                if cv.jump {
-                    b.vel[2] = PLAYER_JUMP_VEL * 0.85;
-                    b.vel[0] = -fwd[0] * 1.4;
-                    b.vel[1] = -fwd[1] * 1.4;
-                    b.on_ladder = false;
-                    b.on_ground = false;
-                } else {
-                    let climb_dir = if b.pitch < -0.35 { -1.0 } else { 1.0 };
-                    b.vel[2] = mf * climb_dir * 1.85;
-                    b.vel[0] *= 0.45;
-                    b.vel[1] *= 0.45;
-                }
-            } else {
-                if b.on_ground {
-                    self.player_coyote_ticks = 4;
-                } else {
-                    self.player_coyote_ticks = self.player_coyote_ticks.saturating_sub(1);
-                }
-                if cv.jump {
-                    self.player_jump_buf_ticks = 4;
-                } else {
-                    self.player_jump_buf_ticks = self.player_jump_buf_ticks.saturating_sub(1);
-                }
-                if walk_allowed && self.player_jump_buf_ticks > 0 && (b.on_ground || self.player_coyote_ticks > 0) {
-                    b.vel[2] = PLAYER_JUMP_VEL;
-                    b.on_ground = false;
-                    self.player_coyote_ticks = 0;
-                    self.player_jump_buf_ticks = 0;
-                }
-            }
+            let (sy, cy) = b.apply_movement(
+                cv, &self.gameplay, walk_allowed,
+                &mut self.player_coyote_ticks, &mut self.player_jump_buf_ticks,
+            );
 
             // Reload handling
             let spec = b.current_weapon_spec();
@@ -2506,6 +2523,13 @@ impl World {
             }
         }
 
+        self.integrate_world(col, Some(cv));
+    }
+
+    // All owners submit movement before this single shared step. Offline use
+    // actions and campaign checkpoints require a single local controller.
+    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>) {
+        let collision_tris = col.tris;
         // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization & vehicle seats)
         let mut seated_mask: u64 = 0;
         for v in &self.vehicles {
@@ -2602,7 +2626,7 @@ impl World {
                 if b.shield_delay_ticks == 0 && b.shield < b.max_shield && b.health > 0.0 {
                     // Authentic Halo CE: ONLY the local player hears their helmet visor's energy-bar recharge sound;
                     // other Spartans/Elites still show the visual golden/cyan energy recharge shimmer silently.
-                    if b.is_player {
+                    if b.is_player && bi_idx == self.player_index {
                         self.audio_queue.push_2d(pack_format::SoundId::ShieldCharge, 0.75);
                     }
                 } else if !b.is_player && b.max_shield > 0.0 && b.shield <= 0.5 && b.health > 0.0
@@ -2627,7 +2651,7 @@ impl World {
             if b.flinch_ticks > 0 {
                 b.flinch_ticks -= 1;
             }
-            if b.needler_ramp > 0 && b.fire_cooldown == 0 && !cv.fire {
+            if b.needler_ramp > 0 && b.fire_cooldown == 0 && !offline.is_some_and(|cv| cv.fire) {
                 b.needler_ramp = b.needler_ramp.saturating_sub(1);
             }
             if let Some(bp) = emit_bot_charge_fx {
@@ -2643,7 +2667,7 @@ impl World {
                     shield_fx_cnt += 1;
                 }
             }
-            if b.is_player && b.health > 0.0 && b.shield < 18.0 {
+            if b.is_player && bi_idx == self.player_index && b.health > 0.0 && b.shield < 18.0 {
                 if self.audio_queue.shield_low_timer == 0 {
                     self.audio_queue.shield_low_timer = 36;
                     self.audio_queue.push_2d(pack_format::SoundId::ShieldLow, 0.6);
@@ -2786,7 +2810,9 @@ impl World {
                     b.shield = 0.0;
                     b.health = 0.0;
                     b.recent_damage_ticks = 30;
-                    self.death_cam_ticks = self.death_cam_ticks.max(1);
+                    if bi_idx == self.player_index {
+                        self.death_cam_ticks = self.death_cam_ticks.max(1);
+                    }
                 } else if !was_on_ground && b.on_ground && pre_land_vz < -7.2 {
                     let impact_v = -pre_land_vz;
                     let frac = ((impact_v - 7.2) / (11.8 - 7.2)).clamp(0.0, 1.0);
@@ -2799,7 +2825,7 @@ impl World {
                     }
                     b.shield_delay_ticks = self.gameplay.shield_recharge_ticks;
                     b.recent_damage_ticks = 24;
-                    if b.health <= 0.0 {
+                    if bi_idx == self.player_index && b.health <= 0.0 {
                         self.death_cam_ticks = self.death_cam_ticks.max(1);
                     }
                 }
@@ -3660,10 +3686,11 @@ impl World {
         self.resolve_door_collisions(col);
         self.resolve_vehicle_collisions();
         self.resolve_biped_collisions(col);
-        self.step_pickups(cv.use_action);
-        // Tier 2 (OpenCE C1-C5): 10-tick safe-checkpoint evaluator + periodic corpse GC
-        let safe_now = self.is_safe_to_save();
-        self.script_vm.step_safe_checkpoint(safe_now);
+        if let Some(cv) = offline {
+            self.step_pickups(cv.use_action);
+            let safe_now = self.is_safe_to_save();
+            self.script_vm.step_safe_checkpoint(safe_now);
+        }
         if (self.tick_count & 15) == 0 {
             self.gc_corpses();
         }
@@ -4117,7 +4144,7 @@ impl World {
         }
 
         for bi in 0..MAX_BIPEDS {
-            if bi == pi {
+            if bi == pi || self.bipeds[bi].is_player {
                 continue;
             }
             if !self.bipeds[bi].active && self.mp_bot_respawn[bi] == 0 {
