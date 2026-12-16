@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08d map pickups
+# Multiplayer handoff · MP-08d persistent projectiles
 
-**Resume at MP-08d with persistent projectiles.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08d with short-lived effects on the guest.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,16 +21,25 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08d · Persistent projectiles
+
+The multiplayer branch includes committed main through `c9892a6` in merge `a5fc314`. The menu conflict was resolved by keeping the multiplayer home, ad hoc lobby and all three local practice maps. The network duel still targets Battle Creek and Blood Gulch. Gemini’s main checkout remains untouched.
+
+- Both peers need [simulation revision 9](crates/halo-net/README.md#driving-a-two-player-round). Snapshots include all active needles, rockets and sniper rounds with stable slots, owners, remaining ticks, positions and velocities. The host resolves impacts and delayed hit feedback for either seat. Campaign difficulty and camera ownership no longer give the two human seats different collision or damage rules for these flights.
+- The [duel adapter](crates/halo-sim/src/multiplayer/projectiles.rs) allows 28 live slots. Two temporary slots allow the final sweep of an expiring object and a new launch in the same tick. When all slots remain occupied, the simulation suppresses an additional launch before spending inventory. The offline pool is unchanged. Snapshots range from 225 to 1,185 bytes. The [guest presentation helper](crates/halo-sim/src/multiplayer/network.rs) interpolates on a copy and snaps after gaps, removal or reuse.
+- All 290 host tests passed, with zero failures or skips, including 27 MP-08d checks. The [paired tests](crates/halo-sim/src/multiplayer/tests.rs) cover duplicate and reordered packets, simultaneous launches, lost removals, reused slots and delayed hits after switching. Both seats reached the same tick-by-tick cadence as a solo run at peak occupancy. The [installed map checks](crates/halo-sim/src/multiplayer/items.rs) use the existing in-memory start tables and verify matching world hashes during flight on both maps. The two previous 594-tick Battle Creek recordings still match byte for byte.
+- No PSP build, staging, emulator play or hardware test was performed. Start stays locked until device integration. The guest can miss a visual that starts and ends between snapshots even when the hit and score arrive correctly.
+
+**Next checkpoint** — synchronize brief impact effects and their sounds. Cover lost event packets, duplicate suppression, a flight that ends within one snapshot interval and a round reset. Keep local cosmetic events separate from authoritative damage. Device loading, rendering, results and rematch controls remain open.
+
 ## MP-08d · Synchronized pickups, drops and respawns
 
 Pickup checkpoint `2b33070` is integrated with Gemini’s main through `364f6ed` on the multiplayer branch. The combined host suite passed all 276 tests, with zero failures or skips. Both 594-tick Battle Creek recordings from the previous checkpoint reproduced byte for byte. The new pickup tests exercise separate scenarios. The main checkout was left unchanged.
 
 - [Duel item handling](crates/halo-sim/src/multiplayer/items.rs) loads grounded placements in verified pack order without applying the campaign starting profile. The host accepts the existing Use binding and handles automatic collection. Explicit swaps take priority, then the nearer eligible seat wins. Exact ties use tick parity. New drops become eligible on the following tick. The eight drop slots rotate when full. Map slots keep their own identities and restock on the scenario round clock.
 - Battle Creek has 22 supported placements and Blood Gulch has 24. The older packs classify camouflage as ammo and Blood Gulch shotguns as another item. These entries are excluded until the simulation supports them. Plasma grenade pickups are distinguished by model. The tag reader now preserves the scenario period, falling back to the collection and then 30 seconds. The cooker stores it on flagged placements. Compatibility rules for the installed packs are checked against both supplied Xbox maps. No recook, PSP build, PPSSPP staging or console install was performed.
-- Both peers need [simulation revision 8](crates/halo-net/README.md#driving-a-two-player-round). Each snapshot carries the complete current state with unchanged placements omitted. Guest inventory, local prompts, notices and charge timers recover on the next accepted snapshot. A full pool fits in 453 bytes. An empty change set costs 221 bytes.
+- Revision 8 introduced the item state. Each snapshot carries the complete current state with unchanged placements omitted. Guest inventory, local prompts, notices and charge timers recover on the next accepted snapshot. Revision 8 snapshots ranged from 221 to 453 bytes.
 - Seven focused tests passed, covering dropped input, reordered snapshots, slot replacement, contested collection, partial transfers, respawn, malformed state, bounded packet sizes and overshield audio. The installed BSPs still lack the multiplayer start trailer. Tests add the source starts to private copies in memory only.
-
-**Next checkpoint** — synchronize persistent projectile state and guest world effects. Items that create moving projectiles still resolve on the host. The guest lacks those in-flight visuals. Device loading, rendering, results and rematch controls remain open. Keep lobby Start locked through device integration.
 
 ## MP-08d · Ranged actions and hit feedback
 

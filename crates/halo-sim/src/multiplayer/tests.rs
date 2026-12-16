@@ -712,3 +712,223 @@ fn mp08d_guest_catches_up_to_an_automatic_reload_after_snapshot_loss() {
         assert_eq!((slot.mag_ammo, slot.reserve_ammo), (7, 0));
     }
 }
+
+#[test]
+fn mp08d_projectile_owners_and_lifetimes_survive_lost_duplicate_and_stale_packets() {
+    use crate::WeaponKind::*;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    for (kind, end) in [(SniperRifle, 8), (Needler, 44), (RocketLauncher, 266)] {
+        let d = duel(&mut wh, &tris, Seat::Host);
+        // Parallel paths in open space allow the real timers to run out.
+        for (i, b) in d.world.bipeds[..2].iter_mut().enumerate() {
+            b.pos = [0., i as f32 * 8., 0.04];
+            b.weapons[0] = crate::WeaponSlot { kind, mag_ammo: 2, reserve_ammo: 0 };
+        }
+        let mut guest = driver(&mut wg, &tris, Seat::Guest);
+        let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
+        let mut host = PreparedDuel { duel: d, ticket }.into_network();
+        let first = start_host(&mut host);
+        guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+        emit(&mut guest, 0);
+        guest.receive(200, first);
+        let action = Movement { fire: true, ..Movement::default() };
+        let input = Packet { tick: 0, body: Body::Input { count: 1, samples: [action; 3] }, ..first };
+        host.receive(3010, input);
+        host.receive(3011, input);
+        let mut delayed = first;
+        let mut buf = [0; halo_net::play::MAX_BYTES];
+        for t in 1..=end+2 {
+            let now = 200 + 33*t;
+            let local = if t == 1 { action } else { Movement::default() };
+            if let Some(packet) = host.step(now+2800, local).unwrap() {
+                let wire = packet.encode(ticket, &mut buf).unwrap();
+                let packet = Packet::decode(guest.ticket(), wire).unwrap();
+                // Lose both the first sighting and the first removal.
+                if t == 2 || t == end {
+                    delayed = packet;
+                } else {
+                    let previous = guest.world().projectiles[0];
+                    guest.receive(now, packet);
+                    guest.receive(now, delayed);
+                    guest.receive(now, packet);
+                    assert_eq!(guest.world().tick_count, t);
+                    for i in 0..2 {
+                        let a = host.world().projectiles[i];
+                        let b = guest.world().projectiles[i];
+                        assert_eq!(b.active, t < end, "{kind:?}, tick {t}");
+                        assert_eq!(a.active, b.active);
+                        if !a.active { continue; }
+                        assert_eq!(b.owner_biped, i as u16);
+                        assert_eq!((b.kind, b.pos, b.fuse_ticks), (a.kind, a.pos, a.fuse_ticks));
+                        assert_eq!(b.vel, a.vel);
+                    }
+                    assert_eq!(host.world().world_state_hash(), guest.world().world_state_hash());
+                    if t == 6 {
+                        let current = guest.world().projectiles[0].pos;
+                        let mid = guest.presentation_projectile(0, now+33).unwrap().pos;
+                        assert!(previous.pos[0] < mid[0] && mid[0] < current[0]);
+                        assert_eq!(guest.presentation_projectile(0, now+100).unwrap().pos, current);
+                        assert_eq!(guest.world().projectiles[0].pos, current);
+                        delayed = packet;
+                    }
+                }
+            }
+            let heartbeat = emit(&mut guest, now);
+            host.receive(now+2801, heartbeat);
+        }
+        guest.receive(400 + end*33, first);
+        assert!(guest.presentation_projectile(0, 400 + end*33).is_none());
+        assert!(!guest.world().projectiles.iter().any(|p| p.active));
+    }
+}
+
+#[test]
+fn mp08d_projectile_contacts_ignore_camera_and_survive_a_slot_change() {
+    use crate::WeaponKind::*;
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut replica = World::new([0.; 3], 0.);
+    for kind in [Needler, RocketLauncher, SniperRifle] {
+        let mut baseline = None;
+        for owner in SEATS {
+            let i = slot(owner);
+            let d = duel(&mut w, &tris, Seat::Host);
+            d.world.bipeds[i].pos = [0., 0., 0.04];
+            d.world.bipeds[1-i].pos = [6., 0., 0.04];
+            d.world.bipeds[i].weapons[0] = crate::WeaponSlot { kind, mag_ammo: 2, reserve_ammo: 0 };
+            let mut guest = driver(&mut replica, &tris, Seat::Guest);
+            let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
+            let mut host = PreparedDuel { duel: d, ticket }.into_network();
+            let first = start_host(&mut host);
+            guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+            emit(&mut guest, 0);
+            guest.receive(200, first);
+            emit(&mut guest, 200);
+            let mut previous = first;
+            let mut feedback = 0;
+            for t in 0..20 {
+                let input = Movement { fire: t == 0, change_weapon: t == 1, ..Movement::default() };
+                let now = 233 + t*33;
+                if i == 1 {
+                    host.receive(now+2799, Packet { tick: t, body: Body::Input {
+                        count: 1, samples: [input; 3] }, ..first });
+                }
+                let local = if i == 0 { input } else { Movement::default() };
+                let snapshot = host.step(now+2800, local).unwrap();
+                if host.world().last_shot_hit { feedback += 1; }
+                if let Some(packet) = snapshot {
+                    if t == 19 {
+                        guest.receive(now, packet);
+                        guest.receive(now, previous);
+                        guest.receive(now, packet);
+                    }
+                    previous = packet;
+                }
+            }
+            let p = guest.presentation(owner, 862);
+            assert_eq!((p.shots.fired, p.shots.hits, p.inventory.active), (1, 1, 1), "{kind:?}, {owner:?}");
+            assert_eq!(feedback, usize::from(i == 0));
+            assert_eq!(guest.world().last_shot_hit, i == 1);
+            emit(&mut guest, 862);
+            guest.receive(863, previous);
+            emit(&mut guest, 864);
+            assert!(!guest.world().last_shot_hit);
+            let target = &guest.world().bipeds[1-i];
+            let result = (target.health, target.shield, target.deaths, p.kills);
+            assert_eq!(*baseline.get_or_insert(result), result, "{kind:?}, {owner:?}");
+        }
+    }
+}
+
+#[test]
+fn mp08d_projectile_pool_never_consumes_inventory_for_an_unrepresentable_launch() {
+    use crate::{ProjectileKind, WeaponKind, WeaponSlot};
+    use halo_net::play::projectiles::SLOTS;
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut d = duel(&mut w, &tris, Seat::Host);
+    d.world.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::Needler, mag_ammo: 2, reserve_ammo: 0 };
+    for i in 0..SLOTS {
+        assert_eq!(d.world.spawn_projectile(ProjectileKind::Needle, 1,
+            [100., 0., 0.5], [1., 0., 0.], if i == 0 { 1 } else { 10 }), Ok(i));
+    }
+    let fire = Movement { fire: true, ..Movement::default() };
+    d.advance(Frame { tick: 0, host: fire, ..Frame::default() }).unwrap();
+    assert_eq!(d.humans[0].shots.fired, 0);
+    assert_eq!(d.world.bipeds[0].weapons[0].mag_ammo, 2);
+    d.advance(Frame { tick: 1, host: fire, ..Frame::default() }).unwrap();
+    assert_eq!(d.humans[0].shots.fired, 1);
+    assert_eq!(d.world.bipeds[0].weapons[0].mag_ammo, 1);
+    assert_eq!(d.world.projectiles[0].owner_biped, 0);
+    assert_eq!(projectiles::snapshot(d.world).unwrap().0.iter().flatten().count(), SLOTS);
+    assert!(!d.world.projectiles[SLOTS..].iter().any(|p| p.active));
+}
+
+#[test]
+fn mp08d_projectile_reuse_corrections_and_malformed_updates_are_atomic() {
+    use halo_net::play::projectiles::{Flight, Kind};
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut guest = driver(&mut w, &tris, Seat::Guest);
+    let mut other = World::new([0.; 3], 0.);
+    let initial = start_host(&mut driver(&mut other, &tris, Seat::Host));
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..initial });
+    emit(&mut guest, 0);
+    guest.receive(200, initial);
+    let launch = |tick, x, remaining| {
+        let mut update = Packet { tick, ..initial };
+        let Body::Snapshot { ref mut projectiles, ref mut players, .. } = update.body else { panic!() };
+        players[0].position[0] = tick as f32;
+        projectiles.0[27] = Some(Flight { owner: Seat::Host, kind: Kind::Needle, remaining,
+            position: [x, 0., 1.], velocity: [1., 0., 0.] });
+        update
+    };
+    guest.receive(266, launch(2, 1., 32));
+    guest.receive(300, launch(4, f32::NAN, 30));
+    assert_eq!(guest.world().tick_count, 2);
+    assert_eq!(guest.world().bipeds[0].pos[0], 2.);
+    assert_eq!(guest.presentation_projectile(27, 300).unwrap().pos[0], 1.);
+    // A fresh launch in the same slot and a gap in the stream both snap.
+    guest.receive(332, launch(4, 12., 41));
+    assert_eq!(guest.presentation_projectile(27, 332).unwrap().pos[0], 12.);
+    guest.receive(464, launch(8, 16., 37));
+    assert_eq!(guest.presentation_projectile(27, 464).unwrap().pos[0], 16.);
+    guest.receive(530, Packet { tick: 10, ..initial });
+    guest.receive(531, launch(8, 16., 37));
+    assert!(guest.presentation_projectile(27, 531).is_none());
+    assert!(guest.presentation_projectile(usize::MAX, 531).is_none());
+}
+
+#[test]
+fn mp08d_projectile_full_dual_burst_matches_a_single_seat_on_every_tick() {
+    use crate::{WeaponKind, WeaponSlot};
+    use halo_net::play::projectiles::SLOTS;
+    let tris = floor();
+    let mut a = World::new([0.; 3], 0.);
+    let mut b = World::new([0.; 3], 0.);
+    let mut single = duel(&mut a, &tris, Seat::Host);
+    let mut both = duel(&mut b, &tris, Seat::Host);
+    for d in [&mut single, &mut both] {
+        for (i, actor) in d.world.bipeds[..2].iter_mut().enumerate() {
+            actor.pos = [0., i as f32 * 8., 0.04];
+            actor.pitch = 0.25; // Keep the full spread above the floor until expiry.
+            actor.weapons[0] = WeaponSlot { kind: WeaponKind::Needler, mag_ammo: 20, reserve_ammo: 0 };
+        }
+    }
+    let mut peak = 0;
+    let fire = Movement { fire: true, ..Movement::default() };
+    for tick in 0..110 {
+        single.advance(Frame { tick, host: fire, ..Frame::default() }).unwrap();
+        both.advance(Frame { tick, host: fire, guest: fire }).unwrap();
+        for actor in both.humans {
+            assert_eq!(actor.shots.fired, single.humans[0].shots.fired, "tick {tick}");
+        }
+        let active = projectiles::snapshot(both.world).unwrap().0.iter().flatten().count();
+        peak = peak.max(active);
+    }
+    assert_eq!(both.humans[0].shots.fired, 20);
+    assert_eq!(peak, SLOTS);
+    assert!(!both.world.projectiles.iter().any(|p| p.active));
+}

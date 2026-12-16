@@ -503,6 +503,10 @@ mod tests {
             }
             // Tick 6 carries the first change. Tick 8 must recover it before the delayed copy.
             assert!(host.step(3231, Movement::default()).unwrap().is_none());
+            // Queue tick 9 while the guest still has the old inventory.
+            let input = guest.step(431, Movement { fire: true, ..Movement::default() }).unwrap().unwrap();
+            assert_eq!(input.tick, 9);
+            transmit(input, &mut host, guest.ticket(), 3232);
             let current = emit(&mut host, 3264);
             transmit(current, &mut guest, host.ticket(), 464);
             transmit(delayed.unwrap(), &mut guest, host.ticket(), 465);
@@ -518,6 +522,26 @@ mod tests {
             }
             assert_eq!(guest.presentation(Seat::Guest, 466).pickup.notice, 1);
             assert_eq!(guest.world().pickups[MAP_ITEMS].subtype, WEAP_SUB_AR);
+
+            // The host resolves the action with the newly collected item.
+            assert!(host.step(3297, Movement::default()).unwrap().is_none());
+            let launch = emit(&mut host, 3330);
+            transmit(launch, &mut guest, host.ticket(), 530);
+            let active = guest.world().projectiles[0];
+            assert!(active.active, "{name}");
+            assert_eq!(active.kind, crate::ProjectileKind::SniperBullet);
+            assert_eq!(active.owner_biped, 1);
+            assert_eq!(active.pos, host.world().projectiles[0].pos);
+            assert_eq!(host.world().world_state_hash(), guest.world().world_state_hash(), "{name}");
+            for t in 11..=18 {
+                if let Some(p) = host.step(3000+t*33, Movement::default()).unwrap() {
+                    transmit(p, &mut guest, host.ticket(), 200+t*33);
+                }
+            }
+            transmit(launch, &mut guest, host.ticket(), 800);
+            assert!(!guest.world().projectiles.iter().any(|p| p.active), "{name}");
+            assert_eq!(guest.presentation(Seat::Guest, 800).shots.fired, 1);
+            assert_eq!(host.world().wall_crossings, 0, "{name}");
         }
     }
 

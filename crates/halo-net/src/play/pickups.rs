@@ -117,12 +117,12 @@ impl Pickups {
         Some(offset)
     }
 
-    pub(super) fn read(src: &[u8]) -> Option<Self> {
+    pub(super) fn read_prefix(src: &[u8]) -> Option<(Self, &[u8])> {
         let mut state = Self { count: *src.first()?, ..Self::default() };
         let mask = u32::from_le_bytes(src.get(1..5)?.try_into().ok()?);
         let drops = *src.get(5)?;
         let size = 6 + 2 * mask.count_ones() as usize + DROP_BYTES * drops.count_ones() as usize;
-        if src.len() != size { return None; }
+        let (src, rest) = src.split_at_checked(size)?;
         let mut offset = 6;
         for (i, value) in state.map.iter_mut().enumerate() {
             if mask & (1 << i) == 0 { continue; }
@@ -137,6 +137,6 @@ impl Pickups {
             *drop = Some(Drop { position: [x, y, z], yaw, item: InventorySlot::read(&src[offset+16..offset+21]) });
             offset += DROP_BYTES;
         }
-        state.valid().then_some(state)
+        state.valid().then_some((state, rest))
     }
 }

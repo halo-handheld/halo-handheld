@@ -55,6 +55,7 @@ pub struct NetworkDuel<'a> {
     result_acked: bool,
     last_result_tx: Option<u32>,
     previous_host: Option<Player>,
+    flights: projectiles::History,
 }
 
 impl<'a> PreparedDuel<'a> {
@@ -67,6 +68,7 @@ impl<'a> PreparedDuel<'a> {
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
             next_input: 0, pending: Movement::default(), guest_frame_open: false, previous_host: None,
+            flights: projectiles::History::default(),
             result: None, result_acked: false, last_result_tx: None,
         }
     }
@@ -117,7 +119,7 @@ impl Driver for NetworkDuel<'_> {
                     }
                 }
             }
-            (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups }) => {
+            (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups, projectiles }) => {
                 let first = matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged;
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
@@ -130,7 +132,9 @@ impl Driver for NetworkDuel<'_> {
                     let b = &self.world().bipeds[i];
                     p.kills < b.kills || p.deaths < b.deaths
                 }) { return; }
-                if !self.duel.items.accepts(self.world(), &pickups, &players) { return; }
+                if !projectiles.valid() || !self.duel.items.accepts(self.world(), &pickups, &players) {
+                    return;
+                }
                 self.previous_host = (!first).then(|| self.player(Seat::Host));
                 self.begin_guest_frame();
                 if first && tick == 0 {
@@ -138,6 +142,7 @@ impl Driver for NetworkDuel<'_> {
                     for (h, p) in self.duel.humans.iter_mut().zip(players) { h.shots = p.shots; }
                 }
                 self.duel.items.restore(self.duel.world, &pickups);
+                self.flights.restore(self.duel.world, tick, &projectiles);
                 self.restore(tick, players);
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
@@ -163,7 +168,7 @@ impl Driver for NetworkDuel<'_> {
             self.duel.world.audio_queue.clear_tick();
             self.duel.world.last_shot_hit = false;
         }
-        if self.phase == PlayPhase::Results { return Ok(self.retry_result(now)); }
+        if self.phase == PlayPhase::Results { return self.retry_result(now); }
         if self.phase != PlayPhase::Playing {
             return self.start_round(now);
         }
@@ -214,8 +219,8 @@ impl Driver for NetworkDuel<'_> {
         if self.duel.advance(Frame { tick, host: local, guest }).is_err() {
             return self.abort(LoadFailure::Cancelled);
         }
-        if self.freeze_if_won(now) { return Ok(self.retry_result(now)); }
-        Ok((self.world().tick_count % 2 == 0).then(|| self.snapshot()))
+        if self.freeze_if_won(now) { return self.retry_result(now); }
+        if self.world().tick_count % 2 == 0 { self.snapshot() } else { Ok(None) }
     }
 }
 
@@ -238,17 +243,15 @@ impl NetworkDuel<'_> {
         true
     }
 
-    fn retry_result(&mut self, now: u32) -> Option<Packet> {
-        let r = self.result?;
+    fn retry_result(&mut self, now: u32) -> Result<Option<Packet>, LoadFailure> {
+        let Some(r) = self.result else { return Ok(None) };
         if self.result_acked || self.last_result_tx.is_some_and(|t| now.wrapping_sub(t) < 200) {
-            return None;
+            return Ok(None);
         }
         self.last_result_tx = Some(now);
-        Some(if self.ticket.seat == Seat::Host {
-            self.snapshot()
-        } else {
-            Packet { start: self.start, tick: r.tick, body: Body::ResultAck { kills: r.kills, deaths: r.deaths } }
-        })
+        if self.ticket.seat == Seat::Host { return self.snapshot(); }
+        Ok(Some(Packet { start: self.start, tick: r.tick,
+            body: Body::ResultAck { kills: r.kills, deaths: r.deaths } }))
     }
 
     pub fn connection_slow(&self, now: u32) -> bool {
@@ -284,7 +287,7 @@ impl NetworkDuel<'_> {
             if !self.acknowledged { return self.abort(LoadFailure::Timeout); }
             self.phase = PlayPhase::Playing;
             self.contact = Some(now);
-            return Ok(Some(self.snapshot()));
+            return self.snapshot();
         }
         self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - elapsed };
         let index = elapsed / RETRY_TICKS;
@@ -293,11 +296,14 @@ impl NetworkDuel<'_> {
         Ok(Some(Packet { start: self.start, tick: index * RETRY_TICKS, body: Body::Countdown }))
     }
 
-    fn snapshot(&self) -> Packet {
-        Packet { start: self.start, tick: self.world().tick_count, body: Body::Snapshot {
+    fn snapshot(&mut self) -> Result<Option<Packet>, LoadFailure> {
+        let Some(projectiles) = projectiles::snapshot(self.world()) else {
+            return self.abort(LoadFailure::Content);
+        };
+        Ok(Some(Packet { start: self.start, tick: self.world().tick_count, body: Body::Snapshot {
             accepted: self.last_accepted, players: SEATS.map(|s| self.player(s)),
-            pickups: self.duel.items.snapshot(self.world()),
-        } }
+            pickups: self.duel.items.snapshot(self.world()), projectiles,
+        } }))
     }
 
     fn player(&self, seat: Seat) -> Player {
@@ -442,6 +448,23 @@ impl NetworkDuel<'_> {
 }
 
 impl NetworkDuel<'_> {
+    /// Interpolate between consecutive accepted positions on a copy.
+    /// A missing snapshot, removal or reused slot snaps to the host state.
+    pub fn presentation_projectile(&self, index: usize, now: u32) -> Option<crate::Projectile> {
+        let mut p = *self.world().projectiles.get(index)?;
+        if !p.active { return None; }
+        if self.phase == PlayPhase::Playing && self.ticket.seat == Seat::Guest {
+            if let Some(old) = self.flights.previous(index) {
+                let elapsed = now.wrapping_sub(self.contact?);
+                let t = elapsed as f32 * crate::TICK_HZ / 2000.;
+                if t < 1. {
+                    p.pos = core::array::from_fn(|k| old[k] + (p.pos[k] - old[k]) * t);
+                }
+            }
+        }
+        Some(p)
+    }
+
     /// Rendering only. Predict the guest on a copy, so reconciliation cannot
     /// repeat a world event, change the acknowledged tick or advance a timer.
     pub fn presentation(&self, seat: Seat, now: u32) -> Player {

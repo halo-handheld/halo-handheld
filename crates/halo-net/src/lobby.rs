@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 8 adds pickup interaction, inventory notices and map item state.
-pub const SIMULATION_REVISION: u32 = 8;
+/// Shared by all platforms. Revision 9 adds the full set of active duel projectiles.
+pub const SIMULATION_REVISION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

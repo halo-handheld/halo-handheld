@@ -15,6 +15,7 @@ fn slot(seat: Seat) -> usize {
 pub use halo_net::play::Movement;
 mod network;
 mod items;
+mod projectiles;
 pub use network::{NetworkDuel, PlayPhase};
 
 impl From<ControlValues> for Movement {
@@ -349,7 +350,9 @@ impl<'a> Duel<'a> {
             if b.health <= 0. || w.mp_winner >= 0 { continue; }
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
-            let action = w.player_ranged(i, input.into(), col, facing[i], false);
+            let mut controls = ControlValues::from(input);
+            if controls.fire && !projectiles::has_capacity(w, kind) { controls.fire = false; }
+            let action = w.player_ranged(i, controls, col, facing[i], false);
             let h = &mut self.humans[i];
             h.assisted = action.assisted;
             if action.fired {
@@ -366,7 +369,13 @@ impl<'a> Duel<'a> {
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
             }
         }
-        w.integrate_world(col, None, [frame.host.fire, frame.guest.fire]);
+        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire]);
+        projectiles::finish_tick(w);
+        for (i, count) in contacts.into_iter().enumerate() {
+            let shots = &mut self.humans[i].shots;
+            shots.hits = shots.hits.wrapping_add(count);
+            if i == w.player_index && count != 0 { w.last_shot_hit = true; }
+        }
         if w.mp_winner < 0 {
             self.items.step(w, &mut self.humans, [frame.host.use_action, frame.guest.use_action], col);
         } else {

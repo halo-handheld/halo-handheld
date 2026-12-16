@@ -3329,7 +3329,16 @@ impl World {
 
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
-    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>, duel_fire: [bool; 2]) {
+    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>, duel_fire: [bool; 2]) -> [u16; 2] {
+        // Both duel owners are human. Only feedback uses the local camera.
+        // Report delayed contacts separately from the tick that launched them.
+        let duel = offline.is_none();
+        let mut contacts = [0u16; 2];
+        let mut contact = |owner: usize, target: usize| {
+            if duel && owner < 2 && target < 2 && owner != target {
+                contacts[owner] += 1;
+            }
+        };
         let collision_tris = col.tris;
         // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization & vehicle seats)
         let mut seated_mask: u64 = 0;
@@ -3754,7 +3763,7 @@ impl World {
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         if d < blast_r {
                             let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
-                            let base_sc = if ti == self.player_index {
+                            let base_sc = if !duel && ti == self.player_index {
                                 match self.difficulty {
                                     pack_format::campaign::Difficulty::Easy => 70.0f32,
                                     pack_format::campaign::Difficulty::Normal => 92.0f32,
@@ -3919,6 +3928,7 @@ impl World {
                     } else {
                         let dmg = if is_headshot { WEAPON_SNIPER.damage * 3.0 } else { WEAPON_SNIPER.damage };
                         self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
+                        contact(owner_idx, ti);
                         if owner_idx == self.player_index {
                             self.last_shot_hit = true;
                         }
@@ -4316,7 +4326,7 @@ impl World {
                         }
                     }
                     if let Some((td, _)) = best_home {
-                        let base_turn = if owner_idx == self.player_index {
+                        let base_turn = if duel || owner_idx == self.player_index {
                             0.095f32
                         } else {
                             match self.difficulty {
@@ -4356,7 +4366,7 @@ impl World {
                             continue;
                         }
                         let (z_lo, z_hi, base_hr, _, _, _) = tb.hit_capsule();
-                        let hit_r = if bi == self.player_index && owner_idx != self.player_index {
+                        let hit_r = if !duel && bi == self.player_index && owner_idx != self.player_index {
                             base_hr.min(0.24)
                         } else {
                             base_hr.max(0.32)
@@ -4482,7 +4492,7 @@ impl World {
                                 };
                                 let dmg = if bi == owner_idx {
                                     240.0 * falloff
-                                } else if bi == self.player_index {
+                                } else if !duel && bi == self.player_index {
                                     230.0 * falloff * self.enemy_damage_multiplier()
                                 } else {
                                     340.0 * falloff
@@ -4490,6 +4500,7 @@ impl World {
                                 let ps = self.bipeds[bi].shield;
                                 let ph = self.bipeds[bi].health;
                                 self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
+                                contact(owner_idx, bi);
                                 let inv_d = 1.0 / d.max(0.15);
                                 self.bipeds[bi].vel[0] += (dx * inv_d) * 5.8 * falloff;
                                 self.bipeds[bi].vel[1] += (dy * inv_d) * 5.8 * falloff;
@@ -4632,7 +4643,7 @@ impl World {
                         let dmg = if is_emp {
                             if bi == self.player_index { 8.0 * self.enemy_damage_multiplier() } else { 18.0 }
                         } else if is_needle {
-                            if bi == self.player_index { 2.6 * self.enemy_damage_multiplier() } else { 6.5 }
+                            if !duel && bi == self.player_index { 2.6 * self.enemy_damage_multiplier() } else { 6.5 }
                         } else if bi == self.player_index && owner_idx != self.player_index {
                             let base = match shooter_wk {
                                 4 => 18.0, // Sniper Rifle
@@ -4685,6 +4696,7 @@ impl World {
                                 self.bipeds[bi].apply_damage_ext(dmg, from_player);
                             }
                             if is_needle {
+                                contact(owner_idx, bi);
                                 self.bipeds[bi].stuck_needles = self.bipeds[bi].stuck_needles.saturating_add(1).min(12);
                                 self.bipeds[bi].needle_fuse_ticks = if self.bipeds[bi].stuck_needles >= 7 { 38 } else { 44 };
                                 self.bipeds[bi].needle_owner = p.owner_biped;
@@ -4760,6 +4772,7 @@ impl World {
         }
         self.step_local_viewmodel();
         self.tick_count = self.tick_count.wrapping_add(1);
+        contacts
     }
 
     fn step_local_viewmodel(&mut self) {
