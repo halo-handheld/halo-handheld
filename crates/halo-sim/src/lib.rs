@@ -194,26 +194,28 @@ pub const WEAPON_AR: WeaponSpec = WeaponSpec {
     zero_spread_when_scoped: false,
 };
 
-/// Retail Halo CE M6D Pistol (`bloodgulch.map`):
-/// `autoaim_range = 30.0 wu` -> RRR `15.0 wu` hip / `30.0 wu` @ 2x zoom, `.proj maximum_range = 40.0 wu`,
-/// pinpoint `0.2°` tap-fire blooming to `2.0°` when holding trigger full-auto.
+/// Exact retail Xbox Halo CE M6D Pistol (`bloodgulch.map` `pistol.weap` + `bullet.proj` + OpenCE `projectiles.c:1544`):
+/// - `.proj maximum_range` (`+0x1c8`) = `40.0 wu` (~122 m — full Battle Creek end-to-end & Blood Gulch base-to-mid-canyon!)
+/// - `.weap autoaim_range` (`+0x3e8`) = `30.0 wu` -> RRR `15.0 wu` hip / `30.0 wu` @ 2x scope; outer magnetism `30.0 wu` hip / `40.0 wu` @ 2x!
+/// - `.proj initial_velocity == final_velocity == 10.0 wu/tick` -> `damage_scale = 1.0` (NO distance damage falloff inside `40.0 wu`!)
+/// - `.weap trigger0` error: pinpoint `0.20°` (`0.0035 rad`) tap-fire blooming to `2.00°` (`0.0349 rad`) full-auto.
 pub const WEAPON_PISTOL: WeaponSpec = WeaponSpec {
     kind: WeaponKind::Pistol,
     mag_size: 12,
-    fire_cooldown_ticks: 8, // ~3.75 rounds/sec
+    fire_cooldown_ticks: 8, // ~3.5-3.75 rounds/sec (retail 3.5/s)
     reload_ticks: 65,
     damage: 25.0,
-    range_wu: 26.0,            // Crisp mid-range sidearm cutoff (~79 m; strictly shorter than Sniper!)
-    autoaim_range_wu: 20.0,    // RRR = 10.0 wu hip / 20.0 wu @ 2x scope
-    tag_aim_assist_rad: 0.022, // ~1.25 deg
+    range_wu: 40.0,            // Exact retail `weapons\pistol\bullet.proj +0x1c8 = 40.0 wu` (~122 m)
+    autoaim_range_wu: 30.0,    // Exact retail `weapons\pistol\pistol.weap +0x3e8 = 30.0 wu` -> RRR 15.0 wu hip / 30.0 wu @ 2x
+    tag_aim_assist_rad: 0.026, // ~1.5 deg hip (~0.75 deg @ 2x)
     psp_aim_assist_rad: 0.048, // ~2.75 deg hip (~1.38 deg @ 2x)
     bend_magnetism: true,
-    falloff_start_wu: 16.0,
-    falloff_end_wu: 26.0,
-    falloff_min_scale: 0.55,   // Iconic 3-shot inside 16 wu, tapers past mid-range
-    spread_min_rad: 0.0045,    // ~0.26 deg tap accuracy
-    spread_max_rad: 0.0400,    // ~2.30 deg full-auto bloom
-    bloom_per_shot: 0.55,
+    falloff_start_wu: 40.0,
+    falloff_end_wu: 40.0,
+    falloff_min_scale: 1.0,    // Exact retail `OpenCE projectiles.c:1544`: 100% full 3-shot damage out to 40.0 wu!
+    spread_min_rad: 0.0035,    // Exact retail `0.20 deg` pinpoint tap accuracy
+    spread_max_rad: 0.0349,    // Exact retail `2.00 deg` full-auto bloom
+    bloom_per_shot: 0.50,
     bloom_decay_per_tick: 0.08,
     zero_spread_when_scoped: false,
 };
@@ -10701,11 +10703,11 @@ mod tier2_opence_parity_tests {
         assert!(!check_rrr(WeaponKind::AssaultRifle, 0, 9.5), "AR reticle must be BLUE past 7.5 wu");
         assert!(!check_rrr(WeaponKind::AssaultRifle, 0, 20.0), "AR reticle must NEVER be red at 20 wu");
 
-        // M6D Pistol: RRR = 10.0 wu hip, 20.0 wu @ 2x scope!
-        assert!(check_rrr(WeaponKind::Pistol, 0, 8.5), "Pistol hip reticle must be RED at 8.5 wu");
-        assert!(!check_rrr(WeaponKind::Pistol, 0, 12.0), "Pistol hip reticle must be BLUE past 10 wu");
-        assert!(check_rrr(WeaponKind::Pistol, 1, 18.0), "Pistol 2x scoped reticle must be RED at 18 wu");
-        assert!(!check_rrr(WeaponKind::Pistol, 1, 22.0), "Pistol 2x scoped reticle must be BLUE past 20 wu");
+        // M6D Pistol (exact retail `bloodgulch.map`): RRR = 15.0 wu hip, 30.0 wu @ 2x scope!
+        assert!(check_rrr(WeaponKind::Pistol, 0, 14.0), "Pistol hip reticle must be RED at 14 wu");
+        assert!(!check_rrr(WeaponKind::Pistol, 0, 17.0), "Pistol hip reticle must be BLUE past 15 wu");
+        assert!(check_rrr(WeaponKind::Pistol, 1, 28.0), "Pistol 2x scoped reticle must be RED at 28 wu");
+        assert!(!check_rrr(WeaponKind::Pistol, 1, 33.0), "Pistol 2x scoped reticle must be BLUE past 30 wu");
 
         // Plasma Pistol: RRR = 10.0 wu; Needler: RRR = 12.5 wu
         assert!(check_rrr(WeaponKind::PlasmaPistol, 0, 9.0), "Plasma Pistol must be RED at 9 wu");
@@ -10783,8 +10785,8 @@ mod tier2_opence_parity_tests {
         // 4. Distance damage falloff + sustained bloom ramp & decay!
         assert!((WEAPON_AR.distance_damage_scale(6.0) - 1.0).abs() < 1e-4, "AR full dmg inside 7.5 wu");
         assert!((WEAPON_AR.distance_damage_scale(22.0) - 0.25).abs() < 1e-4, "AR 25% dmg at 22 wu");
-        assert!((WEAPON_PISTOL.distance_damage_scale(14.0) - 1.0).abs() < 1e-4, "Pistol full dmg inside 16 wu");
-        assert!((WEAPON_PISTOL.distance_damage_scale(26.0) - 0.55).abs() < 1e-4, "Pistol 55% dmg at 26 wu");
+        assert!((WEAPON_PISTOL.distance_damage_scale(14.0) - 1.0).abs() < 1e-4, "Pistol full dmg inside 14 wu");
+        assert!((WEAPON_PISTOL.distance_damage_scale(38.0) - 1.0).abs() < 1e-4, "Retail Halo CE Pistol keeps 100% dmg out to 40 wu!");
         assert!((WEAPON_PLASMA_RIFLE.distance_damage_scale(18.0) - 1.0).abs() < 1e-4, "PR full dmg inside 20 wu");
         assert!((WEAPON_PLASMA_RIFLE.distance_damage_scale(50.0) - 0.45).abs() < 1e-4, "PR 45% dmg at 50 wu");
         assert!((WEAPON_SNIPER.distance_damage_scale(180.0) - 1.0).abs() < 1e-4, "Sniper zero falloff");
@@ -10945,8 +10947,20 @@ mod tier2_opence_parity_tests {
         ];
         let col = CollisionWorld::from_flat(&floor);
 
-        // Bug #1 & #7: AR cuts off past 22 wu & Pistol cuts off past 26 wu!
-        for (wk, dist) in [(WeaponKind::AssaultRifle, 24.0f32), (WeaponKind::Pistol, 28.0f32)] {
+        // Retail M6D Pistol hits cleanly at 38 wu (inside exact 40.0 wu `.proj maximum_range`)!
+        {
+            let mut wp_far = World::new([0.0, 0.0, 0.0], 0.0);
+            wp_far.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            wp_far.bipeds[0].active_weapon = 0;
+            wp_far.bipeds[0].scoped = true;
+            wp_far.bipeds[0].zoom_level = 1;
+            wp_far.bipeds[0].pitch = (-0.15f32 / 38.0).atan();
+            let ti = wp_far.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [38.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+            wp_far.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+            assert!(wp_far.last_shot_hit && wp_far.bipeds[ti].shield < 75.0, "Retail Halo CE Pistol must hit cleanly at 38 wu!");
+        }
+        // AR cuts off past 22 wu & Pistol cuts off past retail 40.0 wu!
+        for (wk, dist) in [(WeaponKind::AssaultRifle, 24.0f32), (WeaponKind::Pistol, 42.5f32)] {
             let mut w = World::new([0.0, 0.0, 0.0], 0.0);
             w.bipeds[0].weapons[0] = WeaponSlot { kind: wk, mag_ammo: 60, reserve_ammo: 120 };
             w.bipeds[0].active_weapon = 0;
