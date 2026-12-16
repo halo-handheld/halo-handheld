@@ -25,6 +25,7 @@ fn mission_id_for_map(map: &str) -> u8 {
         "b30" => 3,
         "bloodgulch" => 10,
         "beavercreek" => 11,
+        "hangemhigh" => 12,
         _ => 0,
     }
 }
@@ -125,7 +126,7 @@ fn main() {
         world.load_script_pack(&sc_bytes);
         world.hs_vm.rng_state = seed;
     }
-    let is_mp = map == "bloodgulch" || map == "beavercreek";
+    let is_mp = map == "bloodgulch" || map == "beavercreek" || map == "hangemhigh";
     if !pr_bytes.is_empty() {
         world.load_props_pack(&pr_bytes, !is_mp);
     }

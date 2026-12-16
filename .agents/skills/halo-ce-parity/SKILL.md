@@ -115,7 +115,7 @@ See `.agents/skills/game-port-parity-oracle/SKILL.md` for the complete generaliz
 Every Halo CE weapon MUST enforce tag-accurate maximum range, Red Reticle Range (`RRR = 0.5 * autoaim_range * zoom_mag`), magnetism attenuation (`RRR -> autoaim_range * zoom_mag`), distance damage falloff, dynamic spread/bloom, solid-cover LOS blocking (BSP + rocks/trees/buildings), and zero-floor explosive blast radii — NEVER infinite range or cross-map red reticle on close/mid weapons:
 
 - **Assault Rifle (MA5B):** `range_wu = 22.0`, `RRR = 7.5 wu`, magnetism fades `7.5 -> 15.0 wu`, falloff `7.5 -> 22.0 wu (100% -> 25%)`, bloom `2.4° -> 7.5°` (always keeps minimum spray).
-- **M6D Pistol:** `range_wu = 26.0`, `RRR = 10.0 wu` (`20.0 wu` @ 2×), falloff `16.0 -> 26.0 wu (100% -> 55%)`, spread `0.26° -> 2.30°`.
+- **M6D Pistol:** `range_wu = 40.0` (exact retail `bullet.proj +0x1c8`), `RRR = 15.0 wu` (`30.0 wu` @ 2×, exact `pistol.weap +0x3e8 = 30 wu`), zero distance falloff (`100%` to `40.0 wu`, `OpenCE projectiles.c:1544`), spread `0.20° -> 2.00°`.
 - **Plasma Rifle / Plasma Pistol:** `range_wu = 50.0`, `RRR = 12.5 / 10.0 wu`, falloff `20.0 -> 50.0 wu (100% -> 45%)`, battery `0–100%` on HUD + cyan→amber→crimson heat/overheat color shift on both HUD and 3D weapon (plus flaring Plasma Rifle wings/rods).
 - **Sniper Rifle:** `range_wu = 220.0`, `RRR = 17.5 / 35.0 / 175.0 wu` (`1× / 2× / 10×`), `0.31°` hip / `0.0°` scoped, **zero bullet bending** (`bend_magnetism = false`), tight `0.15 wu` torso / `0.10 wu` helmet hitbox.
 - **Needler:** `range_wu = 20.0`, `RRR = 12.5 wu`, homing needles, 16 `needle01..16` crystal bones deplete as fired and spike up on reload.

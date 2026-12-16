@@ -25,15 +25,17 @@ fn validate_checkpoint_before_map_change() {
 
 #[test]
 fn full_scoreboard_has_distinct_names_and_select_preserves_flashlight() {
-    for id in [BLOOD_GULCH_MISSION_ID, BATTLE_CREEK_MISSION_ID] {
+    for id in [BLOOD_GULCH_MISSION_ID, BATTLE_CREEK_MISSION_ID, HANG_EM_HIGH_MISSION_ID] {
         let mut w = World::new([0.; 3], 0.);
         w.script_vm.mission_id = id;
         w.mp_config.team1_bots = 8;
         w.mp_config.team2_bots = 8;
         let count = if id == BLOOD_GULCH_MISSION_ID {
             w.spawn_bloodgulch_bots()
-        } else {
+        } else if id == BATTLE_CREEK_MISSION_ID {
             w.spawn_battlecreek_bots()
+        } else {
+            w.spawn_hangemhigh_bots()
         };
         assert_eq!(count, 16);
         let mut names: Vec<_> = w.bipeds.iter()
@@ -62,4 +64,155 @@ fn campaign_spawn_respects_independent_tag_scalars() {
         assert_eq!((actor.health, actor.max_health), (56.25, 56.25));
         assert_eq!((actor.shield, actor.max_shield), (112.5, 112.5));
     }
+}
+
+#[test]
+fn prop_collision_grid_matches_linear_scan_on_b30_pack() {
+    use halo_sim::collision::{
+        raycast_props, raycast_props_blocked, raycast_props_blocked_grid, raycast_props_grid,
+        PropCollisionGrid, MAX_CACHED_SOLID_PROPS,
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let pack_path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/b30/props.hpak", home);
+    let Ok(raw) = std::fs::read(&pack_path) else {
+        return;
+    };
+    let mut aligned: Vec<u32> = vec![0; (raw.len() + 3) / 4];
+    let prop_bytes: &[u8] = unsafe {
+        let dst = aligned.as_mut_ptr() as *mut u8;
+        core::ptr::copy_nonoverlapping(raw.as_ptr(), dst, raw.len());
+        core::slice::from_raw_parts(dst, raw.len())
+    };
+    let mut grid = PropCollisionGrid::EMPTY;
+    grid.rebuild(prop_bytes, 1);
+    assert!(grid.valid, "b30 BSP0 PropCollisionGrid should build cleanly without overflow");
+    assert!(grid.prop_count > 100 && grid.prop_count < MAX_CACHED_SOLID_PROPS);
+
+    let origins: [[f32; 3]; 3] = [
+        [-57.5, 35.0, 2.2],
+        [-59.0, 27.0, 2.2],
+        [-64.0, 18.0, 1.8],
+    ];
+    let dirs: [[f32; 3]; 4] = [
+        [0.0, -1.0, -0.05],
+        [-0.4, -0.9, -0.05],
+        [0.6, -0.8, 0.0],
+        [0.0, 0.0, -1.0],
+    ];
+    let mut lin_hits = 0usize;
+    let mut grd_hits = 0usize;
+    for &o in &origins {
+        for &d in &dirs {
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let nd = [d[0] / len, d[1] / len, d[2] / len];
+            let mut t1 = 40.0f32;
+            let mut h1 = None;
+            raycast_props(o, nd, &mut t1, &mut h1, prop_bytes, 1);
+            let mut t2 = 40.0f32;
+            let mut h2 = None;
+            raycast_props_grid(o, nd, &mut t2, &mut h2, prop_bytes, 1, Some(&grid));
+            if h1.is_some() { lin_hits += 1; }
+            if h2.is_some() { grd_hits += 1; }
+            if let (Some(a), Some(b)) = (h1, h2) {
+                assert!((a.t - b.t).abs() < 0.5, "hit distance mismatch: lin={} grd={}", a.t, b.t);
+            }
+            let blk1 = raycast_props_blocked(o, nd, 40.0, prop_bytes, 1);
+            let blk2 = raycast_props_blocked_grid(o, nd, 40.0, prop_bytes, 1, Some(&grid));
+            assert_eq!(blk1, blk2, "occlusion mismatch for o={:?} d={:?}", o, nd);
+        }
+    }
+    assert_eq!(lin_hits, grd_hits, "hit count mismatch between linear and gridded prop raycasts");
+}
+
+
+#[test]
+fn bloodgulch_real_map_warthog_drives_bounces_and_never_clips() {
+    use halo_sim::collision::{raycast_world, CollisionWorld, PropCollisionGrid};
+    use halo_sim::controls::ControlValues;
+    use halo_sim::vehicle::VehicleKind;
+    use halo_sim::World;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let lvl_path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak", home);
+    let prop_path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/props.hpak", home);
+    let Ok(lvl_raw) = std::fs::read(&lvl_path) else {
+        return;
+    };
+    let mut lvl_aligned: Vec<u32> = vec![0; (lvl_raw.len() + 3) / 4];
+    let lvl_bytes: &[u8] = unsafe {
+        let dst = lvl_aligned.as_mut_ptr() as *mut u8;
+        core::ptr::copy_nonoverlapping(lvl_raw.as_ptr(), dst, lvl_raw.len());
+        core::slice::from_raw_parts(dst, lvl_raw.len())
+    };
+    let hdr = pack_format::parse_header(lvl_bytes).expect("valid bloodgulch bsp0.hpak");
+    let (chdr, cells, tris) = pack_format::pack_collision(lvl_bytes, hdr).expect("valid collision");
+
+    let prop_raw = std::fs::read(&prop_path).unwrap_or_default();
+    let mut prop_aligned: Vec<u32> = vec![0; (prop_raw.len() + 3) / 4];
+    let prop_bytes: &[u8] = if !prop_raw.is_empty() {
+        unsafe {
+            let dst = prop_aligned.as_mut_ptr() as *mut u8;
+            core::ptr::copy_nonoverlapping(prop_raw.as_ptr(), dst, prop_raw.len());
+            core::slice::from_raw_parts(dst, prop_raw.len())
+        }
+    } else {
+        &[]
+    };
+    let mut pgrid = PropCollisionGrid::EMPTY;
+    if !prop_bytes.is_empty() {
+        pgrid.rebuild(prop_bytes, 0xFFFF);
+    }
+    let mut col = CollisionWorld::from_pack(chdr, cells, tris);
+    if !prop_bytes.is_empty() {
+        col = col.with_props(prop_bytes, 0xFFFF);
+        if pgrid.valid {
+            col = col.with_prop_grid(&pgrid);
+        }
+    }
+
+    // Check ground heights at Blood Gulch Red & Blue Warthog spawns + parked settling!
+    for &(sx, sy) in &[(88.5f32, -145.5f32), (49.5f32, -90.5f32), (82.0f32, -142.0f32), (56.0f32, -96.0f32)] {
+        let gz = raycast_world([sx, sy, 8.0], [0.0, 0.0, -1.0], 20.0, col).map(|h| h.point[2]);
+        eprintln!("[BG_GROUND] ({sx}, {sy}) -> ground_z={gz:?}");
+    }
+
+    // Drive down the open Blood Gulch valley from [56.0, -96.0] toward Blue Base [86.0, -142.0]!
+    let start_z = raycast_world([56.0, -96.0, 8.0], [0.0, 0.0, -1.0], 20.0, col)
+        .map_or(0.5, |h| h.point[2] + 0.08);
+    let drive_yaw = (-142.0f32 - (-96.0)).atan2(86.0 - 56.0);
+    let mut w = World::new([56.0, -96.0, start_z], drive_yaw);
+    let vi = w.spawn_vehicle(VehicleKind::Warthog, [56.0, -96.0, start_z], drive_yaw).unwrap();
+    w.vehicles[vi].seats[0] = 0;
+    w.bipeds[0].yaw = drive_yaw;
+
+    let mut max_spd = 0.0f32;
+    let mut max_pitch = 0.0f32;
+    let mut max_roll = 0.0f32;
+    let mut air_ticks = 0u32;
+    let mut susp_events = 0u32;
+    let start_pos = w.vehicles[vi].pos;
+
+    for t in 0..210 {
+        w.tick_controls_world(ControlValues { move_forward: 1.0, ..Default::default() }, col);
+        let v = &w.vehicles[vi];
+        assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite(), "NaN pos at t={t}");
+        assert!(v.pos[2] > -8.0 && v.pos[2] < 40.0, "Warthog fell out of Blood Gulch at t={t}: pos={:?}", v.pos);
+        let spd = (v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]).sqrt();
+        if spd > max_spd { max_spd = spd; }
+        if v.pitch.abs() > max_pitch { max_pitch = v.pitch.abs(); }
+        if v.roll.abs() > max_roll { max_roll = v.roll.abs(); }
+        if !v.on_ground && t > 15 { air_ticks += 1; }
+        if w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogSuspension) {
+            susp_events += 1;
+        }
+
+    }
+    let end_pos = w.vehicles[vi].pos;
+    let dist = ((end_pos[0] - start_pos[0]).powi(2) + (end_pos[1] - start_pos[1]).powi(2)).sqrt();
+    eprintln!(
+        "[BG_HOG] dist={dist:.1}wu max_spd={max_spd:.2}wu/s max_pitch={max_pitch:.2}rad max_roll={max_roll:.2}rad air_ticks={air_ticks} susp={susp_events} end_pos={end_pos:?}"
+    );
+    assert!(max_spd >= 7.8, "Blood Gulch Warthog must hit >= 7.8 wu/s across canyon! got {max_spd:.2}");
+    assert!(dist >= 42.0, "Blood Gulch Warthog must cross >= 42 wu in 7s! got {dist:.1}");
+    assert!(max_pitch > 0.08, "Blood Gulch terrain must pitch the Warthog chassis naturally! max_pitch={max_pitch:.3}");
 }

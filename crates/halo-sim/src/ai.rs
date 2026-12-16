@@ -540,6 +540,18 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
             [14.2, 13.7, -0.25],  // Mid-creek control
         ];
         Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [14.54, 9.36, -3.36],   // Red Base upper balcony
+            [16.08, 3.30, -3.47],   // North catwalk (Plasma Rifle)
+            [20.97, -1.03, -4.45],  // Center Sniper Platform
+            [15.98, -7.18, -3.47],  // Center Overshield Catwalk
+            [15.34, -10.06, -5.58], // Rocket Launcher Balcony
+            [12.98, -2.53, -7.95],  // West main floor pillars
+            [27.99, -2.55, -7.95],  // East main floor pillars
+            [28.53, -14.10, -2.79], // Blue High Base ledge
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
     } else {
         None
     }
@@ -919,7 +931,7 @@ impl World {
             let tier = if !scheduler_enabled {
                 count_30hz += 1;
                 AiTier::Hz30
-            } else if count_30hz < (if is_mp_map && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 6 } else { MAX_30HZ_AI })
+            } else if count_30hz < (if is_mp_map && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 6 } else if self.script_vm.mission_id == 3 { 8 } else { MAX_30HZ_AI })
                 && (is_mp_map || d2 <= RANGE_15M_WU_SQ || in_view)
             {
                 count_30hz += 1;
@@ -1004,8 +1016,7 @@ impl World {
         let actor_kind = self.ai[idx].actor_kind;
         let weapon_kind = self.ai[idx].weapon_kind;
         let is_mp_bot = actor_kind == ACTOR_SPARTAN_BOT
-            || self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-            || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            || pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let is_unarmed_crew = !is_mp_bot && actor_kind == ACTOR_CREWMAN && weapon_kind != 1;
         let dt_u8 = dt_scale as u8;
 
@@ -1057,12 +1068,19 @@ impl World {
 
         // OpenCE `actor_perception.c`: run LOS every tick when alerted/magic-sighted or seeking target,
         // and every 2nd tick otherwise so outdoor valley ambushes engage immediately!
-        let do_los_scan = if is_mp_bot && scheduler_enabled {
-            // Blood Gulch / Battle Creek PSP perf: staggered 4-tick scan (~133ms reaction) when searching,
-            // 6-tick refresh when already locked -> cuts open-canyon raycast CPU by ~85%!
-            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto snipers right away!
+        let is_b30_sched = self.script_vm.mission_id == 3 && scheduler_enabled;
+        let do_los_scan = if (is_mp_bot || is_b30_sched) && scheduler_enabled {
+            // Open outdoor battle PSP perf (MP & b30 beach): staggered 3-4 tick scan (~100-133ms reaction)
+            // when searching, 5-6 tick refresh when already locked -> cuts raycast CPU by ~70-85%!
+            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto attackers right away!
             let fresh_hit = self.ai[idx].revenge_ticks >= 228;
-            let stride = if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 6usize } else { 4usize };
+            let stride = if is_b30_sched {
+                if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 5usize } else { 3usize }
+            } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
+                6usize
+            } else {
+                4usize
+            };
             fresh_hit || ((self.tick_count as usize + idx) % stride) == 0
         } else {
             !scheduler_enabled
@@ -1183,7 +1201,7 @@ impl World {
                     }
                 }
             }
-            let max_probes = if is_mp_bot && scheduler_enabled { 3 } else { 4 };
+            let max_probes = if (is_mp_bot || is_b30_sched) && scheduler_enabled { 3 } else { 4 };
             for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;
@@ -2140,7 +2158,7 @@ impl World {
         let mut boarding_veh_idx: Option<usize> = None;
         let mut dodging_veh = false;
 
-        // 4A. Incoming hostile fast Warthog/Ghost evasion: sprint/jump perpendicular instead of standing and getting roadkilled!
+        // 4A. Sharp incoming hostile Warthog/Ghost evasion: sprint/dive perpendicular into open space instead of getting splattered!
         let mut dodge_goal: Option<[f32; 3]> = None;
         for (vi, v) in self.vehicles.iter().enumerate() {
             if !v.active || matches!(v.kind, crate::vehicle::VehicleKind::Pelican | crate::vehicle::VehicleKind::CovenantDropship) {
@@ -2151,36 +2169,46 @@ impl World {
                 continue; // Allied vehicle won't splatter us
             }
             let vspd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
-            if vspd < 1.8 {
+            if vspd < 1.5 {
                 continue;
             }
             let rx = my_pos[0] - v.pos[0];
             let ry = my_pos[1] - v.pos[1];
             let rz = my_pos[2] - v.pos[2];
             let dist = sqrtf_approx(rx * rx + ry * ry);
-            if dist < 0.3 || dist > 11.5 || rz.abs() > 2.2 {
+            if dist < 0.3 || dist > 14.5 || rz.abs() > 2.4 {
                 continue;
             }
             let vx_u = v.vel[0] / vspd;
             let vy_u = v.vel[1] / vspd;
             let fwd_proj = rx * vx_u + ry * vy_u;
             let lat_off = rx * (-vy_u) + ry * vx_u;
-            if fwd_proj > 0.0 && lat_off.abs() < 2.75 {
-                let side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+            if fwd_proj > -0.4 && lat_off.abs() < 3.10 {
+                // Pick the open perpendicular escape lane (avoid dodging sideways into a rock/wall!)
+                let mut side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+                if !col.tris.is_empty() && lat_off.abs() < 1.1 {
+                    let cl_pos = crate::collision::raycast_world(my_eye, [-vy_u, vx_u, 0.0], 4.5, col).map_or(4.5, |h| h.t);
+                    let cl_neg = crate::collision::raycast_world(my_eye, [vy_u, -vx_u, 0.0], 4.5, col).map_or(4.5, |h| h.t);
+                    if cl_neg > cl_pos + 0.6 {
+                        side_sign = -1.0;
+                    } else if cl_pos > cl_neg + 0.6 {
+                        side_sign = 1.0;
+                    }
+                }
                 let dx_ev = -vy_u * side_sign;
                 let dy_ev = vx_u * side_sign;
-                dodge_goal = Some([my_pos[0] + dx_ev * 4.5, my_pos[1] + dy_ev * 4.5, my_pos[2]]);
+                dodge_goal = Some([my_pos[0] + dx_ev * 5.2, my_pos[1] + dy_ev * 5.2, my_pos[2]]);
                 dodging_veh = true;
-                self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(12);
-                if dist < 5.8 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
-                    self.bipeds[idx].vel[0] = dx_ev * 3.4;
-                    self.bipeds[idx].vel[1] = dy_ev * 3.4;
-                    self.bipeds[idx].vel[2] = 3.15;
+                self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(15);
+                if dist < 6.4 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
+                    self.bipeds[idx].vel[0] = dx_ev * 3.6;
+                    self.bipeds[idx].vel[1] = dy_ev * 3.6;
+                    self.bipeds[idx].vel[2] = 3.25;
                     self.bipeds[idx].on_ground = false;
-                    self.ai[idx].jump_cd = 45;
+                    self.ai[idx].jump_cd = 42;
                 }
-                // If carrying a grenade and hostile Warthog is charging within 9 wu, hurl a grenade at it!
-                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 9.5 && !is_unarmed_crew {
+                // If carrying a grenade and hostile Warthog is charging within 10 wu, hurl a grenade at it!
+                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 10.0 && !is_unarmed_crew {
                     let g_dir = [-rx / dist, -ry / dist, 0.22f32];
                     let gpos = [my_eye[0] + g_dir[0] * 0.35, my_eye[1] + g_dir[1] * 0.35, my_eye[2]];
                     let gvel = [g_dir[0] * 8.2 + v.vel[0] * 0.25, g_dir[1] * 8.2 + v.vel[1] * 0.25, 2.2];
@@ -2194,8 +2222,8 @@ impl World {
             }
         }
 
-        // 4B. Proactive teammate Warthog boarding (sprint to allied Warthog Gunner/Passenger!)
-        //     + Blood Gulch MP empty Warthog seeking when enemies are afar!
+        // 4B. Proactive teammate Warthog boarding ONLY for PLAYER-driven Warthogs!
+        //     MP bots never magnet-sprint to steal parked Warthogs or swarm AI-driven Warthogs.
         let mut hog_board_goal: Option<[f32; 3]> = None;
         if !dodging_veh && !is_unarmed_crew && self.biped_vehicle(idx).is_none() {
             let mut best_board: Option<(usize, f32, [f32; 3])> = None;
@@ -2203,33 +2231,16 @@ impl World {
                 if !v.active || v.kind != crate::vehicle::VehicleKind::Warthog || v.health < 110.0 {
                     continue;
                 }
-                let dx = v.pos[0] - my_pos[0];
-                let dy = v.pos[1] - my_pos[1];
-                let dz = v.pos[2] - my_pos[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
                 let drv = v.seats[0];
-                if drv >= 0 && (drv as usize) < MAX_BIPEDS && self.bipeds[drv as usize].team == my_team {
+                if drv == self.player_index as i16 && self.bipeds[drv as usize].team == my_team {
+                    let dx = v.pos[0] - my_pos[0];
+                    let dy = v.pos[1] - my_pos[1];
+                    let dz = v.pos[2] - my_pos[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
                     if (v.seats[1] < 0 || v.seats[2] < 0) && d2 < 14.0 * 14.0 {
                         if best_board.map_or(true, |(_, bd, _)| d2 < bd) {
                             best_board = Some((vi, d2, v.pos));
                         }
-                    }
-                } else if drv < 0
-                    && is_mp_bot
-                    && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                    && d2 < 9.5 * 9.5
-                {
-                    let enemy_near = best_seen.map_or(false, |(_, ed, _)| ed < 14.0);
-                    let team_has_ai_hog = self.vehicles.iter().any(|ov| {
-                        ov.active
-                            && ov.kind == crate::vehicle::VehicleKind::Warthog
-                            && ov.seats[0] >= 0
-                            && (ov.seats[0] as usize) != self.player_index
-                            && (ov.seats[0] as usize) < MAX_BIPEDS
-                            && self.bipeds[ov.seats[0] as usize].team == my_team
-                    });
-                    if !enemy_near && !team_has_ai_hog && best_board.map_or(true, |(_, bd, _)| d2 < bd) {
-                        best_board = Some((vi, d2, v.pos));
                     }
                 }
             }

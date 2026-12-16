@@ -324,8 +324,9 @@ pub unsafe fn draw_clipped_pack_tris(
     }
 
     // `wp[0]` is a unit world-space normal, so `dot(lp[0], v_local) + lp[0][3]` IS exact world-unit distance
-    // to the near plane! Triangles with all 3 vertices > 1.15 wu in front of near cannot cross near or overflow GE 4096 guard band.
-    const SAFE_D: f32 = 1.15f32;
+    // to the near plane! Normal small triangles with all 3 vertices > 1.15 wu in front of near stay inside GE 4096 guard band;
+    // giant ocean/seabed clusters (scale > 120 wu, 64-wu tris like b30 ocean) need 18.0 wu so off-axis corners never overflow ±2048 px!
+    let safe_d: f32 = if scale[0] > 120.0 || scale[1] > 120.0 { 18.0f32 } else { 1.15f32 };
     let lx = lp[0][0] * INV_32768;
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
@@ -344,7 +345,7 @@ pub unsafe fn draw_clipped_pack_tris(
         let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
         let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
         let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
-        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
+        if nd0 > safe_d && nd1 > safe_d && nd2 > safe_d {
             if run_start == usize::MAX {
                 run_start = i;
             }
@@ -385,7 +386,7 @@ pub unsafe fn draw_clipped_pack_tris(
             r: r2, g: g2, b: b2,
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
-        clip_tri_5planes(v0, v1, v2, &lp, SAFE_D, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
     }
     if run_start != usize::MAX {
         let run_len = i - run_start;
@@ -549,6 +550,55 @@ pub unsafe fn draw_clipped_model_tris(
         let wx = world_pos[0] + px * cy - py * sy;
         let wy = world_pos[1] + px * sy + py * cy;
         let wz = world_pos[2] + pz;
+        let (r, g, b) = unpack_565(pv.color565);
+        WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
+    };
+
+    let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut i = 0usize;
+    while i + 2 < verts.len() {
+        let v0 = xform(&verts[i]);
+        let v1 = xform(&verts[i + 1]);
+        let v2 = xform(&verts[i + 2]);
+        clip_tri_5planes(v0, v1, v2, &wp, safe_d, &mut stage_cnt, &mut emitted_tris);
+        i += 3;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
+/// CPU 5-plane frustum clip a `PackVertex` model using its full 3D orthonormal `(fwd, left, up)` basis
+/// (zero gimbal lock for Warthog barrel rolls, jumps, and upside-down flips!).
+pub unsafe fn draw_clipped_model_tris_basis(
+    verts: &[PackVertex],
+    world_pos: [f32; 3],
+    fwd: [f32; 3],
+    left: [f32; 3],
+    up: [f32; 3],
+    model_center: [f32; 3],
+    model_scale: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let sx = model_scale[0] * INV_32768;
+    let sy_s = model_scale[1] * INV_32768;
+    let sz = model_scale[2] * INV_32768;
+
+    let xform = |pv: &PackVertex| -> WorkVert {
+        let lx = model_center[0] + pv.x as f32 * sx;
+        let ly = model_center[1] + pv.y as f32 * sy_s;
+        let lz = model_center[2] + pv.z as f32 * sz;
+        let wx = world_pos[0] + fwd[0] * lx + left[0] * ly + up[0] * lz;
+        let wy = world_pos[1] + fwd[1] * lx + left[1] * ly + up[1] * lz;
+        let wz = world_pos[2] + fwd[2] * lx + left[2] * ly + up[2] * lz;
         let (r, g, b) = unpack_565(pv.color565);
         WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
     };

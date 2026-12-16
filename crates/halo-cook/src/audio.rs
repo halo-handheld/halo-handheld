@@ -103,6 +103,7 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::WarthogSuspension => (&[r"sound\sfx\impulse\impacts\warthog_suspension"], false, false),
         SoundId::WarthogImpact => (&[r"sound\sfx\impulse\impacts\jeep_hit_solid", r"sound\sfx\impulse\impacts\vehicle_impact"], false, false),
         SoundId::GhostEngine => (&[r"sound\sfx\vehicles\ghost_lp", r"sound\sfx\vehicles\banshee_engine"], false, true),
+        SoundId::TeleporterActivate => (&[r"sound\sfx\ui\teleporter_activate", r"sound\sfx\ui\shield_charge"], false, false),
     }
 }
 

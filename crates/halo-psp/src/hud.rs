@@ -75,11 +75,14 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
     }
     let in_veh = world.biped_vehicle(world.player_index);
+    let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
+    let is_mp_dead = is_mp && p.health <= 0.0 && world.mp_winner < 0;
 
     // Authentic Halo CE M6D Pistol (and M41 SPNKr) 2x circular scope mask rendered BEFORE the
     // HUD visor so the darkened outer vignette dims the 3D scene while all HUD bars, MP badge,
     // motion tracker, "2x" label, and blue Pistol reticle stay bright & crisp on top!
-    let circular_2x_scope = (p.scoped || p.zoom_level > 0)
+    let circular_2x_scope = !is_mp_dead
+        && (p.scoped || p.zoom_level > 0)
         && !world.fp_weapon.unarmed
         && in_veh.is_none()
         && w.kind != WeaponKind::SniperRifle;
@@ -87,7 +90,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         draw_circular_scope_mask(240.0, 136.0, 94.0, 0x8406_0404, 0xF800_0000);
     }
 
-    if begin_hud_atlas() {
+    if !is_mp_dead && begin_hud_atlas() {
         // -----------------------------------------------------------------
         // 1. Top-Left: Sleek Halo CE Weapon / Ammo / Grenade Visor
         //    Hidden during unarmed `a10` Cryo Bay tutorial (1:1 retail Halo CE parity!).
@@ -687,9 +690,40 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     }
 
     // ---------------------------------------------------------------------
+    // 8b. Halo 2-Style Reticle Player-Name Hover (Centered Above Crosshair, Smooth Fade-Out)
+    // ---------------------------------------------------------------------
+    if world.reticle_hover_alpha > 0.02
+        && p.health > 0.0
+        && world.mp_winner < 0
+        && !world.fp_weapon.unarmed
+        && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair)
+    {
+        use pack_format::campaign::MP_BOT_NAMES;
+        let hover_name = MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()];
+        let hover_r_half: i16 = if in_veh.is_some() {
+            20
+        } else {
+            match w.kind {
+                WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => 18,
+                WeaponKind::Pistol => if p.scoped { 10 } else { 12 },
+                WeaponKind::SniperRifle => 10,
+                WeaponKind::Needler => 17,
+                WeaponKind::RocketLauncher => 20,
+            }
+        };
+        let tw = ((measure_text(hover_name, false) as i32 * 78) / 100) as i16;
+        let nx = (240 - tw / 2).clamp(12, 468 - tw.max(1));
+        let ny = (136 - hover_r_half - 13).max(42);
+        let alpha = ((world.reticle_hover_alpha.clamp(0.0, 1.0) * 244.0) as u32) << 24;
+        // Authentic Halo 2 luminous icy sky-blue for teammates (`#94D4FF`), crisp Halo coral-red for enemies (`#FF8478`)
+        let rgb = if world.reticle_hover_friendly { 0x00FF_D494 } else { 0x0078_84FF };
+        draw_text_hud_compact(nx, ny, alpha | rgb, hover_name);
+    }
+
+    // ---------------------------------------------------------------------
     // 9. Compact Bungie HUD Prompts, Status & Understated Chapter Titles
     // ---------------------------------------------------------------------
-    if !world.fp_weapon.unarmed {
+    if !is_mp_dead && !world.fp_weapon.unarmed {
         if p.reload_timer > 0 {
             draw_text_hud_compact(12, 46, HALO_AMBER, "Reloading...");
         } else if w.mag_ammo == 0 && w.reserve_ammo == 0 {
@@ -699,7 +733,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    if p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
+    if !is_mp_dead && p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
         draw_text_hud_compact(386, 37, HALO_RED_ALERT, "Shield Low");
     }
 
@@ -725,7 +759,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
     // Authentic understated Halo CE floating chapter/objective text (compact 0.78x Bungie font!)
     let bkind = world.script_vm.banner_kind;
-    if bkind != 0 && world.script_vm.banner_ticks > 0 {
+    if !is_mp_dead && bkind != 0 && world.script_vm.banner_ticks > 0 {
         let m = mission_by_id(world.script_vm.mission_id);
 
         match bkind {
@@ -741,8 +775,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
             }
             BANNER_CHECKPOINT => {
-                let is_mp = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                    || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+                let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
                 if !is_mp {
                     let help_vis = world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active && !world.hs_vm.help_str().is_empty();
                     let cy_chk = if help_vis { 76 } else if world.fp_weapon.unarmed { 18 } else { 56 };
@@ -807,28 +840,37 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     }
 
     if p.health <= 0.0 {
-        let is_mp_map = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-            || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
-        let txt = if is_mp_map {
-            if p.team == 1 { "Respawning at Blue Base..." } else { "Respawning at Red Base..." }
+        if is_mp {
+            let secs = ((world.respawn_timer as u32) + 29) / 30;
+            let mut rbuf = StackBuf::<40>::new();
+            let _ = write!(&mut rbuf, "Respawning in {}...", secs.max(1));
+            let txt = rbuf.as_str();
+            let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
+            draw_text_hud_compact(240 - tw / 2, 244, 0xE8D8_DCD8, txt);
         } else {
-            "Reverting to Checkpoint..."
-        };
-        let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
-        draw_text_hud_compact(240 - tw / 2, 102, HALO_RED_ALERT, txt);
+            let txt = "Reverting to Checkpoint...";
+            let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
+            draw_text_hud_compact(240 - tw / 2, 102, HALO_RED_ALERT, txt);
+        }
     } else if in_veh.is_none() {
         for v in &world.vehicles {
             if !v.active || v.kind == halo_sim::vehicle::VehicleKind::Pelican || v.kind == halo_sim::vehicle::VehicleKind::CovenantDropship {
                 continue;
             }
-            let dx = v.pos[0] - p.pos[0];
-            let dy = v.pos[1] - p.pos[1];
-            let dz = v.pos[2] - p.pos[2];
-            if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
-                let vact = match v.kind {
-                    halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
-                    halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
-                    _ => "pilot Banshee",
+            let vc = v.com_world();
+            let dx = vc[0] - p.pos[0];
+            let dy = vc[1] - p.pos[1];
+            let dz = vc[2] - p.pos[2];
+            let max_r = if v.is_flipped() { 2.75f32 } else { 2.4f32 };
+            if dx * dx + dy * dy + dz * dz <= max_r * max_r {
+                let vact = if v.is_flipped() {
+                    "flip Warthog"
+                } else {
+                    match v.kind {
+                        halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
+                        halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
+                        _ => "pilot Banshee",
+                    }
                 };
                 let use_b = world.controls.bindings[Action::Use as usize].primary;
                 let use_verb = world.controls.action_verb(Action::Use);
@@ -872,30 +914,32 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Always-visible sleek MP Team/FFA Score Ticker at top-center + [HOLD SELECT] Scoreboard hint!
-    if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) {
-        let cfg = world.mp_config;
-        let mut sbuf = StackBuf::<56>::new();
-        if cfg.mode == pack_format::campaign::MpMode::TeamSlayer {
-            let c1 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team1_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
-            let c2 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team2_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
-            let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
-        } else {
-            let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
+    // Always-visible sleek MP Team/FFA Score Ticker + Halo CE Death-Cam Quick Leaderboard!
+    if is_mp {
+        if !is_mp_dead {
+            let cfg = world.mp_config;
+            let mut sbuf = StackBuf::<56>::new();
+            if cfg.mode == pack_format::campaign::MpMode::TeamSlayer {
+                let c1 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team1_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+                let c2 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team2_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+                let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+            } else {
+                let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
+            }
+            let stxt = sbuf.as_str();
+            let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
+            let sx = (240 - sw / 2).max(142);
+            sys::sceGuDisable(GuState::DepthTest);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::DepthTest);
+            sys::sceGuEnable(GuState::CullFace);
+            draw_text_hud_compact(sx, 256, 0xF0FF_EA96, stxt);
         }
-        let stxt = sbuf.as_str();
-        let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
-        let sx = (240 - sw / 2).max(142);
-        sys::sceGuDisable(GuState::DepthTest);
-        sys::sceGuDisable(GuState::CullFace);
-        sys::sceGuDisable(GuState::Texture2D);
-        sys::sceGuEnable(GuState::Blend);
-        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-        draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
-        sys::sceGuDisable(GuState::Blend);
-        sys::sceGuEnable(GuState::DepthTest);
-        sys::sceGuEnable(GuState::CullFace);
-        draw_text_hud_compact(sx, 256, 0xF0FF_EA96, stxt);
 
         // Authentic Halo CE MP Kill Feed ("<Victim> was killed by <Killer>"),
         // personal kill banner ("You killed <Name>"), and Kill-Streak Medal Icons!
@@ -903,9 +947,25 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_mp_combat_feed_and_medals(world);
         }
 
+        // Classic Halo CE transparent orbiting death-cam quick leaderboard (`Red leads Blue 19 to 11` + Place/Name/Score)
+        if is_mp_dead {
+            draw_mp_death_leaderboard(world);
+        }
+
         if world.mp_winner >= 0 {
             draw_mp_scoreboard(world);
         }
+    }
+
+    // Iconic Halo CE emerald-green teleporter arrival screen flash (`OpenCE game_engine.c:4030-4036`)!
+    if world.teleport_flash_ticks > 0 {
+        let a = (((world.teleport_flash_ticks as u32) * 172) / 26).min(172);
+        let fcol = (a << 24) | 0x0058_FF58; // r=0.35, g=1.0, b=0.35 (ABGR)
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        crate::font::draw_rect(0, 0, 480, 272, fcol);
     }
 
     if world.hs_vm.loaded && (world.hs_vm.letterbox || world.hs_vm.fade_alpha > 0.01 || world.hs_vm.title_ticks > 0) {
@@ -1144,6 +1204,201 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
         };
         draw_text_hud_compact(14, fy, col, txt);
         fy += 11;
+    }
+}
+
+/// Classic Halo CE Transparent Orbiting Death-Cam Quick Leaderboard:
+/// Fades in smoothly right after death (`death_cam_ticks >= 10`) over the 3rd-person death camera,
+/// showing the left team summary (`Red leads Blue 19 to 11`) and transparent `Place | Name | Score`
+/// table with team-grouped coloring, bright local-player highlight, and standard tie rankings, then
+/// fades out cleanly as you respawn!
+unsafe fn draw_mp_death_leaderboard(world: &World) {
+    use pack_format::campaign::{MP_BOT_NAMES, MP_COLOR_ABGR, MP_COLOR_COUNT, MpMode};
+    const TITLE_COLOR_NAMES: [&str; MP_COLOR_COUNT] = [
+        "Red", "Blue", "Green", "Gold", "Purple", "Cyan", "Orange", "White",
+    ];
+    // Authentic Halo CE muted death-scoreboard team row RGBs (ABGR 0x00BBGGRR) for crisp legibility over 3D scenes
+    const DEATH_ROW_RGB: [u32; MP_COLOR_COUNT] = [
+        0x0044_5CE8, // Red (classic Halo CE coral-crimson)
+        0x00EC_8E60, // Blue (classic Halo CE steel-blue)
+        0x0058_D458, // Green
+        0x0040_D4F0, // Gold
+        0x00E4_68B8, // Purple
+        0x00E8_DC44, // Cyan
+        0x0038_98F4, // Orange
+        0x00DC_DCD8, // White
+    ];
+
+    let dt = world.death_cam_ticks;
+    let alpha_f = if dt < 10 {
+        return;
+    } else if dt < 18 {
+        (dt - 10) as f32 / 8.0
+    } else if dt > 82 {
+        (92u16.saturating_sub(dt)) as f32 / 10.0
+    } else {
+        1.0
+    };
+    if alpha_f <= 0.02 {
+        return;
+    }
+    let alpha_hi = ((alpha_f.clamp(0.0, 1.0) * 244.0) as u32) << 24;
+    let alpha_row = ((alpha_f.clamp(0.0, 1.0) * 230.0) as u32) << 24;
+
+    // Collect all active MP combatants
+    let mut all = [0usize; MP_BOT_NAMES.len()];
+    let mut cnt = 0usize;
+    for i in 0..halo_sim::MAX_BIPEDS {
+        if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0) && cnt < all.len() {
+            all[cnt] = i;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return;
+    }
+
+    // Sort strictly by kills desc, deaths asc to compute authentic Halo CE competition places (ties share rank!)
+    let mut by_score = all;
+    for a in 1..cnt {
+        let key = by_score[a];
+        let kk = world.bipeds[key].kills;
+        let kd = world.bipeds[key].deaths;
+        let mut j = a;
+        while j > 0 {
+            let prev = by_score[j - 1];
+            let pk = world.bipeds[prev].kills;
+            let pd = world.bipeds[prev].deaths;
+            if pk < kk || (pk == kk && pd > kd) {
+                by_score[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        by_score[j] = key;
+    }
+    let mut rank_of = [1u8; halo_sim::MAX_BIPEDS];
+    for i in 0..cnt {
+        let bi = by_score[i];
+        if i == 0 {
+            rank_of[bi] = 1;
+        } else {
+            let prev = by_score[i - 1];
+            if world.bipeds[bi].kills == world.bipeds[prev].kills {
+                rank_of[bi] = rank_of[prev];
+            } else {
+                rank_of[bi] = (i + 1) as u8;
+            }
+        }
+    }
+
+    let cfg = world.mp_config;
+    // Left summary line (classic Halo CE: `Red leads Blue 19 to 11`)
+    let mut lead = StackBuf::<48>::new();
+    if cfg.mode == MpMode::TeamSlayer {
+        let c0 = TITLE_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
+        let c1 = TITLE_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
+        let s0 = world.mp_scores[0];
+        let s1 = world.mp_scores[1];
+        if s0 > s1 {
+            let _ = write!(&mut lead, "{} leads {} {} to {}", c0, c1, s0, s1);
+        } else if s1 > s0 {
+            let _ = write!(&mut lead, "{} leads {} {} to {}", c1, c0, s1, s0);
+        } else {
+            let _ = write!(&mut lead, "{} tied with {} {} to {}", c0, c1, s0, s1);
+        }
+    } else {
+        let pr = rank_of[world.player_index];
+        let suf = match pr % 10 {
+            1 if pr != 11 => "st",
+            2 if pr != 12 => "nd",
+            3 if pr != 13 => "rd",
+            _ => "th",
+        };
+        let _ = write!(&mut lead, "{}{} place ({} kills)", pr, suf, world.bipeds[world.player_index].kills);
+    }
+    draw_text_hud_compact(18, 92, alpha_hi | 0x00DC_DCD4, lead.as_str());
+
+    // Build display order: Team Slayer groups leading team first then trailing team (exact Halo CE layout!);
+    // FFA lists strictly in overall score order.
+    let mut rows = [0usize; MP_BOT_NAMES.len()];
+    let mut rcnt = 0usize;
+    if cfg.mode == MpMode::TeamSlayer {
+        let lead_team: u8 = if world.mp_scores[1] > world.mp_scores[0] { 1 } else { 0 };
+        for pass in 0..2 {
+            let want_team = if pass == 0 { lead_team } else { 1 - lead_team };
+            for i in 0..cnt {
+                let bi = by_score[i];
+                if world.bipeds[bi].team == want_team && rcnt < rows.len() {
+                    rows[rcnt] = bi;
+                    rcnt += 1;
+                }
+            }
+        }
+    } else {
+        rows = by_score;
+        rcnt = cnt;
+    }
+
+    // Cap to 10 visible rows (always guaranteeing local player is visible)
+    let mut vis_cnt = rcnt.min(10);
+    if vis_cnt < rcnt {
+        let mut has_player = false;
+        for r in 0..vis_cnt {
+            if rows[r] == world.player_index {
+                has_player = true;
+                break;
+            }
+        }
+        if !has_player && vis_cnt > 0 {
+            rows[vis_cnt - 1] = world.player_index;
+        }
+    }
+    if vis_cnt == 0 {
+        vis_cnt = rcnt;
+    }
+
+    // Center-right transparent Halo CE columns: `Place` | `Name` | `Score`
+    let hdr_col = alpha_hi | 0x00D8_DCD8;
+    let x_place: i16 = 204;
+    let x_name: i16 = 250;
+    let x_score: i16 = 414;
+    let y_hdr: i16 = 66;
+    draw_text_hud_compact(x_place, y_hdr, hdr_col, "Place");
+    draw_text_hud_compact(x_name, y_hdr, hdr_col, "Name");
+    draw_text_hud_compact(x_score - 12, y_hdr, hdr_col, "Score");
+
+    for r in 0..vis_cnt {
+        let bi = rows[r];
+        let b = &world.bipeds[bi];
+        let y = y_hdr + 14 + (r as i16) * 12;
+        let is_me = bi == world.player_index;
+        let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
+        let row_col = if is_me {
+            alpha_hi | 0x00F4_F6FF // Bright highlighted row for local player (exact Halo CE death scoreboard look!)
+        } else {
+            let base = DEATH_ROW_RGB[cidx];
+            let _ = MP_COLOR_ABGR[cidx];
+            alpha_row | base
+        };
+
+        let rk = rank_of[bi];
+        let suf = match rk % 10 {
+            1 if rk != 11 => "st",
+            2 if rk != 12 => "nd",
+            3 if rk != 13 => "rd",
+            _ => "th",
+        };
+        let mut pbuf = StackBuf::<8>::new();
+        let _ = write!(&mut pbuf, "{}{}", rk, suf);
+        let pname = MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()];
+        let mut sbuf = StackBuf::<8>::new();
+        let _ = write!(&mut sbuf, "{}", b.kills);
+
+        draw_text_hud_compact(x_place, y, row_col, pbuf.as_str());
+        draw_text_hud_compact(x_name, y, row_col, pname);
+        draw_text_hud_compact(x_score, y, row_col, sbuf.as_str());
     }
 }
 

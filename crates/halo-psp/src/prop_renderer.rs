@@ -1377,19 +1377,53 @@ pub unsafe fn draw_world_props(
         let is_veh_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
             (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
         });
+        let Some(md) = models.get(pl.model_index as usize) else { continue };
+        let is_hero_mdl = (md.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE | pack_format::prop_pack::PROP_MODEL_AIRCRAFT)) != 0;
         let sid = (pl_idx as u16) & 1023;
         let track_id = if pl_idx < 1024 { (crate::persist::OBJ_BASE_SCENERY + pl_idx) as u16 } else { u16::MAX };
         let fog_lim = fog_end + br;
+        // Size-tiered outdoor clutter horizon: tiny sub-pixel grass tufts / pebbles / ammo dissolve
+        // cleanly into coastal/valley haze before full horizon with 3 wu sticky hysteresis (0 pops!).
+        let vis_lim = if is_outdoor && !is_hero_mdl && !not_auto && fog_end <= 500.0 {
+            let clutter_cap = if in_cinematic {
+                if md.radius < 0.45 {
+                    65.0f32
+                } else if md.radius < 1.05 {
+                    95.0f32
+                } else if md.radius < 2.2 {
+                    120.0f32
+                } else {
+                    fog_end
+                }
+            } else if fog_end <= 200.0 {
+                if md.radius < 0.45 {
+                    48.0f32
+                } else if md.radius < 1.05 {
+                    66.0f32
+                } else if md.radius < 2.2 {
+                    84.0f32
+                } else {
+                    fog_end
+                }
+            } else {
+                fog_end
+            };
+            let was_drawn = pl_idx < 1024 && ((PREV_PROP_DRAWN[pl_idx >> 6] >> (pl_idx & 63)) & 1) != 0;
+            let hyst = if was_drawn { 3.0f32 } else { 0.0f32 };
+            (clutter_cap + hyst + br).min(fog_lim)
+        } else {
+            fog_lim
+        };
         let close_guard = br + 3.5;
         let in_view = d2 <= close_guard * close_guard || sphere_in_frustum(frustum_planes, wc, br);
-        if track_id != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
+        if track_id != u16::MAX && d2 <= vis_lim * vis_lim && in_view {
             crate::persist::mark_visible(track_id as usize);
         }
         let is_space_scale = fog_end > 500.0;
         let lim = if is_space_scale && ((not_auto && in_cinematic) || pl.radius >= 15.0) {
             2500.0 + br
         } else {
-            fog_lim
+            vis_lim
         };
         if d2 > lim * lim {
             continue;
@@ -1397,8 +1431,6 @@ pub unsafe fn draw_world_props(
         if !(is_space_scale && not_auto && in_cinematic && pl.radius >= 8.0) && !in_view {
             continue;
         }
-        let Some(md) = models.get(pl.model_index as usize) else { continue };
-        let is_hero_mdl = (md.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE)) != 0;
         let prio = if is_veh_mdl || (in_cinematic && is_hero_mdl) {
             0u8
         } else if (not_auto && in_cinematic) || d2 <= 14.0 * 14.0 {
@@ -1407,20 +1439,28 @@ pub unsafe fn draw_world_props(
             2u8
         };
         // Indoor Pillar of Autumn (`!is_outdoor`): keep all room props, doors, consoles & nearby actors at crisp LOD0!
-        // Outdoors: keep all props inside 24 wu & cutscene heroes crisp LOD0, and NEVER turn foliage into billboards inside 85 wu!
+        // Outdoors: keep all props inside 28-30 wu & cutscene heroes crisp LOD0, and NEVER turn foliage into billboards inside 75.5 wu!
         let force_lod0 = (!is_outdoor && (md.lods[0].tri_count < 1500 || d2 <= 28.0 * 28.0))
             || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
-        // Request LOD0 smoothly via select_prop_lod starting at 30 wu (10 wu = 4.4s walk margin > 3.0s dwell
+        // Request LOD0 smoothly via select_prop_lod starting at 28-30 wu (8-10 wu = 3.5-4.4s walk margin > 3.0s dwell
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
-        let lod0_r = if has_bb { 25.0 } else { 30.0 };
+        let lod0_r = if in_cinematic { 32.0 } else if has_bb { 28.0 } else { 30.0 };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            (2.0 * (md.radius * obj_scale).max(0.2) * focal_px) / dist
+            // Giant outdoor palm/pine trees (rad 5.6..7.9 wu) otherwise stay at 600-717 tri LOD0 past 100 wu;
+            // capping LOD radius at 2.4 wu smoothly transitions mid-island trees (>33 wu) to crisp 3D LOD1 (124-206 tris)
+            // while keeping near trees (<=28 wu) at full LOD0 and far trees (>91 wu) as clean billboards!
+            let eff_rad = if has_bb && is_outdoor && md.radius >= 4.0 {
+                (2.4f32 * obj_scale).max(0.2)
+            } else {
+                (md.radius * obj_scale).max(0.2)
+            };
+            (2.0 * eff_rad * focal_px) / dist
         };
-        let bb_pre_r = 85.0f32;
+        let bb_pre_r = 80.0f32;
         let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
             let bb_prev = md.lod_count.saturating_sub(2) as usize;
             screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
@@ -1788,7 +1828,7 @@ pub unsafe fn draw_world_props(
                             || ri.lod_level != key_l
                             || ri.attached_to != u16::MAX
                             || ri.open_pos > 0.001
-                            || ri.dist_sq <= 14.0 * 14.0
+                            || (ri.dist_sq <= 14.0 * 14.0 && !dyn_lights.is_empty() && eval_dyn_light_abgr(ri.pos, dyn_lights) != 0)
                             || ri.dist_sq <= close_r2
                             || inst_biped_slot[run_end] != u8::MAX
                         {
@@ -2488,14 +2528,31 @@ pub unsafe fn draw_held_weapons(
     let hw_lim = fog_end.min(38.0);
     let fog_sq = hw_lim * hw_lim;
 
-    for hw in held {
+    let mut hw_order = [(0u8, 0usize, 0.0f32); 64];
+    let mut hw_cnt = 0usize;
+    for (hi, hw) in held.iter().enumerate() {
         let dx = hw.pos[0] - cam_pos[0];
         let dy = hw.pos[1] - cam_pos[1];
         let dz = hw.pos[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > fog_sq {
+        if d2 > fog_sq || hw_cnt >= 64 {
             continue;
         }
+        hw_order[hw_cnt] = (hw.weapon_kind, hi, d2);
+        hw_cnt += 1;
+    }
+    for a in 1..hw_cnt {
+        let key = hw_order[a];
+        let mut j = a;
+        while j > 0 && hw_order[j - 1].0 > key.0 {
+            hw_order[j] = hw_order[j - 1];
+            j -= 1;
+        }
+        hw_order[j] = key;
+    }
+
+    for &(_, hi, d2) in &hw_order[..hw_cnt] {
+        let hw = &held[hi];
         let midx = match hw.weapon_kind {
             0 => hdr.pickup_model_idx[0], // Assault Rifle
             1 => hdr.pickup_model_idx[1], // Pistol

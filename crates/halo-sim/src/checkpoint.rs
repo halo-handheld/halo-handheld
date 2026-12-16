@@ -20,7 +20,38 @@ pub struct CheckpointMeta {
 }
 
 /// Save `world` + `(map_id, active_bsp)` into `out`, returning exact byte length written.
+/// Reject snapshots whose saved player is dead or mid-revert (prevents infinite death loops even on legacy saves).
+pub fn checkpoint_player_alive(bytes: &[u8]) -> bool {
+    let w_sz = core::mem::size_of::<World>();
+    if bytes.len() < CHECKPOINT_HEADER_BYTES + w_sz {
+        return false;
+    }
+    unsafe {
+        let base = bytes.as_ptr().add(CHECKPOINT_HEADER_BYTES);
+        let pi = core::ptr::read_unaligned(base.add(core::mem::offset_of!(World, player_index)) as *const usize);
+        if pi >= crate::MAX_BIPEDS {
+            return false;
+        }
+        let dcam = core::ptr::read_unaligned(base.add(core::mem::offset_of!(World, death_cam_ticks)) as *const u16);
+        let prev = core::ptr::read_unaligned(base.add(core::mem::offset_of!(World, pending_death_revert)) as *const bool);
+        let bip_off = core::mem::offset_of!(World, bipeds)
+            + pi * core::mem::size_of::<crate::Biped>()
+            + core::mem::offset_of!(crate::Biped, health);
+        let hp = core::ptr::read_unaligned(base.add(bip_off) as *const f32);
+        hp.is_finite() && hp > 0.0 && dcam == 0 && !prev
+    }
+}
+
 pub fn save_checkpoint(world: &World, map_id: u8, active_bsp: u16, out: &mut [u8]) -> Option<usize> {
+    let pi = world.player_index;
+    if pi >= crate::MAX_BIPEDS
+        || !world.bipeds[pi].active
+        || world.bipeds[pi].health <= 0.0
+        || world.death_cam_ticks > 0
+        || world.pending_death_revert
+    {
+        return None;
+    }
     let w_sz = core::mem::size_of::<World>();
     let total = CHECKPOINT_HEADER_BYTES + w_sz + 4;
     if out.len() < total {
@@ -77,6 +108,9 @@ pub fn checkpoint_meta(bytes: &[u8]) -> Option<CheckpointMeta> {
     if map_id >= pack_format::campaign::BLOOD_GULCH_MISSION_ID || active_bsp >= 16 {
         return None;
     }
+    if !checkpoint_player_alive(bytes) {
+        return None;
+    }
     Some(CheckpointMeta {
         map_id,
         active_bsp,
@@ -96,8 +130,13 @@ pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta
             w_sz,
         );
     }
-    // Clear one-shot audio queue so reloaded frame doesn't replay stale tick SFX
+    // Clear one-shot audio queue & transient checkpoint/death flags so reload starts clean
     world.audio_queue.clear_tick();
+    world.death_cam_ticks = 0;
+    world.pending_death_revert = false;
+    world.script_vm.pending_checkpoint = false;
+    world.script_vm.banner_ticks = 0;
+    world.script_vm.banner_kind = crate::script::BANNER_NONE;
     Some(meta)
 }
 
@@ -166,5 +205,39 @@ mod phase9_checkpoint_tests {
         // Corrupt checkpoint -> must reject cleanly
         buf[100] ^= 0x55;
         assert!(load_checkpoint(&mut world_b, &buf).is_none());
+    }
+
+    #[test]
+    fn dead_or_unsafe_checkpoints_are_rejected_preventing_respawn_loops() {
+        let mut w = World::new([0.0, 0.0, 0.5], 0.0);
+        w.bipeds[0].on_ground = true;
+        assert!(w.is_safe_to_save(), "Healthy grounded player must be safe to save");
+
+        // Low shield or incoming hostile bolt must block safe checkpoint
+        w.bipeds[0].shield = 10.0;
+        assert!(!w.is_safe_to_save(), "Depleted shield must block checkpoint save");
+        w.bipeds[0].shield = w.bipeds[0].max_shield;
+        let _ = w.spawn_projectile(crate::ProjectileKind::PlasmaBolt, 99, [2.0, 0.0, 0.5], [-10.0, 0.0, 0.0], 20);
+        assert!(!w.is_safe_to_save(), "Incoming hostile plasma bolt within 4.5 wu must block checkpoint save");
+        w.projectiles[0].active = false;
+
+        // Dead player MUST NEVER be saved into a checkpoint!
+        w.bipeds[0].health = 0.0;
+        let mut buf = [0u8; CHECKPOINT_MAX_BYTES];
+        assert!(save_checkpoint(&w, 3, 0, &mut buf).is_none(), "save_checkpoint must refuse dead player");
+
+        // Even if a legacy corrupt checkpoint-v2.bin on disk had health=0 with valid CRC, checkpoint_meta must reject it!
+        w.bipeds[0].health = 75.0;
+        let n = save_checkpoint(&w, 3, 0, &mut buf).expect("healthy save succeeds");
+        assert!(checkpoint_meta(&buf[..n]).is_some());
+        let hp_off = CHECKPOINT_HEADER_BYTES
+            + core::mem::offset_of!(World, bipeds)
+            + core::mem::offset_of!(crate::Biped, health);
+        buf[hp_off..hp_off + 4].copy_from_slice(&0.0f32.to_le_bytes());
+        let new_crc = crc32_ieee(&buf[..n - 4]);
+        buf[n - 4..n].copy_from_slice(&new_crc.to_le_bytes());
+        assert!(checkpoint_meta(&buf[..n]).is_none(), "checkpoint_meta must reject legacy dead-player snapshot");
+        let mut dst = World::new([1.0, 1.0, 1.0], 0.0);
+        assert!(load_checkpoint(&mut dst, &buf[..n]).is_none(), "load_checkpoint must reject legacy dead-player snapshot");
     }
 }

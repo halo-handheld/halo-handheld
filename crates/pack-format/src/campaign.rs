@@ -8,7 +8,8 @@ use crate::ViewConfig;
 
 pub const BLOOD_GULCH_MISSION_ID: u8 = 10;
 pub const BATTLE_CREEK_MISSION_ID: u8 = 11;
-pub const CAMPAIGN_MISSION_COUNT: usize = 12;
+pub const HANG_EM_HIGH_MISSION_ID: u8 = 12;
+pub const CAMPAIGN_MISSION_COUNT: usize = 13;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -229,6 +230,23 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         default_view: ViewConfig::HALO_OUTDOOR,
         next_mission_id: None,
     },
+    MissionDef {
+        id: 12,
+        code: "hangemhigh",
+        title: "HANG 'EM HIGH (BOTS)",
+        subtitle: "MULTIPLAYER SLAYER - MULTI-TIER ARENA",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE CATWALKS & SNIPER TOWER",
+            "DEFEND YOUR BASE",
+            "DOMINATE HANG 'EM HIGH SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: false,
+        default_view: ViewConfig::HALO_OUTDOOR,
+        next_mission_id: None,
+    },
 ];
 
 pub const fn mission_by_id(id: u8) -> &'static MissionDef {
@@ -437,7 +455,9 @@ impl MpMatchConfig {
     };
 
     pub fn is_mp_mission(mission_id: u8) -> bool {
-        mission_id == BLOOD_GULCH_MISSION_ID || mission_id == BATTLE_CREEK_MISSION_ID
+        mission_id == BLOOD_GULCH_MISSION_ID
+            || mission_id == BATTLE_CREEK_MISSION_ID
+            || mission_id == HANG_EM_HIGH_MISSION_ID
     }
 }
 

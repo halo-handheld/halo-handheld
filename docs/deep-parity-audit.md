@@ -134,10 +134,10 @@ To guarantee firearms never behave like infinite-range lasers or trigger cross-m
 | Weapon | Max Range (`range_wu`) | Auto-Aim Cutoff (`autoaim_range_wu`) | Red Reticle Range (`RRR = 0.5 * autoaim * zoom`) | Damage Falloff | Spread / Bloom (min → max) | Retail / OpenCE Source |
 |---|---:|---:|---:|---|---|---|
 | **Assault Rifle (MA5B)** | **`22.0 wu`** | `15.0 wu` | **`7.5 wu`** | **`7.5 → 22.0 wu` (`100% → 25%`)** | **`2.4° → 7.5°`** (rapid bloom) | Close-to-mid CQC envelope (cannot snipe across canyons; always retains minimum spray) |
-| **M6D Pistol** | **`26.0 wu`** | `20.0 wu` (`26 wu` @ 2×) | **`10.0 wu`** (`20.0 wu` @ 2×) | **`16.0 → 26.0 wu` (`100% → 55%`)** | **`0.26° → 2.30°`** (tap crisp, auto blooms) | Mid-range sidearm (strictly shorter than Sniper Rifle) |
+| **M6D Pistol** | **`40.0 wu`** | `30.0 wu` (`40 wu` @ 2×) | **`15.0 wu`** (`30.0 wu` @ 2×) | **None (`100%` to `40 wu`)** | **`0.20° → 2.00°`** (pinpoint tap, auto blooms) | `pistol.weap` (`+0x3e8 = 30 wu`) + `bullet.proj` (`+0x1c8 = 40 wu`, `v0 == v1 == 10 wu/tick`) |
 | **Plasma Rifle** | **`50.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 5.00°`** | `plasma rifle.weap` + `bolt.proj` |
 | **Plasma Pistol** | **`50.0 wu`** | `20.0 wu` | **`10.0 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 2.00°`** | `plasma pistol.weap` + `bolt.proj` |
-| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.31°`** hip / **`0.0°`** scoped; **0 bullet bending**, tight `0.15 wu` torso / `0.10 wu` helmet hitbox | `sniper rifle.weap` + skill-based precision hitbox |
+| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.31°`** hip / **`0.0°`** scoped; **ballistic `1000 wu/s` (`33.33 wu/tick`)** true air travel (lead moving targets!), **0 bullet bending**, tight `0.15/0.10 wu` hitbox | `sniper rifle.weap` + `sniper bullet.proj` (`0x1e4 = 33.3333`) + OpenCE `projectiles.c` |
 | **Needler** | **`20.0 wu`** | `25.0 wu` (clamped `20 wu`) | **`12.5 wu`** | None (`100%`, homing) | **`2.00° → 4.00°`** | `needler.weap` + `needle.proj` |
 | **Rocket Launcher (M19)** | **`128.0 wu`** | `35.0 wu` (`70 wu` @ 2×) | **`17.5 wu`** (`35.0 wu` @ 2×) | Splash **`4.20 wu`** (`1.45 wu` core, `340` peak -> lethal to `~2.95 wu`) | **`0.0°`** | `rocket launcher\explosion.jpt!` (`300–330` retail upper dmg) |
 
