@@ -133,3 +133,121 @@ impl PickupHudState {
         flash_ticks: 0,
     };
 }
+
+pub(crate) fn initial_quantity(gameplay: &pack_format::prop_pack::PackGameplayGlobals,
+                              is_weapon: bool, subtype: u8) -> (u16, u16) {
+    use pack_format::prop_pack::*;
+    if is_weapon {
+        if subtype == WEAP_SUB_SNIPER {
+            (4, 16)
+        } else if subtype == WEAP_SUB_NEEDLER {
+            (20, 60)
+        } else if subtype == WEAP_SUB_ROCKET {
+            (2, 4)
+        } else {
+            let wi = (subtype as usize).min(3);
+            let wg = gameplay.weapons[wi];
+            (wg.mag_max, wg.mag_max.saturating_mul(2).min(wg.reserve_max))
+        }
+    } else {
+        match subtype {
+            EQIP_SUB_AR_AMMO => (0, 60),
+            EQIP_SUB_PISTOL_AMMO => (0, 24),
+            EQIP_SUB_SNIPER_AMMO => (0, 8),
+            EQIP_SUB_NEEDLER_AMMO => (0, 20),
+            EQIP_SUB_ROCKET_AMMO => (0, 2),
+            EQIP_SUB_FRAG_GRENADE | EQIP_SUB_PLASMA_GRENADE => (0, 1),
+            _ => (0, 0),
+        }
+    }
+}
+
+pub(crate) fn can_swap(player: &crate::Biped, item: &SimPickup) -> bool {
+    item.is_weapon && item.subtype <= pack_format::prop_pack::WEAP_SUB_ROCKET
+        && !player.weapons.iter().any(|w| w.kind as u8 == item.subtype)
+}
+
+pub(crate) fn pickup_sound(queue: &mut crate::audio::AudioQueue, kind: u8) {
+    use pack_format::SoundId;
+    match kind {
+        1 => queue.push_2d(SoundId::HealthPackPickup, 0.85),
+        2 => queue.push_2d(SoundId::OvershieldPickup, 0.98),
+        4 => queue.push_2d(SoundId::FragThrow, 0.4),
+        _ => {}
+    }
+}
+
+/// Common automatic transfers for offline play and both duel seats. The
+/// caller owns proximity checks, arbitration, HUD routing and respawn time.
+pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals,
+                         p: &mut crate::Biped, item: &mut SimPickup) -> Option<(u8, u8, u8)> {
+    use crate::WeaponKind;
+    use pack_format::prop_pack::*;
+    let sub = item.subtype;
+    if !item.is_weapon {
+        let (kind, ticks) = match sub {
+            EQIP_SUB_HEALTH_PACK if p.health < p.max_health - 0.1 => {
+                p.health = p.max_health;
+                (1, 65)
+            }
+            EQIP_SUB_OVERSHIELD if p.shield < p.max_shield * 3.0 - 1.0 => {
+                p.shield = p.max_shield * 3.0;
+                p.overshield_charge_ticks = 45;
+                p.shield_delay_ticks = 0;
+                (2, 90)
+            }
+            EQIP_SUB_FRAG_GRENADE if p.grenades < 4 => {
+                p.grenades += 1;
+                (4, 55)
+            }
+            EQIP_SUB_PLASMA_GRENADE if p.plasma_grenades < 4 => {
+                p.plasma_grenades += 1;
+                (6, 55)
+            }
+            EQIP_SUB_AR_AMMO..=EQIP_SUB_ROCKET_AMMO => (3, 55),
+            _ => return None,
+        };
+        if kind != 3 {
+            item.active = false;
+            return Some((kind, sub, ticks));
+        }
+    }
+    let kind = if item.is_weapon {
+        if sub > WEAP_SUB_ROCKET { return None; }
+        crate::weapon_kind_from_sub(sub)
+    } else {
+        match sub {
+            EQIP_SUB_AR_AMMO => WeaponKind::AssaultRifle,
+            EQIP_SUB_PISTOL_AMMO => WeaponKind::Pistol,
+            EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
+            EQIP_SUB_NEEDLER_AMMO => WeaponKind::Needler,
+            EQIP_SUB_ROCKET_AMMO => WeaponKind::RocketLauncher,
+            _ => return None,
+        }
+    };
+    let (capacity, notice) = match kind {
+        WeaponKind::SniperRifle => (24, EQIP_SUB_SNIPER_AMMO),
+        WeaponKind::Needler => (80, EQIP_SUB_NEEDLER_AMMO),
+        WeaponKind::RocketLauncher => (8, EQIP_SUB_ROCKET_AMMO),
+        _ => (gameplay.weapons[kind as usize].reserve_max,
+              if kind == WeaponKind::Pistol { EQIP_SUB_PISTOL_AMMO } else { EQIP_SUB_AR_AMMO }),
+    };
+    let w = p.weapons.iter_mut().find(|w| w.kind == kind && w.reserve_ammo < capacity)?;
+    if item.is_weapon {
+        let available = item.ammo_loaded.saturating_add(item.ammo_reserve);
+        let take = (capacity - w.reserve_ammo).min(available);
+        if take == 0 { return None; }
+        w.reserve_ammo += take;
+        let left = available - take;
+        item.active = left > 0;
+        if item.active {
+            item.ammo_loaded = left.min(item.ammo_loaded);
+            item.ammo_reserve = left - item.ammo_loaded;
+        }
+    } else {
+        let add = item.ammo_reserve.max(if kind == WeaponKind::RocketLauncher { 2 } else { 24 });
+        w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(capacity);
+        item.active = false;
+    }
+    Some((3, notice, 55))
+}

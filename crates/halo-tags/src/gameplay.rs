@@ -102,6 +102,9 @@ pub enum PlacedObjectKind {
 
 #[derive(Clone, Debug)]
 pub struct ExtractedPlacedObject {
+    /// Scenario netgame equipment only. Prefer the placement's override to
+    /// the item collection's period, with the engine's 30-second default.
+    pub netgame_period: Option<u16>,
     pub kind: PlacedObjectKind,
     pub tag_path: String,
     pub model_path: Option<String>,
@@ -475,6 +478,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 (0, 0, -1, -1)
             };
             out.push(ExtractedPlacedObject {
+                netgame_period: None,
                 kind,
                 tag_path: pi.tag_path.clone(),
                 model_path: pi.model_path.clone(),
@@ -532,6 +536,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         r_f32(&map.data, po + 28).unwrap_or(0.0),
                     ];
                     out.push(ExtractedPlacedObject {
+                        netgame_period: None,
                         kind: PlacedObjectKind::Scenery,
                         tag_path: pi.tag_path.clone(),
                         model_path: pi.model_path.clone(),
@@ -591,6 +596,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         r_f32(&map.data, po + 28).unwrap_or(0.0),
                     ];
                     out.push(ExtractedPlacedObject {
+                        netgame_period: None,
                         kind: PlacedObjectKind::Scenery,
                         tag_path: pi.tag_path.clone(),
                         model_path: pi.model_path.clone(),
@@ -682,7 +688,13 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 if mpath.is_none() {
                     continue;
                 }
+                // game_engine_update_item_spawn uses the round clock, independent
+                // of when a player actually collected the previous instance.
+                let seconds = [eo + 0x0e, io + 0x0c].into_iter()
+                    .filter_map(|offset| r_i16(&map.data, offset))
+                    .find(|&value| value > 0).unwrap_or(30) as u16;
                 out.push(ExtractedPlacedObject {
+                    netgame_period: Some(seconds.saturating_mul(30)),
                     kind,
                     tag_path: item_tag.path.clone(),
                     model_path: mpath,

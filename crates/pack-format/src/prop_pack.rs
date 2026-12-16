@@ -46,6 +46,7 @@ pub const EQIP_SUB_PISTOL_AMMO: u8 = 4;
 pub const EQIP_SUB_SNIPER_AMMO: u8 = 5;
 pub const EQIP_SUB_NEEDLER_AMMO: u8 = 6;
 pub const EQIP_SUB_ROCKET_AMMO: u8 = 7;
+pub const EQIP_SUB_PLASMA_GRENADE: u8 = 8;
 
 pub const PROP_BLEND_OPAQUE: u8 = 0;
 pub const PROP_BLEND_ALPHA_TEST: u8 = 1;
@@ -61,6 +62,9 @@ pub const PROP_FLAG_SOLID_DOOR: u16 = 1 << 1;
 pub const PROP_FLAG_STARTS_OPEN: u16 = 1 << 2;
 pub const PROP_FLAG_LOCKED_CLOSED: u16 = 1 << 3;
 pub const PROP_FLAG_GROUND_VEHICLE: u16 = 1 << 4;
+/// On equipment and weapon placements only, transition_ticks holds the
+/// scenario's netgame spawn period. Old packs have this flag clear.
+pub const PROP_FLAG_NETGAME_PERIOD: u16 = 1 << 5;
 
 pub const PROP_MODEL_DOUBLE_LEAF: u16 = 1 << 0;
 pub const PROP_MODEL_LIFT_DOOR: u16 = 1 << 1;

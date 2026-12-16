@@ -1530,6 +1530,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         }
 
         let mut flags = extra_flags;
+        if obj.netgame_period.is_some() {
+            flags |= pack_format::prop_pack::PROP_FLAG_NETGAME_PERIOD;
+        }
         if obj.name_index >= 0 && kind == PROP_KIND_SCENERY
             && matches!(halo_tags::gameplay::vehicle_type(map, &obj.tag_path), Some(0 | 1))
         {
@@ -1559,7 +1562,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             pos: obj.pos,
             rot: obj.rot,
             radius: rad,
-            transition_ticks: ((obj.position_transition_secs.max(0.4)) * 30.0).round() as u16,
+            transition_ticks: obj.netgame_period.unwrap_or_else(||
+                (obj.position_transition_secs.max(0.4) * 30.0).round() as u16),
             open_hold_ticks: ((obj.door_open_secs.max(1.5)) * 30.0).round() as u16,
             flags,
             power_group: obj.power_group,

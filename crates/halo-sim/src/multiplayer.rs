@@ -14,6 +14,7 @@ fn slot(seat: Seat) -> usize {
 
 pub use halo_net::play::Movement;
 mod network;
+mod items;
 pub use network::{NetworkDuel, PlayPhase};
 
 impl From<ControlValues> for Movement {
@@ -27,7 +28,7 @@ impl From<ControlValues> for Movement {
             forward: axis(cv.move_forward), right: axis(cv.move_right),
             yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
             jump: cv.jump, crouch: cv.crouch, melee: cv.melee, change_weapon: cv.change_weapon,
-            fire: cv.fire, reload: cv.reload,
+            fire: cv.fire, reload: cv.reload, use_action: cv.use_action,
         }
     }
 }
@@ -39,7 +40,7 @@ impl From<Movement> for ControlValues {
             move_forward: axis(input.forward), move_right: axis(input.right),
             look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
             jump: input.jump, crouch: input.crouch, melee: input.melee, change_weapon: input.change_weapon,
-            fire: input.fire, reload: input.reload,
+            fire: input.fire, reload: input.reload, use_action: input.use_action,
             ..ControlValues::default()
         }
     }
@@ -57,6 +58,7 @@ pub enum DuelError {
     UnsupportedRules,
     InvalidStarts(slayer::Error),
     InvalidBsp,
+    InvalidItems,
     NoSpawnPair,
     UnexpectedTick { expected: u32 },
     RoundOver,
@@ -72,6 +74,7 @@ struct Human {
     next_start: usize,
     shots: halo_net::play::Shots,
     assisted: bool,
+    pickup: halo_net::play::pickups::PickupView,
 }
 
 // The only other human is the source of a confirmed ranged hit in a duel.
@@ -235,6 +238,7 @@ pub struct Duel<'a> {
     humans: [Human; 2],
     footsteps: [u8; 2],
     starts: Starts,
+    items: items::Items,
 }
 
 impl<'a> Duel<'a> {
@@ -274,6 +278,7 @@ impl<'a> Duel<'a> {
             return Err(DuelError::UnsupportedRules);
         }
         let starts = Starts::load(locations, col)?;
+        let items = items::Items::read(col.prop_bytes, rules.map as u8)?;
         let (i, j) = (0..starts.len).find_map(|i| {
             starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
         }).ok_or(DuelError::NoSpawnPair)?;
@@ -292,7 +297,8 @@ impl<'a> Duel<'a> {
             world.bipeds[slot(seat)] = spawn(seat, starts.entries[index]);
             Human { next_start: index + 1, ..Human::default() }
         });
-        Ok(Self { world, col, humans, starts, footsteps: [0; 2] })
+        items.install(world, col);
+        Ok(Self { world, col, humans, starts, items, footsteps: [0; 2] })
     }
 
     pub fn world(&self) -> &World { self.world }
@@ -361,6 +367,12 @@ impl<'a> Duel<'a> {
             }
         }
         w.integrate_world(col, None, [frame.host.fire, frame.guest.fire]);
+        if w.mp_winner < 0 {
+            self.items.step(w, &mut self.humans, [frame.host.use_action, frame.guest.use_action], col);
+        } else {
+            for h in &mut self.humans { h.pickup.prompt = None; }
+            w.pickup_hud.prompt_active = false;
+        }
         for seat in SEATS { self.update_life(seat); }
         Ok(())
     }

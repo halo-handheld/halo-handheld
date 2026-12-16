@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 7 adds ranged input, action timers and confirmed feedback.
-pub const SIMULATION_REVISION: u32 = 7;
+/// Shared by all platforms. Revision 8 adds pickup interaction, inventory notices and map item state.
+pub const SIMULATION_REVISION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

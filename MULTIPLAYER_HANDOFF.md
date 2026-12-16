@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08d ranged actions and hit feedback
+# Multiplayer handoff · MP-08d map pickups
 
-**Resume at MP-08d with synchronized pickups.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08d with persistent projectiles.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,6 +21,15 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08d · Synchronized pickups, drops and respawns
+
+- [Duel item handling](crates/halo-sim/src/multiplayer/items.rs) loads grounded placements in verified pack order without applying the campaign starting profile. The host accepts the existing Use binding and handles automatic collection. Explicit swaps take priority, then the nearer eligible seat wins. Exact ties use tick parity. New drops become eligible on the following tick. The eight drop slots rotate when full. Map slots keep their own identities and restock on the scenario round clock.
+- Battle Creek has 22 supported placements and Blood Gulch has 24. The older packs classify camouflage as ammo and Blood Gulch shotguns as another item. These entries are excluded until the simulation supports them. Plasma grenade pickups are distinguished by model. The tag reader now preserves the scenario period, falling back to the collection and then 30 seconds. The cooker stores it on flagged placements. Compatibility rules for the installed packs are checked against both supplied Xbox maps. No recook, PSP build, PPSSPP staging or console install was performed.
+- Both peers need [simulation revision 8](crates/halo-net/README.md#driving-a-two-player-round). Each snapshot carries the complete current state with unchanged placements omitted. Guest inventory, local prompts, notices and charge timers recover on the next accepted snapshot. A full pool fits in 453 bytes. An empty change set costs 221 bytes.
+- Seven focused tests passed, covering dropped input, reordered snapshots, slot replacement, contested collection, partial transfers, respawn, malformed state, bounded packet sizes and overshield audio. The installed BSPs still lack the multiplayer start trailer. Tests add the source starts to private copies in memory only.
+
+**Next checkpoint** — synchronize persistent projectile state and guest world effects. Items that create moving projectiles still resolve on the host. The guest lacks those in-flight visuals. Device loading, rendering, results and rematch controls remain open. Keep lobby Start locked through device integration.
+
 ## MP-08d · Ranged actions and hit feedback
 
 The multiplayer branch includes Gemini’s committed main changes through `bfc72f0`, merged here in `1621ae1`. The main checkout was left alone. No PSP build, shared PPSSPP staging or hardware install was performed.
@@ -35,8 +44,6 @@ To regenerate the ranged trace, set the asset paths below, check temperature and
 ```sh
 HALO_RANGED_TRACE="$TMPDIR/battle-creek-ranged-$(date +%s).csv" CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test mp08d_battle_creek_ranged_replay
 ```
-
-**Next checkpoint** — synchronize map pickups with stable item identities. Test simultaneous requests, dropped updates, inventory replacement and respawn on both maps. Persistent projectiles, guest world effects, device loading, rendering, results and rematch controls remain open. Keep the lobby Start action locked until device integration works.
 
 ## MP-08d · Inventory and visible equipment
 

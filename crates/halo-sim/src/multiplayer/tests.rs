@@ -5,7 +5,7 @@ use crate::{controls::BindingTable, collision::make_collision_tri};
 use halo_net::lobby::{Bots, Map};
 use pack_format::{InputTick, PackCollisionTri, campaign::{Difficulty, MpMode}};
 
-fn floor() -> [PackCollisionTri; 2] {
+pub(super) fn floor() -> [PackCollisionTri; 2] {
     [
         make_collision_tri([-20., -20., 0.], [20., -20., 0.], [20., 20., 0.]),
         make_collision_tri([-20., -20., 0.], [20., 20., 0.], [-20., 20., 0.]),
@@ -16,7 +16,7 @@ fn at(x: f32) -> SlayerStart {
     SlayerStart { position: [x, 0., 0.], facing: 0. }
 }
 
-fn duel<'a>(w: &'a mut World, tris: &'a [PackCollisionTri], local: Seat) -> Duel<'a> {
+pub(super) fn duel<'a>(w: &'a mut World, tris: &'a [PackCollisionTri], local: Seat) -> Duel<'a> {
     Duel::start(w, Rules::DUEL, local, &[at(-4.), at(4.), at(10.)],
                 CollisionWorld::from_flat(tris)).unwrap()
 }
@@ -273,11 +273,11 @@ fn driver<'a>(w: &'a mut World, tris: &'a [PackCollisionTri], seat: Seat) -> Net
     PreparedDuel { duel: duel(w, tris, seat), ticket }.into_network()
 }
 
-fn emit(game: &mut NetworkDuel<'_>, now: u32) -> Packet {
+pub(super) fn emit(game: &mut NetworkDuel<'_>, now: u32) -> Packet {
     game.step(now, Movement::default()).unwrap().unwrap()
 }
 
-fn start_host(host: &mut NetworkDuel<'_>) -> Packet {
+pub(super) fn start_host(host: &mut NetworkDuel<'_>) -> Packet {
     emit(host, 0);
     let p = emit(host, 2600);
     host.receive(2650, Packet { body: Body::Ack, ..p });
@@ -368,7 +368,7 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
     guest.receive(200, first);
     let mut last = None;
     for i in 0..25 {
-        let input = Movement { jump: i == 8, change_weapon: i == 8, fire: i == 8, reload: i == 8,
+        let input = Movement { jump: i == 8, change_weapon: i == 8, fire: i == 8, reload: i == 8, use_action: i == 8,
                                ..Movement::default() };
         let packet = guest.step(200+i*33, input).unwrap().unwrap();
         if i >= 6 { assert_eq!(last, Some(packet)); }
@@ -387,6 +387,7 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
         assert_eq!(samples[0].change_weapon, tick == 8);
         assert_eq!(samples[0].fire, tick == 8);
         assert_eq!(samples[0].reload, tick == 8);
+        assert_eq!(samples[0].use_action, tick == 8);
     }
 }
 

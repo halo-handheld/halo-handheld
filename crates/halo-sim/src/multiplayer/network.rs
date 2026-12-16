@@ -117,7 +117,7 @@ impl Driver for NetworkDuel<'_> {
                     }
                 }
             }
-            (Seat::Guest, phase, Body::Snapshot { accepted, players }) => {
+            (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups }) => {
                 let first = matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged;
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
@@ -130,12 +130,14 @@ impl Driver for NetworkDuel<'_> {
                     let b = &self.world().bipeds[i];
                     p.kills < b.kills || p.deaths < b.deaths
                 }) { return; }
+                if !self.duel.items.accepts(self.world(), &pickups, &players) { return; }
                 self.previous_host = (!first).then(|| self.player(Seat::Host));
                 self.begin_guest_frame();
                 if first && tick == 0 {
                     // A round's initial state establishes the event counters.
                     for (h, p) in self.duel.humans.iter_mut().zip(players) { h.shots = p.shots; }
                 }
+                self.duel.items.restore(self.duel.world, &pickups);
                 self.restore(tick, players);
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
@@ -181,6 +183,7 @@ impl Driver for NetworkDuel<'_> {
                 melee: self.pending.melee || local.melee,
                 change_weapon: self.pending.change_weapon || local.change_weapon,
                 reload: self.pending.reload || local.reload,
+                use_action: self.pending.use_action || local.use_action,
                 fire: self.pending.fire || local.fire,
                 ..local
             };
@@ -293,6 +296,7 @@ impl NetworkDuel<'_> {
     fn snapshot(&self) -> Packet {
         Packet { start: self.start, tick: self.world().tick_count, body: Body::Snapshot {
             accepted: self.last_accepted, players: SEATS.map(|s| self.player(s)),
+            pickups: self.duel.items.snapshot(self.world()),
         } }
     }
 
@@ -310,6 +314,10 @@ impl NetworkDuel<'_> {
             shots: h.shots, assisted: h.assisted, fire_cooldown: b.fire_cooldown,
             reload_timer: b.reload_timer, fire_anim_ticks: b.fire_anim_ticks,
             hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
+            pickup: halo_net::play::pickups::PickupView {
+                grenades: b.grenades, plasma: b.plasma_grenades,
+                charge: b.overshield_charge_ticks, ..h.pickup
+            },
             inventory: Inventory {
                 active: b.active_weapon,
                 slots: b.weapons.map(|item| InventorySlot {
@@ -332,6 +340,7 @@ impl NetworkDuel<'_> {
 
     fn restore(&mut self, tick: u32, players: [Player; 2]) {
         let w = &mut *self.duel.world;
+        let old_notice = self.duel.humans[w.player_index].pickup.notice;
         let mut incoming = false;
         for (i, p) in players.into_iter().enumerate() {
             let previous = self.duel.humans[i].shots;
@@ -373,6 +382,9 @@ impl NetworkDuel<'_> {
             } else {
                 incoming = hit;
             }
+            b.grenades = p.pickup.grenades;
+            b.plasma_grenades = p.pickup.plasma;
+            b.overshield_charge_ticks = p.pickup.charge;
             b.fire_cooldown = p.fire_cooldown;
             b.reload_timer = p.reload_timer;
             b.fire_anim_ticks = p.fire_anim_ticks;
@@ -396,10 +408,14 @@ impl NetworkDuel<'_> {
             b.anim_phase = p.anim_phase;
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
-                shots: p.shots, assisted: p.assisted };
+                shots: p.shots, assisted: p.assisted, pickup: p.pickup };
             if fired { w.play_fire_sound(i, shot_kind, false); }
             if reloading { w.play_reload_sound(i, current); }
-            if !respawned && (p.shield < shield || p.health < hp) {
+            // Above the normal cap the shield drains on its own. That decay
+            // must not make the guest hear damage on each snapshot.
+            let shield_hit = p.shield < shield && (shield <= w.bipeds[i].max_shield
+                || p.hit_flash_ticks > 0 || p.shield_delay > 0);
+            if !respawned && (shield_hit || p.health < hp) {
                 if i == w.player_index {
                     w.emit_damage_audio(i, shield, hp);
                 } else {
@@ -415,6 +431,7 @@ impl NetworkDuel<'_> {
         }
         if incoming { incoming_hit(w); }
         let local = players[w.player_index];
+        items::show(w, local.pickup, old_notice);
         w.mp_deaths = local.deaths;
         w.mp_kills = local.kills;
         w.respawn_timer = local.respawn.unwrap_or(0);

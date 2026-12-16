@@ -6030,29 +6030,7 @@ impl World {
                 && p_cnt < props::MAX_PICKUPS
             {
                 let is_weapon = pl.kind == PROP_KIND_WEAPON;
-                let (loaded, reserve) = if is_weapon {
-                    if pl.subtype == WEAP_SUB_SNIPER {
-                        (4, 16)
-                    } else if pl.subtype == WEAP_SUB_NEEDLER {
-                        (20, 60)
-                    } else if pl.subtype == WEAP_SUB_ROCKET {
-                        (2, 4)
-                    } else {
-                        let wi = (pl.subtype as usize).min(3);
-                        let wg = self.gameplay.weapons[wi];
-                        (wg.mag_max, wg.mag_max.saturating_mul(2).min(wg.reserve_max))
-                    }
-                } else {
-                    match pl.subtype {
-                        EQIP_SUB_AR_AMMO => (0, 60),
-                        EQIP_SUB_PISTOL_AMMO => (0, 24),
-                        EQIP_SUB_SNIPER_AMMO => (0, 8),
-                        EQIP_SUB_NEEDLER_AMMO => (0, 20),
-                        EQIP_SUB_ROCKET_AMMO => (0, 2),
-                        EQIP_SUB_FRAG_GRENADE => (0, 1),
-                        _ => (0, 0),
-                    }
-                };
+                let (loaded, reserve) = props::initial_quantity(&self.gameplay, is_weapon, pl.subtype);
                 self.pickups[p_cnt] = props::SimPickup {
                     active: true,
                     is_weapon,
@@ -7158,129 +7136,20 @@ impl World {
                 continue;
             }
 
-            if !pk.is_weapon {
-                if d2 > 0.95 * 0.95 {
-                    continue;
+            if props::can_swap(&self.bipeds[pi], &pk) {
+                if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
+                    best_swap = Some((idx, pk.subtype, d2));
                 }
-                match pk.subtype {
-                    EQIP_SUB_HEALTH_PACK => {
-                        if self.bipeds[pi].health < self.bipeds[pi].max_health - 0.1 {
-                            self.bipeds[pi].health = self.bipeds[pi].max_health;
-                            self.pickups[idx].active = false;
-                            if is_mp && !pk.is_dynamic_drop {
-                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
-                            }
-                            self.pickup_hud.flash_kind = 1;
-                            self.pickup_hud.flash_equip_sub = pk.subtype;
-                            self.pickup_hud.flash_ticks = 65;
-                            self.audio_queue.push_2d(pack_format::SoundId::HealthPackPickup, 0.85);
-                        }
+            } else if d2 <= 0.95 * 0.95 {
+                let item = &mut self.pickups[idx];
+                if let Some((kind, sub, ticks)) = props::take_supply(&self.gameplay, &mut self.bipeds[pi], item) {
+                    if is_mp && !item.active && !pk.is_dynamic_drop {
+                        item.respawn_ticks = Self::mp_pickup_respawn_ticks(pk.is_weapon, pk.subtype);
                     }
-                    EQIP_SUB_OVERSHIELD => {
-                        let os = self.bipeds[pi].max_shield * 3.0;
-                        if self.bipeds[pi].shield < os - 1.0 {
-                            self.bipeds[pi].shield = os;
-                            self.bipeds[pi].overshield_charge_ticks = 45;
-                            self.bipeds[pi].shield_delay_ticks = 0;
-                            self.pickups[idx].active = false;
-                            if is_mp && !pk.is_dynamic_drop {
-                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
-                            }
-                            self.pickup_hud.flash_kind = 2;
-                            self.pickup_hud.flash_equip_sub = pk.subtype;
-                            self.pickup_hud.flash_ticks = 90;
-                            self.audio_queue.push_2d(pack_format::SoundId::OvershieldPickup, 0.98);
-                        }
-                    }
-                    EQIP_SUB_FRAG_GRENADE => {
-                        if self.bipeds[pi].grenades < 4 {
-                            self.bipeds[pi].grenades = (self.bipeds[pi].grenades + 1).min(4);
-                            self.pickups[idx].active = false;
-                            if is_mp && !pk.is_dynamic_drop {
-                                self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
-                            }
-                            self.pickup_hud.flash_kind = 4;
-                            self.pickup_hud.flash_equip_sub = pk.subtype;
-                            self.pickup_hud.flash_ticks = 55;
-                            self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.4);
-                        }
-                    }
-                    EQIP_SUB_AR_AMMO | EQIP_SUB_PISTOL_AMMO | EQIP_SUB_SNIPER_AMMO | EQIP_SUB_NEEDLER_AMMO | EQIP_SUB_ROCKET_AMMO => {
-                        let want_k = match pk.subtype {
-                            EQIP_SUB_AR_AMMO => WeaponKind::AssaultRifle,
-                            EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
-                            EQIP_SUB_NEEDLER_AMMO => WeaponKind::Needler,
-                            EQIP_SUB_ROCKET_AMMO => WeaponKind::RocketLauncher,
-                            _ => WeaponKind::Pistol,
-                        };
-                        let max_res = if want_k == WeaponKind::SniperRifle {
-                            24
-                        } else if want_k == WeaponKind::Needler {
-                            80
-                        } else if want_k == WeaponKind::RocketLauncher {
-                            8
-                        } else {
-                            self.gameplay.weapons[want_k as usize].reserve_max
-                        };
-                        for w in &mut self.bipeds[pi].weapons {
-                            if w.kind == want_k && w.reserve_ammo < max_res {
-                                let add = if want_k == WeaponKind::RocketLauncher {
-                                    pk.ammo_reserve.max(2)
-                                } else {
-                                    pk.ammo_reserve.max(24)
-                                };
-                                w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(max_res);
-                                self.pickups[idx].active = false;
-                                if is_mp && !pk.is_dynamic_drop {
-                                    self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(false, pk.subtype);
-                                }
-                                self.pickup_hud.flash_kind = 3;
-                                self.pickup_hud.flash_equip_sub = pk.subtype;
-                                self.pickup_hud.flash_ticks = 55;
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                let wk = weapon_kind_from_sub(pk.subtype);
-                let mut carried = false;
-                for w in &mut self.bipeds[pi].weapons {
-                    if w.kind == wk {
-                        carried = true;
-                        let max_res = if wk == WeaponKind::SniperRifle { 24 } else if wk == WeaponKind::Needler { 80 } else if wk == WeaponKind::RocketLauncher { 8 } else { self.gameplay.weapons[wk as usize].reserve_max };
-                        let avail = pk.ammo_loaded.saturating_add(pk.ammo_reserve);
-                        if d2 <= 0.95 * 0.95 && max_res > 0 && w.reserve_ammo < max_res && avail > 0 {
-                            let take = (max_res - w.reserve_ammo).min(avail);
-                            w.reserve_ammo += take;
-                            let rem = avail - take;
-                            if rem == 0 {
-                                self.pickups[idx].active = false;
-                                if is_mp && !pk.is_dynamic_drop {
-                                    self.pickups[idx].respawn_ticks = Self::mp_pickup_respawn_ticks(true, pk.subtype);
-                                }
-                            } else {
-                                self.pickups[idx].ammo_loaded = rem.min(pk.ammo_loaded);
-                                self.pickups[idx].ammo_reserve = rem.saturating_sub(self.pickups[idx].ammo_loaded);
-                            }
-                            self.pickup_hud.flash_kind = 3;
-                            self.pickup_hud.flash_equip_sub = match wk {
-                                WeaponKind::Pistol => EQIP_SUB_PISTOL_AMMO,
-                                WeaponKind::SniperRifle => EQIP_SUB_SNIPER_AMMO,
-                                WeaponKind::Needler => EQIP_SUB_NEEDLER_AMMO,
-                                WeaponKind::RocketLauncher => EQIP_SUB_ROCKET_AMMO,
-                                _ => EQIP_SUB_AR_AMMO,
-                            };
-                            self.pickup_hud.flash_ticks = 55;
-                        }
-                        break;
-                    }
-                }
-                if !carried && pk.subtype <= WEAP_SUB_ROCKET {
-                    if best_swap.map_or(true, |(_, _, bd)| d2 < bd) {
-                        best_swap = Some((idx, pk.subtype, d2));
-                    }
+                    self.pickup_hud.flash_kind = kind;
+                    self.pickup_hud.flash_equip_sub = sub;
+                    self.pickup_hud.flash_ticks = ticks;
+                    props::pickup_sound(&mut self.audio_queue, kind);
                 }
             }
         }

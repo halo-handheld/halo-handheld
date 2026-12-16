@@ -6,8 +6,11 @@ use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
-const PLAYER: usize = 81;
-pub const MAX_BYTES: usize = HEADER + 5 + 2 * PLAYER;
+pub mod pickups;
+use pickups::{PickupView, Pickups};
+const PLAYER: usize = 89;
+const BASE: usize = 5 + 2 * PLAYER;
+pub const MAX_BYTES: usize = HEADER + BASE + pickups::MAX_BYTES;
 pub const COUNTDOWN_TICKS: u32 = 90;
 
 /// Quantized after mapping local controls. Jump, melee and change_weapon are one-tick edges.
@@ -24,12 +27,13 @@ pub struct Movement {
     pub change_weapon: bool,
     pub fire: bool,
     pub reload: bool,
+    pub use_action: bool,
 }
 
 impl Movement {
     /// Never replay an edge when substituting a missing continuous sample.
     pub fn held(self) -> Self {
-        Self { jump: false, melee: false, change_weapon: false, fire: false, reload: false, ..self }
+        Self { jump: false, melee: false, change_weapon: false, fire: false, reload: false, use_action: false, ..self }
     }
 }
 
@@ -54,6 +58,19 @@ fn valid_kind(kind: u8) -> bool {
         | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET)
 }
 
+impl InventorySlot {
+    fn write(self, dst: &mut [u8]) {
+        dst[0] = self.kind;
+        dst[1..3].copy_from_slice(&self.magazine.to_le_bytes());
+        dst[3..5].copy_from_slice(&self.reserve.to_le_bytes());
+    }
+
+    fn read(src: &[u8]) -> Self {
+        Self { kind: src[0], magazine: u16::from_le_bytes([src[1], src[2]]),
+               reserve: u16::from_le_bytes([src[3], src[4]]) }
+    }
+}
+
 impl Inventory {
     pub fn valid(&self) -> bool {
         self.active < 2 && self.slots.iter().all(|slot| valid_kind(slot.kind))
@@ -62,18 +79,14 @@ impl Inventory {
     fn write(self, dst: &mut [u8]) {
         dst[0] = self.active;
         for (bytes, slot) in dst[1..].chunks_exact_mut(5).zip(self.slots) {
-            bytes[0] = slot.kind;
-            bytes[1..3].copy_from_slice(&slot.magazine.to_le_bytes());
-            bytes[3..5].copy_from_slice(&slot.reserve.to_le_bytes());
+            slot.write(bytes);
         }
     }
 
     fn read(src: &[u8]) -> Option<Self> {
         let mut items = Self { active: src[0], ..Self::default() };
         for (slot, bytes) in items.slots.iter_mut().zip(src[1..].chunks_exact(5)) {
-            slot.kind = bytes[0];
-            slot.magazine = u16::from_le_bytes([bytes[1], bytes[2]]);
-            slot.reserve = u16::from_le_bytes([bytes[3], bytes[4]]);
+            *slot = InventorySlot::read(bytes);
         }
         items.valid().then_some(items)
     }
@@ -111,6 +124,7 @@ pub struct Player {
     pub anim_clip: u8,
     pub anim_phase: f32,
     pub inventory: Inventory,
+    pub pickup: PickupView,
     pub shots: Shots,
     pub assisted: bool,
     pub fire_cooldown: u8,
@@ -151,7 +165,7 @@ pub enum Body {
     /// Newest sample first, followed by up to two previous ticks.
     Input { count: u8, samples: [Movement; 3] },
     /// World state at the start of tick N, after applying inputs through N-1.
-    Snapshot { accepted: Option<u32>, players: [Player; 2] },
+    Snapshot { accepted: Option<u32>, players: [Player; 2], pickups: Pickups },
     ResultAck { kills: [u16; 2], deaths: [u16; 2] },
 }
 
@@ -177,7 +191,7 @@ fn word(bytes: &[u8], i: usize) -> u32 {
 
 impl Player {
     pub fn valid_equipment(&self) -> bool {
-        self.inventory.valid() && valid_kind(self.shots.last_kind)
+        self.inventory.valid() && self.pickup.valid() && valid_kind(self.shots.last_kind)
             && self.fire_cooldown <= 28 && self.reload_timer <= 125 && self.fire_anim_ticks <= 12
             && self.hit_flash_ticks <= 22 && self.shield_depleted_ticks <= 52
     }
@@ -206,6 +220,7 @@ impl Player {
         dst[73..75].copy_from_slice(&self.shots.hits.to_le_bytes());
         dst[75..81].copy_from_slice(&[self.shots.last_kind, self.fire_cooldown, self.reload_timer,
             self.fire_anim_ticks, self.hit_flash_ticks, self.shield_depleted_ticks]);
+        self.pickup.write(&mut dst[81..89]);
     }
 
     fn read(src: &[u8]) -> Option<Self> {
@@ -224,6 +239,7 @@ impl Player {
             shots: Shots { fired: short(71), hits: short(73), last_kind: src[75] },
             assisted: src[40] & 8 != 0, fire_cooldown: src[76], reload_timer: src[77],
             fire_anim_ticks: src[78], hit_flash_ticks: src[79], shield_depleted_ticks: src[80],
+            pickup: PickupView::read(&src[81..89]),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
         if src[40] & !15 != 0 || p.melee_cooldown > 20 || !p.valid_equipment()
@@ -260,16 +276,16 @@ impl Packet {
                 for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
                     let flags = s.jump as u8 | (s.crouch as u8) << 1
                         | (s.melee as u8) << 2 | (s.change_weapon as u8) << 3
-                        | (s.fire as u8) << 4 | (s.reload as u8) << 5;
+                        | (s.fire as u8) << 4 | (s.reload as u8) << 5 | (s.use_action as u8) << 6;
                     dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, flags]);
                 }
                 (3, 5 * count as usize)
             }
-            Body::Snapshot { accepted, players } => {
+            Body::Snapshot { accepted, players, pickups } => {
                 data[0] = accepted.is_some() as u8;
                 data[1..5].copy_from_slice(&accepted.unwrap_or(0).to_le_bytes());
-                for (dst, p) in data[5..].chunks_exact_mut(PLAYER).zip(players) { p.write(dst); }
-                (4, 5 + 2 * PLAYER)
+                for (dst, p) in data[5..BASE].chunks_exact_mut(PLAYER).zip(players) { p.write(dst); }
+                (4, BASE + pickups.write(&mut data[BASE..])?)
             }
         };
         out[..4].copy_from_slice(MAGIC);
@@ -298,29 +314,30 @@ impl Packet {
             (Seat::Host, 3, 5 | 10 | 15) => {
                 let mut samples = [Movement::default(); 3];
                 for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
-                    if src[4] & !63 != 0 { return None; }
+                    if src[4] & !127 != 0 { return None; }
                     *s = Movement { forward: src[0] as i8, right: src[1] as i8,
                         yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0,
                         melee: src[4]&4 != 0, change_weapon: src[4]&8 != 0,
-                        fire: src[4]&16 != 0, reload: src[4]&32 != 0 };
+                        fire: src[4]&16 != 0, reload: src[4]&32 != 0, use_action: src[4]&64 != 0 };
                 }
                 Body::Input { count: (data.len()/5) as u8, samples }
             }
-            (Seat::Guest, 4, n) if n == 5 + 2 * PLAYER => {
+            (Seat::Guest, 4, n) if n >= BASE + 6 => {
                 let accepted = match (data[0], word(data, 1)) {
                     (0, 0) => None,
                     (1, t) if newer(tick, t) => Some(t),
                     _ => return None,
                 };
                 let players = [
-                    Player::read(&data[5..5+PLAYER])?, Player::read(&data[5+PLAYER..])?,
+                    Player::read(&data[5..5+PLAYER])?, Player::read(&data[5+PLAYER..BASE])?,
                 ];
+                let pickups = Pickups::read(&data[BASE..])?;
                 let kills = players.map(|p| p.kills);
                 if players[0].deaths < kills[1] || players[1].deaths < kills[0] { return None; }
                 if kills.iter().any(|&x| x >= ticket.rules.score_limit) {
                     RoundResult::from_totals(ticket, tick, kills, players.map(|p| p.deaths))?;
                 }
-                Body::Snapshot { accepted, players }
+                Body::Snapshot { accepted, players, pickups }
             }
             (Seat::Host, 5, 8) => {
                 let read = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);

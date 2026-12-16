@@ -18,12 +18,12 @@ fn players() -> [Player; 2] {
 
 #[test]
 fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
-    let m = Movement { jump: true, melee: true, change_weapon: true, fire: true, reload: true, pitch: -120, right: 52, ..Movement::default() };
+    let m = Movement { jump: true, melee: true, change_weapon: true, fire: true, reload: true, use_action: true, pitch: -120, right: 52, ..Movement::default() };
     for (sender, receiver, body, size) in [
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
         (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 47),
-        (Seat::Host, Seat::Guest, Body::Snapshot { accepted: Some(u32::MAX), players: players() }, 199),
+        (Seat::Host, Seat::Guest, Body::Snapshot { pickups: Default::default(), accepted: Some(u32::MAX), players: players() }, 221),
     ] {
         let packet = frame(body);
         let mut buf = [0; MAX_BYTES];
@@ -49,7 +49,7 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
     packet.tick = COUNTDOWN_TICKS;
     assert!(Packet::decode(host, packet.encode(guest, &mut buf).unwrap()).is_none());
     frame(Body::Input { count: 1, samples: [Movement::default(); 3] }).encode(guest, &mut buf).unwrap();
-    buf[36] = 64;
+    buf[36] = 128;
     assert!(Packet::decode(host, &buf[..37]).is_none());
     let valid = players();
     for bad in [
@@ -58,11 +58,11 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
         Player { velocity: [0., f32::INFINITY, 0.], ..valid[0] },
         Player { jump_buffer: 5, ..valid[0] }, Player { respawn: Some(91), ..valid[1] },
     ] {
-        let p = frame(Body::Snapshot { accepted: None, players: [valid[0], bad] });
+        let p = frame(Body::Snapshot { pickups: Default::default(), accepted: None, players: [valid[0], bad] });
         assert!(Packet::decode(guest, p.encode(host, &mut buf).unwrap()).is_none());
     }
     for t in [0, 1, 0x8000_0000] {
-        let p = frame(Body::Snapshot { accepted: Some(t), players: valid });
+        let p = frame(Body::Snapshot { pickups: Default::default(), accepted: Some(t), players: valid });
         assert!(Packet::decode(guest, p.encode(host, &mut buf).unwrap()).is_none());
     }
 }
@@ -78,7 +78,7 @@ fn mp08d_result_requires_one_winner_and_consistent_round_and_deaths() {
         assert_eq!(Packet::decode(host, ack.encode(guest, &mut buf).unwrap()), None);
         let mut players = players();
         for i in 0..2 { players[i].kills = kills[i]; players[i].deaths = deaths[i]; }
-        let snapshot = frame(Body::Snapshot { accepted: None, players });
+        let snapshot = frame(Body::Snapshot { pickups: Default::default(), accepted: None, players });
         let decoded = Packet::decode(guest, snapshot.encode(host, &mut buf).unwrap());
         // A 14-14 tie is a legal mid-round snapshot but cannot close a round.
         assert_eq!(decoded, (kills == [14, 14]).then_some(snapshot));
@@ -99,16 +99,16 @@ fn mp08d_inventory_slot_and_item_ids_are_validated_for_both_seats() {
         slots: [InventorySlot { kind: 0, magazine: 7, reserve: 512 },
                 InventorySlot { kind: 1, magazine: 2, reserve: 100 }],
     };
-    let packet = frame(Body::Snapshot { accepted: None, players: actors });
+    let packet = frame(Body::Snapshot { pickups: Default::default(), accepted: None, players: actors });
     let mut buf = [0; MAX_BYTES];
-    packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+    let len = packet.encode(ticket(Seat::Host), &mut buf).unwrap().len();
     let guest = ticket(Seat::Guest);
-    assert_eq!(Packet::decode(guest, &buf), Some(packet));
-    for offset in [37 + 60, 37 + 81 + 60] {
+    assert_eq!(Packet::decode(guest, &buf[..len]), Some(packet));
+    for offset in [37 + 60, 37 + 89 + 60] {
         for (field, value) in [(0, 2), (1, 7), (6, 255)] {
             let mut bad = buf;
             bad[offset + field] = value;
-            assert_eq!(Packet::decode(guest, &bad), None);
+            assert_eq!(Packet::decode(guest, &bad[..len]), None);
         }
     }
 }
@@ -124,18 +124,59 @@ fn mp08d_confirmed_ranged_feedback_has_valid_ids_and_bounded_timers() {
     p.fire_anim_ticks = 10;
     p.hit_flash_ticks = 16;
     p.shield_depleted_ticks = 52;
-    let packet = frame(Body::Snapshot { accepted: None, players: actors });
+    let packet = frame(Body::Snapshot { pickups: Default::default(), accepted: None, players: actors });
     let mut buf = [0; MAX_BYTES];
-    packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+    let len = packet.encode(ticket(Seat::Host), &mut buf).unwrap().len();
     let guest = ticket(Seat::Guest);
-    assert_eq!(Packet::decode(guest, &buf), Some(packet));
-    for offset in [37, 37 + 81] {
+    assert_eq!(Packet::decode(guest, &buf[..len]), Some(packet));
+    for offset in [37, 37 + 89] {
         for (field, value) in [(40, 16), (75, 7), (76, 29), (77, 126), (78, 13), (79, 23), (80, 53)] {
             let mut bad = buf;
             bad[offset + field] = value;
-            assert_eq!(Packet::decode(guest, &bad), None);
+            assert_eq!(Packet::decode(guest, &bad[..len]), None);
         }
     }
-    let action = Movement { fire: true, reload: true, ..Movement::default() };
+    let action = Movement { fire: true, reload: true, use_action: true, ..Movement::default() };
     assert_eq!(action.held(), Movement::default());
+}
+
+#[test]
+fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
+    use halo_net::play::{InventorySlot, pickups::*};
+    let mut state = Pickups { count: MAP_ITEMS as u8, ..Pickups::default() };
+    for (i, entry) in state.map.iter_mut().enumerate() {
+        *entry = if i % 2 == 0 { Availability::Waiting(5400) } else { Availability::Remaining(23) };
+    }
+    for (i, drop) in state.drops.iter_mut().enumerate() {
+        *drop = Some(Drop { position: [i as f32, -3., 0.06], yaw: 1.5,
+            item: InventorySlot { kind: 1, magazine: 8, reserve: 116 } });
+    }
+    let mut actors = players();
+    actors[0].pickup = PickupView { grenades: 3, plasma: 2, charge: 8, prompt: Some(39),
+        notice: 65535, kind: 6, subtype: 8, ticks: 53 };
+    let packet = frame(Body::Snapshot { accepted: None, players: actors, pickups: state });
+    let mut buf = [0; halo_net::play::MAX_BYTES];
+    let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+    assert_eq!(data.len(), 453);
+    assert!(data.len() <= halo_net::transport::RECEIVE_CAP);
+    let receiver = ticket(Seat::Guest);
+    assert_eq!(Packet::decode(receiver, data), Some(packet));
+    for n in 221..data.len() {
+        let mut bad = data[..n].to_vec();
+        bad[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
+        assert!(Packet::decode(receiver, &bad).is_none());
+    }
+    // Count, sparse masks, zero delay, invalid ID and non-finite position.
+    for (at, value) in [(215, 31), (215, 33), (216, 0), (220, 3), (301, 7),
+                        (118, 5), (119, 46), (120, 40), (121, 7), (122, 9), (123, 91)] {
+        let mut bad = data.to_vec();
+        bad[at] = value;
+        assert!(Packet::decode(receiver, &bad).is_none(), "offset {at}");
+    }
+    let mut bad = data.to_vec();
+    bad[221..223].fill(0);
+    assert!(Packet::decode(receiver, &bad).is_none());
+    let mut bad = data.to_vec();
+    bad[285..289].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(Packet::decode(receiver, &bad).is_none());
 }
