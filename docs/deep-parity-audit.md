@@ -133,20 +133,20 @@ To guarantee firearms never behave like infinite-range lasers or trigger cross-m
 
 | Weapon | Max Range (`range_wu`) | Auto-Aim Cutoff (`autoaim_range_wu`) | Red Reticle Range (`RRR = 0.5 * autoaim * zoom`) | Damage Falloff | Spread / Bloom (min → max) | Retail / OpenCE Source |
 |---|---:|---:|---:|---|---|---|
-| **Assault Rifle (MA5B)** | **`40.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`15.0 → 40.0 wu` (`100% → 45%`)** | **`2.0° → 6.5°`** (rapid bloom) | `assault rifle.weap` + `bullet.proj` (`12.5 wu` RRR, heavy spray beyond close-mid) |
-| **M6D Pistol** | **`40.0 wu`** | `30.0 wu` (`60 wu` @ 2×) | **`15.0 wu`** (`30.0 wu` @ 2×) | None (`100%` to `40 wu`) | **`0.20° → 2.00°`** (tap crisp, auto blooms) | `pistol.weap` + `bullet.proj` |
+| **Assault Rifle (MA5B)** | **`22.0 wu`** | `15.0 wu` | **`7.5 wu`** | **`7.5 → 22.0 wu` (`100% → 25%`)** | **`2.4° → 7.5°`** (rapid bloom) | Close-to-mid CQC envelope (cannot snipe across canyons; always retains minimum spray) |
+| **M6D Pistol** | **`26.0 wu`** | `20.0 wu` (`26 wu` @ 2×) | **`10.0 wu`** (`20.0 wu` @ 2×) | **`16.0 → 26.0 wu` (`100% → 55%`)** | **`0.26° → 2.30°`** (tap crisp, auto blooms) | Mid-range sidearm (strictly shorter than Sniper Rifle) |
 | **Plasma Rifle** | **`50.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 5.00°`** | `plasma rifle.weap` + `bolt.proj` |
 | **Plasma Pistol** | **`50.0 wu`** | `20.0 wu` | **`10.0 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 2.00°`** | `plasma pistol.weap` + `bolt.proj` |
-| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.50°`** hip / **`0.0°`** scoped | `sniper rifle.weap` + `sniper bullet.proj` |
+| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.31°`** hip / **`0.0°`** scoped; **0 bullet bending**, tight `0.15 wu` torso / `0.10 wu` helmet hitbox | `sniper rifle.weap` + skill-based precision hitbox |
 | **Needler** | **`20.0 wu`** | `25.0 wu` (clamped `20 wu`) | **`12.5 wu`** | None (`100%`, homing) | **`2.00° → 4.00°`** | `needler.weap` + `needle.proj` |
-| **Rocket Launcher (M19)** | **`128.0 wu`** | `35.0 wu` (`70 wu` @ 2×) | **`17.5 wu`** (`35.0 wu` @ 2×) | Splash **`3.0 wu`** linear to `0` | **`0.0°`** | `rocket launcher.weap` + `rocket.proj` |
+| **Rocket Launcher (M19)** | **`128.0 wu`** | `35.0 wu` (`70 wu` @ 2×) | **`17.5 wu`** (`35.0 wu` @ 2×) | Splash **`4.20 wu`** (`1.45 wu` core, `340` peak -> lethal to `~2.95 wu`) | **`0.0°`** | `rocket launcher\explosion.jpt!` (`300–330` retail upper dmg) |
 
 ### B. Explosive Blast Radii & Non-Negotiable Combat Rules
 - **Solid-Cover Bullet & Reticle Blocking:** Both hitscan/projectile rays AND red-reticle acquisition MUST test solid BSP geometry AND opaque world props (buildings, rocks, trees) — bullets and RRR never pass through cover.
 - **Retail Explosive Cutoff (Zero Floor Beyond Radius):**
   - **Frag Grenade:** `2.50 wu` max radius (lethal underfoot, strips shields at mid-splash, **`0` damage past `2.50 wu`**; `bloodgulch.map` `frag grenade explosion.jpt!`).
   - **Plasma Grenade:** `2.00 wu` max radius (lethal when stuck or underfoot, **`0` damage past `2.00 wu`**).
-  - **Rocket Launcher:** `3.00 wu` max splash radius (`0` damage past `3.00 wu`).
+  - **Rocket Launcher:** `4.20 wu` max splash radius (`1.45 wu` full-damage core, `340` peak damage — lethal kill to `~2.95 wu`, `0` damage past `4.20 wu`).
 - **Authentic Weapon Feedback & Reload Parity:**
   - **Shoot-to-Cancel Reload:** Firing mid-reload when `mag_ammo > 0` immediately cancels reload without consuming `reserve_ammo` and fires on the same tick using the remaining rounds in the magazine (`mag_ammo == 0` reloads cannot cancel).
   - **Plasma Battery & Overheat Color:** HUD displays actual battery charge (`0–100%`), shifting HUD outline, digits, plasma icon/bar, 3D weapon coils/gauge/hull, and physically flaring Plasma Rifle wing/rod vents (`role 20..23`) from cool cyan → warm amber → blazing pulsing crimson-red on high heat/overheat (and neon emerald-green on Plasma Pistol EMP overcharge).

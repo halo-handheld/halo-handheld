@@ -97,6 +97,12 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::AnnGameOver => (&[r"sound\dialog\multiplayer1\game_over"], false, false),
         SoundId::ChiefDeathViolent => (&[r"sound\dialog\chief\deathviolent", r"sound\dialog\chief\deathquiet"], false, false),
         SoundId::ChiefDeathQuiet => (&[r"sound\dialog\chief\deathquiet", r"sound\dialog\chief\deathviolent"], false, false),
+        SoundId::WarthogEnter => (&[r"sound\sfx\vehicles\warthog_7_in", r"sound\sfx\vehicles\warthog_engine_start"], false, false),
+        SoundId::WarthogExit => (&[r"sound\sfx\vehicles\warthog_7_out", r"sound\sfx\vehicles\warthog_engine_stop"], false, false),
+        SoundId::WarthogSkid => (&[r"sound\sfx\impulse\impacts\dirt_skid"], false, false),
+        SoundId::WarthogSuspension => (&[r"sound\sfx\impulse\impacts\warthog_suspension"], false, false),
+        SoundId::WarthogImpact => (&[r"sound\sfx\impulse\impacts\jeep_hit_solid", r"sound\sfx\impulse\impacts\vehicle_impact"], false, false),
+        SoundId::GhostEngine => (&[r"sound\sfx\vehicles\ghost_lp", r"sound\sfx\vehicles\banshee_engine"], false, true),
     }
 }
 

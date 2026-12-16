@@ -1331,10 +1331,22 @@ pub enum SoundId {
     ChiefDeathViolent = 51,
     /// Retail Halo CE Master Chief bullet/quiet death groan (`sound\dialog\chief\deathquiet`).
     ChiefDeathQuiet = 52,
+    /// Retail Halo CE Warthog engine ignition (`sound\sfx\vehicles\warthog_7_in`).
+    WarthogEnter = 53,
+    /// Retail Halo CE Warthog engine spool-down (`sound\sfx\vehicles\warthog_7_out`).
+    WarthogExit = 54,
+    /// Retail Halo CE Warthog gravel/dirt tire powerslide skid (`sound\sfx\impulse\impacts\dirt_skid`).
+    WarthogSkid = 55,
+    /// Retail Halo CE Warthog landing / heavy bump suspension clunk (`sound\sfx\impulse\impacts\warthog_suspension`).
+    WarthogSuspension = 56,
+    /// Retail Halo CE Warthog metallic collision thud (`sound\sfx\impulse\impacts\jeep_hit_solid`).
+    WarthogImpact = 57,
+    /// Retail Halo CE Ghost continuous hover hum (`sound\sfx\vehicles\ghost_lp`).
+    GhostEngine = 58,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 53;
+    pub const COUNT: usize = 59;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1391,6 +1403,12 @@ impl SoundId {
             50 => Some(Self::AnnGameOver),
             51 => Some(Self::ChiefDeathViolent),
             52 => Some(Self::ChiefDeathQuiet),
+            53 => Some(Self::WarthogEnter),
+            54 => Some(Self::WarthogExit),
+            55 => Some(Self::WarthogSkid),
+            56 => Some(Self::WarthogSuspension),
+            57 => Some(Self::WarthogImpact),
+            58 => Some(Self::GhostEngine),
             _ => None,
         }
     }
@@ -1425,7 +1443,15 @@ impl SoundId {
             | Self::OvershieldPickup
             | Self::HealthPackPickup => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
-            Self::WarthogEngine | Self::BansheeEngine | Self::PelicanEngine => SoundClass::Vehicle,
+            Self::WarthogEngine
+            | Self::WarthogEnter
+            | Self::WarthogExit
+            | Self::WarthogSkid
+            | Self::WarthogSuspension
+            | Self::WarthogImpact
+            | Self::GhostEngine
+            | Self::BansheeEngine
+            | Self::PelicanEngine => SoundClass::Vehicle,
             Self::PlasmaRifleFire | Self::PlasmaPistolFire | Self::NeedlerFire => SoundClass::AiWeapon,
             Self::ElitePain
             | Self::EliteDeath
@@ -1474,7 +1500,9 @@ impl SoundId {
             Self::RocketFire => (6.0, 85.0),
             Self::PelicanEngine => (15.0, 75.0),
             Self::BansheeEngine => (5.0, 45.0),
-            Self::WarthogEngine => (4.0, 35.0),
+            Self::WarthogEngine | Self::GhostEngine => (5.0, 42.0),
+            Self::WarthogEnter | Self::WarthogExit => (4.0, 28.0),
+            Self::WarthogSkid | Self::WarthogSuspension | Self::WarthogImpact => (4.0, 32.0),
             Self::WarthogChaingun
             | Self::AssaultRifleFire
             | Self::PistolFire

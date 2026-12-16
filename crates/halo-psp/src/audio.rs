@@ -80,6 +80,11 @@ static CUR_MUSIC_HASH_ATOM: AtomicU32 = AtomicU32::new(0);
 static FINISHED_MASK_ATOM: AtomicU32 = AtomicU32::new(0);
 static VBLANK_SEMA_RAW: AtomicU32 = AtomicU32::new(0);
 static VBLANK_START_US: AtomicU32 = AtomicU32::new(0);
+/// Dedicated live RPM pitch-shifted vehicle engine state (`ENGINE_VOICE_SLOT = 2`, lock-free!).
+static ENGINE_ACTIVE_SID: AtomicU32 = AtomicU32::new(0);
+static ENGINE_PITCH_Q8: AtomicU32 = AtomicU32::new(256);
+static ENGINE_GAIN_L: AtomicU32 = AtomicU32::new(0);
+static ENGINE_GAIN_R: AtomicU32 = AtomicU32::new(0);
 #[repr(align(16))]
 struct UiBankBuf([u8; 24 * 1024]);
 static mut UI_BANK_BUF: UiBankBuf = UiBankBuf([0; 24 * 1024]);
@@ -107,7 +112,8 @@ static UI_THEME_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// stale `FINISHED_MASK_ATOM` bit or SFX burst can NEVER overwrite or kill active music!
 const MUSIC_VOICE_SLOT: usize = 0;
 const DIALOG_VOICE_SLOT: usize = 1;
-const FIRST_SFX_VOICE_SLOT: usize = 2;
+const ENGINE_VOICE_SLOT: usize = 2;
+const FIRST_SFX_VOICE_SLOT: usize = 3;
 
 #[derive(Clone, Copy)]
 struct VoiceCmd {
@@ -332,6 +338,10 @@ fn reserve_stream_voice_slots(a: &mut AudioShared) {
     a.allocator.slots[DIALOG_VOICE_SLOT].sound_id = SoundId::DialogIntro;
     a.allocator.slots[DIALOG_VOICE_SLOT].class = SoundClass::Dialogue;
     a.allocator.slots[DIALOG_VOICE_SLOT].is_stream = true;
+    a.allocator.slots[ENGINE_VOICE_SLOT].active = true;
+    a.allocator.slots[ENGINE_VOICE_SLOT].sound_id = SoundId::WarthogEngine;
+    a.allocator.slots[ENGINE_VOICE_SLOT].class = SoundClass::Vehicle;
+    a.allocator.slots[ENGINE_VOICE_SLOT].is_stream = true;
 }
 
 pub struct AudioInitInfo {
@@ -491,6 +501,10 @@ pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: 
     MUSIC_RESTARTS_ATOM.store(0, Ordering::Relaxed);
     CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
     UNDERRUNS_ATOM.store(0, Ordering::Relaxed);
+    ENGINE_ACTIVE_SID.store(0, Ordering::Release);
+    ENGINE_PITCH_Q8.store(256, Ordering::Relaxed);
+    ENGINE_GAIN_L.store(0, Ordering::Relaxed);
+    ENGINE_GAIN_R.store(0, Ordering::Relaxed);
     let mut fds_to_close = [SceUid(-1), SceUid(-1)];
     spin_lock();
     unsafe {
@@ -1095,6 +1109,104 @@ pub fn stop_script_dialog() {
     spin_unlock();
 }
 
+/// Silence the dedicated looping vehicle engine voice (e.g. while pause menu is open).
+pub fn silence_vehicle_engine() {
+    ENGINE_GAIN_L.store(0, Ordering::Relaxed);
+    ENGINE_GAIN_R.store(0, Ordering::Relaxed);
+    if ENGINE_ACTIVE_SID.swap(0, Ordering::AcqRel) != 0 {
+        spin_lock();
+        unsafe {
+            push_cmd_locked(VoiceCmd { slot: ENGINE_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+        }
+        spin_unlock();
+    }
+}
+
+/// Drive the continuous RPM-modulated Warthog / Ghost engine loop on `ENGINE_VOICE_SLOT` (zero alloc!).
+pub fn update_vehicle_engine(
+    world: &halo_sim::World,
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+) {
+    let pi = world.player_index;
+    let player_veh = world.biped_vehicle(pi).map(|(vi, _)| vi);
+    let mut best: Option<(usize, f32, f32, f32, SoundId)> = None; // (vi, rpm, gain, pan, sid)
+    for (vi, v) in world.vehicles.iter().enumerate() {
+        if !v.active || v.engine_rpm <= 0.02 {
+            continue;
+        }
+        let sid = match v.kind {
+            halo_sim::vehicle::VehicleKind::Warthog => SoundId::WarthogEngine,
+            halo_sim::vehicle::VehicleKind::Ghost => SoundId::GhostEngine,
+            _ => continue,
+        };
+        let (gain, pan) = if player_veh == Some(vi) {
+            // Player inside Warthog/Ghost: rich centered stereo engine roar!
+            (0.68 + v.engine_rpm * 0.24, 0.0)
+        } else {
+            let (min_d, max_d) = sid.default_range();
+            let (g, p) = compute_spatial_gain_pan(v.pos, listener_pos, listener_right, min_d, max_d, false, 0.80);
+            (g * (0.55 + v.engine_rpm * 0.45), p)
+        };
+        if gain <= 0.02 {
+            continue;
+        }
+        let prio_gain = if player_veh == Some(vi) { gain + 2.0 } else { gain };
+        if best.map_or(true, |(_, _, bg, _, _)| prio_gain > bg) {
+            best = Some((vi, v.engine_rpm, prio_gain, pan, sid));
+        }
+    }
+
+    let Some((vi, rpm, raw_prio, pan, sid)) = best else {
+        silence_vehicle_engine();
+        return;
+    };
+    let gain = if player_veh == Some(vi) { raw_prio - 2.0 } else { raw_prio };
+    let (lq, rq) = gain_pan_to_q15(gain.clamp(0.0, 0.96), pan);
+    let pitch_f = match sid {
+        SoundId::GhostEngine => 0.85 + rpm * 0.55,
+        _ => 0.78 + rpm * 0.72, // Authentic Warthog V8 idle rumble (0.78x) -> redline roar (1.50x)!
+    };
+    let pitch_q8 = ((pitch_f * 256.0) as u32).clamp(180, 410);
+    ENGINE_PITCH_Q8.store(pitch_q8, Ordering::Relaxed);
+    ENGINE_GAIN_L.store(lq.max(0) as u32, Ordering::Relaxed);
+    ENGINE_GAIN_R.store(rq.max(0) as u32, Ordering::Relaxed);
+
+    let want_tag = (sid as u32) + 1;
+    if ENGINE_ACTIVE_SID.load(Ordering::Acquire) != want_tag {
+        spin_lock();
+        unsafe {
+            let a = &mut *AUDIO.get();
+            reserve_stream_voice_slots(a);
+            let idx = sid as usize;
+            if idx < SoundId::COUNT && a.entry_present[idx] && (a.entries[idx].flags & SOUND_FLAG_STREAM) == 0 {
+                let entry = a.entries[idx];
+                let off = entry.data_offset as usize;
+                let end = off.saturating_add(entry.data_bytes as usize).min(a.bank_len);
+                if end > off {
+                    push_cmd_locked(VoiceCmd {
+                        slot: ENGINE_VOICE_SLOT as u8,
+                        stop: false,
+                        use_ui_bank: false,
+                        is_stream: false,
+                        is_looping: true,
+                        channels: entry.channels,
+                        stream_slot: 0,
+                        sound_id: entry.sound_id,
+                        stream_gen: 0,
+                        data_off: off,
+                        data_end: end,
+                        left_q15: lq,
+                        right_q15: rq,
+                    });
+                    ENGINE_ACTIVE_SID.store(want_tag, Ordering::Release);
+                }
+            }
+        }
+        spin_unlock();
+    }
+}
+
 pub fn signal_vblank_window() {
     let now = unsafe { sys::sceKernelGetSystemTimeLow() };
     VBLANK_START_US.store(now, Ordering::Release);
@@ -1475,6 +1587,8 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
     let mut local_cmds = [VoiceCmd::EMPTY; 48];
     let mut mix_acc = [0i32; MIX_SAMPLES_22K * 2];
     let mut buf_idx = 0usize;
+    let mut engine_frac_q8: u32 = 0;
+    let mut engine_prev_s: i32 = 0;
     let mut prev_mix_t0 = unsafe { sys::sceKernelGetSystemTimeLow() };
     let mut has_prev_mix = false;
 
@@ -1561,9 +1675,56 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     active_cnt += 1;
                     let src_bank = if v.use_ui_bank { ui_bank_ptr } else { bank_ptr };
                     if !v.is_stream && src_bank.is_null() { v.active = false; continue; }
+                    let is_stereo = v.channels == 2;
+                    // Dedicated live RPM pitch-shifted linear-interpolated vehicle engine loop!
+                    if vi == ENGINE_VOICE_SLOT && !v.is_stream && !is_stereo {
+                        let pitch_q8 = ENGINE_PITCH_Q8.load(Ordering::Relaxed).clamp(180, 410);
+                        let elq = ENGINE_GAIN_L.load(Ordering::Relaxed) as i32;
+                        let erq = ENGINE_GAIN_R.load(Ordering::Relaxed) as i32;
+                        let mut i = 0usize;
+                        let mut dst = acc_ptr;
+                        while i < MIX_SAMPLES_22K {
+                            if v.pcm_pos >= v.pcm_len {
+                                if !refill_voice_block(v, src_bank) {
+                                    break;
+                                }
+                            }
+                            let cur_s = *v.pcm_l.get_unchecked(v.pcm_pos as usize) as i32;
+                            let frac = (engine_frac_q8 & 0xFF) as i32;
+                            let s = engine_prev_s + (((cur_s - engine_prev_s) * frac) >> 8);
+                            *dst += (s * elq) >> 15;
+                            *dst.add(1) += (s * erq) >> 15;
+                            dst = dst.add(2);
+                            i += 1;
+                            engine_frac_q8 += pitch_q8;
+                            let adv = (engine_frac_q8 >> 8) as usize;
+                            engine_frac_q8 &= 0xFF;
+                            if adv > 0 {
+                                engine_prev_s = cur_s;
+                                let mut rem = adv;
+                                while rem > 0 {
+                                    let avail = (v.pcm_len - v.pcm_pos) as usize;
+                                    if rem < avail {
+                                        v.pcm_pos += rem as u8;
+                                        engine_prev_s = *v.pcm_l.get_unchecked((v.pcm_pos - 1) as usize) as i32;
+                                        rem = 0;
+                                    } else {
+                                        if avail > 0 {
+                                            engine_prev_s = *v.pcm_l.get_unchecked((v.pcm_len - 1) as usize) as i32;
+                                        }
+                                        rem -= avail;
+                                        v.pcm_pos = v.pcm_len;
+                                        if !refill_voice_block(v, src_bank) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let lq = v.left_q15;
                     let rq = v.right_q15;
-                    let is_stereo = v.channels == 2;
                     let mut i = 0usize;
                     while i < MIX_SAMPLES_22K {
                         // Fused full-block fast path for resident mono voices (zero pcm_l round-trip!)
