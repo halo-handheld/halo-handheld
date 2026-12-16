@@ -2151,7 +2151,7 @@ impl World {
         let mut boarding_veh_idx: Option<usize> = None;
         let mut dodging_veh = false;
 
-        // 4A. Incoming hostile fast Warthog/Ghost evasion: sprint/jump perpendicular instead of standing and getting roadkilled!
+        // 4A. Sharp incoming hostile Warthog/Ghost evasion: sprint/dive perpendicular into open space instead of getting splattered!
         let mut dodge_goal: Option<[f32; 3]> = None;
         for (vi, v) in self.vehicles.iter().enumerate() {
             if !v.active || matches!(v.kind, crate::vehicle::VehicleKind::Pelican | crate::vehicle::VehicleKind::CovenantDropship) {
@@ -2162,36 +2162,46 @@ impl World {
                 continue; // Allied vehicle won't splatter us
             }
             let vspd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
-            if vspd < 1.8 {
+            if vspd < 1.5 {
                 continue;
             }
             let rx = my_pos[0] - v.pos[0];
             let ry = my_pos[1] - v.pos[1];
             let rz = my_pos[2] - v.pos[2];
             let dist = sqrtf_approx(rx * rx + ry * ry);
-            if dist < 0.3 || dist > 11.5 || rz.abs() > 2.2 {
+            if dist < 0.3 || dist > 14.5 || rz.abs() > 2.4 {
                 continue;
             }
             let vx_u = v.vel[0] / vspd;
             let vy_u = v.vel[1] / vspd;
             let fwd_proj = rx * vx_u + ry * vy_u;
             let lat_off = rx * (-vy_u) + ry * vx_u;
-            if fwd_proj > 0.0 && lat_off.abs() < 2.75 {
-                let side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+            if fwd_proj > -0.4 && lat_off.abs() < 3.10 {
+                // Pick the open perpendicular escape lane (avoid dodging sideways into a rock/wall!)
+                let mut side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+                if !col.tris.is_empty() && lat_off.abs() < 1.1 {
+                    let cl_pos = crate::collision::raycast_world(my_eye, [-vy_u, vx_u, 0.0], 4.5, col).map_or(4.5, |h| h.t);
+                    let cl_neg = crate::collision::raycast_world(my_eye, [vy_u, -vx_u, 0.0], 4.5, col).map_or(4.5, |h| h.t);
+                    if cl_neg > cl_pos + 0.6 {
+                        side_sign = -1.0;
+                    } else if cl_pos > cl_neg + 0.6 {
+                        side_sign = 1.0;
+                    }
+                }
                 let dx_ev = -vy_u * side_sign;
                 let dy_ev = vx_u * side_sign;
-                dodge_goal = Some([my_pos[0] + dx_ev * 4.5, my_pos[1] + dy_ev * 4.5, my_pos[2]]);
+                dodge_goal = Some([my_pos[0] + dx_ev * 5.2, my_pos[1] + dy_ev * 5.2, my_pos[2]]);
                 dodging_veh = true;
-                self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(12);
-                if dist < 5.8 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
-                    self.bipeds[idx].vel[0] = dx_ev * 3.4;
-                    self.bipeds[idx].vel[1] = dy_ev * 3.4;
-                    self.bipeds[idx].vel[2] = 3.15;
+                self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(15);
+                if dist < 6.4 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
+                    self.bipeds[idx].vel[0] = dx_ev * 3.6;
+                    self.bipeds[idx].vel[1] = dy_ev * 3.6;
+                    self.bipeds[idx].vel[2] = 3.25;
                     self.bipeds[idx].on_ground = false;
-                    self.ai[idx].jump_cd = 45;
+                    self.ai[idx].jump_cd = 42;
                 }
-                // If carrying a grenade and hostile Warthog is charging within 9 wu, hurl a grenade at it!
-                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 9.5 && !is_unarmed_crew {
+                // If carrying a grenade and hostile Warthog is charging within 10 wu, hurl a grenade at it!
+                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 10.0 && !is_unarmed_crew {
                     let g_dir = [-rx / dist, -ry / dist, 0.22f32];
                     let gpos = [my_eye[0] + g_dir[0] * 0.35, my_eye[1] + g_dir[1] * 0.35, my_eye[2]];
                     let gvel = [g_dir[0] * 8.2 + v.vel[0] * 0.25, g_dir[1] * 8.2 + v.vel[1] * 0.25, 2.2];
@@ -2205,8 +2215,8 @@ impl World {
             }
         }
 
-        // 4B. Proactive teammate Warthog boarding (sprint to allied Warthog Gunner/Passenger!)
-        //     + Blood Gulch MP empty Warthog seeking when enemies are afar!
+        // 4B. Proactive teammate Warthog boarding ONLY for PLAYER-driven Warthogs!
+        //     MP bots never magnet-sprint to steal parked Warthogs or swarm AI-driven Warthogs.
         let mut hog_board_goal: Option<[f32; 3]> = None;
         if !dodging_veh && !is_unarmed_crew && self.biped_vehicle(idx).is_none() {
             let mut best_board: Option<(usize, f32, [f32; 3])> = None;
@@ -2214,33 +2224,16 @@ impl World {
                 if !v.active || v.kind != crate::vehicle::VehicleKind::Warthog || v.health < 110.0 {
                     continue;
                 }
-                let dx = v.pos[0] - my_pos[0];
-                let dy = v.pos[1] - my_pos[1];
-                let dz = v.pos[2] - my_pos[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
                 let drv = v.seats[0];
-                if drv >= 0 && (drv as usize) < MAX_BIPEDS && self.bipeds[drv as usize].team == my_team {
+                if drv == self.player_index as i16 && self.bipeds[drv as usize].team == my_team {
+                    let dx = v.pos[0] - my_pos[0];
+                    let dy = v.pos[1] - my_pos[1];
+                    let dz = v.pos[2] - my_pos[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
                     if (v.seats[1] < 0 || v.seats[2] < 0) && d2 < 14.0 * 14.0 {
                         if best_board.map_or(true, |(_, bd, _)| d2 < bd) {
                             best_board = Some((vi, d2, v.pos));
                         }
-                    }
-                } else if drv < 0
-                    && is_mp_bot
-                    && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                    && d2 < 9.5 * 9.5
-                {
-                    let enemy_near = best_seen.map_or(false, |(_, ed, _)| ed < 14.0);
-                    let team_has_ai_hog = self.vehicles.iter().any(|ov| {
-                        ov.active
-                            && ov.kind == crate::vehicle::VehicleKind::Warthog
-                            && ov.seats[0] >= 0
-                            && (ov.seats[0] as usize) != self.player_index
-                            && (ov.seats[0] as usize) < MAX_BIPEDS
-                            && self.bipeds[ov.seats[0] as usize].team == my_team
-                    });
-                    if !enemy_near && !team_has_ai_hog && best_board.map_or(true, |(_, bd, _)| d2 < bd) {
-                        best_board = Some((vi, d2, v.pos));
                     }
                 }
             }
