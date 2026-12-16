@@ -56,6 +56,16 @@ pub struct Vehicle {
     pub unloaded_troops: bool,
     /// Ticks an AI Warthog gunner has sat idle with no driver / no target (Halo CE auto-dismount!).
     pub gunner_idle_ticks: u16,
+    /// Normalized engine RPM (`0.0` = off, `0.18` = idle, `1.0` = redline) driving dynamic pitch audio!
+    pub engine_rpm: f32,
+    /// Cooldown ticks between tire-skid / suspension / impact audio triggers.
+    pub skid_sound_cd: u8,
+    pub impact_sound_cd: u8,
+    /// AI Warthog driver reverse & stuck counters.
+    pub ai_reverse_ticks: u8,
+    pub ai_stuck_ticks: u8,
+    /// Passenger AI weapon fire cooldown.
+    pub passenger_fire_cd: u8,
 }
 
 impl Vehicle {
@@ -81,6 +91,12 @@ impl Vehicle {
         orbit_phase: 0.0,
         unloaded_troops: false,
         gunner_idle_ticks: 0,
+        engine_rpm: 0.0,
+        skid_sound_cd: 0,
+        impact_sound_cd: 0,
+        ai_reverse_ticks: 0,
+        ai_stuck_ticks: 0,
+        passenger_fire_cd: 0,
     };
 
     pub fn model_id(&self) -> u8 {
@@ -104,7 +120,8 @@ impl Vehicle {
     /// Exact 1:1 local-space OBB `(center, half_extents)` matching cooked `shared.hpak` vehicle hulls.
     pub fn collider_box(&self) -> ([f32; 3], [f32; 3]) {
         match self.kind {
-            VehicleKind::Warthog => ([0.01, 0.0, 0.51], [0.96, 0.48, 0.52]),
+            // Solid lower chassis (`z = 0.0..0.56`) with open roll-cage cockpit & turret so occupants can be seen & shot!
+            VehicleKind::Warthog => ([0.01, 0.0, 0.28], [0.94, 0.48, 0.28]),
             VehicleKind::Banshee => ([-0.16, 0.0, 0.80], [0.89, 1.09, 0.75]),
             VehicleKind::Ghost => ([0.0, 0.0, 0.36], [0.82, 0.72, 0.36]),
             VehicleKind::Pelican => ([-0.28, 0.0, 1.57], [5.30, 3.84, 1.67]),
@@ -187,6 +204,26 @@ impl World {
         None
     }
 
+    /// True if biped `bi` is on foot within enter radius (`2.4 wu`) of a drivable vehicle (Warthog/Ghost/Banshee).
+    pub fn near_enterable_vehicle(&self, bi: usize) -> bool {
+        if bi >= MAX_BIPEDS || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+            return false;
+        }
+        let bpos = self.bipeds[bi].pos;
+        for v in &self.vehicles {
+            if !v.active || v.kind == VehicleKind::Pelican || v.kind == VehicleKind::CovenantDropship {
+                continue;
+            }
+            let dx = v.pos[0] - bpos[0];
+            let dy = v.pos[1] - bpos[1];
+            let dz = v.pos[2] - bpos[2];
+            if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Enter the nearest active vehicle within `2.4 wu` (~7.3 m) into the first open seat.
     pub fn enter_nearest_vehicle(&mut self, bi: usize) -> bool {
         if self.biped_vehicle(bi).is_some() {
@@ -232,6 +269,11 @@ impl World {
                     self.bipeds[bi].scoped = false;
                     self.bipeds[bi].zoom_level = 0;
                     self.bipeds[bi].vel = [0.0; 3];
+                    if s == 0 && self.vehicles[vi].kind == VehicleKind::Warthog {
+                        let vp = self.vehicles[vi].pos;
+                        self.vehicles[vi].engine_rpm = self.vehicles[vi].engine_rpm.max(0.28);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogEnter, vp, 0.92);
+                    }
                     return true;
                 }
             }
@@ -244,11 +286,17 @@ impl World {
         let Some((vi, seat)) = self.biped_vehicle(bi) else {
             return false;
         };
-        let v = &mut self.vehicles[vi];
-        v.seats[seat as usize] = -1;
-        let (sy, cy) = sim_sin_cos(v.yaw);
-        self.bipeds[bi].pos = [v.pos[0] - sy * 1.35, v.pos[1] + cy * 1.35, v.pos[2] + 0.25];
-        self.bipeds[bi].vel = [v.vel[0] * 0.3, v.vel[1] * 0.3, 0.5];
+        let (vpos, vyaw, vvel, vkind) = {
+            let v = &mut self.vehicles[vi];
+            v.seats[seat as usize] = -1;
+            (v.pos, v.yaw, v.vel, v.kind)
+        };
+        if seat == SeatRole::Driver && vkind == VehicleKind::Warthog {
+            self.audio_queue.push_3d(pack_format::SoundId::WarthogExit, vpos, 0.85);
+        }
+        let (sy, cy) = sim_sin_cos(vyaw);
+        self.bipeds[bi].pos = [vpos[0] - sy * 1.35, vpos[1] + cy * 1.35, vpos[2] + 0.25];
+        self.bipeds[bi].vel = [vvel[0] * 0.3, vvel[1] * 0.3, 0.5];
         true
     }
 
@@ -307,26 +355,91 @@ impl World {
                     }
                 }
             }
-            // Auto-board allied gunner only when player is driving and moving/ready
-            if drv == pi as i16 && self.vehicles[vi].seats[1] < 0 {
+            // Auto-board allied teammates into Gunner (`seats[1]`) then Passenger (`seats[2]`) whenever
+            // ANY allied driver (player OR AI bot!) is driving the Warthog!
+            if drv >= 0 && (drv as usize) < MAX_BIPEDS
+                && (self.vehicles[vi].seats[1] < 0 || self.vehicles[vi].seats[2] < 0)
+            {
                 let vp = self.vehicles[vi].pos;
-                let pteam = self.bipeds[pi].team;
-                let board_r = if is_mp { 2.8f32 } else { 4.2f32 };
+                let dteam = self.bipeds[drv as usize].team;
+                let board_r = if is_mp { 3.4f32 } else { 4.2f32 };
                 for bi in 0..MAX_BIPEDS {
-                    if bi == pi || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                    if bi == pi || bi == drv as usize || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                         continue;
                     }
-                    if self.bipeds[bi].team == pteam && self.biped_vehicle(bi).is_none() {
+                    if self.bipeds[bi].team == dteam && self.biped_vehicle(bi).is_none() {
                         let dx = self.bipeds[bi].pos[0] - vp[0];
                         let dy = self.bipeds[bi].pos[1] - vp[1];
                         let dz = self.bipeds[bi].pos[2] - vp[2];
                         if dx * dx + dy * dy + dz * dz < board_r * board_r {
-                            self.vehicles[vi].seats[1] = bi as i16;
-                            self.vehicles[vi].gunner_idle_ticks = 0;
-                            break;
+                            if self.vehicles[vi].seats[1] < 0 {
+                                self.vehicles[vi].seats[1] = bi as i16;
+                                self.vehicles[vi].gunner_idle_ticks = 0;
+                                break;
+                            } else if self.vehicles[vi].seats[2] < 0 {
+                                self.vehicles[vi].seats[2] = bi as i16;
+                                break;
+                            }
                         }
                     }
                 }
+            }
+            // In Blood Gulch MP, allow up to 1 AI bot per team to climb into a nearby empty parked Warthog
+            // and drive it into battle (instead of standing around near vehicles)!
+            if is_mp && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                && self.vehicles[vi].seats[0] < 0
+                && self.vehicles[vi].health >= 120.0
+                && (self.tick_count % 15) == (vi as u32 % 15)
+            {
+                let vp = self.vehicles[vi].pos;
+                let mut best_drv: Option<(usize, f32)> = None;
+                for bi in 0..MAX_BIPEDS {
+                    if bi == pi || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                        continue;
+                    }
+                    let bteam = self.bipeds[bi].team;
+                    // Max 1 AI driver per team so squads stay balanced!
+                    let team_has_ai_hog = self.vehicles.iter().any(|ov| {
+                        ov.active
+                            && ov.kind == VehicleKind::Warthog
+                            && ov.seats[0] >= 0
+                            && (ov.seats[0] as usize) != pi
+                            && (ov.seats[0] as usize) < MAX_BIPEDS
+                            && self.bipeds[ov.seats[0] as usize].team == bteam
+                    });
+                    if team_has_ai_hog {
+                        continue;
+                    }
+                    let dx = self.bipeds[bi].pos[0] - vp[0];
+                    let dy = self.bipeds[bi].pos[1] - vp[1];
+                    let dz = self.bipeds[bi].pos[2] - vp[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < 3.4 * 3.4 && best_drv.map_or(true, |(_, bd)| d2 < bd) {
+                        // Only board when no enemy is immediately breathing down their neck (< 6 wu)
+                        let enemy_too_close = self.bipeds.iter().enumerate().any(|(ti, tb)| {
+                            ti != bi && tb.active && tb.health > 0.0 && tb.team != bteam && {
+                                let ex = tb.pos[0] - vp[0];
+                                let ey = tb.pos[1] - vp[1];
+                                ex * ex + ey * ey < 6.0 * 6.0
+                            }
+                        });
+                        if !enemy_too_close {
+                            best_drv = Some((bi, d2));
+                        }
+                    }
+                }
+                if let Some((bi, _)) = best_drv {
+                    self.vehicles[vi].seats[0] = bi as i16;
+                    self.vehicles[vi].ai_stuck_ticks = 0;
+                    self.vehicles[vi].ai_reverse_ticks = 0;
+                    self.vehicles[vi].engine_rpm = 0.28;
+                    self.audio_queue.push_3d(pack_format::SoundId::WarthogEnter, vp, 0.72);
+                }
+            }
+            // Dismount Passenger AI if driver leaves/dies so passengers never sit stranded in empty Warthogs!
+            let pass = self.vehicles[vi].seats[2];
+            if pass >= 0 && pass != pi as i16 && self.vehicles[vi].seats[0] < 0 {
+                self.exit_vehicle(pass as usize);
             }
             // Authentic Halo CE AI gunner dismount: never get stuck in a parked Warthog turret!
             if gun >= 0 && gun != pi as i16 {
@@ -407,21 +520,23 @@ impl World {
                             self.fire_warthog_chaingun(vi, pi, ty, tp, col);
                         }
                     } else if gunner >= 0 && (gunner as usize) < MAX_BIPEDS {
-                        // AI Marine Gunner tracks & fires at nearest Covenant within 14 wu!
+                        // AI Warthog Gunner tracks & fires at nearest enemy of gunner's team (up to 32 wu in Blood Gulch)!
                         let gi = gunner as usize;
                         if self.bipeds[gi].active && self.bipeds[gi].health > 0.0 {
+                            let gteam = self.bipeds[gi].team;
                             let vpos = self.vehicles[vi].pos;
+                            let gun_r = if is_mp { 32.0f32 } else { 20.0f32 };
                             let mut best_t: Option<(usize, f32)> = None;
                             for ti in 0..MAX_BIPEDS {
                                 let tb = &self.bipeds[ti];
-                                if !tb.active || tb.health <= 0.0 || tb.team == TEAM_HUMAN {
+                                if !tb.active || tb.health <= 0.0 || tb.team == gteam {
                                     continue;
                                 }
                                 let dx = tb.pos[0] - vpos[0];
                                 let dy = tb.pos[1] - vpos[1];
                                 let dz = tb.pos[2] - vpos[2];
                                 let d2 = dx * dx + dy * dy + dz * dz;
-                                if d2 < 14.0 * 14.0 && best_t.map_or(true, |(_, bd)| d2 < bd) {
+                                if d2 < gun_r * gun_r && best_t.map_or(true, |(_, bd)| d2 < bd) {
                                     best_t = Some((ti, d2));
                                 }
                             }
@@ -448,6 +563,48 @@ impl World {
                                 );
                                 if !g_blocked && self.vehicles[vi].fire_cooldown == 0 {
                                     self.fire_warthog_chaingun(vi, gi, ty, tp, col);
+                                }
+                            }
+                        }
+                    }
+                    // AI Passenger (`seats[2]`) fires their held weapon out the side at enemies within 22 wu!
+                    let passenger = self.vehicles[vi].seats[2];
+                    if self.vehicles[vi].passenger_fire_cd > 0 {
+                        self.vehicles[vi].passenger_fire_cd -= 1;
+                    }
+                    if passenger >= 0 && passenger != pi as i16 && (passenger as usize) < MAX_BIPEDS && self.vehicles[vi].passenger_fire_cd == 0 {
+                        let psi = passenger as usize;
+                        if self.bipeds[psi].active && self.bipeds[psi].health > 0.0 {
+                            let pteam = self.bipeds[psi].team;
+                            let pe = self.bipeds[psi].eye_pos();
+                            let mut best_pt: Option<(usize, f32)> = None;
+                            for ti in 0..MAX_BIPEDS {
+                                let tb = &self.bipeds[ti];
+                                if !tb.active || tb.health <= 0.0 || tb.team == pteam { continue; }
+                                let dx = tb.pos[0] - pe[0];
+                                let dy = tb.pos[1] - pe[1];
+                                let dz = tb.pos[2] - pe[2];
+                                let d2 = dx * dx + dy * dy + dz * dz;
+                                if d2 < 22.0 * 22.0 && best_pt.map_or(true, |(_, bd)| d2 < bd) {
+                                    best_pt = Some((ti, d2));
+                                }
+                            }
+                            if let Some((ti, _)) = best_pt {
+                                let te = self.bipeds[ti].eye_pos();
+                                let dx = te[0] - pe[0];
+                                let dy = te[1] - pe[1];
+                                let dz = te[2] - pe[2];
+                                let d = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
+                                let dir = [dx / d, dy / d, dz / d];
+                                self.bipeds[psi].yaw = lib_atan2(dy, dx);
+                                if !self.raycast_all_blocked_ignoring_vehicle(pe, dir, (d - 0.35).max(0.1), col, Some(vi)) {
+                                    let muzzle = [pe[0] + dir[0] * 0.45, pe[1] + dir[1] * 0.45, pe[2] + dir[2] * 0.45];
+                                    let wk = self.ai[psi].weapon_kind;
+                                    let pkind = if wk == 5 { ProjectileKind::Needle } else if wk == 2 || wk == 3 { ProjectileKind::PlasmaBolt } else { ProjectileKind::Bullet };
+                                    let pvel = [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0];
+                                    let _ = self.spawn_projectile(pkind, psi as u16, muzzle, pvel, 36);
+                                    self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleFire, muzzle, 0.72);
+                                    self.vehicles[vi].passenger_fire_cd = 10;
                                 }
                             }
                         }
@@ -508,39 +665,142 @@ impl World {
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
+        v.skid_sound_cd = v.skid_sound_cd.saturating_sub(1);
+        v.impact_sound_cd = v.impact_sound_cd.saturating_sub(1);
+        let was_on_ground = v.on_ground;
+        let prev_vz = v.vel[2];
+
         let (sy, cy) = sim_sin_cos(v.yaw);
         let fwd = [cy, sy];
         let right = [sy, -cy];
 
+        let ai_drv = if !player_driving && v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS {
+            Some(v.seats[0] as usize)
+        } else {
+            None
+        };
+        let mut throttle = 0.0f32;
+        let mut handbrake = false;
+        let mut steer_turn = 0.0f32;
+        let mut ai_wants_exit = false;
+
         if player_driving {
-            let throttle = cv.move_forward;
-            let handbrake = cv.jump;
+            throttle = cv.move_forward;
+            handbrake = cv.jump;
             // Classic Halo CE Warthog steering: steers smoothly toward camera look yaw!
             let want_yaw = self.bipeds[self.player_index].yaw;
             let diff = wrap_angle(want_yaw - v.yaw);
-            let steer_rate = if handbrake { 0.11 } else { 0.065 };
+            let steer_rate = if handbrake { 0.115 } else { 0.068 };
             let fwd_speed = v.vel[0] * fwd[0] + v.vel[1] * fwd[1];
             let steer_dir = if fwd_speed < -0.3 { -1.0 } else { 1.0 };
             if throttle.abs() > 0.05 || fwd_speed.abs() > 0.25 {
-                v.yaw = wrap_angle(v.yaw + diff.clamp(-steer_rate, steer_rate) * steer_dir);
+                let d_yaw = diff.clamp(-steer_rate, steer_rate) * steer_dir;
+                v.yaw = wrap_angle(v.yaw + d_yaw);
+                steer_turn = d_yaw;
             }
+        } else if let Some(di) = ai_drv {
+            // Autonomous MP AI Warthog driver: orbits/rushes enemies, dodges rocks/walls via 3 feelers, reverses if stuck!
+            let dteam = self.bipeds[di].team;
+            let has_gunner = v.seats[1] >= 0;
+            let mut best_e: Option<([f32; 3], f32)> = None;
+            for ti in 0..MAX_BIPEDS {
+                let tb = &self.bipeds[ti];
+                if !tb.active || tb.health <= 0.0 || tb.team == dteam { continue; }
+                let dx = tb.pos[0] - v.pos[0];
+                let dy = tb.pos[1] - v.pos[1];
+                let d2 = dx * dx + dy * dy;
+                if best_e.map_or(true, |(_, bd)| d2 < bd) {
+                    best_e = Some((tb.pos, d2));
+                }
+            }
+            let goal = if let Some((epos, d2)) = best_e {
+                let d = sqrtf_approx(d2).max(0.1);
+                if has_gunner && d < 16.0 {
+                    // Circle-strafe around enemy so the turret gunner gets clean broadside shots!
+                    let nx = (epos[0] - v.pos[0]) / d;
+                    let ny = (epos[1] - v.pos[1]) / d;
+                    let side = if (di & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    [epos[0] - nx * 11.0 - ny * side * 9.0, epos[1] - ny * 11.0 + nx * side * 9.0, epos[2]]
+                } else {
+                    epos
+                }
+            } else {
+                [68.0, -122.0, 0.5]
+            };
+            // Keep AI Blood Gulch Warthogs safely inside the valley floor (never wander off finite floors/cliffs!)
+            let goal = if self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                [goal[0].clamp(36.0, 106.0), goal[1].clamp(-164.0, -74.0), goal[2]]
+            } else {
+                goal
+            };
+            let mut want_yaw = lib_atan2(goal[1] - v.pos[1], goal[0] - v.pos[0]);
+            if self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                && (v.pos[0] < 36.0 || v.pos[0] > 106.0 || v.pos[1] < -164.0 || v.pos[1] > -74.0)
+            {
+                want_yaw = lib_atan2(-120.0 - v.pos[1], 68.0 - v.pos[0]);
+            }
+            if !col.tris.is_empty() {
+                let orig = [v.pos[0], v.pos[1], v.pos[2] + 0.55];
+                let hit_c = raycast_world(orig, [cy, sy, 0.0], 5.2, col);
+                // Cliff / edge-of-world guard: probe ground 4.2 wu ahead!
+                let ahead_probe = [v.pos[0] + cy * 4.2, v.pos[1] + sy * 4.2, v.pos[2] + 1.2];
+                let no_floor_ahead = raycast_world(ahead_probe, [0.0, 0.0, -1.0], 5.0, col.without_props()).is_none();
+                if hit_c.is_some() || no_floor_ahead {
+                    let (sl, cl) = sim_sin_cos(v.yaw + 0.58);
+                    let (sr, cr) = sim_sin_cos(v.yaw - 0.58);
+                    let dl = raycast_world(orig, [cl, sl, 0.0], 7.0, col).map_or(7.0, |h| h.t);
+                    let dr = raycast_world(orig, [cr, sr, 0.0], 7.0, col).map_or(7.0, |h| h.t);
+                    want_yaw = wrap_angle(v.yaw + if dl >= dr { 0.85 } else { -0.85 });
+                }
+            }
+            if v.ai_reverse_ticks > 0 {
+                v.ai_reverse_ticks -= 1;
+                throttle = -0.80;
+                let d_yaw = 0.065 * if (di & 1) == 0 { 1.0 } else { -1.0 };
+                v.yaw = wrap_angle(v.yaw + d_yaw);
+                steer_turn = d_yaw;
+            } else {
+                let diff = wrap_angle(want_yaw - v.yaw);
+                let d_yaw = diff.clamp(-0.062, 0.062);
+                v.yaw = wrap_angle(v.yaw + d_yaw);
+                steer_turn = d_yaw;
+                throttle = if diff.abs() > 1.35 { 0.45 } else { 0.88 };
+            }
+            let cur_spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+            if cur_spd < 0.75 {
+                v.ai_stuck_ticks = v.ai_stuck_ticks.saturating_add(1);
+                if v.ai_stuck_ticks == 24 || v.ai_stuck_ticks == 54 {
+                    v.ai_reverse_ticks = 20;
+                }
+                if v.ai_stuck_ticks > 80 {
+                    ai_wants_exit = true;
+                }
+            } else {
+                v.ai_stuck_ticks = v.ai_stuck_ticks.saturating_sub(2);
+            }
+            if v.health < 75.0 {
+                ai_wants_exit = true;
+            }
+        }
 
+        let is_driven = player_driving || ai_drv.is_some();
+        let mut lat = 0.0f32;
+        if is_driven {
             let (sy2, cy2) = sim_sin_cos(v.yaw);
             let fwd2 = [cy2, sy2];
             let right2 = [sy2, -cy2];
-            let max_speed = 6.8f32; // ~20.7 m/s (~46 mph)
-            let accel = if handbrake { 0.0 } else { 10.5 * DT };
+            let max_speed = if player_driving { 7.1f32 } else { 5.8f32 }; // ~21.6 m/s (~48 mph)
+            let accel = if handbrake { 0.0 } else { 11.2 * DT };
             v.vel[0] += fwd2[0] * throttle * accel;
             v.vel[1] += fwd2[1] * throttle * accel;
 
-            // Lateral tire grip (reduced during handbrake powerslide!)
-            let lat = v.vel[0] * right2[0] + v.vel[1] * right2[1];
-            let lat_damp = if handbrake { 0.08 } else { 0.32 };
+            // Authentic Halo CE rear-wheel power-slide grip (low lateral damp on handbrake!)
+            lat = v.vel[0] * right2[0] + v.vel[1] * right2[1];
+            let lat_damp = if handbrake { 0.07 } else { 0.29 };
             v.vel[0] -= right2[0] * lat * lat_damp;
             v.vel[1] -= right2[1] * lat * lat_damp;
 
-            // Drag & speed cap
-            let drag = if handbrake { 0.94 } else { 0.982 };
+            let drag = if handbrake { 0.945 } else { 0.984 };
             v.vel[0] *= drag;
             v.vel[1] *= drag;
             let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
@@ -549,10 +809,24 @@ impl World {
                 v.vel[0] *= s;
                 v.vel[1] *= s;
             }
+
+            // Authentic 3-gear Halo CE Warthog RPM curve (`0.18` idle -> `1.0` redline + subtle gear shift sawtooth!)
+            let norm_spd = (spd / 7.1).clamp(0.0, 1.0);
+            let gear_rpm = if norm_spd < 0.34 {
+                0.24 + (norm_spd / 0.34) * 0.56
+            } else if norm_spd < 0.68 {
+                0.42 + ((norm_spd - 0.34) / 0.34) * 0.46
+            } else {
+                0.56 + ((norm_spd - 0.68) / 0.32) * 0.44
+            };
+            let air_rev = if !v.on_ground && throttle.abs() > 0.2 { 0.16 } else { 0.0 };
+            let target_rpm = (0.18 + (gear_rpm - 0.18) * (0.45 + 0.55 * throttle.abs()) + air_rev).clamp(0.18, 1.0);
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.18;
         } else {
-            // Parked friction
+            // Parked friction & engine spool-down
             v.vel[0] *= 0.85;
             v.vel[1] *= 0.85;
+            v.engine_rpm = (v.engine_rpm - 0.06).max(0.0);
             let _ = right;
         }
 
@@ -560,27 +834,38 @@ impl World {
             v.vel[2] += GRAVITY * DT;
         }
 
+        let pre_spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
         let next_pos = [
             v.pos[0] + v.vel[0] * DT,
             v.pos[1] + v.vel[1] * DT,
             v.pos[2] + v.vel[2] * DT,
         ];
+        let mut slope_pitch = 0.0f32;
+        let mut slope_roll = 0.0f32;
         if !col.tris.is_empty() {
             let res = resolve_biped_collision_world(next_pos, v.vel, 0.65, 0.85, 2, col);
             v.pos = res.pos;
             v.vel = res.vel;
             v.on_ground = res.on_ground;
 
-            // Sample front & rear wheel heights for natural terrain slope pitch alignment!
+            // 4-corner wheel terrain sampling for natural Halo CE hillside pitch AND roll!
             let (sy3, cy3) = sim_sin_cos(v.yaw);
-            let f_orig = [v.pos[0] + cy3 * 0.75, v.pos[1] + sy3 * 0.75, v.pos[2] + 0.8];
-            let r_orig = [v.pos[0] - cy3 * 0.75, v.pos[1] - sy3 * 0.75, v.pos[2] + 0.8];
+            let f_orig = [v.pos[0] + cy3 * 0.80, v.pos[1] + sy3 * 0.80, v.pos[2] + 0.85];
+            let r_orig = [v.pos[0] - cy3 * 0.80, v.pos[1] - sy3 * 0.80, v.pos[2] + 0.85];
+            let l_orig = [v.pos[0] - sy3 * 0.56, v.pos[1] + cy3 * 0.56, v.pos[2] + 0.85];
+            let ri_orig = [v.pos[0] + sy3 * 0.56, v.pos[1] - cy3 * 0.56, v.pos[2] + 0.85];
+            let bsp_only = col.without_props();
             if let (Some(fh), Some(rh)) = (
-                raycast_world(f_orig, [0.0, 0.0, -1.0], 2.0, col.without_props()),
-                raycast_world(r_orig, [0.0, 0.0, -1.0], 2.0, col.without_props()),
+                raycast_world(f_orig, [0.0, 0.0, -1.0], 2.2, bsp_only),
+                raycast_world(r_orig, [0.0, 0.0, -1.0], 2.2, bsp_only),
             ) {
-                let target_pitch = ((fh.point[2] - rh.point[2]) / 1.5).clamp(-0.45, 0.45);
-                v.pitch += (target_pitch - v.pitch) * 0.25;
+                slope_pitch = ((fh.point[2] - rh.point[2]) / 1.60).clamp(-0.48, 0.48);
+            }
+            if let (Some(lh), Some(rih)) = (
+                raycast_world(l_orig, [0.0, 0.0, -1.0], 2.2, bsp_only),
+                raycast_world(ri_orig, [0.0, 0.0, -1.0], 2.2, bsp_only),
+            ) {
+                slope_roll = ((rih.point[2] - lh.point[2]) / 1.12).clamp(-0.38, 0.38);
             }
         } else {
             v.pos = next_pos;
@@ -591,29 +876,111 @@ impl World {
             }
         }
 
-        // Roadkill splatter when moving fast (> 3.2 wu/s)!
-        let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
-        if spd > 3.2 {
+        // Dynamic car suspension pitch (acceleration squat / braking nose-dive) & cornering body roll lean!
+        let accel_squat = if is_driven && v.on_ground { throttle * 0.055 } else { 0.0 };
+        let drift_roll = if is_driven && v.on_ground {
+            (lat * 0.042 + steer_turn * 1.15).clamp(-0.18, 0.18)
+        } else {
+            0.0
+        };
+        v.pitch += ((slope_pitch + accel_squat).clamp(-0.52, 0.52) - v.pitch) * 0.24;
+        v.roll += ((slope_roll + drift_roll).clamp(-0.42, 0.42) - v.roll) * 0.22;
+
+        // Car Effect 1: Jump-landing heavy suspension clunk + camera jolt + tire dust!
+        if !was_on_ground && v.on_ground && prev_vz < -1.15 {
+            let vol = ((-prev_vz - 0.8) * 0.28).clamp(0.42, 0.95);
+            self.audio_queue.push_3d(pack_format::SoundId::WarthogSuspension, v.pos, vol);
+            v.pitch = (v.pitch - 0.07).clamp(-0.52, 0.52);
+            if player_driving || v.seats[1] == self.player_index as i16 || v.seats[2] == self.player_index as i16 {
+                self.hs_vm.add_explosion_shake(((-prev_vz) * 0.05).clamp(0.08, 0.26));
+            }
+            let (sy4, cy4) = sim_sin_cos(v.yaw);
+            for side in [-0.56f32, 0.56f32] {
+                let dp = [v.pos[0] - cy4 * 0.72 + sy4 * side, v.pos[1] - sy4 * 0.72 - cy4 * side, v.pos[2] + 0.08];
+                self.spawn_particle(dp, [sy4 * side * 1.2, -cy4 * side * 1.2, 0.95], 0xB878_B0CC, 0.14, 14);
+            }
+        }
+
+        // Car Effect 2: Wall / rock collision metallic crash + sparks + camera shake!
+        let post_spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+        if pre_spd > 2.6 && (pre_spd - post_spd) > 1.85 && v.impact_sound_cd == 0 {
+            v.impact_sound_cd = 14;
+            let ivol = ((pre_spd - post_spd) * 0.24).clamp(0.50, 0.96);
+            self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, ivol);
+            if player_driving || v.seats[1] == self.player_index as i16 || v.seats[2] == self.player_index as i16 {
+                self.hs_vm.add_explosion_shake(0.24);
+            }
+            let (sy4, cy4) = sim_sin_cos(v.yaw);
+            let fp = [v.pos[0] + cy4 * 0.95, v.pos[1] + sy4 * 0.95, v.pos[2] + 0.35];
+            for k in 0..3 {
+                let sgn = (k as f32) - 1.0;
+                self.spawn_particle(fp, [-cy4 * 1.6 + sy4 * sgn * 1.2, -sy4 * 1.6 - cy4 * sgn * 1.2, 1.4], 0xF040_B8FF, 0.065, 8);
+            }
+        }
+
+        // Car Effect 3: Handbrake powerslide / sharp-drift tire skid sound + rear-tire gravel rooster tails!
+        let drifting = is_driven && v.on_ground && (lat.abs() > 1.55 || (handbrake && post_spd > 2.2));
+        if drifting {
+            if v.skid_sound_cd == 0 {
+                v.skid_sound_cd = 16;
+                let svol = (lat.abs() * 0.22 + 0.35).clamp(0.45, 0.88);
+                self.audio_queue.push_3d(pack_format::SoundId::WarthogSkid, v.pos, svol);
+            }
+            if (self.tick_count & 1) == 0 {
+                let (sy4, cy4) = sim_sin_cos(v.yaw);
+                for side in [-0.58f32, 0.58f32] {
+                    let wp = [v.pos[0] - cy4 * 0.85 + sy4 * side, v.pos[1] - sy4 * 0.85 - cy4 * side, v.pos[2] + 0.06];
+                    self.spawn_particle(wp, [-v.vel[0] * 0.28, -v.vel[1] * 0.28, 0.85], 0xC076_AEC8, 0.13, 14);
+                }
+            }
+        } else if is_driven && v.on_ground && post_spd > 2.1 && (self.tick_count & 3) == 0 {
+            // Subtle trailing dirt dust behind rear wheels at cruising speed!
+            let (sy4, cy4) = sim_sin_cos(v.yaw);
+            let side = if (self.tick_count & 4) == 0 { -0.56f32 } else { 0.56f32 };
+            let wp = [v.pos[0] - cy4 * 0.88 + sy4 * side, v.pos[1] - sy4 * 0.88 - cy4 * side, v.pos[2] + 0.06];
+            self.spawn_particle(wp, [-v.vel[0] * 0.18, -v.vel[1] * 0.18, 0.52], 0x9078_AEC8, 0.105, 11);
+        }
+
+        // Roadkill splatter when moving fast (> 2.8 wu/s) — never splatters friendly teammates!
+        if post_spd > 2.8 {
+            let drv = if v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS {
+                Some(v.seats[0] as usize)
+            } else {
+                None
+            };
+            let drv_team = drv.map(|d| self.bipeds[d].team);
             for bi in 0..MAX_BIPEDS {
                 if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
                     continue;
                 }
+                if let Some(dt) = drv_team {
+                    if self.bipeds[bi].team == dt {
+                        continue; // Don't teamkill teammates!
+                    }
+                }
                 let dx = self.bipeds[bi].pos[0] - v.pos[0];
                 let dy = self.bipeds[bi].pos[1] - v.pos[1];
                 let dz = self.bipeds[bi].pos[2] - v.pos[2];
-                if dx * dx + dy * dy + dz * dz < 1.05 * 1.05 {
+                if dx * dx + dy * dy + dz * dz < 1.15 * 1.15 {
                     let was_alive = self.bipeds[bi].health > 0.0;
-                    self.bipeds[bi].apply_damage(150.0);
+                    self.bipeds[bi].apply_damage(160.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
-                        let drv = if v.seats[0] >= 0 { v.seats[0] as usize } else { self.player_index };
-                        self.record_kill_and_blood(drv, bi, col);
+                        let killer = drv.unwrap_or(self.player_index);
+                        self.launch_explosive_death(bi, v.pos, 0.85, 1.15);
+                        self.record_kill_and_blood(killer, bi, col);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.90);
                     }
-                    self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.5], 0xFF40_40FF, 0.08, 8);
+                    self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.5], 0xFF40_40FF, 0.09, 9);
                 }
             }
         }
 
         self.vehicles[vi] = v;
+        if ai_wants_exit {
+            if let Some(di) = ai_drv {
+                self.exit_vehicle(di);
+            }
+        }
     }
 
     fn fire_warthog_chaingun(&mut self, vi: usize, shooter_idx: usize, ty: f32, tp: f32, col: CollisionWorld<'_>) {
@@ -663,6 +1030,8 @@ impl World {
                 v.vel[0] *= s;
                 v.vel[1] *= s;
             }
+            let target_rpm = (0.24 + (spd / max_spd).clamp(0.0, 1.0) * 0.72).clamp(0.22, 1.0);
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.20;
             target_pitch = (cv.move_forward * 0.09).clamp(-0.12, 0.12);
             target_roll = (-cv.move_right * 0.18 - diff.clamp(-0.5, 0.5) * 0.35).clamp(-0.28, 0.28);
 
@@ -695,6 +1064,7 @@ impl World {
         } else {
             v.vel[0] *= 0.86;
             v.vel[1] *= 0.86;
+            v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
         }
         v.pitch += (target_pitch - v.pitch) * 0.18;
         v.roll += (target_roll - v.roll) * 0.18;

@@ -458,6 +458,17 @@ fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Exact retail Halo CE `a30.map` `actr.maximum_vision_distance` (`40.0 wu` = ~122 m outdoors across
 /// Marines, Crewmen, Elites, Grunts, Jackals, and Spartans; `55.0 wu` for Sniper marksmen).
+/// Desirability tier for MP bots choosing floor weapon pickups (`Rocket > Sniper > PR/Needler > AR/Pistol`).
+#[inline]
+fn mp_weapon_tier(wk: u8) -> u8 {
+    match wk {
+        6 => 4, // Rocket Launcher (top power weapon)
+        4 => 4, // Sniper Rifle (top power weapon)
+        2 | 5 => 2, // Plasma Rifle / Needler
+        _ => 1, // AR / Pistol / Plasma Pistol
+    }
+}
+
 fn actor_sight_range_wu(actor_kind: u8, weapon_kind: u8) -> f32 {
     if weapon_kind == 4 {
         return 55.0; // Sniper Rifle marksman (~168 m)
@@ -2025,6 +2036,7 @@ impl World {
                                         || self.bipeds[ti].health < 45.0
                                 });
                                 let (ideal_min, ideal_max) = match weapon_kind {
+                                    6 => (9.0f32, 26.0f32),
                                     4 => (12.0f32, 34.0f32),
                                     1 => (5.5f32, 13.0f32),
                                     _ => match role {
@@ -2124,6 +2136,206 @@ impl World {
             }
         };
 
+        // --- Smart AI Warthog Tactics (Bug #4) & MP Gun/Equipment Pickups (Bug #9) ---
+        let mut boarding_veh_idx: Option<usize> = None;
+        let mut dodging_veh = false;
+
+        // 4A. Incoming hostile fast Warthog/Ghost evasion: sprint/jump perpendicular instead of standing and getting roadkilled!
+        let mut dodge_goal: Option<[f32; 3]> = None;
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if !v.active || matches!(v.kind, crate::vehicle::VehicleKind::Pelican | crate::vehicle::VehicleKind::CovenantDropship) {
+                continue;
+            }
+            let drv = v.seats[0];
+            if drv >= 0 && (drv as usize) < MAX_BIPEDS && self.bipeds[drv as usize].team == my_team {
+                continue; // Allied vehicle won't splatter us
+            }
+            let vspd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+            if vspd < 1.8 {
+                continue;
+            }
+            let rx = my_pos[0] - v.pos[0];
+            let ry = my_pos[1] - v.pos[1];
+            let rz = my_pos[2] - v.pos[2];
+            let dist = sqrtf_approx(rx * rx + ry * ry);
+            if dist < 0.3 || dist > 11.5 || rz.abs() > 2.2 {
+                continue;
+            }
+            let vx_u = v.vel[0] / vspd;
+            let vy_u = v.vel[1] / vspd;
+            let fwd_proj = rx * vx_u + ry * vy_u;
+            let lat_off = rx * (-vy_u) + ry * vx_u;
+            if fwd_proj > 0.0 && lat_off.abs() < 2.75 {
+                let side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+                let dx_ev = -vy_u * side_sign;
+                let dy_ev = vx_u * side_sign;
+                dodge_goal = Some([my_pos[0] + dx_ev * 4.5, my_pos[1] + dy_ev * 4.5, my_pos[2]]);
+                dodging_veh = true;
+                self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(12);
+                if dist < 5.8 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
+                    self.bipeds[idx].vel[0] = dx_ev * 3.4;
+                    self.bipeds[idx].vel[1] = dy_ev * 3.4;
+                    self.bipeds[idx].vel[2] = 3.15;
+                    self.bipeds[idx].on_ground = false;
+                    self.ai[idx].jump_cd = 45;
+                }
+                // If carrying a grenade and hostile Warthog is charging within 9 wu, hurl a grenade at it!
+                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 9.5 && !is_unarmed_crew {
+                    let g_dir = [-rx / dist, -ry / dist, 0.22f32];
+                    let gpos = [my_eye[0] + g_dir[0] * 0.35, my_eye[1] + g_dir[1] * 0.35, my_eye[2]];
+                    let gvel = [g_dir[0] * 8.2 + v.vel[0] * 0.25, g_dir[1] * 8.2 + v.vel[1] * 0.25, 2.2];
+                    let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 110);
+                    self.ai[idx].grenade_cd = 110;
+                    stats.grenades_thrown += 1;
+                }
+                let _ = vi;
+                break;
+            }
+        }
+
+        // 4B. Proactive teammate Warthog boarding (sprint to allied Warthog Gunner/Passenger!)
+        //     + Blood Gulch MP empty Warthog seeking when enemies are afar!
+        let mut hog_board_goal: Option<[f32; 3]> = None;
+        if !dodging_veh && !is_unarmed_crew && self.biped_vehicle(idx).is_none() {
+            let mut best_board: Option<(usize, f32, [f32; 3])> = None;
+            for (vi, v) in self.vehicles.iter().enumerate() {
+                if !v.active || v.kind != crate::vehicle::VehicleKind::Warthog || v.health < 110.0 {
+                    continue;
+                }
+                let dx = v.pos[0] - my_pos[0];
+                let dy = v.pos[1] - my_pos[1];
+                let dz = v.pos[2] - my_pos[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                let drv = v.seats[0];
+                if drv >= 0 && (drv as usize) < MAX_BIPEDS && self.bipeds[drv as usize].team == my_team {
+                    if (v.seats[1] < 0 || v.seats[2] < 0) && d2 < 14.0 * 14.0 {
+                        if best_board.map_or(true, |(_, bd, _)| d2 < bd) {
+                            best_board = Some((vi, d2, v.pos));
+                        }
+                    }
+                } else if drv < 0
+                    && is_mp_bot
+                    && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                    && d2 < 9.5 * 9.5
+                {
+                    let enemy_near = best_seen.map_or(false, |(_, ed, _)| ed < 14.0);
+                    let team_has_ai_hog = self.vehicles.iter().any(|ov| {
+                        ov.active
+                            && ov.kind == crate::vehicle::VehicleKind::Warthog
+                            && ov.seats[0] >= 0
+                            && (ov.seats[0] as usize) != self.player_index
+                            && (ov.seats[0] as usize) < MAX_BIPEDS
+                            && self.bipeds[ov.seats[0] as usize].team == my_team
+                    });
+                    if !enemy_near && !team_has_ai_hog && best_board.map_or(true, |(_, bd, _)| d2 < bd) {
+                        best_board = Some((vi, d2, v.pos));
+                    }
+                }
+            }
+            if let Some((vi, _, vp)) = best_board {
+                boarding_veh_idx = Some(vi);
+                hog_board_goal = Some(vp);
+            }
+        }
+
+        // 9. MP Bot floor weapon & equipment pickups (Rocket Launcher, Sniper, Plasma Rifle, Needler, Overshield, Health)!
+        let mut pickup_goal: Option<[f32; 3]> = None;
+        if is_mp_bot && !dodging_veh && boarding_veh_idx.is_none() && self.biped_vehicle(idx).is_none() {
+            let cur_tier = mp_weapon_tier(weapon_kind);
+            let mut best_seek: Option<(usize, f32, u8)> = None;
+            let mut grab_idx: Option<usize> = None;
+            for pi_idx in 0..crate::props::MAX_PICKUPS {
+                let pk = self.pickups[pi_idx];
+                if !pk.active || pk.respawn_ticks > 0 {
+                    continue;
+                }
+                let dz = pk.pos[2] - my_pos[2];
+                if dz.abs() > 1.8 {
+                    continue;
+                }
+                let dx = pk.pos[0] - my_pos[0];
+                let dy = pk.pos[1] - my_pos[1];
+                let d2 = dx * dx + dy * dy;
+                if d2 > 11.0 * 11.0 {
+                    continue;
+                }
+                let want_prio: u8 = if pk.is_weapon {
+                    let pt = mp_weapon_tier(pk.subtype);
+                    if pt > cur_tier { pt } else { 0 }
+                } else if pk.subtype == 1 && my_shield <= my_max_shield + 1.0 {
+                    5 // Overshield!
+                } else if pk.subtype == 0 && my_health < 55.0 {
+                    4 // Health Pack when wounded!
+                } else {
+                    0
+                };
+                if want_prio == 0 {
+                    continue;
+                }
+                if d2 <= 1.45 * 1.45 {
+                    grab_idx = Some(pi_idx);
+                    break;
+                }
+                if best_seek.map_or(true, |(_, bd2, bp)| want_prio > bp || (want_prio == bp && d2 < bd2)) {
+                    best_seek = Some((pi_idx, d2, want_prio));
+                }
+            }
+            if let Some(gi) = grab_idx {
+                let pk = self.pickups[gi];
+                if pk.is_weapon {
+                    let new_wk = pk.subtype.min(6);
+                    self.ai[idx].weapon_kind = new_wk;
+                    let wenum = match new_wk {
+                        1 => crate::WeaponKind::Pistol,
+                        2 => crate::WeaponKind::PlasmaRifle,
+                        3 => crate::WeaponKind::PlasmaPistol,
+                        4 => crate::WeaponKind::SniperRifle,
+                        5 => crate::WeaponKind::Needler,
+                        6 => crate::WeaponKind::RocketLauncher,
+                        _ => crate::WeaponKind::AssaultRifle,
+                    };
+                    let mag = match wenum {
+                        crate::WeaponKind::Pistol => 12,
+                        crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol => 100,
+                        crate::WeaponKind::SniperRifle => 4,
+                        crate::WeaponKind::Needler => 20,
+                        crate::WeaponKind::RocketLauncher => 2,
+                        crate::WeaponKind::AssaultRifle => 60,
+                    };
+                    self.bipeds[idx].weapons[0] = crate::WeaponSlot { kind: wenum, mag_ammo: mag, reserve_ammo: mag * 2 };
+                    self.bipeds[idx].active_weapon = 0;
+                    self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, pk.pos, 0.55);
+                } else if pk.subtype == 1 {
+                    self.bipeds[idx].shield = (my_max_shield * 2.0).max(150.0);
+                    self.audio_queue.push_3d(pack_format::SoundId::OvershieldPickup, pk.pos, 0.72);
+                } else if pk.subtype == 0 {
+                    self.bipeds[idx].health = self.bipeds[idx].max_health;
+                    self.audio_queue.push_3d(pack_format::SoundId::HealthPackPickup, pk.pos, 0.72);
+                }
+                if pk.is_dynamic_drop {
+                    self.pickups[gi].active = false;
+                } else {
+                    self.pickups[gi].respawn_ticks = Self::mp_pickup_respawn_ticks(pk.is_weapon, pk.subtype);
+                }
+            } else if let Some((si, _, _)) = best_seek {
+                let enemy_very_close = best_seen.map_or(false, |(_, ed, _)| ed < 5.5);
+                if !enemy_very_close {
+                    pickup_goal = Some(self.pickups[si].pos);
+                }
+            }
+        }
+
+        let goal_pos = if let Some(dg) = dodge_goal {
+            Some(dg)
+        } else if let Some(hg) = hog_board_goal {
+            Some(hg)
+        } else if let Some(pg) = pickup_goal {
+            Some(pg)
+        } else {
+            goal_pos
+        };
+
         if let Some(gp) = goal_pos {
             let mut nav_node = self.ai[idx].nav_node;
             let use_nav = new_behavior != AiBehavior::Attack
@@ -2171,12 +2383,15 @@ impl World {
             if actor_kind == ACTOR_HUNTER && self.bipeds[idx].berserk {
                 spd *= 1.45;
             }
+            if dodging_veh {
+                spd *= 1.38;
+            }
 
             if d > 0.2 {
                 let mut sep_x = 0.0f32;
                 let mut sep_y = 0.0f32;
-                for v in &self.vehicles {
-                    if !v.active {
+                for (vi, v) in self.vehicles.iter().enumerate() {
+                    if !v.active || boarding_veh_idx == Some(vi) {
                         continue;
                     }
                     let vx = my_pos[0] - v.pos[0];
@@ -2327,6 +2542,7 @@ impl World {
             // - Campaign AI (`!is_mp_bot`): retail Bungie Halo CE `a10`/`a30`/`b30` `actv` cadences!
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread, species_lead) = if is_mp_bot {
                 let (bl, si, bp, bs, sp) = match weapon_kind {
+                    6 => (1u8, 28u8, 86u8, 13.5f32, 0.085f32), // AI M41 SPNKr Rocket Launcher!
                     4 => (1u8, 22u8, 78u8, 46.0f32, 0.105f32),
                     5 => (3u8, 6u8, 74u8, 12.0f32, 0.200f32),
                     2 => (3u8, 6u8, 58u8, if vs_player { 13.5f32 } else { 14.5f32 }, if vs_player { 0.175f32 } else { 0.210f32 }),
@@ -2672,17 +2888,24 @@ impl World {
 
                 // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + weapon max firing range!)
                 let max_weapon_fire_wu = match weapon_kind {
-                    0 | 1 => 40.0f32, // Retail AR & Pistol `.proj maximum_range = 40.0 wu`
-                    2 | 3 => 50.0f32, // Retail Plasma Rifle & Pistol `50.0 wu`
+                    0 => 20.0f32,     // Tightened AR close-to-mid firing envelope
+                    1 => 24.0f32,     // Tightened Pistol mid-range firing envelope
+                    2 | 3 => 36.0f32, // Plasma Rifle & Pistol
                     5 => 20.0f32,     // Retail Needler `.proj maximum_range = 20.0 wu`
+                    6 => 80.0f32,     // M41 SPNKr Rocket Launcher
                     4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
-                    _ => 45.0f32,
+                    _ => 36.0f32,
+                };
+                let eff_ai_fire_wu = if is_mp_bot && self.ai[idx].revenge_idx == ti as i16 && dz > 1.8 {
+                    max_weapon_fire_wu + 14.0
+                } else {
+                    max_weapon_fire_wu
                 };
                 if self.ai[idx].fire_cd == 0
                     && self.ai[idx].react_ticks == 0
                     && self.ai[idx].surprise_ticks == 0
                     && self.bipeds[idx].flinch_ticks == 0
-                    && dist <= max_weapon_fire_wu
+                    && dist <= eff_ai_fire_wu
                     && dyaw.abs() < 0.55
                 {
                     let max_p_shots = if is_mp_bot {
@@ -2775,7 +2998,9 @@ impl World {
                     let rlen = sqrtf_approx(raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).max(1e-4);
                     let dir = [raw_dir[0] / rlen, raw_dir[1] / rlen, raw_dir[2] / rlen];
 
-                    let pkind = if weapon_kind == 5 {
+                    let pkind = if weapon_kind == 6 && dist > 5.5 {
+                        ProjectileKind::Rocket
+                    } else if weapon_kind == 5 {
                         ProjectileKind::Needle
                     } else if weapon_kind == 2 || weapon_kind == 3 {
                         ProjectileKind::PlasmaBolt
@@ -2821,6 +3046,7 @@ impl World {
                     }
                     self.bipeds[idx].fire_anim_ticks = 8;
                     let asid = match weapon_kind {
+                        6 if pkind == ProjectileKind::Rocket => pack_format::SoundId::RocketFire,
                         4 => pack_format::SoundId::SniperFire,
                         5 => pack_format::SoundId::NeedlerFire,
                         2 => pack_format::SoundId::PlasmaRifleFire,

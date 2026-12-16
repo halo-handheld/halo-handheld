@@ -1181,7 +1181,7 @@ unsafe fn psp_main_inner() {
     let mut controls_cfg = load_controls_bin();
     apply_controls_to_world(world, &controls_cfg);
 
-    let audio_bank_cap = 768 * 1024;
+    let audio_bank_cap = 960 * 1024;
     let audio_bank_ptr = boot_mem
         .mission_arena
         .alloc_aligned(audio_bank_cap, 16)
@@ -1339,6 +1339,7 @@ unsafe fn psp_main_inner() {
     let mut ge_kick_us: u32 = 0;
     let mut mission_trace_frames: u8 = 0;
     let mut select_hold_ticks: u16 = 0;
+    let mut select_wait_release: bool = false;
     let mut tracked: Option<u32> = None;
     let (free, largest) = BootMemory::kernel_free_kb();
     mark!("READY free_kib={} largest_kib={} list_cap={} slot_a={} slot_b={} arena={} mask={}", free, largest, boot_mem.display_block.len/2, boot_mem.section_slot_a.len, boot_mem.section_slot_b.len, boot_mem.mission_arena.capacity(), installed_mask);
@@ -1367,12 +1368,22 @@ unsafe fn psp_main_inner() {
 
 
 
+        let select_down = (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0;
         let use_is_select = world.controls.bindings[halo_sim::controls::Action::Use as usize].primary
             == halo_sim::controls::btn::SELECT;
-        if !menu.is_open()
+        let pi_sel = world.player_index;
+        let near_veh_now = world.near_enterable_vehicle(pi_sel);
+        let in_veh_now = world.biped_vehicle(pi_sel).is_some();
+        if !select_down {
+            select_wait_release = false;
+            select_hold_ticks = 0;
+        } else if near_veh_now || (use_is_select && (world.pickup_hud.prompt_active || in_veh_now)) {
+            // Holding Select next to a Warthog/Ghost (or pickup / exiting vehicle) must NEVER pop up the leaderboard!
+            select_wait_release = true;
+            select_hold_ticks = 0;
+        } else if !menu.is_open()
             && pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id)
-            && (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0
-            && !(use_is_select && world.pickup_hud.prompt_active)
+            && !select_wait_release
         {
             select_hold_ticks = select_hold_ticks.saturating_add(1);
         } else {
@@ -1448,6 +1459,7 @@ unsafe fn psp_main_inner() {
         let start_pressed = matches!(menu_act, MenuAction::SkipCutscene);
         let mut bsp_switched_this_frame = false;
         let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if menu.is_open() || pending_mission_load.is_some() {
+            audio::silence_vehicle_engine();
             (0.0f32, 0.0f32, 0.0f32, halo_sim::ai::AiStepStats::default())
         } else {
         let mut script_res = halo_sim::script::ScriptStepResult::default();
@@ -1731,6 +1743,9 @@ unsafe fn psp_main_inner() {
                     world.tick_count,
                     voice_stress,
                 );
+                audio::update_vehicle_engine(world, pl_eye, listener_right);
+            } else {
+                audio::silence_vehicle_engine();
             }
         }
         let is_mp_active = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
@@ -2220,7 +2235,12 @@ unsafe fn psp_main_inner() {
             [pivot[0] + udir[0] * dist, pivot[1] + udir[1] * dist, pivot[2] + udir[2] * dist]
         } else if let Some((vi, _seat)) = player_in_veh {
             let v = &world.vehicles[vi];
-            let (chase_dist, chase_up) = match v.model_id() { 7 => (4.5f32, 1.3f32), 16 => (3.05f32, 1.10f32), _ => (3.75f32, 1.38f32) };
+            let vspd = psp_math::sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+            let (chase_dist, chase_up) = match v.model_id() {
+                7 => (4.5f32, 1.3f32),
+                16 => (3.05f32 + (vspd / 6.4).clamp(0.0, 1.0) * 0.35, 1.10f32),
+                _ => (3.75f32 + (vspd / 7.1).clamp(0.0, 1.0) * 0.58, 1.38f32),
+            };
             let pivot = [v.pos[0], v.pos[1], v.pos[2] + chase_up];
             let back_dir = [-fwd[0], -fwd[1], -fwd[2]];
             let actual_d = if !col_world.tris.is_empty() {
