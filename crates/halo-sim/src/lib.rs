@@ -4915,35 +4915,36 @@ impl World {
             }
             return;
         }
-        // 100% retail `bloodgulch.map` & `beavercreek.map` `player_starting_locations` verified solid & wall-free!
-        const BG_RED: [[f32; 3]; 4] = [
-            [95.0, -157.5, 1.75],
-            [98.49, -157.64, 1.75],
-            [91.89, -157.78, 1.75],
-            [99.19, -146.67, 0.48],
+        // 100% retail `bloodgulch.map` & `beavercreek.map` `player_starting_locations` (`(pos, yaw)`)
+        // verified solid, wall-free, AND facing straight down the hallway or out the base entrance (never into a wall)!
+        const BG_RED: [([f32; 3], f32); 4] = [
+            ([95.0, -157.5, 1.75], 2.15),
+            ([98.49, -157.64, 1.75], 2.15),
+            ([91.89, -157.78, 1.75], 2.15),
+            ([99.19, -146.67, 0.48], 2.15),
         ];
-        const BG_BLUE: [[f32; 3]; 4] = [
-            [43.91, -80.68, 1.75],
-            [41.54, -82.79, 1.75],
-            [38.13, -82.84, 1.75],
-            [39.59, -89.48, 0.48],
+        const BG_BLUE: [([f32; 3], f32); 4] = [
+            ([43.91, -80.68, 1.75], -1.00),
+            ([41.54, -82.79, 1.75], -1.00),
+            ([38.13, -82.84, 1.75], -1.00),
+            ([39.59, -89.48, 0.48], -1.00),
         ];
-        const BC_RED: [[f32; 3]; 4] = [
-            [22.50, 13.71, -0.17],
-            [22.41, 16.84, -0.17],
-            [22.36, 10.67, -0.17],
-            [29.92, 16.89, -0.17],
+        const BC_RED: [([f32; 3], f32); 4] = [
+            ([22.50, 13.71, -0.17], core::f32::consts::PI), // Center lobby facing straight out Red Base front entrance!
+            ([22.41, 16.84, -0.17], -1.57),                 // North interior hall facing -Y straight toward the front entrance!
+            ([22.36, 10.67, -0.17], 1.57),                  // South interior hall facing +Y straight toward the front entrance!
+            ([29.92, 16.89, -0.17], 3.13),                  // Rear north canyon path facing -X toward Red Base!
         ];
-        const BC_BLUE: [[f32; 3]; 4] = [
-            [6.70, 15.43, -0.17],
-            [3.03, 10.55, -0.10],
-            [3.04, 17.07, -0.10],
-            [5.76, 17.05, -0.10],
+        const BC_BLUE: [([f32; 3], f32); 4] = [
+            ([6.70, 15.43, -0.17], 0.00),                   // Outside Blue Base entrance facing +X across Battle Creek!
+            ([3.03, 10.55, -0.10], 1.57),                   // Rear south room facing +Y down the interior hall!
+            ([3.04, 17.07, -0.10], -1.57),                  // Rear north room facing -Y down the interior hall!
+            ([5.76, 17.05, -0.10], -1.57),                  // North front interior hall facing -Y straight toward Blue Base entrance!
         ];
-        let (red_sp, blue_sp, red_yaw, blue_yaw) = if is_bg {
-            (&BG_RED, &BG_BLUE, 2.15f32, -1.00f32)
+        let (red_sp, blue_sp) = if is_bg {
+            (&BG_RED, &BG_BLUE)
         } else {
-            (&BC_RED, &BC_BLUE, core::f32::consts::PI, 0.0f32)
+            (&BC_RED, &BC_BLUE)
         };
         let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if let Some(c) = col {
@@ -4977,7 +4978,7 @@ impl World {
             }
             let pteam = self.bipeds[pi].team;
             let sidx = (self.tick_count as usize) % 4;
-            let (raw_sp, syaw) = if pteam == 1 { (blue_sp[sidx], blue_yaw) } else { (red_sp[sidx], red_yaw) };
+            let (raw_sp, syaw) = if pteam == 1 { blue_sp[sidx] } else { red_sp[sidx] };
             let sp = snap_spawn(raw_sp, self.spawn_pos);
             let p = &mut self.bipeds[pi];
             p.pos = sp;
@@ -5037,11 +5038,11 @@ impl World {
                     let team = self.bipeds[bi].team;
                     let idx = ((self.tick_count as usize) + bi) % 4;
                     let (raw_sp, yaw) = if (team & 1) == 0 {
-                        (red_sp[idx], red_yaw)
+                        red_sp[idx]
                     } else {
-                        (blue_sp[idx], blue_yaw)
+                        blue_sp[idx]
                     };
-                    let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0] } else { blue_sp[0] });
+                    let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0].0 } else { blue_sp[0].0 });
                     let b = &mut self.bipeds[bi];
                     b.active = true;
                     b.death_flying = false;
@@ -9665,6 +9666,16 @@ mod tier2_opence_parity_tests {
                         "{} team={} slot={} not grounded after 60 ticks! pos={:?}",
                         code, team, slot, wr.bipeds[0].pos
                     );
+                    if mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                        let eye = wr.bipeds[0].eye_pos();
+                        let (sy, cy) = sim_sin_cos(wr.bipeds[0].yaw);
+                        let clear_t = collision::raycast_world(eye, [cy, sy, 0.0], 12.0, col).map_or(12.0, |h| h.t);
+                        assert!(
+                            clear_t >= 3.5,
+                            "Battle Creek respawn team={} slot={} faces a wall at {:.2} wu! pos={:?} yaw={:.2}",
+                            team, slot, clear_t, wr.bipeds[0].pos, wr.bipeds[0].yaw
+                        );
+                    }
                 }
             }
         }
