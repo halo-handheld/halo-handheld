@@ -3500,13 +3500,14 @@ impl World {
                         let pdx = res.pos[0] - ppos_snap[0];
                         let pdy = res.pos[1] - ppos_snap[1];
                         if pdx * pdx + pdy * pdy <= 22.0 * 22.0 {
-                            collision::resolve_prop_collisions_fast(
+                            collision::resolve_prop_collisions_fast_grid(
                                 &mut res.pos,
                                 &mut res.vel,
                                 PLAYER_RADIUS,
                                 h,
                                 col.prop_bytes,
                                 col.bsp_mask,
+                                col.prop_grid,
                             );
                         }
                     }
@@ -6763,8 +6764,19 @@ impl World {
         let mut best_t = best_hit.map_or(max_t, |h| h.t);
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
 
+        let end_x = origin[0] + dir[0] * best_t;
+        let end_y = origin[1] + dir[1] * best_t;
+        let rx_lo = origin[0].min(end_x);
+        let rx_hi = origin[0].max(end_x);
+        let ry_lo = origin[1].min(end_y);
+        let ry_hi = origin[1].max(end_y);
+
         for m in &self.machines {
             if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let qr = m.radius + 1.8;
+            if m.pos[0] + qr < rx_lo || m.pos[0] - qr > rx_hi || m.pos[1] + qr < ry_lo || m.pos[1] - qr > ry_hi {
                 continue;
             }
             let (ctr, half) = self.door_obb(m, col.prop_bytes);
@@ -6775,6 +6787,10 @@ impl World {
         }
         for v in &self.vehicles {
             if !v.active {
+                continue;
+            }
+            const V_QR: f32 = 3.2;
+            if v.pos[0] + V_QR < rx_lo || v.pos[0] - V_QR > rx_hi || v.pos[1] + V_QR < ry_lo || v.pos[1] - V_QR > ry_hi {
                 continue;
             }
             let (ctr, half) = v.collider_box();
@@ -6809,8 +6825,18 @@ impl World {
             return true;
         }
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let end_x = origin[0] + dir[0] * max_t;
+        let end_y = origin[1] + dir[1] * max_t;
+        let rx_lo = origin[0].min(end_x);
+        let rx_hi = origin[0].max(end_x);
+        let ry_lo = origin[1].min(end_y);
+        let ry_hi = origin[1].max(end_y);
         for m in &self.machines {
             if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let qr = m.radius + 1.8;
+            if m.pos[0] + qr < rx_lo || m.pos[0] - qr > rx_hi || m.pos[1] + qr < ry_lo || m.pos[1] - qr > ry_hi {
                 continue;
             }
             let (ctr, half) = self.door_obb(m, col.prop_bytes);
@@ -6820,6 +6846,10 @@ impl World {
         }
         for (vi, v) in self.vehicles.iter().enumerate() {
             if !v.active || ignore_veh == Some(vi) {
+                continue;
+            }
+            const V_QR: f32 = 3.2;
+            if v.pos[0] + V_QR < rx_lo || v.pos[0] - V_QR > rx_hi || v.pos[1] + V_QR < ry_lo || v.pos[1] - V_QR > ry_hi {
                 continue;
             }
             let (ctr, half) = v.collider_box();

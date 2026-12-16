@@ -100,17 +100,20 @@ pub unsafe fn begin_frame(cam_pos: [f32; 3], active_bsp: u8) {
     let dx = cam_pos[0] - PREV_CAM[0];
     let dy = cam_pos[1] - PREV_CAM[1];
     let dz = cam_pos[2] - PREV_CAM[2];
-    let cam_jump = !HAS_PREV_FRAME || active_bsp != PREV_BSP || (dx * dx + dy * dy + dz * dz) > 15.0 * 15.0;
+    // Any > 6 wu single-tick camera jump (180 wu/s) is a cutscene cut, checkpoint revert, or teleporter;
+    // reset cached LOD & dwell so nearby objects at the new camera position immediately start at crisp LOD0.
+    let cam_jump = !HAS_PREV_FRAME || active_bsp != PREV_BSP || (dx * dx + dy * dy + dz * dz) > 6.0 * 6.0;
     if cam_jump {
         for w in 0..WORDS {
             PREV_VIS[w] = 0;
             PREV_DRAWN[w] = 0;
         }
         for i in 0..MAX_TRACKED_OBJS {
+            OBJ_LOD[i] = 0xFF;
             LOD_CHANGE_BITS[i] = 0;
             LOD_HOLD[i] = 0;
             LAST_LOD_CHANGE_FRAME[i] = 0;
-        LAST_LOD_DIR[i] = 0;
+            LAST_LOD_DIR[i] = 0;
         }
     }
     for w in 0..WORDS {
@@ -206,7 +209,7 @@ pub unsafe fn select_shared_lod(obj_id: usize, screen_px: f32, lod1_min_px: f32,
     if !has_lod1 || lod1_min_px <= 0.0 {
         return 0;
     }
-    let eff_min = lod1_min_px.min(20.0);
+    let eff_min = lod1_min_px.min(28.0);
     let prev = if obj_id < MAX_TRACKED_OBJS { OBJ_LOD[obj_id] } else { 0xFF };
     if prev == 0xFF || prev > 1 {
         return if screen_px < eff_min { 1 } else { 0 };

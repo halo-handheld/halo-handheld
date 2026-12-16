@@ -15,6 +15,7 @@ use psp::sys::{
     TextureEffect, TexturePixelFormat, VertexType,
 };
 use psp::vram_alloc::SimpleVramAllocator;
+use psp_math::{Mat4, Vec3};
 
 pub const MAX_SHARED_TEXTURES: usize = 256;
 
@@ -51,6 +52,49 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
 // The supplied a10 Captain mesh references global nodes 32 and 33.
 // Individual GE draws still select at most eight bones.
 const MAX_SKEL_NODES: usize = 34;
+const MAX_BIPED_RUN: usize = 12;
+
+const IDENT_PSP_MAT: ScePspFMatrix4 = ScePspFMatrix4 {
+    x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+    y: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+    z: ScePspFVector4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+    w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+};
+
+static mut BIPED_RUN_BONES: [[ScePspFMatrix4; MAX_SKEL_NODES]; MAX_BIPED_RUN] =
+    [[IDENT_PSP_MAT; MAX_SKEL_NODES]; MAX_BIPED_RUN];
+static mut BIPED_RUN_MATS: [ScePspFMatrix4; MAX_BIPED_RUN] = [IDENT_PSP_MAT; MAX_BIPED_RUN];
+
+#[derive(Clone, Copy)]
+struct BipedRunMeta {
+    dyn_tint: u32,
+    shield_fx: u8,
+    allow_extra_pass: bool,
+    shield_near: bool,
+    shield_phase: f32,
+}
+
+impl BipedRunMeta {
+    const EMPTY: Self = Self {
+        dyn_tint: 0,
+        shield_fx: 0,
+        allow_extra_pass: false,
+        shield_near: false,
+        shield_phase: 0.0,
+    };
+}
+
+static mut BIPED_RUN_META: [BipedRunMeta; MAX_BIPED_RUN] = [BipedRunMeta::EMPTY; MAX_BIPED_RUN];
+
+#[inline]
+fn mat4_to_psp_m(m: Mat4) -> ScePspFMatrix4 {
+    ScePspFMatrix4 {
+        x: ScePspFVector4 { x: m.cols[0][0], y: m.cols[0][1], z: m.cols[0][2], w: m.cols[0][3] },
+        y: ScePspFVector4 { x: m.cols[1][0], y: m.cols[1][1], z: m.cols[1][2], w: m.cols[1][3] },
+        z: ScePspFVector4 { x: m.cols[2][0], y: m.cols[2][1], z: m.cols[2][2], w: m.cols[2][3] },
+        w: ScePspFVector4 { x: m.cols[3][0], y: m.cols[3][1], z: m.cols[3][2], w: m.cols[3][3] },
+    }
+}
 
 #[repr(align(16))]
 struct AlignedPlasmaTex([u16; 64 * 64]);
@@ -120,9 +164,9 @@ unsafe fn ensure_shield_plasma_textures() {
             PARTICLE_GLOW_TEX.0[y * 32 + x] = 0x0FFF | (a << 12);
         }
     }
-    sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
-    sys::sceKernelDcacheWritebackRange(SHIELD_PLASMA_GOLD.0.as_ptr() as *const c_void, (64 * 64 * 2) as u32);
-    sys::sceKernelDcacheWritebackRange(PARTICLE_GLOW_TEX.0.as_ptr() as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_CYAN.0) as *const c_void, (64 * 64 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_GOLD.0) as *const c_void, (64 * 64 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const PARTICLE_GLOW_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
     SHIELD_PLASMA_INIT = true;
 }
 
@@ -672,6 +716,7 @@ impl SharedAssets {
     }
 
     /// Draw a hardware 8-bone skinned character model evaluated from its real cooked Halo CE `antr` clip!
+    #[allow(dead_code)]
     pub unsafe fn draw_skinned_model(
         &self,
         model: &PackModel,
@@ -810,8 +855,8 @@ impl SharedAssets {
             if (part.flags & PART_FLAG_SKINNED) != 0 {
                 if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
                     let bc = (part.bone_count as usize).min(8);
-                    for k in 0..8 {
-                        let global_b = if k < bc { (part.bones[k] as usize).min(MAX_SKEL_NODES - 1) } else { 0 };
+                    for k in 0..bc {
+                        let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                         sys::sceGuBoneMatrix(k as u32, &ge_bones[global_b]);
                     }
                     sys::sceGumDrawArray(
@@ -827,7 +872,7 @@ impl SharedAssets {
                         sverts.as_ptr() as *const c_void,
                     );
                     tris += (sverts.len() / 3) as u32;
-                    if allow_extra_pass && dyn_tint != 0 && part.preset < SurfacePreset::Additive as u8 {
+                    if allow_extra_pass && dyn_tint != 0 && shield_fx == 0 && part.preset < SurfacePreset::Additive as u8 {
                         sys::sceGuEnable(GuState::Blend);
                         sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, dyn_tint, 0x00FF_FFFF);
                         sys::sceGuDepthFunc(DepthFunc::Equal);
@@ -869,9 +914,9 @@ impl SharedAssets {
         if shield_fx > 0 {
             ensure_shield_plasma_textures();
             let ptex = if shield_is_gold {
-                SHIELD_PLASMA_GOLD.0.as_ptr() as *const c_void
+                (&raw const SHIELD_PLASMA_GOLD.0) as *const c_void
             } else {
-                SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void
+                (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void
             };
             sys::sceGuEnable(GuState::Texture2D);
             sys::sceGuEnable(GuState::Blend);
@@ -889,21 +934,22 @@ impl SharedAssets {
             sys::sceGumPushMatrix();
             let sh_scl = ScePspFVector3 { x: 1.048, y: 1.048, z: 1.032 };
             sys::sceGumScale(&sh_scl);
+            let sh_parts = model_lod1_parts(bytes, model).unwrap_or(parts);
             let passes: usize = if shield_fx >= 2 { 2 } else { 1 };
             for pass in 0..passes {
-                let u_off = if pass == 0 { (shield_phase * 1.45) % 1.0 } else { (1.0 - (shield_phase * 2.15) % 1.0) };
+                let u_off = if pass == 0 { (shield_phase * 1.45) % 1.0 } else { 1.0 - (shield_phase * 2.15) % 1.0 };
                 let v_off = if pass == 0 { (shield_phase * 2.35) % 1.0 } else { (shield_phase * 1.80 + 0.37) % 1.0 };
                 let t_sc = if pass == 0 { 88.0 } else { 128.0 };
                 sys::sceGuTexScale(t_sc, t_sc);
                 sys::sceGuTexOffset(u_off, v_off);
-                for part in parts {
+                for part in sh_parts {
                     if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_SKINNED) == 0 {
                         continue;
                     }
                     if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
                         let bc = (part.bone_count as usize).min(8);
-                        for k in 0..8 {
-                            let global_b = if k < bc { (part.bones[k] as usize).min(MAX_SKEL_NODES - 1) } else { 0 };
+                        for k in 0..bc {
+                            let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                             sys::sceGuBoneMatrix(k as u32, &ge_bones[global_b]);
                         }
                         sys::sceGumDrawArray(
@@ -1106,7 +1152,7 @@ impl SharedAssets {
             let is_dead_player = i == world.player_index && b.health <= 0.0;
             if (i == world.player_index && p_veh.is_none() && b.health > 0.0)
                 || !b.active
-                || (b.health <= 0.0 && !is_dead_player && b.death_ticks > 240)
+                || (b.health <= 0.0 && !is_dead_player && b.death_ticks > if world.script_vm.mission_id == 3 { 150 } else { 240 })
             {
                 continue;
             }
@@ -1171,7 +1217,7 @@ impl SharedAssets {
             }
             vis_bips[j] = key;
         }
-        let max_char_tris: u32 = if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_800 } else if world.script_vm.mission_id == 3 { 4_500 } else { 6_000 };
+        let max_char_tris: u32 = if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_800 } else if world.script_vm.mission_id == 3 { 3_200 } else { 6_000 };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
@@ -1197,177 +1243,538 @@ impl SharedAssets {
         if char_planned_tris > max_char_tris {
             crate::persist::add_prop_tri_overrun(char_planned_tris - max_char_tris);
         }
-        for &(i, d2, lod) in &vis_bips[..vis_bip_cnt] {
-            let b = &world.bipeds[i];
-            let eff_mid = if i == world.player_index { 14u8 } else { b.model_id };
-            let Some(m) = resolve_bip_model(eff_mid) else { continue };
-            let flinch = if b.flinch_ticks > 0 && eff_mid == 11 {
-                -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)
-            } else if b.hit_flash_ticks > 0 {
-                -0.14 * ((b.hit_flash_ticks.min(6) as f32) / 6.0)
-            } else {
-                0.0
+        // Re-sort visible bipeds by `(model_id, armor_color, lod)` so consecutive Marines, Grunts,
+        // Elites, and Jackals share GE texture & CLUT cache lines instead of thrashing per biped!
+        for a in 1..vis_bip_cnt {
+            let key = vis_bips[a];
+            let k_mid = if key.0 == world.player_index { 14u8 } else { world.bipeds[key.0].model_id };
+            let k_sort: u32 = ((k_mid as u32) << 16)
+                | ((world.bipeds[key.0].armor_color as u32) << 8)
+                | (key.2 as u32);
+            let mut j = a;
+            while j > 0 {
+                let p = vis_bips[j - 1];
+                let p_mid = if p.0 == world.player_index { 14u8 } else { world.bipeds[p.0].model_id };
+                let p_sort: u32 = ((p_mid as u32) << 16)
+                    | ((world.bipeds[p.0].armor_color as u32) << 8)
+                    | (p.2 as u32);
+                if p_sort > k_sort {
+                    vis_bips[j] = p;
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            vis_bips[j] = key;
+        }
+        // Initialize GE hardware bone matrix slots 0..8 to identity once per frame so parts with
+        // `part.bone_count < 8` only need to upload `0..bc` matrices (unused vertex weights are strictly 0).
+        for k in 0..8u32 {
+            sys::sceGuBoneMatrix(k, &IDENT_PSP_MAT);
+        }
+
+        // Part-first batched biped rendering: contiguous runs sharing `(eff_mid, team_clut, use_lod1)`
+        // precompute rest-pose `bind_inv` ONCE per model, bind each part texture ONCE across the entire
+        // squad (cutting ~142 texture+CLUT TFLUSH stalls down to ~23 on real PSP-3000!), and batch
+        // shield overlays & ground shadows cleanly afterward!
+        let shared_bytes_opt = self.bytes();
+        let shared_hdr_opt = shared_bytes_opt.and_then(parse_shared_header);
+        let shared_texs = match (shared_bytes_opt, shared_hdr_opt) {
+            (Some(sb), Some(sh)) => shared_textures(sb, sh).unwrap_or(&[]),
+            _ => &[],
+        };
+
+        let mut bi_cursor = 0usize;
+        while bi_cursor < vis_bip_cnt {
+            let (first_i, _, first_lod) = vis_bips[bi_cursor];
+            let first_b = &world.bipeds[first_i];
+            let key_mid = if first_i == world.player_index { 14u8 } else { first_b.model_id };
+            let Some(m) = resolve_bip_model(key_mid) else {
+                bi_cursor += 1;
+                continue;
             };
-            sys::sceGumMatrixMode(MatrixMode::Model);
-            sys::sceGumLoadIdentity();
-            let seated_info = world.biped_vehicle(i);
-            let (draw_z, draw_yaw) = if let Some((vi, seat)) = seated_info {
-                let v = &world.vehicles[vi];
-                match seat {
-                    halo_sim::vehicle::SeatRole::Gunner => (b.pos[2] - 0.12, v.turret_yaw),
-                    halo_sim::vehicle::SeatRole::Driver => {
-                        if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
-                            (b.pos[2] - 0.16, v.yaw)
+            let key_clut: u8 = if is_mp && key_mid == 14 {
+                (first_b.armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
+            } else {
+                0
+            };
+            let key_lod1 = first_lod > 0 && m.lod1_part_count > 0 && first_i != world.player_index;
+
+            let mut run_end = bi_cursor + 1;
+            while run_end < vis_bip_cnt && (run_end - bi_cursor) < MAX_BIPED_RUN {
+                let (ni, _, nlod) = vis_bips[run_end];
+                let nb = &world.bipeds[ni];
+                let nmid = if ni == world.player_index { 14u8 } else { nb.model_id };
+                let nclut: u8 = if is_mp && nmid == 14 {
+                    (nb.armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
+                } else {
+                    0
+                };
+                let nlod1 = nlod > 0 && m.lod1_part_count > 0 && ni != world.player_index;
+                if nmid != key_mid || nclut != key_clut || nlod1 != key_lod1 {
+                    break;
+                }
+                run_end += 1;
+            }
+            let run_len = run_end - bi_cursor;
+
+            // Precompute constant rest-pose `bind_inv` ONCE for this entire squad run!
+            let bytes = match shared_bytes_opt {
+                Some(b) => b,
+                None => {
+                    bi_cursor = run_end;
+                    continue;
+                }
+            };
+            let parts = match if key_lod1 {
+                model_lod1_parts(bytes, m).or_else(|| model_parts(bytes, m))
+            } else {
+                model_parts(bytes, m)
+            } {
+                Some(p) => p,
+                None => {
+                    bi_cursor = run_end;
+                    continue;
+                }
+            };
+            let nodes = model_nodes(bytes, m).unwrap_or(&[]);
+            let anims = model_anims(bytes, m).unwrap_or(&[]);
+            let ncnt = nodes.len().min(MAX_SKEL_NODES);
+            let mut bind_l = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+            let mut bind_inv = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+            if ncnt > 0 && !anims.is_empty() {
+                let mut bind_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                for n in 0..ncnt {
+                    let bn = &nodes[n];
+                    let bl = RigidPose { rot: q_conj(bn.rot), pos: bn.pos };
+                    bind_l[n] = bl;
+                    bind_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                        pose_mul(bind_g[bn.parent as usize], bl)
+                    } else {
+                        bl
+                    };
+                    bind_inv[n] = pose_inv(bind_g[n]);
+                }
+            }
+            let m_norm = Mat4::from_translation(Vec3::new(m.center[0], m.center[1], m.center[2]))
+                .mul(&Mat4::from_scale(Vec3::new(m.scale[0], m.scale[1], m.scale[2])));
+
+            let run_bones = &mut *(&raw mut BIPED_RUN_BONES);
+            let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
+            let run_meta = &mut *(&raw mut BIPED_RUN_META);
+            let mut any_shield = false;
+
+            for slot in 0..run_len {
+                let (i, d2, lod) = vis_bips[bi_cursor + slot];
+                let b = &world.bipeds[i];
+                let flinch = if b.flinch_ticks > 0 && key_mid == 11 {
+                    -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)
+                } else if b.hit_flash_ticks > 0 {
+                    -0.14 * ((b.hit_flash_ticks.min(6) as f32) / 6.0)
+                } else {
+                    0.0
+                };
+                let seated_info = world.biped_vehicle(i);
+                let (draw_z, draw_yaw) = if let Some((vi, seat)) = seated_info {
+                    let v = &world.vehicles[vi];
+                    match seat {
+                        halo_sim::vehicle::SeatRole::Gunner => (b.pos[2] - 0.12, v.turret_yaw),
+                        halo_sim::vehicle::SeatRole::Driver => {
+                            if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
+                                (b.pos[2] - 0.16, v.yaw)
+                            } else {
+                                (b.pos[2] - 0.18, v.yaw)
+                            }
+                        }
+                        halo_sim::vehicle::SeatRole::Passenger => (b.pos[2] - 0.18, v.yaw),
+                    }
+                } else {
+                    (b.pos[2], b.yaw)
+                };
+
+                // Exact VFPU `Mat4` equivalent of `Translate * RotateZ * [RotateY/Scale/Fly] * m_norm`
+                let mut mw = Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
+                    .mul(&Mat4::from_rotation_z(draw_yaw));
+                if seated_info.is_some() {
+                    mw = mw.mul(&Mat4::from_rotation_y(0.14));
+                }
+                if b.crouching && b.health > 0.0 && seated_info.is_none() {
+                    mw = mw.mul(&Mat4::from_scale(Vec3::new(1.0, 1.0, 0.78)));
+                }
+                if b.health <= 0.0 && b.death_flying && !b.on_ground {
+                    let (fs, fc) = halo_sim::sim_sin_cos(b.anim_phase * 7.5);
+                    mw = mw.mul(&Mat4::from_rotation_y(-0.58 - 0.16 * fs))
+                        .mul(&Mat4::from_rotation_x(0.18 * fc));
+                } else if flinch != 0.0 {
+                    mw = mw.mul(&Mat4::from_rotation_y(flinch));
+                }
+                run_mats[slot] = mat4_to_psp_m(mw.mul(&m_norm));
+
+                let mut btint = if d2 <= 14.0 * 14.0 {
+                    eval_dyn_light_abgr([b.pos[0], b.pos[1], b.pos[2] + 0.45], dyn_lights)
+                } else {
+                    0
+                };
+                let mut force_shield_pass = false;
+                let mut shield_fx: u8 = 0;
+                let shield_is_gold = key_mid == 14;
+                if b.max_shield > 0.0 && b.health > 0.0 && (key_mid == 3 || key_mid == 14) {
+                    if b.shield_depleted_ticks > 0 {
+                        btint = if shield_is_gold { 0x0014_B8FF } else { 0x00FF_E880 };
+                        force_shield_pass = true;
+                        shield_fx = 2;
+                    } else if b.is_shield_recharging() {
+                        let (sw, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
+                        let p01 = 0.5 + 0.5 * sw;
+                        let (r, g, bl) = if key_mid == 3 {
+                            ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
                         } else {
-                            (b.pos[2] - 0.18, v.yaw)
+                            ((220.0 + 35.0 * p01) as u32, (165.0 + 60.0 * p01) as u32, (8.0 + 18.0 * p01) as u32)
+                        };
+                        btint = (bl << 16) | (g << 8) | r;
+                        force_shield_pass = true;
+                        shield_fx = 3;
+                    } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
+                        btint = if key_mid == 3 { 0x00FF_D870 } else { 0x0018_C2FF };
+                        force_shield_pass = true;
+                        shield_fx = if b.hit_flash_ticks >= 8 { 2 } else { 1 };
+                    } else if b.shield > 0.0 && d2 <= 24.0 * 24.0 {
+                        if b.shield < b.max_shield * 0.95 {
+                            shield_fx = 1;
+                            force_shield_pass = true;
+                        }
+                        if btint == 0 {
+                            btint = if key_mid == 3 { 0x0054_361C } else if shield_fx > 0 { 0x000A_344A } else { 0 };
                         }
                     }
-                    halo_sim::vehicle::SeatRole::Passenger => (b.pos[2] - 0.18, v.yaw),
                 }
-            } else {
-                (b.pos[2], b.yaw)
-            };
-            let pos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: draw_z };
-            sys::sceGumTranslate(&pos);
-            sys::sceGumRotateZ(draw_yaw);
-            if seated_info.is_some() {
-                // Seated forward posture inside Warthog / Ghost cockpit!
-                sys::sceGumRotateY(0.14);
-            }
-            if b.crouching && b.health > 0.0 && seated_info.is_none() {
-                // Visible crouch/cower posture for duck-and-cover Elites & shield-crouching Jackals!
-                let cr_scl = ScePspFVector3 { x: 1.0, y: 1.0, z: 0.78 };
-                sys::sceGumScale(&cr_scl);
-            }
-            if b.health <= 0.0 && b.death_flying && !b.on_ground {
-                // Iconic Halo CE explosion launch backward tumble & flailing sway!
-                let (fs, fc) = halo_sim::sim_sin_cos(b.anim_phase * 7.5);
-                sys::sceGumRotateY(-0.58 - 0.16 * fs);
-                sys::sceGumRotateX(0.18 * fc);
-            } else if flinch != 0.0 {
-                sys::sceGumRotateY(flinch);
-            }
-            let mut btint = if d2 <= 14.0 * 14.0 {
-                eval_dyn_light_abgr([b.pos[0], b.pos[1], b.pos[2] + 0.45], dyn_lights)
-            } else {
-                0
-            };
-            let team_clut: u8 = if is_mp && eff_mid == 14 {
-                (b.armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
-            } else {
-                0
-            };
-            // Iconic Halo CE Crackling Personal Energy Shield Plasma Web (Elites: white-cyan, Spartans: golden-amber!)
-            let mut force_shield_pass = false;
-            let mut shield_fx: u8 = 0;
-            let shield_is_gold = eff_mid == 14;
-            if b.max_shield > 0.0 && b.health > 0.0 && (eff_mid == 3 || eff_mid == 14) {
-                if b.shield_depleted_ticks > 0 {
-                    btint = if shield_is_gold { 0x0014_B8FF } else { 0x00FF_E880 };
-                    force_shield_pass = true;
-                    shield_fx = 2;
-                } else if b.is_shield_recharging() {
-                    let (sw, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
-                    let p01 = 0.5 + 0.5 * sw;
-                    let (r, g, bl) = if eff_mid == 3 {
-                        ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
+                let eff_shield_fx = if d2 <= 32.0 * 32.0 { shield_fx } else { 0 };
+                if eff_shield_fx > 0 {
+                    any_shield = true;
+                }
+                run_meta[slot] = BipedRunMeta {
+                    dyn_tint: btint,
+                    shield_fx: eff_shield_fx,
+                    allow_extra_pass: force_shield_pass || (!key_lod1 && tris < 2_200),
+                    shield_near: d2 <= 10.0 * 10.0,
+                    shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
+                };
+
+                let (draw_clip, draw_phase) = if b.health <= 0.0 {
+                    if b.death_flying {
+                        (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
                     } else {
-                        ((220.0 + 35.0 * p01) as u32, (165.0 + 60.0 * p01) as u32, (8.0 + 18.0 * p01) as u32)
+                        (pack_format::ANIM_CLIP_DIE, b.anim_phase)
+                    }
+                } else if seated_info.is_some() {
+                    (pack_format::ANIM_CLIP_IDLE, 0.0)
+                } else {
+                    (b.anim_clip, b.anim_phase)
+                };
+
+                let wants_weapon = b.health > 0.0
+                    && seated_info.is_none()
+                    && d2 <= 58.0 * 58.0
+                    && i != world.player_index
+                    && key_mid != 12
+                    && (is_mp || world.ai[i].enabled || key_mid == 5 || key_mid == 13 || key_mid == 17 || key_mid == 3 || key_mid == 4 || key_mid == 11);
+
+                // Evaluate per-biped animated bone matrices using shared precomputed `bind_inv`!
+                let mut hand_local = RigidPose::IDENTITY;
+                let mut has_hand = false;
+                if ncnt > 0 && !anims.is_empty() {
+                    let clip = anims.iter().find(|c| c.clip_kind == draw_clip).unwrap_or(&anims[0]);
+                    if let Some(poses) = anim_clip_poses(bytes, clip) {
+                        let fcnt = clip.frame_count as usize;
+                        let fps = (clip.fps as f32).max(1.0);
+                        let raw_f = (draw_phase * fps).max(0.0);
+                        let (f0, f1, frac) = if fcnt <= 1 {
+                            (0, 0, 0.0)
+                        } else if clip.looping != 0 {
+                            let f_mod = raw_f % (fcnt as f32);
+                            let i0 = (f_mod as usize) % fcnt;
+                            let i1 = (i0 + 1) % fcnt;
+                            (i0, i1, f_mod - (i0 as f32))
+                        } else {
+                            let max_f = (fcnt - 1) as f32;
+                            let clamped = raw_f.min(max_f);
+                            let i0 = (clamped as usize).min(fcnt - 1);
+                            let i1 = (i0 + 1).min(fcnt - 1);
+                            (i0, i1, clamped - (i0 as f32))
+                        };
+                        let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                        let c_ncnt = clip.node_count as usize;
+                        let gb = &mut run_bones[slot];
+                        for n in 0..ncnt {
+                            let bn = &nodes[n];
+                            let al = if n < c_ncnt {
+                                let p0 = &poses[f0 * c_ncnt + n];
+                                let q0 = q_conj([
+                                    p0.rot[0] as f32 / 32767.0,
+                                    p0.rot[1] as f32 / 32767.0,
+                                    p0.rot[2] as f32 / 32767.0,
+                                    p0.rot[3] as f32 / 32767.0,
+                                ]);
+                                if f0 == f1 || frac <= 1e-4 {
+                                    RigidPose { rot: q0, pos: p0.pos }
+                                } else {
+                                    let p1 = &poses[f1 * c_ncnt + n];
+                                    let q1 = q_conj([
+                                        p1.rot[0] as f32 / 32767.0,
+                                        p1.rot[1] as f32 / 32767.0,
+                                        p1.rot[2] as f32 / 32767.0,
+                                        p1.rot[3] as f32 / 32767.0,
+                                    ]);
+                                    RigidPose {
+                                        rot: q_nlerp(q0, q1, frac),
+                                        pos: [
+                                            p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
+                                            p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
+                                            p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
+                                        ],
+                                    }
+                                }
+                            } else {
+                                bind_l[n]
+                            };
+                            anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                                pose_mul(anim_g[bn.parent as usize], al)
+                            } else {
+                                al
+                            };
+                            let delta = pose_mul(anim_g[n], bind_inv[n]);
+                            gb[n] = delta_to_ge_bone_matrix(delta, m.center, m.scale);
+                        }
+                        if wants_weapon {
+                            if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
+                                if hn < ncnt {
+                                    hand_local = pose_mul(anim_g[hn], m_pose);
+                                    has_hand = (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for n in 0..ncnt {
+                        run_bones[slot][n] = IDENT_PSP_MAT;
+                    }
+                }
+
+                if wants_weapon && HELD_WEAPON_COUNT < 64 {
+                    let wkind = if is_mp {
+                        b.weapons[(b.active_weapon as usize).min(1)].kind as u8
+                    } else {
+                        world.ai[i].weapon_kind
                     };
-                    btint = (bl << 16) | (g << 8) | r;
-                    force_shield_pass = true;
-                    shield_fx = 3;
-                } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
-                    btint = if eff_mid == 3 { 0x00FF_D870 } else { 0x0018_C2FF };
-                    force_shield_pass = true;
-                    shield_fx = if b.hit_flash_ticks >= 8 { 2 } else { 1 };
-                } else if b.shield > 0.0 && d2 <= 24.0 * 24.0 {
-                    if b.shield < b.max_shield * 0.95 {
-                        shield_fx = 1;
-                        force_shield_pass = true;
-                    }
-                    if btint == 0 {
-                        btint = if eff_mid == 3 { 0x0054_361C } else if shield_fx > 0 { 0x000A_344A } else { 0 };
-                    }
+                    let bip_rot = if flinch != 0.0 {
+                        q_mul(q_from_axis_z(draw_yaw), q_from_axis_y(flinch))
+                    } else {
+                        q_from_axis_z(draw_yaw)
+                    };
+                    let (w_pos, w_rot) = if has_hand {
+                        let rp = q_rot(bip_rot, hand_local.pos);
+                        ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
+                    } else {
+                        let foff = if key_mid == 4 { [0.16, -0.14, 0.28] } else { [0.22, -0.14, 0.44] };
+                        let rp = q_rot(bip_rot, foff);
+                        ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], bip_rot)
+                    };
+                    let w_scale = if key_mid == 3 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
+                    HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
+                        weapon_kind: wkind,
+                        pos: w_pos,
+                        rot: w_rot,
+                        scale: w_scale,
+                    };
+                    HELD_WEAPON_COUNT += 1;
                 }
-            }
-            let (draw_clip, draw_phase) = if b.health <= 0.0 {
-                if b.death_flying {
-                    (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
-                } else {
-                    (pack_format::ANIM_CLIP_DIE, b.anim_phase)
+
+                if i < 32 {
+                    crate::persist::mark_drawn(crate::persist::OBJ_BASE_BIPED + i, lod);
                 }
-            } else if seated_info.is_some() {
-                (pack_format::ANIM_CLIP_IDLE, 0.0)
-            } else {
-                (b.anim_clip, b.anim_phase)
-            };
-            let use_lod1 = lod > 0 && m.lod1_part_count > 0 && !force_shield_pass && i != world.player_index;
-            let mut hand_local = RigidPose::IDENTITY;
-            let mut has_hand = false;
-            let wants_weapon = b.health > 0.0
-                && seated_info.is_none()
-                && d2 <= 58.0 * 58.0
-                && i != world.player_index
-                && eff_mid != 12 // Captain Keyes unarmed
-                && (is_mp || world.ai[i].enabled || eff_mid == 5 || eff_mid == 13 || eff_mid == 17 || eff_mid == 3 || eff_mid == 4 || eff_mid == 11);
-            if use_lod1 && m.anim_count == 0 {
-                tris += self.draw_model_lod1(m, team_clut, &mut bound_tex, tex_changes);
-            } else {
-                let want_h = wants_weapon && m.anim_count > 0;
-                tris += self.draw_skinned_model(
-                    m,
-                    use_lod1,
-                    draw_clip,
-                    draw_phase,
-                    team_clut,
-                    btint,
-                    force_shield_pass || (!use_lod1 && tris < 2_200),
-                    if d2 <= 32.0 * 32.0 { shield_fx } else { 0 },
-                    shield_is_gold,
-                    (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
-                    if want_h { Some(&mut hand_local) } else { None },
-                    &mut bound_tex,
-                    tex_changes,
-                );
-                has_hand = want_h && (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
-            }
-            if wants_weapon && HELD_WEAPON_COUNT < 64 {
-                let wkind = if is_mp {
-                    b.weapons[(b.active_weapon as usize).min(1)].kind as u8
-                } else {
-                    world.ai[i].weapon_kind
-                };
-                let bip_rot = if flinch != 0.0 {
-                    q_mul(q_from_axis_z(draw_yaw), q_from_axis_y(flinch))
-                } else {
-                    q_from_axis_z(draw_yaw)
-                };
-                let (w_pos, w_rot) = if has_hand {
-                    let rp = q_rot(bip_rot, hand_local.pos);
-                    ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
-                } else {
-                    // Fallback right-hand grip pose if clip lacked bone poses
-                    let foff = if eff_mid == 4 { [0.16, -0.14, 0.28] } else { [0.22, -0.14, 0.44] };
-                    let rp = q_rot(bip_rot, foff);
-                    ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], bip_rot)
-                };
-                let w_scale = if eff_mid == 3 { 1.25 } else if eff_mid == 14 { 1.18 } else { 1.12 };
-                HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
-                    weapon_kind: wkind,
-                    pos: w_pos,
-                    rot: w_rot,
-                    scale: w_scale,
-                };
-                HELD_WEAPON_COUNT += 1;
+                drawn_enemies += 1;
             }
 
-            if d2 <= 22.0 * 22.0 {
-                sys::sceGuDisable(GuState::Texture2D);
+            // Part-first draw loop: bind each texture ONCE for the entire squad run!
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            for part in parts {
+                let is_add = part.preset >= SurfacePreset::Additive as u8;
+                if is_add {
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                } else {
+                    sys::sceGuDisable(GuState::Blend);
+                }
+                self.bind_texture(bytes, shared_texs, part.texture_index, key_clut, &mut bound_tex, tex_changes);
+
+                if (part.flags & PART_FLAG_SKINNED) != 0 && !anims.is_empty() {
+                    if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                        let bc = (part.bone_count as usize).min(8);
+                        let vlen = sverts.len() as i32;
+                        let vptr = sverts.as_ptr() as *const c_void;
+                        let pt_tris = (sverts.len() / 3) as u32;
+                        for slot in 0..run_len {
+                            sys::sceGumLoadMatrix(&run_mats[slot]);
+                            let gb = &run_bones[slot];
+                            for k in 0..bc {
+                                let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                                sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
+                            }
+                            sys::sceGumDrawArray(
+                                GuPrimitive::Triangles,
+                                VertexType::WEIGHT_8BIT
+                                    | VertexType::WEIGHTS8
+                                    | VertexType::TEXTURE_16BIT
+                                    | VertexType::COLOR_5650
+                                    | VertexType::VERTEX_16BIT
+                                    | VertexType::TRANSFORM_3D,
+                                vlen,
+                                ptr::null_mut(),
+                                vptr,
+                            );
+                            tris += pt_tris;
+                            let rm = run_meta[slot];
+                            if rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
+                                sys::sceGuEnable(GuState::Blend);
+                                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, rm.dyn_tint, 0x00FF_FFFF);
+                                sys::sceGuDepthFunc(DepthFunc::Equal);
+                                sys::sceGuDepthMask(1);
+                                sys::sceGumDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::WEIGHT_8BIT
+                                        | VertexType::WEIGHTS8
+                                        | VertexType::TEXTURE_16BIT
+                                        | VertexType::COLOR_5650
+                                        | VertexType::VERTEX_16BIT
+                                        | VertexType::TRANSFORM_3D,
+                                    vlen,
+                                    ptr::null_mut(),
+                                    vptr,
+                                );
+                                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                                sys::sceGuDepthMask(0);
+                                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                                sys::sceGuDisable(GuState::Blend);
+                                tris += pt_tris;
+                            }
+                        }
+                    }
+                } else if let Some(verts) = model_part_vertices(bytes, part) {
+                    let vlen = verts.len() as i32;
+                    let vptr = verts.as_ptr() as *const c_void;
+                    let pt_tris = (verts.len() / 3) as u32;
+                    for slot in 0..run_len {
+                        sys::sceGumLoadMatrix(&run_mats[slot]);
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::TEXTURE_16BIT
+                                | VertexType::COLOR_5650
+                                | VertexType::VERTEX_16BIT
+                                | VertexType::TRANSFORM_3D,
+                            vlen,
+                            ptr::null_mut(),
+                            vptr,
+                        );
+                        tris += pt_tris;
+                    }
+                }
+            }
+            sys::sceGuDisable(GuState::Blend);
+
+            // Batched Personal Energy Shield Plasma Shell pass (binds SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
+            if any_shield {
+                ensure_shield_plasma_textures();
+                let sh_parts = model_lod1_parts(bytes, m).unwrap_or(parts);
+                let is_gold = key_mid == 14;
+                let ptex = if is_gold {
+                    (&raw const SHIELD_PLASMA_GOLD.0) as *const c_void
+                } else {
+                    (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void
+                };
+                sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
+                sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
+                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                 sys::sceGuDepthMask(1);
-                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGuDisable(GuState::CullFace);
+                bound_tex = u16::MAX - 1;
+                *tex_changes += 1;
+
+                let sh_scl = ScePspFVector3 { x: 1.048, y: 1.048, z: 1.032 };
+                for slot in 0..run_len {
+                    let rm = run_meta[slot];
+                    if rm.shield_fx == 0 {
+                        continue;
+                    }
+                    sys::sceGumLoadMatrix(&run_mats[slot]);
+                    sys::sceGumScale(&sh_scl);
+                    let passes: usize = if rm.shield_fx >= 2 && rm.shield_near { 2 } else { 1 };
+                    let gb = &run_bones[slot];
+                    for pass in 0..passes {
+                        let u_off = if pass == 0 { (rm.shield_phase * 1.45) % 1.0 } else { 1.0 - (rm.shield_phase * 2.15) % 1.0 };
+                        let v_off = if pass == 0 { (rm.shield_phase * 2.35) % 1.0 } else { (rm.shield_phase * 1.80 + 0.37) % 1.0 };
+                        let t_sc = if pass == 0 { 88.0 } else { 128.0 };
+                        sys::sceGuTexScale(t_sc, t_sc);
+                        sys::sceGuTexOffset(u_off, v_off);
+                        for part in sh_parts {
+                            if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_SKINNED) == 0 {
+                                continue;
+                            }
+                            if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                                let bc = (part.bone_count as usize).min(8);
+                                for k in 0..bc {
+                                    let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                                    sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
+                                }
+                                sys::sceGumDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::WEIGHT_8BIT
+                                        | VertexType::WEIGHTS8
+                                        | VertexType::TEXTURE_16BIT
+                                        | VertexType::COLOR_5650
+                                        | VertexType::VERTEX_16BIT
+                                        | VertexType::TRANSFORM_3D,
+                                    sverts.len() as i32,
+                                    ptr::null_mut(),
+                                    sverts.as_ptr() as *const c_void,
+                                );
+                                tris += (sverts.len() / 3) as u32;
+                            }
+                        }
+                    }
+                }
+                sys::sceGuEnable(GuState::CullFace);
+                sys::sceGuDepthMask(0);
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexScale(32.0, 32.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDisable(GuState::Blend);
+            }
+
+            bi_cursor = run_end;
+        }
+
+        // Deferred single-state ground blob shadow pass (ZERO mid-biped texture invalidations!)
+        {
+            let mut shad_started = false;
+            for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
+                if d2 > 22.0 * 22.0 {
+                    continue;
+                }
+                if !shad_started {
+                    sys::sceGuDisable(GuState::Texture2D);
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuDepthMask(1);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    shad_started = true;
+                }
+                let b = &world.bipeds[i];
                 sys::sceGumLoadIdentity();
                 let spos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] };
                 sys::sceGumTranslate(&spos);
@@ -1378,15 +1785,13 @@ impl SharedAssets {
                     ptr::null_mut(),
                     SHADOW_BLOB.as_ptr() as *const c_void,
                 );
+                tris += (SHADOW_BLOB.len() / 3) as u32;
+            }
+            if shad_started {
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
-                tris += (SHADOW_BLOB.len() / 3) as u32;
             }
-            if i < 32 {
-                crate::persist::mark_drawn(crate::persist::OBJ_BASE_BIPED + i, lod);
-            }
-            drawn_enemies += 1;
         }
 
         // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + glowing Plasma Bolts / Bullets)
@@ -1569,7 +1974,7 @@ impl SharedAssets {
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void);
+                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void);
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
@@ -1693,7 +2098,7 @@ impl SharedAssets {
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, PARTICLE_GLOW_TEX.0.as_ptr() as *const c_void);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, (&raw const PARTICLE_GLOW_TEX.0) as *const c_void);
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);

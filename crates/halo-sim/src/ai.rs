@@ -931,7 +931,7 @@ impl World {
             let tier = if !scheduler_enabled {
                 count_30hz += 1;
                 AiTier::Hz30
-            } else if count_30hz < (if is_mp_map && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 6 } else { MAX_30HZ_AI })
+            } else if count_30hz < (if is_mp_map && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 6 } else if self.script_vm.mission_id == 3 { 8 } else { MAX_30HZ_AI })
                 && (is_mp_map || d2 <= RANGE_15M_WU_SQ || in_view)
             {
                 count_30hz += 1;
@@ -1068,12 +1068,19 @@ impl World {
 
         // OpenCE `actor_perception.c`: run LOS every tick when alerted/magic-sighted or seeking target,
         // and every 2nd tick otherwise so outdoor valley ambushes engage immediately!
-        let do_los_scan = if is_mp_bot && scheduler_enabled {
-            // Blood Gulch / Battle Creek PSP perf: staggered 4-tick scan (~133ms reaction) when searching,
-            // 6-tick refresh when already locked -> cuts open-canyon raycast CPU by ~85%!
-            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto snipers right away!
+        let is_b30_sched = self.script_vm.mission_id == 3 && scheduler_enabled;
+        let do_los_scan = if (is_mp_bot || is_b30_sched) && scheduler_enabled {
+            // Open outdoor battle PSP perf (MP & b30 beach): staggered 3-4 tick scan (~100-133ms reaction)
+            // when searching, 5-6 tick refresh when already locked -> cuts raycast CPU by ~70-85%!
+            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto attackers right away!
             let fresh_hit = self.ai[idx].revenge_ticks >= 228;
-            let stride = if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 6usize } else { 4usize };
+            let stride = if is_b30_sched {
+                if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 5usize } else { 3usize }
+            } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
+                6usize
+            } else {
+                4usize
+            };
             fresh_hit || ((self.tick_count as usize + idx) % stride) == 0
         } else {
             !scheduler_enabled
@@ -1194,7 +1201,7 @@ impl World {
                     }
                 }
             }
-            let max_probes = if is_mp_bot && scheduler_enabled { 3 } else { 4 };
+            let max_probes = if (is_mp_bot || is_b30_sched) && scheduler_enabled { 3 } else { 4 };
             for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;

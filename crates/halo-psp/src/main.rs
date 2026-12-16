@@ -185,6 +185,8 @@ static mut BSP_VIS_PAIRS: [(usize, f32); 256] = [(0, 0.0); 256];
 static mut BSP_VIS_CLUSTERS: [usize; 256] = [0; 256];
 static mut BSP_FT_ORDER: [(usize, f32); 256] = [(0, 0.0); 256];
 static mut BSP_FAR_LIST: [usize; 256] = [0; 256];
+static mut BSP_NEAR_TILE_CMDS: [(u16, u16, u16); 1024] = [(0, 0, 0); 1024];
+static mut PROP_COL_GRID: halo_sim::collision::PropCollisionGrid = halo_sim::collision::PropCollisionGrid::EMPTY;
 
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
@@ -1634,6 +1636,13 @@ unsafe fn psp_main_inner() {
         let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
         let bg_snap = world.broken_glass;
         let bg_cnt = world.broken_glass_count as usize;
+        let prop_grid_ref = {
+            let g = &mut *(&raw mut PROP_COL_GRID);
+            if !prop_col_bytes.is_empty() && !g.matches(prop_col_bytes, cur_bsp_mask) {
+                g.rebuild(prop_col_bytes, cur_bsp_mask);
+            }
+            &*(&raw const PROP_COL_GRID)
+        };
         let col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
@@ -1642,6 +1651,7 @@ unsafe fn psp_main_inner() {
         } else {
             CollisionWorld::EMPTY
         }.with_props(prop_col_bytes, cur_bsp_mask)
+         .with_prop_grid(prop_grid_ref)
          .with_broken_glass(&bg_snap[..bg_cnt]);
 
         // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
@@ -1950,6 +1960,13 @@ unsafe fn psp_main_inner() {
         let active_pack = streamer.active_bytes();
         let prop_col_bytes = prop_renderer::loaded_prop_bytes();
         let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
+        let prop_grid_ref2 = {
+            let g = &mut *(&raw mut PROP_COL_GRID);
+            if !prop_col_bytes.is_empty() && !g.matches(prop_col_bytes, cur_bsp_mask) {
+                g.rebuild(prop_col_bytes, cur_bsp_mask);
+            }
+            &*(&raw const PROP_COL_GRID)
+        };
         let col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
@@ -1958,6 +1975,7 @@ unsafe fn psp_main_inner() {
         } else {
             CollisionWorld::EMPTY
         }.with_props(prop_col_bytes, cur_bsp_mask)
+         .with_prop_grid(prop_grid_ref2)
          .with_broken_glass(&world.broken_glass[..world.broken_glass_count as usize]);
         let _ = t_sim_start;
 
@@ -2083,8 +2101,8 @@ unsafe fn psp_main_inner() {
                 // matches retail Halo CE blue-lavender hazy island opening while masking the far side of the island!
                 (0.04f32, 95.0f32, 215.0f32, 228.0f32)
             } else {
-                // Inside Echo 419 approaching beach (t=10.5..34s): exact same fog_end as beach gameplay -> zero transition pop!
-                (0.04f32, 48.0f32, 138.0f32, 148.0f32)
+                // Inside Echo 419 approaching beach (t=10.5..34s): exact same coastal mist as beach gameplay -> zero transition pop!
+                (0.04f32, 40.0f32, 104.0f32, 112.0f32)
             }
         } else if hs_cam_active && is_outdoor && active_mission_id == 1 {
             // Halo (a30) canyon flyover cutscene: gentle alpine mist softens distant mountain-ridge trees
@@ -2096,7 +2114,8 @@ unsafe fn psp_main_inner() {
             (0.015f32, 95.0f32, 100.0f32, 100.0f32)
         } else if is_outdoor {
             if active_mission_id == 3 {
-                (0.48f32, 48.0f32 * zoom_mul, 138.0f32 * zoom_mul, 148.0f32 * zoom_mul)
+                // Silent Cartographer coastal sea-mist: keeps beach, arch & ocean sharp while dissolving far side of island
+                (0.48f32, 40.0f32 * zoom_mul, 104.0f32 * zoom_mul, 112.0f32 * zoom_mul)
             } else if active_mission_id == 1 {
                 // Halo (a30): alpine valley mist starts past close combat (28 wu) and reaches 100% opaque at 94 wu,
                 // smoothly dissolving distant mountain-rise pine trees & ridges while halving far prop/BSP GE load!
@@ -2566,7 +2585,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 12_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 9_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2723,7 +2742,7 @@ unsafe fn psp_main_inner() {
                         let (sw_out, sw_in) = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                             (50.0f32, 40.0f32)
                         } else if active_mission_id == 3 {
-                            (70.0f32, 58.0f32)
+                            (52.0f32, 42.0f32)
                         } else {
                             (95.0f32, 82.0f32)
                         };
@@ -2757,6 +2776,9 @@ unsafe fn psp_main_inner() {
                         }
                         let far_list = &mut *(&raw mut BSP_FAR_LIST);
                         let mut far_list_len = 0usize;
+                        let near_cmds = &mut *(&raw mut BSP_NEAR_TILE_CMDS);
+                        let mut near_cmd_cnt = 0usize;
+                        let is_bg_or_b30 = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID || active_mission_id == 3;
                         for &(ti, depth) in &ft_order[..ft_cnt] {
                             let tile = &far_tiles[ti];
                             if tile_is_far[ti] {
@@ -2766,62 +2788,99 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else { 58.0 };
+                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else { 6_000 }
+                                && (near_tile_tris > if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 { 3_800 } else { 6_000 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
-                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 16.0 } else { 10.0 }
-                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else { 72.0 }));
+                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_bg_or_b30 { 16.0 } else { 10.0 }
+                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else if active_mission_id == 3 { 48.0 } else { 72.0 }));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
                                     far_list_len += 1;
                                 }
                             } else if let Some(batches) = far_tile_near_batches(bytes, tile) {
+                                for (bi, b) in batches.iter().enumerate() {
+                                    near_tile_tris += b.vertex_count / 3;
+                                    if near_cmd_cnt < near_cmds.len() {
+                                        near_cmds[near_cmd_cnt] = (b.texture_index, ti as u16, bi as u16);
+                                        near_cmd_cnt += 1;
+                                    }
+                                }
+                            }
+                        }
+                        // Sort near-tile batches by `(texture_index, tile_idx)` so sand/grass/cliff textures
+                        // bind ONCE per frame instead of thrashing across 30-50 terrain tiles on PSP-3000 GE!
+                        {
+                            let mut gap = near_cmd_cnt / 2;
+                            while gap > 0 {
+                                let mut i = gap;
+                                while i < near_cmd_cnt {
+                                    let tmp = near_cmds[i];
+                                    let tmp_k = ((tmp.0 as u32) << 16) | (tmp.1 as u32);
+                                    let mut j = i;
+                                    while j >= gap {
+                                        let prev = near_cmds[j - gap];
+                                        let prev_k = ((prev.0 as u32) << 16) | (prev.1 as u32);
+                                        if prev_k > tmp_k {
+                                            near_cmds[j] = prev;
+                                            j -= gap;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    near_cmds[j] = tmp;
+                                    i += 1;
+                                }
+                                gap /= 2;
+                            }
+                        }
+                        let mut bound_ntile = u16::MAX;
+                        for &(tidx, ti_u16, bi_u16) in &near_cmds[..near_cmd_cnt] {
+                            let tile = &far_tiles[ti_u16 as usize];
+                            let Some(batches) = far_tile_near_batches(bytes, tile) else { continue };
+                            let b = &batches[bi_u16 as usize];
+                            if tidx != bound_tex {
+                                if (tidx as usize) < textures.len()
+                                    && (tidx as usize) < MAX_CACHED_TEXTURES
+                                    && !tex_pixel_ptrs[tidx as usize].is_null()
+                                {
+                                    let tx = &textures[tidx as usize];
+                                    bind_bsp_texture(bytes, tx, tex_pixel_ptrs[tidx as usize]);
+                                    texture_changes += 1;
+                                } else {
+                                    sys::sceGuDisable(GuState::Texture2D);
+                                }
+                                bound_tex = tidx;
+                            }
+                            if let Some(verts) = batch_vertices(bytes, b) {
                                 let tile_needs_clip = near_clip::aabb_crosses_near(
                                     tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 1.2,
                                 );
-                                if !tile_needs_clip {
-                                    sys::sceGumMatrixMode(MatrixMode::Model);
-                                    sys::sceGumLoadIdentity();
-                                    let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
-                                    let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
-                                    sys::sceGumTranslate(&trans);
-                                    sys::sceGumScale(&scl);
-                                }
-                                for b in batches {
-                                    if b.texture_index != bound_tex {
-                                        if (b.texture_index as usize) < textures.len()
-                                            && (b.texture_index as usize) < MAX_CACHED_TEXTURES
-                                            && !tex_pixel_ptrs[b.texture_index as usize].is_null()
-                                        {
-                                            let tx = &textures[b.texture_index as usize];
-                                            bind_bsp_texture(bytes, tx, tex_pixel_ptrs[b.texture_index as usize]);
-                                            texture_changes += 1;
-                                        } else {
-                                            sys::sceGuDisable(GuState::Texture2D);
-                                        }
-                                        bound_tex = b.texture_index;
+                                if tile_needs_clip {
+                                    triangles_drawn += near_clip::draw_clipped_pack_tris(
+                                        verts, tile.center, tile.scale, &frustum.planes,
+                                    );
+                                    bound_ntile = u16::MAX;
+                                } else {
+                                    if ti_u16 != bound_ntile {
+                                        sys::sceGumMatrixMode(MatrixMode::Model);
+                                        sys::sceGumLoadIdentity();
+                                        let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
+                                        let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
+                                        sys::sceGumTranslate(&trans);
+                                        sys::sceGumScale(&scl);
+                                        bound_ntile = ti_u16;
                                     }
-                                    if let Some(verts) = batch_vertices(bytes, b) {
-                                        let nt = if tile_needs_clip {
-                                            near_clip::draw_clipped_pack_tris(
-                                                verts, tile.center, tile.scale, &frustum.planes,
-                                            )
-                                        } else {
-                                            sys::sceGumDrawArray(
-                                                GuPrimitive::Triangles,
-                                                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
-                                                verts.len() as i32,
-                                                ptr::null_mut(),
-                                                verts.as_ptr() as *const c_void,
-                                            );
-                                            (verts.len() / 3) as u32
-                                        };
-                                        near_tile_tris += nt;
-                                        triangles_drawn += nt;
-                                    }
+                                    sys::sceGumDrawArray(
+                                        GuPrimitive::Triangles,
+                                        VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                                        verts.len() as i32,
+                                        ptr::null_mut(),
+                                        verts.as_ptr() as *const c_void,
+                                    );
+                                    triangles_drawn += (verts.len() / 3) as u32;
                                 }
                             }
                         }
