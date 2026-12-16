@@ -440,6 +440,8 @@ pub struct Biped {
     pub death_flying: bool,
     /// True after the single Halo CE ground-slam skip bounce so landed corpses settle permanently static.
     pub death_bounced: bool,
+    /// OpenCE `player->teleporter_index`: `0` = unlocked, `1..=4` = locked on `teleporters[val - 1]` until stepping > 1.35 wu away.
+    pub teleporter_lock: u8,
 }
 
 impl Biped {
@@ -521,6 +523,7 @@ impl Biped {
         overshield_charge_ticks: 0,
         death_flying: false,
         death_bounced: false,
+        teleporter_lock: 0,
     };
 
     pub fn wake(&mut self) {
@@ -676,8 +679,11 @@ pub enum ProjectileKind {
     OverchargedPlasma = 5,
     /// Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar.
     FuelRod = 6,
-    /// Halo CE M41 SPNKr Rocket Launcher warhead (12.0 wu/s, 4.4 wu splash, flips vehicles).
+    /// Halo CE M41 SPNKr Rocket Launcher warhead (14.5 wu/s, 4.2 wu splash, flips vehicles).
     Rocket = 7,
+    /// Authentic Halo CE SRS99C-S2 AM Sniper Rifle ballistic bullet (`bloodgulch.map` `sniper bullet.proj`:
+    /// `initial_velocity = 33.3333 wu/tick = 1000.0 wu/s`, true tick-by-tick swept air travel + live vapor contrail!).
+    SniperBullet = 8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -690,6 +696,8 @@ pub struct Projectile {
     pub vel: [f32; 3],
     pub fuse_ticks: u16,
     pub bounced: bool,
+    /// True on the exact tick a ballistic round leaves the barrel (OpenCE `objects_update` first sweep runs on tick `T+1`).
+    pub just_spawned: bool,
     /// For sticky Plasma Grenades: stuck biped index (`-1` = unstuck, `-2` = stuck to static world geometry).
     pub stuck_biped: i16,
     pub stuck_offset: [f32; 3],
@@ -705,8 +713,31 @@ impl Projectile {
         vel: [0.0; 3],
         fuse_ticks: 0,
         bounced: false,
+        just_spawned: false,
         stuck_biped: -1,
         stuck_offset: [0.0; 3],
+    };
+}
+
+/// Retail Halo CE Multiplayer Teleporter pair (`scnr.netgame_flags` `teleport_from` -> `teleport_to`).
+pub const MAX_TELEPORTERS: usize = 4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Teleporter {
+    pub active: bool,
+    pub from_pos: [f32; 3],
+    pub from_yaw: f32,
+    pub to_pos: [f32; 3],
+    pub to_yaw: f32,
+}
+
+impl Teleporter {
+    pub const EMPTY: Self = Self {
+        active: false,
+        from_pos: [0.0; 3],
+        from_yaw: 0.0,
+        to_pos: [0.0; 3],
+        to_yaw: 0.0,
     };
 }
 
@@ -968,6 +999,11 @@ pub struct World {
     pub announcer_queue: [u16; 4],
     pub announcer_q_len: u8,
     pub announcer_cd_ticks: u8,
+    /// Retail Blood Gulch & Battle Creek teleporter pairs (`scnr.netgame_flags`).
+    pub teleporters: [Teleporter; MAX_TELEPORTERS],
+    pub teleporter_count: u8,
+    /// OpenCE `game_engine.c:4030`: 1.0s emerald-green teleporter arrival screen flash countdown (`0..=26`).
+    pub teleport_flash_ticks: u8,
 }
 
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
@@ -1143,6 +1179,9 @@ impl World {
             announcer_queue: [0; 4],
             announcer_q_len: 0,
             announcer_cd_ticks: 0,
+            teleporters: [Teleporter::EMPTY; MAX_TELEPORTERS],
+            teleporter_count: 0,
+            teleport_flash_ticks: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -1198,6 +1237,7 @@ impl World {
                     vel,
                     fuse_ticks,
                     bounced: false,
+                    just_spawned: kind == ProjectileKind::SniperBullet,
                     stuck_biped: -1,
                     stuck_offset: [0.0; 3],
                 };
@@ -2251,6 +2291,7 @@ impl World {
             self.last_shot_hit = false;
             self.aim_assist_active = false;
             self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
+        self.teleport_flash_ticks = self.teleport_flash_ticks.saturating_sub(1);
             self.tick_count = self.tick_count.wrapping_add(1);
             return;
         }
@@ -2272,6 +2313,7 @@ impl World {
         self.last_shot_hit = false;
         self.aim_assist_active = false;
         self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
+        self.teleport_flash_ticks = self.teleport_flash_ticks.saturating_sub(1);
 
         // 0. Phase 6: Step vehicles (enter/exit, Warthog driving/turret/AI gunner, Banshee flight, dropships)
         self.step_vehicles(cv, col);
@@ -2783,6 +2825,22 @@ impl World {
                         }
                         Err(wh) => {
                             self.spawn_particle(wh.point, [wh.normal[0] * 0.9, wh.normal[1] * 0.9, wh.normal[2] * 0.9], 0xFFFF_48FF, 0.06, 5);
+                        }
+                    }
+                } else if wkind == WeaponKind::SniperRifle {
+                    // Authentic Halo CE SRS99C-S2 AM Sniper Rifle ballistic projectile (`bloodgulch.map`
+                    // `weapons\sniper rifle\sniper bullet.proj`: `initial_velocity = 33.3333 wu/tick = 1000.0 wu/s`,
+                    // OpenCE `projectiles.c` tick-by-tick air travel -> requires leading moving targets across Blood Gulch!).
+                    self.emit_sound(eye, 48.0, TEAM_HUMAN);
+                    let svel = [shot_dir[0] * 1000.0, shot_dir[1] * 1000.0, shot_dir[2] * 1000.0];
+                    match self.safe_muzzle_pos(eye, shot_dir, 0.22, 0.04, col) {
+                        Ok(muzzle) => {
+                            let _ = self.spawn_projectile(ProjectileKind::SniperBullet, pi as u16, muzzle, svel, 7);
+                            self.spawn_particle(muzzle, [shot_dir[0] * 1.4, shot_dir[1] * 1.4, 0.14], 0xD8FF_F4DC, 0.055, 8);
+                        }
+                        Err(wh) => {
+                            self.add_decal(wh.point, wh.normal);
+                            self.spawn_particle(wh.point, [wh.normal[0] * 1.2, wh.normal[1] * 1.2, wh.normal[2] * 1.2 + 0.4], 0xFFE8_E0C8, 0.055, 6);
                         }
                     }
                 } else {
@@ -3627,7 +3685,12 @@ impl World {
             }
         }
 
-        // 3. Integrate active projectiles (grenades bounce & detonate; plasma bolts, bullets & homing needles)
+        // 2b. Authentic Halo CE Multiplayer Teleporters (OpenCE `game_engine_update_teleporter`, Blood Gulch & Battle Creek)
+        if self.teleporter_count > 0 {
+            self.step_teleporters(col);
+        }
+
+        // 3. Integrate active projectiles (grenades bounce & detonate; sniper bullets, plasma bolts, bullets & homing needles)
         for i in 0..MAX_PROJECTILES {
             if !self.projectiles[i].active {
                 continue;
@@ -3640,6 +3703,138 @@ impl World {
                 TEAM_HUMAN
             };
 
+            if p.kind == ProjectileKind::SniperBullet {
+                if p.just_spawned {
+                    p.just_spawned = false;
+                    self.projectiles[i] = p;
+                    continue;
+                }
+                let raw_step = [p.vel[0] * DT, p.vel[1] * DT, p.vel[2] * DT];
+                let step_len = sqrtf_approx(raw_step[0] * raw_step[0] + raw_step[1] * raw_step[1] + raw_step[2] * raw_step[2]).min(33.34);
+                if step_len <= 1e-4 {
+                    self.projectiles[i].active = false;
+                    continue;
+                }
+                let dir = [raw_step[0] / step_len, raw_step[1] / step_len, raw_step[2] / step_len];
+                let world_hit = self.raycast_all(p.pos, dir, step_len, col);
+                let max_bt = world_hit.map_or(step_len, |h| h.t);
+
+                let mut hit_b: Option<(usize, f32, bool)> = None;
+                for (bi, tb) in self.bipeds.iter().enumerate() {
+                    if bi == owner_idx || !tb.active || tb.health <= 0.0 {
+                        continue;
+                    }
+                    let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule();
+                    let hr = base_hr * 0.44;
+                    let z0 = tb.pos[2] + z_lo;
+                    let seg_len = (z_hi - z_lo).max(0.01);
+                    let wx = p.pos[0] - tb.pos[0];
+                    let wy = p.pos[1] - tb.pos[1];
+                    let wz = p.pos[2] - z0;
+                    let b_dot = dir[2];
+                    let d_w = dir[0] * wx + dir[1] * wy + dir[2] * wz;
+                    let denom = 1.0 - b_dot * b_dot;
+                    let s_seg = if denom > 1e-5 {
+                        ((wz - b_dot * d_w) / denom).clamp(0.0, seg_len)
+                    } else if b_dot < 0.0 {
+                        seg_len
+                    } else {
+                        0.0
+                    };
+                    let qx = tb.pos[0] - p.pos[0];
+                    let qy = tb.pos[1] - p.pos[1];
+                    let qz = (z0 + s_seg) - p.pos[2];
+                    let proj = qx * dir[0] + qy * dir[1] + qz * dir[2];
+                    if proj <= 0.0 || proj > max_bt + hr {
+                        continue;
+                    }
+                    let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
+                    let is_head_zone = (z0 + s_seg) >= (tb.pos[2] + head_off_c);
+                    let eff_hr = if is_head_zone { base_hr * 0.30 } else { hr };
+                    let hr2 = eff_hr * eff_hr;
+                    if perp_sq <= hr2 {
+                        let half_chord = sqrtf_approx((hr2 - perp_sq).max(0.0));
+                        let entry_t = (proj - half_chord).max(0.01);
+                        let behind_cover = world_hit.is_some() && proj > max_bt;
+                        if !behind_cover && entry_t <= max_bt && hit_b.map_or(true, |(_, bt, _)| entry_t < bt) {
+                            let hit_z = p.pos[2] + dir[2] * entry_t;
+                            let is_hs = hit_z >= tb.pos[2] + head_off_c;
+                            hit_b = Some((bi, entry_t, is_hs));
+                        }
+                    }
+                }
+
+                let seg_end = hit_b.map(|(_, t, _)| t).unwrap_or(max_bt);
+                let wisps = ((seg_end / 4.5) as usize).clamp(1, 7);
+                for si in 1..=wisps {
+                    let frac = (si as f32) / (wisps as f32);
+                    let ds = frac * seg_end;
+                    let tp = [p.pos[0] + dir[0] * ds, p.pos[1] + dir[1] * ds, p.pos[2] + dir[2] * ds - 0.03];
+                    self.spawn_particle(tp, [0.0, 0.0, 0.10], 0xD8FF_F4DC, 0.044, 15);
+                }
+
+                if let Some((ti, hit_t, is_headshot)) = hit_b {
+                    let hp = [p.pos[0] + dir[0] * hit_t, p.pos[1] + dir[1] * hit_t, p.pos[2] + dir[2] * hit_t];
+                    let prev_sh = self.bipeds[ti].shield;
+                    let prev_hp = self.bipeds[ti].health;
+                    let mut blocked_by_jackal = false;
+                    if self.ai[ti].actor_kind == ai::ACTOR_JACKAL
+                        && !is_headshot
+                        && prev_sh > 0.0
+                        && self.bipeds[ti].flinch_ticks == 0
+                    {
+                        let (jy_s, jy_c) = sim_sin_cos(self.bipeds[ti].yaw);
+                        let to_s_x = p.pos[0] - self.bipeds[ti].pos[0];
+                        let to_s_y = p.pos[1] - self.bipeds[ti].pos[1];
+                        let jl = sqrtf_approx(to_s_x * to_s_x + to_s_y * to_s_y).max(1e-4);
+                        if (to_s_x * jy_c + to_s_y * jy_s) / jl > 0.40 {
+                            blocked_by_jackal = true;
+                        }
+                    }
+                    if blocked_by_jackal {
+                        self.spawn_particle(hp, [-dir[0] * 1.4, -dir[1] * 1.4, 0.8], 0xFFFF_C840, 0.085, 7);
+                        self.audio_queue.push_3d(pack_format::SoundId::ShieldHit, hp, 0.85);
+                        self.notify_ai_damaged(ti, owner_idx, 12.0, prev_sh);
+                    } else {
+                        let dmg = if is_headshot { WEAPON_SNIPER.damage * 3.0 } else { WEAPON_SNIPER.damage };
+                        self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
+                        if owner_idx == self.player_index {
+                            self.last_shot_hit = true;
+                        }
+                        if prev_sh > 0.0 {
+                            self.spawn_particle(hp, [-dir[0] * 1.1, -dir[1] * 1.1, 0.9], 0xFFFF_D048, 0.085, 7);
+                        } else {
+                            let bcol = if self.bipeds[ti].has_alien_blood() { 0xFFD8_3890 } else { 0xFF28_28E8 };
+                            self.spawn_particle(hp, [-dir[0] * 0.9, -dir[1] * 0.9, 1.0], bcol, 0.075, 8);
+                        }
+                        if ti == self.player_index {
+                            self.last_damage_dir = [-dir[0], -dir[1]];
+                            self.last_damage_ticks = 22;
+                        } else {
+                            self.notify_ai_damaged(ti, owner_idx, dmg, prev_sh);
+                        }
+                        self.emit_damage_audio(ti, prev_sh, prev_hp);
+                        if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            self.record_kill_and_blood(owner_idx, ti, col);
+                        }
+                    }
+                    self.projectiles[i].active = false;
+                } else if let Some(wh) = world_hit {
+                    self.add_decal(wh.point, wh.normal);
+                    self.spawn_particle(wh.point, [wh.normal[0] * 1.4, wh.normal[1] * 1.4, wh.normal[2] * 1.4 + 0.5], 0xFFE8_E0C8, 0.055, 6);
+                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.65);
+                    self.projectiles[i].active = false;
+                } else {
+                    p.pos = [p.pos[0] + dir[0] * step_len, p.pos[1] + dir[1] * step_len, p.pos[2] + dir[2] * step_len];
+                    if p.fuse_ticks > 1 {
+                        p.fuse_ticks -= 1;
+                        self.projectiles[i] = p;
+                    } else {
+                        self.projectiles[i].active = false;
+                    }
+                }
+                continue;
+            }
             if matches!(p.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade) {
                 let is_plasma = p.kind == ProjectileKind::PlasmaGrenade;
                 if is_plasma && p.stuck_biped >= 0 && (p.stuck_biped as usize) < MAX_BIPEDS && self.bipeds[p.stuck_biped as usize].active {
@@ -4561,6 +4756,24 @@ impl World {
         self.spawn_pos = p_pos;
         self.spawn_facing = p_yaw;
 
+        // Exact retail `bloodgulch.map` `scnr.netgame_flags` teleporters (Red & Blue rooftop arches -> mid-canyon exit pads)!
+        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
+        self.teleporters[0] = Teleporter {
+            active: true,
+            from_pos: [95.58, -155.45, 1.81],
+            from_yaw: 1.587,
+            to_pos: [82.83, -114.53, 0.70],
+            to_yaw: 3.092,
+        };
+        self.teleporters[1] = Teleporter {
+            active: true,
+            from_pos: [40.06, -82.92, 1.81],
+            from_yaw: -1.577,
+            to_pos: [43.80, -126.23, 0.24],
+            to_yaw: -0.163,
+        };
+        self.teleporter_count = 2;
+
         // 2 Drivable Warthogs + 2 Drivable Ghosts (exact retail Blood Gulch Red Base & Blue Base positions!)
         let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 0.45], 2.20);
         let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
@@ -4662,6 +4875,24 @@ impl World {
         self.spawn_pos = p_pos;
         self.spawn_facing = p_yaw;
 
+        // Exact retail `beavercreek.map` `scnr.netgame_flags` bidirectional rear-base teleporters!
+        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
+        self.teleporters[0] = Teleporter {
+            active: true,
+            from_pos: [31.24, 13.81, -0.22],
+            from_yaw: core::f32::consts::PI,
+            to_pos: [-3.12, 13.68, -0.22],
+            to_yaw: 0.0,
+        };
+        self.teleporters[1] = Teleporter {
+            active: true,
+            from_pos: [-3.09, 13.68, -0.22],
+            from_yaw: 0.0,
+            to_pos: [31.27, 13.81, -0.22],
+            to_yaw: core::f32::consts::PI,
+        };
+        self.teleporter_count = 2;
+
         // 100% retail `beavercreek.map` `player_starting_locations` verified wall-free against `bsp0.hpak`!
         let t1_spawns: [([f32; 3], f32, u8); 8] = [
             ([22.41, 16.84, -0.17], -1.56, 0),
@@ -4724,6 +4955,100 @@ impl World {
     /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
     /// and respawns the player cleanly at their team base after death cam.
     /// Reset all round state (scores, K/D, bipeds, vehicles, projectiles, blood/decals, pickups) and launch a fresh MP round.
+    /// Exact OpenCE `game_engine.c:4026-4230` (`game_engine_update_teleporter`) for player & AI bots.
+    fn step_teleporters(&mut self, col: CollisionWorld<'_>) {
+        let tc = (self.teleporter_count as usize).min(MAX_TELEPORTERS);
+        if tc == 0 {
+            return;
+        }
+        let pi = self.player_index;
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                continue;
+            }
+            let bpos = self.bipeds[bi].pos;
+            let lock = self.bipeds[bi].teleporter_lock;
+            if lock > 0 {
+                let li = (lock - 1) as usize;
+                if li >= tc || !self.teleporters[li].active {
+                    self.bipeds[bi].teleporter_lock = 0;
+                } else {
+                    let fp = self.teleporters[li].from_pos;
+                    let dx = bpos[0] - fp[0];
+                    let dy = bpos[1] - fp[1];
+                    let dz = bpos[2] - fp[2];
+                    if dx * dx + dy * dy + dz * dz > 1.35 * 1.35 {
+                        self.bipeds[bi].teleporter_lock = 0;
+                    }
+                }
+            }
+            let cur_lock = self.bipeds[bi].teleporter_lock;
+            for ti in 0..tc {
+                let tp = self.teleporters[ti];
+                if !tp.active || cur_lock == (ti + 1) as u8 {
+                    continue;
+                }
+                let dx = bpos[0] - tp.from_pos[0];
+                let dy = bpos[1] - tp.from_pos[1];
+                let dz = bpos[2] - tp.from_pos[2];
+                if dx * dx + dy * dy <= 0.88 * 0.88 && dz.abs() <= 1.35 {
+                    let mut dst = tp.to_pos;
+                    if !col.tris.is_empty() {
+                        if let Some(fh) = collision::raycast_world(
+                            [dst[0], dst[1], dst[2] + 0.90],
+                            [0.0, 0.0, -1.0],
+                            3.0,
+                            col.without_props(),
+                        ) {
+                            if fh.normal[2].abs() >= 0.55 {
+                                dst[2] = fh.point[2] + 0.04;
+                            }
+                        }
+                    }
+                    let dyaw = tp.to_yaw - tp.from_yaw;
+                    let (sd, cd) = sim_sin_cos(dyaw);
+                    let old_v = self.bipeds[bi].vel;
+                    let new_vx = old_v[0] * cd - old_v[1] * sd;
+                    let new_vy = old_v[0] * sd + old_v[1] * cd;
+
+                    let mut new_lock: u8 = 0;
+                    for oi in 0..tc {
+                        if !self.teleporters[oi].active { continue; }
+                        let ox = dst[0] - self.teleporters[oi].from_pos[0];
+                        let oy = dst[1] - self.teleporters[oi].from_pos[1];
+                        let oz = dst[2] - self.teleporters[oi].from_pos[2];
+                        if ox * ox + oy * oy + oz * oz <= 1.35 * 1.35 {
+                            new_lock = (oi + 1) as u8;
+                            break;
+                        }
+                    }
+                    {
+                        let b = &mut self.bipeds[bi];
+                        b.pos = dst;
+                        b.vel = [new_vx, new_vy, 0.0];
+                        b.yaw += dyaw;
+                        b.on_ground = true;
+                        b.teleporter_lock = new_lock;
+                        b.wake();
+                    }
+                    if bi == pi {
+                        self.teleport_flash_ticks = 26;
+                        self.audio_queue.push_2d(pack_format::SoundId::TeleporterActivate, 0.95);
+                    } else {
+                        self.audio_queue.push_3d(pack_format::SoundId::TeleporterActivate, dst, 0.80);
+                    }
+                    for k in 0..6 {
+                        let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                        let (sa, ca) = sim_sin_cos(ang);
+                        self.spawn_particle([tp.from_pos[0], tp.from_pos[1], tp.from_pos[2] + 0.5], [ca * 1.6, sa * 1.6, 1.3], 0xE858_FF58, 0.14, 12);
+                        self.spawn_particle([dst[0], dst[1], dst[2] + 0.5], [ca * 1.8, sa * 1.8, 1.5], 0xF078_FF78, 0.16, 14);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn restart_mp_round(&mut self) {
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
@@ -8511,15 +8836,22 @@ mod tier2_opence_parity_tests {
         assert_eq!(w.player().zoom_level, 0, "Third zoom must un-scope to 1x");
         assert!(!w.player().scoped);
 
-        // Sniper 1-shot headshot through FULL shields!
+        // Sniper 1-shot headshot through FULL shields (with ballistic air travel over solid floor)!
+        let floor = [
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+            make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+        ];
         let mut ws = World::new([0.0, 0.0, 0.0], 0.0);
         ws.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 16 };
         ws.bipeds[0].active_weapon = 0;
+        ws.bipeds[0].scoped = true;
+        ws.bipeds[0].zoom_level = 1;
         let ei = ws.spawn_ai_actor(7, 1, 0, [15.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
         ws.bipeds[0].pitch = -0.004; // aim right at head z ~ 0.56
         let mut cf = ControlValues::default();
         cf.fire = true;
-        ws.tick_controls(cf, &[]);
+        ws.tick_controls(cf, &floor);
+        for _ in 0..3 { ws.tick_controls(ControlValues::default(), &floor); }
         assert!(ws.bipeds[ei].health <= 0.0, "Sniper Rifle headshot must 1-shot kill through full shields!");
 
         // Left D-Pad default Melee: misses enemy BEHIND player, hits enemy in front, and 1-hit back-smacks!
@@ -9767,7 +10099,12 @@ mod tier2_opence_parity_tests {
         ws.bipeds[0].yaw = 0.0;
         ws.bipeds[0].pitch = -0.002;
         ws.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
-        assert!(ws.last_shot_hit, "Dead-on 10x Sniper shot must register cleanly!");
+        let mut hit_after_flight = ws.last_shot_hit;
+        for _ in 0..4 {
+            ws.tick_controls_world(ControlValues::default(), col);
+            hit_after_flight |= ws.last_shot_hit;
+        }
+        assert!(hit_after_flight, "Dead-on 10x Sniper shot must register cleanly after air travel!");
     }
 
     #[test]
@@ -10269,7 +10606,13 @@ mod tier2_opence_parity_tests {
             ws.bipeds[0].pitch = (-0.15f32 / 95.0).atan();
             let ti = ws.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [95.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
             ws.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
-            assert!(ws.last_shot_hit, "Sniper 10x must hit cleanly at 95 wu across Blood Gulch!");
+            assert!(!ws.last_shot_hit, "Sniper at 95 wu must NOT hit instantaneously on tick 0 (true Halo CE air travel!)");
+            let mut hit_95 = false;
+            for _ in 0..5 {
+                ws.tick_controls_world(ControlValues::default(), col);
+                hit_95 |= ws.last_shot_hit;
+            }
+            assert!(hit_95, "Sniper 10x must hit cleanly at 95 wu across Blood Gulch after ~3 ticks flight!");
             assert!(ws.bipeds[ti].shield < 1.0, "Sniper must deal full 75+ damage at 95 wu with zero falloff!");
         }
 
@@ -10482,11 +10825,13 @@ mod tier2_opence_parity_tests {
             let ti = ws.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [25.0, 0.18, 0.0], core::f32::consts::PI, 0, 0).unwrap();
             ws.bipeds[0].pitch = (-0.05f32 / 25.0).atan();
             ws.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+            for _ in 0..3 { ws.tick_controls_world(ControlValues::default(), col); }
             assert!(!ws.last_shot_hit, "Sniper shot 0.18 wu wide of Spartan helmet must MISS!");
             assert_eq!(ws.bipeds[ti].shield, 75.0);
             ws.bipeds[ti].pos[1] = 0.0;
             ws.bipeds[0].fire_cooldown = 0;
             ws.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+            for _ in 0..3 { ws.tick_controls_world(ControlValues::default(), col); }
             assert!(ws.bipeds[ti].health <= 0.0, "Dead-on scoped Sniper shot must 1-shot headshot kill!");
         }
 
@@ -10569,6 +10914,83 @@ mod tier2_opence_parity_tests {
             }
             assert_eq!(wp.ai[bot].weapon_kind, 6, "MP AI bot must walk over and pick up nearby Rocket Launcher!");
             assert!(wp.pickups[0].respawn_ticks > 0, "Picked-up Rocket Launcher must start MP respawn timer!");
+        }
+    }
+
+    #[test]
+    fn bloodgulch_teleporters_and_sniper_ballistic_travel_lead_parity() {
+        let floor = [
+            make_collision_tri([-150.0, -200.0, 0.0], [200.0, -200.0, 0.0], [200.0, 100.0, 0.0]),
+            make_collision_tri([-150.0, -200.0, 0.0], [200.0, 100.0, 0.0], [-150.0, 100.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Blood Gulch Red Base rooftop teleporter `(95.58, -155.45, 1.81)` -> East Mid-Canyon `(82.83, -114.53)`!
+        {
+            let mut w = World::new([95.0, -157.5, 1.81], 1.587);
+            w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            w.mp_config.team1_bots = 0;
+            w.mp_config.team2_bots = 0;
+            w.spawn_bloodgulch_bots();
+            assert_eq!(w.teleporter_count, 2);
+            w.bipeds[0].pos = [95.58, -155.45, 1.81];
+            w.bipeds[0].yaw = 1.587;
+            w.tick_controls_world(ControlValues::default(), col);
+            let p = w.player();
+            assert!((p.pos[0] - 82.83).abs() < 0.25 && (p.pos[1] - (-114.53)).abs() < 0.25, "Player must warp to East Canyon pad! got {:?}", p.pos);
+            assert!(w.teleport_flash_ticks >= 20, "Teleporter arrival must trigger Halo CE green screen flash!");
+            assert!(w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::TeleporterActivate), "Teleporter must play retail TeleporterActivate sound!");
+        }
+
+        // 2. Battle Creek bidirectional teleporter warps cleanly & does NOT ping-pong!
+        {
+            let mut wb = World::new([22.5, 13.71, 0.0], core::f32::consts::PI);
+            wb.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            wb.mp_config.team1_bots = 0;
+            wb.mp_config.team2_bots = 0;
+            wb.spawn_battlecreek_bots();
+            assert_eq!(wb.teleporter_count, 2);
+            wb.bipeds[0].pos = [31.24, 13.81, 0.0];
+            wb.tick_controls_world(ControlValues::default(), col);
+            assert!(wb.player().pos[0] < 0.0, "Must warp from Red rear (+31) to Blue rear (-3)! pos={:?}", wb.player().pos);
+            for _ in 0..10 {
+                wb.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(wb.player().pos[0] < 0.0, "Bidirectional teleporter must NEVER ping-pong immediately!");
+        }
+
+        // 3. True Halo CE Sniper Rifle ballistic travel (`33.33 wu/tick = 1000 wu/s`):
+        //    - Target 90 wu away sprinting sideways at 3.2 wu/s -> shooting directly where they start MISSES behind them!
+        //    - Leading ahead by 3 ticks (`0.10s * 3.2 = +0.32 wu`) HEADSHOT-KILLS them on arrival!
+        {
+            let mut wm = World::new([0.0, 0.0, 0.0], 0.0);
+            wm.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 16 };
+            wm.bipeds[0].active_weapon = 0;
+            wm.bipeds[0].zoom_level = 2;
+            wm.bipeds[0].scoped = true;
+            let ti = wm.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [90.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+            wm.bipeds[0].pitch = (-0.05f32 / 90.0).atan();
+            wm.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+            assert!(!wm.last_shot_hit, "Sniper bullet must still be traveling in air on tick 0!");
+            let mut hit_no_lead = false;
+            for _ in 0..5 {
+                wm.bipeds[ti].pos[1] += 3.2 * DT;
+                wm.tick_controls_world(ControlValues::default(), col);
+                hit_no_lead |= wm.last_shot_hit;
+            }
+            assert!(!hit_no_lead, "Shooting where a fast-running target 90 wu away WAS (without leading) must MISS!");
+
+            wm.bipeds[ti].pos = [90.0, 0.0, 0.0];
+            wm.bipeds[ti].health = 75.0;
+            wm.bipeds[ti].shield = 75.0;
+            wm.bipeds[0].fire_cooldown = 0;
+            wm.bipeds[0].yaw = (0.32f32 / 90.0).atan();
+            wm.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+            for _ in 0..4 {
+                wm.bipeds[ti].pos[1] += 3.2 * DT;
+                wm.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(wm.bipeds[ti].health <= 0.0, "Leading a sprinting target 90 wu away must HEADSHOT-KILL when the Sniper bullet arrives!");
         }
     }
 

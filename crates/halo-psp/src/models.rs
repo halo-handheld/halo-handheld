@@ -1500,6 +1500,8 @@ impl SharedAssets {
                     // compact plasma teardrops, and crisp needle shards with smooth 0%-alpha tapered tails!
                     let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Rocket {
                         (0xFF30_A4FFu32, 0.055f32, 0.068f32)
+                    } else if p.kind == ProjectileKind::SniperBullet {
+                        (0xF0D8_F4FFu32, 0.008f32, 0.011f32)
                     } else if p.kind == ProjectileKind::Needle {
                         (0xCCFF_58FFu32, 0.020f32, 0.011f32)
                     } else if p.kind == ProjectileKind::PlasmaBolt {
@@ -1541,6 +1543,127 @@ impl SharedAssets {
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                 tris += (wi / 3) as u32;
+            }
+        }
+
+        // 2b. Iconic Halo CE Glowing Emerald-Green 3D Teleporter Portals (Blood Gulch rooftops & exit pads, Battle Creek arches)!
+        let tp_cnt = (world.teleporter_count as usize).min(halo_sim::MAX_TELEPORTERS);
+        if tp_cnt > 0 {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct TpVert {
+                u: f32,
+                v: f32,
+                color: u32,
+                x: f32,
+                y: f32,
+                z: f32,
+            }
+            // Up to 3 quads (18 verts) per teleporter: 2 swirling portal curtains in arch + 1 exit pad glow!
+            let tp_verts = sys::sceGuGetMemory((tp_cnt * 18 * core::mem::size_of::<TpVert>()) as i32) as *mut TpVert;
+            if !tp_verts.is_null() {
+                ensure_shield_plasma_textures();
+                sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, SHIELD_PLASMA_CYAN.0.as_ptr() as *const c_void);
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                sys::sceGuDepthMask(1);
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+
+                let t_anim = (world.tick_count as f32) * 0.033;
+                let pulse = 0.86 + 0.14 * halo_sim::sim_sin_cos(t_anim * 4.2).0;
+                let a1 = ((218.0 * pulse) as u32).min(245);
+                let a2 = ((165.0 * pulse) as u32).min(210);
+                let col_outer = (a1 << 24) | 0x0034_FF48; // Rich Halo CE emerald green (ABGR)
+                let col_core = (a2 << 24) | 0x0088_FFA8;  // Bright swirling energy core
+                let col_pad = (((175.0 * pulse) as u32).min(220) << 24) | 0x0038_FF50;
+                let mut wi = 0usize;
+
+                for ti in 0..tp_cnt {
+                    let tp = world.teleporters[ti];
+                    if !tp.active { continue; }
+                    let (sy, cy) = halo_sim::sim_sin_cos(tp.from_yaw);
+                    // Fit snugly inside the inner stone teleporter arch opening (zero overhang!)
+                    let sx = -sy * 0.33;
+                    let sy_v = cy * 0.33;
+                    let z_bot = tp.from_pos[2] + 0.02;
+                    let z_top = tp.from_pos[2] + 0.95;
+                    let u_scroll1 = (t_anim * 0.45) % 1.0;
+                    let v_scroll1 = (t_anim * 0.72) % 1.0;
+                    let u_scroll2 = 1.0 - ((t_anim * 0.62) % 1.0);
+                    let v_scroll2 = (t_anim * 0.95) % 1.0;
+
+                    for layer in 0..2 {
+                        let off = if layer == 0 { -0.025f32 } else { 0.025f32 };
+                        let cx = tp.from_pos[0] + cy * off;
+                        let cy_p = tp.from_pos[1] + sy * off;
+                        let (uo, vo, col) = if layer == 0 {
+                            (u_scroll1, v_scroll1, col_outer)
+                        } else {
+                            (u_scroll2, v_scroll2, col_core)
+                        };
+                        let v0 = TpVert { u: uo, v: vo, color: col, x: cx - sx, y: cy_p - sy_v, z: z_bot };
+                        let v1 = TpVert { u: uo + 1.0, v: vo, color: col, x: cx + sx, y: cy_p + sy_v, z: z_bot };
+                        let v2 = TpVert { u: uo + 1.0, v: vo + 1.4, color: col, x: cx + sx, y: cy_p + sy_v, z: z_top };
+                        let v3 = TpVert { u: uo, v: vo + 1.4, color: col, x: cx - sx, y: cy_p - sy_v, z: z_top };
+                        tp_verts.add(wi).write(v0);
+                        tp_verts.add(wi + 1).write(v1);
+                        tp_verts.add(wi + 2).write(v2);
+                        tp_verts.add(wi + 3).write(v0);
+                        tp_verts.add(wi + 4).write(v2);
+                        tp_verts.add(wi + 5).write(v3);
+                        wi += 6;
+                    }
+
+                    // One-way canyon exit pads (Blood Gulch): glowing green swirl disc on stone exit platform!
+                    let mut exit_is_from = false;
+                    for oi in 0..tp_cnt {
+                        let ox = tp.to_pos[0] - world.teleporters[oi].from_pos[0];
+                        let oy = tp.to_pos[1] - world.teleporters[oi].from_pos[1];
+                        if ox * ox + oy * oy < 1.0 { exit_is_from = true; break; }
+                    }
+                    if !exit_is_from {
+                        let ex = tp.to_pos[0];
+                        let ey = tp.to_pos[1];
+                        let ez = tp.to_pos[2] + 0.08;
+                        let r = 0.72f32;
+                        let v0 = TpVert { u: u_scroll1, v: v_scroll1, color: col_pad, x: ex - r, y: ey - r, z: ez };
+                        let v1 = TpVert { u: u_scroll1 + 1.0, v: v_scroll1, color: col_pad, x: ex + r, y: ey - r, z: ez };
+                        let v2 = TpVert { u: u_scroll1 + 1.0, v: v_scroll1 + 1.0, color: col_pad, x: ex + r, y: ey + r, z: ez };
+                        let v3 = TpVert { u: u_scroll1, v: v_scroll1 + 1.0, color: col_pad, x: ex - r, y: ey + r, z: ez };
+                        tp_verts.add(wi).write(v0);
+                        tp_verts.add(wi + 1).write(v1);
+                        tp_verts.add(wi + 2).write(v2);
+                        tp_verts.add(wi + 3).write(v0);
+                        tp_verts.add(wi + 4).write(v2);
+                        tp_verts.add(wi + 5).write(v3);
+                        wi += 6;
+                    }
+                }
+
+                if wi > 0 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        tp_verts as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::CullFace);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
         }
 

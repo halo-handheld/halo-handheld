@@ -137,7 +137,7 @@ To guarantee firearms never behave like infinite-range lasers or trigger cross-m
 | **M6D Pistol** | **`26.0 wu`** | `20.0 wu` (`26 wu` @ 2×) | **`10.0 wu`** (`20.0 wu` @ 2×) | **`16.0 → 26.0 wu` (`100% → 55%`)** | **`0.26° → 2.30°`** (tap crisp, auto blooms) | Mid-range sidearm (strictly shorter than Sniper Rifle) |
 | **Plasma Rifle** | **`50.0 wu`** | `25.0 wu` | **`12.5 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 5.00°`** | `plasma rifle.weap` + `bolt.proj` |
 | **Plasma Pistol** | **`50.0 wu`** | `20.0 wu` | **`10.0 wu`** | **`20.0 → 50.0 wu` (`100% → 45%`)** | **`0.50° → 2.00°`** | `plasma pistol.weap` + `bolt.proj` |
-| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.31°`** hip / **`0.0°`** scoped; **0 bullet bending**, tight `0.15 wu` torso / `0.10 wu` helmet hitbox | `sniper rifle.weap` + skill-based precision hitbox |
+| **Sniper Rifle (S2 AM)** | **`220.0 wu`** | `35.0 wu` (`70/220` @ 2×/10×) | **`17.5 wu`** (`35/175 wu` @ 2×/10×) | None (`100%`) | **`0.31°`** hip / **`0.0°`** scoped; **ballistic `1000 wu/s` (`33.33 wu/tick`)** true air travel (lead moving targets!), **0 bullet bending**, tight `0.15/0.10 wu` hitbox | `sniper rifle.weap` + `sniper bullet.proj` (`0x1e4 = 33.3333`) + OpenCE `projectiles.c` |
 | **Needler** | **`20.0 wu`** | `25.0 wu` (clamped `20 wu`) | **`12.5 wu`** | None (`100%`, homing) | **`2.00° → 4.00°`** | `needler.weap` + `needle.proj` |
 | **Rocket Launcher (M19)** | **`128.0 wu`** | `35.0 wu` (`70 wu` @ 2×) | **`17.5 wu`** (`35.0 wu` @ 2×) | Splash **`4.20 wu`** (`1.45 wu` core, `340` peak -> lethal to `~2.95 wu`) | **`0.0°`** | `rocket launcher\explosion.jpt!` (`300–330` retail upper dmg) |
 

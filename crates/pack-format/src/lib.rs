@@ -1342,10 +1342,12 @@ pub enum SoundId {
     WarthogImpact = 57,
     /// Retail Halo CE Ghost continuous hover hum (`sound\sfx\vehicles\ghost_lp`).
     GhostEngine = 58,
+    /// Retail Halo CE Multiplayer teleporter warp activation (`sound\sfx\ui\teleporter_activate`).
+    TeleporterActivate = 59,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 59;
+    pub const COUNT: usize = 60;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1408,6 +1410,7 @@ impl SoundId {
             56 => Some(Self::WarthogSuspension),
             57 => Some(Self::WarthogImpact),
             58 => Some(Self::GhostEngine),
+            59 => Some(Self::TeleporterActivate),
             _ => None,
         }
     }
@@ -1440,7 +1443,8 @@ impl SoundId {
             | Self::ShieldDepleted
             | Self::ShieldCharge
             | Self::OvershieldPickup
-            | Self::HealthPackPickup => SoundClass::UiShield,
+            | Self::HealthPackPickup
+            | Self::TeleporterActivate => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
             Self::WarthogEngine
             | Self::WarthogEnter
@@ -1501,6 +1505,7 @@ impl SoundId {
             Self::BansheeEngine => (5.0, 45.0),
             Self::WarthogEngine | Self::GhostEngine => (5.0, 42.0),
             Self::WarthogEnter | Self::WarthogExit => (4.0, 28.0),
+            Self::TeleporterActivate => (4.0, 32.0),
             Self::WarthogSkid | Self::WarthogSuspension | Self::WarthogImpact => (4.0, 32.0),
             Self::WarthogChaingun
             | Self::AssaultRifleFire

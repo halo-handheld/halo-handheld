@@ -908,6 +908,17 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
+    // Iconic Halo CE emerald-green teleporter arrival screen flash (`OpenCE game_engine.c:4030-4036`)!
+    if world.teleport_flash_ticks > 0 {
+        let a = (((world.teleport_flash_ticks as u32) * 172) / 26).min(172);
+        let fcol = (a << 24) | 0x0058_FF58; // r=0.35, g=1.0, b=0.35 (ABGR)
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        crate::font::draw_rect(0, 0, 480, 272, fcol);
+    }
+
     if world.hs_vm.loaded && (world.hs_vm.letterbox || world.hs_vm.fade_alpha > 0.01 || world.hs_vm.title_ticks > 0) {
         draw_cinematic_overlay(world);
     }
