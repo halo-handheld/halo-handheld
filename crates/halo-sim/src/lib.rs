@@ -1004,6 +1004,11 @@ pub struct World {
     pub teleporter_count: u8,
     /// OpenCE `game_engine.c:4030`: 1.0s emerald-green teleporter arrival screen flash countdown (`0..=26`).
     pub teleport_flash_ticks: u8,
+    /// Halo 2-style reticle player-name hover readout (appears centered above reticle, fades out on look-away).
+    pub reticle_hover_name_id: u8,
+    pub reticle_hover_friendly: bool,
+    pub reticle_hover_alpha: f32,
+    pub reticle_hover_hold_ticks: u8,
 }
 
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
@@ -1182,6 +1187,10 @@ impl World {
             teleporters: [Teleporter::EMPTY; MAX_TELEPORTERS],
             teleporter_count: 0,
             teleport_flash_ticks: 0,
+            reticle_hover_name_id: 0,
+            reticle_hover_friendly: false,
+            reticle_hover_alpha: 0.0,
+            reticle_hover_hold_ticks: 0,
         };
         let mut player = Biped::EMPTY;
         player.active = true;
@@ -1445,6 +1454,10 @@ impl World {
         self.mp_you_killed_ticks = 0;
         self.mp_killed_by_name_id = 0;
         self.mp_killed_by_ticks = 0;
+        self.reticle_hover_name_id = 0;
+        self.reticle_hover_friendly = false;
+        self.reticle_hover_alpha = 0.0;
+        self.reticle_hover_hold_ticks = 0;
         self.announcer_queue = [0; 4];
         self.announcer_q_len = 0;
         self.announcer_cd_ticks = 16;
@@ -2291,7 +2304,9 @@ impl World {
             self.last_shot_hit = false;
             self.aim_assist_active = false;
             self.last_damage_ticks = self.last_damage_ticks.saturating_sub(1);
-        self.teleport_flash_ticks = self.teleport_flash_ticks.saturating_sub(1);
+            self.teleport_flash_ticks = self.teleport_flash_ticks.saturating_sub(1);
+            self.reticle_hover_hold_ticks = 0;
+            self.reticle_hover_alpha = (self.reticle_hover_alpha - 0.12).max(0.0);
             self.tick_count = self.tick_count.wrapping_add(1);
             return;
         }
@@ -3690,6 +3705,9 @@ impl World {
             self.step_teleporters(col);
         }
 
+        // 2c. Halo 2-style Reticle Player-Name Hover & Smooth Look-Away Fade-Out (MP teammates + enemies)
+        self.step_reticle_hover_name(col);
+
         // 3. Integrate active projectiles (grenades bounce & detonate; sniper bullets, plasma bolts, bullets & homing needles)
         for i in 0..MAX_PROJECTILES {
             if !self.projectiles[i].active {
@@ -4955,6 +4973,133 @@ impl World {
     /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
     /// and respawns the player cleanly at their team base after death cam.
     /// Reset all round state (scores, K/D, bipeds, vehicles, projectiles, blood/decals, pickups) and launch a fresh MP round.
+    /// Halo 2-style reticle hover player-name tracker:
+    /// detects any live MP teammate or enemy directly under the player's crosshair (on foot or in a vehicle),
+    /// respects full BSP/prop/vehicle cover occlusion, snaps in crisply, holds briefly when glancing away,
+    /// and fades smoothly to 0.0 once the player looks away.
+    fn step_reticle_hover_name(&mut self, col: CollisionWorld<'_>) {
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        if !is_mp {
+            self.reticle_hover_hold_ticks = 0;
+            self.reticle_hover_alpha = 0.0;
+            return;
+        }
+        let pi = self.player_index;
+        let p = self.bipeds[pi];
+        if !p.active || p.health <= 0.0 {
+            self.reticle_hover_hold_ticks = 0;
+            self.reticle_hover_alpha = (self.reticle_hover_alpha - 0.12).max(0.0);
+            return;
+        }
+
+        let (sy, cy) = sim_sin_cos(p.yaw);
+        let (sp, cp) = sim_sin_cos(p.pitch);
+        let aim_dir = [cy * cp, sy * cp, sp];
+        let player_veh = self.biped_vehicle(pi).map(|(vi, _)| vi);
+        let (eye, min_t) = if let Some(pvi) = player_veh {
+            let v = &self.vehicles[pvi];
+            let chase_up = match v.model_id() {
+                7 => 1.30f32,
+                16 => 1.10f32,
+                _ => 1.38f32,
+            };
+            ([v.pos[0], v.pos[1], v.pos[2] + chase_up], 1.20f32)
+        } else {
+            (p.eye_pos(), 0.20f32)
+        };
+        let los_origin = if player_veh.is_some() {
+            [eye[0] + aim_dir[0] * 0.85, eye[1] + aim_dir[1] * 0.85, eye[2] + aim_dir[2] * 0.85]
+        } else {
+            eye
+        };
+        let zoom_mag = match p.zoom_level {
+            2 => 5.0f32,
+            1 => 2.0f32,
+            _ => 1.0f32,
+        };
+        let ally_max_range = if p.zoom_level > 0 { 120.0f32 } else { 65.0f32 };
+        let enemy_max_range = if p.zoom_level > 0 { 110.0f32 } else { 45.0f32 };
+
+        let mut best: Option<(u8, bool, f32)> = None; // (name_id, is_friendly, angular_score)
+        for ti in 0..MAX_BIPEDS {
+            if ti == pi {
+                continue;
+            }
+            let tb = self.bipeds[ti];
+            if !tb.active || tb.health <= 0.0 {
+                continue;
+            }
+            let tb_veh = self.biped_vehicle(ti).map(|(vi, _)| vi);
+            if player_veh.is_some() && tb_veh == player_veh {
+                continue;
+            }
+            let is_friendly = tb.team == p.team;
+            let max_range = if is_friendly { ally_max_range } else { enemy_max_range };
+            let (_, z_max, base_hr, _, chest_off, _) = tb.hit_capsule();
+            let dx = tb.pos[0] - eye[0];
+            let dy = tb.pos[1] - eye[1];
+            let dz_mid = (tb.pos[2] + chest_off) - eye[2];
+            let t = dx * aim_dir[0] + dy * aim_dir[1] + dz_mid * aim_dir[2];
+            if t <= min_t || t > max_range {
+                continue;
+            }
+            let rx = eye[0] + aim_dir[0] * t;
+            let ry = eye[1] + aim_dir[1] * t;
+            let rz = eye[2] + aim_dir[2] * t;
+            let cz = rz.clamp(tb.pos[2] + 0.05, tb.pos[2] + z_max + 0.08);
+            let ex = rx - tb.pos[0];
+            let ey = ry - tb.pos[1];
+            let ez = rz - cz;
+            let perp = sqrtf_approx(ex * ex + ey * ey + ez * ez);
+            let veh_bonus = if tb_veh.is_some() { 0.32f32 } else { 0.0f32 };
+            let hover_r = base_hr * 0.90 + 0.08 + veh_bonus + t * (0.011 / zoom_mag);
+            if perp > hover_r {
+                continue;
+            }
+            let score = perp / (t + 0.5);
+            if let Some((_, _, best_score)) = best {
+                if score >= best_score {
+                    continue;
+                }
+            }
+            // Full line-of-sight occlusion check (ignore target's own vehicle if seated inside one)
+            let lx = tb.pos[0] - los_origin[0];
+            let ly = tb.pos[1] - los_origin[1];
+            let lz = cz - los_origin[2];
+            let ldist = sqrtf_approx(lx * lx + ly * ly + lz * lz);
+            if ldist > 0.35 {
+                let ldir = [lx / ldist, ly / ldist, lz / ldist];
+                if self.raycast_all_blocked_ignoring_vehicle(
+                    los_origin,
+                    ldir,
+                    (ldist - 0.30).max(0.05),
+                    col,
+                    tb_veh,
+                ) {
+                    continue;
+                }
+            }
+            best = Some((tb.name_id, is_friendly, score));
+        }
+
+        if let Some((nid, is_friendly, _)) = best {
+            let switched = self.reticle_hover_alpha > 0.02
+                && (self.reticle_hover_name_id != nid || self.reticle_hover_friendly != is_friendly);
+            self.reticle_hover_name_id = nid;
+            self.reticle_hover_friendly = is_friendly;
+            self.reticle_hover_hold_ticks = 14; // ~0.47s Halo 2 lingering hold before fade-out
+            if switched {
+                self.reticle_hover_alpha = 0.65; // crisp transition onto newly hovered player
+            } else {
+                self.reticle_hover_alpha = (self.reticle_hover_alpha + 0.35).min(1.0);
+            }
+        } else if self.reticle_hover_hold_ticks > 0 {
+            self.reticle_hover_hold_ticks -= 1;
+        } else if self.reticle_hover_alpha > 0.0 {
+            self.reticle_hover_alpha = (self.reticle_hover_alpha - 0.05).max(0.0);
+        }
+    }
+
     /// Exact OpenCE `game_engine.c:4026-4230` (`game_engine_update_teleporter`) for player & AI bots.
     fn step_teleporters(&mut self, col: CollisionWorld<'_>) {
         let tc = (self.teleporter_count as usize).min(MAX_TELEPORTERS);
@@ -10992,6 +11137,83 @@ mod tier2_opence_parity_tests {
             }
             assert!(wm.bipeds[ti].health <= 0.0, "Leading a sprinting target 90 wu away must HEADSHOT-KILL when the Sniper bullet arrives!");
         }
+    }
+
+    #[test]
+    fn mp_reticle_hover_name_fade_and_occlusion_parity() {
+        let floor = [
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, -40.0, 0.0], [40.0, 40.0, 0.0]),
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, 40.0, 0.0], [-40.0, 40.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Hovering a friendly teammate in Blood Gulch Team Slayer ramps alpha to 1.0 with friendly=true.
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.bipeds[0].team = 0;
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = 0.0;
+        let ally = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [10.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        w.bipeds[ally].name_id = 3; // SIMMONS
+        for _ in 0..4 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.reticle_hover_name_id, 3, "Hovering ally must select SIMMONS name_id");
+        assert!(w.reticle_hover_friendly, "Same-team bot must be flagged friendly");
+        assert!((w.reticle_hover_alpha - 1.0).abs() < 1e-4, "Alpha must ramp to 1.0 while hovering, got {}", w.reticle_hover_alpha);
+
+        // 2. Looking away holds briefly (~14 ticks), then smoothly fades out to 0.0!
+        w.bipeds[0].yaw = core::f32::consts::FRAC_PI_2;
+        for _ in 0..10 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!((w.reticle_hover_alpha - 1.0).abs() < 1e-4, "Name must hold briefly before fading out, got {}", w.reticle_hover_alpha);
+        for _ in 0..12 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(w.reticle_hover_alpha > 0.1 && w.reticle_hover_alpha < 0.9, "Name must be smoothly fading mid-out, got {}", w.reticle_hover_alpha);
+        for _ in 0..25 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.reticle_hover_alpha, 0.0, "Name must finish fading cleanly to 0.0 after looking away");
+
+        // 3. Sweeping onto an enemy switches name_id & friendly=false immediately!
+        let enemy = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 0, [0.0, 14.0, 0.0], -core::f32::consts::FRAC_PI_2, 0, 0).unwrap();
+        w.bipeds[enemy].name_id = 8; // CABOOSE
+        w.bipeds[0].yaw = core::f32::consts::FRAC_PI_2;
+        for _ in 0..4 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.reticle_hover_name_id, 8, "Hovering enemy must select CABOOSE name_id");
+        assert!(!w.reticle_hover_friendly, "Opposing-team bot must be flagged hostile");
+        assert!((w.reticle_hover_alpha - 1.0).abs() < 1e-4);
+
+        // 4. Solid cover wall blocks reticle hover detection (no name leak through walls!)
+        let wall_and_floor = [
+            floor[0],
+            floor[1],
+            make_collision_tri([-5.0, 7.0, 0.0], [5.0, 7.0, 0.0], [5.0, 7.0, 4.0]),
+            make_collision_tri([-5.0, 7.0, 0.0], [5.0, 7.0, 4.0], [-5.0, 7.0, 4.0]),
+        ];
+        let mut w_occ = World::new([0.0, 0.0, 0.0], core::f32::consts::FRAC_PI_2);
+        w_occ.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w_occ.bipeds[0].team = 0;
+        let e2 = w_occ.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 0, [0.0, 14.0, 0.0], -core::f32::consts::FRAC_PI_2, 0, 0).unwrap();
+        w_occ.bipeds[e2].name_id = 6;
+        for _ in 0..5 {
+            w_occ.tick_controls_world(ControlValues::default(), CollisionWorld::from_flat(&wall_and_floor));
+        }
+        assert_eq!(w_occ.reticle_hover_alpha, 0.0, "Solid wall cover must block player hover name!");
+
+        // 5. Campaign maps must NOT display MP bot hover names.
+        let mut w_camp = World::new([0.0, 0.0, 0.0], 0.0);
+        w_camp.script_vm.mission_id = 1; // Halo (a30)
+        let _m = w_camp.spawn_ai_actor(ai::ACTOR_MARINE, TEAM_HUMAN, 0, [8.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        for _ in 0..4 {
+            w_camp.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w_camp.reticle_hover_alpha, 0.0, "Campaign NPCs must not trigger MP reticle player names");
     }
 
 }

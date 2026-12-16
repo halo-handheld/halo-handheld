@@ -687,6 +687,37 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     }
 
     // ---------------------------------------------------------------------
+    // 8b. Halo 2-Style Reticle Player-Name Hover (Centered Above Crosshair, Smooth Fade-Out)
+    // ---------------------------------------------------------------------
+    if world.reticle_hover_alpha > 0.02
+        && p.health > 0.0
+        && world.mp_winner < 0
+        && !world.fp_weapon.unarmed
+        && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair)
+    {
+        use pack_format::campaign::MP_BOT_NAMES;
+        let hover_name = MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()];
+        let hover_r_half: i16 = if in_veh.is_some() {
+            20
+        } else {
+            match w.kind {
+                WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => 18,
+                WeaponKind::Pistol => if p.scoped { 10 } else { 12 },
+                WeaponKind::SniperRifle => 10,
+                WeaponKind::Needler => 17,
+                WeaponKind::RocketLauncher => 20,
+            }
+        };
+        let tw = ((measure_text(hover_name, false) as i32 * 78) / 100) as i16;
+        let nx = (240 - tw / 2).clamp(12, 468 - tw.max(1));
+        let ny = (136 - hover_r_half - 13).max(42);
+        let alpha = ((world.reticle_hover_alpha.clamp(0.0, 1.0) * 244.0) as u32) << 24;
+        // Authentic Halo 2 luminous icy sky-blue for teammates (`#94D4FF`), crisp Halo coral-red for enemies (`#FF8478`)
+        let rgb = if world.reticle_hover_friendly { 0x00FF_D494 } else { 0x0078_84FF };
+        draw_text_hud_compact(nx, ny, alpha | rgb, hover_name);
+    }
+
+    // ---------------------------------------------------------------------
     // 9. Compact Bungie HUD Prompts, Status & Understated Chapter Titles
     // ---------------------------------------------------------------------
     if !world.fp_weapon.unarmed {
