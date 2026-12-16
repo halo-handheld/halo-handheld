@@ -536,6 +536,16 @@ impl Biped {
         player
     }
 
+    fn change_slot(&mut self) -> (WeaponKind, WeaponKind) {
+        let old = self.weapons[self.active_weapon as usize].kind;
+        self.active_weapon ^= 1;
+        self.reload_timer = 0;
+        self.weapon_bloom = 0.0;
+        self.scoped = false;
+        self.zoom_level = 0;
+        (old, self.weapons[self.active_weapon as usize].kind)
+    }
+
     fn apply_look(&mut self, cv: ControlValues, invert_pitch: bool) -> (f32, f32) {
         self.wake();
 
@@ -2421,17 +2431,7 @@ impl World {
                 b.zoom_level = 0;
             }
 
-            let mut swapped_weapons: Option<(WeaponKind, WeaponKind)> = None;
-            if cv.change_weapon && !unarmed {
-                let old_k = b.weapons[b.active_weapon as usize].kind;
-                b.active_weapon ^= 1;
-                let new_k = b.weapons[b.active_weapon as usize].kind;
-                b.reload_timer = 0;
-                b.weapon_bloom = 0.0;
-                b.scoped = false; // un-scope when switching weapons
-                b.zoom_level = 0;
-                swapped_weapons = Some((old_k, new_k));
-            }
+            let swapped_weapons = (cv.change_weapon && !unarmed).then(|| b.change_slot());
             // Authentic Halo CE multi-stage scope zoom (never available while unarmed in Cryo Bay!):
             // - SRS99C-S2 AM Sniper Rifle: 1x (0) -> 2x (1) -> 10x (2) -> 1x (0)
             // - M6D Pistol: 1x (0) -> 2x (1) -> 1x (0)
@@ -4497,13 +4497,15 @@ impl World {
         if (self.tick_count & 15) == 0 {
             self.gc_corpses();
         }
-        {
-            let p = &self.bipeds[self.player_index];
-            let cur_w = p.weapons[p.active_weapon as usize].kind;
-            let moving = p.on_ground && (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]) > 0.15;
-            self.fp_weapon.step(cur_w, moving);
-        }
+        self.step_local_viewmodel();
         self.tick_count = self.tick_count.wrapping_add(1);
+    }
+
+    fn step_local_viewmodel(&mut self) {
+        let p = &self.bipeds[self.player_index];
+        let cur_w = p.weapons[p.active_weapon as usize].kind;
+        let moving = p.on_ground && (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]) > 0.15;
+        self.fp_weapon.step(cur_w, moving);
     }
 }
 

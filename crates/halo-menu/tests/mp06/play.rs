@@ -100,12 +100,18 @@ fn run(map: Map, code: &str, a: u8, wrong_sender: bool) {
                 tx.push_back(delayed.take().unwrap());
                 tx.push_back(copy);
             }
-            guest.tick_game(&mut g, guest_now, &mut replica, inputs[(b-1) as usize]).unwrap();
+            // Sample 12 carries one slot change. Lose it and the next bundle.
+            let guest_input = Movement { change_weapon: tick == 10, ..inputs[(b-1) as usize] };
+            guest.tick_game(&mut g, guest_now, &mut replica, guest_input).unwrap();
             hx.borrow_mut().retain_mut(|(src, bytes)| {
                 let Some(p) = Packet::decode(server.ticket(), bytes) else { return true };
                 match p.body {
                     Body::Ack if wrong_sender => *src = 99,
-                    Body::Input { .. } if (12..=13).contains(&p.tick) => { recovered += 1; return false; }
+                    Body::Input { samples, .. } if (12..=13).contains(&p.tick) => {
+                        assert!(samples[(p.tick - 12) as usize].change_weapon);
+                        recovered += 1;
+                        return false;
+                    }
                     _ => {}
                 }
                 true
@@ -114,6 +120,8 @@ fn run(map: Map, code: &str, a: u8, wrong_sender: bool) {
             let current = replica.world().tick_count;
             if current != old {
                 assert_eq!(current, tick);
+                assert_eq!(replica.world().bipeds[1].active_weapon, (tick > 12) as u8);
+                assert_eq!(replica.world().bipeds[0].active_weapon, 0);
                 assert_eq!(server.world().world_state_hash(), replica.world().world_state_hash());
                 assert_eq!(server.last_accepted(), replica.last_accepted());
                 updates += 1;
@@ -226,6 +234,7 @@ fn mp08d_battle_creek_paired_replay() {
                         yaw: (turn * 850.).clamp(-110., 110.) as i8,
                         forward: if turn.abs() > 1.05 || close { 0 } else { 112 },
                         right: if close && !approach { if i == 0 { 42 } else { -28 } } else { 0 },
+                        change_weapon: matches!((i, tick), (0, 34 | 102) | (1, 94)),
                         jump: tick == 44 || (!visible && !approach && tick % 65 == 48),
                         melee: !approach && visible && close && turn.abs() < 0.7 && tick % (21 + 7 * i as u32) == 0,
                         ..Movement::default()
@@ -240,6 +249,10 @@ fn mp08d_battle_creek_paired_replay() {
                     for i in 0..2 {
                         let (a, b) = (&w.bipeds[i], &replica.world().bipeds[i]);
                         assert_eq!((a.anim_clip, a.anim_phase), (b.anim_clip, b.anim_phase));
+                        assert_eq!(a.active_weapon, b.active_weapon);
+                        for (x, y) in a.weapons.iter().zip(b.weapons) {
+                            assert_eq!((x.kind, x.mag_ammo, x.reserve_ammo), (y.kind, y.mag_ammo, y.reserve_ammo));
+                        }
                         assert_eq!((a.kills, a.deaths, a.melee_cooldown), (b.kills, b.deaths, b.melee_cooldown));
                     }
                     assert_eq!(w.bipeds[1].kills, replica.world().mp_kills);
@@ -253,6 +266,11 @@ fn mp08d_battle_creek_paired_replay() {
                             p.pos[0],p.pos[1],p.pos[2],p.yaw,p.pitch,p.anim_clip,p.anim_phase,
                             p.health,p.shield,p.kills,p.deaths,p.melee_cooldown,p.death_ticks).unwrap();
                     }
+                    // Preserve the 28 pose columns. Resolve the two new item IDs
+                    // through the local prop pack when rendering this recording.
+                    for p in &w.bipeds[..2] {
+                        write!(out, ",{},{}", p.active_weapon, p.weapons[p.active_weapon as usize].kind as u8).unwrap();
+                    }
                     for event in w.audio_queue.slice() {
                         if !event.is_stop {
                             write!(out, ",{}:{}", event.sound_id as u16, event.volume).unwrap();
@@ -264,6 +282,38 @@ fn mp08d_battle_creek_paired_replay() {
             }
             assert_eq!(server.world().wall_crossings, 0);
             assert!(scores[0] + scores[1] > 0, "no points in paired replay");
+        });
+    });
+}
+
+#[test]
+fn mp08d_inventory_draws_from_installed_props_for_each_map() {
+    use pack_format::prop_pack::{parse_prop_header, prop_models, prop_lod_parts,
+        prop_verts, prop_textures, prop_texture_pixels};
+    with_installed_maps(|map, code| {
+        let (_, mut room, _, _) = loading_pair_at(map, 1, 2, 0);
+        let mut w = World::new([0.; 3], 0.);
+        card(|c| {
+            let files = FILES.map(|name| &c.files[&format!("{code}/{name}")][..]);
+            let game = load(&mut room, &mut w, files, 20);
+            let props = files[2];
+            let header = parse_prop_header(props).unwrap();
+            let models = prop_models(props, header);
+            let textures = prop_textures(props, header);
+            for b in &game.world().bipeds[..2] {
+                let ids = b.weapons.map(|slot| header.pickup_model_idx[slot.kind as usize]);
+                assert_ne!(ids[0], ids[1]);
+                for id in ids {
+                    let model = &models[id as usize];
+                    let parts = prop_lod_parts(props, model, 0);
+                    assert!(!parts.is_empty(), "{code} missing model {id}");
+                    for part in parts {
+                        assert!(prop_verts(props, part).len() >= 3);
+                        let tex = &textures[part.tex_index as usize];
+                        assert!(!prop_texture_pixels(props, tex).unwrap().is_empty());
+                    }
+                }
+            }
         });
     });
 }

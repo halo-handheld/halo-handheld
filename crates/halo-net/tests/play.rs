@@ -18,12 +18,12 @@ fn players() -> [Player; 2] {
 
 #[test]
 fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
-    let m = Movement { jump: true, melee: true, pitch: -120, right: 52, ..Movement::default() };
+    let m = Movement { jump: true, melee: true, change_weapon: true, pitch: -120, right: 52, ..Movement::default() };
     for (sender, receiver, body, size) in [
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
         (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 47),
-        (Seat::Host, Seat::Guest, Body::Snapshot { accepted: Some(u32::MAX), players: players() }, 157),
+        (Seat::Host, Seat::Guest, Body::Snapshot { accepted: Some(u32::MAX), players: players() }, 179),
     ] {
         let packet = frame(body);
         let mut buf = [0; MAX_BYTES];
@@ -49,7 +49,7 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
     packet.tick = COUNTDOWN_TICKS;
     assert!(Packet::decode(host, packet.encode(guest, &mut buf).unwrap()).is_none());
     frame(Body::Input { count: 1, samples: [Movement::default(); 3] }).encode(guest, &mut buf).unwrap();
-    buf[36] = 8;
+    buf[36] = 16;
     assert!(Packet::decode(host, &buf[..37]).is_none());
     let valid = players();
     for bad in [
@@ -88,4 +88,27 @@ fn mp08d_result_requires_one_winner_and_consistent_round_and_deaths() {
     assert_eq!(Packet::decode(host, data), Some(ack));
     assert_eq!(Packet::decode(guest, data), None);
     assert_eq!(Packet::decode(LoadTicket { round: host.round+1, ..host }, data), None);
+}
+
+#[test]
+fn mp08d_inventory_slot_and_item_ids_are_validated_for_both_seats() {
+    use halo_net::play::{Inventory, InventorySlot};
+    let mut actors = players();
+    actors[1].inventory = Inventory {
+        active: 1,
+        slots: [InventorySlot { kind: 0, magazine: 7, reserve: 512 },
+                InventorySlot { kind: 1, magazine: 2, reserve: 100 }],
+    };
+    let packet = frame(Body::Snapshot { accepted: None, players: actors });
+    let mut buf = [0; MAX_BYTES];
+    packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+    let guest = ticket(Seat::Guest);
+    assert_eq!(Packet::decode(guest, &buf), Some(packet));
+    for offset in [37 + 60, 37 + 71 + 60] {
+        for (field, value) in [(0, 2), (1, 7), (6, 255)] {
+            let mut bad = buf;
+            bad[offset + field] = value;
+            assert_eq!(Packet::decode(guest, &bad), None);
+        }
+    }
 }

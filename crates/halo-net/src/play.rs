@@ -6,11 +6,11 @@ use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
-const PLAYER: usize = 60;
+const PLAYER: usize = 71;
 pub const MAX_BYTES: usize = HEADER + 5 + 2 * PLAYER;
 pub const COUNTDOWN_TICKS: u32 = 90;
 
-/// Quantized after mapping local controls. Jump and melee are one-tick edges.
+/// Quantized after mapping local controls. Jump, melee and change_weapon are one-tick edges.
 /// Crouch and the four signed axes are continuous.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Movement {
@@ -21,11 +21,55 @@ pub struct Movement {
     pub jump: bool,
     pub crouch: bool,
     pub melee: bool,
+    pub change_weapon: bool,
 }
 
 impl Movement {
     /// Never replay an edge when substituting a missing continuous sample.
-    pub fn held(self) -> Self { Self { jump: false, melee: false, ..self } }
+    pub fn held(self) -> Self { Self { jump: false, melee: false, change_weapon: false, ..self } }
+}
+
+/// Stable pack subtype and counts. Asset indices are local to each pack
+/// and never sent by a peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InventorySlot {
+    pub kind: u8,
+    pub magazine: u16,
+    pub reserve: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub active: u8,
+    pub slots: [InventorySlot; 2],
+}
+
+impl Inventory {
+    pub fn valid(&self) -> bool {
+        use pack_format::prop_pack::*;
+        self.active < 2 && self.slots.iter().all(|slot| matches!(slot.kind,
+            WEAP_SUB_AR | WEAP_SUB_PISTOL | WEAP_SUB_PLASMA_RIFLE | WEAP_SUB_PLASMA_PISTOL
+            | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET))
+    }
+
+    fn write(self, dst: &mut [u8]) {
+        dst[0] = self.active;
+        for (bytes, slot) in dst[1..].chunks_exact_mut(5).zip(self.slots) {
+            bytes[0] = slot.kind;
+            bytes[1..3].copy_from_slice(&slot.magazine.to_le_bytes());
+            bytes[3..5].copy_from_slice(&slot.reserve.to_le_bytes());
+        }
+    }
+
+    fn read(src: &[u8]) -> Option<Self> {
+        let mut items = Self { active: src[0], ..Self::default() };
+        for (slot, bytes) in items.slots.iter_mut().zip(src[1..].chunks_exact(5)) {
+            slot.kind = bytes[0];
+            slot.magazine = u16::from_le_bytes([bytes[1], bytes[2]]);
+            slot.reserve = u16::from_le_bytes([bytes[3], bytes[4]]);
+        }
+        items.valid().then_some(items)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,6 +94,7 @@ pub struct Player {
     pub melee_cooldown: u8,
     pub anim_clip: u8,
     pub anim_phase: f32,
+    pub inventory: Inventory,
 }
 
 /// Immutable totals from the winning snapshot. These values never represent
@@ -127,6 +172,7 @@ impl Player {
         dst[54] = self.melee_cooldown;
         dst[55] = self.anim_clip;
         dst[56..60].copy_from_slice(&self.anim_phase.to_le_bytes());
+        self.inventory.write(&mut dst[60..]);
     }
 
     fn read(src: &[u8]) -> Option<Self> {
@@ -141,6 +187,7 @@ impl Player {
             respawn: (short(44) != u16::MAX).then_some(short(44)),
             deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52), melee_cooldown: src[54],
             anim_clip: src[55], anim_phase: float(56),
+            inventory: Inventory::read(&src[60..])?,
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
         if src[40] & !7 != 0 || p.melee_cooldown > 20
@@ -175,8 +222,9 @@ impl Packet {
             Body::Input { count, samples } => {
                 if !(1..=3).contains(&count) { return None; }
                 for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
-                    dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8,
-                                          s.jump as u8 | (s.crouch as u8) << 1 | (s.melee as u8) << 2]);
+                    let flags = s.jump as u8 | (s.crouch as u8) << 1
+                        | (s.melee as u8) << 2 | (s.change_weapon as u8) << 3;
+                    dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, flags]);
                 }
                 (3, 5 * count as usize)
             }
@@ -213,10 +261,10 @@ impl Packet {
             (Seat::Host, 3, 5 | 10 | 15) => {
                 let mut samples = [Movement::default(); 3];
                 for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
-                    if src[4] & !7 != 0 { return None; }
+                    if src[4] & !15 != 0 { return None; }
                     *s = Movement { forward: src[0] as i8, right: src[1] as i8,
                         yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0,
-                        melee: src[4]&4 != 0 };
+                        melee: src[4]&4 != 0, change_weapon: src[4]&8 != 0 };
                 }
                 Body::Input { count: (data.len()/5) as u8, samples }
             }

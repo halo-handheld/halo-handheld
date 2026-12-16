@@ -3,7 +3,7 @@
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
-use halo_net::play::{Body, Driver, Packet, Player, RoundResult, COUNTDOWN_TICKS};
+use halo_net::play::{Body, Driver, Inventory, InventorySlot, Packet, Player, RoundResult, COUNTDOWN_TICKS};
 
 const HZ: u32 = crate::TICK_HZ as u32;
 const START_MS: u32 = COUNTDOWN_TICKS * 1000 / HZ;
@@ -51,6 +51,7 @@ pub struct NetworkDuel<'a> {
     next_input: u32,
     pending_jump: bool,
     pending_melee: bool,
+    pending_change: bool,
     result: Option<RoundResult>,
     result_acked: bool,
     last_result_tx: Option<u32>,
@@ -66,7 +67,7 @@ impl<'a> PreparedDuel<'a> {
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
-            next_input: 0, pending_jump: false, pending_melee: false, previous_host: None,
+            next_input: 0, pending_jump: false, pending_melee: false, pending_change: false, previous_host: None,
             result: None, result_acked: false, last_result_tx: None,
         }
     }
@@ -122,7 +123,8 @@ impl Driver for NetworkDuel<'_> {
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
                 }
-                if players.iter().any(|p| !(1..=self.duel.starts.len).contains(&(p.next_start as usize))) {
+                if players.iter().any(|p| !p.inventory.valid()
+                    || !(1..=self.duel.starts.len).contains(&(p.next_start as usize))) {
                     return;
                 }
                 if players.iter().enumerate().any(|(i, p)| {
@@ -152,14 +154,26 @@ impl Driver for NetworkDuel<'_> {
             return self.start_round(now);
         }
         if self.ticket.seat == Seat::Guest {
+            // Advance the local view at 30 Hz between 15 Hz snapshots.
+            let w = &mut *self.duel.world;
+            let local = if w.bipeds[w.player_index].health > 0. {
+                w.step_local_viewmodel();
+                local
+            } else {
+                Movement::default()
+            };
             // A faster device must not outrun the host's receive window. If
             // full, repeat the last bundle unchanged until a snapshot arrives.
             self.pending_jump |= local.jump;
             self.pending_melee |= local.melee;
+            self.pending_change |= local.change_weapon;
             if self.next_input.wrapping_sub(self.world().tick_count) < MAX_PENDING {
-                let input = Movement { jump: self.pending_jump, melee: self.pending_melee, ..local };
+                let input = Movement {
+                    jump: self.pending_jump, melee: self.pending_melee, change_weapon: self.pending_change, ..local
+                };
                 self.pending_jump = false;
                 self.pending_melee = false;
+                self.pending_change = false;
                 self.history.put(self.next_input, input);
                 self.next_input = self.next_input.wrapping_add(1);
             }
@@ -282,6 +296,12 @@ impl NetworkDuel<'_> {
             kills: b.kills, shield_delay: b.shield_delay_ticks, death_ticks: b.death_ticks,
             next_start: h.next_start as u8, melee_cooldown: b.melee_cooldown,
             anim_clip: b.anim_clip, anim_phase: b.anim_phase,
+            inventory: Inventory {
+                active: b.active_weapon,
+                slots: b.weapons.map(|item| InventorySlot {
+                    kind: item.kind as u8, magazine: item.mag_ammo, reserve: item.reserve_ammo,
+                }),
+            },
         }
     }
 
@@ -289,6 +309,27 @@ impl NetworkDuel<'_> {
         let w = &mut *self.duel.world;
         for (i, p) in players.into_iter().enumerate() {
             let b = &mut w.bipeds[i];
+            let old = b.weapons[b.active_weapon as usize].kind;
+            b.active_weapon = p.inventory.active;
+            b.weapons = p.inventory.slots.map(|item| crate::WeaponSlot {
+                kind: crate::weapon_kind_from_sub(item.kind),
+                mag_ammo: item.magazine, reserve_ammo: item.reserve,
+            });
+            if i == w.player_index {
+                let current = b.weapons[b.active_weapon as usize].kind;
+                let new_life = b.health <= 0. || b.deaths != p.deaths;
+                if new_life || p.health <= 0. {
+                    self.pending_jump = false;
+                    self.pending_melee = false;
+                    self.pending_change = false;
+                    if p.health > 0. {
+                        w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
+                    }
+                } else {
+                    if current != old { w.fp_weapon.on_weapon_swap(old, current); }
+                    if p.melee_cooldown > b.melee_cooldown { w.fp_weapon.on_melee(current); }
+                }
+            }
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;

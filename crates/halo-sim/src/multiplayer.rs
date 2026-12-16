@@ -26,7 +26,7 @@ impl From<ControlValues> for Movement {
         Self {
             forward: axis(cv.move_forward), right: axis(cv.move_right),
             yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
-            jump: cv.jump, crouch: cv.crouch, melee: cv.melee,
+            jump: cv.jump, crouch: cv.crouch, melee: cv.melee, change_weapon: cv.change_weapon,
         }
     }
 }
@@ -37,7 +37,7 @@ impl From<Movement> for ControlValues {
         ControlValues {
             move_forward: axis(input.forward), move_right: axis(input.right),
             look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
-            jump: input.jump, crouch: input.crouch, melee: input.melee,
+            jump: input.jump, crouch: input.crouch, melee: input.melee, change_weapon: input.change_weapon,
             ..ControlValues::default()
         }
     }
@@ -302,6 +302,10 @@ impl<'a> Duel<'a> {
             let h = &mut self.humans[slot(seat)];
             let cv = ControlValues::from(input);
             b.apply_look(cv, false);
+            if cv.change_weapon {
+                let (old, new) = b.change_slot();
+                if slot(seat) == w.player_index { w.fp_weapon.on_weapon_swap(old, new); }
+            }
             b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
         }
         // Resolve action edges only on the authoritative tick. Both players
@@ -367,6 +371,7 @@ impl<'a> Duel<'a> {
             w.death_cam_ticks = 0;
             w.last_damage_ticks = 0;
             w.audio_queue.shield_low_timer = 0;
+            w.fp_weapon = crate::fp_weapon::FpWeaponController::new(b.weapons[b.active_weapon as usize].kind);
         }
     }
 }

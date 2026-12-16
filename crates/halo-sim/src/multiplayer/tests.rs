@@ -364,7 +364,7 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
     guest.receive(200, first);
     let mut last = None;
     for i in 0..25 {
-        let input = Movement { jump: i == 8, ..Movement::default() };
+        let input = Movement { jump: i == 8, change_weapon: i == 8, ..Movement::default() };
         let packet = guest.step(200+i*33, input).unwrap().unwrap();
         if i >= 6 { assert_eq!(last, Some(packet)); }
         last = Some(packet);
@@ -379,6 +379,79 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
         assert_eq!(p.tick, tick);
         let Body::Input { samples, .. } = p.body else { panic!() };
         assert_eq!(samples[0].jump, tick == 8);
+        assert_eq!(samples[0].change_weapon, tick == 8);
+    }
+}
+
+#[test]
+fn mp08d_guest_animates_only_its_own_confirmed_slot_change() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    let action = Movement { change_weapon: true, ..Movement::default() };
+    let old = guest.world().bipeds[1].weapons[0].kind;
+    let new = guest.world().bipeds[1].weapons[1].kind;
+    assert_ne!(old, new);
+
+    assert!(host.step(3033, action).unwrap().is_none());
+    let second = emit(&mut host, 3066);
+    guest.receive(266, second);
+    assert_eq!(guest.world().bipeds[0].active_weapon, 1);
+    assert_eq!(guest.world().fp_weapon.visual_weapon, old);
+    assert_eq!(guest.world().fp_weapon.pending_weapon, None);
+
+    let change = Packet { tick: 2, body: Body::Input { count: 1, samples: [action; 3] }, ..first };
+    host.receive(3067, change);
+    host.receive(3068, change);
+    assert!(host.step(3100, Movement::default()).unwrap().is_none());
+    let third = emit(&mut host, 3133);
+    guest.receive(333, third);
+    assert_eq!(guest.world().bipeds[1].active_weapon, 1);
+    assert_eq!(guest.world().fp_weapon.pending_weapon, Some(new));
+    for i in 1..=10 {
+        emit(&mut guest, 333 + i*33);
+        assert_eq!(guest.world().fp_weapon.visual_weapon, old);
+    }
+    guest.receive(664, second);
+    guest.receive(665, third);
+    emit(&mut guest, 696);
+    assert_eq!(guest.world().fp_weapon.visual_weapon, new);
+    assert_eq!(guest.world().fp_weapon.pending_weapon, None);
+    assert_eq!(guest.world().bipeds[1].active_weapon, 1);
+
+    // The next confirmed action interrupts the return swap in the same snapshot.
+    let both = Movement { melee: true, ..action };
+    host.receive(3500, Packet { tick: 4, body: Body::Input { count: 1, samples: [both; 3] }, ..first });
+    assert!(host.step(3501, Movement::default()).unwrap().is_none());
+    guest.receive(734, emit(&mut host, 3534));
+    assert_eq!(guest.world().fp_weapon.state, crate::fp_weapon::FpAnimState::Melee);
+    assert_eq!(guest.world().fp_weapon.visual_weapon, old);
+    assert_eq!(guest.world().fp_weapon.pending_weapon, None);
+}
+
+#[test]
+fn mp08d_respawn_clears_an_unfinished_slot_change_for_either_viewer() {
+    for local in SEATS {
+        let mut world = World::new([0.; 3], 0.);
+        let tris = floor();
+        let mut d = duel(&mut world, &tris, local);
+        let initial = d.player(local).weapons[0].kind;
+        let change = Movement { change_weapon: true, ..Movement::default() };
+        d.advance(Frame { tick: 0, host: change, guest: change }).unwrap();
+        assert_eq!(d.player(local).active_weapon, 1);
+        assert_eq!(d.world().fp_weapon.pending_weapon, Some(d.player(local).weapons[1].kind));
+        d.world.bipeds[slot(local)].health = 0.;
+        idle(&mut d, RESPAWN_TICKS);
+        assert!(d.player(local).health > 0.);
+        assert_eq!(d.player(local).active_weapon, 0);
+        assert_eq!(d.world().fp_weapon.visual_weapon, initial);
+        assert_eq!(d.world().fp_weapon.pending_weapon, None);
     }
 }
 

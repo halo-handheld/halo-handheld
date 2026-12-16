@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 5 adds melee and round result acknowledgments.
-pub const SIMULATION_REVISION: u32 = 5;
+/// Shared by all platforms. Revision 6 adds both inventory slots and the change action.
+pub const SIMULATION_REVISION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

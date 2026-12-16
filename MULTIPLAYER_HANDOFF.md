@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08d scoring and rematch
+# Multiplayer handoff · MP-08d inventory and replay
 
-**Resume at MP-08d, next gameplay action.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08d with the next paired gameplay action.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,12 +21,23 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08d · Inventory and visible equipment
+
+The earlier desktop replay skipped the held model pass, and its recording omitted equipped items. The corrected [Battle Creek film](<HOME>/.codex/visualizations/2026/12/12/<SESSION_ID>/MP08d-inventory/Battle-Creek-1v1.mp4) uses the actor’s animated hand and the installed prop pack. The [recording and scripts](<HOME>/.codex/visualizations/2026/12/12/<SESSION_ID>/MP08d-inventory/replay-source/README.md) live alongside the video outside Git. Use those scripts for new traces. The first 28 fields are unchanged. Fields 29–32 now give the host slot and subtype followed by the guest slot and subtype. Sound events follow.
+
+- Both peers need [simulation revision 6](crates/halo-net/README.md#driving-a-two-player-round). The 179-byte snapshot carries both slots, counts and the selection for each player. The confirmed local item drives the first-person animation. A remote switch leaves the local view alone. Pending presses survive a full input window and clear on death.
+- All 262 host tests passed with the installed packs and map directory. The [paired test](crates/halo-menu/tests/mp06/play.rs) drops the guest switch packet and its first retry on both maps. The second retry recovers the switch once. Tests also check both starting models and textures, malformed slots, stale snapshots, interrupted switches and respawn.
+- A second run produced an identical trace for the 14-second observer clip. The host changes at ticks 35 and 103, the guest at tick 98. The guest loses the held model on death at tick 232 and regains the starting model on respawn at tick 321. This is a desktop rendering of scripted inputs over in-memory links. The shared grip pose and absence of a dedicated third-person melee clip are still visible. The PSP renderer already has its own held model pass. Device rendering remains unverified.
+- Main through `57ddcf6` remains integrated. No PSP build, emulator staging, or edits to the main checkout in this checkpoint.
+
+**Next checkpoint** — cover one more host-authoritative action with paired input and guest feedback tests. Ranged actions, projectile state and pickups still need synchronization. Device loading, rendering, results and rematch controls still need integration. Keep the lobby Start action locked until that path works. Test the resulting game on devices before declaring ad hoc play ready.
+
 ## MP-08d · First scoring action, round results and rematch
 
 This is a portable checkpoint within MP-08d. Main through `57ddcf6` was merged into this worktree in `477dec5`. The shared simulation now reads the optional offline control sample where the merged code previously assumed a single player. The main checkout was not modified.
 
 - Both human seats can use the existing melee action. The host owns movement, contact resolution, score and respawn. A missing packet cannot repeat the action. Remote human damage now uses player audio instead of campaign dialogue and enemy drops. Each seat has a separate footstep timer.
-- [NetworkDuel](crates/halo-sim/src/multiplayer/network.rs) freezes the winning tick. The last full snapshot and an exact echo of its totals retry every 200 ms. Both seats must opt in again to rematch. [Protocol notes](crates/halo-net/README.md#finishing-a-round-and-playing-again) cover the lifecycle. Both endpoints need simulation revision 5. A 157-byte snapshot includes each player's animation clip, phase and action cooldown.
+- [NetworkDuel](crates/halo-sim/src/multiplayer/network.rs) freezes the winning tick. The last full snapshot and an exact echo of its totals retry every 200 ms. Both seats must opt in again to rematch. [Protocol notes](crates/halo-net/README.md#finishing-a-round-and-playing-again) cover the lifecycle. Revision 5 used a 157-byte snapshot that included each player's animation clip, phase and action cooldown.
 - All 258 host tests passed with the two asset directories set. Four MP-08d tests cover the Battle Creek replay, both winners starting one point short, loss and duplicates, malformed scores and the room transition into a new round. The transport test supplies an end-of-round fixture. The paired map replay tests real inputs, scoring and respawn. A complete first-to-15 game on two devices remains unverified.
 - The [paired replay](crates/halo-menu/tests/mp06/play.rs) produced a 14-second 960×544 desktop observer film at 30 fps. Two scripted controllers and no lobby bots. The host scores at tick 232 and the guest respawns at tick 321. The replay uses the host's motion, the installed map, character animations and sound events. The spectator overlay and camera are presentation for this clip only. The PSP build, PPSSPP staging and hardware were left untouched.
 - Local film folder is `<HOME>/.codex/visualizations/2026/12/12/<SESSION_ID>/MP08d`. The `replay-source` subfolder holds the recording, renderer, audio mix script and reproduction notes. The MP4 is kept outside Git. To regenerate the trace with the MP-07 asset environment below, choose a new output file and run the following after checking temperature.
@@ -34,8 +45,6 @@ This is a portable checkpoint within MP-08d. Main through `57ddcf6` was merged i
 ```sh
 HALO_DUEL_TRACE="$TMPDIR/battle-creek-$(date +%s).csv" CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py test mp08d_battle_creek_paired_replay
 ```
-
-**Next checkpoint** — continue MP-08d in a separate commit. Cover the remaining game actions and guest feedback with paired tests. Player inventory, projectile state and pickups still need synchronization. The device loader, normal renderer, result screen and rematch controls still need connecting. Keep lobby Start locked pending integration and test the full game on the devices before declaring ad hoc play ready.
 
 ## MP-08c · Countdown and network movement
 

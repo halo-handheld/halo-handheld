@@ -191,6 +191,7 @@ impl FpWeaponController {
             return;
         }
         self.visual_weapon = weapon;
+        self.pending_weapon = None;
         self.enter(FpAnimState::Melee);
     }
 
