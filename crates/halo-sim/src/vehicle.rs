@@ -66,6 +66,12 @@ pub struct Vehicle {
     pub ai_stuck_ticks: u8,
     /// Passenger AI weapon fire cooldown.
     pub passenger_fire_cd: u8,
+    /// Ticks an AI bot has been driving this Warthog (auto-dismounts after ~9s in MP!).
+    pub ai_drive_ticks: u16,
+    /// Cooldown ticks after an AI driver exits before another AI may autonomously drive it (20s).
+    pub ai_board_cd: u16,
+    /// AI gunner burst shot counter (for fair short bursts + breather pause in MP).
+    pub ai_burst_shots: u8,
 }
 
 impl Vehicle {
@@ -97,6 +103,9 @@ impl Vehicle {
         ai_reverse_ticks: 0,
         ai_stuck_ticks: 0,
         passenger_fire_cd: 0,
+        ai_drive_ticks: 0,
+        ai_board_cd: 0,
+        ai_burst_shots: 0,
     };
 
     pub fn model_id(&self) -> u8 {
@@ -355,14 +364,26 @@ impl World {
                     }
                 }
             }
-            // Auto-board allied teammates into Gunner (`seats[1]`) then Passenger (`seats[2]`) whenever
-            // ANY allied driver (player OR AI bot!) is driving the Warthog!
-            if drv >= 0 && (drv as usize) < MAX_BIPEDS
-                && (self.vehicles[vi].seats[1] < 0 || self.vehicles[vi].seats[2] < 0)
-            {
+            if self.vehicles[vi].ai_board_cd > 0 {
+                self.vehicles[vi].ai_board_cd -= 1;
+            }
+            // Auto-board allied teammates:
+            // - When the PLAYER drives a Warthog: allies happily board Gunner (`seats[1]`) then Passenger (`seats[2]`).
+            // - When an AI bot drives in MP: NEVER pack a 3rd AI passenger, and only occasionally take a gunner
+            //   within tight range early in the ride so AI Warthogs stay fair, brief skirmish raids!
+            let player_is_drv = drv == pi as i16;
+            let allow_ally_board = drv >= 0 && (drv as usize) < MAX_BIPEDS && if !is_mp || player_is_drv {
+                self.vehicles[vi].seats[1] < 0 || self.vehicles[vi].seats[2] < 0
+            } else {
+                self.vehicles[vi].seats[1] < 0
+                    && self.vehicles[vi].ai_drive_ticks < 140
+                    && (self.tick_count % 60) == (vi as u32 % 60)
+                    && self.next_rand_f32() < 0.30
+            };
+            if allow_ally_board {
                 let vp = self.vehicles[vi].pos;
                 let dteam = self.bipeds[drv as usize].team;
-                let board_r = if is_mp { 3.4f32 } else { 4.2f32 };
+                let board_r = if !is_mp { 4.2f32 } else if player_is_drv { 3.4f32 } else { 2.4f32 };
                 for bi in 0..MAX_BIPEDS {
                     if bi == pi || bi == drv as usize || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
                         continue;
@@ -375,8 +396,9 @@ impl World {
                             if self.vehicles[vi].seats[1] < 0 {
                                 self.vehicles[vi].seats[1] = bi as i16;
                                 self.vehicles[vi].gunner_idle_ticks = 0;
+                                self.vehicles[vi].ai_burst_shots = 0;
                                 break;
-                            } else if self.vehicles[vi].seats[2] < 0 {
+                            } else if (!is_mp || player_is_drv) && self.vehicles[vi].seats[2] < 0 {
                                 self.vehicles[vi].seats[2] = bi as i16;
                                 break;
                             }
@@ -384,56 +406,56 @@ impl World {
                     }
                 }
             }
-            // In Blood Gulch MP, allow up to 1 AI bot per team to climb into a nearby empty parked Warthog
-            // and drive it into battle (instead of standing around near vehicles)!
+            // In Blood Gulch MP, AI bots RARELY take a Warthog on their own:
+            // - Never during the opening 6 seconds (`tick_count >= 180`) so players get first pick.
+            // - 20-second cooldown (`ai_board_cd == 0`) after any AI driver exits.
+            // - Global cap of AT MOST 1 AI-driven Warthog on the entire map, rolled every 5s at 20% chance!
             if is_mp && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                && self.tick_count >= 180
+                && self.vehicles[vi].ai_board_cd == 0
                 && self.vehicles[vi].seats[0] < 0
-                && self.vehicles[vi].health >= 120.0
-                && (self.tick_count % 15) == (vi as u32 % 15)
+                && self.vehicles[vi].health >= 150.0
+                && (self.tick_count % 150) == (vi as u32 % 150)
             {
-                let vp = self.vehicles[vi].pos;
-                let mut best_drv: Option<(usize, f32)> = None;
-                for bi in 0..MAX_BIPEDS {
-                    if bi == pi || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
-                        continue;
-                    }
-                    let bteam = self.bipeds[bi].team;
-                    // Max 1 AI driver per team so squads stay balanced!
-                    let team_has_ai_hog = self.vehicles.iter().any(|ov| {
-                        ov.active
-                            && ov.kind == VehicleKind::Warthog
-                            && ov.seats[0] >= 0
-                            && (ov.seats[0] as usize) != pi
-                            && (ov.seats[0] as usize) < MAX_BIPEDS
-                            && self.bipeds[ov.seats[0] as usize].team == bteam
-                    });
-                    if team_has_ai_hog {
-                        continue;
-                    }
-                    let dx = self.bipeds[bi].pos[0] - vp[0];
-                    let dy = self.bipeds[bi].pos[1] - vp[1];
-                    let dz = self.bipeds[bi].pos[2] - vp[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < 3.4 * 3.4 && best_drv.map_or(true, |(_, bd)| d2 < bd) {
-                        // Only board when no enemy is immediately breathing down their neck (< 6 wu)
-                        let enemy_too_close = self.bipeds.iter().enumerate().any(|(ti, tb)| {
-                            ti != bi && tb.active && tb.health > 0.0 && tb.team != bteam && {
-                                let ex = tb.pos[0] - vp[0];
-                                let ey = tb.pos[1] - vp[1];
-                                ex * ex + ey * ey < 6.0 * 6.0
+                let any_ai_hog = self.vehicles.iter().any(|ov| {
+                    ov.active
+                        && ov.kind == VehicleKind::Warthog
+                        && ov.seats[0] >= 0
+                        && (ov.seats[0] as usize) != pi
+                });
+                if !any_ai_hog && self.next_rand_f32() < 0.20 {
+                    let vp = self.vehicles[vi].pos;
+                    let mut best_drv: Option<(usize, f32)> = None;
+                    for bi in 0..MAX_BIPEDS {
+                        if bi == pi || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                            continue;
+                        }
+                        let bteam = self.bipeds[bi].team;
+                        let dx = self.bipeds[bi].pos[0] - vp[0];
+                        let dy = self.bipeds[bi].pos[1] - vp[1];
+                        let dz = self.bipeds[bi].pos[2] - vp[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < 2.8 * 2.8 && best_drv.map_or(true, |(_, bd)| d2 < bd) {
+                            let enemy_too_close = self.bipeds.iter().enumerate().any(|(ti, tb)| {
+                                ti != bi && tb.active && tb.health > 0.0 && tb.team != bteam && {
+                                    let ex = tb.pos[0] - vp[0];
+                                    let ey = tb.pos[1] - vp[1];
+                                    ex * ex + ey * ey < 8.0 * 8.0
+                                }
+                            });
+                            if !enemy_too_close && self.bipeds[bi].shield >= 40.0 {
+                                best_drv = Some((bi, d2));
                             }
-                        });
-                        if !enemy_too_close {
-                            best_drv = Some((bi, d2));
                         }
                     }
-                }
-                if let Some((bi, _)) = best_drv {
-                    self.vehicles[vi].seats[0] = bi as i16;
-                    self.vehicles[vi].ai_stuck_ticks = 0;
-                    self.vehicles[vi].ai_reverse_ticks = 0;
-                    self.vehicles[vi].engine_rpm = 0.28;
-                    self.audio_queue.push_3d(pack_format::SoundId::WarthogEnter, vp, 0.72);
+                    if let Some((bi, _)) = best_drv {
+                        self.vehicles[vi].seats[0] = bi as i16;
+                        self.vehicles[vi].ai_stuck_ticks = 0;
+                        self.vehicles[vi].ai_reverse_ticks = 0;
+                        self.vehicles[vi].ai_drive_ticks = 0;
+                        self.vehicles[vi].engine_rpm = 0.28;
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogEnter, vp, 0.72);
+                    }
                 }
             }
             // Dismount Passenger AI if driver leaves/dies so passengers never sit stranded in empty Warthogs!
@@ -468,7 +490,7 @@ impl World {
                     self.vehicles[vi].gunner_idle_ticks = 0;
                 }
                 let limit: u16 = if is_mp {
-                    if no_driver { 35 } else { 180 } // ~1.2s after driver exits in MP!
+                    if no_driver { 18 } else { 90 } // ~0.6s after driver exits or 3s quiet in MP!
                 } else if no_driver && !enemy_in_range {
                     60 // 2.0s in Campaign when alone & quiet
                 } else if no_driver {
@@ -476,7 +498,10 @@ impl World {
                 } else {
                     u16::MAX // stay on turret while player is driving in Campaign!
                 };
-                if self.vehicles[vi].gunner_idle_ticks >= limit {
+                let mp_gunner_bail = is_mp
+                    && self.vehicles[vi].seats[0] != pi as i16
+                    && self.bipeds[gi].shield <= 12.0;
+                if mp_gunner_bail || self.vehicles[vi].gunner_idle_ticks >= limit {
                     self.vehicles[vi].gunner_idle_ticks = 0;
                     self.exit_vehicle(gi);
                 }
@@ -520,12 +545,13 @@ impl World {
                             self.fire_warthog_chaingun(vi, pi, ty, tp, col);
                         }
                     } else if gunner >= 0 && (gunner as usize) < MAX_BIPEDS {
-                        // AI Warthog Gunner tracks & fires at nearest enemy of gunner's team (up to 32 wu in Blood Gulch)!
+                        // Balanced AI Warthog Gunner: realistic turret slew rate, short LAAG bursts with breather pauses,
+                        // and authentic Halo CE chaingun spread (never an aimbot laser!).
                         let gi = gunner as usize;
                         if self.bipeds[gi].active && self.bipeds[gi].health > 0.0 {
                             let gteam = self.bipeds[gi].team;
                             let vpos = self.vehicles[vi].pos;
-                            let gun_r = if is_mp { 32.0f32 } else { 20.0f32 };
+                            let gun_r = if is_mp { 22.0f32 } else { 20.0f32 };
                             let mut best_t: Option<(usize, f32)> = None;
                             for ti in 0..MAX_BIPEDS {
                                 let tb = &self.bipeds[ti];
@@ -547,10 +573,15 @@ impl World {
                                 let dy = tpos[1] - vpos[1];
                                 let dz = tpos[2] - muzzle_z;
                                 let dist = sqrtf_approx(d2).max(0.1);
-                                let ty = lib_atan2(dy, dx);
-                                let tp = (dz / dist).clamp(-0.6, 0.7);
-                                self.vehicles[vi].turret_yaw = ty;
-                                self.vehicles[vi].turret_pitch = tp;
+                                let want_ty = lib_atan2(dy, dx);
+                                let want_tp = (dz / dist).clamp(-0.6, 0.7);
+                                let max_slew = if is_mp { 0.085f32 } else { 0.14f32 };
+                                let dyaw = wrap_angle(want_ty - self.vehicles[vi].turret_yaw);
+                                let cur_ty = wrap_angle(self.vehicles[vi].turret_yaw + dyaw.clamp(-max_slew, max_slew));
+                                let dpitch = want_tp - self.vehicles[vi].turret_pitch;
+                                let cur_tp = (self.vehicles[vi].turret_pitch + dpitch.clamp(-0.07, 0.07)).clamp(-0.6, 0.7);
+                                self.vehicles[vi].turret_yaw = cur_ty;
+                                self.vehicles[vi].turret_pitch = cur_tp;
                                 let g_orig = [vpos[0], vpos[1], muzzle_z];
                                 let g_len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
                                 let g_dir = [dx / g_len, dy / g_len, dz / g_len];
@@ -561,8 +592,26 @@ impl World {
                                     col,
                                     Some(vi),
                                 );
-                                if !g_blocked && self.vehicles[vi].fire_cooldown == 0 {
-                                    self.fire_warthog_chaingun(vi, gi, ty, tp, col);
+                                if !g_blocked && dyaw.abs() < 0.22 && self.vehicles[vi].fire_cooldown == 0 {
+                                    let spread = if is_mp {
+                                        if self.vehicles[vi].seats[0] == pi as i16 { 0.075f32 } else { 0.125f32 }
+                                    } else {
+                                        0.045f32
+                                    };
+                                    let jx = (self.next_rand_f32() * 2.0 - 1.0) * spread;
+                                    let jy = (self.next_rand_f32() * 2.0 - 1.0) * (spread * 0.65);
+                                    self.fire_warthog_chaingun(vi, gi, cur_ty + jx, (cur_tp + jy).clamp(-0.6, 0.7), col);
+                                    if is_mp {
+                                        self.vehicles[vi].ai_burst_shots = self.vehicles[vi].ai_burst_shots.saturating_add(1);
+                                        if self.vehicles[vi].ai_burst_shots >= 4 {
+                                            self.vehicles[vi].ai_burst_shots = 0;
+                                            self.vehicles[vi].fire_cooldown = 24; // ~0.8s breather between bursts!
+                                        } else {
+                                            self.vehicles[vi].fire_cooldown = 7; // moderate burst cadence
+                                        }
+                                    } else {
+                                        self.vehicles[vi].fire_cooldown = 4;
+                                    }
                                 }
                             }
                         }
@@ -601,10 +650,13 @@ impl World {
                                     let muzzle = [pe[0] + dir[0] * 0.45, pe[1] + dir[1] * 0.45, pe[2] + dir[2] * 0.45];
                                     let wk = self.ai[psi].weapon_kind;
                                     let pkind = if wk == 5 { ProjectileKind::Needle } else if wk == 2 || wk == 3 { ProjectileKind::PlasmaBolt } else { ProjectileKind::Bullet };
-                                    let pvel = [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0];
+                                    let jx = (self.next_rand_f32() * 2.0 - 1.0) * 0.12;
+                                    let jy = (self.next_rand_f32() * 2.0 - 1.0) * 0.12;
+                                    let jz = (self.next_rand_f32() * 2.0 - 1.0) * 0.08;
+                                    let pvel = [(dir[0] + jx) * 14.0, (dir[1] + jy) * 14.0, (dir[2] + jz) * 14.0];
                                     let _ = self.spawn_projectile(pkind, psi as u16, muzzle, pvel, 36);
                                     self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleFire, muzzle, 0.72);
-                                    self.vehicles[vi].passenger_fire_cd = 10;
+                                    self.vehicles[vi].passenger_fire_cd = 18;
                                 }
                             }
                         }
@@ -766,19 +818,29 @@ impl World {
                 steer_turn = d_yaw;
                 throttle = if diff.abs() > 1.35 { 0.45 } else { 0.88 };
             }
+            v.ai_drive_ticks = v.ai_drive_ticks.saturating_add(1);
             let cur_spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
             if cur_spd < 0.75 {
                 v.ai_stuck_ticks = v.ai_stuck_ticks.saturating_add(1);
-                if v.ai_stuck_ticks == 24 || v.ai_stuck_ticks == 54 {
-                    v.ai_reverse_ticks = 20;
+                if v.ai_stuck_ticks == 22 {
+                    v.ai_reverse_ticks = 18;
                 }
-                if v.ai_stuck_ticks > 80 {
+                if v.ai_stuck_ticks > 48 {
                     ai_wants_exit = true;
                 }
             } else {
                 v.ai_stuck_ticks = v.ai_stuck_ticks.saturating_sub(2);
             }
-            if v.health < 75.0 {
+            // AI drivers hop off cleanly after a brief ~9s skirmish pass, when shields break,
+            // when arriving near an enemy without a gunner, or when the Warthog takes damage!
+            let arrived_solo = !has_gunner
+                && v.ai_drive_ticks >= 75
+                && best_e.is_some_and(|(_, d2)| d2 < 8.5 * 8.5);
+            if v.ai_drive_ticks >= 270
+                || self.bipeds[di].shield <= 15.0
+                || arrived_solo
+                || v.health < 110.0
+            {
                 ai_wants_exit = true;
             }
         }
@@ -789,7 +851,7 @@ impl World {
             let (sy2, cy2) = sim_sin_cos(v.yaw);
             let fwd2 = [cy2, sy2];
             let right2 = [sy2, -cy2];
-            let max_speed = if player_driving { 7.1f32 } else { 5.8f32 }; // ~21.6 m/s (~48 mph)
+            let max_speed = if player_driving { 7.1f32 } else { 4.6f32 }; // Player full 48 mph; AI moderate & dodgeable!
             let accel = if handbrake { 0.0 } else { 11.2 * DT };
             v.vel[0] += fwd2[0] * throttle * accel;
             v.vel[1] += fwd2[1] * throttle * accel;
@@ -941,8 +1003,9 @@ impl World {
             self.spawn_particle(wp, [-v.vel[0] * 0.18, -v.vel[1] * 0.18, 0.52], 0x9078_AEC8, 0.105, 11);
         }
 
-        // Roadkill splatter when moving fast (> 2.8 wu/s) — never splatters friendly teammates!
-        if post_spd > 2.8 {
+        // Roadkill splatter when moving fast (player > 2.8 wu/s, AI > 3.6 wu/s) — never splatters teammates!
+        let splat_min_spd = if player_driving { 2.8f32 } else { 3.6f32 };
+        if post_spd > splat_min_spd {
             let drv = if v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS {
                 Some(v.seats[0] as usize)
             } else {
@@ -979,6 +1042,8 @@ impl World {
         if ai_wants_exit {
             if let Some(di) = ai_drv {
                 self.exit_vehicle(di);
+                self.vehicles[vi].ai_drive_ticks = 0;
+                self.vehicles[vi].ai_board_cd = 600; // 20s before any AI considers driving this Warthog again!
             }
         }
     }

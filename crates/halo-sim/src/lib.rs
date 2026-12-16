@@ -9513,7 +9513,7 @@ mod tier2_opence_parity_tests {
         w.bipeds[pi].pos = [98.0, -162.0, 0.45];
 
         let view = ai::AiViewParams::from_player(&w);
-        for _tick in 0..900 {
+        for _tick in 0..1350 {
             w.tick_controls_world(ControlValues::default(), col);
             w.step_ai(col, &[], &[], view, true);
             w.step_multiplayer_slayer();
@@ -11428,6 +11428,54 @@ mod tier2_opence_parity_tests {
         }
         assert_eq!(w.wall_crossings, 0, "Hang 'Em High must have 0 wall crossings during 60 ticks!");
         assert!(w.bipeds[0].pos[2] > -10.0, "Player must not fall through Hang 'Em High floor: {:?}", w.bipeds[0].pos);
+    }
+
+    #[test]
+    fn mp_ai_warthog_rare_boarding_dismount_and_fair_gunner_balance() {
+        let floor = [
+            make_collision_tri([-40.0, -40.0, 0.0], [140.0, -40.0, 0.0], [140.0, 40.0, 0.0]),
+            make_collision_tri([-40.0, -40.0, 0.0], [140.0, 40.0, 0.0], [-40.0, 40.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Bots do NOT immediately steal the Warthog in the first 6 seconds (`tick_count < 180`).
+        let mut w = World::new([80.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let vi = w.spawn_vehicle(vehicle::VehicleKind::Warthog, [0.0, 0.0, 0.0], 0.0).unwrap();
+        let drv = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [1.2, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        for _ in 0..90 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.vehicles[vi].seats[0], -1, "Bots must not steal Warthogs during opening 6 seconds!");
+
+        // 2. When an AI bot IS driving a Warthog and its shields break, it bails out immediately & starts 20s cooldown!
+        w.vehicles[vi].seats[0] = drv as i16;
+        let gun = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [-1.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w.vehicles[vi].seats[1] = gun as i16;
+        w.bipeds[drv].shield = 10.0;
+        w.tick_controls_world(ControlValues::default(), col);
+        assert_eq!(w.vehicles[vi].seats[0], -1, "Shield-broken AI driver must bail out of Warthog immediately!");
+        assert!(w.vehicles[vi].ai_board_cd >= 590, "Warthog must enter 20s AI board cooldown after exit!");
+
+        // 3. Gunner dismounts quickly (< 1s) once the AI driver hops out!
+        for _ in 0..25 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.vehicles[vi].seats[1], -1, "MP AI gunner must dismount quickly after driver exits!");
+
+        // 4. Even with full shields & open road, AI driver automatically hops off after ~9s max ride!
+        let mut w2 = World::new([120.0, 0.0, 0.0], 0.0);
+        w2.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let vi2 = w2.spawn_vehicle(vehicle::VehicleKind::Warthog, [0.0, 0.0, 0.0], 0.0).unwrap();
+        let d2 = w2.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [0.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        let g2 = w2.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [-1.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w2.vehicles[vi2].seats[0] = d2 as i16;
+        w2.vehicles[vi2].seats[1] = g2 as i16;
+        for _ in 0..280 {
+            w2.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w2.vehicles[vi2].seats[0], -1, "AI Warthog driver must dismount cleanly after ~9s ride!");
+        assert!(w2.vehicles[vi2].ai_board_cd > 500);
     }
 
 }
