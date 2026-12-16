@@ -36,7 +36,7 @@ The [PSP backend](../halo-psp/src/mp_backend.rs) and [menu integration tests](..
 
 ## Coordinating two map loads
 
-[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 introduced kinds 8 and 9. Revision 4 introduced movement. Revision 5 added the melee action, animation state and round results. Both endpoints now need revision 6 for the two inventory slots and the change action. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
+[Load state](src/lobby/load.rs) runs inside each lobby. The app owns the loader and world. HPLB keeps its 24-byte v1 header and 37-byte maximum. Simulation revision 3 introduced kinds 8 and 9. Revision 4 introduced movement. Revision 5 added the melee action, animation state and round results. Revision 6 added the two inventory slots and the change action. Both endpoints now need revision 7 for fire, reload and hit feedback. A load carries a nonzero round ID, the selected map digest and the confirmed rules. Progress carries the same round and digest plus a stage. The room revision still identifies the accepted settings. Session and attempt identify the pair.
 
 1. A guest that can drive a loader opts in with `Guest::with_loader` before constructing the link. A setup-only guest declines load requests. After both seats are ready, the host calls `Link::begin_load`. Rules and readiness are frozen.
 2. Keep calling `Link::tick` on both ends. After each tick, call `Lobby::take_load`. It yields a ticket once. Use the ticket's map and local seat. Check `load_pending` before resuming asynchronous work. A delayed callback from another session, revision, seat or round cannot complete this ticket.
@@ -57,16 +57,27 @@ The [driver](../halo-sim/src/multiplayer/network.rs) implements a host and a gue
 | 1 Countdown | Host to guest | 32 | Elapsed host countdown ticks, repeated every six ticks |
 | 2 Ack | Guest to host | 32 | Echo of the received countdown tick |
 | 3 Input | Guest to host | 37, 42 or 47 | Newest input, followed by up to two prior samples |
-| 4 Snapshot | Host to guest | 179 | Start of the next simulation tick, with last consumed input and two player records |
+| 4 Snapshot | Host to guest | 199 | Start of the next simulation tick, with last consumed input and two player records |
 | 5 ResultAck | Guest to host | 40 | Frozen tick with the two kill totals followed by the two death totals as u16 |
 
-The 32-byte header carries four magic bytes, version and kind as single bytes, payload size as u16, then six u32 fields for session, join attempt, room revision, round, host start tick and packet tick. All multibyte fields use little endian. A movement sample has four signed axes and one flag byte. Bits 0–3 represent jump, crouch, melee and change slot in order. The snapshot has a one-byte presence flag, an input tick and two 71-byte [player records](src/play.rs) in seat order. Record floats are finite IEEE binary32. Sequence comparisons support wrapping ticks. A new full snapshot supersedes older snapshots.
+The 32-byte header carries four magic bytes, version and kind as single bytes, payload size as u16, then six u32 fields for session, join attempt, room revision, round, host start tick and packet tick. All multibyte fields use little endian. A movement sample has four signed axes and one flag byte. Bits 0–5 represent jump, crouch, melee, change slot, fire and reload in order. The two upper bits must be zero. The snapshot has a one-byte presence flag, an input tick and two 81-byte [player records](src/play.rs) in seat order. Record floats are finite IEEE binary32. Sequence comparisons support wrapping ticks. A new full snapshot supersedes older snapshots.
 
-Each player record ends with 11 bytes of inventory. Byte 60 selects slot 0 or 1. Bytes 61–65 and 66–70 each carry a pack subtype (u8), magazine count (u16) and reserve count (u16). Peers validate both subtypes and the active index before updating either player. The renderer resolves the subtype through its local map pack. Model offsets and texture indices stay local.
+Each player record carries 11 bytes of inventory at offsets 60–70. Byte 60 selects slot 0 or 1. Bytes 61–65 and 66–70 each carry a pack subtype (u8), magazine count (u16) and reserve count (u16). Peers validate both subtypes and the active index before updating either player. The renderer resolves the subtype through its local map pack. Model offsets and texture indices stay local.
+
+Revision 7 stores the reticle state in bit 3 of byte 40 and appends ten bytes to each record. All offsets in this table are relative to the player record.
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 71–72 | u16 | Confirmed shot count |
+| 73–74 | u16 | Confirmed ranged hit count |
+| 75 | u8 | Last fired item subtype, independent of the currently selected slot |
+| 76–80 | 5 × u8 | Fire cooldown, reload timer, fire animation, hit flash and shield depletion timers in ticks |
+
+Shot and hit counts wrap independently and survive respawns. The host alone updates them. The guest compares each accepted snapshot with the previous one. Multiple changes within a single snapshot produce a single presentation cue per counter, without replaying missed sounds in a burst. Duplicate packets never repeat a cue. The full state carries inventory, shield, health, scores and timers even when a cue is skipped. At 15 Hz the host sends 2,985 bytes per second of gameplay snapshots, excluding transport overhead and lobby traffic.
 
 - The host waits three seconds and requires an echo of a beacon sent in the final second. Missing confirmation cancels the round. A guest may display zero but must wait for its first matching snapshot. Losing tick zero delays entry until the next full snapshot.
-- The guest targets two ticks ahead. At eight outstanding ticks it repeats the last bundle and retains pending jump, melee and change-slot presses until space opens. The host accepts the first sample for each tick in a 16-tick window. It holds continuous controls through two gaps, clears all three action edges immediately and then goes neutral.
-- The host simulates at 30 Hz and sends snapshots at 15 Hz. Read the authoritative copy through `world()`. Use `presentation(seat, now)` for the guest's local collision replay and remote interpolation. The renderer must avoid writing these poses back into the world. Only a confirmed change to the local player's equipment starts a first-person transition. The guest advances the animation at 30 Hz between snapshots. Respawn resets it to the new loadout. The prototype covers movement, slot changes, melee, recovery and scoring. Ranged actions, pickups and their effects still need synchronization.
+- The guest targets two ticks ahead. At eight outstanding ticks it repeats the last bundle and retains a pending press for each action until space opens. The host accepts the first sample for each tick in a 16-tick window. It holds only movement axes and crouch through two gaps and then goes neutral. Fire is sampled each tick. Missing inputs never extend fire or invent a reload.
+- The host simulates at 30 Hz and sends snapshots at 15 Hz. Read the authoritative copy through `world()`. Use `presentation(seat, now)` for the guest's local collision replay and remote interpolation. The renderer must avoid writing these poses back into the world. Only a confirmed change to the local player's equipment starts a first-person transition. The guest advances the animation at 30 Hz between snapshots. Respawn resets it to the new loadout. The two starting items support ranged actions and reloads. Persistent projectiles, pickups and their effects still need synchronization.
 - Check `connection_slow(now)` for a warning after 1.5 seconds without fresh gameplay traffic. Five seconds of silence aborts the round even if lobby packets still arrive. The [paired replay](../halo-menu/tests/mp06/play.rs) uses in-memory datagrams and the two installed maps. It does not measure WLAN latency or PSP frame time.
 
 

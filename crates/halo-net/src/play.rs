@@ -6,12 +6,12 @@ use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
-const PLAYER: usize = 71;
+const PLAYER: usize = 81;
 pub const MAX_BYTES: usize = HEADER + 5 + 2 * PLAYER;
 pub const COUNTDOWN_TICKS: u32 = 90;
 
 /// Quantized after mapping local controls. Jump, melee and change_weapon are one-tick edges.
-/// Crouch and the four signed axes are continuous.
+/// Fire is sampled every tick. A missing sample can only repeat crouch and axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Movement {
     pub forward: i8,
@@ -22,11 +22,15 @@ pub struct Movement {
     pub crouch: bool,
     pub melee: bool,
     pub change_weapon: bool,
+    pub fire: bool,
+    pub reload: bool,
 }
 
 impl Movement {
     /// Never replay an edge when substituting a missing continuous sample.
-    pub fn held(self) -> Self { Self { jump: false, melee: false, change_weapon: false, ..self } }
+    pub fn held(self) -> Self {
+        Self { jump: false, melee: false, change_weapon: false, fire: false, reload: false, ..self }
+    }
 }
 
 /// Stable pack subtype and counts. Asset indices are local to each pack
@@ -44,12 +48,15 @@ pub struct Inventory {
     pub slots: [InventorySlot; 2],
 }
 
+fn valid_kind(kind: u8) -> bool {
+    use pack_format::prop_pack::*;
+    matches!(kind, WEAP_SUB_AR | WEAP_SUB_PISTOL | WEAP_SUB_PLASMA_RIFLE | WEAP_SUB_PLASMA_PISTOL
+        | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET)
+}
+
 impl Inventory {
     pub fn valid(&self) -> bool {
-        use pack_format::prop_pack::*;
-        self.active < 2 && self.slots.iter().all(|slot| matches!(slot.kind,
-            WEAP_SUB_AR | WEAP_SUB_PISTOL | WEAP_SUB_PLASMA_RIFLE | WEAP_SUB_PLASMA_PISTOL
-            | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET))
+        self.active < 2 && self.slots.iter().all(|slot| valid_kind(slot.kind))
     }
 
     fn write(self, dst: &mut [u8]) {
@@ -70,6 +77,15 @@ impl Inventory {
         }
         items.valid().then_some(items)
     }
+}
+
+/// Wrapping per-seat totals. A fresh snapshot can report a hit even when
+/// another shot missed or the active item changed before the next send.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shots {
+    pub fired: u16,
+    pub hits: u16,
+    pub last_kind: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,6 +111,13 @@ pub struct Player {
     pub anim_clip: u8,
     pub anim_phase: f32,
     pub inventory: Inventory,
+    pub shots: Shots,
+    pub assisted: bool,
+    pub fire_cooldown: u8,
+    pub reload_timer: u8,
+    pub fire_anim_ticks: u8,
+    pub hit_flash_ticks: u8,
+    pub shield_depleted_ticks: u8,
 }
 
 /// Immutable totals from the winning snapshot. These values never represent
@@ -153,6 +176,12 @@ fn word(bytes: &[u8], i: usize) -> u32 {
 }
 
 impl Player {
+    pub fn valid_equipment(&self) -> bool {
+        self.inventory.valid() && valid_kind(self.shots.last_kind)
+            && self.fire_cooldown <= 28 && self.reload_timer <= 125 && self.fire_anim_ticks <= 12
+            && self.hit_flash_ticks <= 22 && self.shield_depleted_ticks <= 52
+    }
+
     fn write(self, dst: &mut [u8]) {
         let [x, y, z] = self.position;
         let [a, b, c] = self.velocity;
@@ -160,7 +189,7 @@ impl Player {
             .zip([x, y, z, a, b, c, self.yaw, self.pitch, self.health, self.shield]) {
             out.copy_from_slice(&value.to_le_bytes());
         }
-        dst[40] = self.grounded as u8 | (self.ladder as u8) << 1 | (self.crouching as u8) << 2;
+        dst[40] = self.grounded as u8 | (self.ladder as u8) << 1 | (self.crouching as u8) << 2 | (self.assisted as u8) << 3;
         dst[41] = self.coyote;
         dst[42] = self.jump_buffer;
         dst[43] = self.next_start;
@@ -172,7 +201,11 @@ impl Player {
         dst[54] = self.melee_cooldown;
         dst[55] = self.anim_clip;
         dst[56..60].copy_from_slice(&self.anim_phase.to_le_bytes());
-        self.inventory.write(&mut dst[60..]);
+        self.inventory.write(&mut dst[60..71]);
+        dst[71..73].copy_from_slice(&self.shots.fired.to_le_bytes());
+        dst[73..75].copy_from_slice(&self.shots.hits.to_le_bytes());
+        dst[75..81].copy_from_slice(&[self.shots.last_kind, self.fire_cooldown, self.reload_timer,
+            self.fire_anim_ticks, self.hit_flash_ticks, self.shield_depleted_ticks]);
     }
 
     fn read(src: &[u8]) -> Option<Self> {
@@ -187,10 +220,13 @@ impl Player {
             respawn: (short(44) != u16::MAX).then_some(short(44)),
             deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52), melee_cooldown: src[54],
             anim_clip: src[55], anim_phase: float(56),
-            inventory: Inventory::read(&src[60..])?,
+            inventory: Inventory::read(&src[60..71])?,
+            shots: Shots { fired: short(71), hits: short(73), last_kind: src[75] },
+            assisted: src[40] & 8 != 0, fire_cooldown: src[76], reload_timer: src[77],
+            fire_anim_ticks: src[78], hit_flash_ticks: src[79], shield_depleted_ticks: src[80],
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !7 != 0 || p.melee_cooldown > 20
+        if src[40] & !15 != 0 || p.melee_cooldown > 20 || !p.valid_equipment()
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS
             || !p.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
@@ -223,7 +259,8 @@ impl Packet {
                 if !(1..=3).contains(&count) { return None; }
                 for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
                     let flags = s.jump as u8 | (s.crouch as u8) << 1
-                        | (s.melee as u8) << 2 | (s.change_weapon as u8) << 3;
+                        | (s.melee as u8) << 2 | (s.change_weapon as u8) << 3
+                        | (s.fire as u8) << 4 | (s.reload as u8) << 5;
                     dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, flags]);
                 }
                 (3, 5 * count as usize)
@@ -261,10 +298,11 @@ impl Packet {
             (Seat::Host, 3, 5 | 10 | 15) => {
                 let mut samples = [Movement::default(); 3];
                 for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
-                    if src[4] & !15 != 0 { return None; }
+                    if src[4] & !63 != 0 { return None; }
                     *s = Movement { forward: src[0] as i8, right: src[1] as i8,
                         yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0,
-                        melee: src[4]&4 != 0, change_weapon: src[4]&8 != 0 };
+                        melee: src[4]&4 != 0, change_weapon: src[4]&8 != 0,
+                        fire: src[4]&16 != 0, reload: src[4]&32 != 0 };
                 }
                 Body::Input { count: (data.len()/5) as u8, samples }
             }

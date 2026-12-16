@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 6 adds both inventory slots and the change action.
-pub const SIMULATION_REVISION: u32 = 6;
+/// Shared by all platforms. Revision 7 adds ranged input, action timers and confirmed feedback.
+pub const SIMULATION_REVISION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

@@ -1072,6 +1072,14 @@ pub struct World {
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
 pub const MP_ROUND_END_HOLD_TICKS: u16 = 240;
 
+#[derive(Default)]
+struct RangedStep {
+    aim_dir: [f32; 3],
+    assisted: bool,
+    fired: bool,
+    hit: bool,
+}
+
 impl World {
     /// Zero-stack in-place initializer for real PSP-3000 (avoids allocating an 83 KB `World` temporary on the 256 KB MIPS stack!).
     pub unsafe fn init_in_place(dst: *mut Self, spawn_pos: [f32; 3], spawn_facing: f32) {
@@ -2348,7 +2356,6 @@ impl World {
         let bg_copy = self.broken_glass;
         let bg_cnt = self.broken_glass_count as usize;
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
-        let collision_tris = col.tris;
         self.audio_queue.clear_tick();
         self.step_announcer_and_mp_hud();
         if !self.hs_vm.loaded {
@@ -2463,6 +2470,120 @@ impl World {
                 &mut self.player_coyote_ticks, &mut self.player_jump_buf_ticks,
             );
 
+            b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+            if let Some((old, new)) = swapped_weapons {
+                self.fp_weapon.on_weapon_swap(old, new);
+            }
+            let eye = self.bipeds[pi].eye_pos();
+            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), true).aim_dir;
+
+            if self.bipeds[pi].grenade_cd > 0 {
+                self.bipeds[pi].grenade_cd -= 1;
+            }
+            // Switch Grenade Type (L + D-Right): toggle Frag <-> Plasma
+            if cv.change_grenade {
+                if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].plasma_grenades > 0 {
+                    self.bipeds[pi].selected_grenade = 1;
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].grenades > 0 {
+                    self.bipeds[pi].selected_grenade = 0;
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                }
+            }
+            if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].grenades == 0 && self.bipeds[pi].plasma_grenades > 0 {
+                self.bipeds[pi].selected_grenade = 1;
+            } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades == 0 && self.bipeds[pi].grenades > 0 {
+                self.bipeds[pi].selected_grenade = 0;
+            }
+
+            // Authentic Halo CE Frag & Sticky Plasma Grenade throw (L tap)
+            if cv.throw_grenade && self.bipeds[pi].grenade_cd == 0 && !self.fp_weapon.unarmed {
+                let use_plasma = self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades > 0;
+                let can_throw = if use_plasma { self.bipeds[pi].plasma_grenades > 0 } else { self.bipeds[pi].grenades > 0 };
+                if can_throw {
+                    let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+                    if use_plasma {
+                        self.bipeds[pi].plasma_grenades -= 1;
+                    } else {
+                        self.bipeds[pi].grenades -= 1;
+                    }
+                    self.bipeds[pi].grenade_cd = 18;
+                    self.bipeds[pi].throw_anim_ticks = 14;
+                    self.bipeds[pi].reload_timer = 0;
+                    self.fp_weapon.on_throw_grenade(wkind);
+                    // Pure un-magnetized camera aim vector so throwing up high soars straight along look pitch!
+                    let (gy_s, gy_c) = sim_sin_cos(self.bipeds[pi].yaw);
+                    let (gp_s, gp_c) = sim_sin_cos(self.bipeds[pi].pitch);
+                    let throw_dir = [gp_c * gy_c, gp_c * gy_s, gp_s];
+                    let spawn_t = self.raycast_all(eye, throw_dir, 0.36, col)
+                        .map_or(0.30f32, |h| (h.t - 0.09).max(0.05));
+                    let gpos = [
+                        eye[0] + throw_dir[0] * spawn_t,
+                        eye[1] + throw_dir[1] * spawn_t,
+                        eye[2] + throw_dir[2] * spawn_t - 0.04,
+                    ];
+                    // Retail Halo CE Frag (`air_gravity_scale = 0.50`, crisp high-arc throw velocity)!
+                    let throw_spd = if use_plasma { 8.4f32 } else { 9.2f32 };
+                    let up_flick = 1.25 * (1.0 - throw_dir[2].max(0.0) * 0.35);
+                    let gvel = [
+                        throw_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
+                        throw_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
+                        throw_dir[2] * throw_spd + up_flick,
+                    ];
+                    let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    // Retail `frag grenade.proj`: detonation_timer_starts = after_first_bounce (180-tick airborne failsafe)!
+                    let fuse = if use_plasma { 120 } else { 180 };
+                    let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
+                    self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                }
+            }
+
+            if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
+        }
+
+        self.integrate_world(col, Some(cv), [false; 2]);
+    }
+
+    fn player_sound(&mut self, pi: usize, id: pack_format::SoundId, volume: f32) {
+        if pi == self.player_index {
+            self.audio_queue.push_2d(id, volume);
+        } else {
+            self.audio_queue.push_3d(id, self.bipeds[pi].pos, volume);
+        }
+    }
+
+    fn play_reload_sound(&mut self, pi: usize, kind: WeaponKind) {
+        let id = if kind == WeaponKind::Pistol {
+            pack_format::SoundId::PistolReload
+        } else {
+            pack_format::SoundId::AssaultRifleReload
+        };
+        self.player_sound(pi, id, 0.8);
+    }
+
+    fn play_fire_sound(&mut self, pi: usize, wkind: WeaponKind, emp_release_fire: bool) {
+        let fsid = match wkind {
+            WeaponKind::Pistol => pack_format::SoundId::PistolFire,
+            WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
+            WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
+            WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
+            WeaponKind::Needler => pack_format::SoundId::NeedlerFire,
+            WeaponKind::RocketLauncher => pack_format::SoundId::RocketFire,
+            WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
+        };
+        let volume = if emp_release_fire || wkind == WeaponKind::RocketLauncher { 1.0 } else { 0.92 };
+        self.player_sound(pi, fsid, volume);
+    }
+
+    // Both modes use the same collision, timing, inventory and scoring code.
+    // Duels have per-seat footsteps. Offline play has one local footstep clock.
+    fn player_ranged(&mut self, pi: usize, cv: ControlValues, col: CollisionWorld<'_>,
+                     (sy, cy): (f32, f32), offline: bool) -> RangedStep {
+        let mut result = RangedStep::default();
+        if self.bipeds[pi].active && self.bipeds[pi].health > 0. {
+            let local = pi == self.player_index;
+            let unarmed = local && self.fp_weapon.unarmed;
+            let b = &mut self.bipeds[pi];
             // Reload handling
             let spec = b.current_weapon_spec();
             let wslot = &mut b.weapons[b.active_weapon as usize];
@@ -2500,9 +2621,6 @@ impl World {
             }
             if b.fire_cooldown > 0 {
                 b.fire_cooldown -= 1;
-            }
-            if b.melee_cooldown > 0 {
-                b.melee_cooldown -= 1;
             }
             let player_moving_ground = b.on_ground && (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]) > 0.35;
             let player_pos_now = b.pos;
@@ -2599,7 +2717,7 @@ impl World {
             }
             if let Some((_ti, target_dir, _, dist_atten)) = best_target {
                 if dist_atten >= 1.0 - 1e-4 {
-                    self.aim_assist_active = true;
+                    result.assisted = true;
                 }
                 if spec.bend_magnetism {
                     if dist_atten >= 1.0 - 1e-4 {
@@ -2617,30 +2735,24 @@ impl World {
                 }
             }
 
-            if let Some((old_k, new_k)) = swapped_weapons {
-                self.fp_weapon.on_weapon_swap(old_k, new_k);
-            }
+            result.aim_dir = aim_dir;
+            if local { self.aim_assist_active = result.assisted; }
             if let Some((rk, was_empty)) = started_reload {
-                self.fp_weapon.on_reload(rk, was_empty);
-                let rsid = if rk == WeaponKind::Pistol {
-                    pack_format::SoundId::PistolReload
-                } else {
-                    pack_format::SoundId::AssaultRifleReload
-                };
-                self.audio_queue.push_2d(rsid, 0.8);
+                if local { self.fp_weapon.on_reload(rk, was_empty); }
+                self.play_reload_sound(pi, rk);
             }
             if dryfire_now {
                 self.bipeds[pi].fire_cooldown = 10;
-                self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.7);
+                self.player_sound(pi, pack_format::SoundId::AssaultRifleDryFire, 0.7);
             }
-            if player_moving_ground {
+            if offline && player_moving_ground {
                 if self.audio_queue.footstep_timer == 0 {
                     self.audio_queue.footstep_timer = 13;
                     self.audio_queue.push_3d(pack_format::SoundId::Footstep, player_pos_now, 0.45);
                 } else {
                     self.audio_queue.footstep_timer -= 1;
                 }
-            } else {
+            } else if offline {
                 self.audio_queue.footstep_timer = 4;
             }
 
@@ -2695,7 +2807,7 @@ impl World {
             }
 
             // Step 2.8 & Tier 2: Weapon Fire (hitscan + headshots + Jackal shield + plasma EMP + glass shatter)
-            let can_fire = if self.fp_weapon.unarmed {
+            let can_fire = if unarmed {
                 false
             } else {
                 let b = &self.bipeds[pi];
@@ -2740,17 +2852,9 @@ impl World {
                 };
                 self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { pr_cd };
                 self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::RocketLauncher { 12 } else if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
-                self.fp_weapon.on_fire(wkind);
-                let fsid = match wkind {
-                    WeaponKind::Pistol => pack_format::SoundId::PistolFire,
-                    WeaponKind::PlasmaRifle => pack_format::SoundId::PlasmaRifleFire,
-                    WeaponKind::PlasmaPistol => pack_format::SoundId::PlasmaPistolFire,
-                    WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
-                    WeaponKind::Needler => pack_format::SoundId::NeedlerFire,
-                    WeaponKind::RocketLauncher => pack_format::SoundId::RocketFire,
-                    WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
-                };
-                self.audio_queue.push_2d(fsid, if emp_release_fire || wkind == WeaponKind::RocketLauncher { 1.0 } else { 0.92 });
+                result.fired = true;
+                if local { self.fp_weapon.on_fire(wkind); }
+                self.play_fire_sound(pi, wkind, emp_release_fire);
 
                 // Retail Halo CE weapon error bloom (`weapons.c:2571-2584`):
                 // - Scoped Sniper (`zero_spread_when_scoped`) and EMP blast have 0° spread.
@@ -2759,7 +2863,7 @@ impl World {
                 let prev_bloom = self.bipeds[pi].weapon_bloom;
                 let spread_rad = if (spec.zero_spread_when_scoped && self.bipeds[pi].scoped) || emp_release_fire {
                     0.0
-                } else if prev_bloom <= 0.001 && self.aim_assist_active && !matches!(wkind, WeaponKind::AssaultRifle | WeaponKind::SniperRifle) {
+                } else if prev_bloom <= 0.001 && result.assisted && !matches!(wkind, WeaponKind::AssaultRifle | WeaponKind::SniperRifle) {
                     0.0
                 } else {
                     spec.spread_min_rad + prev_bloom.clamp(0.0, 1.0) * (spec.spread_max_rad - spec.spread_min_rad)
@@ -2917,7 +3021,7 @@ impl World {
                         self.bipeds[ti].apply_damage(18.0);
                         self.notify_ai_damaged(ti, pi, 35.0, prev_sh);
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
-                        self.last_shot_hit = true;
+                        result.hit = true;
                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hp, 0.95);
                         self.spawn_particle(hp, [0.0, 0.0, 1.0], 0xFF40_FF60, 0.14, 10);
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
@@ -2977,7 +3081,7 @@ impl World {
                             self.bipeds[ti].apply_damage(dmg);
                         }
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
-                        self.last_shot_hit = true;
+                        result.hit = true;
                         let imp_sid = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
                             pack_format::SoundId::PlasmaRifleHit
                         } else {
@@ -3006,7 +3110,7 @@ impl World {
                     }
                 } else if let Some(wh) = world_hit {
                     if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
-                        self.shatter_glass_tri(wh.tri_idx, wh.point, collision_tris);
+                        self.shatter_glass_tri(wh.tri_idx, wh.point, col.tris);
                     } else {
                         self.add_decal(wh.point, wh.normal);
                         self.spawn_particle(
@@ -3021,72 +3125,9 @@ impl World {
                 }
                 }
             }
-
-            if self.bipeds[pi].grenade_cd > 0 {
-                self.bipeds[pi].grenade_cd -= 1;
-            }
-            // Switch Grenade Type (L + D-Right): toggle Frag <-> Plasma
-            if cv.change_grenade {
-                if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].plasma_grenades > 0 {
-                    self.bipeds[pi].selected_grenade = 1;
-                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
-                } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].grenades > 0 {
-                    self.bipeds[pi].selected_grenade = 0;
-                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
-                }
-            }
-            if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].grenades == 0 && self.bipeds[pi].plasma_grenades > 0 {
-                self.bipeds[pi].selected_grenade = 1;
-            } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades == 0 && self.bipeds[pi].grenades > 0 {
-                self.bipeds[pi].selected_grenade = 0;
-            }
-
-            // Authentic Halo CE Frag & Sticky Plasma Grenade throw (L tap)
-            if cv.throw_grenade && self.bipeds[pi].grenade_cd == 0 && !self.fp_weapon.unarmed {
-                let use_plasma = self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades > 0;
-                let can_throw = if use_plasma { self.bipeds[pi].plasma_grenades > 0 } else { self.bipeds[pi].grenades > 0 };
-                if can_throw {
-                    let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                    if use_plasma {
-                        self.bipeds[pi].plasma_grenades -= 1;
-                    } else {
-                        self.bipeds[pi].grenades -= 1;
-                    }
-                    self.bipeds[pi].grenade_cd = 18;
-                    self.bipeds[pi].throw_anim_ticks = 14;
-                    self.bipeds[pi].reload_timer = 0;
-                    self.fp_weapon.on_throw_grenade(wkind);
-                    // Pure un-magnetized camera aim vector so throwing up high soars straight along look pitch!
-                    let (gy_s, gy_c) = sim_sin_cos(self.bipeds[pi].yaw);
-                    let (gp_s, gp_c) = sim_sin_cos(self.bipeds[pi].pitch);
-                    let throw_dir = [gp_c * gy_c, gp_c * gy_s, gp_s];
-                    let spawn_t = self.raycast_all(eye, throw_dir, 0.36, col)
-                        .map_or(0.30f32, |h| (h.t - 0.09).max(0.05));
-                    let gpos = [
-                        eye[0] + throw_dir[0] * spawn_t,
-                        eye[1] + throw_dir[1] * spawn_t,
-                        eye[2] + throw_dir[2] * spawn_t - 0.04,
-                    ];
-                    // Retail Halo CE Frag (`air_gravity_scale = 0.50`, crisp high-arc throw velocity)!
-                    let throw_spd = if use_plasma { 8.4f32 } else { 9.2f32 };
-                    let up_flick = 1.25 * (1.0 - throw_dir[2].max(0.0) * 0.35);
-                    let gvel = [
-                        throw_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
-                        throw_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
-                        throw_dir[2] * throw_spd + up_flick,
-                    ];
-                    let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
-                    // Retail `frag grenade.proj`: detonation_timer_starts = after_first_bounce (180-tick airborne failsafe)!
-                    let fuse = if use_plasma { 120 } else { 180 };
-                    let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
-                    self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
-                }
-            }
-
-            if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
+            if local && result.hit { self.last_shot_hit = true; }
         }
-
-        self.integrate_world(col, Some(cv));
+        result
     }
 
     // One action path for both simulation modes. Camera and viewmodel
@@ -3202,7 +3243,7 @@ impl World {
 
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
-    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>) {
+    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>, duel_fire: [bool; 2]) {
         let collision_tris = col.tris;
         // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization & vehicle seats)
         let mut seated_mask: u64 = 0;
@@ -3337,10 +3378,11 @@ impl World {
             if b.flinch_ticks > 0 {
                 b.flinch_ticks -= 1;
             }
-            if b.needler_ramp > 0 && b.fire_cooldown == 0 && !offline.is_some_and(|cv| cv.fire) {
+            let firing = offline.map_or_else(|| duel_fire.get(bi_idx).copied().unwrap_or(false), |cv| cv.fire);
+            if b.needler_ramp > 0 && b.fire_cooldown == 0 && !firing {
                 b.needler_ramp = b.needler_ramp.saturating_sub(1);
             }
-            if b.weapon_bloom > 0.0 && !offline.is_some_and(|cv| cv.fire) {
+            if b.weapon_bloom > 0.0 && !firing {
                 let dec = b.current_weapon_spec().bloom_decay_per_tick;
                 b.weapon_bloom = (b.weapon_bloom - dec).max(0.0);
             }

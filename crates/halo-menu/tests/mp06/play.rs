@@ -100,15 +100,19 @@ fn run(map: Map, code: &str, a: u8, wrong_sender: bool) {
                 tx.push_back(delayed.take().unwrap());
                 tx.push_back(copy);
             }
-            // Sample 12 carries one slot change. Lose it and the next bundle.
-            let guest_input = Movement { change_weapon: tick == 10, ..inputs[(b-1) as usize] };
+            // Lose the slot change and shot in sample 12, then its first retry.
+            let guest_input = Movement {
+                change_weapon: tick == 10, fire: tick == 10, reload: tick == 20,
+                ..inputs[(b-1) as usize]
+            };
             guest.tick_game(&mut g, guest_now, &mut replica, guest_input).unwrap();
             hx.borrow_mut().retain_mut(|(src, bytes)| {
                 let Some(p) = Packet::decode(server.ticket(), bytes) else { return true };
                 match p.body {
                     Body::Ack if wrong_sender => *src = 99,
                     Body::Input { samples, .. } if (12..=13).contains(&p.tick) => {
-                        assert!(samples[(p.tick - 12) as usize].change_weapon);
+                        let sample = samples[(p.tick - 12) as usize];
+                        assert!(sample.change_weapon && sample.fire);
                         recovered += 1;
                         return false;
                     }
@@ -122,6 +126,12 @@ fn run(map: Map, code: &str, a: u8, wrong_sender: bool) {
                 assert_eq!(current, tick);
                 assert_eq!(replica.world().bipeds[1].active_weapon, (tick > 12) as u8);
                 assert_eq!(replica.world().bipeds[0].active_weapon, 0);
+                let remote = replica.presentation(Seat::Guest, guest_now);
+                assert_eq!(remote.shots.fired, (tick > 12) as u16);
+                assert_eq!(remote.reload_timer, server.world().bipeds[1].reload_timer);
+                if tick == 14 { assert_eq!(remote.inventory.slots[1].magazine, 11); }
+                if tick == 24 { assert!(remote.reload_timer > 0); }
+                if tick == 100 { assert_eq!(remote.inventory.slots[1].magazine, 12); }
                 assert_eq!(server.world().world_state_hash(), replica.world().world_state_hash());
                 assert_eq!(server.last_accepted(), replica.last_accepted());
                 updates += 1;
@@ -174,6 +184,15 @@ fn mp08c_wrong_sender_ack_cancels_both_loaders_without_moving() {
 
 #[test]
 fn mp08d_battle_creek_paired_replay() {
+    paired_replay(false);
+}
+
+#[test]
+fn mp08d_battle_creek_ranged_replay() {
+    paired_replay(true);
+}
+
+fn paired_replay(ranged: bool) {
     use halo_sim::collision::{CollisionWorld, check_wall_segment};
     use std::io::Write;
     with_installed_maps(|map, code| {
@@ -184,7 +203,7 @@ fn mp08d_battle_creek_paired_replay() {
         let mut guest = Link::new(Cable { address: 2, rx: &gx, tx: &hx }, Peer::Guest(guest)).unwrap();
         let mut wh = World::new([0.; 3], 0.);
         let mut wg = World::new([0.; 3], 0.);
-        let mut log = std::env::var_os("HALO_DUEL_TRACE")
+        let mut log = std::env::var_os(if ranged { "HALO_RANGED_TRACE" } else { "HALO_DUEL_TRACE" })
             .map(|p| std::io::BufWriter::new(std::fs::File::create_new(p).unwrap()));
         card(|c| {
             let files = FILES.map(|name| &c.files[&format!("{code}/{name}")][..]);
@@ -197,6 +216,9 @@ fn mp08d_battle_creek_paired_replay() {
             let col = CollisionWorld::from_pack(ch, cells, tris).with_props(files[2], 1);
             let mut cache = [-1; 2];
             let mut scores = [0; 2];
+            let mut totals = [(0, 0); 2];
+            let mut feedback = [false; 2];
+            let mut respawned = false;
             for frame in 0..700 {
                 let now = 30 + frame * 1000 / 30;
                 let tick = server.world().tick_count;
@@ -236,7 +258,9 @@ fn mp08d_battle_creek_paired_replay() {
                         right: if close && !approach { if i == 0 { 42 } else { -28 } } else { 0 },
                         change_weapon: matches!((i, tick), (0, 34 | 102) | (1, 94)),
                         jump: tick == 44 || (!visible && !approach && tick % 65 == 48),
-                        melee: !approach && visible && close && turn.abs() < 0.7 && tick % (21 + 7 * i as u32) == 0,
+                        fire: ranged && !approach && visible && turn.abs() < 0.25,
+                        melee: !ranged && !approach && visible && close && turn.abs() < 0.7
+                            && tick % (21 + 7 * i as u32) == 0,
                         ..Movement::default()
                     }
                 });
@@ -244,10 +268,19 @@ fn mp08d_battle_creek_paired_replay() {
                 guest.tick_game(&mut g, now, &mut replica, right).unwrap();
                 let w = server.world();
                 if !matches!(server.phase(), PlayPhase::Playing | PlayPhase::Results) { continue; }
+                feedback[0] |= w.last_shot_hit;
+                feedback[1] |= replica.world().last_shot_hit;
                 if w.tick_count == replica.world().tick_count {
                     assert_eq!(w.world_state_hash(), replica.world().world_state_hash());
                     for i in 0..2 {
                         let (a, b) = (&w.bipeds[i], &replica.world().bipeds[i]);
+                        let seat = [Seat::Host, Seat::Guest][i];
+                        let shots = server.presentation(seat, now).shots;
+                        assert_eq!(shots, replica.presentation(seat, now).shots);
+                        totals[i] = (shots.fired, shots.hits);
+                        assert_eq!((a.fire_cooldown, a.fire_anim_ticks, a.hit_flash_ticks, a.shield_depleted_ticks),
+                                   (b.fire_cooldown, b.fire_anim_ticks, b.hit_flash_ticks, b.shield_depleted_ticks));
+                        respawned |= a.deaths > 0 && a.health > 0.;
                         assert_eq!((a.anim_clip, a.anim_phase), (b.anim_clip, b.anim_phase));
                         assert_eq!(a.active_weapon, b.active_weapon);
                         for (x, y) in a.weapons.iter().zip(b.weapons) {
@@ -271,6 +304,12 @@ fn mp08d_battle_creek_paired_replay() {
                     for p in &w.bipeds[..2] {
                         write!(out, ",{},{}", p.active_weapon, p.weapons[p.active_weapon as usize].kind as u8).unwrap();
                     }
+                    if ranged {
+                        for seat in [Seat::Host, Seat::Guest] {
+                            let action = server.presentation(seat, now);
+                            write!(out, ",{},{},{}", action.shots.fired, action.shots.hits, action.fire_anim_ticks).unwrap();
+                        }
+                    }
                     for event in w.audio_queue.slice() {
                         if !event.is_stop {
                             write!(out, ",{}:{}", event.sound_id as u16, event.volume).unwrap();
@@ -279,6 +318,11 @@ fn mp08d_battle_creek_paired_replay() {
                     writeln!(out).unwrap();
                 }
                 if server.phase() == PlayPhase::Results { break; }
+            }
+            if ranged {
+                assert!(totals.iter().all(|&(shots, hits)| shots >= hits && hits > 0), "{totals:?}");
+                assert_eq!(feedback, [true, true]);
+                assert!(respawned);
             }
             assert_eq!(server.world().wall_crossings, 0);
             assert!(scores[0] + scores[1] > 0, "no points in paired replay");

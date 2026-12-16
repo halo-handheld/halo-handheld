@@ -49,9 +49,8 @@ pub struct NetworkDuel<'a> {
     last_accepted: Option<u32>,
     held: Movement,
     next_input: u32,
-    pending_jump: bool,
-    pending_melee: bool,
-    pending_change: bool,
+    pending: Movement,
+    guest_frame_open: bool,
     result: Option<RoundResult>,
     result_acked: bool,
     last_result_tx: Option<u32>,
@@ -67,7 +66,7 @@ impl<'a> PreparedDuel<'a> {
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
-            next_input: 0, pending_jump: false, pending_melee: false, pending_change: false, previous_host: None,
+            next_input: 0, pending: Movement::default(), guest_frame_open: false, previous_host: None,
             result: None, result_acked: false, last_result_tx: None,
         }
     }
@@ -123,7 +122,7 @@ impl Driver for NetworkDuel<'_> {
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
                 }
-                if players.iter().any(|p| !p.inventory.valid()
+                if players.iter().any(|p| !p.valid_equipment()
                     || !(1..=self.duel.starts.len).contains(&(p.next_start as usize))) {
                     return;
                 }
@@ -132,6 +131,11 @@ impl Driver for NetworkDuel<'_> {
                     p.kills < b.kills || p.deaths < b.deaths
                 }) { return; }
                 self.previous_host = (!first).then(|| self.player(Seat::Host));
+                self.begin_guest_frame();
+                if first && tick == 0 {
+                    // A round's initial state establishes the event counters.
+                    for (h, p) in self.duel.humans.iter_mut().zip(players) { h.shots = p.shots; }
+                }
                 self.restore(tick, players);
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
@@ -149,6 +153,14 @@ impl Driver for NetworkDuel<'_> {
         if self.phase == PlayPhase::Aborted || self.timed_out(now) {
             return self.abort(LoadFailure::Timeout);
         }
+        if self.ticket.seat == Seat::Guest {
+            self.begin_guest_frame();
+            self.guest_frame_open = false;
+        } else if self.phase == PlayPhase::Results {
+            // Retrying the frozen result must not repeat the winning action.
+            self.duel.world.audio_queue.clear_tick();
+            self.duel.world.last_shot_hit = false;
+        }
         if self.phase == PlayPhase::Results { return Ok(self.retry_result(now)); }
         if self.phase != PlayPhase::Playing {
             return self.start_round(now);
@@ -164,17 +176,16 @@ impl Driver for NetworkDuel<'_> {
             };
             // A faster device must not outrun the host's receive window. If
             // full, repeat the last bundle unchanged until a snapshot arrives.
-            self.pending_jump |= local.jump;
-            self.pending_melee |= local.melee;
-            self.pending_change |= local.change_weapon;
+            self.pending = Movement {
+                jump: self.pending.jump || local.jump,
+                melee: self.pending.melee || local.melee,
+                change_weapon: self.pending.change_weapon || local.change_weapon,
+                reload: self.pending.reload || local.reload,
+                fire: self.pending.fire || local.fire,
+                ..local
+            };
             if self.next_input.wrapping_sub(self.world().tick_count) < MAX_PENDING {
-                let input = Movement {
-                    jump: self.pending_jump, melee: self.pending_melee, change_weapon: self.pending_change, ..local
-                };
-                self.pending_jump = false;
-                self.pending_melee = false;
-                self.pending_change = false;
-                self.history.put(self.next_input, input);
+                self.history.put(self.next_input, core::mem::take(&mut self.pending));
                 self.next_input = self.next_input.wrapping_add(1);
             }
             let tick = self.next_input.wrapping_sub(1);
@@ -296,6 +307,9 @@ impl NetworkDuel<'_> {
             kills: b.kills, shield_delay: b.shield_delay_ticks, death_ticks: b.death_ticks,
             next_start: h.next_start as u8, melee_cooldown: b.melee_cooldown,
             anim_clip: b.anim_clip, anim_phase: b.anim_phase,
+            shots: h.shots, assisted: h.assisted, fire_cooldown: b.fire_cooldown,
+            reload_timer: b.reload_timer, fire_anim_ticks: b.fire_anim_ticks,
+            hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
             inventory: Inventory {
                 active: b.active_weapon,
                 slots: b.weapons.map(|item| InventorySlot {
@@ -305,31 +319,65 @@ impl NetworkDuel<'_> {
         }
     }
 
+    // Link receives zero or more packets before step. Clear once per guest
+    // update, preserving feedback from any fresh snapshot in that batch.
+    fn begin_guest_frame(&mut self) {
+        if self.guest_frame_open { return; }
+        self.guest_frame_open = true;
+        let w = &mut *self.duel.world;
+        w.audio_queue.clear_tick();
+        w.last_shot_hit = false;
+        w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
+    }
+
     fn restore(&mut self, tick: u32, players: [Player; 2]) {
         let w = &mut *self.duel.world;
+        let mut incoming = false;
         for (i, p) in players.into_iter().enumerate() {
+            let previous = self.duel.humans[i].shots;
             let b = &mut w.bipeds[i];
+            let (hp, shield) = (b.health, b.shield);
             let old = b.weapons[b.active_weapon as usize].kind;
+            let respawned = p.health > 0. && (hp <= 0. || b.deaths != p.deaths);
+            let fired = !respawned && p.shots.fired != previous.fired;
+            let hit = !respawned && p.shots.hits != previous.hits;
+            let melee = p.melee_cooldown > b.melee_cooldown;
             b.active_weapon = p.inventory.active;
             b.weapons = p.inventory.slots.map(|item| crate::WeaponSlot {
                 kind: crate::weapon_kind_from_sub(item.kind),
                 mag_ammo: item.magazine, reserve_ammo: item.reserve,
             });
+            let selected = b.weapons[b.active_weapon as usize];
+            let current = selected.kind;
+            let reloading = p.reload_timer > 0 && (old != current || p.reload_timer > b.reload_timer);
+            let shot_kind = crate::weapon_kind_from_sub(p.shots.last_kind);
             if i == w.player_index {
-                let current = b.weapons[b.active_weapon as usize].kind;
-                let new_life = b.health <= 0. || b.deaths != p.deaths;
-                if new_life || p.health <= 0. {
-                    self.pending_jump = false;
-                    self.pending_melee = false;
-                    self.pending_change = false;
-                    if p.health > 0. {
+                w.aim_assist_active = p.assisted && p.health > 0.;
+                w.last_shot_hit |= hit;
+                if respawned || p.health <= 0. {
+                    self.pending = Movement::default();
+                    if respawned {
                         w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
+                        w.last_damage_ticks = 0;
                     }
                 } else {
                     if current != old { w.fp_weapon.on_weapon_swap(old, current); }
-                    if p.melee_cooldown > b.melee_cooldown { w.fp_weapon.on_melee(current); }
+                    if fired && current == shot_kind { w.fp_weapon.on_fire(current); }
+                    if reloading {
+                        w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        // The opening frame may have been lost. Step advances once after receive.
+                        w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
+                    }
+                    if melee { w.fp_weapon.on_melee(current); }
                 }
+            } else {
+                incoming = hit;
             }
+            b.fire_cooldown = p.fire_cooldown;
+            b.reload_timer = p.reload_timer;
+            b.fire_anim_ticks = p.fire_anim_ticks;
+            b.hit_flash_ticks = p.hit_flash_ticks;
+            b.shield_depleted_ticks = p.shield_depleted_ticks;
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;
@@ -347,8 +395,25 @@ impl NetworkDuel<'_> {
             b.anim_clip = p.anim_clip;
             b.anim_phase = p.anim_phase;
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
-                respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize };
+                respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
+                shots: p.shots, assisted: p.assisted };
+            if fired { w.play_fire_sound(i, shot_kind, false); }
+            if reloading { w.play_reload_sound(i, current); }
+            if !respawned && (p.shield < shield || p.health < hp) {
+                if i == w.player_index {
+                    w.emit_damage_audio(i, shield, hp);
+                } else {
+                    // The replica has no particle integration step.
+                    if shield > 0. && p.shield <= 0. {
+                        w.audio_queue.push_3d(pack_format::SoundId::ShieldPopExt, p.position, 0.85);
+                    }
+                    if hp > 0. && p.health <= 0. {
+                        w.audio_queue.push_3d(pack_format::SoundId::ChiefDeathQuiet, p.position, 0.90);
+                    }
+                }
+            }
         }
+        if incoming { incoming_hit(w); }
         let local = players[w.player_index];
         w.mp_deaths = local.deaths;
         w.mp_kills = local.kills;

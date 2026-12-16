@@ -164,13 +164,17 @@ fn mp07_repeated_and_simultaneous_deaths_keep_seats_and_reset_movement() {
     let mut d = duel(&mut world, &tris, Seat::Guest);
     d.world.bipeds[0].kills = 7;
     for deaths in 1..=3 {
-        for b in &mut d.world.bipeds[..2] { b.health = 0.; }
+        for b in &mut d.world.bipeds[..2] {
+            b.health = 0.;
+            b.melee_cooldown = 17;
+        }
         d.world.bipeds[0].deaths = deaths; // already credited by the kill path
         idle(&mut d, RESPAWN_TICKS - 1);
         assert_eq!(d.world().respawn_timer, 1);
         assert_eq!(d.world().mp_deaths, deaths);
         for seat in SEATS {
             assert_eq!(d.respawn_ticks(seat), Some(1));
+            assert_eq!(d.player(seat).melee_cooldown, 0);
             assert_eq!(d.player(seat).deaths, deaths);
         }
         let action = Movement { forward: 127, jump: true, ..Movement::default() };
@@ -364,7 +368,8 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
     guest.receive(200, first);
     let mut last = None;
     for i in 0..25 {
-        let input = Movement { jump: i == 8, change_weapon: i == 8, ..Movement::default() };
+        let input = Movement { jump: i == 8, change_weapon: i == 8, fire: i == 8, reload: i == 8,
+                               ..Movement::default() };
         let packet = guest.step(200+i*33, input).unwrap().unwrap();
         if i >= 6 { assert_eq!(last, Some(packet)); }
         last = Some(packet);
@@ -380,6 +385,8 @@ fn mp08c_fast_guest_preserves_jump_without_running_past_host_window() {
         let Body::Input { samples, .. } = p.body else { panic!() };
         assert_eq!(samples[0].jump, tick == 8);
         assert_eq!(samples[0].change_weapon, tick == 8);
+        assert_eq!(samples[0].fire, tick == 8);
+        assert_eq!(samples[0].reload, tick == 8);
     }
 }
 
@@ -481,6 +488,15 @@ fn mp08c_guest_orders_snapshots_and_input_history_across_tick_wrap() {
 
 #[test]
 fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
+    winning_frame(false);
+}
+
+#[test]
+fn mp08d_ranged_round_end_retries_totals_without_replaying_feedback() {
+    winning_frame(true);
+}
+
+fn winning_frame(ranged: bool) {
     let tris = floor();
     let mut wh = World::new([0.; 3], 0.);
     let mut wg = World::new([0.; 3], 0.);
@@ -494,6 +510,10 @@ fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
         duel.humans[1-i].deaths = 14;
         duel.world.bipeds[i].pos = [0., 0., 0.04];
         duel.world.bipeds[1-i].pos = [1., 0., 0.04];
+        if ranged {
+            duel.world.bipeds[1-i].shield = 0.;
+            duel.world.bipeds[1-i].health = 1.;
+        }
         let mut guest = driver(&mut wg, &tris, Seat::Guest);
         let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
         let mut host = PreparedDuel { duel, ticket }.into_network();
@@ -501,8 +521,8 @@ fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
         guest.receive(5, Packet { tick: 78, body: Body::Countdown, ..init });
         emit(&mut guest, 5);
         guest.receive(410, init);
-        let action = Movement { melee: true, ..Movement::default() };
-        assert!(!action.held().melee);
+        let action = Movement { melee: !ranged, fire: ranged, ..Movement::default() };
+        assert_eq!(action.held(), Movement::default());
         if winner == Seat::Guest {
             let input = Packet { start: init.start, tick: 0, body: Body::Input { count: 1, samples: [action; 3] } };
             host.receive(3010, input);
@@ -522,6 +542,8 @@ fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
         assert_eq!(host.step(3200, action), Ok(None));
         let retry = emit(&mut host, 3233);
         assert_eq!(retry, lost);
+        assert!(host.world().audio_queue.slice().is_empty());
+        assert!(!host.world().last_shot_hit);
         let mut buf = [0; halo_net::play::MAX_BYTES];
         let received = Packet::decode(guest.ticket(), retry.encode(ticket, &mut buf).unwrap()).unwrap();
         guest.receive(650, received);
@@ -533,6 +555,15 @@ fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
         assert_eq!(guest.world().bipeds[1-i].deaths, 15);
         assert_eq!(guest.world().tick_count, 1);
         let ack = emit(&mut guest, 652);
+        if ranged {
+            assert_eq!(guest.world().last_shot_hit, winner == Seat::Guest);
+            assert_eq!(guest.world().audio_queue.slice().iter().filter(|e|
+                e.sound_id == pack_format::SoundId::AssaultRifleFire).count(), 1);
+            guest.receive(653, received);
+            guest.step(654, action).unwrap();
+            assert!(!guest.world().last_shot_hit);
+            assert!(guest.world().audio_queue.slice().is_empty());
+        }
         host.receive(3250, Packet { tick: 2, ..ack });
         host.receive(3250, Packet { body: Body::ResultAck { kills: [15, 1], deaths: [1, 15] }, ..ack });
         assert_eq!(host.confirmed_result(), None);
@@ -546,5 +577,137 @@ fn mp08d_both_winners_freeze_on_an_odd_tick_and_retry_exact_totals() {
         assert_eq!(host.step(3451, action), Ok(None));
         assert_eq!(host.world().tick_count, 1);
         assert_eq!(host.world().bipeds[i].kills, 15);
+    }
+}
+
+#[test]
+fn mp08d_ranged_feedback_survives_a_lost_snapshot_and_slot_change_once() {
+    use pack_format::SoundId;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    for actor in SEATS {
+        let i = slot(actor);
+        let mut d = duel(&mut wh, &tris, Seat::Host);
+        d.world.bipeds[i].pos = [0., 0., 0.04];
+        d.world.bipeds[1-i].pos = [2., 0., 0.04];
+        // Both event counters wrap during the shot.
+        d.humans[i].shots.fired = u16::MAX;
+        d.humans[i].shots.hits = u16::MAX;
+        let mut guest = driver(&mut wg, &tris, Seat::Guest);
+        let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
+        let mut host = PreparedDuel { duel: d, ticket }.into_network();
+        let first = start_host(&mut host);
+        guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+        emit(&mut guest, 0);
+        guest.receive(200, first);
+        emit(&mut guest, 200);
+        assert!(!guest.world().last_shot_hit && guest.world().audio_queue.slice().is_empty());
+        let shot = Movement::from(ControlValues { fire: true, ..ControlValues::default() });
+        let switch = Movement { change_weapon: true, ..Movement::default() };
+        let idle = Movement::default();
+        let local = |input| if i == 0 { input } else { idle };
+        if i == 1 {
+            for (tick, action) in [(0, shot), (2, switch)] {
+                let packet = Packet { tick, body: Body::Input { count: 1, samples: [action; 3] }, ..first };
+                host.receive(3010, packet);
+                host.receive(3011, packet);
+            }
+        }
+        assert!(host.step(3033, local(shot)).unwrap().is_none());
+        assert_eq!(host.world().last_shot_hit, i == 0);
+        assert_eq!(host.world().last_damage_ticks > 0, i == 1);
+        let lost = emit(&mut host, 3066);
+        assert!(host.step(3100, local(switch)).unwrap().is_none());
+        let recovered = emit(&mut host, 3133);
+        guest.receive(333, recovered);
+        guest.receive(333, recovered);
+        guest.receive(333, lost);
+        emit(&mut guest, 333);
+        let w = guest.world();
+        assert_eq!(w.bipeds[i].weapons[0].mag_ammo, 59);
+        assert_eq!(w.bipeds[i].active_weapon, 1);
+        assert!(w.bipeds[1-i].shield < 75.);
+        assert_eq!(w.last_shot_hit, i == 1);
+        assert_eq!(w.last_damage_ticks > 0, i == 0);
+        let mut shots = w.audio_queue.slice().iter().filter(|e| e.sound_id == SoundId::AssaultRifleFire);
+        assert_eq!(shots.next().unwrap().is_2d, i == 1);
+        assert!(shots.next().is_none());
+        assert_eq!(w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::ShieldHit), i == 0);
+        assert_eq!(w.fp_weapon.pending_weapon.is_some(), i == 1);
+        guest.receive(366, recovered);
+        emit(&mut guest, 366);
+        assert!(!guest.world().last_shot_hit);
+        assert!(guest.world().audio_queue.slice().is_empty());
+    }
+}
+
+#[test]
+fn mp08d_cover_blocks_damage_and_missing_samples_cannot_extend_fire() {
+    let [a, b] = floor();
+    let tris = [a, b,
+        make_collision_tri([0., -8., 0.], [0., 8., 0.], [0., 0., 8.]),
+        make_collision_tri([0., 8., 0.], [0., -8., 0.], [0., 0., 8.])];
+    let mut w = World::new([0.; 3], 0.);
+    let d = duel(&mut w, &tris, Seat::Host);
+    d.world.bipeds[1].yaw = core::f32::consts::PI;
+    let mut other = World::new([0.; 3], 0.);
+    let ticket = driver(&mut other, &tris, Seat::Host).ticket();
+    let mut host = PreparedDuel { duel: d, ticket }.into_network();
+    let first = start_host(&mut host);
+    let action = Movement { fire: true, ..Movement::default() };
+    host.receive(3001, Packet { tick: 0, body: Body::Input { count: 1, samples: [action; 3] }, ..first });
+    for t in 1..=6 { host.step(3000 + t*33, Movement::default()).unwrap(); }
+    let guest = host.presentation(Seat::Guest, 3200);
+    assert_eq!((guest.shots.fired, guest.shots.hits), (1, 0));
+    assert_eq!(guest.inventory.slots[0].magazine, 59);
+    assert!(!guest.assisted);
+    assert_eq!(host.world().bipeds[0].shield, 75.);
+    assert_eq!(host.world().last_damage_ticks, 0);
+}
+
+#[test]
+fn mp08d_guest_catches_up_to_an_automatic_reload_after_snapshot_loss() {
+    use crate::fp_weapon::FpAnimState;
+    use pack_format::SoundId;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let d = duel(&mut wh, &tris, Seat::Host);
+    let item = &mut d.world.bipeds[1].weapons[0];
+    item.mag_ammo = 1;
+    item.reserve_ammo = 7;
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
+    let mut host = PreparedDuel { duel: d, ticket }.into_network();
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    emit(&mut guest, 200);
+    let action = Movement { fire: true, ..Movement::default() };
+    host.receive(3010, Packet { tick: 1, body: Body::Input { count: 2, samples: [action; 3] }, ..first });
+    let mut sounds = 0;
+    for tick in 1..=88 {
+        let ms = tick * 1000 / 30;
+        if let Some(snapshot) = host.step(3000 + ms, Movement::default()).unwrap() {
+            if tick >= 6 { guest.receive(200 + ms, snapshot); }
+        }
+        emit(&mut guest, 200 + ms);
+        let w = guest.world();
+        sounds += w.audio_queue.slice().iter().filter(|e| e.is_2d && e.sound_id == SoundId::AssaultRifleReload).count();
+        if tick == 6 {
+            assert_eq!(w.fp_weapon.state, FpAnimState::ReloadEmpty);
+            assert_eq!(w.fp_weapon.state_duration - w.fp_weapon.state_ticks, w.bipeds[1].reload_timer as u16);
+        }
+        if tick >= 6 && tick % 2 == 0 {
+            assert_eq!(w.bipeds[1].reload_timer, host.world().bipeds[1].reload_timer);
+        }
+    }
+    assert_eq!(sounds, 1);
+    assert_eq!(guest.world().fp_weapon.state, FpAnimState::Idle);
+    for w in [host.world(), guest.world()] {
+        let slot = w.bipeds[1].weapons[0];
+        assert_eq!((slot.mag_ammo, slot.reserve_ammo), (7, 0));
     }
 }

@@ -27,6 +27,7 @@ impl From<ControlValues> for Movement {
             forward: axis(cv.move_forward), right: axis(cv.move_right),
             yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
             jump: cv.jump, crouch: cv.crouch, melee: cv.melee, change_weapon: cv.change_weapon,
+            fire: cv.fire, reload: cv.reload,
         }
     }
 }
@@ -38,6 +39,7 @@ impl From<Movement> for ControlValues {
             move_forward: axis(input.forward), move_right: axis(input.right),
             look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
             jump: input.jump, crouch: input.crouch, melee: input.melee, change_weapon: input.change_weapon,
+            fire: input.fire, reload: input.reload,
             ..ControlValues::default()
         }
     }
@@ -68,6 +70,19 @@ struct Human {
     respawn: Option<u16>,
     deaths: u16,
     next_start: usize,
+    shots: halo_net::play::Shots,
+    assisted: bool,
+}
+
+// The only other human is the source of a confirmed ranged hit in a duel.
+fn incoming_hit(w: &mut World) {
+    let local = w.player_index;
+    let a = w.bipeds[local].pos;
+    let b = w.bipeds[1 - local].pos;
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = crate::sqrtf_approx(dx * dx + dy * dy).max(0.0001);
+    w.last_damage_dir = [dx / length, dy / length];
+    w.last_damage_ticks = 24;
 }
 
 fn spawn(seat: Seat, start: SlayerStart) -> Biped {
@@ -296,7 +311,9 @@ impl<'a> Duel<'a> {
         w.last_shot_hit = false;
         w.aim_assist_active = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
+        let mut facing = [(0., 0.); 2];
         for (seat, input) in [(Seat::Host, frame.host), (Seat::Guest, frame.guest)] {
+            self.humans[slot(seat)].assisted = false;
             let b = &mut w.bipeds[slot(seat)];
             if b.health <= 0.0 { continue; }
             let h = &mut self.humans[slot(seat)];
@@ -306,10 +323,12 @@ impl<'a> Duel<'a> {
                 let (old, new) = b.change_slot();
                 if slot(seat) == w.player_index { w.fp_weapon.on_weapon_swap(old, new); }
             }
-            b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
+            facing[slot(seat)] = b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
         }
         // Resolve action edges only on the authoritative tick. Both players
         // have updated their facing before any contacts are evaluated.
+        let glass = w.broken_glass;
+        let col = self.col.with_broken_glass(&glass[..w.broken_glass_count as usize]);
         for (i, input) in [frame.host, frame.guest].into_iter().enumerate() {
             let b = &mut w.bipeds[i];
             let moving = b.health > 0. && b.on_ground && b.vel[0]*b.vel[0] + b.vel[1]*b.vel[1] > 0.35;
@@ -319,14 +338,29 @@ impl<'a> Duel<'a> {
                 w.audio_queue.push_3d(pack_format::SoundId::Footstep, b.pos, 0.45);
                 *timer = 13;
             } else { *timer -= 1; }
+            // Keep counting down through death, including the losing frame.
             b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
-            if !input.melee || b.health <= 0. || w.mp_winner >= 0 { continue; }
+            if b.health <= 0. || w.mp_winner >= 0 { continue; }
             let eye = b.eye_pos();
-            let (sy, cy) = crate::sim_sin_cos(b.yaw);
-            let (sp, cp) = crate::sim_sin_cos(b.pitch);
-            w.player_melee(i, eye, [cy * cp, sy * cp, sp], self.col);
+            let kind = b.weapons[b.active_weapon as usize].kind;
+            let action = w.player_ranged(i, input.into(), col, facing[i], false);
+            let h = &mut self.humans[i];
+            h.assisted = action.assisted;
+            if action.fired {
+                h.shots.fired = h.shots.fired.wrapping_add(1);
+                h.shots.last_kind = kind as u8;
+            }
+            if action.hit {
+                h.shots.hits = h.shots.hits.wrapping_add(1);
+                if i != w.player_index { incoming_hit(w); }
+            }
+            if input.melee && w.mp_winner < 0 {
+                let (sy, cy) = facing[i];
+                let (sp, cp) = crate::sim_sin_cos(w.bipeds[i].pitch);
+                w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
+            }
         }
-        w.integrate_world(self.col, None);
+        w.integrate_world(col, None, [frame.host.fire, frame.guest.fire]);
         for seat in SEATS { self.update_life(seat); }
         Ok(())
     }
@@ -367,6 +401,7 @@ impl<'a> Duel<'a> {
         b.deaths = h.deaths;
         h.next_start = index + 1;
         h.respawn = None;
+        h.assisted = false;
         if local {
             w.death_cam_ticks = 0;
             w.last_damage_ticks = 0;
