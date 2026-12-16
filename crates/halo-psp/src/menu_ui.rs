@@ -251,6 +251,7 @@ pub unsafe fn draw_menu(
             let items = [
                 "BLOOD GULCH  (RED VS BLUE + WARTHOGS)",
                 "BATTLE CREEK  (RED VS BLUE CANYON)",
+                "HANG 'EM HIGH  (MULTI-TIER ARENA)",
                 "BACK",
             ];
             for (i, label) in items.iter().enumerate() {

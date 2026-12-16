@@ -775,8 +775,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
             }
             BANNER_CHECKPOINT => {
-                let is_mp = world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                    || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+                let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
                 if !is_mp {
                     let help_vis = world.hs_vm.loaded && world.hs_vm.show_help_text && !world.hs_vm.cinematic_active && !world.hs_vm.help_str().is_empty();
                     let cy_chk = if help_vis { 76 } else if world.fp_weapon.unarmed { 18 } else { 56 };

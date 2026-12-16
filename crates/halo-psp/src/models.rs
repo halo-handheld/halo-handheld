@@ -1081,7 +1081,7 @@ impl SharedAssets {
         // 1. Bipeds — including dead 3rd-person Master Chief (rendered ONCE here with exact MP team
         //    armor_color, ANIM_CLIP_AIRBORNE_DEAD explosion flight -> ANIM_CLIP_DIE landing, & ground shadow,
         //    eliminating the legacy duplicate 0b corpse draw!).
-        let is_mp = world.script_vm.mission_id == 10 || world.script_vm.mission_id == 11;
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
         let bfog = fog_end + 1.0;
         let max_bip_d2: f32 = bfog * bfog;
         let resolve_bip_model = |model_id: u8| -> Option<&PackModel> {

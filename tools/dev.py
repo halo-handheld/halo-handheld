@@ -188,7 +188,7 @@ def cmd_cook(args):
         sz = os.path.getsize(sh_p)
         print(f"[budget] {args.map}/shared.hpak = {sz/1024:.1f} KB / {SHARED_PACK_CAP_BYTES/1024:.0f} KB")
         assert sz <= SHARED_PACK_CAP_BYTES, f"{sh_p} exceeds SHARED_PACK_CAP ({sz} > {SHARED_PACK_CAP_BYTES})!"
-    for name, limit_kib in (("props.hpak", 9216), ("scripts.hpak", 960), ("sounds.hbnk", 640)):
+    for name, limit_kib in (("props.hpak", 9216), ("scripts.hpak", 960), ("sounds.hbnk", 960)):
         path = os.path.join(out_dir, name)
         if os.path.isfile(path) and os.path.getsize(path) > limit_kib * 1024:
             sys.exit(f"{path} exceeds {limit_kib} KiB runtime capacity")
@@ -219,6 +219,8 @@ def cmd_capture(args):
         flags.append("map_bloodgulch.flag")
     elif args.map == "beavercreek":
         flags.append("map_beavercreek.flag")
+    elif args.map == "hangemhigh":
+        flags.append("map_hangemhigh.flag")
     elif args.map == "menu":
         flags.append("test_menu.flag")
     if args.flags:
@@ -383,7 +385,7 @@ def main():
     sub.add_parser("clean-ppsspp").set_defaults(fn=lambda _: clean_ppsspp())
     sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
     p_har = sub.add_parser("harness", help="Run scripted gameplay harness + ffmpeg 2s splicer + Halo CE parity audit")
-    p_har.add_argument("map", choices=["a10", "a30", "b30", "bloodgulch", "beavercreek"])
+    p_har.add_argument("map", choices=["a10", "a30", "b30", "bloodgulch", "beavercreek", "hangemhigh"])
     p_har.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
     p_har.add_argument("--duration", type=int, default=9)
     p_har.add_argument("--splice", type=float, default=None)

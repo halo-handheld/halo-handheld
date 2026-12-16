@@ -540,6 +540,18 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
             [14.2, 13.7, -0.25],  // Mid-creek control
         ];
         Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [14.54, 9.36, -3.36],   // Red Base upper balcony
+            [16.08, 3.30, -3.47],   // North catwalk (Plasma Rifle)
+            [20.97, -1.03, -4.45],  // Center Sniper Platform
+            [15.98, -7.18, -3.47],  // Center Overshield Catwalk
+            [15.34, -10.06, -5.58], // Rocket Launcher Balcony
+            [12.98, -2.53, -7.95],  // West main floor pillars
+            [27.99, -2.55, -7.95],  // East main floor pillars
+            [28.53, -14.10, -2.79], // Blue High Base ledge
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
     } else {
         None
     }
@@ -1004,8 +1016,7 @@ impl World {
         let actor_kind = self.ai[idx].actor_kind;
         let weapon_kind = self.ai[idx].weapon_kind;
         let is_mp_bot = actor_kind == ACTOR_SPARTAN_BOT
-            || self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-            || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            || pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let is_unarmed_crew = !is_mp_bot && actor_kind == ACTOR_CREWMAN && weapon_kind != 1;
         let dt_u8 = dt_scale as u8;
 

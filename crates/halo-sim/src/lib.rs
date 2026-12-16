@@ -2351,8 +2351,7 @@ impl World {
             self.death_cam_ticks = self.death_cam_ticks.saturating_add(1);
             self.death_cam_yaw += 0.022; // smooth 3rd-person orbit over ~3.07s
             self.respawn_timer = 92u16.saturating_sub(self.death_cam_ticks);
-            let is_mp = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
             if self.death_cam_ticks >= 92 {
                 if !is_mp {
                     self.pending_death_revert = true;
@@ -3330,8 +3329,7 @@ impl World {
             // Shield recharge (authentic Halo CE: player + bots + Elites recharge with iconic golden-yellow hue & hum!)
             let mut emit_bot_charge_fx: Option<[f32; 3]> = None;
             let mut emit_bot_depleted_spark: Option<[f32; 3]> = None;
-            let is_mp_map = self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
-                || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            let is_mp_map = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
             if b.overshield_charge_ticks > 0 && b.health > 0.0 {
                 // Authentic Halo CE 1.5s (`45`-tick) Overshield surge shimmer (holds 3.0x without decaying during surge!)
                 b.overshield_charge_ticks -= 1;
@@ -4975,6 +4973,130 @@ impl World {
     /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
     /// and respawns the player cleanly at their team base after death cam.
     /// Reset all round state (scores, K/D, bipeds, vehicles, projectiles, blood/decals, pickups) and launch a fresh MP round.
+    /// Hang 'Em High Multiplayer Slayer vs. Spartan Combat Bots (`hangemhigh.map`, mission_id == 12).
+    /// Uses 100% verified retail `hangemhigh.map` `player_starting_locations` across Red Base balcony,
+    /// Blue High Base ledge, upper catwalks, and lower trenches (zero teleporters, retail vertical arena).
+    pub fn spawn_hangemhigh_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
+        self.last_damage_ticks = 0;
+        self.fp_weapon.unarmed = false;
+
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+
+        // Retail Red Base upper balcony (`[24]`) vs Blue High Base ledge (`[32]`) overlooking the entire courtyard!
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([14.54, 9.36, -3.36], -1.09)
+        } else {
+            ([28.53, -14.10, -2.79], 2.16)
+        };
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = p_pos;
+            p.yaw = p_yaw;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.zoom_level = 0;
+            p.scoped = false;
+        }
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
+
+        // Retail `hangemhigh.map` has zero teleporters.
+        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
+        self.teleporter_count = 0;
+
+        // 100% retail `hangemhigh.map` `player_starting_locations` verified wall-free against `bsp0.hpak`!
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+            ([13.92, 10.98, -3.36], -1.09, 0), // Red upper balcony (AR)
+            ([16.05, 8.08, -3.36], -1.64, 1),  // Red front overlook (Pistol)
+            ([16.96, 8.11, -3.36], -1.53, 4),  // Red sniper ledge (Sniper)
+            ([22.92, 11.58, -7.01], -1.58, 2), // North trench (Plasma Rifle)
+            ([26.06, 11.57, -7.01], -1.57, 0), // NE trench (AR)
+            ([6.83, 9.56, -6.43], -1.57, 1),   // West balcony flank facing south down walkway (Pistol)
+            ([6.79, 3.06, -6.43], 0.00, 5),    // West mid-balcony (Needler)
+            ([10.84, 2.19, -7.95], -1.03, 0),  // NW lower floor (AR)
+        ];
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+            ([27.87, -15.56, -2.79], 2.19, 0), // Blue High Base deck (AR)
+            ([30.62, -11.87, -3.91], 1.61, 1), // Blue Base front overlook (Pistol)
+            ([31.30, -15.61, -1.87], 2.28, 4), // Blue High Base top sniper perch (Sniper)
+            ([27.90, -13.04, -3.91], 2.02, 2), // Blue mid ledge (Plasma Rifle)
+            ([21.86, -19.46, -7.01], 1.58, 0), // South Blue trench (AR)
+            ([18.90, -19.51, -7.01], 1.57, 1), // South-west trench (Pistol)
+            ([32.49, -12.97, -3.91], 1.66, 5), // Blue Base east terrace facing north (Needler)
+            ([31.10, -7.02, -7.95], 2.27, 0),  // SE lower floor (AR)
+        ];
+        let mut count = 0usize;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        let mut next_name: u8 = 1;
+        for i in 0..t1_n {
+            let (pos, yaw, wk) = t1_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 0 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
+                count += 1;
+            }
+        }
+        for i in 0..t2_n {
+            let (pos, yaw, wk) = t2_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 1 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Halo 2-style reticle hover player-name tracker:
     /// detects any live MP teammate or enemy directly under the player's crosshair (on foot or in a vehicle),
     /// respects full BSP/prop/vehicle cover occlusion, snaps in crisply, holds briefly when glancing away,
@@ -5200,7 +5322,8 @@ impl World {
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
-        if !is_bg && !is_bc {
+        let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh {
             return;
         }
         for p in &mut self.projectiles {
@@ -5266,8 +5389,10 @@ impl World {
 
         if is_bg {
             let _ = self.spawn_bloodgulch_bots();
-        } else {
+        } else if is_bc {
             let _ = self.spawn_battlecreek_bots();
+        } else {
+            let _ = self.spawn_hangemhigh_bots();
         }
         self.mp_round_end_ticks = 0;
         self.mp_round_number = self.mp_round_number.saturating_add(1).max(2);
@@ -5283,7 +5408,8 @@ impl World {
         let mid = self.script_vm.mission_id;
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
-        if !is_bg && !is_bc {
+        let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh {
             return;
         }
         if self.mp_winner >= 0 {
@@ -5320,10 +5446,24 @@ impl World {
             ([3.04, 17.07, -0.10], -1.57),                  // Rear north room facing -Y down the interior hall!
             ([5.76, 17.05, -0.10], -1.57),                  // North front interior hall facing -Y straight toward Blue Base entrance!
         ];
+        const HH_RED: [([f32; 3], f32); 4] = [
+            ([14.54, 9.36, -3.36], -1.09),  // Red Base upper balcony overlooking arena
+            ([16.96, 8.11, -3.36], -1.53),  // Red Base front overlook
+            ([22.92, 11.58, -7.01], -1.58), // North trench facing courtyard
+            ([6.83, 9.56, -6.43], -1.57),   // West balcony flank facing south down walkway
+        ];
+        const HH_BLUE: [([f32; 3], f32); 4] = [
+            ([28.53, -14.10, -2.79], 2.16), // Blue High Base upper ledge overlooking arena
+            ([30.62, -11.87, -3.91], 1.61), // Blue Base mid-front deck
+            ([21.86, -19.46, -7.01], 1.58), // South trench facing courtyard
+            ([32.49, -12.97, -3.91], 1.66), // Blue Base east terrace facing north
+        ];
         let (red_sp, blue_sp) = if is_bg {
             (&BG_RED, &BG_BLUE)
-        } else {
+        } else if is_bc {
             (&BC_RED, &BC_BLUE)
+        } else {
+            (&HH_RED, &HH_BLUE)
         };
         let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if let Some(c) = col {
@@ -11228,6 +11368,66 @@ mod tier2_opence_parity_tests {
             w_camp.tick_controls_world(ControlValues::default(), col);
         }
         assert_eq!(w_camp.reticle_hover_alpha, 0.0, "Campaign NPCs must not trigger MP reticle player names");
+    }
+
+    #[test]
+    fn hangemhigh_spawns_floor_sightlines_and_pickups_verified_against_bsp() {
+        extern crate std;
+        let bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/hangemhigh/bsp0.hpak";
+        let prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/hangemhigh/props.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bsp_path) else {
+            return;
+        };
+        let hdr = pack_format::parse_header(&bsp_bytes).expect("hangemhigh bsp header");
+        let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).expect("hangemhigh bsp collision");
+        let col = CollisionWorld::from_pack(ch, cells, tris);
+        let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).expect("hangemhigh navmesh");
+        assert!(nav_nodes.len() >= 400, "Hang 'Em High must have cooked multi-tier navmesh, got {}", nav_nodes.len());
+
+        let mut w = World::new([14.54, 9.36, -3.36], -1.09);
+        w.script_vm.mission_id = pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
+        w.mp_config.team1_bots = 8;
+        w.mp_config.team2_bots = 8;
+        if let Ok(pb) = std::fs::read(prop_path) {
+            let (_mach, pks) = w.load_props_pack(&pb, false);
+            assert!(pks >= 25, "Hang 'Em High must load retail pickups! got {pks}");
+        }
+        let spawned = w.spawn_hangemhigh_bots();
+        assert_eq!(spawned, 16, "Hang 'Em High must spawn all 16 bots cleanly");
+
+        // Verify EVERY active player & bot spawn sits over solid BSP floor AND has >= 3.0 wu forward sightline (never facing a wall!)
+        for (bi, b) in w.bipeds.iter().enumerate() {
+            if !b.active {
+                continue;
+            }
+            let floor_hit = collision::raycast_world([b.pos[0], b.pos[1], b.pos[2] + 0.85], [0.0, 0.0, -1.0], 2.2, col);
+            assert!(
+                floor_hit.is_some_and(|h| h.normal[2] >= 0.55),
+                "Hang 'Em High biped[{bi}] at {:?} has no solid floor!",
+                b.pos
+            );
+            let (sy, cy) = sim_sin_cos(b.yaw);
+            let eye = [b.pos[0], b.pos[1], b.pos[2] + 0.52];
+            let clear_t = collision::raycast_world(eye, [cy, sy, 0.0], 10.0, col).map_or(10.0, |h| h.t);
+            assert!(
+                clear_t >= 3.0,
+                "Hang 'Em High biped[{bi}] at {:?} yaw={:.2} faces wall only {:.2} wu away!",
+                b.pos, b.yaw, clear_t
+            );
+        }
+
+        // Run 60 ticks of live multi-tier AI combat on real Hang 'Em High BSP & verify zero wall crossings & zero falls out of world!
+        w.mp_config.team1_bots = 4;
+        w.mp_config.team2_bots = 4;
+        let _ = w.spawn_hangemhigh_bots();
+        let view = ai::AiViewParams::from_player(&w);
+        for _ in 0..60 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, nav_nodes, &[], view, false);
+            w.step_multiplayer_slayer_with_col(Some(col));
+        }
+        assert_eq!(w.wall_crossings, 0, "Hang 'Em High must have 0 wall crossings during 60 ticks!");
+        assert!(w.bipeds[0].pos[2] > -10.0, "Player must not fall through Hang 'Em High floor: {:?}", w.bipeds[0].pos);
     }
 
 }

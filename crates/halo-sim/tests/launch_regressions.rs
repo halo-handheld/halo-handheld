@@ -25,15 +25,17 @@ fn validate_checkpoint_before_map_change() {
 
 #[test]
 fn full_scoreboard_has_distinct_names_and_select_preserves_flashlight() {
-    for id in [BLOOD_GULCH_MISSION_ID, BATTLE_CREEK_MISSION_ID] {
+    for id in [BLOOD_GULCH_MISSION_ID, BATTLE_CREEK_MISSION_ID, HANG_EM_HIGH_MISSION_ID] {
         let mut w = World::new([0.; 3], 0.);
         w.script_vm.mission_id = id;
         w.mp_config.team1_bots = 8;
         w.mp_config.team2_bots = 8;
         let count = if id == BLOOD_GULCH_MISSION_ID {
             w.spawn_bloodgulch_bots()
-        } else {
+        } else if id == BATTLE_CREEK_MISSION_ID {
             w.spawn_battlecreek_bots()
+        } else {
+            w.spawn_hangemhigh_bots()
         };
         assert_eq!(count, 16);
         let mut names: Vec<_> = w.bipeds.iter()
