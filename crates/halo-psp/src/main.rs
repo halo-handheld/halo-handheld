@@ -2283,9 +2283,14 @@ unsafe fn psp_main_inner() {
             let (chase_dist, chase_up) = match v.model_id() {
                 7 => (4.5f32, 1.3f32),
                 16 => (3.05f32 + (vspd / 6.4).clamp(0.0, 1.0) * 0.35, 1.10f32),
-                _ => (3.75f32 + (vspd / 7.1).clamp(0.0, 1.0) * 0.58, 1.38f32),
+                _ => (3.75f32 + (vspd / 9.2).clamp(0.0, 1.0) * 0.68, 1.08f32),
             };
-            let pivot = [v.pos[0], v.pos[1], v.pos[2] + chase_up];
+            let vc = v.com_world();
+            let pivot = if v.model_id() == 6 {
+                [vc[0], vc[1], vc[2] + chase_up]
+            } else {
+                [v.pos[0], v.pos[1], v.pos[2] + chase_up]
+            };
             let back_dir = [-fwd[0], -fwd[1], -fwd[2]];
             let actual_d = if !col_world.tris.is_empty() {
                 raycast_world(pivot, back_dir, chase_dist, col_world)

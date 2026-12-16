@@ -670,6 +670,48 @@ impl SharedAssets {
         tris
     }
 
+    /// Draw one `PackModel` with CPU near-plane clipping using full 3D `(fwd, left, up)` basis (Warthog).
+    pub unsafe fn draw_model_clipped_basis(
+        &self,
+        model: &PackModel,
+        world_pos: [f32; 3],
+        fwd: [f32; 3],
+        left: [f32; 3],
+        up: [f32; 3],
+        frustum_planes: &[[f32; 4]; 6],
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(hdr) = parse_shared_header(bytes) else { return 0 };
+        let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
+        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        let mut tris = 0u32;
+        for part in parts {
+            if part.preset >= SurfacePreset::Additive as u8 {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+            }
+            self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
+            if let Some(verts) = model_part_vertices(bytes, part) {
+                tris += crate::near_clip::draw_clipped_model_tris_basis(
+                    verts,
+                    world_pos,
+                    fwd,
+                    left,
+                    up,
+                    model.center,
+                    model.scale,
+                    frustum_planes,
+                );
+            }
+        }
+        sys::sceGuDisable(GuState::Blend);
+        tris
+    }
+
     /// Draw simplified distant rigid LOD (`lod1`) with exact Red/Blue MP team CLUT preservation.
     pub unsafe fn draw_model_lod1(
         &self,
@@ -1029,8 +1071,9 @@ impl SharedAssets {
                 continue;
             }
             let r_cull = if v.model_id() == 8 || v.model_id() == 9 { 4.0 } else { 2.0 };
-            let vmin = [v.pos[0] - r_cull, v.pos[1] - r_cull, v.pos[2] - 0.5];
-            let vmax = [v.pos[0] + r_cull, v.pos[1] + r_cull, v.pos[2] + r_cull];
+            let vc = v.com_world();
+            let vmin = [vc[0] - r_cull, vc[1] - r_cull, vc[2] - 1.35];
+            let vmax = [vc[0] + r_cull, vc[1] + r_cull, vc[2] + r_cull];
             let mut vis = true;
             for pl in frustum_planes {
                 let px = if pl[0] >= 0.0 { vmax[0] } else { vmin[0] };
@@ -1044,9 +1087,9 @@ impl SharedAssets {
             if !vis {
                 continue;
             }
-            let vdx = v.pos[0] - cam_pos[0];
-            let vdy = v.pos[1] - cam_pos[1];
-            let vdz = v.pos[2] - cam_pos[2];
+            let vdx = vc[0] - cam_pos[0];
+            let vdy = vc[1] - cam_pos[1];
+            let vdz = vc[2] - cam_pos[2];
             let vd2 = vdx * vdx + vdy * vdy + vdz * vdz;
             let vfog = fog_end + r_cull;
             if vd2 > vfog * vfog {
@@ -1078,7 +1121,31 @@ impl SharedAssets {
                 if vi < 32 {
                     crate::persist::mark_drawn(crate::persist::OBJ_BASE_VEHICLE + vi, vlod);
                 }
-                if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
+                if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                    let vl = v.left();
+                    if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
+                        tris += self.draw_model_clipped_basis(
+                            m, v.pos, v.forward, vl, v.up, frustum_planes, &mut bound_tex, tex_changes,
+                        );
+                    } else {
+                        let m_hog = Mat4 {
+                            cols: [
+                                [v.forward[0], v.forward[1], v.forward[2], 0.0],
+                                [vl[0], vl[1], vl[2], 0.0],
+                                [v.up[0], v.up[1], v.up[2], 0.0],
+                                [v.pos[0], v.pos[1], v.pos[2], 1.0],
+                            ],
+                        };
+                        let psp_m = mat4_to_psp_m(m_hog);
+                        sys::sceGumMatrixMode(MatrixMode::Model);
+                        sys::sceGumLoadMatrix(&psp_m);
+                        if vlod > 0 && m.lod1_part_count > 0 {
+                            tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
+                        } else {
+                            tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                        }
+                    }
+                } else if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                     tris += self.draw_model_clipped(
                         m, v.pos, v.yaw, v.pitch, frustum_planes, &mut bound_tex, tex_changes,
                     );
@@ -1097,15 +1164,20 @@ impl SharedAssets {
                     }
                 }
 
-                // Scaled round blob shadow underneath vehicle (skip past 55 wu where sub-pixel!)
-                if vd2 <= 55.0 * 55.0 {
+                // Scaled round blob shadow underneath vehicle (skip past 55 wu or while Warthog is airborne!)
+                if vd2 <= 55.0 * 55.0 && (v.kind != halo_sim::vehicle::VehicleKind::Warthog || v.on_ground) {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
-                let spos = ScePspFVector3 { x: v.pos[0], y: v.pos[1], z: v.pos[2] + 0.02 };
+                let sz = if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                    (vc[2] - 0.30).min(v.pos[2] + 0.02)
+                } else {
+                    v.pos[2] + 0.02
+                };
+                let spos = ScePspFVector3 { x: vc[0], y: vc[1], z: sz };
                 let sscl = ScePspFVector3 { x: 2.8, y: 2.8, z: 1.0 };
                 sys::sceGumTranslate(&spos);
                 sys::sceGumScale(&sscl);
@@ -1392,12 +1464,39 @@ impl SharedAssets {
                     (b.pos[2], b.yaw)
                 };
 
-                // Exact VFPU `Mat4` equivalent of `Translate * RotateZ * [RotateY/Scale/Fly] * m_norm`
-                let mut mw = Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
-                    .mul(&Mat4::from_rotation_z(draw_yaw));
-                if seated_info.is_some() {
-                    mw = mw.mul(&Mat4::from_rotation_y(0.14));
-                }
+                // Exact VFPU `Mat4`: Warthog riders inherit full 3D `(forward, left, up)` hull roll/pitch!
+                let mut mw = if let Some((vi, seat)) = seated_info {
+                    let v = &world.vehicles[vi];
+                    if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                        let vl = v.left();
+                        let drop = match seat {
+                            halo_sim::vehicle::SeatRole::Gunner => 0.12f32,
+                            _ => 0.18f32,
+                        };
+                        let sx = b.pos[0] - v.up[0] * drop;
+                        let sy = b.pos[1] - v.up[1] * drop;
+                        let sz = b.pos[2] - v.up[2] * drop;
+                        let mut m_seat = Mat4 {
+                            cols: [
+                                [v.forward[0], v.forward[1], v.forward[2], 0.0],
+                                [vl[0], vl[1], vl[2], 0.0],
+                                [v.up[0], v.up[1], v.up[2], 0.0],
+                                [sx, sy, sz, 1.0],
+                            ],
+                        };
+                        if seat == halo_sim::vehicle::SeatRole::Gunner {
+                            m_seat = m_seat.mul(&Mat4::from_rotation_z(v.turret_yaw - v.yaw));
+                        }
+                        m_seat.mul(&Mat4::from_rotation_y(0.14))
+                    } else {
+                        Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
+                            .mul(&Mat4::from_rotation_z(draw_yaw))
+                            .mul(&Mat4::from_rotation_y(0.14))
+                    }
+                } else {
+                    Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
+                        .mul(&Mat4::from_rotation_z(draw_yaw))
+                };
                 if b.crouching && b.health > 0.0 && seated_info.is_none() {
                     mw = mw.mul(&Mat4::from_scale(Vec3::new(1.0, 1.0, 0.78)));
                 }

@@ -2993,3 +2993,307 @@ pub fn raycast_obb(
         tri_idx: u32::MAX,
     })
 }
+
+
+/// Single-sphere world contact query (OpenCE `compute_ground_plane` mass-point sphere vs BSP + solid props).
+/// Returns the deepest penetrating contact `(outward_normal, depth = radius - dist)` if any solid surface
+/// intersects the sphere `(center, radius)`. Zero-alloc, `f32`-only, grid-accelerated.
+pub fn sphere_contact_world(
+    center: [f32; 3],
+    radius: f32,
+    world: CollisionWorld<'_>,
+) -> Option<([f32; 3], f32)> {
+    let r2 = radius * radius;
+    let cx_min = center[0] - radius;
+    let cx_max = center[0] + radius;
+    let cy_min = center[1] - radius;
+    let cy_max = center[1] + radius;
+    let cz_min = center[2] - radius;
+    let cz_max = center[2] + radius;
+
+    let mut best_depth = 0.0f32;
+    let mut best_normal = [0.0f32, 0.0, 1.0];
+
+    let test_tri = |tri: &PackCollisionTri,
+                    abs_ti: u32,
+                    best_depth: &mut f32,
+                    best_normal: &mut [f32; 3]| {
+        if (tri.flags & COL_FLAG_BREAKABLE) != 0 && world.broken_glass.contains(&abs_ti) {
+            return;
+        }
+        if (tri.v0[0] > cx_max && tri.v1[0] > cx_max && tri.v2[0] > cx_max)
+            || (tri.v0[0] < cx_min && tri.v1[0] < cx_min && tri.v2[0] < cx_min)
+            || (tri.v0[1] > cy_max && tri.v1[1] > cy_max && tri.v2[1] > cy_max)
+            || (tri.v0[1] < cy_min && tri.v1[1] < cy_min && tri.v2[1] < cy_min)
+            || (tri.v0[2] > cz_max && tri.v1[2] > cz_max && tri.v2[2] > cz_max)
+            || (tri.v0[2] < cz_min && tri.v1[2] < cz_min && tri.v2[2] < cz_min)
+        {
+            return;
+        }
+        let plane_dist = dot(tri.normal, center) + tri.d;
+        if plane_dist.abs() > radius {
+            return;
+        }
+        let q = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
+        let diff = sub(center, q);
+        let dist_sq = dot(diff, diff);
+        if dist_sq < r2 {
+            if dist_sq > 1e-10 {
+                let dist = sqrtf_approx(dist_sq);
+                let depth = radius - dist;
+                if depth > *best_depth {
+                    *best_depth = depth;
+                    *best_normal = scale(diff, 1.0 / dist);
+                }
+            } else {
+                // Sphere center lies on the triangle surface: push out along front normal
+                let depth = radius;
+                if depth > *best_depth {
+                    *best_depth = depth;
+                    *best_normal = tri.normal;
+                }
+            }
+        }
+    };
+
+    if let Some(hdr) = world.header {
+        let dim = hdr.grid_dim as i32;
+        if dim > 0 && world.cells.len() >= (dim * dim) as usize {
+            let gx0 = (((cx_min - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+            let gx1 = (((cx_max - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+            let gy0 = (((cy_min - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+            let gy1 = (((cy_max - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let cell = world.cells[(gy * dim + gx) as usize];
+                    let start = cell.start as usize;
+                    let end = (start + cell.count as usize).min(world.tris.len());
+                    for (rel_ti, tri) in world.tris[start..end].iter().enumerate() {
+                        test_tri(tri, (start + rel_ti) as u32, &mut best_depth, &mut best_normal);
+                    }
+                }
+            }
+        } else {
+            for (ti, tri) in world.tris.iter().enumerate() {
+                test_tri(tri, ti as u32, &mut best_depth, &mut best_normal);
+            }
+        }
+    } else {
+        for (ti, tri) in world.tris.iter().enumerate() {
+            test_tri(tri, ti as u32, &mut best_depth, &mut best_normal);
+        }
+    }
+
+    // Solid props (rocks, boulders, pine tree trunks, crates) via PropCollisionGrid
+    if !world.prop_bytes.is_empty() {
+        sphere_contact_props(
+            center,
+            radius,
+            world.prop_bytes,
+            world.bsp_mask,
+            world.prop_grid,
+            &mut best_depth,
+            &mut best_normal,
+        );
+    }
+
+    if best_depth > 1e-5 {
+        Some((best_normal, best_depth))
+    } else {
+        None
+    }
+}
+
+fn sphere_contact_props(
+    center: [f32; 3],
+    radius: f32,
+    prop_bytes: &[u8],
+    bsp_mask: u16,
+    grid: Option<&PropCollisionGrid>,
+    best_depth: &mut f32,
+    best_normal: &mut [f32; 3],
+) {
+    use pack_format::prop_pack::{
+        parse_prop_header, prop_models, prop_parts, prop_placements, prop_verts, PROP_BLEND_OPAQUE,
+    };
+    let Some(hdr) = parse_prop_header(prop_bytes) else {
+        return;
+    };
+    let models = prop_models(prop_bytes, hdr);
+    let r2 = radius * radius;
+
+    let test_prop_mesh = |pl_pos: [f32; 3],
+                          basis: &[[f32; 3]; 3],
+                          m: &pack_format::prop_pack::PackPropModel,
+                          best_depth: &mut f32,
+                          best_normal: &mut [f32; 3]| {
+        let sx = m.scale[0];
+        let sy = m.scale[1];
+        let sz = m.scale[2];
+        let sx_q = sx * INV_PROP_Q;
+        let sy_q = sy * INV_PROP_Q;
+        let sz_q = sz * INV_PROP_Q;
+        let inv_qx = if sx > 1e-5 { 32767.0 / sx } else { 0.0 };
+        let inv_qy = if sy > 1e-5 { 32767.0 / sy } else { 0.0 };
+        let inv_qz = if sz > 1e-5 { 32767.0 / sz } else { 0.0 };
+        let lcenter = rot_world_to_local(basis, sub(center, pl_pos));
+        if lcenter[0] + radius < m.center[0] - sx
+            || lcenter[0] - radius > m.center[0] + sx
+            || lcenter[1] + radius < m.center[1] - sy
+            || lcenter[1] - radius > m.center[1] + sy
+            || lcenter[2] + radius < m.center[2] - sz
+            || lcenter[2] - radius > m.center[2] + sz
+        {
+            return;
+        }
+        let qx0 = (((lcenter[0] - radius - m.center[0]) * inv_qx) as i32 - 2).clamp(-32768, 32767);
+        let qx1 = (((lcenter[0] + radius - m.center[0]) * inv_qx) as i32 + 2).clamp(-32768, 32767);
+        let qy0 = (((lcenter[1] - radius - m.center[1]) * inv_qy) as i32 - 2).clamp(-32768, 32767);
+        let qy1 = (((lcenter[1] + radius - m.center[1]) * inv_qy) as i32 + 2).clamp(-32768, 32767);
+        let qz0 = (((lcenter[2] - radius - m.center[2]) * inv_qz) as i32 - 2).clamp(-32768, 32767);
+        let qz1 = (((lcenter[2] + radius - m.center[2]) * inv_qz) as i32 + 2).clamp(-32768, 32767);
+
+        for part in prop_parts(prop_bytes, m) {
+            if part.blend != PROP_BLEND_OPAQUE {
+                continue;
+            }
+            let verts = prop_verts(prop_bytes, part);
+            let tri_count = verts.len() / 3;
+            for ti in 0..tri_count {
+                let a = &verts[ti * 3];
+                let b = &verts[ti * 3 + 1];
+                let c = &verts[ti * 3 + 2];
+                let ax = a.x as i32; let bx = b.x as i32; let cx = c.x as i32;
+                if (ax > qx1 && bx > qx1 && cx > qx1) || (ax < qx0 && bx < qx0 && cx < qx0) {
+                    continue;
+                }
+                let ay = a.y as i32; let by = b.y as i32; let cy = c.y as i32;
+                if (ay > qy1 && by > qy1 && cy > qy1) || (ay < qy0 && by < qy0 && cy < qy0) {
+                    continue;
+                }
+                let az = a.z as i32; let bz = b.z as i32; let cz = c.z as i32;
+                if (az > qz1 && bz > qz1 && cz > qz1) || (az < qz0 && bz < qz0 && cz < qz0) {
+                    continue;
+                }
+                let v0 = [m.center[0] + (a.x as f32) * sx_q, m.center[1] + (a.y as f32) * sy_q, m.center[2] + (a.z as f32) * sz_q];
+                let v1 = [m.center[0] + (b.x as f32) * sx_q, m.center[1] + (b.y as f32) * sy_q, m.center[2] + (b.z as f32) * sz_q];
+                let v2 = [m.center[0] + (c.x as f32) * sx_q, m.center[1] + (c.y as f32) * sy_q, m.center[2] + (c.z as f32) * sz_q];
+                let fnrm = cross(sub(v2, v0), sub(v1, v0));
+                if dot(sub(lcenter, v0), fnrm) < -0.01 {
+                    continue;
+                }
+                let q = closest_point_on_triangle(lcenter, v0, v1, v2);
+                let diff = sub(lcenter, q);
+                let dist_sq = dot(diff, diff);
+                if dist_sq < r2 && dist_sq > 1e-10 {
+                    let dist = sqrtf_approx(dist_sq);
+                    let depth = radius - dist;
+                    if depth > *best_depth {
+                        let ln = scale(diff, 1.0 / dist);
+                        *best_depth = depth;
+                        *best_normal = rot_local_to_world(basis, ln);
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(g) = grid {
+        if g.matches(prop_bytes, bsp_mask) {
+            if g.prop_count == 0 {
+                return;
+            }
+            let dim_i = PROP_GRID_DIM as i32;
+            let gx0 = (((center[0] - radius - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
+            let gx1 = (((center[0] + radius - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
+            let gy0 = (((center[1] - radius - g.grid_min[1]) * g.grid_inv_cell[1]) as i32).clamp(0, dim_i - 1);
+            let gy1 = (((center[1] + radius - g.grid_min[1]) * g.grid_inv_cell[1]) as i32).clamp(0, dim_i - 1);
+            let mut visited = [0u64; MAX_CACHED_SOLID_PROPS / 64];
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let (st, cnt) = g.cells[(gy * dim_i + gx) as usize];
+                    let s = st as usize;
+                    let e = (s + cnt as usize).min(g.ref_count);
+                    for &pidx_u16 in &g.refs[s..e] {
+                        let pi = pidx_u16 as usize;
+                        let w = pi >> 6;
+                        let bit = 1u64 << (pi & 63);
+                        if (visited[w] & bit) != 0 {
+                            continue;
+                        }
+                        visited[w] |= bit;
+                        let cp = &g.props[pi];
+                        let dx0 = center[0] - cp.pos[0];
+                        let dy0 = center[1] - cp.pos[1];
+                        let br = cp.broad_r + radius + 0.5;
+                        if dx0.abs() > br || dy0.abs() > br || dx0 * dx0 + dy0 * dy0 > br * br {
+                            continue;
+                        }
+                        if center[2] + radius < cp.z_lo - 0.5 || center[2] - radius > cp.z_hi + 0.5 {
+                            continue;
+                        }
+                        if (cp.flags & CACHED_PROP_TREE) != 0 {
+                            let min_d = cp.trunk_r + radius;
+                            let d2 = dx0 * dx0 + dy0 * dy0;
+                            if d2 < min_d * min_d {
+                                let d = sqrtf_approx(d2);
+                                let depth = min_d - d;
+                                if depth > *best_depth {
+                                    let (nx, ny) = if d > 1e-4 { (dx0 / d, dy0 / d) } else { (1.0, 0.0) };
+                                    *best_depth = depth;
+                                    *best_normal = [nx, ny, 0.0];
+                                }
+                            }
+                            continue;
+                        }
+                        if (cp.flags & CACHED_PROP_OPAQUE) == 0 {
+                            continue;
+                        }
+                        let Some(m) = models.get(cp.model_index as usize) else {
+                            continue;
+                        };
+                        test_prop_mesh(cp.pos, &cp.basis, m, best_depth, best_normal);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback when no PropCollisionGrid is cached
+    let placements = prop_placements(prop_bytes, hdr);
+    for pl in placements {
+        if pl.kind >= 2 || (pl.bsp_mask & bsp_mask) == 0 || pl.model_index == u16::MAX {
+            continue;
+        }
+        let quick_r = pl.radius + radius + 2.0;
+        let dx0 = center[0] - pl.pos[0];
+        if dx0.abs() > quick_r { continue; }
+        let dy0 = center[1] - pl.pos[1];
+        if dy0.abs() > quick_r { continue; }
+        let Some(m) = models.get(pl.model_index as usize) else { continue; };
+        if !is_static_solid_prop(pl, m) { continue; }
+        let (has_opaque, is_tree) = classify_prop_model(prop_bytes, m);
+        if is_tree {
+            if center[2] + radius < pl.pos[2] - 0.5 || center[2] - radius > pl.pos[2] + m.center[2] + m.scale[2] {
+                continue;
+            }
+            let trunk_r = (m.scale[0].min(m.scale[1]) * 0.14).clamp(0.16, 0.28);
+            let min_d = trunk_r + radius;
+            let d2 = dx0 * dx0 + dy0 * dy0;
+            if d2 < min_d * min_d {
+                let d = sqrtf_approx(d2);
+                let depth = min_d - d;
+                if depth > *best_depth {
+                    let (nx, ny) = if d > 1e-4 { (dx0 / d, dy0 / d) } else { (1.0, 0.0) };
+                    *best_depth = depth;
+                    *best_normal = [nx, ny, 0.0];
+                }
+            }
+            continue;
+        }
+        if !has_opaque { continue; }
+        let basis = prop_rot_basis(pl.rot);
+        test_prop_mesh(pl.pos, &basis, m, best_depth, best_normal);
+    }
+}

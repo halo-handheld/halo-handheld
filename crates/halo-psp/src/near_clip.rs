@@ -568,6 +568,55 @@ pub unsafe fn draw_clipped_model_tris(
     emitted_tris
 }
 
+/// CPU 5-plane frustum clip a `PackVertex` model using its full 3D orthonormal `(fwd, left, up)` basis
+/// (zero gimbal lock for Warthog barrel rolls, jumps, and upside-down flips!).
+pub unsafe fn draw_clipped_model_tris_basis(
+    verts: &[PackVertex],
+    world_pos: [f32; 3],
+    fwd: [f32; 3],
+    left: [f32; 3],
+    up: [f32; 3],
+    model_center: [f32; 3],
+    model_scale: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let sx = model_scale[0] * INV_32768;
+    let sy_s = model_scale[1] * INV_32768;
+    let sz = model_scale[2] * INV_32768;
+
+    let xform = |pv: &PackVertex| -> WorkVert {
+        let lx = model_center[0] + pv.x as f32 * sx;
+        let ly = model_center[1] + pv.y as f32 * sy_s;
+        let lz = model_center[2] + pv.z as f32 * sz;
+        let wx = world_pos[0] + fwd[0] * lx + left[0] * ly + up[0] * lz;
+        let wy = world_pos[1] + fwd[1] * lx + left[1] * ly + up[1] * lz;
+        let wz = world_pos[2] + fwd[2] * lx + left[2] * ly + up[2] * lz;
+        let (r, g, b) = unpack_565(pv.color565);
+        WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
+    };
+
+    let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut i = 0usize;
+    while i + 2 < verts.len() {
+        let v0 = xform(&verts[i]);
+        let v1 = xform(&verts[i + 1]);
+        let v2 = xform(&verts[i + 2]);
+        clip_tri_5planes(v0, v1, v2, &wp, safe_d, &mut stage_cnt, &mut emitted_tris);
+        i += 3;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
 /// CPU 5-plane frustum clip `PackPropVert` triangles transformed by arbitrary `Mat4` (`m_final`).
 /// Keeps interior pods (`pod_of_death`, `intro_pod_2`), cryo tubes, doors & close vehicles 100% watertight!
 pub unsafe fn draw_clipped_prop_mat4(

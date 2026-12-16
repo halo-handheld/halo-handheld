@@ -857,14 +857,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             if !v.active || v.kind == halo_sim::vehicle::VehicleKind::Pelican || v.kind == halo_sim::vehicle::VehicleKind::CovenantDropship {
                 continue;
             }
-            let dx = v.pos[0] - p.pos[0];
-            let dy = v.pos[1] - p.pos[1];
-            let dz = v.pos[2] - p.pos[2];
-            if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
-                let vact = match v.kind {
-                    halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
-                    halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
-                    _ => "pilot Banshee",
+            let vc = v.com_world();
+            let dx = vc[0] - p.pos[0];
+            let dy = vc[1] - p.pos[1];
+            let dz = vc[2] - p.pos[2];
+            let max_r = if v.is_flipped() { 2.75f32 } else { 2.4f32 };
+            if dx * dx + dy * dy + dz * dz <= max_r * max_r {
+                let vact = if v.is_flipped() {
+                    "flip Warthog"
+                } else {
+                    match v.kind {
+                        halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
+                        halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
+                        _ => "pilot Banshee",
+                    }
                 };
                 let use_b = world.controls.bindings[Action::Use as usize].primary;
                 let use_verb = world.controls.action_verb(Action::Use);

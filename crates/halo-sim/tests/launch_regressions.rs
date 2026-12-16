@@ -123,3 +123,96 @@ fn prop_collision_grid_matches_linear_scan_on_b30_pack() {
     }
     assert_eq!(lin_hits, grd_hits, "hit count mismatch between linear and gridded prop raycasts");
 }
+
+
+#[test]
+fn bloodgulch_real_map_warthog_drives_bounces_and_never_clips() {
+    use halo_sim::collision::{raycast_world, CollisionWorld, PropCollisionGrid};
+    use halo_sim::controls::ControlValues;
+    use halo_sim::vehicle::VehicleKind;
+    use halo_sim::World;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let lvl_path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak", home);
+    let prop_path = format!("{}/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/props.hpak", home);
+    let Ok(lvl_raw) = std::fs::read(&lvl_path) else {
+        return;
+    };
+    let mut lvl_aligned: Vec<u32> = vec![0; (lvl_raw.len() + 3) / 4];
+    let lvl_bytes: &[u8] = unsafe {
+        let dst = lvl_aligned.as_mut_ptr() as *mut u8;
+        core::ptr::copy_nonoverlapping(lvl_raw.as_ptr(), dst, lvl_raw.len());
+        core::slice::from_raw_parts(dst, lvl_raw.len())
+    };
+    let hdr = pack_format::parse_header(lvl_bytes).expect("valid bloodgulch bsp0.hpak");
+    let (chdr, cells, tris) = pack_format::pack_collision(lvl_bytes, hdr).expect("valid collision");
+
+    let prop_raw = std::fs::read(&prop_path).unwrap_or_default();
+    let mut prop_aligned: Vec<u32> = vec![0; (prop_raw.len() + 3) / 4];
+    let prop_bytes: &[u8] = if !prop_raw.is_empty() {
+        unsafe {
+            let dst = prop_aligned.as_mut_ptr() as *mut u8;
+            core::ptr::copy_nonoverlapping(prop_raw.as_ptr(), dst, prop_raw.len());
+            core::slice::from_raw_parts(dst, prop_raw.len())
+        }
+    } else {
+        &[]
+    };
+    let mut pgrid = PropCollisionGrid::EMPTY;
+    if !prop_bytes.is_empty() {
+        pgrid.rebuild(prop_bytes, 0xFFFF);
+    }
+    let mut col = CollisionWorld::from_pack(chdr, cells, tris);
+    if !prop_bytes.is_empty() {
+        col = col.with_props(prop_bytes, 0xFFFF);
+        if pgrid.valid {
+            col = col.with_prop_grid(&pgrid);
+        }
+    }
+
+    // Check ground heights at Blood Gulch Red & Blue Warthog spawns + parked settling!
+    for &(sx, sy) in &[(88.5f32, -145.5f32), (49.5f32, -90.5f32), (82.0f32, -142.0f32), (56.0f32, -96.0f32)] {
+        let gz = raycast_world([sx, sy, 8.0], [0.0, 0.0, -1.0], 20.0, col).map(|h| h.point[2]);
+        eprintln!("[BG_GROUND] ({sx}, {sy}) -> ground_z={gz:?}");
+    }
+
+    // Drive down the open Blood Gulch valley from [56.0, -96.0] toward Blue Base [86.0, -142.0]!
+    let start_z = raycast_world([56.0, -96.0, 8.0], [0.0, 0.0, -1.0], 20.0, col)
+        .map_or(0.5, |h| h.point[2] + 0.08);
+    let drive_yaw = (-142.0f32 - (-96.0)).atan2(86.0 - 56.0);
+    let mut w = World::new([56.0, -96.0, start_z], drive_yaw);
+    let vi = w.spawn_vehicle(VehicleKind::Warthog, [56.0, -96.0, start_z], drive_yaw).unwrap();
+    w.vehicles[vi].seats[0] = 0;
+    w.bipeds[0].yaw = drive_yaw;
+
+    let mut max_spd = 0.0f32;
+    let mut max_pitch = 0.0f32;
+    let mut max_roll = 0.0f32;
+    let mut air_ticks = 0u32;
+    let mut susp_events = 0u32;
+    let start_pos = w.vehicles[vi].pos;
+
+    for t in 0..210 {
+        w.tick_controls_world(ControlValues { move_forward: 1.0, ..Default::default() }, col);
+        let v = &w.vehicles[vi];
+        assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite(), "NaN pos at t={t}");
+        assert!(v.pos[2] > -8.0 && v.pos[2] < 40.0, "Warthog fell out of Blood Gulch at t={t}: pos={:?}", v.pos);
+        let spd = (v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]).sqrt();
+        if spd > max_spd { max_spd = spd; }
+        if v.pitch.abs() > max_pitch { max_pitch = v.pitch.abs(); }
+        if v.roll.abs() > max_roll { max_roll = v.roll.abs(); }
+        if !v.on_ground && t > 15 { air_ticks += 1; }
+        if w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogSuspension) {
+            susp_events += 1;
+        }
+
+    }
+    let end_pos = w.vehicles[vi].pos;
+    let dist = ((end_pos[0] - start_pos[0]).powi(2) + (end_pos[1] - start_pos[1]).powi(2)).sqrt();
+    eprintln!(
+        "[BG_HOG] dist={dist:.1}wu max_spd={max_spd:.2}wu/s max_pitch={max_pitch:.2}rad max_roll={max_roll:.2}rad air_ticks={air_ticks} susp={susp_events} end_pos={end_pos:?}"
+    );
+    assert!(max_spd >= 7.8, "Blood Gulch Warthog must hit >= 7.8 wu/s across canyon! got {max_spd:.2}");
+    assert!(dist >= 42.0, "Blood Gulch Warthog must cross >= 42 wu in 7s! got {dist:.1}");
+    assert!(max_pitch > 0.08, "Blood Gulch terrain must pitch the Warthog chassis naturally! max_pitch={max_pitch:.3}");
+}

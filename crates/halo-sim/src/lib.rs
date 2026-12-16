@@ -4146,18 +4146,7 @@ impl World {
                     }
                     for vi in 0..vehicle::MAX_VEHICLES {
                         if !self.vehicles[vi].active { continue; }
-                        let dx = self.vehicles[vi].pos[0] - p.pos[0];
-                        let dy = self.vehicles[vi].pos[1] - p.pos[1];
-                        let dz = self.vehicles[vi].pos[2] - p.pos[2];
-                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if d < blast_r * 1.25 {
-                            let f = 1.0 - d / (blast_r * 1.25);
-                            let inv_d = if d > 0.08 { 1.0 / d } else { 0.0 };
-                            self.vehicles[vi].vel[0] += dx * inv_d * 5.2 * f;
-                            self.vehicles[vi].vel[1] += dy * inv_d * 5.2 * f;
-                            self.vehicles[vi].vel[2] += 3.2 * f;
-                            self.vehicles[vi].on_ground = false;
-                        }
+                        self.vehicles[vi].apply_explosion_impulse(p.pos, 6.2, 4.4, blast_r * 1.35);
                     }
                     let sprobe = [p.pos[0], p.pos[1], p.pos[2] + 0.35];
                     if let Some(sh) = self.raycast_all(sprobe, [0.0, 0.0, -1.0], 2.5, col) {
@@ -4425,19 +4414,7 @@ impl World {
                             if !self.vehicles[vi].active {
                                 continue;
                             }
-                            let vp = self.vehicles[vi].pos;
-                            let dx = vp[0] - ep[0];
-                            let dy = vp[1] - ep[1];
-                            let dz = (vp[2] + 0.5) - ep[2];
-                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                            if d < veh_blast_r {
-                                let f = 1.0 - (d / veh_blast_r);
-                                let inv_d = 1.0 / d.max(0.2);
-                                self.vehicles[vi].vel[0] += (dx * inv_d) * 7.8 * f;
-                                self.vehicles[vi].vel[1] += (dy * inv_d) * 7.8 * f;
-                                self.vehicles[vi].vel[2] += 5.4 * f;
-                                self.vehicles[vi].on_ground = false;
-                            }
+                            self.vehicles[vi].apply_explosion_impulse(ep, 8.2, 5.6, veh_blast_r);
                         }
                         if let Some(sh) = self.raycast_all([ep[0], ep[1], ep[2] + 0.45], [0.0, 0.0, -1.0], 2.8, col) {
                             self.add_blood_or_scorch_decal(sh.point, sh.normal, DECAL_SCORCH, 0.95);
@@ -4794,8 +4771,8 @@ impl World {
         self.teleporter_count = 2;
 
         // 2 Drivable Warthogs + 2 Drivable Ghosts (exact retail Blood Gulch Red Base & Blue Base positions!)
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 0.45], 2.20);
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.45], -0.95);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 1.06], 2.20);
+        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.34], -0.95);
         let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52);
         let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54);
 
@@ -6977,7 +6954,13 @@ impl World {
                 if dx * dx + dy * dy + dz * dz > br * br {
                     continue;
                 }
+                let before_x = vpos[0];
+                let before_y = vpos[1];
                 resolve_capsule_vs_obb(&mut vpos, &mut vvel, 0.85, 1.0, &mut vog, other.pos, other.yaw, ctr, half);
+                if (vpos[0] - before_x).abs() > 1e-4 || (vpos[1] - before_y).abs() > 1e-4 {
+                    self.vehicles[i].at_rest = false;
+                    self.vehicles[j].at_rest = false;
+                }
             }
             self.vehicles[i].pos = vpos;
             self.vehicles[i].vel = vvel;
@@ -11508,4 +11491,149 @@ mod tier2_opence_parity_tests {
         assert!(w2.vehicles[vi2].ai_board_cd > 500);
     }
 
+
+    #[test]
+    fn opence_warthog_speed_bounce_steer_flip_and_wall_safety() {
+        use collision::{make_collision_tri, CollisionWorld};
+        use controls::ControlValues;
+        use vehicle::VehicleKind;
+
+        // 1. Speed & Timing (flat floor): reaches >= 8.0 wu/s (~55 mph) cleanly and settles flush on ground!
+        {
+            let mut w = World::new([-5.0, 0.0, 0.0], 0.0);
+            let vi = w.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 0.05], 0.0).unwrap();
+            w.vehicles[vi].seats[0] = 0;
+            w.bipeds[0].yaw = 0.0;
+            let mut max_spd = 0.0f32;
+            for _ in 0..90 {
+                w.tick_controls(ControlValues { move_forward: 1.0, ..Default::default() }, &[]);
+                let v = &w.vehicles[vi];
+                let s = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+                if s > max_spd { max_spd = s; }
+            }
+            assert!(max_spd >= 8.0, "Warthog flat top speed must be >= 8.0 wu/s (~55 mph), got {max_spd:.2}");
+            assert!(w.vehicles[vi].pos[0] > 16.0, "Warthog must cover > 16 wu in 3s, got {:.2}", w.vehicles[vi].pos[0]);
+            assert!(w.vehicles[vi].pos[2].abs() < 0.08, "Warthog tires must ride flush on floor, z={:.3}", w.vehicles[vi].pos[2]);
+        }
+
+        // 2. Suspension Bounce: dropping from z = 3.0 wu rebounds upward via OpenCE spring-damper and settles cleanly!
+        {
+            let mut w = World::new([-10.0, 0.0, 0.0], 0.0);
+            let vi = w.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 3.0], 0.0).unwrap();
+            let mut hit_ground = false;
+            let mut peak_rebound_vz = 0.0f32;
+            let mut heard_susp = false;
+            for _ in 0..140 {
+                w.tick_controls(ControlValues::default(), &[]);
+                if w.vehicles[vi].on_ground { hit_ground = true; }
+                if hit_ground && w.vehicles[vi].vel[2] > peak_rebound_vz {
+                    peak_rebound_vz = w.vehicles[vi].vel[2];
+                }
+                if w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogSuspension) {
+                    heard_susp = true;
+                }
+            }
+            assert!(hit_ground, "Dropped Warthog must hit floor");
+            assert!(peak_rebound_vz > 0.75, "Warthog suspension must bounce upward after drop, got peak vz={peak_rebound_vz:.3}");
+            assert!(heard_susp, "Hard Warthog drop must trigger WarthogSuspension clunk sound");
+            assert!(w.vehicles[vi].pos[2] > -0.05 && w.vehicles[vi].pos[2] < 0.08, "Warthog must settle flush on floor, z={:.3}", w.vehicles[vi].pos[2]);
+        }
+
+        // 3. 4-Wheel Counter-Steering + Handbrake Powerslide Drift: turns cleanly toward camera look yaw & skids on handbrake!
+        {
+            let mut w = World::new([-5.0, 0.0, 0.0], 0.0);
+            let vi = w.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 0.05], 0.0).unwrap();
+            w.vehicles[vi].seats[0] = 0;
+            w.bipeds[0].yaw = 0.0;
+            for _ in 0..40 {
+                w.tick_controls(ControlValues { move_forward: 1.0, ..Default::default() }, &[]);
+            }
+            // Look 90° left and hold handbrake + turn -> Warthog swings left with lateral drift & body roll!
+            w.bipeds[0].yaw = core::f32::consts::FRAC_PI_2;
+            let mut max_roll = 0.0f32;
+            let mut heard_skid = false;
+            for t in 0..35 {
+                let hb = t < 15;
+                w.tick_controls(ControlValues { move_forward: 1.0, jump: hb, ..Default::default() }, &[]);
+                max_roll = max_roll.max(w.vehicles[vi].roll.abs());
+                if w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogSkid) {
+                    heard_skid = true;
+                }
+            }
+            assert!(w.vehicles[vi].yaw > 0.65, "4-wheel steering must turn Warthog strongly left, yaw={:.3}", w.vehicles[vi].yaw);
+            assert!(max_roll > 0.025, "Hard turn must induce real suspension body roll, max_roll={max_roll:.4}");
+            assert!(heard_skid, "Handbrake powerslide must trigger WarthogSkid audio");
+        }
+
+        // 4. Explosion Flip + Auto-Eject + "Press Use to Flip Warthog" Upending Recovery!
+        {
+            let mut w = World::new([-6.0, 0.0, 0.0], 0.0);
+            let vi = w.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 0.05], 0.0).unwrap();
+            w.vehicles[vi].seats[0] = 0; // Player seated inside
+            // Off-center blast right beneath the right side of the Warthog -> launches & flips it!
+            w.vehicles[vi].apply_explosion_impulse([0.0, -0.85, 0.05], 9.0, 6.2, 5.4);
+            let mut ever_flipped = false;
+            for _ in 0..110 {
+                w.tick_controls(ControlValues::default(), &[]);
+                if w.vehicles[vi].is_flipped() {
+                    ever_flipped = true;
+                }
+            }
+            assert!(ever_flipped, "Off-center explosion must impart real roll torque and flip Warthog! up={:?}", w.vehicles[vi].up);
+            // Force settled upside-down state to test auto-eject & player flip-upright deterministically
+            w.vehicles[vi].pos = [0.0, 0.0, 1.05];
+            w.vehicles[vi].forward = [1.0, 0.0, 0.0];
+            w.vehicles[vi].up = [0.0, 0.0, -1.0];
+            w.vehicles[vi].vel = [0.0; 3];
+            w.vehicles[vi].ang_vel = [0.0; 3];
+            w.vehicles[vi].at_rest = false;
+            w.vehicles[vi].seats[0] = 0;
+            for _ in 0..20 {
+                w.tick_controls(ControlValues::default(), &[]);
+            }
+            assert_eq!(w.biped_vehicle(0), None, "Flipped Warthog must auto-eject driver (OpenCE bipeds.c:4248)");
+            assert!(w.vehicles[vi].is_flipped(), "Upside-down Warthog must remain flipped on turret/rollcage");
+            // Walk player beside flipped Warthog and press Use -> flips back upright onto wheels!
+            let com = w.vehicles[vi].com_world();
+            w.bipeds[0].pos = [com[0], com[1] + 1.8, 0.0];
+            assert_eq!(w.near_flippable_warthog(0), Some(vi), "Player beside flipped Warthog must see flip prompt");
+            w.tick_controls(ControlValues { use_action: true, ..Default::default() }, &[]);
+            assert_eq!(w.biped_vehicle(0), None, "Pressing Use on flipped Warthog must flip it, NOT enter it!");
+            assert!(w.vehicles[vi].upending_ticks > 0, "Pressing Use must start OpenCE upending roll torque");
+            for _ in 0..70 {
+                w.tick_controls(ControlValues::default(), &[]);
+            }
+            assert!(w.vehicles[vi].up[2] > 0.85, "Upending flip must roll Warthog cleanly back upright! up={:?}", w.vehicles[vi].up);
+        }
+
+        // 5. High-Speed Wall Slam: Zero Tunneling + Chunky Metallic Impact Bounce!
+        {
+            let geom = [
+                // Wide flat floor at z = 0
+                make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+                make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+                // Solid vertical wall at x = 12.0 facing -X
+                make_collision_tri([12.0, -20.0, 0.0], [12.0, -20.0, 8.0], [12.0, 20.0, 8.0]),
+                make_collision_tri([12.0, -20.0, 0.0], [12.0, 20.0, 8.0], [12.0, 20.0, 0.0]),
+            ];
+            let col = CollisionWorld::from_flat(&geom);
+            let mut w = World::new([-5.0, 0.0, 0.0], 0.0);
+            let vi = w.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 0.05], 0.0).unwrap();
+            w.vehicles[vi].seats[0] = 0;
+            w.bipeds[0].yaw = 0.0;
+            let mut heard_impact = false;
+            for _ in 0..95 {
+                w.tick_controls_world(ControlValues { move_forward: 1.0, ..Default::default() }, col);
+                if w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogImpact) {
+                    heard_impact = true;
+                }
+                assert!(
+                    w.vehicles[vi].pos[0] < 11.35,
+                    "Warthog MUST NEVER clip through solid vertical wall at x=12.0! pos={:?}",
+                    w.vehicles[vi].pos
+                );
+            }
+            assert!(heard_impact, "Full-speed wall slam must trigger metallic WarthogImpact audio");
+        }
+    }
 }
