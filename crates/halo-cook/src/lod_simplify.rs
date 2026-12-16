@@ -84,6 +84,7 @@ pub fn simplify_model_triangles(tris: &[ModelTriangle], target_ratio: f32) -> Ve
                 let iu = 1.0 / (uc as f64);
                 ModelVertex {
                     pos: [(ps[0] * ip) as f32, (ps[1] * ip) as f32, (ps[2] * ip) as f32],
+                    normal: [0.0, 0.0, 1.0],
                     uv: [(us[0] * iu) as f32, (us[1] * iu) as f32],
                     node0: n0,
                     node1: n1,
@@ -331,6 +332,7 @@ mod tests {
             for x in 0..n {
                 let v = |ix: usize, iy: usize| ModelVertex {
                     pos: [ix as f32, iy as f32, ((ix + iy) % 3) as f32 * 0.1],
+                    normal: [0.0, 0.0, 1.0],
                     uv: [ix as f32 / n as f32, iy as f32 / n as f32],
                     node0: 0,
                     node1: 0,
@@ -352,9 +354,9 @@ mod tests {
         assert!(!is_foliage_billboard_model("scenery\\trees\\tree_leafy_fallentrunk\\tree_leafy_fallentrunk"));
         let tri = ModelTriangle {
             verts: [
-                ModelVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 1.0], node0: 0, node1: 0, weight0: 1.0 },
-                ModelVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 1.0], node0: 0, node1: 0, weight0: 1.0 },
-                ModelVertex { pos: [0.0, 0.0, 3.0], uv: [0.5, 0.0], node0: 0, node1: 0, weight0: 1.0 },
+                ModelVertex { pos: [-1.0, 0.0, 0.0], normal: [0.0, -1.0, 0.0], uv: [0.0, 1.0], node0: 0, node1: 0, weight0: 1.0 },
+                ModelVertex { pos: [1.0, 0.0, 0.0], normal: [0.0, -1.0, 0.0], uv: [1.0, 1.0], node0: 0, node1: 0, weight0: 1.0 },
+                ModelVertex { pos: [0.0, 0.0, 3.0], normal: [0.0, -1.0, 0.0], uv: [0.5, 0.0], node0: 0, node1: 0, weight0: 1.0 },
             ],
             shader_index: 0,
         };

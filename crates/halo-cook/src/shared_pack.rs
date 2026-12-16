@@ -123,7 +123,11 @@ pub fn cook_shared_pack(
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
     for &(id, path, is_fp_weapon, variant_num) in specs {
-        let lod = if is_fp_weapon || id == ModelId::Cyborg { 4 } else { 2 };
+        let is_human_npc = matches!(
+            id,
+            ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Crewman | ModelId::Captain
+        );
+        let lod = if is_fp_weapon || id == ModelId::Cyborg || is_human_npc { 4 } else { 2 };
         if let Some(m) = map.extract_model_with_lod(path, variant_num, lod) {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
@@ -149,7 +153,8 @@ pub fn cook_shared_pack(
             if !used_sh[si] {
                 continue;
             }
-            let tint_tag = if id == ModelId::Cyborg { 1u8 } else if id == ModelId::Crewman { 2u8 } else { 0u8 };
+            let is_human_marine = matches!(id, ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Captain);
+            let tint_tag = if id == ModelId::Cyborg { 1u8 } else if id == ModelId::Crewman { 2u8 } else if is_human_marine { 3u8 } else { 0u8 };
             let cache_k = (sh.path.to_ascii_lowercase(), tint_tag);
             if !cache_k.0.is_empty() {
                 if let Some(&existing_ti) = shared_tex_cache.get(&cache_k) {
@@ -223,6 +228,32 @@ pub fn cook_shared_pack(
                                 px[0] = (base_r * (1.0 - mask) + u_r * mask).clamp(0.0, 255.0) as u8;
                                 px[1] = (base_g * (1.0 - mask) + u_g * mask).clamp(0.0, 255.0) as u8;
                                 px[2] = (base_b * (1.0 - mask) + u_b * mask).clamp(0.0, 255.0) as u8;
+                                px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        }
+                    } else if is_human_marine {
+                        // Crisp Halo CE human NPC clarity: clean warm skin tones on faces & rich metallic contrast on UNSC armor!
+                        let slow = sh.path.to_ascii_lowercase();
+                        let mut buf = bm.rgba.clone();
+                        let is_face = slow.contains("face") || slow.contains("head") || slow.contains("eyes") || slow.contains("captain");
+                        let is_armor = slow.contains("marine_helmet") || slow.contains("marine_torso") || slow.contains("marine_arms") || slow.contains("marine_legs");
+                        if is_face {
+                            for px in buf.chunks_exact_mut(4) {
+                                px[0] = ((px[0] as f32 * 1.18 + 14.0).min(255.0)) as u8;
+                                px[1] = ((px[1] as f32 * 1.15 + 11.0).min(255.0)) as u8;
+                                px[2] = ((px[2] as f32 * 1.12 + 8.0).min(255.0)) as u8;
+                                px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        } else if is_armor {
+                            for px in buf.chunks_exact_mut(4) {
+                                // Subtle UNSC metallic sheen & shadow lift so Marines read cleanly on bright beaches & dark hangars
+                                let lum = px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11;
+                                let spec = ((lum - 115.0).max(0.0) * 0.28).min(38.0);
+                                px[0] = ((px[0] as f32 * 1.16 + 14.0 + spec).min(255.0)) as u8;
+                                px[1] = ((px[1] as f32 * 1.22 + 16.0 + spec).min(255.0)) as u8;
+                                px[2] = ((px[2] as f32 * 1.15 + 14.0 + spec).min(255.0)) as u8;
                                 px[3] = 255;
                             }
                             tinted_rgba = Some(buf);
@@ -378,7 +409,7 @@ pub fn cook_shared_pack(
                 align16(&mut buf);
                 let v_off = buf.len() as u32;
                 for t in &part_tris {
-                    // Simple directional shading baked into vertex color so models read crisply on PSP
+                    // Fallback face normal only if vertex normal is degenerate
                     let e1 = [
                         t.verts[1].pos[0] - t.verts[0].pos[0],
                         t.verts[1].pos[1] - t.verts[0].pos[1],
@@ -389,19 +420,25 @@ pub fn cook_shared_pack(
                         t.verts[2].pos[1] - t.verts[0].pos[1],
                         t.verts[2].pos[2] - t.verts[0].pos[2],
                     ];
-                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                    let nl = (nx * nx + ny * ny + nz * nz).sqrt();
-                    let shade = if nl > 1e-6 {
-                        let d = ((nx / nl) * 0.35 + (ny / nl) * 0.25 + (nz / nl) * 0.90).clamp(-1.0, 1.0);
-                        (0.62 + 0.38 * (d * 0.5 + 0.5)) * 255.0
-                    } else {
-                        220.0
-                    } as u8;
-                    let col565 = rgb_to_psp5650(shade, shade, shade);
+                    let fnx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let fny = e1[2] * e2[0] - e1[0] * e2[2];
+                    let fnz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
+                    let fnorm = if fnl > 1e-6 { [fnx / fnl, fny / fnl, fnz / fnl] } else { [0.0, 0.0, 1.0] };
 
                     for v in &t.verts {
+                        // Smooth Gouraud lighting using Bungie's exact Xbox 11-11-10 authored vertex normals!
+                        let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
+                        let n = if vnl > 0.2 {
+                            [v.normal[0] / vnl, v.normal[1] / vnl, v.normal[2] / vnl]
+                        } else {
+                            fnorm
+                        };
+                        let key = (n[0] * 0.42 + n[1] * 0.26 + n[2] * 0.87).clamp(-1.0, 1.0);
+                        let fill = (n[0] * -0.35 + n[1] * -0.25 + n[2] * 0.45).max(0.0);
+                        let shade = ((0.64 + 0.32 * (key * 0.5 + 0.5) + 0.08 * fill).clamp(0.54, 1.0) * 255.0) as u8;
+                        let col565 = rgb_to_psp5650(shade, shade, shade);
+
                         let q = quantize_pos(v.pos, center, scale);
                         let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
                         let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
@@ -858,7 +895,7 @@ mod tests {
         for i in 0..20u8 {
             let b0 = i % 18;
             let b1 = (i + 1) % 18;
-            let v = ModelVertex { pos: [0.0; 3], uv: [0.0; 2], node0: b0, node1: b1, weight0: 0.5 };
+            let v = ModelVertex { pos: [0.0; 3], normal: [0.0, 0.0, 1.0], uv: [0.0; 2], node0: b0, node1: b1, weight0: 0.5 };
             tris.push(ModelTriangle { verts: [v, v, v], shader_index: 0 });
         }
         let refs: Vec<&ModelTriangle> = tris.iter().collect();

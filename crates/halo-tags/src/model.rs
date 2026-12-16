@@ -5,6 +5,7 @@ use crate::{bitmap::DecodedBitmap, HaloMap, ShaderSurfaceKind};
 #[derive(Clone, Copy, Debug)]
 pub struct ModelVertex {
     pub pos: [f32; 3],
+    pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub node0: u8,
     pub node1: u8,
@@ -342,6 +343,18 @@ impl HaloMap {
                     let Some(x) = r_f32(&self.data, vo) else { break };
                     let y = r_f32(&self.data, vo + 4).unwrap_or(0.0);
                     let z = r_f32(&self.data, vo + 8).unwrap_or(0.0);
+                    // Xbox D3DVSDT_NORMPACKED3 (11-11-10 signed packed smooth vertex normal at vo+12)
+                    let n_u32 = r_u32(&self.data, vo + 12).unwrap_or(0);
+                    let sx = { let raw = (n_u32 & 0x7FF) as i32; if raw >= 0x400 { raw - 0x800 } else { raw } };
+                    let sy = { let raw = ((n_u32 >> 11) & 0x7FF) as i32; if raw >= 0x400 { raw - 0x800 } else { raw } };
+                    let sz = { let raw = ((n_u32 >> 22) & 0x3FF) as i32; if raw >= 0x200 { raw - 0x400 } else { raw } };
+                    let nraw = [sx as f32 / 1023.0, sy as f32 / 1023.0, sz as f32 / 511.0];
+                    let nlen = (nraw[0] * nraw[0] + nraw[1] * nraw[1] + nraw[2] * nraw[2]).sqrt();
+                    let normal = if nlen > 0.1 {
+                        [nraw[0] / nlen, nraw[1] / nlen, nraw[2] / nlen]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
                     let u = r_i16(&self.data, vo + 24).unwrap_or(0) as f32 / 32767.0 * uv_scale[0];
                     let v = r_i16(&self.data, vo + 26).unwrap_or(0) as f32 / 32767.0 * uv_scale[1];
                     let n0_raw = self.data.get(vo + 28).copied().unwrap_or(0) as i8;
@@ -352,6 +365,7 @@ impl HaloMap {
                     let weight0 = (w0_raw as f32 / 32767.0).clamp(0.0, 1.0);
                     verts.push(ModelVertex {
                         pos: [x, y, z],
+                        normal,
                         uv: [u, v],
                         node0,
                         node1,

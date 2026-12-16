@@ -1860,25 +1860,37 @@ impl World {
     /// no active grenades nearby, no hostile Covenant within 2.5 wu, and healthy shield/HP.
     pub fn is_safe_to_save(&self) -> bool {
         let p = &self.bipeds[self.player_index];
-        if !p.active || p.health <= 20.0 || p.recent_damage_ticks > 0 {
+        if !p.active || p.health <= 30.0 || p.recent_damage_ticks > 0 || self.death_cam_ticks > 0 || self.pending_death_revert {
+            return false;
+        }
+        if p.max_shield > 0.0 && p.shield < p.max_shield * 0.45 {
             return false;
         }
         if !p.on_ground && self.biped_vehicle(self.player_index).is_none() {
             return false;
         }
-        // Check active grenades within 4.5 wu
+        // Reject save if any grenade (<5.5 wu) or incoming hostile bolt/needle/rocket (<4.5 wu) is near player!
         for pr in &self.projectiles {
-            if !pr.active || !matches!(pr.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade) {
+            if !pr.active {
+                continue;
+            }
+            let is_gren = matches!(pr.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade);
+            let is_hostile_shot = !is_gren && (pr.owner_biped as usize) != self.player_index && {
+                let oi = pr.owner_biped as usize;
+                oi >= MAX_BIPEDS || self.bipeds[oi].team != p.team
+            };
+            if !is_gren && !is_hostile_shot {
                 continue;
             }
             let dx = pr.pos[0] - p.pos[0];
             let dy = pr.pos[1] - p.pos[1];
             let dz = pr.pos[2] - p.pos[2];
-            if dx * dx + dy * dy + dz * dz < 4.5 * 4.5 {
+            let r = if is_gren { 5.5f32 } else { 4.5f32 };
+            if dx * dx + dy * dy + dz * dz < r * r {
                 return false;
             }
         }
-        // Check hostile living actors within 2.5 wu
+        // Check hostile living actors within 4.0 wu
         for (i, b) in self.bipeds.iter().enumerate() {
             if i == self.player_index || !b.active || b.health <= 0.0 || b.team == p.team {
                 continue;
@@ -1886,7 +1898,7 @@ impl World {
             let dx = b.pos[0] - p.pos[0];
             let dy = b.pos[1] - p.pos[1];
             let dz = b.pos[2] - p.pos[2];
-            if dx * dx + dy * dy + dz * dz < 2.5 * 2.5 {
+            if dx * dx + dy * dy + dz * dz < 4.0 * 4.0 {
                 return false;
             }
         }
@@ -5683,12 +5695,12 @@ impl World {
         // with a per-vehicle seat counter so Echo 419 & Bravo 022 never collide AND the open rear ramp
         // stays 100% clear (unobstructed ocean & Bravo 022 view, 1:1 with retail Halo CE)!
         const PELICAN_SEATS: [([f32; 3], f32); 6] = [
-            ([ 0.35, -0.82, 0.68],  1.57), // starboard mid bench (out of open ramp sightline)
-            ([ 0.90, -0.82, 0.68],  1.57), // starboard forward bench
-            ([ 1.45, -0.82, 0.68],  1.57), // starboard front bench
-            ([ 0.90,  0.82, 0.68], -1.57), // port forward bench beside Chief
-            ([ 1.45,  0.82, 0.68], -1.57), // port front bench
-            ([-0.15, -0.84, 0.68],  1.40), // starboard aft bench tucked against wall
+            ([-0.08, -0.84, 0.34],  1.57), // starboard interior doorway bulkhead (framed neatly at far-left edge like Xbox CE!)
+            ([ 0.42, -0.82, 0.44],  1.57), // starboard mid bench inside troop bay
+            ([ 0.92, -0.82, 0.44],  1.57), // starboard forward bench inside troop bay
+            ([ 1.42, -0.82, 0.44],  1.57), // starboard front bench inside troop bay
+            ([ 0.95,  0.76, 0.44], -1.57), // port forward bench beside Chief
+            ([ 1.45,  0.76, 0.44], -1.57), // port front bench
         ];
         let mut veh_seat_counts: [(i16, u8); 4] = [(-1, 0); 4];
         for bi in 0..MAX_BIPEDS {
@@ -5712,10 +5724,29 @@ impl World {
                         }
                     }
                     let (so, yaw_off) = PELICAN_SEATS[seat_ord % PELICAN_SEATS.len()];
-                    let (sy, cy) = sim_sin_cos(dyaw);
-                    let wx = dp[0] + cy * so[0] - sy * so[1];
-                    let wy = dp[1] + sy * so[0] + cy * so[1];
-                    let wz = dp[2] + so[2];
+                    // Transform passenger seat through aircraft live banked 3D basis `(plane_fwd, pleft, plane_up)`
+                    // so Marines stay solidly planted on Echo 419s bay deck during steep coastal banks!
+                    let (wx, wy, wz) = if let Some(ov) = self.hs_vm.get_obj_override(ridx as u16).filter(|o| o.plane_init) {
+                        let pf = ov.plane_fwd;
+                        let pu = ov.plane_up;
+                        let pl = [
+                            pu[1] * pf[2] - pu[2] * pf[1],
+                            pu[2] * pf[0] - pu[0] * pf[2],
+                            pu[0] * pf[1] - pu[1] * pf[0],
+                        ];
+                        (
+                            dp[0] + pf[0] * so[0] + pl[0] * so[1] + pu[0] * so[2],
+                            dp[1] + pf[1] * so[0] + pl[1] * so[1] + pu[1] * so[2],
+                            dp[2] + pf[2] * so[0] + pl[2] * so[1] + pu[2] * so[2],
+                        )
+                    } else {
+                        let (sy, cy) = sim_sin_cos(dyaw);
+                        (
+                            dp[0] + cy * so[0] - sy * so[1],
+                            dp[1] + sy * so[0] + cy * so[1],
+                            dp[2] + so[2],
+                        )
+                    };
                     let b = &mut self.bipeds[bi];
                     b.pos = [wx, wy, wz];
                     b.yaw = dyaw + yaw_off;
@@ -7257,9 +7288,12 @@ impl World {
             }
         }
         if acts.trigger_save {
+            let p = &self.bipeds[self.player_index];
+            let player_healthy = p.active && p.health > 25.0 && self.death_cam_ticks == 0 && !self.pending_death_revert;
             match acts.save_kind {
-                3 => self.script_vm.request_game_save(true, true),
-                2 => self.script_vm.request_game_save(true, false),
+                // Even `game_save_totally_unsafe` MUST NEVER commit while the player is dead/dying!
+                3 if player_healthy => self.script_vm.request_game_save(true, true),
+                3 | 2 => self.script_vm.request_game_save(true, false),
                 _ => self.script_vm.request_game_save(false, false),
             }
         }

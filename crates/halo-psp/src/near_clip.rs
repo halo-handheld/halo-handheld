@@ -324,8 +324,9 @@ pub unsafe fn draw_clipped_pack_tris(
     }
 
     // `wp[0]` is a unit world-space normal, so `dot(lp[0], v_local) + lp[0][3]` IS exact world-unit distance
-    // to the near plane! Triangles with all 3 vertices > 1.15 wu in front of near cannot cross near or overflow GE 4096 guard band.
-    const SAFE_D: f32 = 1.15f32;
+    // to the near plane! Normal small triangles with all 3 vertices > 1.15 wu in front of near stay inside GE 4096 guard band;
+    // giant ocean/seabed clusters (scale > 120 wu, 64-wu tris like b30 ocean) need 18.0 wu so off-axis corners never overflow ±2048 px!
+    let safe_d: f32 = if scale[0] > 120.0 || scale[1] > 120.0 { 18.0f32 } else { 1.15f32 };
     let lx = lp[0][0] * INV_32768;
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
@@ -344,7 +345,7 @@ pub unsafe fn draw_clipped_pack_tris(
         let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
         let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
         let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
-        if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
+        if nd0 > safe_d && nd1 > safe_d && nd2 > safe_d {
             if run_start == usize::MAX {
                 run_start = i;
             }
@@ -385,7 +386,7 @@ pub unsafe fn draw_clipped_pack_tris(
             r: r2, g: g2, b: b2,
             x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
         };
-        clip_tri_5planes(v0, v1, v2, &lp, SAFE_D, &mut stage_cnt, &mut emitted_tris);
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
     }
     if run_start != usize::MAX {
         let run_len = i - run_start;

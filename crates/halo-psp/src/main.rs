@@ -798,13 +798,13 @@ fn apply_controls_to_world(world: &mut World, cfg: &ControlsConfig) {
     world.invert_look_y = cfg.invert_y;
 }
 
-fn write_checkpoint_bin(world: &World, map_id: u8, active_bsp: u16, scratch: &mut [u8]) -> bool {
-    let Some(n) = save_checkpoint(world, map_id, active_bsp, scratch) else {
-        return false;
-    };
+const CHK_CUR_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/checkpoint-v2.bin\0";
+const CHK_PREV_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/checkpoint-prev.bin\0";
+
+fn write_raw_bin(path_z: &[u8], data: &[u8]) -> bool {
     unsafe {
         let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/checkpoint-v2.bin\0".as_ptr(),
+            path_z.as_ptr(),
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
             0o777,
         );
@@ -812,26 +812,27 @@ fn write_checkpoint_bin(world: &World, map_id: u8, active_bsp: u16, scratch: &mu
             return false;
         }
         let mut off = 0usize;
-        while off < n {
-            let w = sys::sceIoWrite(fd, scratch.as_ptr().add(off) as *const c_void, n - off);
+        while off < data.len() {
+            let w = sys::sceIoWrite(fd, data.as_ptr().add(off) as *const c_void, data.len() - off);
             if w <= 0 {
                 break;
             }
             off += w as usize;
         }
         sys::sceIoClose(fd);
-        off == n
+        off == data.len()
     }
 }
 
-fn read_checkpoint_bin(scratch: &mut [u8]) -> Option<usize> {
+fn read_checkpoint_path(path_z: &[u8], scratch: &mut [u8]) -> Option<usize> {
     unsafe {
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/checkpoint-v2.bin\0".as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        let fd = sys::sceIoOpen(path_z.as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 < 0 {
             return None;
         }
         if sys::sceIoLseek(fd, 0, sys::IoWhence::End) != scratch.len() as i64
-            || sys::sceIoLseek(fd, 0, sys::IoWhence::Set) != 0 {
+            || sys::sceIoLseek(fd, 0, sys::IoWhence::Set) != 0
+        {
             sys::sceIoClose(fd);
             return None;
         }
@@ -848,9 +849,46 @@ fn read_checkpoint_bin(scratch: &mut [u8]) -> Option<usize> {
     }
 }
 
+fn write_checkpoint_bin_with_backup(
+    world: &World,
+    map_id: u8,
+    active_bsp: u16,
+    scratch: &mut [u8],
+    rotate_backup: bool,
+) -> bool {
+    if rotate_backup {
+        if let Some(old_n) = read_checkpoint_path(CHK_CUR_PATH, scratch) {
+            if let Some(meta) = halo_sim::checkpoint::checkpoint_meta(&scratch[..old_n]) {
+                if meta.map_id == map_id {
+                    let _ = write_raw_bin(CHK_PREV_PATH, &scratch[..old_n]);
+                }
+            }
+        }
+    }
+    let Some(n) = save_checkpoint(world, map_id, active_bsp, scratch) else {
+        return false;
+    };
+    write_raw_bin(CHK_CUR_PATH, &scratch[..n])
+}
+
+fn write_checkpoint_bin(world: &World, map_id: u8, active_bsp: u16, scratch: &mut [u8]) -> bool {
+    write_checkpoint_bin_with_backup(world, map_id, active_bsp, scratch, true)
+}
+
 fn checkpoint_target(buf: &mut [u8]) -> Option<(u8, u16, bool)> {
-    let n = read_checkpoint_bin(buf)?;
+    let n = read_checkpoint_path(CHK_CUR_PATH, buf)?;
     let meta = halo_sim::checkpoint::checkpoint_meta(&buf[..n])?;
+    Some((meta.map_id, meta.active_bsp, true))
+}
+
+/// Halo CE anti-death-loop fallback: promote `checkpoint-prev.bin` to current slot if valid for `want_mid`.
+fn rollback_prev_checkpoint(buf: &mut [u8], want_mid: u8) -> Option<(u8, u16, bool)> {
+    let n = read_checkpoint_path(CHK_PREV_PATH, buf)?;
+    let meta = halo_sim::checkpoint::checkpoint_meta(&buf[..n])?;
+    if meta.map_id != want_mid {
+        return None;
+    }
+    let _ = write_raw_bin(CHK_CUR_PATH, &buf[..n]);
     Some((meta.map_id, meta.active_bsp, true))
 }
 
@@ -1363,6 +1401,9 @@ unsafe fn psp_main_inner() {
     let mut ge_kick_us: u32 = 0;
     let mut mission_trace_frames: u8 = 0;
     let mut select_hold_ticks: u16 = 0;
+    let mut ticks_since_chk_save: u32 = 9999;
+    let mut ticks_since_revert: u32 = 9999;
+    let mut rapid_death_streak: u8 = 0;
     let mut select_wait_release: bool = false;
     let mut tracked: Option<u32> = None;
     let (free, largest) = BootMemory::kernel_free_kb();
@@ -1780,24 +1821,60 @@ unsafe fn psp_main_inner() {
                 audio::silence_vehicle_engine();
             }
         }
+        ticks_since_chk_save = ticks_since_chk_save.saturating_add(1);
+        ticks_since_revert = ticks_since_revert.saturating_add(1);
         let is_mp_active = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
             || active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
             || active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
         if !is_mp_active && (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
             world.script_vm.pending_checkpoint = false;
-            let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
-            if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
-                menu.has_checkpoint = true;
+            let pl_alive = world.player().active && world.player().health > 20.0 && world.death_cam_ticks == 0 && !world.pending_death_revert;
+            if pl_alive {
+                let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                let rotate = ticks_since_chk_save >= 240;
+                if write_checkpoint_bin_with_backup(world, active_mission_id, streamer.active_bsp, cbuf, rotate) {
+                    menu.has_checkpoint = true;
+                    ticks_since_chk_save = 0;
+                    rapid_death_streak = 0;
+                }
+            } else {
+                // Cancel stale checkpoint banner if save was aborted because player was dead/dying
+                if world.script_vm.banner_kind == halo_sim::script::BANNER_CHECKPOINT {
+                    world.script_vm.banner_ticks = 0;
+                    world.script_vm.banner_kind = halo_sim::script::BANNER_NONE;
+                }
             }
         }
         if world.pending_death_revert {
             world.pending_death_revert = false;
-            if !is_mp_active && menu.has_checkpoint && !chk_buf_ptr.is_null() && !automated_run {
-                let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
-                pending_mission_load = checkpoint_target(cbuf);
-                if pending_mission_load.is_none() {
-                    menu.launch_error("INVALID CHECKPOINT");
+            if !is_mp_active && !chk_buf_ptr.is_null() && !automated_run {
+                if ticks_since_revert < 300 {
+                    rapid_death_streak = rapid_death_streak.saturating_add(1);
+                } else {
+                    rapid_death_streak = 0;
                 }
+                ticks_since_revert = 0;
+                let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
+                let target = if rapid_death_streak >= 4 {
+                    // Repeated rapid deaths even after backup rollback -> clean mission restart!
+                    rapid_death_streak = 0;
+                    Some((active_mission_id, 0, false))
+                } else if rapid_death_streak >= 2 {
+                    // Halo CE anti-death-loop: automatically roll back to previous safe checkpoint!
+                    rollback_prev_checkpoint(cbuf, active_mission_id)
+                        .or_else(|| {
+                            rapid_death_streak = 0;
+                            Some((active_mission_id, 0, false))
+                        })
+                } else if menu.has_checkpoint {
+                    checkpoint_target(cbuf)
+                        .filter(|&(mid, _, _)| mid == active_mission_id)
+                        .or_else(|| rollback_prev_checkpoint(cbuf, active_mission_id))
+                        .or(Some((active_mission_id, 0, false)))
+                } else {
+                    Some((active_mission_id, 0, false))
+                };
+                pending_mission_load = target;
             }
         }
         if script_res.advance_next_mission && !automated_run {
@@ -2095,14 +2172,13 @@ unsafe fn psp_main_inner() {
         let disable_cutscene_fog = !is_outdoor || in_space_cutscene || (hs_cam_active && active_mission_id != 1 && active_mission_id != 3);
         let (mut near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
-        } else if hs_cam_active && is_outdoor && active_mission_id == 3 {
-            if !world.hs_vm.player_in_cryotube {
-                // External aerial ocean flyover (t=0..10.5s before white-flash cut into Echo 419):
-                // matches retail Halo CE blue-lavender hazy island opening while masking the far side of the island!
-                (0.04f32, 95.0f32, 215.0f32, 228.0f32)
+        } else if (hs_cam_active || world.hs_vm.cinematic_active) && is_outdoor && active_mission_id == 3 {
+            if hs_cam_active {
+                // Full-fidelity external aerial ocean flyover (t=0..10.5s): crisp Silent Cartographer island & ocean horizon!
+                (0.04f32, 155.0f32, 335.0f32, 390.0f32)
             } else {
-                // Inside Echo 419 approaching beach (t=10.5..34s): exact same coastal mist as beach gameplay -> zero transition pop!
-                (0.04f32, 40.0f32, 104.0f32, 112.0f32)
+                // Full-fidelity Echo 419 beach approach (t=10.5..34s): crisp beach, arch, surf & cliffs without back-island clutter!
+                (0.04f32, 62.0f32, 138.0f32, 152.0f32)
             }
         } else if hs_cam_active && is_outdoor && active_mission_id == 1 {
             // Halo (a30) canyon flyover cutscene: gentle alpine mist softens distant mountain-ridge trees
@@ -2517,7 +2593,10 @@ unsafe fn psp_main_inner() {
                     } else {
                         &[]
                     };
-                    let use_b30_pvs = active_mission_id == 3 && is_outdoor && !vis_table.is_empty();
+                    let b30_in_cin = active_mission_id == 3 && is_outdoor && (hs_cam_active || world.hs_vm.cinematic_active);
+                    let b30_ext_cin = b30_in_cin && hs_cam_active;
+                    let b30_bay_cin = b30_in_cin && !hs_cam_active;
+                    let use_b30_pvs = active_mission_id == 3 && is_outdoor && !vis_table.is_empty() && !b30_ext_cin;
                     let use_indoor_pvs = !is_outdoor && !in_space_cutscene && !vis_table.is_empty();
                     let (cam_cls, cam_cl_cnt) = if use_b30_pvs {
                         find_camera_clusters_pvs(clusters, vis_table, hdr.cluster_count, cam_pos)
@@ -2590,7 +2669,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if active_mission_id == 3 && is_outdoor && world.hs_vm.cinematic_active { 9_600 } else if hs_cam_active { 12_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 9_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if b30_ext_cin { 16_000 } else if b30_bay_cin { 12_500 } else if hs_cam_active { 14_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 10_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -2711,7 +2790,8 @@ unsafe fn psp_main_inner() {
                             bound_tex = b.texture_index;
                         }
                         if let Some(verts) = batch_vertices(bytes, b) {
-                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
+                            let cl_clip_margin = if cl.scale[0] > 120.0 || cl.scale[1] > 120.0 { near_plane + 18.0 } else { near_plane + 1.2 };
+                            if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
                                     verts, cl.center, cl.scale, &frustum.planes,
                                 );
@@ -2744,7 +2824,13 @@ unsafe fn psp_main_inner() {
                     sys::sceGuTexOffset(0.0, 0.0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
-                        let (sw_out, sw_in) = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                        let (sw_out, sw_in) = if b30_ext_cin {
+                            // Wide Silent Cartographer island flyover: keep ENTIRE visible island face (up to 240 wu) at crisp full BSP!
+                            (240.0f32, 215.0f32)
+                        } else if b30_bay_cin {
+                            // Echo 419 beach approach: full crisp beach/arch/cliffs out to 72 wu while distant back-island uses far_tiles!
+                            (72.0f32, 60.0f32)
+                        } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                             (50.0f32, 40.0f32)
                         } else if active_mission_id == 3 {
                             (52.0f32, 42.0f32)
@@ -2793,9 +2879,9 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else { 58.0 };
+                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 65.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 { 3_800 } else { 6_000 }
+                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_200 } else if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 { 3_800 } else { 6_000 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
                                 && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_bg_or_b30 { 16.0 } else { 10.0 }
@@ -3069,7 +3155,8 @@ unsafe fn psp_main_inner() {
                                 t_bound_tex = b.texture_index;
                             }
                             if let Some(verts) = batch_vertices(bytes, b) {
-                                if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + 1.2) {
+                                let cl_clip_margin = if cl.scale[0] > 120.0 || cl.scale[1] > 120.0 { near_plane + 18.0 } else { near_plane + 1.2 };
+                                if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
                                     triangles_drawn += near_clip::draw_clipped_pack_tris(
                                         verts, cl.center, cl.scale, &frustum.planes,
                                     );
@@ -3293,7 +3380,7 @@ unsafe fn psp_main_inner() {
                 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                     4_600u32
                 } else if active_mission_id == 3 && in_cin {
-                    10_000u32
+                    if hs_cam_active { 12_500u32 } else { 10_500u32 }
                 } else if in_cin {
                     12_000u32
                 } else {

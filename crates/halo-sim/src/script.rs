@@ -284,6 +284,7 @@ impl ScriptVm {
     pub fn step_campaign_timings(
         &mut self,
         living_hostiles: u32,
+        allow_legacy_autosave: bool,
         audio_queue: &mut crate::audio::AudioQueue,
     ) -> (bool, bool) {
         let m = pack_format::campaign::mission_by_id(self.mission_id);
@@ -312,8 +313,8 @@ impl ScriptVm {
             }
         } else if self.mission_ticks == 125 {
             self.set_objective(0);
-        } else if self.mission_ticks == 180 {
-            // Initial safe checkpoint 6 seconds into mission (`game_save`)
+        } else if self.mission_ticks == 180 && allow_legacy_autosave {
+            // Legacy fallback initial checkpoint (only when retail HaloScript VM isn't driving mission saves!)
             self.trigger_game_save();
         }
 
@@ -548,7 +549,8 @@ impl World {
             }
         }
         let hostiles = self.ai_living_count(crate::ai::TEAM_COVENANT);
-        let (do_chk, adv_next) = self.script_vm.step_campaign_timings(hostiles, &mut self.audio_queue);
+        let allow_legacy_autosave = !self.hs_vm.loaded && self.bipeds[self.player_index].health > 20.0;
+        let (do_chk, adv_next) = self.script_vm.step_campaign_timings(hostiles, allow_legacy_autosave, &mut self.audio_queue);
         let mut out = res;
         out.trigger_checkpoint = do_chk;
         out.advance_next_mission = adv_next;

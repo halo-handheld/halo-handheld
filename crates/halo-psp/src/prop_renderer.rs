@@ -1384,13 +1384,27 @@ pub unsafe fn draw_world_props(
         let fog_lim = fog_end + br;
         // Size-tiered outdoor clutter horizon: tiny sub-pixel grass tufts / pebbles / ammo dissolve
         // cleanly into coastal/valley haze before full horizon with 3 wu sticky hysteresis (0 pops!).
-        let vis_lim = if is_outdoor && !in_cinematic && !is_hero_mdl && !not_auto && fog_end <= 200.0 {
-            let clutter_cap = if md.radius < 0.45 {
-                48.0f32
-            } else if md.radius < 1.05 {
-                66.0f32
-            } else if md.radius < 2.2 {
-                84.0f32
+        let vis_lim = if is_outdoor && !is_hero_mdl && !not_auto && fog_end <= 500.0 {
+            let clutter_cap = if in_cinematic {
+                if md.radius < 0.45 {
+                    65.0f32
+                } else if md.radius < 1.05 {
+                    95.0f32
+                } else if md.radius < 2.2 {
+                    120.0f32
+                } else {
+                    fog_end
+                }
+            } else if fog_end <= 200.0 {
+                if md.radius < 0.45 {
+                    48.0f32
+                } else if md.radius < 1.05 {
+                    66.0f32
+                } else if md.radius < 2.2 {
+                    84.0f32
+                } else {
+                    fog_end
+                }
             } else {
                 fog_end
             };
@@ -1431,7 +1445,7 @@ pub unsafe fn draw_world_props(
         // Request LOD0 smoothly via select_prop_lod starting at 28-30 wu (8-10 wu = 3.5-4.4s walk margin > 3.0s dwell
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
-        let lod0_r = if has_bb { 28.0 } else { 30.0 };
+        let lod0_r = if in_cinematic { 32.0 } else if has_bb { 28.0 } else { 30.0 };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {

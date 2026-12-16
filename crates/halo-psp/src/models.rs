@@ -1258,7 +1258,13 @@ impl SharedAssets {
             let eff_mid = if i == world.player_index { 14u8 } else { b.model_id };
             let Some(m) = resolve_bip_model(eff_mid) else { continue };
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
-            let b_px = (2.0 * 0.95 * focal_px) / bdist;
+            let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 17);
+            let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
+            let b_px = if in_cin_chars || (is_human_npc && d2 <= 24.0 * 24.0) {
+                1.0e6f32
+            } else {
+                (2.0 * 0.95 * focal_px) / bdist
+            };
             let lod = if i < 32 {
                 if b.health > 0.0 {
                     crate::persist::select_shared_lod(
@@ -1289,12 +1295,22 @@ impl SharedAssets {
             }
             vis_bips[j] = key;
         }
-        let max_char_tris: u32 = if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_800 } else if world.script_vm.mission_id == 3 { 3_200 } else { 6_000 };
+        let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
+        let max_char_tris: u32 = if in_cin_chars {
+            7_600
+        } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            4_200
+        } else if world.script_vm.mission_id == 3 {
+            5_800
+        } else {
+            7_500
+        };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
-                let (bi, _, lod) = vis_bips[k];
-                if lod == 0 && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
+                let (bi, bd2, lod) = vis_bips[k];
+                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 17) && bd2 <= 20.0 * 20.0;
+                if lod == 0 && !is_near_human && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
                             far_idx = Some(k);

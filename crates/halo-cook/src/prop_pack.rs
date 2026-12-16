@@ -382,7 +382,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             || key.contains("cortana")
             || key.contains("cryotube")
             || key.contains("chair");
-        let target_lod = if is_cyborg { 4 } else if is_high_detail { 3 } else { 2 };
+        let is_human_hero = key.contains("marine") || key.contains("crewman") || key.contains("captain") || key.contains("cortana");
+        let is_closeup_human = key.contains("captain") || key.contains("cortana") || key.contains("marine_armored");
+        let target_lod = if is_cyborg || is_closeup_human { 4 } else if is_high_detail { 3 } else { 2 };
         let (mode, native_lods) = map.extract_model_all_lods(model_path, variant_number, target_lod)?;
         if mode.triangles.is_empty() {
             return None;
@@ -602,7 +604,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     } else {
                         (128, 128)
                     }
-                } else if is_cyborg && (slow.contains("armor") || slow.contains("visor")) {
+                } else if (is_cyborg && (slow.contains("armor") || slow.contains("visor")))
+                    || (is_human_hero && (slow.contains("face_johnson") || (slow.contains("captain") && slow.contains("face"))))
+                {
                     (256, 256)
                 } else if is_hero_tex {
                     (128, 128)
@@ -676,13 +680,13 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                             px[1] = ((g * 76 / 100) + 5).min(255) as u8;
                             px[2] = ((b * 82 / 100) + 7).min(255) as u8;
                         } else {
-                            // Shadowed dark charcoal troop-bay interior (matches retail Halo CE cabin bulkheads)
-                            let r = (px[0] as u16 * 35 + lum * 65) / 100;
-                            let g = (px[1] as u16 * 35 + lum * 65) / 100;
-                            let b = (px[2] as u16 * 35 + lum * 65) / 100;
-                            px[0] = ((r * 36 / 100) + 2).min(255) as u8;
-                            px[1] = ((g * 38 / 100) + 2).min(255) as u8;
-                            px[2] = ((b * 42 / 100) + 3).min(255) as u8;
+                            // Crisp steel-charcoal Pelican troop-bay interior preserving rivets, panels & warning trim!
+                            let r = (px[0] as u16 * 55 + lum * 45) / 100;
+                            let g = (px[1] as u16 * 55 + lum * 45) / 100;
+                            let b = (px[2] as u16 * 55 + lum * 45) / 100;
+                            px[0] = ((r * 62 / 100) + 6).min(255) as u8;
+                            px[1] = ((g * 64 / 100) + 7).min(255) as u8;
+                            px[2] = ((b * 70 / 100) + 8).min(255) as u8;
                         }
                     }
                 } else if is_sky_model && slow.contains("space") {
@@ -763,10 +767,20 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         px[3] = 255;
                     }
                 } else if is_opaque_tex && !is_sky_model {
+                    let is_marine_armor = is_human_hero
+                        && (slow.contains("marine_helmet") || slow.contains("marine_torso") || slow.contains("marine_arms") || slow.contains("marine_legs"));
                     for px in rgba.chunks_exact_mut(4) {
-                        px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
-                        px[1] = ((px[1] as f32 * 1.18 + 10.0).min(255.0)) as u8;
-                        px[2] = ((px[2] as f32 * 1.20 + 10.0).min(255.0)) as u8;
+                        if is_marine_armor {
+                            let lum = px[0] as f32 * 0.30 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11;
+                            let spec = ((lum - 115.0).max(0.0) * 0.28).min(38.0);
+                            px[0] = ((px[0] as f32 * 1.16 + 14.0 + spec).min(255.0)) as u8;
+                            px[1] = ((px[1] as f32 * 1.22 + 16.0 + spec).min(255.0)) as u8;
+                            px[2] = ((px[2] as f32 * 1.16 + 14.0 + spec).min(255.0)) as u8;
+                        } else {
+                            px[0] = ((px[0] as f32 * 1.18 + 10.0).min(255.0)) as u8;
+                            px[1] = ((px[1] as f32 * 1.18 + 10.0).min(255.0)) as u8;
+                            px[2] = ((px[2] as f32 * 1.20 + 10.0).min(255.0)) as u8;
+                        }
                         px[3] = 255;
                     }
                 } else if is_cortana {
@@ -1122,19 +1136,28 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     let ny = e1[2] * e2[0] - e1[0] * e2[2];
                     let nz = e1[0] * e2[1] - e1[1] * e2[0];
                     let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                    let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85;
-                    let shade = if is_sky_model || blend == PROP_BLEND_ADDITIVE {
-                        255u32
-                    } else {
-                        (192.0 + ndotl.clamp(-0.5, 1.0) * 63.0).clamp(140.0, 255.0) as u32
-                    };
-                    let sh5 = ((shade as u16) >> 3).min(31);
-                    let sh6 = ((shade as u16) >> 2).min(63);
-                    let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+                    let fnorm = [nx / nl, ny / nl, nz / nl];
 
                     let uv_shift_u = ((t.verts[0].uv[0] + t.verts[1].uv[0] + t.verts[2].uv[0]) / 3.0).floor();
                     let uv_shift_v = ((t.verts[0].uv[1] + t.verts[1].uv[1] + t.verts[2].uv[1]) / 3.0).floor();
                     for v in &t.verts {
+                        // Smooth Gouraud lighting using Bungie's exact Xbox 11-11-10 authored vertex normals!
+                        let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
+                        let n = if vnl > 0.2 {
+                            [v.normal[0] / vnl, v.normal[1] / vnl, v.normal[2] / vnl]
+                        } else {
+                            fnorm
+                        };
+                        let ndotl = n[0] * 0.32 + n[1] * 0.28 + n[2] * 0.86;
+                        let shade = if is_sky_model || blend == PROP_BLEND_ADDITIVE {
+                            255u32
+                        } else {
+                            (190.0 + ndotl.clamp(-0.6, 1.0) * 65.0).clamp(144.0, 255.0) as u32
+                        };
+                        let sh5 = ((shade as u16) >> 3).min(31);
+                        let sh6 = ((shade as u16) >> 2).min(63);
+                        let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+
                         let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
