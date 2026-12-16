@@ -2228,7 +2228,7 @@ unsafe fn psp_main_inner() {
             let want_d = if player.death_flying { 2.85f32 } else { 2.20f32 };
             let dist = if !col_world.tris.is_empty() {
                 raycast_world(pivot, udir, want_d, col_world)
-                    .map_or(want_d, |h| (h.t - 0.25).max(0.65))
+                    .map_or(want_d, |h| (h.t - 0.48).max(0.45))
             } else {
                 want_d
             };
