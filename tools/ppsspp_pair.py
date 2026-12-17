@@ -134,6 +134,7 @@ def launch_lan(args, stick, emulator):
         '--no-recent', '--no-save-config',
         '--skip-logo', '--pause-menu-exit', '--escape-exit',
         '--port-offset=0',
+        '--loglevel=4',
         '--log=' + str(log),
         str(pbp),
     ]
