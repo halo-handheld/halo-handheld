@@ -327,3 +327,15 @@ Use one row per setup. Keep native, LAN and relay results separate. Record devic
 | Verdict | Passed, failed or blocked, reproduction frequency and links to captures if available |
 
 **First milestone.** A two-player Battle Creek match finishes on two physical PSPs, both screens agree on the final score, and both players can immediately start a rematch.
+
+---
+
+## 11 / Dedicated online server, direct-IP UI & 3v3 roadmap
+
+Now that native Infrastructure Wi-Fi UDP (`halo-relay` + `sceNetApctl`/`sceNetInet` in full 64 MB RAM mode without `atpro.prx`) is working on real PSP hardware, the full plan for:
+- Separating offline **Ad Hoc** from a new **`ONLINE SERVER`** menu with an in-game **Direct IPv4/Port entry UI & saved server list (`SERVERS.TXT`)**,
+- Testing two PSPs on a home LAN against a laptop-hosted server first,
+- Scaling to an authoritative **3v3 (6-player) headless Rust server (`halo-server`)** with compact `HPGM v2` snapshots, Team Slayer, Hang 'Em High, real nicknames, and Blood Gulch vehicles, and
+- Budget **24/7 cloud VPS vs. bare-metal hosting** analysis ($0–$5/mo options)
+
+lives in **[docs/dedicated-online-plan.md](dedicated-online-plan.md)**.
