@@ -1,6 +1,34 @@
-# Multiplayer handoff · MP-08e playable PPSSPP ↔ PPSSPP 1v1
+# Multiplayer handoff · Dedicated UDP Relay (`halo-relay`) & Playable Real PSP ↔ Mac PPSSPP
 
-**Playable two-instance PPSSPP ↔ PPSSPP 1v1 Ad Hoc multiplayer is live on `codex/multiplayer`.** Both Battle Creek and Blood Gulch are prepared in isolated private PPSSPP memory sticks under `target/ppsspp-pair/{host,guest}`, leaving `~/.config/ppsspp/PSP/GAME/HALO` and Gemini's `main` checkout untouched.
+**Playable Real PSP (full 64 MB RAM, no `atpro.prx`) ↔ Mac PPSSPP 1v1 multiplayer is verified live over our dedicated Rust UDP relay server (`halo-relay`) on `codex/multiplayer`!** Isolated private PPSSPP memory sticks live under `target/ppsspp-pair/{host,guest}`, leaving `~/.config/ppsspp/PSP/GAME/HALO` and Gemini's `main` checkout untouched.
+
+## Commands to run the Dedicated Server + PPSSPP
+
+### Option A — One command (launches BOTH `halo-relay` UDP server AND Mac PPSSPP):
+```sh
+cd <HOME>/.codex/worktrees/multiplayer/halo-psp-port
+/opt/homebrew/bin/python3 tools/dev.py pair online
+```
+*(Optional overrides: `--ip 198.51.100.3 --port 27400`; auto-detects Mac LAN/hotspot IP if omitted.)*
+
+### Option B — Run the dedicated `halo-relay` UDP server standalone (for PSP ↔ PSP or manual PPSSPP):
+```sh
+cd <HOME>/.codex/worktrees/multiplayer/halo-psp-port
+./target/release/halo-relay --bind 0.0.0.0:27400
+```
+- **Real PSP setup (`ms0:/PSP/GAME/HALO/relay.txt`):** Line 1 = `<Mac_IP>:27400` (e.g. `198.51.100.3:27400`), optional Line 2 = PSP Wi-Fi SSID (e.g. `MyHomeWiFi`).
+- **Real PSP `seplugins/PLUGINS.TXT`:** Keep `atpro.prx` **OFF** (`game, ms0:/seplugins/atpro.prx, off`) so your PSP-3000 gets full **64 MB RAM** (no `props.hpak` / `MAP FILE READ ERROR`).
+- **Automated 2-PPSSPP end-to-end relay check:** `/opt/homebrew/bin/python3 tools/dev.py pair relay-check --port 27401`
+
+## Playtest Feedback Backlog (Real PSP ↔ Mac PPSSPP, Dec 17 2026)
+
+1. **Third-person muzzle flash & bullet fire:** Other Spartan firing shows no muzzle fire or bullet streaks coming out of their gun.
+2. **One-click Join → Lobby flow:** Remove the extra "pick host" and "accept match" confirmation screens — pick a room and press `X`, land straight in the lobby, and press `X` to Ready.
+3. **Server/join stability polish:** Harden PSP Infrastructure Wi-Fi (`sceNetApctl` persistent warm stack, retry on handshake flake, live room list refresh, longer timeouts, sorted rooms) so creating and joining rooms is rock-solid.
+4. **Solid third-person Spartan mesh:** Eliminate the missing-triangle gaps visible on the Spartan helmet/visor/torso/arms (caused by `shared_pack.rs` triangle deletion filter).
+5. **First-person armor arm color:** Match Master Chief's first-person armored gauntlets/forearms to the player's multiplayer armor color while keeping rubber gloves dark charcoal.
+6. **Head-anchored 3D nametag:** Project hovered player nametags above the player's head in 3D space instead of sticking to the crosshair/muzzle.
+7. **Warthog driving & physics balance:** Fix overly eager tumbling/flying bounce; make acceleration & top speed noticeably slower and heavier than before, with driving just a tiny bit looser/harder (not uncontrollable).
 
 ## Play two-instance PPSSPP ↔ PPSSPP on this Mac
 

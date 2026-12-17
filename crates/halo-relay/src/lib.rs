@@ -13,7 +13,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
 struct ClientSlot {
@@ -225,9 +225,11 @@ impl RelayServer {
                 self.send_msg(src, &reply);
             }
             ClientMsg::ListRooms { client_id: _ } => {
+                let mut sorted: Vec<&RoomState> = self.rooms.values().collect();
+                sorted.sort_by_key(|r| r.code);
                 let mut list = [RoomEntry::default(); MAX_ROOMS];
                 let mut count = 0usize;
-                for room in self.rooms.values() {
+                for room in sorted {
                     if count >= MAX_ROOMS {
                         break;
                     }
@@ -301,10 +303,12 @@ impl RelayServer {
                 };
                 let dst_addr = if let Some(room) = self.rooms.get_mut(&code) {
                     if let Some(sender) = room.clients.iter_mut().find(|c| c.client_id == src_id) {
-                        // Only accept data from the client's registered endpoint (prevents spoofing).
-                        if sender.addr != src {
+                        // Verify source IP matches registered endpoint (prevents cross-host spoofing while
+                        // tolerating ephemeral NAT/router UDP port rebinds).
+                        if sender.addr.ip() != src.ip() {
                             return;
                         }
+                        sender.addr = src;
                         sender.last_seen = now;
                     } else {
                         return;

@@ -28,6 +28,57 @@ use psp::sys::{
 static mut FP_PACK_PTR: *const u8 = ptr::null();
 static mut FP_PACK_LEN: usize = 0;
 
+/// 16-byte aligned 128x128 RGB565 cache for recolored Multiplayer first-person Spartan armor
+/// gauntlets/forearms (`hands_armor`, tex index 1). Baked once per armor-color change (0 per-frame CPU/VRAM cost!).
+#[repr(C, align(16))]
+struct Align16FpArmor([u16; 128 * 128]);
+static mut FP_ARMOR_TEX_BUF: Align16FpArmor = Align16FpArmor([0; 128 * 128]);
+static mut FP_ARMOR_BAKED_COLOR: u8 = u8::MAX;
+
+unsafe fn ensure_mp_fp_armor_tex(bytes: &[u8], td: &FpTexDesc, armor_color: u8) -> bool {
+    if td.width != 128 || td.height != 128 || td.fmt != FP_FMT_RGB565 {
+        return false;
+    }
+    let col_i = (armor_color as usize) % pack_format::campaign::MP_COLOR_COUNT;
+    if FP_ARMOR_BAKED_COLOR == col_i as u8 {
+        return true;
+    }
+    let Some(px_bytes) = fp_texture_pixels(bytes, td) else {
+        return false;
+    };
+    if px_bytes.len() < 128 * 128 * 2 {
+        return false;
+    }
+    let rgb = pack_format::campaign::MP_COLOR_RGB[col_i];
+    let dst = &mut (*(&raw mut FP_ARMOR_TEX_BUF)).0;
+    for i in 0..(128 * 128) {
+        let p565 = u16::from_le_bytes([px_bytes[i * 2], px_bytes[i * 2 + 1]]);
+        // PSP Psm5650 layout: bits [0..5]=R, [5..11]=G, [11..16]=B
+        let r = ((p565 & 0x1F) as u32) << 3;
+        let g = (((p565 >> 5) & 0x3F) as u32) << 2;
+        let b = (((p565 >> 11) & 0x1F) as u32) << 3;
+        // `tex[1]` (`hands_armor`) is exclusively Master Chief's armored gauntlets/forearms;
+        // match `models.rs` 3P Spartan CLUT luminance-preserving tint verbatim!
+        let v = ((r * 64 + g * 168 + b * 24) >> 8) as f32;
+        let or = (v * (rgb[0] * 1.32 + 0.08)).min(255.0) as u16;
+        let og = (v * (rgb[1] * 1.32 + 0.08)).min(255.0) as u16;
+        let ob = (v * (rgb[2] * 1.32 + 0.08)).min(255.0) as u16;
+        dst[i] = (or >> 3) | ((og >> 2) << 5) | ((ob >> 3) << 11);
+    }
+    sys::sceKernelDcacheWritebackRange(dst.as_ptr() as *const c_void, (128 * 128 * 2) as u32);
+    FP_ARMOR_BAKED_COLOR = col_i as u8;
+    true
+}
+
+unsafe fn bind_mp_fp_armor_tex() {
+    let dst = &(*(&raw const FP_ARMOR_TEX_BUF)).0;
+    sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 0);
+    sys::sceGuTexImage(MipmapLevel::None, 128, 128, 128, dst.as_ptr() as *const c_void);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+}
+
 #[derive(Clone, Copy)]
 struct RigidPose {
     rot: [f32; 4],
@@ -517,6 +568,12 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
     let tens = (mag_ammo / 10).min(9);
     let ones = mag_ammo % 10;
 
+    let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
+    let use_mp_armor = is_mp
+        && textures
+            .get(1)
+            .is_some_and(|td| ensure_mp_fp_armor_tex(bytes, td, p.armor_color));
+
     let mut tris_drawn = 0u32;
     let mut last_tex: u16 = u16::MAX;
 
@@ -531,11 +588,19 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             FP_SPECIAL_AR_DIGIT_ONES => hdr.ar_digit_tex[ones],
             _ => part.tex_index,
         };
-        if tex_idx != last_tex {
-            if let Some(td) = textures.get(tex_idx as usize) {
+        let bc = (part.bone_count as usize).min(8);
+        let is_weap_part = bc > 0 && nodes[(part.bone_map[0] as usize).min(ncnt - 1)].is_weapon != 0;
+        // Texture index 1 in `fp_weapons.hpak` is exclusively `hands_armor` (never used by weapons).
+        let bind_key = if use_mp_armor && tex_idx == 1 { 0xFFFEu16 } else { tex_idx };
+        if bind_key != last_tex {
+            if bind_key == 0xFFFEu16 {
+                bind_mp_fp_armor_tex();
+                *tex_changes += 1;
+                last_tex = bind_key;
+            } else if let Some(td) = textures.get(tex_idx as usize) {
                 bind_fp_tex(bytes, td);
                 *tex_changes += 1;
-                last_tex = tex_idx;
+                last_tex = bind_key;
             }
         }
 
@@ -564,7 +629,6 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             }
         }
 
-        let bc = (part.bone_count as usize).min(8);
         for k in 0..8 {
             let gb = if k < bc { (part.bone_map[k] as usize).min(ncnt - 1) } else { 0 };
             sys::sceGuBoneMatrix(k as u32, &ge_bones[gb]);
@@ -586,7 +650,6 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
 
         // Live Halo CE Plasma Rifle (`wid==2`) & Plasma Pistol (`wid==3`) 3D heat/overcharge gun color shift!
         // Only tints weapon meshes (`is_weapon != 0`), never Master Chief's armored hands!
-        let is_weap_part = bc > 0 && nodes[(part.bone_map[0] as usize).min(ncnt - 1)].is_weapon != 0;
         if is_weap_part && (weap.weapon_id == 2 || weap.weapon_id == 3) && part.blend == 0 {
             let heat_t = if p.plasma_overheated {
                 1.0f32

@@ -22,29 +22,38 @@ const SOL_SOCKET: i32 = 0xFFFF;
 const SO_NONBLOCK: i32 = 0x1009;
 const MSG_DONTWAIT: i32 = 0x80;
 
-const AP_CONNECT_TIMEOUT_MS: u32 = 15_000;
-const SERVER_CONNECT_TIMEOUT_MS: u32 = 8_000;
-const SERVER_ALIVE_TIMEOUT_MS: u32 = 10_000;
-const HEARTBEAT_MS: u32 = 450;
-const SCAN_RETRY_MS: u32 = 400;
+const AP_CONNECT_TIMEOUT_MS: u32 = 20_000;
+const SERVER_CONNECT_TIMEOUT_MS: u32 = 10_000;
+const SERVER_ALIVE_TIMEOUT_MS: u32 = 12_000;
+const CONNECT_RETRY_MS: u32 = 180;
+const HEARTBEAT_MS: u32 = 400;
+const ROOMS_REFRESH_MS: u32 = 750;
 
 const RELAY_CFG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/relay.txt\0";
+/// Sony `SCE_NET_APCTL_ERROR_ALREADY_CONNECTED` / busy-connecting status codes.
+const SCE_APCTL_ALREADY_CONNECTED: i32 = 0x8041_0A04u32 as i32;
+const SCE_APCTL_BUSY: i32 = 0x8041_0A05u32 as i32;
+
+// Persistent warm PSP Infrastructure Wi-Fi modules/stack: initialized once on first
+// online Host/Join and kept alive across room cancels, rescans, and rematches so real
+// PSP hardware never suffers `sceNetApctlDisconnect` / module unload races!
+static mut WARM_COMMON: bool = false;
+static mut WARM_INET_MOD: bool = false;
+static mut WARM_NET: bool = false;
+static mut WARM_INET: bool = false;
+static mut WARM_APCTL: bool = false;
 
 // Static RX staging ring for data frames received during `poll()`/`maintain()` so
 // `OnlineRadio` stays small on the PSP stack while never dropping a game packet.
-const RX_RING_CAP: usize = 4;
+const RX_RING_CAP: usize = 16;
 struct RxSlot {
     used: bool,
     src_id: u32,
     len: usize,
     data: [u8; RECEIVE_CAP],
 }
-static mut RX_RING: [RxSlot; RX_RING_CAP] = [
-    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
-    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
-    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
-    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
-];
+const EMPTY_RX_SLOT: RxSlot = RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] };
+static mut RX_RING: [RxSlot; RX_RING_CAP] = [EMPTY_RX_SLOT; RX_RING_CAP];
 static mut RX_HEAD: usize = 0;
 static mut RX_TAIL: usize = 0;
 
@@ -227,14 +236,9 @@ enum Role {
 }
 
 struct InetStack {
-    common: bool,
-    inet_mod: bool,
-    net: bool,
-    inet: bool,
-    apctl: bool,
-    ap_connecting: bool,
     ap_idx: i32,
     ap_seen_active: bool,
+    ap_retries_left: u8,
     sock: Option<i32>,
     client_id: u32,
 }
@@ -254,56 +258,60 @@ impl InetStack {
         }
         check_wlan()?;
         let mut s = Self {
-            common: false,
-            inet_mod: false,
-            net: false,
-            inet: false,
-            apctl: false,
-            ap_connecting: false,
             ap_idx: 0,
             ap_seen_active: false,
+            ap_retries_left: 2,
             sock: None,
             client_id,
         };
         unsafe {
-            let rc = sys::sceUtilityLoadNetModule(NetModule::NetCommon);
-            trace_inet_rc("load_common", rc);
-            if rc < 0 { return Err(Error::Sdk("common", rc)); }
-            s.common = true;
-
-            let rc = sys::sceUtilityLoadNetModule(NetModule::NetInet);
-            trace_inet_rc("load_inet", rc);
-            if rc < 0 { return Err(Error::Sdk("module", rc)); }
-            s.inet_mod = true;
-
-            let rc = abi::sceNetInit(256 * 1024, 42, 4096, 42, 4096);
-            trace_inet_rc("sceNetInit", rc);
-            if rc < 0 { return Err(Error::Sdk("net", rc)); }
-            s.net = true;
-
-            let rc = sys::sceNetInetInit();
-            trace_inet_rc("sceNetInetInit", rc);
-            if rc < 0 { return Err(Error::Sdk("adhoc", rc)); }
-            s.inet = true;
-
-            let rc = sys::sceNetApctlInit(0x4000, 0x30);
-            trace_inet_rc("sceNetApctlInit", rc);
-            if rc < 0 { return Err(Error::Sdk("control", rc)); }
-            s.apctl = true;
+            if !WARM_COMMON {
+                let rc = sys::sceUtilityLoadNetModule(NetModule::NetCommon);
+                trace_inet_rc("load_common", rc);
+                if rc < 0 { return Err(Error::Sdk("common", rc)); }
+                WARM_COMMON = true;
+            }
+            if !WARM_INET_MOD {
+                let rc = sys::sceUtilityLoadNetModule(NetModule::NetInet);
+                trace_inet_rc("load_inet", rc);
+                if rc < 0 { return Err(Error::Sdk("module", rc)); }
+                WARM_INET_MOD = true;
+            }
+            if !WARM_NET {
+                let rc = abi::sceNetInit(256 * 1024, 42, 4096, 42, 4096);
+                trace_inet_rc("sceNetInit", rc);
+                if rc < 0 { return Err(Error::Sdk("net", rc)); }
+                WARM_NET = true;
+            }
+            if !WARM_INET {
+                let rc = sys::sceNetInetInit();
+                trace_inet_rc("sceNetInetInit", rc);
+                if rc < 0 { return Err(Error::Sdk("adhoc", rc)); }
+                WARM_INET = true;
+            }
+            if !WARM_APCTL {
+                let rc = sys::sceNetApctlInit(0x4000, 0x30);
+                trace_inet_rc("sceNetApctlInit", rc);
+                if rc < 0 { return Err(Error::Sdk("control", rc)); }
+                WARM_APCTL = true;
+            }
 
             let ap_idx = pick_ap_index(cfg, 0);
             s.ap_idx = ap_idx;
             let mut st = ApctlState::Disconnected;
             let _ = sys::sceNetApctlGetState(&mut st);
             if matches!(st, ApctlState::GotIp) {
-                trace_inet(false, "inet apctl already GotIp");
-                s.ap_connecting = true;
+                trace_inet(false, "inet apctl already GotIp (warm reuse)");
+            } else if !matches!(st, ApctlState::Disconnected) {
+                trace_inet(false, "inet apctl already connecting");
+                s.ap_seen_active = true;
             } else {
                 trace_inet_rc("ap_idx", ap_idx);
                 let rc = sys::sceNetApctlConnect(ap_idx);
                 trace_inet_rc("sceNetApctlConnect", rc);
-                if rc < 0 { return Err(Error::Sdk("create", rc)); }
-                s.ap_connecting = true;
+                if rc < 0 && rc != SCE_APCTL_ALREADY_CONNECTED && rc != SCE_APCTL_BUSY {
+                    return Err(Error::Sdk("create", rc));
+                }
             }
         }
         Ok(s)
@@ -311,7 +319,15 @@ impl InetStack {
 
     fn try_next_ap(&mut self, cfg: &RelayConfig) -> bool {
         if cfg.ap_index != 0 || cfg.ap_ssid_len != 0 {
-            return false;
+            if self.ap_retries_left == 0 {
+                return false;
+            }
+            self.ap_retries_left -= 1;
+            self.ap_seen_active = false;
+            trace_inet_rc("ap_retry_idx", self.ap_idx);
+            let rc = unsafe { sys::sceNetApctlConnect(self.ap_idx) };
+            trace_inet_rc("ap_retry_rc", rc);
+            return rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY;
         }
         let next = pick_ap_index(cfg, self.ap_idx);
         if next == 0 {
@@ -322,7 +338,7 @@ impl InetStack {
         trace_inet_rc("ap_fallback_idx", next);
         let rc = unsafe { sys::sceNetApctlConnect(next) };
         trace_inet_rc("ap_fallback_rc", rc);
-        rc >= 0
+        rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY
     }
 
     fn open_socket(&mut self, cfg: &RelayConfig) -> Result<i32, Error> {
@@ -397,7 +413,7 @@ impl InetStack {
 
 impl Drop for InetStack {
     fn drop(&mut self) {
-        trace_inet(false, "inet drop");
+        trace_inet(false, "inet drop (warm keepalive)");
         unsafe {
             if let Some(sock) = self.sock {
                 let mut buf = [0u8; 16];
@@ -406,31 +422,6 @@ impl Drop for InetStack {
                     let _ = sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT);
                 }
                 let _ = sys::sceNetInetClose(sock);
-            }
-            if self.ap_connecting {
-                let _ = sys::sceNetApctlDisconnect();
-                for _ in 0..10 {
-                    let mut st = ApctlState::Disconnected;
-                    if sys::sceNetApctlGetState(&mut st) < 0 || matches!(st, ApctlState::Disconnected) {
-                        break;
-                    }
-                    sys::sceKernelDelayThread(10_000);
-                }
-            }
-            if self.apctl {
-                let _ = sys::sceNetApctlTerm();
-            }
-            if self.inet {
-                let _ = sys::sceNetInetTerm();
-            }
-            if self.net {
-                let _ = sys::sceNetTerm();
-            }
-            if self.inet_mod {
-                let _ = sys::sceUtilityUnloadNetModule(NetModule::NetInet);
-            }
-            if self.common {
-                let _ = sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
             }
             rx_ring_clear();
         }
@@ -450,6 +441,7 @@ pub struct OnlineRadio {
     role: Role,
     stage: Stage,
     client_id: u32,
+    target_host_id: u32,
     local_name: [u8; 16],
     since_ms: u32,
     last_now_ms: u32,
@@ -475,6 +467,7 @@ impl OnlineRadio {
             role: Role::Host(code),
             stage: Stage::Connecting,
             client_id,
+            target_host_id: 0,
             local_name,
             since_ms: now_ms,
             last_now_ms: now_ms,
@@ -500,10 +493,11 @@ impl OnlineRadio {
             role: Role::Scanner,
             stage: Stage::Scanning,
             client_id,
+            target_host_id: 0,
             local_name,
             since_ms: now_ms,
             last_now_ms: now_ms,
-            last_tx_ms: now_ms.wrapping_sub(SCAN_RETRY_MS),
+            last_tx_ms: now_ms.wrapping_sub(CONNECT_RETRY_MS),
             last_rx_ms: now_ms,
             ap_ready: false,
             rooms: [RoomEntry::default(); MAX_ROOMS],
@@ -596,7 +590,7 @@ impl OnlineRadio {
 
     fn pump_control(&mut self, now_ms: u32) -> Result<(), Error> {
         let mut rx = [0u8; MAX_FRAME];
-        for _ in 0..8 {
+        for _ in 0..16 {
             let n_opt = {
                 let stack = self.stack.as_ref().ok_or(Error::Closed)?;
                 stack.recv_raw(&mut rx)?
@@ -665,7 +659,7 @@ impl OnlineRadio {
 
         match self.stage {
             Stage::Scanning => {
-                if now_ms.wrapping_sub(self.last_tx_ms) >= SCAN_RETRY_MS {
+                if now_ms.wrapping_sub(self.last_tx_ms) >= CONNECT_RETRY_MS {
                     self.send_control(now_ms)?;
                 }
                 if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
@@ -673,9 +667,14 @@ impl OnlineRadio {
                     return Err(Error::Timeout);
                 }
             }
-            Stage::Rooms => {}
+            Stage::Rooms => {
+                // Live auto-refresh room list while browsing so newly hosted rooms appear automatically!
+                if now_ms.wrapping_sub(self.last_tx_ms) >= ROOMS_REFRESH_MS {
+                    self.send_control(now_ms)?;
+                }
+            }
             Stage::Connecting => {
-                if now_ms.wrapping_sub(self.last_tx_ms) >= HEARTBEAT_MS {
+                if now_ms.wrapping_sub(self.last_tx_ms) >= CONNECT_RETRY_MS {
                     self.send_control(now_ms)?;
                 }
                 if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
@@ -814,6 +813,7 @@ impl Discovery for OnlineRadio {
             return Err(Error::InvalidSelection);
         }
         self.role = Role::Guest(key.code);
+        self.target_host_id = key.host_id;
         self.stage = Stage::Connecting;
         self.since_ms = now;
         self.room_count = 0;
@@ -825,8 +825,21 @@ impl Discovery for OnlineRadio {
         if self.stack.is_none() || self.stage != Stage::Connected {
             return Err(Error::Closed);
         }
+        // Emit the chosen room's host peer first so streamlined one-click Join always contacts the host!
+        if self.target_host_id != 0 && self.target_host_id != self.client_id {
+            if let Some(p) = self.peers[..self.peer_count]
+                .iter()
+                .find(|p| p.client_id == self.target_host_id)
+            {
+                emit(Listing {
+                    key: p.client_id,
+                    name: Label::new(&p.name),
+                    detail: format_id_label(p.client_id),
+                });
+            }
+        }
         for p in &self.peers[..self.peer_count] {
-            if p.client_id == 0 || p.client_id == self.client_id {
+            if p.client_id == 0 || p.client_id == self.client_id || p.client_id == self.target_host_id {
                 continue;
             }
             emit(Listing {

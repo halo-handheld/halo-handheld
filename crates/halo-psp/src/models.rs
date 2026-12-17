@@ -188,16 +188,20 @@ impl RigidPose {
 #[derive(Clone, Copy)]
 pub struct HeldWeaponDraw {
     pub weapon_kind: u8,
+    pub fire_anim_ticks: u8,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
+    pub aim_dir: [f32; 3],
     pub scale: f32,
 }
 
 impl HeldWeaponDraw {
     const EMPTY: Self = Self {
         weapon_kind: 0,
+        fire_anim_ticks: 0,
         pos: [0.0; 3],
         rot: [0.0, 0.0, 0.0, 1.0],
+        aim_dir: [1.0, 0.0, 0.0],
         scale: 1.0,
     };
 }
@@ -1270,7 +1274,7 @@ impl SharedAssets {
             let eff_mid = if i == world.player_index { 14u8 } else { b.model_id };
             let Some(m) = resolve_bip_model(eff_mid) else { continue };
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
-            let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 17);
+            let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 14 | 17);
             let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
             let b_px = if in_cin_chars || (is_human_npc && d2 <= 24.0 * 24.0) {
                 1.0e6f32
@@ -1321,7 +1325,7 @@ impl SharedAssets {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
                 let (bi, bd2, lod) = vis_bips[k];
-                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 17) && bd2 <= 20.0 * 20.0;
+                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 20.0 * 20.0;
                 if lod == 0 && !is_near_human && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
@@ -1703,17 +1707,22 @@ impl SharedAssets {
                     };
                     let (w_pos, w_rot) = if has_hand {
                         let rp = q_rot(bip_rot, hand_local.pos);
-                        ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
+                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
                     } else {
                         let foff = if key_mid == 4 { [0.16, -0.14, 0.28] } else { [0.22, -0.14, 0.44] };
                         let rp = q_rot(bip_rot, foff);
-                        ([b.pos[0] + rp[0], b.pos[1] + rp[1], draw_z + rp[2]], bip_rot)
+                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2]], bip_rot)
                     };
+                    let (sy_a, cy_a) = halo_sim::sim_sin_cos(draw_yaw);
+                    let (sp_a, cp_a) = halo_sim::sim_sin_cos(b.pitch);
+                    let aim_dir = [cy_a * cp_a, sy_a * cp_a, sp_a];
                     let w_scale = if key_mid == 3 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
                     HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
                         weapon_kind: wkind,
+                        fire_anim_ticks: b.fire_anim_ticks,
                         pos: w_pos,
                         rot: w_rot,
+                        aim_dir,
                         scale: w_scale,
                     };
                     HELD_WEAPON_COUNT += 1;

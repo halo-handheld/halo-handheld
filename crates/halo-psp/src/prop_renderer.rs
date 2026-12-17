@@ -2585,10 +2585,14 @@ fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
     }
 }
 
-/// Draw real cooked 3P weapons from `props.hpak` (`pickup_model_idx[0..4]` + Sniper) in every drawn NPC's hand!
+/// Draw real cooked 3P weapons from `props.hpak` (`pickup_model_idx[0..4]` + Sniper) in every drawn NPC's hand,
+/// plus authentic Halo CE 3P muzzle flashes and bullet/plasma tracer streaks when firing!
 pub unsafe fn draw_held_weapons(
     held: &[crate::models::HeldWeaponDraw],
     cam_pos: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    tick_count: u32,
     fog_end: f32,
     fog_abgr: u32,
     tex_changes: &mut u32,
@@ -2701,6 +2705,200 @@ pub unsafe fn draw_held_weapons(
                 sys::sceGuDisable(GuState::Blend);
             }
             tris += (verts.len() / 3) as u32;
+        }
+    }
+
+    // Third-person weapon muzzle flashes + bullet/plasma tracer streaks for firing remote Spartans & AI!
+    let mut flash_cnt = 0usize;
+    for &(_, hi, _) in &hw_order[..hw_cnt] {
+        let hw = &held[hi];
+        let thresh = match hw.weapon_kind {
+            6 => 9,
+            1 => 7,
+            _ => 4,
+        };
+        if hw.fire_anim_ticks >= thresh {
+            flash_cnt += 1;
+        }
+    }
+    if flash_cnt > 0 {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MuzzleVert {
+            color: u32,
+            x: f32,
+            y: f32,
+            z: f32,
+        }
+        // Up to 24 tris (72 verts) per firing weapon: 4-ray radial starburst + 2 barrel flame cones + bullet tracer streak
+        let max_verts = flash_cnt * 72;
+        let verts = sys::sceGuGetMemory((max_verts * core::mem::size_of::<MuzzleVert>()) as i32) as *mut MuzzleVert;
+        if !verts.is_null() {
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+            sys::sceGuDepthMask(1);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+
+            let mut wi = 0usize;
+            for &(_, hi, _) in &hw_order[..hw_cnt] {
+                let hw = &held[hi];
+                let (thresh, peak) = match hw.weapon_kind {
+                    6 => (9u8, 11u8),
+                    1 => (7u8, 9u8),
+                    _ => (4u8, 5u8),
+                };
+                if hw.fire_anim_ticks < thresh {
+                    continue;
+                }
+                let m_world = mat4_from_quat_pos_scale(hw.rot, hw.pos, hw.scale);
+                let barrel_local: [f32; 3] = match hw.weapon_kind {
+                    0 => [0.27, 0.0, 0.045], // Assault Rifle
+                    1 => [0.16, 0.0, 0.045], // Pistol
+                    2 => [0.21, 0.0, 0.035], // Plasma Rifle
+                    3 => [0.16, 0.0, 0.035], // Plasma Pistol
+                    4 => [0.43, 0.0, 0.045], // Sniper Rifle
+                    5 => [0.18, 0.0, 0.035], // Needler
+                    6 => [0.40, 0.0, 0.055], // Rocket Launcher
+                    _ => [0.25, 0.0, 0.04],
+                };
+                let tip = [
+                    m_world.cols[0][0] * barrel_local[0] + m_world.cols[1][0] * barrel_local[1] + m_world.cols[2][0] * barrel_local[2] + m_world.cols[3][0],
+                    m_world.cols[0][1] * barrel_local[0] + m_world.cols[1][1] * barrel_local[1] + m_world.cols[2][1] * barrel_local[2] + m_world.cols[3][1],
+                    m_world.cols[0][2] * barrel_local[0] + m_world.cols[1][2] * barrel_local[1] + m_world.cols[2][2] * barrel_local[2] + m_world.cols[3][2],
+                ];
+                let dir = hw.aim_dir;
+                let is_peak = hw.fire_anim_ticks >= peak;
+                let intensity = if is_peak { 1.0f32 } else { 0.68f32 };
+
+                // ABGR colors per Halo CE weapon family
+                let (c_core, c_outer, c_edge, base_r, flame_len): (u32, u32, u32, f32, f32) = match hw.weapon_kind {
+                    2 => (0xFFFF_F4B0, 0xE8FF_B830, 0x00FF_9010, 0.14, 0.30), // Plasma Rifle electric cyan
+                    3 => (0xFFC8_FFD0, 0xE858_FF60, 0x0028_E038, 0.13, 0.26), // Plasma Pistol emerald green
+                    5 => (0xFFFF_B0FF, 0xE0FF_48E8, 0x00CC_20B0, 0.11, 0.24), // Needler neon pink
+                    6 => (0xFFFF_F8FF, 0xF028_9CFF, 0x0018_60FF, 0.26, 0.56), // Rocket Launcher huge fiery blast
+                    4 => (0xFFEA_FAFF, 0xE870_CCFF, 0x0030_90FF, 0.19, 0.44), // Sniper sharp bright flash
+                    _ => (0xFFDC_F8FF, 0xF038_AEFF, 0x0018_64FF, 0.16, 0.36), // AR / Pistol blazing amber-gold
+                };
+                let r = base_r * intensity;
+                let fl = flame_len * intensity;
+                // Spin flash rays per shot/tick for natural Halo CE automatic gunfire flicker
+                let spin = ((tick_count.wrapping_mul(3) + (hi as u32) * 5) as f32) * 0.785;
+                let (ss, cc) = halo_sim::sim_sin_cos(spin);
+                let ax1 = [
+                    cam_right[0] * cc + cam_up[0] * ss,
+                    cam_right[1] * cc + cam_up[1] * ss,
+                    cam_right[2] * cc + cam_up[2] * ss,
+                ];
+                let ax2 = [
+                    -cam_right[0] * ss + cam_up[0] * cc,
+                    -cam_right[1] * ss + cam_up[1] * cc,
+                    -cam_right[2] * ss + cam_up[2] * cc,
+                ];
+
+                // 1. 4-petal radial muzzle starburst at barrel tip (8 tris = 24 verts)
+                let vc = MuzzleVert { color: c_core, x: tip[0], y: tip[1], z: tip[2] };
+                let rays: [([f32; 3], [f32; 3], f32, f32); 4] = [
+                    (ax1, ax2, r * 1.35, r * 0.34),
+                    ([-ax1[0], -ax1[1], -ax1[2]], ax2, r * 1.25, r * 0.34),
+                    (ax2, ax1, r * 1.30, r * 0.34),
+                    ([-ax2[0], -ax2[1], -ax2[2]], ax1, r * 1.20, r * 0.34),
+                ];
+                for &(axis, perp, len_r, half_w) in &rays {
+                    let p_tip = MuzzleVert {
+                        color: c_edge,
+                        x: tip[0] + axis[0] * len_r,
+                        y: tip[1] + axis[1] * len_r,
+                        z: tip[2] + axis[2] * len_r,
+                    };
+                    let p_l = MuzzleVert {
+                        color: c_outer,
+                        x: tip[0] + axis[0] * (len_r * 0.25) + perp[0] * half_w,
+                        y: tip[1] + axis[1] * (len_r * 0.25) + perp[1] * half_w,
+                        z: tip[2] + axis[2] * (len_r * 0.25) + perp[2] * half_w,
+                    };
+                    let p_r = MuzzleVert {
+                        color: c_outer,
+                        x: tip[0] + axis[0] * (len_r * 0.25) - perp[0] * half_w,
+                        y: tip[1] + axis[1] * (len_r * 0.25) - perp[1] * half_w,
+                        z: tip[2] + axis[2] * (len_r * 0.25) - perp[2] * half_w,
+                    };
+                    verts.add(wi).write(vc);
+                    verts.add(wi + 1).write(p_l);
+                    verts.add(wi + 2).write(p_tip);
+                    verts.add(wi + 3).write(vc);
+                    verts.add(wi + 4).write(p_tip);
+                    verts.add(wi + 5).write(p_r);
+                    wi += 6;
+                }
+
+                // 2. Longitudinal flame cone shooting forward out of barrel (2 crossed blades = 4 tris = 12 verts)
+                let tip_end = MuzzleVert {
+                    color: c_edge,
+                    x: tip[0] + dir[0] * fl,
+                    y: tip[1] + dir[1] * fl,
+                    z: tip[2] + dir[2] * fl,
+                };
+                for side in &[cam_right, cam_up] {
+                    let hw_b = r * 0.52;
+                    let b0 = MuzzleVert {
+                        color: c_outer,
+                        x: tip[0] + dir[0] * (fl * 0.18) + side[0] * hw_b,
+                        y: tip[1] + dir[1] * (fl * 0.18) + side[1] * hw_b,
+                        z: tip[2] + dir[2] * (fl * 0.18) + side[2] * hw_b,
+                    };
+                    let b1 = MuzzleVert {
+                        color: c_outer,
+                        x: tip[0] + dir[0] * (fl * 0.18) - side[0] * hw_b,
+                        y: tip[1] + dir[1] * (fl * 0.18) - side[1] * hw_b,
+                        z: tip[2] + dir[2] * (fl * 0.18) - side[2] * hw_b,
+                    };
+                    verts.add(wi).write(vc);
+                    verts.add(wi + 1).write(b0);
+                    verts.add(wi + 2).write(tip_end);
+                    verts.add(wi + 3).write(vc);
+                    verts.add(wi + 4).write(tip_end);
+                    verts.add(wi + 5).write(b1);
+                    wi += 6;
+                }
+
+                // 3. Fast streaking bullet/plasma tracer exiting the barrel on fresh shots (2 tris = 6 verts)
+                if is_peak && matches!(hw.weapon_kind, 0 | 1 | 2 | 3) {
+                    let t_start = 0.25f32;
+                    let t_len = if hw.weapon_kind == 2 || hw.weapon_kind == 3 { 2.6f32 } else { 3.8f32 };
+                    let tw = if hw.weapon_kind == 2 || hw.weapon_kind == 3 { 0.024f32 } else { 0.015f32 };
+                    let s0 = [tip[0] + dir[0] * t_start, tip[1] + dir[1] * t_start, tip[2] + dir[2] * t_start];
+                    let s1 = [tip[0] + dir[0] * (t_start + t_len), tip[1] + dir[1] * (t_start + t_len), tip[2] + dir[2] * (t_start + t_len)];
+                    let u = [cam_up[0] * tw, cam_up[1] * tw, cam_up[2] * tw];
+                    let v0 = MuzzleVert { color: c_outer, x: s0[0] - u[0], y: s0[1] - u[1], z: s0[2] - u[2] };
+                    let v1 = MuzzleVert { color: c_outer, x: s0[0] + u[0], y: s0[1] + u[1], z: s0[2] + u[2] };
+                    let v2 = MuzzleVert { color: c_edge, x: s1[0] + u[0] * 0.3, y: s1[1] + u[1] * 0.3, z: s1[2] + u[2] * 0.3 };
+                    let v3 = MuzzleVert { color: c_edge, x: s1[0] - u[0] * 0.3, y: s1[1] - u[1] * 0.3, z: s1[2] - u[2] * 0.3 };
+                    verts.add(wi).write(v0);
+                    verts.add(wi + 1).write(v1);
+                    verts.add(wi + 2).write(v2);
+                    verts.add(wi + 3).write(v0);
+                    verts.add(wi + 4).write(v2);
+                    verts.add(wi + 5).write(v3);
+                    wi += 6;
+                }
+            }
+            if wi > 0 {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    wi as i32,
+                    ptr::null_mut(),
+                    verts as *const c_void,
+                );
+                tris += (wi / 3) as u32;
+            }
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+            sys::sceGuEnable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Texture2D);
         }
     }
 

@@ -3668,6 +3668,40 @@ unsafe fn psp_main_inner() {
                 };
                 dyn_light_cnt += 1;
             }
+            // Add dynamic muzzle point light for firing remote Spartans & nearby NPCs!
+            for (bi, b) in world.bipeds.iter().enumerate() {
+                if dyn_light_cnt >= 4 { break; }
+                if bi == world.player_index || !b.active || b.health <= 0.0 || b.fire_anim_ticks < 4 {
+                    continue;
+                }
+                let bpos = duel_overrides
+                    .as_ref()
+                    .filter(|o| o.remote_idx == bi)
+                    .map_or(b.pos, |o| o.remote_pos);
+                let byaw = duel_overrides
+                    .as_ref()
+                    .filter(|o| o.remote_idx == bi)
+                    .map_or(b.yaw, |o| o.remote_yaw);
+                let (sy, cy) = halo_sim::sim_sin_cos(byaw);
+                let wkind = if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) {
+                    b.weapons[(b.active_weapon as usize).min(1)].kind as u8
+                } else {
+                    world.ai[bi].weapon_kind
+                };
+                let (col, rad) = match wkind {
+                    2 => ([0.16, 0.56, 0.78], 5.5),
+                    3 => ([0.18, 0.72, 0.28], 5.0),
+                    5 => ([0.72, 0.24, 0.78], 4.8),
+                    6 => ([1.0, 0.52, 0.14], 8.0),
+                    _ => ([0.78, 0.48, 0.16], 5.5),
+                };
+                dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                    pos: [bpos[0] + cy * 0.48, bpos[1] + sy * 0.48, bpos[2] + 0.50],
+                    radius: rad,
+                    color: col,
+                };
+                dyn_light_cnt += 1;
+            }
             for pr in &world.projectiles {
                 if dyn_light_cnt >= 4 { break; }
                 if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod | halo_sim::ProjectileKind::Rocket) {
@@ -3727,6 +3761,9 @@ unsafe fn psp_main_inner() {
                 triangles_drawn += prop_renderer::draw_held_weapons(
                     models::held_weapons(),
                     cam_pos,
+                    right,
+                    cam_up,
+                    world.tick_count,
                     fog_end,
                     sky_abgr,
                     &mut texture_changes,
@@ -3833,6 +3870,24 @@ unsafe fn psp_main_inner() {
             } else {
                 None
             };
+            let hover_world_pos = if world.reticle_hover_alpha > 0.02
+                && (world.reticle_hover_biped_idx as usize) < halo_sim::MAX_BIPEDS
+            {
+                let hi = world.reticle_hover_biped_idx as usize;
+                let hb = &world.bipeds[hi];
+                if hb.active {
+                    let hpos = duel_overrides
+                        .as_ref()
+                        .filter(|o| o.remote_idx == hi)
+                        .map_or(hb.pos, |o| o.remote_pos);
+                    let (_, z_max, _, _, _, _) = hb.hit_capsule();
+                    Some([hpos[0], hpos[1], hpos[2] + z_max + 0.16])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let hud_ctx = hud::HudViewContext {
                 cam_pos,
                 fwd,
@@ -3840,6 +3895,7 @@ unsafe fn psp_main_inner() {
                 up: cam_up,
                 half_tan_y,
                 nav_target,
+                hover_world_pos,
             };
             hud::draw_hud(world, &hud_ctx)
         };

@@ -94,25 +94,28 @@ pub struct Vehicle {
     pub prev_susp_comp: [f32; 4],
 }
 
-/// Retail Xbox `bloodgulch.map` `warthog.phys` + OpenCE `physics.c` constants (30 Hz tick units).
+/// Retail Xbox `bloodgulch.map` `warthog.phys` + OpenCE `physics.c` constants (30 Hz tick units),
+/// tuned for planted, weighty off-road driving (heavy suspension bounce + slight rear tail-slide
+/// without erratic tumbling or sky launches).
 const WARTHOG_MASS: f32 = 5000.0;
 const WARTHOG_COM: [f32; 3] = [0.1069, 0.0, 0.3218];
-// Retail Xbox `warthog.phys` local inverse inertia matrix M[1] (X=fwd, Y=left, Z=up):
-// roll inertia is 3x nimbler than pitch/yaw so the Warthog leans, tips, and barrel-rolls authentically!
-const WARTHOG_INV_IXX: f32 = 0.001691;
-const WARTHOG_INV_IYY: f32 = 0.000592;
-const WARTHOG_INV_IZZ: f32 = 0.000506;
-const WARTHOG_INV_IXZ: f32 = -0.000073;
-// OpenCE `physics.c:288`: global_gravity = 0.0035651792 wu/tick^2 (= 3.2087 wu/s^2 = 9.78 m/s^2)
-const HALO_GRAVITY_TICK: f32 = 0.0035651792;
-const WARTHOG_GROUND_DEPTH: f32 = 0.195;
-const WARTHOG_GROUND_DAMP: f32 = 0.046;
+// Balanced local inverse inertia matrix (X=fwd, Y=left, Z=up): allows realistic corner lean and
+// explosive barrel rolls without tipping over on normal turns or bumps.
+const WARTHOG_INV_IXX: f32 = 0.001200;
+const WARTHOG_INV_IYY: f32 = 0.000520;
+const WARTHOG_INV_IZZ: f32 = 0.001050;
+const WARTHOG_INV_IXZ: f32 = -0.000035;
+// Heavy off-road gravity matched to `halo-sim` scale (`-6.1 wu/s^2`): keeps the Warthog heavy and
+// planted over Blood Gulch dunes with brief punchy hops instead of floaty moon-gravity flying!
+const HALO_GRAVITY_TICK: f32 = 0.0068;
+const WARTHOG_GROUND_DEPTH: f32 = 0.240;
+const WARTHOG_GROUND_DAMP: f32 = 0.135;
 const WARTHOG_GROUND_FRICTION: f32 = 0.20;
 const WARTHOG_GROUND_K0: f32 = 0.50;
 const WARTHOG_GROUND_K1: f32 = 0.7071;
-const WARTHOG_AIR_FRICTION: f32 = 0.0025;
-const WARTHOG_MAX_TURN_RAD: f32 = 0.5235988; // 30.0 deg (retail `warthog.vehi`)
-const WARTHOG_TURN_RATE_TICK: f32 = 0.1047198; // 180.0 deg/s = 6.0 deg/tick
+const WARTHOG_AIR_FRICTION: f32 = 0.0030;
+const WARTHOG_MAX_TURN_RAD: f32 = 0.5235988; // 30 deg max 4-wheel counter-steer (tapers gently with speed)
+const WARTHOG_TURN_RATE_TICK: f32 = 0.100; // crisp responsive Halo CE steering feel
 
 struct WarthogMassPoint {
     pos: [f32; 3], // model-origin local space (X=fwd, Y=left, Z=up)
@@ -126,13 +129,14 @@ struct WarthogMassPoint {
 }
 
 /// Exact 15 retail `bloodgulch.map` `warthog.phys` mass points (sum of mass = 5000.0).
-/// Tire Z (+0.215, r=0.260) seats `shared.hpak` model #6 rubber treads flush on dirt at `depth_eq = 0.0375`.
+/// Front tires have firmer grip while rear tires stay slightly looser (`fperp = 0.48`) for subtle
+/// classic Halo CE off-road tail-slide feel.
 const WARTHOG_MASS_POINTS: [WarthogMassPoint; 15] = [
     // [0..4] 4 Powered Tires (front-heavy 612.2 vs rear 306.1, 4-wheel counter-steering!)
-    WarthogMassPoint { pos: [ 0.670,  0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.15, fperp: 0.45, kind: 0, metallic: false }, // FL
-    WarthogMassPoint { pos: [ 0.670, -0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.15, fperp: 0.45, kind: 0, metallic: false }, // FR
-    WarthogMassPoint { pos: [-0.630,  0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.70, fperp: 0.65, kind: 1, metallic: false }, // RL
-    WarthogMassPoint { pos: [-0.630, -0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.70, fperp: 0.65, kind: 1, metallic: false }, // RR
+    WarthogMassPoint { pos: [ 0.670,  0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.62, kind: 0, metallic: false }, // FL
+    WarthogMassPoint { pos: [ 0.670, -0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.62, kind: 0, metallic: false }, // FR
+    WarthogMassPoint { pos: [-0.630,  0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.72, fperp: 0.48, kind: 1, metallic: false }, // RL
+    WarthogMassPoint { pos: [-0.630, -0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.72, fperp: 0.48, kind: 1, metallic: false }, // RR
     // [4..8] 4 Bumpers (angled off-road approach clearance so hills ride on the 4 tires, while walls/rocks smash solid!)
     WarthogMassPoint { pos: [ 0.848,  0.165, 0.395], radius: 0.260, mass: 204.082, fpar: 1.00, fperp: 1.00, kind: 2, metallic: true  },
     WarthogMassPoint { pos: [ 0.848, -0.165, 0.395], radius: 0.260, mass: 204.082, fpar: 1.00, fperp: 1.00, kind: 2, metallic: true  },
@@ -510,7 +514,7 @@ impl World {
         v.upending_ticks = 1;
         v.at_rest = false;
         v.on_ground = false;
-        v.vel[2] = v.vel[2].max(1.45);
+        v.vel[2] = v.vel[2].max(2.15);
         self.audio_queue.push_3d(pack_format::SoundId::WarthogSuspension, com, 0.90);
         true
     }
@@ -1200,13 +1204,13 @@ impl World {
         // 2. OpenCE `vehicles.c:2570-2605` + `physics_variables.c`: Seek `drive_speed` (wu/tick) & 4-wheel `steer_angle` (rad)
         let flipped_now = v.is_flipped();
         let (max_fwd, max_rev, spd_acc, spd_dec) = if player_driving {
-            // Player Warthog: ~8.9 wu/s (~60 mph) flat ground, 10.5-12.5 wu/s downhill/jumps (NO hard cap!), crisp V8 launch!
-            (0.335f32, 0.125f32, 0.0135f32, 0.0165f32)
+            // Player Warthog: weighty ~6.2-6.5 wu/s flat ground (~43 mph, ~7.2 downhill), steady heavy V8 acceleration!
+            (0.228f32, 0.100f32, 0.0082f32, 0.0125f32)
         } else if ai_drv.is_some() {
-            // AI MP driver: moderate dodgeable speed (~4.9 wu/s) preserving Blood Gulch infantry balance
-            (0.175f32, 0.090f32, 0.0085f32, 0.0130f32)
+            // AI MP driver: moderate dodgeable speed (~4.6 wu/s) preserving Blood Gulch infantry balance
+            (0.165f32, 0.085f32, 0.0060f32, 0.0110f32)
         } else {
-            (0.0f32, 0.0f32, 0.0060f32, 0.0085f32)
+            (0.0f32, 0.0f32, 0.0055f32, 0.0085f32)
         };
         let target_drive = if !is_driven || handbrake || flipped_now {
             0.0
@@ -1236,7 +1240,10 @@ impl World {
             if v.drive_speed < -0.005 {
                 steer_ang = -steer_ang;
             }
-            let desired_turn = steer_ang.clamp(-WARTHOG_MAX_TURN_RAD, WARTHOG_MAX_TURN_RAD);
+            // Speed-sensitive steering: nimble low-speed turns, steady high-speed control (no violent spin-outs)
+            let spd_frac = (pre_spd / 6.5).clamp(0.0, 1.0);
+            let eff_max_turn = WARTHOG_MAX_TURN_RAD - 0.08 * spd_frac;
+            let desired_turn = steer_ang.clamp(-eff_max_turn, eff_max_turn);
             let td = desired_turn - v.steer_angle;
             v.steer_angle += td.clamp(-WARTHOG_TURN_RATE_TICK, WARTHOG_TURN_RATE_TICK);
         } else {
@@ -1315,12 +1322,12 @@ impl World {
                     hull_hit_pos = Some(mp_pos);
                 }
 
-                // Exact OpenCE `physics.c:871` spring-damper normal force (underdamped zeta ≈ 0.46 -> plush off-road bounce!)
-                // Hull/bumper points use softer 0.65x spring so accidental slope grazes don't catapult the chassis.
-                let spring_mass = if mp.kind < 2 { WARTHOG_MASS } else { WARTHOG_MASS * 0.65 };
+                // Damped off-road spring-damper normal force (heavy suspension bounce without sky-launching!).
+                // Cap per-point upward impulse so high-speed dune crests & rock grazes absorb cleanly.
+                let spring_mass = if mp.kind < 2 { WARTHOG_MASS * 0.72 } else { WARTHOG_MASS * 0.40 };
                 let n_force_mag = (spring_mass
                     * ((HALO_GRAVITY_TICK / WARTHOG_GROUND_DEPTH) * depth - n_vel * WARTHOG_GROUND_DAMP))
-                    .clamp(0.0, WARTHOG_MASS * 0.20);
+                    .clamp(0.0, WARTHOG_MASS * 0.055);
                 mp_force[0] += n[0] * n_force_mag;
                 mp_force[1] += n[1] * n_force_mag;
                 mp_force[2] += n[2] * n_force_mag;
@@ -1356,7 +1363,7 @@ impl World {
                 if mp.kind < 2 {
                     let fpar = mp.fpar;
                     let fperp = if handbrake && is_driven {
-                        if mp.kind == 1 { 0.14 } else { 0.55 }
+                        if mp.kind == 1 { 0.18 } else { 0.58 }
                     } else {
                         mp.fperp
                     };
@@ -1399,15 +1406,38 @@ impl World {
         ang_vel[1] += ang_accel[1];
         ang_vel[2] += ang_accel[2];
 
+        // Grounded chassis shock-absorber & anti-roll bar damping: settles off-road bounce smoothly
+        // and prevents accidental barrel-rolling during normal turns (explosions/cliffs still flip!).
+        if tires_on_ground >= 2 && !flipped_now && v.upending_ticks == 0 {
+            let w_roll = dot3(ang_vel, fwd) * 0.88;
+            let w_pitch = dot3(ang_vel, left) * 0.84;
+            let w_yaw = dot3(ang_vel, up);
+            ang_vel = [
+                fwd[0] * w_roll + left[0] * w_pitch + up[0] * w_yaw,
+                fwd[1] * w_roll + left[1] * w_pitch + up[1] * w_yaw,
+                fwd[2] * w_roll + left[2] * w_pitch + up[2] * w_yaw,
+            ];
+            if up[2] > 0.55 {
+                let upright_axis = cross3(up, [0.0, 0.0, 1.0]);
+                let stab_roll = dot3(upright_axis, fwd) * 0.004;
+                ang_vel[0] += fwd[0] * stab_roll;
+                ang_vel[1] += fwd[1] * stab_roll;
+                ang_vel[2] += fwd[2] * stab_roll;
+            }
+        } else if tires_on_ground == 0 {
+            // Mild aerodynamic tumble damping in mid-air so jumps feel heavy, never hyper-spinny
+            ang_vel = [ang_vel[0] * 0.965, ang_vel[1] * 0.965, ang_vel[2] * 0.985];
+        }
+
         // Safety velocity clamps (keeps wild multi-rocket blasts & sharp corners 100% stable, never NaN/explosive)
         let lv2 = dot3(lin_vel, lin_vel);
-        if lv2 > 0.65 * 0.65 {
-            let s = 0.65 / sqrtf_approx(lv2);
+        if lv2 > 0.50 * 0.50 {
+            let s = 0.50 / sqrtf_approx(lv2);
             lin_vel = [lin_vel[0] * s, lin_vel[1] * s, lin_vel[2] * s];
         }
         let av2 = dot3(ang_vel, ang_vel);
-        if av2 > 0.34 * 0.34 {
-            let s = 0.34 / sqrtf_approx(av2);
+        if av2 > 0.24 * 0.24 {
+            let s = 0.24 / sqrtf_approx(av2);
             ang_vel = [ang_vel[0] * s, ang_vel[1] * s, ang_vel[2] * s];
         }
 
@@ -1581,7 +1611,7 @@ impl World {
         // 8. Authentic 3-gear Halo CE Warthog RPM curve
         let post_spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
         if is_driven {
-            let norm_spd = (post_spd / 8.8).clamp(0.0, 1.0);
+            let norm_spd = (post_spd / 6.3).clamp(0.0, 1.0);
             let gear_rpm = if norm_spd < 0.34 {
                 0.24 + (norm_spd / 0.34) * 0.56
             } else if norm_spd < 0.68 {
@@ -1702,9 +1732,9 @@ impl World {
             v.flipped_ticks = 0;
         }
 
-        // 13. Roadkill splatter when moving fast (player > 2.8 wu/s, AI > 3.6 wu/s) — never splatters teammates!
+        // 13. Roadkill splatter when upright & moving fast (player > 2.8 wu/s, AI > 3.6 wu/s) — never splatters teammates or ejected flipped drivers!
         let splat_min_spd = if player_driving { 2.8f32 } else { 3.6f32 };
-        if post_spd > splat_min_spd {
+        if !v.is_flipped() && post_spd > splat_min_spd {
             let drv = if v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS {
                 Some(v.seats[0] as usize)
             } else {

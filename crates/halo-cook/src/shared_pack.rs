@@ -349,8 +349,10 @@ pub fn cook_shared_pack(
             buf.extend_from_slice(bytemuck::bytes_of(&pn));
         }
 
-        // Vertex-cluster dense FP weapon models (> 1,000 tris) to ~700 tris for PSP 480x272 screen
-        let filtered_tris: Vec<ModelTriangle> = if m.triangles.len() > 260 {
+        // Vertex-cluster dense legacy models (> 1,000 tris) for PSP 480x272 screen,
+        // EXCEPT Spartans (`ModelId::Cyborg`), which keep 100% of Bungie's watertight authored
+        // triangles so helmets, visors, chests, and arms have zero missing-polygon gaps!
+        let filtered_tris: Vec<ModelTriangle> = if *id != ModelId::Cyborg && m.triangles.len() > 260 {
             let extent = scale[0].max(scale[1]).max(scale[2]);
             let grid_res = if *_is_fp { 18.0 } else { 18.0 };
             let inv = grid_res / extent.max(1e-4);
@@ -544,7 +546,15 @@ pub fn cook_shared_pack(
         // Characters keep full PSP GE hardware 8-bone skinning (`PART_FLAG_SKINNED`) so distant
         // Marines, Grunts, Elites, Jackals, and Spartans animate naturally instead of freezing in T-pose!
         let (lod1_part_count, lod1_parts_offset, lod1_triangles, lod1_min_px) = if !*_is_fp && filtered_tris.len() >= 80 {
-            let simp_tris = crate::lod_simplify::simplify_model_triangles(&filtered_tris, 0.25);
+            // For Spartans, prefer Bungie's watertight authored low-detail LOD1 mesh over triangle-dropping simplification!
+            let simp_tris = if *id == ModelId::Cyborg {
+                map.extract_model_with_lod("characters\\cyborg\\cyborg", 0, 1)
+                    .filter(|lm| !lm.triangles.is_empty() && lm.nodes.len() == m.nodes.len())
+                    .map(|lm| lm.triangles)
+                    .unwrap_or_else(|| crate::lod_simplify::simplify_model_triangles(&filtered_tris, 0.45))
+            } else {
+                crate::lod_simplify::simplify_model_triangles(&filtered_tris, 0.25)
+            };
             let mut lod1_by_sh: BTreeMap<usize, Vec<&ModelTriangle>> = BTreeMap::new();
             for t in &simp_tris {
                 lod1_by_sh.entry(t.shader_index).or_default().push(t);

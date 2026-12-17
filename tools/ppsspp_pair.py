@@ -38,7 +38,7 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         shutil.copytree(source / 'ui', packs / 'ui', dirs_exist_ok=True)
         for code in ('beavercreek', 'bloodgulch'):
             shutil.copytree(source / code, packs / code, dirs_exist_ok=True)
-            cook(argparse.Namespace(map=code, bsp=0, props=False, shared=False,
+            cook(argparse.Namespace(map=code, bsp=0, props=False, shared=True,
                                     scripts=False, all=False), games[0])
         shutil.copytree(packs, games[1] / 'packs', dirs_exist_ok=True)
         print('[pair] Both private copies prepared at', root)
@@ -51,11 +51,9 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
             path.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pbp, path)
     if args.action == 'lan':
-        check_temp()
         launch_lan(args, sticks[0], emulator)
         return
     if args.action == 'online':
-        check_temp()
         launch_online(args, repo, sticks[0], emulator)
         return
     if args.action == 'relay-check':
@@ -456,14 +454,9 @@ def check(args, sticks, sockets, prefix=''):
     tap(1, 'down', 'down', 'cross', 'down', 'down', 'cross')
     time.sleep(4)
     snap('discovery')
+    # One-click Join: pressing Cross on the room skips peer selection & offer screens and lands straight in lobby!
     tap(1, 'cross')
-    time.sleep(2)
-    snap('peer')
-    tap(1, 'down', 'cross')
-    time.sleep(1.2)
-    snap('offer')
-    tap(1, 'cross')
-    time.sleep(1)
+    time.sleep(2.2)
     snap('room')
     tap(0, 'cross')
     tap(1, 'cross')

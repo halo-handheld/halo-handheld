@@ -193,10 +193,19 @@ fn bloodgulch_real_map_warthog_drives_bounces_and_never_clips() {
     let start_pos = w.vehicles[vi].pos;
 
     for t in 0..210 {
+        // Test planted driving across hills AND gentle S-turn weaving so it never tumbles/flies!
+        if t >= 90 && t < 135 {
+            w.bipeds[0].yaw = drive_yaw + 0.55;
+        } else if t >= 135 && t < 180 {
+            w.bipeds[0].yaw = drive_yaw - 0.45;
+        } else {
+            w.bipeds[0].yaw = drive_yaw;
+        }
         w.tick_controls_world(ControlValues { move_forward: 1.0, ..Default::default() }, col);
         let v = &w.vehicles[vi];
         assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite(), "NaN pos at t={t}");
         assert!(v.pos[2] > -8.0 && v.pos[2] < 40.0, "Warthog fell out of Blood Gulch at t={t}: pos={:?}", v.pos);
+        assert!(!v.is_flipped(), "Warthog must not flip during normal Blood Gulch driving/turns at t={t}! up={:?}", v.up);
         let spd = (v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]).sqrt();
         if spd > max_spd { max_spd = spd; }
         if v.pitch.abs() > max_pitch { max_pitch = v.pitch.abs(); }
@@ -212,7 +221,9 @@ fn bloodgulch_real_map_warthog_drives_bounces_and_never_clips() {
     eprintln!(
         "[BG_HOG] dist={dist:.1}wu max_spd={max_spd:.2}wu/s max_pitch={max_pitch:.2}rad max_roll={max_roll:.2}rad air_ticks={air_ticks} susp={susp_events} end_pos={end_pos:?}"
     );
-    assert!(max_spd >= 7.8, "Blood Gulch Warthog must hit >= 7.8 wu/s across canyon! got {max_spd:.2}");
-    assert!(dist >= 42.0, "Blood Gulch Warthog must cross >= 42 wu in 7s! got {dist:.1}");
-    assert!(max_pitch > 0.08, "Blood Gulch terrain must pitch the Warthog chassis naturally! max_pitch={max_pitch:.3}");
+    assert!(max_spd >= 5.5 && max_spd <= 8.2, "Blood Gulch Warthog should cruise heavier/slower (5.5..8.2 wu/s), got {max_spd:.2}");
+    assert!(dist >= 28.0, "Blood Gulch Warthog must cross >= 28 wu in 7s! got {dist:.1}");
+    assert!(max_pitch > 0.06, "Blood Gulch terrain must pitch the Warthog chassis naturally! max_pitch={max_pitch:.3}");
+    assert!(max_roll < 0.75, "Warthog must lean realistically without rolling uncontrollably! max_roll={max_roll:.3}");
+    assert!(air_ticks <= 25, "Warthog must stay planted rather than flying skyward on hills! air_ticks={air_ticks}");
 }

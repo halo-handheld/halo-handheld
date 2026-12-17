@@ -411,3 +411,45 @@ fn mp08e_playable_lobby_starts_load_cancels_and_restarts_with_fresh_ticket() {
     assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
     assert!(calls().ends_with(&CLEAN));
 }
+
+#[test]
+fn mp08e_playable_guest_one_click_join_skips_peer_and_offer_screens() {
+    let _guard = setup();
+    let mut scratch = Scratch::new();
+    install(None);
+    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u16::MAX, false);
+    let mut network = Network::attach(&mut menu, Platform::new(&mut scratch));
+    network = network.with_play(&mut menu);
+    let mut ui = Console { menu, network, now: 0, font: None };
+    let mut server = Admission::new(content(), 55);
+    let mut room = Lobby::new();
+
+    // Navigate to Join Ad Hoc -> Scan -> Discover room -> press CROSS ONCE!
+    ui.start(false);
+    assert!(ui.has("SCANNING FOR ROOMS"));
+    device(|d| {
+        d.found = vec![(FIRST, 0)];
+        d.peers = vec![(REMOTE.mac, b"HOST", NOW_US)];
+    });
+    handler().fire(3, 0);
+    ui.frame(0);
+    assert!(ui.has("AD HOC ROOMS"));
+
+    // Single CROSS on the room enters connecting -> auto-contacts host -> auto-accepts offer -> lands in lobby!
+    ui.tap(CROSS);
+    assert!(!ui.has("CHOOSE HOST"), "must skip manual peer selection");
+    ui.frame(0); // Step::Live sends Join packet
+    // Host receives Join -> replies with Offer
+    receive(server.receive(&mut room, LOCAL, ui.now, &sent()).unwrap().unwrap());
+    ui.frame(0);
+    assert!(!ui.has("ACCEPT MATCH"), "must never stop on manual Accept Match screen");
+    // Next frame auto-accepts Offer -> Host confirms seat
+    ui.frame(0);
+    receive(server.receive(&mut room, LOCAL, ui.now, &sent()).unwrap().unwrap());
+    ui.frame(0);
+    assert!(ui.has("READY") && ui.has("VIEW RULES") && !ui.has("UNREADY"));
+
+    // One CROSS readies up cleanly
+    ui.tap(CROSS);
+    assert!(ui.has("UNREADY"));
+}

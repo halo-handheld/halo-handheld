@@ -307,21 +307,33 @@ impl<B: Backend> Network<B> {
                     Stage::Scanning | Stage::Connecting => {}
                     Stage::Rooms => {
                         let new = view.page != Page::Rooms;
-                        if new {
+                        if new || now.wrapping_sub(self.refreshed) >= REFRESH_MS {
+                            let old = self.list.selected();
+                            let was_empty = self.list.len == 0;
                             self.list = List::empty();
                             adapter.rooms(|r| self.list.push(Key::Room(r.key), r.name, r.detail));
-                            self.list.index = (self.list.len > 0).then_some(0);
+                            self.list.index = if let Some(old) = old {
+                                self.list.items.iter().position(|r| r.is_some_and(|p| p.key == old.key))
+                                    .or_else(|| (self.list.len > 0).then_some(0))
+                            } else {
+                                (self.list.len > 0).then_some(0)
+                            };
+                            self.refreshed = now;
                             view.page = Page::Rooms;
+                            if was_empty && self.list.len > 0 && !new {
+                                view.pressed &= !btn::CROSS;
+                            }
                         }
                         if self.list.present(view, view.pressed) {
                             menu.last_sfx = MenuSfx::Cursor;
-                        } else if !new && confirm {
+                        } else if !new && (view.pressed & btn::CROSS != 0) {
                             if let Some(Listing { key: Key::Room(key), name, .. }) = self.list.selected() {
                                 adapter.join(key, now).map_err(B::explain)?;
                                 view.code = name;
                                 view.page = Page::Connecting;
                                 menu.last_sfx = MenuSfx::Forward;
                                 self.list = List::empty();
+                                self.refreshed = 0;
                             }
                         }
                     }
@@ -340,6 +352,28 @@ impl<B: Backend> Network<B> {
                         menu.room = Some((room, controller));
                         view.page = Page::Room;
                         return Ok(Step::Live(link));
+                    }
+                    Stage::Connected if self.playable => {
+                        // Streamlined playable join: skip manual peer selection and auto-contact the room's host!
+                        let mut first_peer = None;
+                        adapter.peers(|p| {
+                            if first_peer.is_none() {
+                                first_peer = Some(p.key);
+                            }
+                        }).map_err(B::explain)?;
+                        if let Some(dst) = first_peer {
+                            let guest = Guest::new(dst, content, self.backend.seed().max(1), now)
+                                .map_err(|_| "FAILED TO JOIN")?
+                                .with_loader();
+                            let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
+                            let mut controller = Controller::new(Seat::Guest, input);
+                            controller.restrict(content);
+                            controller.set_playable(self.playable);
+                            menu.room = Some((Lobby::new(), controller));
+                            view.page = Page::Contact;
+                            return Ok(Step::Live(link));
+                        }
+                        view.page = Page::Connecting;
                     }
                     Stage::Connected => {
                         let new = view.page != Page::Peers;
@@ -394,7 +428,9 @@ impl<B: Backend> Network<B> {
                             status_err = Some(super::view::block_message(reason));
                         }
                     }
-                    let accept = confirm && matches!(view.page, Page::Offer(_));
+                    let auto_accept = self.playable
+                        && matches!(link.peer(), Peer::Guest(g) if matches!(g.phase(), Phase::Offered(_)));
+                    let accept = auto_accept || (confirm && matches!(view.page, Page::Offer(_)));
                     link.tick(room, now, accept).map_err(B::explain)?;
                     if room.loading() {
                         self.reported_failure = None;
@@ -415,7 +451,9 @@ impl<B: Backend> Network<B> {
                         }
                         Peer::Guest(guest) => match guest.phase() {
                             Phase::Joining => view.page = Page::Contact,
-                            Phase::Offered(rules) => view.page = Page::Offer(rules),
+                            Phase::Offered(rules) => {
+                                view.page = if self.playable { Page::Accepting } else { Page::Offer(rules) };
+                            }
                             Phase::Accepting(_) => view.page = Page::Accepting,
                             Phase::Joined if view.page != Page::Room => {
                                 // Do not carry the Accept edge into Ready.

@@ -56,6 +56,7 @@ pub struct HudViewContext {
     pub up: [f32; 3],
     pub half_tan_y: f32,
     pub nav_target: Option<[f32; 3]>,
+    pub hover_world_pos: Option<[f32; 3]>,
 }
 
 /// Draw the full authentic Halo CE Visor HUD over the 3D scene.
@@ -690,7 +691,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     }
 
     // ---------------------------------------------------------------------
-    // 8b. Halo 2-Style Reticle Player-Name Hover (Centered Above Crosshair, Smooth Fade-Out)
+    // 8b. 3D Head-Anchored Player Nametag (Floats Above Target's Head, Smooth Fade-Out)
     // ---------------------------------------------------------------------
     if world.reticle_hover_alpha > 0.02
         && p.health > 0.0
@@ -698,34 +699,41 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         && !world.fp_weapon.unarmed
         && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair)
     {
-        use pack_format::campaign::MP_BOT_NAMES;
-        let is_ad_hoc_duel = world.mp_config.team1_bots == 0
-            && world.mp_config.team2_bots == 0
-            && world.bipeds[0].is_player
-            && world.bipeds[1].is_player;
-        let hover_name = if is_ad_hoc_duel {
-            if world.player_index == 0 { "GUEST" } else { "HOST" }
-        } else {
-            MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
-        };
-        let hover_r_half: i16 = if in_veh.is_some() {
-            20
-        } else {
-            match w.kind {
-                WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => 18,
-                WeaponKind::Pistol => if p.scoped { 10 } else { 12 },
-                WeaponKind::SniperRifle => 10,
-                WeaponKind::Needler => 17,
-                WeaponKind::RocketLauncher => 20,
+        if let Some(hpos) = ctx.hover_world_pos {
+            let rel = [
+                hpos[0] - ctx.cam_pos[0],
+                hpos[1] - ctx.cam_pos[1],
+                hpos[2] - ctx.cam_pos[2],
+            ];
+            let z = rel[0] * ctx.fwd[0] + rel[1] * ctx.fwd[1] + rel[2] * ctx.fwd[2];
+            if z > 0.18 {
+                let x = rel[0] * ctx.right[0] + rel[1] * ctx.right[1] + rel[2] * ctx.right[2];
+                let y = rel[0] * ctx.up[0] + rel[1] * ctx.up[1] + rel[2] * ctx.up[2];
+                let hty = ctx.half_tan_y.max(0.05);
+                let htx = hty * (480.0 / 272.0);
+                let sx = 240.0 + (x / (z * htx)) * 240.0;
+                let sy = 136.0 - (y / (z * hty)) * 136.0;
+                if sx >= -30.0 && sx <= 510.0 && sy >= 18.0 && sy <= 254.0 {
+                    use pack_format::campaign::MP_BOT_NAMES;
+                    let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+                        && world.mp_config.team2_bots == 0
+                        && world.bipeds[0].is_player
+                        && world.bipeds[1].is_player;
+                    let hover_name = if is_ad_hoc_duel {
+                        if world.player_index == 0 { "GUEST" } else { "HOST" }
+                    } else {
+                        MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
+                    };
+                    let tw = ((measure_text(hover_name, false) as i32 * 78) / 100) as i16;
+                    let nx = ((sx as i16) - tw / 2).clamp(8, 472 - tw.max(1));
+                    let ny = ((sy as i16) - 10).clamp(24, 242);
+                    let alpha = ((world.reticle_hover_alpha.clamp(0.0, 1.0) * 244.0) as u32) << 24;
+                    // Authentic Halo luminous icy sky-blue for teammates (`#94D4FF`), crisp Halo coral-red for enemies (`#FF8478`)
+                    let rgb = if world.reticle_hover_friendly { 0x00FF_D494 } else { 0x0078_84FF };
+                    draw_text_hud_compact(nx, ny, alpha | rgb, hover_name);
+                }
             }
-        };
-        let tw = ((measure_text(hover_name, false) as i32 * 78) / 100) as i16;
-        let nx = (240 - tw / 2).clamp(12, 468 - tw.max(1));
-        let ny = (136 - hover_r_half - 13).max(42);
-        let alpha = ((world.reticle_hover_alpha.clamp(0.0, 1.0) * 244.0) as u32) << 24;
-        // Authentic Halo 2 luminous icy sky-blue for teammates (`#94D4FF`), crisp Halo coral-red for enemies (`#FF8478`)
-        let rgb = if world.reticle_hover_friendly { 0x00FF_D494 } else { 0x0078_84FF };
-        draw_text_hud_compact(nx, ny, alpha | rgb, hover_name);
+        }
     }
 
     // ---------------------------------------------------------------------
