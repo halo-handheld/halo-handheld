@@ -14,6 +14,7 @@ python3 tools/dev.py pair run
 3. **Both windows:** press `X` to `READY`.
 4. **Left window (Host):** press `START` (or `Start Match`) to begin synchronized loading, the 3-second countdown, and live 1v1 Slayer!
 5. To rebuild the `--duel` EBOOT into the private pair after code edits: `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py pair build`. To run the automated end-to-end verification: `python3 tools/dev.py pair check`.
+6. To play **Real PSP ↔ Mac PPSSPP** over your home Wi-Fi (auto-detects your Mac LAN IP, enables PPSSPP's built-in PRO Ad Hoc server with `PortOffset = 0`, and keeps your normal PPSSPP config untouched): `python3 tools/dev.py pair lan` (optional `--ip <addr>` override).
 
 ## MP-08e · Device cancellable loader, live 1v1 duel loop & PPSSPP pair
 
