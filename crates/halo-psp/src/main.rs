@@ -1650,6 +1650,7 @@ unsafe fn psp_main_inner() {
             if menu.screen != MenuScreen::AdHocLobby
                 && duel_session.is_idle()
                 && !multiplayer.has_live_link()
+                && !adhoc::is_open_in_flight()
                 && boot_mem.is_net_compact()
             {
                 let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
@@ -2209,12 +2210,15 @@ unsafe fn psp_main_inner() {
             let m = mission_by_id(target_mid);
             let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id);
             let drained = streamer.drain_for_reload();
-            if drained && boot_mem.is_net_compact() {
+            if drained && boot_mem.is_net_compact() && !adhoc::is_open_in_flight() {
                 let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
                 streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
             }
             let failure = 'launch: {
                 if !drained { break 'launch Some("BSP READER BUSY"); }
+                if campaign && boot_mem.is_net_compact() {
+                    break 'launch Some("NETWORK BUSY - RETRY");
+                }
                 if shared_buf_ptr.is_null() || audio_bank_ptr.is_null() {
                     break 'launch Some("INSUFFICIENT RAM");
                 }

@@ -25,6 +25,8 @@ const PRODUCT: [u8; 9] = *b"HBMP00001";
 const MAX_ROOMS: usize = 16;
 const TIMEOUT_MS: u32 = 10_000;
 #[cfg(target_os = "psp")]
+const OPEN_TIMEOUT_MS: u32 = 15_000;
+#[cfg(target_os = "psp")]
 const _: [(); 28] = [(); size_of::<Scan>()];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,15 +273,171 @@ impl Drop for Stack {
     }
 }
 
+#[cfg(target_os = "psp")]
+mod async_open {
+    use super::{checked, group_name, trace_mp, trace_mp_rc, Error, Result, Stack};
+    use core::{
+        ffi::c_void,
+        ptr,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+    use psp::sys::{self, ThreadAttributes};
+
+    const IDLE: u32 = 0;
+    const RUNNING: u32 = 1;
+    const READY: u32 = 2;
+    const CANCELLED: u32 = 3;
+
+    #[derive(Clone, Copy)]
+    pub enum Request {
+        Host(u32),
+        Scan,
+    }
+
+    static STATE: AtomicU32 = AtomicU32::new(IDLE);
+    static mut REQ: Request = Request::Scan;
+    static mut RES: Option<Result<Stack>> = None;
+
+    pub fn is_in_flight() -> bool {
+        STATE.load(Ordering::Acquire) != IDLE
+    }
+
+    pub fn start(req: Request) -> Result<()> {
+        STATE
+            .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
+        unsafe {
+            *(&raw mut REQ) = req;
+            *(&raw mut RES) = None;
+            let tid = sys::sceKernelCreateThread(
+                b"halo_net_open\0".as_ptr(),
+                worker_entry,
+                34, // slightly lower priority than main_thread (32) so UI/[O]/HOME stay responsive
+                32 * 1024,
+                ThreadAttributes::USER,
+                ptr::null_mut(),
+            );
+            if tid.0 < 0 {
+                STATE.store(IDLE, Ordering::Release);
+                return Err(Error::Sdk("open_thread", tid.0));
+            }
+            let rc = sys::sceKernelStartThread(tid, 0, ptr::null_mut());
+            if rc < 0 {
+                let _ = sys::sceKernelDeleteThread(tid);
+                STATE.store(IDLE, Ordering::Release);
+                return Err(Error::Sdk("open_start", rc));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn poll() -> Option<Result<Stack>> {
+        if STATE.load(Ordering::Acquire) != READY {
+            return None;
+        }
+        let result = unsafe { (*(&raw mut RES)).take() };
+        STATE.store(IDLE, Ordering::Release);
+        result
+    }
+
+    pub fn cancel() {
+        match STATE.compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                trace_mp(false, "open cancel requested");
+            }
+            Err(READY) => {
+                // Worker finished right before cancel; drop the opened Stack cleanly here.
+                let _ = unsafe { (*(&raw mut RES)).take() };
+                STATE.store(IDLE, Ordering::Release);
+            }
+            Err(_) => {}
+        }
+    }
+
+    unsafe extern "C" fn worker_entry(_args: usize, _argp: *mut c_void) -> i32 {
+        let req = *(&raw const REQ);
+        let outcome = (|| -> Result<Stack> {
+            let mut stack = Stack::open()?;
+            match req {
+                Request::Host(code) => {
+                    let mut name = [0u8; 9];
+                    name[..8].copy_from_slice(&group_name(code));
+                    trace_mp(false, "sceNetAdhocctlCreate...");
+                    let rc = sys::sceNetAdhocctlCreate(name.as_ptr());
+                    trace_mp_rc("sceNetAdhocctlCreate", rc);
+                    checked("create", rc)?;
+                }
+                Request::Scan => {
+                    trace_mp(false, "sceNetAdhocctlScan...");
+                    let rc = sys::sceNetAdhocctlScan();
+                    trace_mp_rc("sceNetAdhocctlScan", rc);
+                    checked("scan", rc)?;
+                }
+            }
+            stack.active = true;
+            Ok(stack)
+        })();
+        *(&raw mut RES) = Some(outcome);
+        if STATE
+            .compare_exchange(RUNNING, READY, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Main thread cancelled or timed out while we were blocked (e.g., inside atpro.prx).
+            trace_mp(false, "open worker unwinding after cancel");
+            let _ = (*(&raw mut RES)).take();
+            STATE.store(IDLE, Ordering::Release);
+        }
+        sys::sceKernelExitDeleteThread(0);
+        0
+    }
+}
+
+#[cfg(target_os = "psp")]
+pub fn is_open_in_flight() -> bool {
+    async_open::is_in_flight()
+}
+
+#[cfg(not(target_os = "psp"))]
+#[allow(dead_code)]
+pub fn is_open_in_flight() -> bool {
+    false
+}
+
 pub struct Radio {
     stack: Option<Stack>,
+    opening: bool,
     phase: Phase,
     since: u32,
     rooms: [Room; MAX_ROOMS],
     count: usize,
 }
 
+impl Drop for Radio {
+    fn drop(&mut self) {
+        #[cfg(target_os = "psp")]
+        if self.opening {
+            async_open::cancel();
+            self.opening = false;
+        }
+    }
+}
+
 impl Radio {
+    #[cfg(target_os = "psp")]
+    pub fn host(code: u32, now_ms: u32) -> Result<Self> {
+        wlan()?;
+        async_open::start(async_open::Request::Host(code))?;
+        Ok(Self {
+            stack: None,
+            opening: true,
+            phase: Phase::Connecting,
+            since: now_ms,
+            rooms: [Room::default(); MAX_ROOMS],
+            count: 0,
+        })
+    }
+
+    #[cfg(not(target_os = "psp"))]
     pub fn host(code: u32, now_ms: u32) -> Result<Self> {
         let mut stack = Stack::open()?;
         let mut name = [0; 9];
@@ -292,6 +450,21 @@ impl Radio {
         Ok(Self::new(stack, Phase::Connecting, now_ms))
     }
 
+    #[cfg(target_os = "psp")]
+    pub fn scan(now_ms: u32) -> Result<Self> {
+        wlan()?;
+        async_open::start(async_open::Request::Scan)?;
+        Ok(Self {
+            stack: None,
+            opening: true,
+            phase: Phase::Scanning,
+            since: now_ms,
+            rooms: [Room::default(); MAX_ROOMS],
+            count: 0,
+        })
+    }
+
+    #[cfg(not(target_os = "psp"))]
     pub fn scan(now_ms: u32) -> Result<Self> {
         let mut stack = Stack::open()?;
         trace_mp(false, "sceNetAdhocctlScan...");
@@ -302,8 +475,9 @@ impl Radio {
         Ok(Self::new(stack, Phase::Scanning, now_ms))
     }
 
+    #[cfg(not(target_os = "psp"))]
     fn new(stack: Stack, phase: Phase, since: u32) -> Self {
-        Self { stack: Some(stack), phase, since, rooms: [Room::default(); MAX_ROOMS], count: 0 }
+        Self { stack: Some(stack), opening: false, phase, since, rooms: [Room::default(); MAX_ROOMS], count: 0 }
     }
 
     pub fn rooms(&self) -> &[Room] {
@@ -338,6 +512,31 @@ impl Radio {
     /// Call once per menu frame with a wrapping monotonic millisecond clock.
     /// A fatal error releases the stack even if the menu retains this object.
     pub fn poll(&mut self, now_ms: u32) -> Result<Phase> {
+        #[cfg(target_os = "psp")]
+        if self.opening {
+            wlan()?;
+            if let Some(res) = async_open::poll() {
+                self.opening = false;
+                match res {
+                    Ok(stack) => {
+                        self.stack = Some(stack);
+                        self.since = now_ms;
+                    }
+                    Err(err) => {
+                        self.count = 0;
+                        return Err(err);
+                    }
+                }
+            } else if now_ms.wrapping_sub(self.since) >= OPEN_TIMEOUT_MS {
+                async_open::cancel();
+                self.opening = false;
+                self.count = 0;
+                trace_mp(false, "open timeout (15s)");
+                return Err(Error::Timeout);
+            } else {
+                return Ok(self.phase);
+            }
+        }
         let result = self.advance(now_ms);
         if result.is_err() {
             self.count = 0;
