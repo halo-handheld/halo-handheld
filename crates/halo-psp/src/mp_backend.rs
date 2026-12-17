@@ -1,6 +1,8 @@
 //! Console services for the shared lobby UI. Only the explicit Host and Join
 //! actions enter preflight. WLAN opens in a subsequent menu frame.
-use crate::{adhoc::{Error, Radio}, mp_content::{Catalog, Failure, Problem}};
+use crate::{adhoc::Error, mp_content::{Catalog, Failure, Problem}};
+#[cfg(not(target_os = "psp"))]
+use crate::adhoc::Radio;
 use halo_menu::lobby::network::Backend;
 use halo_net::lobby::{Manifest, Map};
 use psp::sys;
@@ -38,6 +40,9 @@ fn problem(issue: Problem) -> &'static str {
 }
 
 impl Backend for Platform<'_> {
+    #[cfg(target_os = "psp")]
+    type Adapter = crate::radio::DeviceRadio;
+    #[cfg(not(target_os = "psp"))]
     type Adapter = Radio;
 
     fn prepare(&mut self) -> Result<Manifest, &'static str> {
@@ -71,7 +76,7 @@ impl Backend for Platform<'_> {
             Error::BadPeers | Error::BadScan => "BAD NETWORK LIST - RETRY",
             Error::InvalidSelection | Error::InvalidPeer => "PLAYER OR ROOM HAS LEFT",
             Error::Protocol(_) => "LOBBY PROTOCOL ERROR",
-            Error::ControlFailed => "AD HOC CONNECTION FAILED",
+            Error::ControlFailed => "NETWORK CONNECTION FAILED",
             Error::Sdk("scan" | "results" | "peers", _) => "NETWORK SEARCH FAILED",
             Error::Sdk("create", _) => "CANNOT CREATE ROOM",
             Error::Sdk("join", _) => "CANNOT JOIN ROOM",

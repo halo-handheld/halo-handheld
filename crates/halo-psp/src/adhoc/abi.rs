@@ -54,6 +54,7 @@ unsafe extern "C" {
     static __sceNetInit_stub: u8;
     static __sceNetAdhocPdpRecv_stub: u8;
     static __sceNetAdhocPdpSend_stub: u8;
+    static __sceNetInetSetsockopt_stub: u8;
     fn halo_net_i5(a: u32, b: u32, c: u32, d: u32, e: u32, stub: *const u8) -> i32;
     fn halo_net_i7(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, stub: *const u8) -> i32;
 }
@@ -67,6 +68,26 @@ pub unsafe fn sceNetInit(pool: i32, priority: i32, stack: i32, intr_priority: i3
             intr_priority as u32,
             intr_stack as u32,
             &raw const __sceNetInit_stub,
+        )
+    }
+}
+
+#[allow(dead_code)]
+pub unsafe fn sceNetInetSetsockopt(
+    sock: i32,
+    level: i32,
+    opt_name: i32,
+    opt_val: *const c_void,
+    opt_len: u32,
+) -> i32 {
+    unsafe {
+        halo_net_i5(
+            sock as u32,
+            level as u32,
+            opt_name as u32,
+            opt_val as u32,
+            opt_len,
+            &raw const __sceNetInetSetsockopt_stub,
         )
     }
 }

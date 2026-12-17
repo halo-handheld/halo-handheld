@@ -9,6 +9,10 @@
 #![cfg_attr(not(feature = "profiler"), allow(unused))]
 
 mod adhoc;
+#[cfg(target_os = "psp")]
+mod inet;
+#[cfg(target_os = "psp")]
+mod radio;
 mod mp_backend;
 mod mp_content;
 mod mp_session;
@@ -1651,7 +1655,7 @@ unsafe fn psp_main_inner() {
                     draw_fb_parity = !draw_fb_parity;
                     ge_in_flight = false;
                 }
-                if !boot_mem.is_net_compact() && streamer.drain_for_reload() {
+                if !boot_mem.full_40mb && !boot_mem.is_net_compact() && streamer.drain_for_reload() {
                     tex_pixel_ptrs.fill(ptr::null());
                     loaded_nav_nodes = 0;
                     let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.enter_net_mode();

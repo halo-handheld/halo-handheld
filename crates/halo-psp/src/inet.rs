@@ -1,0 +1,840 @@
+//! Native PSP Infrastructure Wi-Fi UDP relay client (`sceNetApctl` + `sceNetInet`).
+//!
+//! Connects directly to `halo-relay` over standard UDP (no `atpro.prx` / PRO Online
+//! plugin required, keeping full 64 MB user RAM on PSP-2000/3000/Go). Completely
+//! non-blocking on the 30 Hz main loop so `[O] CANCEL` and `HOME` always respond.
+
+use crate::adhoc::{abi, group_name, Error};
+use core::ffi::c_void;
+use halo_net::discovery::{Discovery, Label, Listing, Stage};
+use halo_net::relay::{
+    decode_server, encode_client, parse_relay_config, ClientMsg, PeerEntry, RelayConfig,
+    RoomEntry, ServerMsg, MAX_FRAME, MAX_PEERS, MAX_ROOMS,
+};
+use halo_net::transport::{Fault, Received, Transport, RECEIVE_CAP};
+use psp::sys::{
+    self, ApctlState, IoOpenFlags, NetModule, NetParam, SystemParamId, UtilityNetData,
+};
+
+const AF_INET: i32 = 2;
+const SOCK_DGRAM: i32 = 2;
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_NONBLOCK: i32 = 0x1009;
+const MSG_DONTWAIT: i32 = 0x80;
+
+const AP_CONNECT_TIMEOUT_MS: u32 = 15_000;
+const SERVER_CONNECT_TIMEOUT_MS: u32 = 8_000;
+const SERVER_ALIVE_TIMEOUT_MS: u32 = 10_000;
+const HEARTBEAT_MS: u32 = 450;
+const SCAN_RETRY_MS: u32 = 400;
+
+const RELAY_CFG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/relay.txt\0";
+
+// Static RX staging ring for data frames received during `poll()`/`maintain()` so
+// `OnlineRadio` stays small on the PSP stack while never dropping a game packet.
+const RX_RING_CAP: usize = 4;
+struct RxSlot {
+    used: bool,
+    src_id: u32,
+    len: usize,
+    data: [u8; RECEIVE_CAP],
+}
+static mut RX_RING: [RxSlot; RX_RING_CAP] = [
+    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
+    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
+    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
+    RxSlot { used: false, src_id: 0, len: 0, data: [0; RECEIVE_CAP] },
+];
+static mut RX_HEAD: usize = 0;
+static mut RX_TAIL: usize = 0;
+
+unsafe fn rx_ring_clear() {
+    for s in &mut *(&raw mut RX_RING) {
+        s.used = false;
+        s.len = 0;
+    }
+    *(&raw mut RX_HEAD) = 0;
+    *(&raw mut RX_TAIL) = 0;
+}
+
+unsafe fn rx_ring_push(src_id: u32, payload: &[u8]) {
+    if payload.is_empty() || payload.len() > RECEIVE_CAP {
+        return;
+    }
+    let tail = *(&raw const RX_TAIL);
+    let ring = &mut *(&raw mut RX_RING);
+    let slot = &mut ring[tail];
+    if slot.used {
+        return; // Ring full; report as packet loss.
+    }
+    slot.src_id = src_id;
+    slot.len = payload.len();
+    slot.data[..payload.len()].copy_from_slice(payload);
+    slot.used = true;
+    *(&raw mut RX_TAIL) = (tail + 1) % RX_RING_CAP;
+}
+
+unsafe fn rx_ring_pop(out: &mut [u8; RECEIVE_CAP]) -> Option<(u32, usize)> {
+    let head = *(&raw const RX_HEAD);
+    let ring = &mut *(&raw mut RX_RING);
+    let slot = &mut ring[head];
+    if !slot.used {
+        return None;
+    }
+    let src = slot.src_id;
+    let len = slot.len;
+    out[..len].copy_from_slice(&slot.data[..len]);
+    slot.used = false;
+    *(&raw mut RX_HEAD) = (head + 1) % RX_RING_CAP;
+    Some((src, len))
+}
+
+fn trace_inet(truncate: bool, msg: &str) {
+    let flags = if truncate {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+    } else {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+    };
+    unsafe {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/mp_trace.txt\0".as_ptr(), flags, 0o777);
+        if fd.0 >= 0 {
+            let _ = sys::sceIoWrite(fd, msg.as_ptr() as *const c_void, msg.len());
+            let _ = sys::sceIoWrite(fd, b"\n".as_ptr() as *const c_void, 1);
+            let _ = sys::sceIoClose(fd);
+        }
+    }
+}
+
+fn trace_inet_rc(stage: &str, rc: i32) {
+    use core::fmt::Write;
+    let mut buf = halo_prof::StackBuf::<96>::new();
+    let _ = write!(buf, "inet {stage} rc=0x{:08x} ({rc})", rc as u32);
+    trace_inet(false, buf.as_str());
+}
+
+/// Read `ms0:/PSP/GAME/HALO/relay.txt` if present and valid.
+pub fn load_relay_config() -> Option<RelayConfig> {
+    unsafe {
+        let fd = sys::sceIoOpen(RELAY_CFG_PATH.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        if fd.0 < 0 {
+            return None;
+        }
+        let mut raw = [0u8; 256];
+        let n = sys::sceIoRead(fd, raw.as_mut_ptr().cast(), raw.len() as u32);
+        let _ = sys::sceIoClose(fd);
+        if n <= 0 {
+            return None;
+        }
+        parse_relay_config(&raw[..(n as usize).min(raw.len())])
+    }
+}
+
+fn check_wlan() -> Result<(), Error> {
+    let sw = unsafe { sys::sceWlanGetSwitchState() };
+    if sw < 0 {
+        return Err(Error::Sdk("WLAN", sw));
+    }
+    if sw == 0 {
+        return Err(Error::WlanOff);
+    }
+    Ok(())
+}
+
+fn pick_ap_index(cfg: &RelayConfig, after_idx: i32) -> i32 {
+    if (1..=10).contains(&cfg.ap_index) {
+        return cfg.ap_index;
+    }
+    let mut first_valid = 0i32;
+    let start = (after_idx + 1).clamp(1, 11);
+    for idx in start..=10 {
+        let exists = unsafe { sys::sceUtilityCheckNetParam(idx) } == 0;
+        if !exists {
+            continue;
+        }
+        if first_valid == 0 {
+            first_valid = idx;
+        }
+        if cfg.ap_ssid_len > 0 {
+            let mut data = UtilityNetData { as_string: [0u8; 128] };
+            let rc = unsafe { sys::sceUtilityGetNetParam(idx, NetParam::Ssid, &mut data) };
+            if rc == 0 {
+                let s = unsafe { &data.as_string };
+                let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+                if &s[..end] == &cfg.ap_ssid[..cfg.ap_ssid_len] {
+                    return idx;
+                }
+            }
+        }
+    }
+    if first_valid != 0 {
+        first_valid
+    } else if after_idx == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn read_local_nickname() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut raw = [0u8; 64];
+    let rc = unsafe {
+        sys::sceUtilityGetSystemParamString(
+            SystemParamId::StringNickname,
+            raw.as_mut_ptr(),
+            raw.len() as i32,
+        )
+    };
+    if rc == 0 && raw[0] != 0 {
+        for (dst, &c) in out.iter_mut().zip(raw.iter()) {
+            if c == 0 {
+                break;
+            }
+            *dst = if (32..=126).contains(&c) { c } else { b'?' };
+        }
+        if out[0] != 0 {
+            return out;
+        }
+    }
+    out[..3].copy_from_slice(b"PSP");
+    out
+}
+
+fn make_client_id(seed: u32) -> u32 {
+    let mut mac8 = [0u8; 8];
+    let _ = unsafe { sys::sceWlanGetEtherAddr(mac8.as_mut_ptr()) };
+    let t = unsafe { sys::sceKernelGetSystemTimeLow() };
+    let m0 = u32::from_le_bytes([mac8[0], mac8[1], mac8[2], mac8[3]]);
+    let m1 = u32::from_le_bytes([mac8[4], mac8[5], 0x5A, 0xA5]);
+    let mixed = m0 ^ m1.rotate_left(13) ^ t ^ seed.wrapping_mul(0x9E37_79B9);
+    if mixed == 0 { 1 } else { mixed }
+}
+
+fn format_id_label(id: u32) -> Label {
+    let mut out = *b"ID 00000000";
+    let hex = b"0123456789ABCDEF";
+    for i in 0..8 {
+        out[3 + i] = hex[((id >> (28 - i * 4)) & 0xF) as usize];
+    }
+    Label::new(&out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Host([u8; 8]),
+    Scanner,
+    Guest([u8; 8]),
+}
+
+struct InetStack {
+    common: bool,
+    inet_mod: bool,
+    net: bool,
+    inet: bool,
+    apctl: bool,
+    ap_connecting: bool,
+    ap_idx: i32,
+    ap_seen_active: bool,
+    sock: Option<i32>,
+    client_id: u32,
+}
+
+impl InetStack {
+    fn open(cfg: &RelayConfig, client_id: u32) -> Result<Self, Error> {
+        {
+            use core::fmt::Write;
+            let (free_kb, max_kb) = crate::memory::BootMemory::kernel_free_kb();
+            let mut buf = halo_prof::StackBuf::<128>::new();
+            let _ = write!(
+                buf,
+                "inet open start free_kb={free_kb} max_kb={max_kb} srv={}.{}.{}.{}:{}",
+                cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3], cfg.port
+            );
+            trace_inet(true, buf.as_str());
+        }
+        check_wlan()?;
+        let mut s = Self {
+            common: false,
+            inet_mod: false,
+            net: false,
+            inet: false,
+            apctl: false,
+            ap_connecting: false,
+            ap_idx: 0,
+            ap_seen_active: false,
+            sock: None,
+            client_id,
+        };
+        unsafe {
+            let rc = sys::sceUtilityLoadNetModule(NetModule::NetCommon);
+            trace_inet_rc("load_common", rc);
+            if rc < 0 { return Err(Error::Sdk("common", rc)); }
+            s.common = true;
+
+            let rc = sys::sceUtilityLoadNetModule(NetModule::NetInet);
+            trace_inet_rc("load_inet", rc);
+            if rc < 0 { return Err(Error::Sdk("module", rc)); }
+            s.inet_mod = true;
+
+            let rc = abi::sceNetInit(256 * 1024, 42, 4096, 42, 4096);
+            trace_inet_rc("sceNetInit", rc);
+            if rc < 0 { return Err(Error::Sdk("net", rc)); }
+            s.net = true;
+
+            let rc = sys::sceNetInetInit();
+            trace_inet_rc("sceNetInetInit", rc);
+            if rc < 0 { return Err(Error::Sdk("adhoc", rc)); }
+            s.inet = true;
+
+            let rc = sys::sceNetApctlInit(0x4000, 0x30);
+            trace_inet_rc("sceNetApctlInit", rc);
+            if rc < 0 { return Err(Error::Sdk("control", rc)); }
+            s.apctl = true;
+
+            let ap_idx = pick_ap_index(cfg, 0);
+            s.ap_idx = ap_idx;
+            let mut st = ApctlState::Disconnected;
+            let _ = sys::sceNetApctlGetState(&mut st);
+            if matches!(st, ApctlState::GotIp) {
+                trace_inet(false, "inet apctl already GotIp");
+                s.ap_connecting = true;
+            } else {
+                trace_inet_rc("ap_idx", ap_idx);
+                let rc = sys::sceNetApctlConnect(ap_idx);
+                trace_inet_rc("sceNetApctlConnect", rc);
+                if rc < 0 { return Err(Error::Sdk("create", rc)); }
+                s.ap_connecting = true;
+            }
+        }
+        Ok(s)
+    }
+
+    fn try_next_ap(&mut self, cfg: &RelayConfig) -> bool {
+        if cfg.ap_index != 0 || cfg.ap_ssid_len != 0 {
+            return false;
+        }
+        let next = pick_ap_index(cfg, self.ap_idx);
+        if next == 0 {
+            return false;
+        }
+        self.ap_idx = next;
+        self.ap_seen_active = false;
+        trace_inet_rc("ap_fallback_idx", next);
+        let rc = unsafe { sys::sceNetApctlConnect(next) };
+        trace_inet_rc("ap_fallback_rc", rc);
+        rc >= 0
+    }
+
+    fn open_socket(&mut self, cfg: &RelayConfig) -> Result<i32, Error> {
+        unsafe {
+            let sock = sys::sceNetInetSocket(AF_INET, SOCK_DGRAM, 0);
+            trace_inet_rc("socket", sock);
+            if sock < 0 {
+                return Err(Error::Sdk("PDP", sock));
+            }
+            let nonblock: i32 = 1;
+            let nb_rc = abi::sceNetInetSetsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_NONBLOCK,
+                (&nonblock as *const i32).cast(),
+                4,
+            );
+            trace_inet_rc("SO_NONBLOCK", nb_rc);
+            let mut sa = sys::sockaddr {
+                sa_len: 16,
+                sa_family: AF_INET as u8,
+                sa_data: [0u8; 14],
+            };
+            let port_be = cfg.port.to_be_bytes();
+            sa.sa_data[0] = port_be[0];
+            sa.sa_data[1] = port_be[1];
+            sa.sa_data[2..6].copy_from_slice(&cfg.ip);
+            let rc = sys::sceNetInetConnect(sock, &sa, 16);
+            trace_inet_rc("connect", rc);
+            if rc < 0 {
+                let _ = sys::sceNetInetClose(sock);
+                return Err(Error::Sdk("PDP", rc));
+            }
+            self.sock = Some(sock);
+            Ok(sock)
+        }
+    }
+
+    fn send_raw(&self, frame: &[u8]) -> Result<(), Error> {
+        let Some(sock) = self.sock else {
+            return Err(Error::Closed);
+        };
+        let n = unsafe { sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT) };
+        if n < 0 {
+            let err = unsafe { sys::sceNetInetGetErrno() };
+            if err == 11 || err == 35 || err == 0 {
+                return Ok(()); // WouldBlock -> report as packet loss
+            }
+            return Err(Error::Sdk("PDP send", err));
+        }
+        Ok(())
+    }
+
+    fn recv_raw(&self, buf: &mut [u8; MAX_FRAME]) -> Result<Option<usize>, Error> {
+        let Some(sock) = self.sock else {
+            return Ok(None);
+        };
+        let n = unsafe { sys::sceNetInetRecv(sock, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT) };
+        if n < 0 {
+            let err = unsafe { sys::sceNetInetGetErrno() };
+            if err == 11 || err == 35 || err == 0 {
+                return Ok(None);
+            }
+            return Err(Error::Sdk("PDP receive", err));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some((n as usize).min(buf.len())))
+    }
+}
+
+impl Drop for InetStack {
+    fn drop(&mut self) {
+        trace_inet(false, "inet drop");
+        unsafe {
+            if let Some(sock) = self.sock {
+                let mut buf = [0u8; 16];
+                if let Some(frame) = encode_client(&ClientMsg::Leave { client_id: self.client_id }, &mut buf) {
+                    let _ = sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT);
+                    let _ = sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT);
+                }
+                let _ = sys::sceNetInetClose(sock);
+            }
+            if self.ap_connecting {
+                let _ = sys::sceNetApctlDisconnect();
+                for _ in 0..10 {
+                    let mut st = ApctlState::Disconnected;
+                    if sys::sceNetApctlGetState(&mut st) < 0 || matches!(st, ApctlState::Disconnected) {
+                        break;
+                    }
+                    sys::sceKernelDelayThread(10_000);
+                }
+            }
+            if self.apctl {
+                let _ = sys::sceNetApctlTerm();
+            }
+            if self.inet {
+                let _ = sys::sceNetInetTerm();
+            }
+            if self.net {
+                let _ = sys::sceNetTerm();
+            }
+            if self.inet_mod {
+                let _ = sys::sceUtilityUnloadNetModule(NetModule::NetInet);
+            }
+            if self.common {
+                let _ = sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
+            }
+            rx_ring_clear();
+        }
+        trace_inet(false, "inet drop done");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnlineRoom {
+    pub code: [u8; 8],
+    pub host_id: u32,
+}
+
+pub struct OnlineRadio {
+    stack: Option<InetStack>,
+    cfg: RelayConfig,
+    role: Role,
+    stage: Stage,
+    client_id: u32,
+    local_name: [u8; 16],
+    since_ms: u32,
+    last_now_ms: u32,
+    last_tx_ms: u32,
+    last_rx_ms: u32,
+    ap_ready: bool,
+    rooms: [RoomEntry; MAX_ROOMS],
+    room_count: usize,
+    peers: [PeerEntry; MAX_PEERS],
+    peer_count: usize,
+}
+
+impl OnlineRadio {
+    pub fn host(cfg: RelayConfig, seed: u32, now_ms: u32) -> Result<(Self, Label), Error> {
+        let code = group_name(seed);
+        let client_id = make_client_id(seed);
+        let local_name = read_local_nickname();
+        let stack = InetStack::open(&cfg, client_id)?;
+        unsafe { rx_ring_clear(); }
+        let radio = Self {
+            stack: Some(stack),
+            cfg,
+            role: Role::Host(code),
+            stage: Stage::Connecting,
+            client_id,
+            local_name,
+            since_ms: now_ms,
+            last_now_ms: now_ms,
+            last_tx_ms: now_ms.wrapping_sub(HEARTBEAT_MS),
+            last_rx_ms: now_ms,
+            ap_ready: false,
+            rooms: [RoomEntry::default(); MAX_ROOMS],
+            room_count: 0,
+            peers: [PeerEntry::default(); MAX_PEERS],
+            peer_count: 0,
+        };
+        Ok((radio, Label::new(&code)))
+    }
+
+    pub fn scan(cfg: RelayConfig, now_ms: u32) -> Result<Self, Error> {
+        let client_id = make_client_id(now_ms);
+        let local_name = read_local_nickname();
+        let stack = InetStack::open(&cfg, client_id)?;
+        unsafe { rx_ring_clear(); }
+        Ok(Self {
+            stack: Some(stack),
+            cfg,
+            role: Role::Scanner,
+            stage: Stage::Scanning,
+            client_id,
+            local_name,
+            since_ms: now_ms,
+            last_now_ms: now_ms,
+            last_tx_ms: now_ms.wrapping_sub(SCAN_RETRY_MS),
+            last_rx_ms: now_ms,
+            ap_ready: false,
+            rooms: [RoomEntry::default(); MAX_ROOMS],
+            room_count: 0,
+            peers: [PeerEntry::default(); MAX_PEERS],
+            peer_count: 0,
+        })
+    }
+
+    fn send_control(&mut self, now_ms: u32) -> Result<(), Error> {
+        let stack = self.stack.as_ref().ok_or(Error::Closed)?;
+        let mut buf = [0u8; 64];
+        let msg = match self.role {
+            Role::Host(code) => ClientMsg::HostRoom {
+                client_id: self.client_id,
+                code,
+                name: self.local_name,
+            },
+            Role::Scanner => ClientMsg::ListRooms { client_id: self.client_id },
+            Role::Guest(code) => ClientMsg::JoinRoom {
+                client_id: self.client_id,
+                code,
+                name: self.local_name,
+            },
+        };
+        if let Some(frame) = encode_client(&msg, &mut buf) {
+            stack.send_raw(frame)?;
+            self.last_tx_ms = now_ms;
+        }
+        Ok(())
+    }
+
+    fn handle_server_frame(&mut self, frame: &[u8], now_ms: u32, buffer_data: bool) -> Result<Option<(u32, usize)>, Error> {
+        let Some(msg) = decode_server(frame) else {
+            return Ok(None);
+        };
+        self.last_rx_ms = now_ms;
+        match msg {
+            ServerMsg::RoomOk { client_id, code, peer_count, peers } => {
+                if client_id != self.client_id {
+                    return Ok(None);
+                }
+                let expected = match self.role {
+                    Role::Host(c) | Role::Guest(c) => Some(c),
+                    Role::Scanner => None,
+                };
+                if expected == Some(code) {
+                    self.peers = peers;
+                    self.peer_count = peer_count.min(MAX_PEERS);
+                    if self.stage != Stage::Connected {
+                        trace_inet(false, "inet room connected ok");
+                        self.stage = Stage::Connected;
+                    }
+                }
+                Ok(None)
+            }
+            ServerMsg::RoomList { count, rooms } => {
+                if self.role == Role::Scanner {
+                    self.rooms = rooms;
+                    self.room_count = count.min(MAX_ROOMS);
+                    if self.stage == Stage::Scanning {
+                        trace_inet(false, "inet room list ok");
+                        self.stage = Stage::Rooms;
+                    }
+                }
+                Ok(None)
+            }
+            ServerMsg::Data { src_id, dst_id, payload } => {
+                if dst_id == self.client_id && src_id != self.client_id && !payload.is_empty() {
+                    if buffer_data {
+                        unsafe { rx_ring_push(src_id, payload); }
+                    } else {
+                        return Ok(Some((src_id, payload.len())));
+                    }
+                }
+                Ok(None)
+            }
+            ServerMsg::Error { code } => {
+                if matches!(self.role, Role::Guest(_)) && self.stage == Stage::Connecting {
+                    return Err(Error::InvalidSelection);
+                }
+                if self.stage == Stage::Connected && code == halo_net::relay::ERR_NOT_FOUND {
+                    trace_inet(false, "inet room closed by host");
+                    return Err(Error::LinkLost);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn pump_control(&mut self, now_ms: u32) -> Result<(), Error> {
+        let mut rx = [0u8; MAX_FRAME];
+        for _ in 0..8 {
+            let n_opt = {
+                let stack = self.stack.as_ref().ok_or(Error::Closed)?;
+                stack.recv_raw(&mut rx)?
+            };
+            let Some(n) = n_opt else { break; };
+            let _ = self.handle_server_frame(&rx[..n], now_ms, true)?;
+        }
+        Ok(())
+    }
+
+    fn poll_inner(&mut self, now_ms: u32) -> Result<Stage, Error> {
+        self.last_now_ms = now_ms;
+        check_wlan()?;
+        if !self.ap_ready {
+            let mut st = ApctlState::Disconnected;
+            let rc = unsafe { sys::sceNetApctlGetState(&mut st) };
+            if rc < 0 {
+                trace_inet_rc("apctl_get_state", rc);
+                return Err(Error::ControlFailed);
+            }
+            if matches!(st, ApctlState::GotIp) {
+                trace_inet(false, "inet apctl GotIp!");
+                let cfg = self.cfg;
+                let stack = self.stack.as_mut().ok_or(Error::Closed)?;
+                stack.open_socket(&cfg)?;
+                self.ap_ready = true;
+                self.since_ms = now_ms;
+                self.last_rx_ms = now_ms;
+                self.send_control(now_ms)?;
+            } else {
+                let cfg = self.cfg;
+                if let Some(stack) = self.stack.as_mut() {
+                    if !matches!(st, ApctlState::Disconnected) {
+                        stack.ap_seen_active = true;
+                    } else if stack.ap_seen_active {
+                        // Previous AP profile gave up -> try the next saved profile if auto.
+                        if stack.try_next_ap(&cfg) {
+                            self.since_ms = now_ms;
+                            return Ok(self.stage);
+                        }
+                    }
+                }
+                if now_ms.wrapping_sub(self.since_ms) >= AP_CONNECT_TIMEOUT_MS {
+                    let cfg = self.cfg;
+                    if let Some(stack) = self.stack.as_mut() {
+                        if stack.try_next_ap(&cfg) {
+                            self.since_ms = now_ms;
+                            return Ok(self.stage);
+                        }
+                    }
+                    trace_inet(false, "inet apctl timeout");
+                    return Err(Error::Timeout);
+                }
+            }
+            return Ok(self.stage);
+        }
+
+        // Verify Wi-Fi stayed up.
+        let mut st = ApctlState::Disconnected;
+        if unsafe { sys::sceNetApctlGetState(&mut st) } < 0 || !matches!(st, ApctlState::GotIp) {
+            trace_inet(false, "inet apctl link lost");
+            return Err(Error::LinkLost);
+        }
+
+        self.pump_control(now_ms)?;
+
+        match self.stage {
+            Stage::Scanning => {
+                if now_ms.wrapping_sub(self.last_tx_ms) >= SCAN_RETRY_MS {
+                    self.send_control(now_ms)?;
+                }
+                if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
+                    trace_inet(false, "inet scan timeout (relay unreachable)");
+                    return Err(Error::Timeout);
+                }
+            }
+            Stage::Rooms => {}
+            Stage::Connecting => {
+                if now_ms.wrapping_sub(self.last_tx_ms) >= HEARTBEAT_MS {
+                    self.send_control(now_ms)?;
+                }
+                if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
+                    trace_inet(false, "inet connect timeout (relay unreachable)");
+                    return Err(Error::Timeout);
+                }
+            }
+            Stage::Connected => {
+                if now_ms.wrapping_sub(self.last_tx_ms) >= HEARTBEAT_MS {
+                    self.send_control(now_ms)?;
+                }
+                if now_ms.wrapping_sub(self.last_rx_ms) >= SERVER_ALIVE_TIMEOUT_MS {
+                    trace_inet(false, "inet server heartbeat lost");
+                    return Err(Error::LinkLost);
+                }
+            }
+        }
+        Ok(self.stage)
+    }
+
+    fn has_peer(&self, peer_id: u32) -> bool {
+        peer_id != 0
+            && peer_id != self.client_id
+            && self.peers[..self.peer_count].iter().any(|p| p.client_id == peer_id)
+    }
+}
+
+impl Transport for OnlineRadio {
+    type Address = u32;
+    type Error = Error;
+
+    fn validate(&self, target: Option<u32>) -> Result<(), Error> {
+        if self.stack.is_none() || self.stage != Stage::Connected {
+            return Err(Error::Closed);
+        }
+        if let Some(dst) = target {
+            if !self.has_peer(dst) {
+                return Err(Error::InvalidPeer);
+            }
+        }
+        Ok(())
+    }
+
+    fn maintain(&mut self, now_ms: u32) -> Result<(), Error> {
+        if self.poll(now_ms)? != Stage::Connected {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
+    fn receive<'a>(&mut self, buf: &'a mut [u8; RECEIVE_CAP]) -> Result<Received<'a, u32>, Error> {
+        if let Some((src, len)) = unsafe { rx_ring_pop(buf) } {
+            return Ok(Received::Datagram(src, &buf[..len]));
+        }
+        let mut rx = [0u8; MAX_FRAME];
+        let n_opt = {
+            let stack = self.stack.as_ref().ok_or(Error::Closed)?;
+            stack.recv_raw(&mut rx)?
+        };
+        let Some(n) = n_opt else {
+            return Ok(Received::Idle);
+        };
+        let now_ms = self.last_now_ms;
+        if let Some((src, len)) = self.handle_server_frame(&rx[..n], now_ms, false)? {
+            let payload_start = halo_net::relay::DATA_HEADER_LEN;
+            if payload_start + len <= n && len <= buf.len() {
+                buf[..len].copy_from_slice(&rx[payload_start..payload_start + len]);
+                return Ok(Received::Datagram(src, &buf[..len]));
+            }
+        }
+        Ok(Received::Discarded)
+    }
+
+    fn send(&mut self, dst: u32, bytes: &[u8]) -> Result<(), Error> {
+        if !self.has_peer(dst) {
+            return Err(Error::InvalidPeer);
+        }
+        let stack = self.stack.as_ref().ok_or(Error::Closed)?;
+        let mut tx = [0u8; MAX_FRAME];
+        let frame = encode_client(
+            &ClientMsg::Data {
+                src_id: self.client_id,
+                dst_id: dst,
+                payload: bytes,
+            },
+            &mut tx,
+        )
+        .ok_or(Error::from(Fault::Protocol(halo_net::lobby::protocol::Error::Fields)))?;
+        stack.send_raw(frame)
+    }
+}
+
+impl Discovery for OnlineRadio {
+    type Room = OnlineRoom;
+
+    fn host(_seed: u32, _now: u32) -> Result<(Self, Label), Error> {
+        let cfg = load_relay_config().ok_or(Error::ControlFailed)?;
+        OnlineRadio::host(cfg, _seed, _now)
+    }
+
+    fn scan(now: u32) -> Result<Self, Error> {
+        let cfg = load_relay_config().ok_or(Error::ControlFailed)?;
+        OnlineRadio::scan(cfg, now)
+    }
+
+    fn poll(&mut self, now: u32) -> Result<Stage, Error> {
+        let res = self.poll_inner(now);
+        if res.is_err() {
+            self.room_count = 0;
+            self.peer_count = 0;
+            self.stack = None;
+        }
+        res
+    }
+
+    fn rooms(&self, mut emit: impl FnMut(Listing<OnlineRoom>)) {
+        for r in &self.rooms[..self.room_count] {
+            let detail = if r.host_name[0] != 0 {
+                Label::new(&r.host_name)
+            } else {
+                format_id_label(r.host_id)
+            };
+            emit(Listing {
+                key: OnlineRoom { code: r.code, host_id: r.host_id },
+                name: Label::new(&r.code),
+                detail,
+            });
+        }
+    }
+
+    fn join(&mut self, key: OnlineRoom, now: u32) -> Result<(), Error> {
+        if !self.rooms[..self.room_count]
+            .iter()
+            .any(|r| r.code == key.code && r.host_id == key.host_id)
+        {
+            return Err(Error::InvalidSelection);
+        }
+        self.role = Role::Guest(key.code);
+        self.stage = Stage::Connecting;
+        self.since_ms = now;
+        self.room_count = 0;
+        self.peer_count = 0;
+        self.send_control(now)
+    }
+
+    fn peers(&self, mut emit: impl FnMut(Listing<u32>)) -> Result<(), Error> {
+        if self.stack.is_none() || self.stage != Stage::Connected {
+            return Err(Error::Closed);
+        }
+        for p in &self.peers[..self.peer_count] {
+            if p.client_id == 0 || p.client_id == self.client_id {
+                continue;
+            }
+            emit(Listing {
+                key: p.client_id,
+                name: Label::new(&p.name),
+                detail: format_id_label(p.client_id),
+            });
+        }
+        Ok(())
+    }
+}

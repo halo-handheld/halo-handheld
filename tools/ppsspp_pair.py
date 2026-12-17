@@ -54,16 +54,62 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         check_temp()
         launch_lan(args, sticks[0], emulator)
         return
+    if args.action == 'online':
+        check_temp()
+        launch_online(args, repo, sticks[0], emulator)
+        return
+    if args.action == 'relay-check':
+        check_temp()
+        launch_relay_check(args, repo, sticks, emulator)
+        return
     check_temp()
     launch(args, sticks, emulator)
 
 
-def configure(stick, role, lan_ip=None):
+def ensure_relay_binary(repo):
+    bin_path = Path(repo) / 'target' / 'release' / 'halo-relay'
+    if not bin_path.is_file():
+        env = dict(os.environ, CARGO_BUILD_JOBS='1', CARGO_NET_OFFLINE='true')
+        cargo_bin = os.path.expanduser('~/.cargo/bin')
+        if cargo_bin not in env.get('PATH', ''):
+            env['PATH'] = f"{cargo_bin}:{env.get('PATH', '')}"
+        subprocess.run(
+            ['cargo', 'build', '--release', '-p', 'halo-relay'],
+            cwd=repo,
+            env=env,
+            check=True,
+        )
+    return bin_path
+
+
+def configure(stick, role, lan_ip=None, online=False):
     # Create only files in the pair's private memory sticks. Never reuse
     # installed saves, plugins, debugger settings or an external server.
     system = stick / 'PSP/SYSTEM'
     system.mkdir(parents=True, exist_ok=True)
-    if lan_ip:
+    if online and role is None:
+        win_x, win_y, win_w, win_h = 80, 90, 960, 544
+        nick = 'MacPPSSPP'
+        mac = '02:48:41:4c:4f:10'
+        net_block = """EnableWlan = True
+EnableAdhocServer = False
+proAdhocServer = localhost
+PortOffset = 0
+AdhocServerRelayMode = 0
+AdhocUseUdp = False
+EnableUPnP = False"""
+    elif online:
+        win_x, win_y, win_w, win_h = 50 + role * 500, 110, 480, 272
+        nick = 'Host' if role == 0 else 'Guest'
+        mac = f'02:48:41:4c:4f:0{role + 1}'
+        net_block = """EnableWlan = True
+EnableAdhocServer = False
+proAdhocServer = localhost
+PortOffset = 0
+AdhocServerRelayMode = 0
+AdhocUseUdp = False
+EnableUPnP = False"""
+    elif lan_ip:
         win_x, win_y, win_w, win_h = 80, 90, 960, 544
         nick = 'MacPPSSPP'
         mac = '02:48:41:4c:4f:10'
@@ -98,7 +144,7 @@ WindowY = {win_y}
 WindowWidth = {win_w}
 WindowHeight = {win_h}
 [Sound]
-MuteOnLostFocus = {not bool(lan_ip)}
+MuteOnLostFocus = {not bool(lan_ip or (online and role is None))}
 [Control]
 ShowTouchControls = False
 [SystemParam]
@@ -114,9 +160,152 @@ WlanAdhocChannel = 0
         shutil.copy2(Path(__file__).with_name('ppsspp_pc_controls.ini'), controls)
 
 
+def set_relay_txt(stick, value):
+    path = stick / 'PSP/GAME/HALO/relay.txt'
+    if value is None:
+        if path.exists():
+            path.unlink()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + '\n', encoding='ascii')
+
+
+def launch_online(args, repo, stick, emulator):
+    lan_ip = getattr(args, 'ip', None) or detect_lan_ip()
+    port = getattr(args, 'port', 27400) or 27400
+    relay_bin = ensure_relay_binary(repo)
+    configure(stick, None, online=True)
+    pbp = stick / 'PSP/GAME/HALO/EBOOT.PBP'
+    if not pbp.is_file():
+        raise SystemExit('Run python3 tools/dev.py pair prepare first.')
+    set_relay_txt(stick, f'127.0.0.1:{port}')
+    sha = hashlib.sha256(pbp.read_bytes()).hexdigest()[:16]
+    log = stick / 'online_emulator.log'
+    log.write_text('')
+    relay_log = stick / 'halo_relay.log'
+    relay_log.write_text('')
+    print(f'[pair:online] Dedicated Rust UDP Relay : {lan_ip}:{port} (UDP, no atpro.prx!)', flush=True)
+    print(f'[pair:online] Real PSP relay.txt       : {lan_ip}:{port}', flush=True)
+    print(f'[pair:online] Duel EBOOT.PBP SHA256    : {sha}... ({pbp})', flush=True)
+    print(f'[pair:online] Relay log                : {relay_log}', flush=True)
+    relay_f = relay_log.open('w')
+    relay_proc = subprocess.Popen(
+        [str(relay_bin), '--bind', f'0.0.0.0:{port}'],
+        cwd=repo,
+        stdout=relay_f,
+        stderr=subprocess.STDOUT,
+    )
+    time.sleep(0.25)
+    if relay_proc.poll() is not None:
+        relay_f.close()
+        raise SystemExit(f'halo-relay failed to start (port {port} in use? Check {relay_log})')
+    command = [
+        emulator,
+        '--memstick=' + str(stick),
+        '--windowed',
+        '--xres=960', '--yres=544',
+        '--no-recent', '--no-save-config',
+        '--skip-logo', '--pause-menu-exit', '--escape-exit',
+        '--loglevel=4',
+        '--log=' + str(log),
+        str(pbp),
+    ]
+    env = dict(os.environ, XDG_CONFIG_HOME=str(stick / 'config'))
+    with (stick / 'online_console.log').open('w') as out:
+        proc = subprocess.Popen(command, cwd=stick, env=env, stdout=out, stderr=subprocess.STDOUT)
+    print(f'[pair:online] halo-relay PID={relay_proc.pid} PPSSPP PID={proc.pid}', flush=True)
+    try:
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if relay_proc.poll() is None:
+            relay_proc.terminate()
+            try:
+                relay_proc.wait(3)
+            except subprocess.TimeoutExpired:
+                relay_proc.kill()
+                relay_proc.wait()
+        relay_f.close()
+        set_relay_txt(stick, None)
+
+
+def launch_relay_check(args, repo, sticks, emulator):
+    port = getattr(args, 'port', None) or 27401
+    relay_bin = ensure_relay_binary(repo)
+    relay_log = sticks[0].parent / 'relay_check.log'
+    relay_log.write_text('')
+    relay_f = relay_log.open('w')
+    relay_proc = subprocess.Popen(
+        [str(relay_bin), '--bind', f'127.0.0.1:{port}'],
+        cwd=repo,
+        stdout=relay_f,
+        stderr=subprocess.STDOUT,
+    )
+    time.sleep(0.25)
+    if relay_proc.poll() is not None:
+        relay_f.close()
+        raise SystemExit(f'halo-relay failed to start on 127.0.0.1:{port}. Check {relay_log}')
+    processes = []
+    sockets = []
+    try:
+        for role, stick in enumerate(sticks):
+            configure(stick, role, online=True)
+            set_relay_txt(stick, f'127.0.0.1:{port}')
+            pbp = stick / 'PSP/GAME/HALO/EBOOT.PBP'
+            if not pbp.is_file():
+                raise SystemExit('Run python3 tools/dev.py pair prepare first.')
+            log = stick / 'relay_emulator.log'
+            log.write_text('')
+            command = [
+                emulator, '--memstick=' + str(stick), '--windowed',
+                '--xres=480', '--yres=272', '--no-recent', '--no-save-config',
+                '--skip-logo', '--pause-menu-exit', '--escape-exit',
+                '--debugger=' + str(19420 + role), '--loglevel=4',
+                '--log=' + str(log),
+                str(pbp),
+            ]
+            env = dict(os.environ, XDG_CONFIG_HOME=str(stick / 'config'))
+            with (stick / 'relay_console.log').open('w') as out:
+                proc = subprocess.Popen(command, cwd=stick, env=env, stdout=out, stderr=subprocess.STDOUT)
+            processes.append(proc)
+            print('[pair:relay-check]', stick.name, proc.pid, log, flush=True)
+            sockets.append(connect(19420 + role, proc))
+            if proc.poll() is not None:
+                raise SystemExit(f'Check {stick / "relay_console.log"}')
+        check(args, sticks, sockets, prefix='relay_')
+    finally:
+        for ws in sockets:
+            ws.close()
+        for proc in processes:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        if relay_proc.poll() is None:
+            relay_proc.terminate()
+            try:
+                relay_proc.wait(3)
+            except subprocess.TimeoutExpired:
+                relay_proc.kill()
+                relay_proc.wait()
+        relay_f.close()
+        for stick in sticks:
+            set_relay_txt(stick, None)
+
+
 def launch_lan(args, stick, emulator):
     lan_ip = getattr(args, 'ip', None) or detect_lan_ip()
     configure(stick, 0, lan_ip=lan_ip)
+    set_relay_txt(stick, None)
     pbp = stick / 'PSP/GAME/HALO/EBOOT.PBP'
     if not pbp.is_file():
         raise SystemExit('Run python3 tools/dev.py pair prepare first.')
@@ -162,6 +351,7 @@ def launch(args, sticks, emulator):
     try:
         for role, stick in enumerate(sticks):
             configure(stick, role)
+            set_relay_txt(stick, None)
             pbp = stick / 'PSP/GAME' / title / 'EBOOT.PBP'
             if not pbp.is_file():
                 raise SystemExit('Run python3 tools/dev.py pair prepare first.')
@@ -230,7 +420,7 @@ def request(ws, event, **kwargs):
     raise TimeoutError(event)
 
 
-def check(args, sticks, sockets):
+def check(args, sticks, sockets, prefix=''):
     import base64
     def snap(name):
         for stick, ws in zip(sticks, sockets):
@@ -244,7 +434,7 @@ def check(args, sticks, sockets):
             finally:
                 ws.send('{"event":"cpu.resume"}')
             uri = reply['uri']
-            path = stick / (name + '.png')
+            path = stick / (prefix + name + '.png')
             path.write_bytes(base64.b64decode(uri.split(',', 1)[1]))
             print('[pair]', path, flush=True)
 

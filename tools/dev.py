@@ -365,9 +365,10 @@ def main():
     p_t.set_defaults(fn=cmd_test)
 
     sub.add_parser("probe").set_defaults(fn=cmd_probe)
-    pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair or LAN PSP bridge)")
-    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "lan"])
-    pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan` (auto-detected if omitted)")
+    pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair, LAN Ad Hoc, or dedicated UDP relay)")
+    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "lan", "online", "relay-check"])
+    pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
+    pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
     pair.set_defaults(fn=cmd_pair)
     sub.add_parser("build").set_defaults(fn=cmd_build)
 

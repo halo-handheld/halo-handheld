@@ -5,9 +5,9 @@ use psp::sys::{self, NetModule, SceNetAdhocctlScanInfo as Scan};
 
 #[cfg(target_os = "psp")]
 #[path = "adhoc/abi.rs"]
-mod abi;
+pub(crate) mod abi;
 #[cfg(not(target_os = "psp"))]
-use psp::sys as abi;
+pub(crate) use psp::sys as abi;
 
 #[path = "adhoc/link.rs"]
 pub mod link;

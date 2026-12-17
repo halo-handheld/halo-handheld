@@ -7,3 +7,4 @@ pub mod lobby;
 pub mod transport;
 pub mod play;
 pub mod discovery;
+pub mod relay;

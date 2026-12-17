@@ -79,6 +79,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-relay"
+version = "0.1.0"
+dependencies = [
+ "halo-net",
+]
+
+[[package]]
 name = "halo-sim"
 version = "0.1.0"
 dependencies = [
