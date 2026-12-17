@@ -4,11 +4,22 @@ use pack_format::ui_pack::{parse_ui_header, ui_font_glyphs, UI_FONT_FIRST_CHAR};
 pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
     let mut lines = Vec::new();
     let mut panels = Vec::new();
+    let mut thumbs = Vec::new();
     let mut highlights = 0;
     draw_frontend(m, |item| {
         let (x, y, large, label) = match item {
             Draw::Header(label) => (0, 16, true, label),
             Draw::Text(x, y, _, label) => (x, y, false, label),
+            Draw::MapThumb(x, y, r, b, _) => {
+                assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
+                assert!(panels.iter().any(|&(l, t, pr, pb)| x >= l && y >= t && r <= pr && b <= pb),
+                        "map thumb outside panel: {x}..{r}, {y}..{b}");
+                for &(a, t, lr, lb, ref other) in &lines {
+                    assert!(r <= a || x >= lr || b <= t || y >= lb, "map thumb overlaps {other}");
+                }
+                thumbs.push((x, y, r, b));
+                return;
+            }
             Draw::Panel(x, y, r, b) | Draw::Focus(x, y, r, b) => {
                 assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
                 if matches!(item, Draw::Focus(..)) {
@@ -47,6 +58,9 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
         }
         for &(a, t, b, h, ref other) in &lines {
             assert!(right <= a || x >= b || bottom <= t || top >= h, "{label} overlaps {other}");
+        }
+        for &(tx, ty, tr, tb) in &thumbs {
+            assert!(right <= tx || x >= tr || bottom <= ty || top >= tb, "{label} overlaps map thumb");
         }
         lines.push((x, top, right, bottom, label.to_owned()));
     });

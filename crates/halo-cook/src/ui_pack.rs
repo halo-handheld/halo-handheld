@@ -343,6 +343,31 @@ pub fn cook_ui_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedUiStats), String> {
             dst_h: 32,
             fmt: UI_FMT_RGBA4444,
         },
+        // Authentic Bungie Xbox Halo CE multiplayer map preview bitmaps (`mp_map_grafix`, ~140x114 cropped)
+        SpriteJob {
+            id: UiSpriteId::MpThumbBloodGulch,
+            path: "ui\\shell\\bitmaps\\mp_map_grafix",
+            sub: 9,
+            dst_w: 128,
+            dst_h: 128,
+            fmt: UI_FMT_RGB565,
+        },
+        SpriteJob {
+            id: UiSpriteId::MpThumbBattleCreek,
+            path: "ui\\shell\\bitmaps\\mp_map_grafix",
+            sub: 0,
+            dst_w: 128,
+            dst_h: 128,
+            fmt: UI_FMT_RGB565,
+        },
+        SpriteJob {
+            id: UiSpriteId::MpThumbHangEmHigh,
+            path: "ui\\shell\\bitmaps\\mp_map_grafix",
+            sub: 5,
+            dst_w: 128,
+            dst_h: 128,
+            fmt: UI_FMT_RGB565,
+        },
     ];
 
     let mut sprite_descs: Vec<UiSpriteDesc> = Vec::new();
@@ -362,7 +387,10 @@ pub fn cook_ui_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedUiStats), String> {
             | UiSpriteId::MissionThumb6
             | UiSpriteId::MissionThumb7
             | UiSpriteId::MissionThumb8
-            | UiSpriteId::MissionThumb9 => crop_bitmap_bounds(&raw_bm, false, 0),
+            | UiSpriteId::MissionThumb9
+            | UiSpriteId::MpThumbBloodGulch
+            | UiSpriteId::MpThumbBattleCreek
+            | UiSpriteId::MpThumbHangEmHigh => crop_bitmap_bounds(&raw_bm, false, 0),
             _ => raw_bm,
         };
         let rgba = resample_rgba(&bm, job.dst_w, job.dst_h);

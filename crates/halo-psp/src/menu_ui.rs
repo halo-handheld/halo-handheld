@@ -76,6 +76,22 @@ unsafe fn draw_selection_bar(x0: i16, y0: i16, x1: i16, y1: i16) {
     }
 }
 
+/// Draw a sky-blue framed Bungie map/mission preview thumbnail.
+unsafe fn draw_map_thumb(x0: i16, y0: i16, x1: i16, y1: i16, mission_id: u8) {
+    begin_2d();
+    draw_rect(x0, y0, x1, y1, 0xC0FF_D060);
+    draw_rect(x0 + 2, y0 + 2, x1 - 2, y1 - 2, 0xE020_1004);
+    end_2d();
+    let _ = draw_ui_sprite(
+        UiSpriteId::mission_thumb(mission_id),
+        x0 + 2,
+        y0 + 2,
+        x1 - 2,
+        y1 - 2,
+        0xFFFF_FFFF,
+    );
+}
+
 /// Draw centered Bungie title bar header at top of sub-menus.
 unsafe fn draw_screen_header(title: &str) {
     draw_halo_panel(20, 12, 460, 38);
@@ -246,6 +262,7 @@ pub unsafe fn draw_menu(
                 Draw::Header(text) => draw_screen_header(text),
                 Draw::Panel(x, y, right, bottom) => draw_halo_panel(x, y, right, bottom),
                 Draw::Focus(x, y, right, bottom) => draw_selection_bar(x, y, right, bottom),
+                Draw::MapThumb(x, y, right, bottom, mid) => draw_map_thumb(x, y, right, bottom, mid),
                 Draw::Text(x, y, ink, text) => {
                     let color = match ink {
                         Ink::Label => COL_HALO_TEXT,
@@ -259,28 +276,57 @@ pub unsafe fn draw_menu(
             });
         }
         MenuScreen::MultiplayerSelect => {
+            use pack_format::campaign::{
+                MpMatchConfig, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID,
+                HANG_EM_HIGH_MISSION_ID,
+            };
             draw_screen_header("LOCAL PRACTICE");
 
-            draw_halo_panel(48, 78, 432, 222);
-            let sy = 96 + (menu.cursor as i16) * 28;
-            draw_selection_bar(56, sy - 3, 424, sy + 20);
+            // Left panel: clean map list (no parenthetical metadata)
+            draw_halo_panel(16, 46, 222, 238);
+            let sy = 62 + (menu.cursor as i16) * 28;
+            draw_selection_bar(22, sy - 3, 216, sy + 20);
 
             let items = [
-                "BLOOD GULCH  (RED VS BLUE + WARTHOGS)",
-                "BATTLE CREEK  (RED VS BLUE CANYON)",
-                "HANG 'EM HIGH  (MULTI-TIER ARENA)",
+                "BLOOD GULCH",
+                "BATTLE CREEK",
+                "HANG 'EM HIGH",
                 "BACK",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 98 + (i as i16) * 28;
+                let y = 64 + (i as i16) * 28;
                 let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-                draw_text_large(68, y, col, label);
+                draw_text_large(30, y, col, label);
             }
+
+            // Right panel: Authentic Bungie `mp_map_grafix` preview + clean map briefing
+            draw_halo_panel(230, 46, 466, 238);
+            let preview_id = match menu.cursor {
+                0 => BLOOD_GULCH_MISSION_ID,
+                1 => BATTLE_CREEK_MISSION_ID,
+                2 => HANG_EM_HIGH_MISSION_ID,
+                _ if MpMatchConfig::is_mp_mission(menu.pending_mission_id) => {
+                    menu.pending_mission_id
+                }
+                _ => BLOOD_GULCH_MISSION_ID,
+            };
+            let pm = mission_by_id(preview_id);
+            draw_map_thumb(274, 54, 422, 166, preview_id);
+            draw_text_small(242, 174, COL_HALO_HEADER, pm.title);
+            draw_text_small(242, 194, COL_HALO_GOLD, pm.subtitle);
+            let detail = match preview_id {
+                BLOOD_GULCH_MISSION_ID => "4-16 PLAYERS  |  VEHICLES",
+                BATTLE_CREEK_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
+                _ => "4-16 PLAYERS  |  MULTI-TIER",
+            };
+            draw_text_small(242, 214, COL_HALO_MUTED, detail);
+
             let st = menu.status_str();
             if !st.is_empty() {
-                draw_text_small(68, 200, COL_HALO_GOLD, st);
+                draw_text_small(24, 250, COL_HALO_GOLD, st);
+            } else {
+                draw_text_small(24, 250, COL_HALO_MUTED, "[X] SELECT MAP   [O] BACK");
             }
-            draw_text_small(48, 250, COL_HALO_MUTED, "[X] SELECT MAP   [O] BACK");
         }
         MenuScreen::MultiplayerSetup => {
             use pack_format::campaign::{MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, MpMode};

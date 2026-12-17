@@ -15,6 +15,7 @@ pub enum Draw<'a> {
     Panel(i16, i16, i16, i16),
     Focus(i16, i16, i16, i16),
     Text(i16, i16, Ink, &'a str),
+    MapThumb(i16, i16, i16, i16, u8),
 }
 
 use Draw::*;
@@ -195,7 +196,8 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
         draw(Text(46, 146, Ink::Header, "ROOM"));
         draw(Text(114, 146, Gold, net.code.text()));
     }
-    draw(Focus(36, 168, 444, 191));
+    draw(MapThumb(314, 88, 442, 184, r.map as u8));
+    draw(Focus(36, 168, 302, 191));
     draw(Text(46, 170, Selected, "[O] CANCEL"));
     draw(Panel(28, 207, 452, 237));
     draw(Text(43, 213, Gold, "STAYING CONNECTED TO ROOM"));
@@ -204,7 +206,7 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
 
 fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Header("MATCH RULES"));
-    draw(Panel(30, 44, 450, 200));
+    draw(Panel(20, 44, 308, 200));
     for (i, row) in c.rows().iter().copied().enumerate() {
         let y = 50 + i as i16 * 18;
         let (label, value) = match row {
@@ -219,10 +221,15 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
             _ => continue,
         };
         let selected = row == c.focused();
-        if selected { draw(Focus(38, y - 2, 442, y + 17)); }
-        draw(Text(51, y, if selected { Selected } else { Label }, label));
-        if !value.is_empty() { draw(Text(252, y, Gold, value)); }
+        if selected { draw(Focus(26, y - 2, 302, y + 17)); }
+        draw(Text(34, y, if selected { Selected } else { Label }, label));
+        if !value.is_empty() { draw(Text(184, y, Gold, value)); }
     }
+    draw(Panel(314, 44, 460, 200));
+    draw(MapThumb(324, 54, 450, 148, r.map as u8));
+    draw(Text(324, 158, Ink::Header, map_name(r)));
+    let tag = if r.map == super::Map::BloodGulch { "VEHICLES" } else { "CANYON" };
+    draw(Text(324, 176, Muted, tag));
 }
 
 fn confirm_leave(c: &Controller, draw: &mut impl FnMut(Draw<'_>)) {

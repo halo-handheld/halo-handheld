@@ -199,8 +199,8 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
     MissionDef {
         id: 10,
         code: "bloodgulch",
-        title: "BLOOD GULCH (BOTS)",
-        subtitle: "MULTIPLAYER SLAYER - RED VS BLUE BOTS",
+        title: "BLOOD GULCH",
+        subtitle: "THE QUICK AND THE DEAD",
         objectives: [
             "ELIMINATE BLUE TEAM SPARTAN BOTS",
             "CONTROL THE CANYON & WARTHOGS",
@@ -216,8 +216,8 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
     MissionDef {
         id: 11,
         code: "beavercreek",
-        title: "BATTLE CREEK (BOTS)",
-        subtitle: "MULTIPLAYER SLAYER - RED VS BLUE BOTS",
+        title: "BATTLE CREEK",
+        subtitle: "SPLASH SPLASH, BANG BANG",
         objectives: [
             "ELIMINATE BLUE TEAM SPARTAN BOTS",
             "CONTROL THE CREEK & TELEPORTERS",
@@ -233,8 +233,8 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
     MissionDef {
         id: 12,
         code: "hangemhigh",
-        title: "HANG 'EM HIGH (BOTS)",
-        subtitle: "MULTIPLAYER SLAYER - MULTI-TIER ARENA",
+        title: "HANG 'EM HIGH",
+        subtitle: "TOMBSTONES FOR EVERYBODY",
         objectives: [
             "ELIMINATE BLUE TEAM SPARTAN BOTS",
             "CONTROL THE CATWALKS & SNIPER TOWER",
