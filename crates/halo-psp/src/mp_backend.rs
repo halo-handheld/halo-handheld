@@ -6,10 +6,10 @@ use halo_net::lobby::{Manifest, Map};
 use psp::sys;
 
 #[repr(align(16))]
-pub struct Scratch([u8; 16 * 1024]);
+pub struct Scratch([u8; 32 * 1024]);
 
 impl Scratch {
-    pub const fn new() -> Self { Self([0; 16 * 1024]) }
+    pub const fn new() -> Self { Self([0; 32 * 1024]) }
 }
 
 pub struct Platform<'a> {

@@ -1620,22 +1620,21 @@ unsafe fn psp_main_inner() {
                 }
             }
         } else {
-            if menu.screen == MenuScreen::AdHocLobby && boot_mem.has_slot_b() {
-                // Free the unused 7 MiB campaign streaming slot B before opening PSP net modules
-                // so real hardware (`atpro.prx` + `aemu_postoffice` + `NetInet`) has ~7.6 MiB free!
+            if menu.screen == MenuScreen::AdHocLobby {
+                // Always finish & swap any pending GU display list before Ad Hoc setup runs so
+                // the LCD shows the current transition frame ("OPENING WIRELESS") and GE is 100%
+                // idle if `atpro.prx` invokes Sony's `sceUtilityNetconf` dialog.
                 if ge_in_flight {
                     let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                     sys::sceGuSwapBuffers();
                     draw_fb_parity = !draw_fb_parity;
                     ge_in_flight = false;
                 }
-                if streamer.drain_for_reload() {
-                    if streamer.active_slot == 1 {
-                        tex_pixel_ptrs.fill(ptr::null());
-                        loaded_nav_nodes = 0;
-                    }
-                    streamer.set_slot_b(ptr::null_mut(), 0);
-                    boot_mem.release_slot_b();
+                if !boot_mem.is_net_compact() && streamer.drain_for_reload() {
+                    tex_pixel_ptrs.fill(ptr::null());
+                    loaded_nav_nodes = 0;
+                    let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.enter_net_mode();
+                    streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
                 }
             }
             if previous_screen == MenuScreen::AdHocLobby
@@ -1651,10 +1650,10 @@ unsafe fn psp_main_inner() {
             if menu.screen != MenuScreen::AdHocLobby
                 && duel_session.is_idle()
                 && !multiplayer.has_live_link()
-                && !boot_mem.has_slot_b()
+                && boot_mem.is_net_compact()
             {
-                let (ptr, len) = boot_mem.restore_slot_b();
-                streamer.set_slot_b(ptr, len);
+                let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
+                streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
             }
             // Start incremental cancellable device load when the lobby emits a ticket.
             if duel_session.is_idle() && menu.screen == MenuScreen::AdHocLobby {
@@ -2210,9 +2209,9 @@ unsafe fn psp_main_inner() {
             let m = mission_by_id(target_mid);
             let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id);
             let drained = streamer.drain_for_reload();
-            if drained && !boot_mem.has_slot_b() {
-                let (ptr, len) = boot_mem.restore_slot_b();
-                streamer.set_slot_b(ptr, len);
+            if drained && boot_mem.is_net_compact() {
+                let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
+                streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
             }
             let failure = 'launch: {
                 if !drained { break 'launch Some("BSP READER BUSY"); }
