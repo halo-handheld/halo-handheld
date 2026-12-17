@@ -1,6 +1,32 @@
-# Multiplayer handoff · MP-08d impact effects
+# Multiplayer handoff · MP-08e playable PPSSPP ↔ PPSSPP 1v1
 
-**Resume at MP-08d with the device loading path and safe cancellation.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Playable two-instance PPSSPP ↔ PPSSPP 1v1 Ad Hoc multiplayer is live on `codex/multiplayer`.** Both Battle Creek and Blood Gulch are prepared in isolated private PPSSPP memory sticks under `target/ppsspp-pair/{host,guest}`, leaving `~/.config/ppsspp/PSP/GAME/HALO` and Gemini's `main` checkout untouched.
+
+## Play two-instance PPSSPP ↔ PPSSPP on this Mac
+
+```sh
+cd <HOME>/.codex/worktrees/multiplayer/halo-psp-port
+python3 tools/dev.py pair run
+```
+
+1. **Left window (Host):** `Multiplayer` → `Host Ad Hoc` → wait in the room (shows room code `HPxxxxxx`).
+2. **Right window (Guest):** `Multiplayer` → `Join Ad Hoc` → pick the Host's room → pick `Host` → accept the offer.
+3. **Both windows:** press `X` to `READY`.
+4. **Left window (Host):** press `START` (or `Start Match`) to begin synchronized loading, the 3-second countdown, and live 1v1 Slayer!
+5. To rebuild the `--duel` EBOOT into the private pair after code edits: `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true python3 tools/dev.py pair build`. To run the automated end-to-end verification: `python3 tools/dev.py pair check`.
+
+## MP-08e · Device cancellable loader, live 1v1 duel loop & PPSSPP pair
+
+- **Lobby unlock & cancellation (`crates/halo-menu/src/lobby/{input,frontend,view,network}.rs`):** Added opt-in `Network::with_play(&mut menu)` so setup-only tests still validate `PLAY LOCKED`, while playable devices show `START MATCH`, enable `Guest::with_loader()`, support `[O] CANCEL` during loading, surface `LoadFailure` diagnostics, and display the previous round score (`LAST ROUND`) on return to lobby for instant rematches.
+- **Incremental cancellable device loader & live session (`crates/halo-psp/src/mp_session.rs`, `main.rs`, `prop_renderer.rs`, `models.rs`, `hud.rs`):**
+  - `StagedLoader` reads `bsp0.hpak`, `shared.hpak`, and `props.hpak` directly into the existing fixed boot slabs (`section_slot_a`, `shared_buf`, `PROP_PACK`) in bounded slices per 30 Hz frame while servicing the Ad Hoc lobby link, closing any open `SceUid` immediately on drop/cancel.
+  - Once both peers confirm load completion, `DuelSession::Playing` runs `multiplayer.tick_game(...)` at 30 Hz with local `ControlsConfig` bindings (`look_scale` + `invert_y`), submits 3D spatial audio, renders zero-mutation guest presentation overrides (`DuelRenderOverrides` for smooth client prediction + remote host Spartan + projectile interpolation), draws countdown / `CONNECTION SLOW...` / `Results` / `HOST` vs `GUEST` scoreboard & reticle hover overlays, and returns cleanly to the connected lobby on round completion (or tears down cleanly on Pause → Quit).
+- **Verification:**
+  - All **295 host tests** passed (`0` failures, `0` skips), including new `mp08e_playable_lobby_starts_load_cancels_and_restarts_with_fresh_ticket` with real `ui.hpak` font layout checks.
+  - `port_audit.py crates/halo-psp/src` returned `No findings`.
+  - Built `--duel` EBOOT (`2438 KB`, `MEMSIZE=1`, `DISC_ID=HBMP00001`) into `target/ppsspp-pair/{host,guest}`.
+  - Live `python3 tools/dev.py pair check` verified Host ↔ Guest discovery, room join, `START MATCH`, `LOADING MATCH`, synchronized 3-second countdown, live Battle Creek spawning with Red Host / Blue Guest Spartans visible to each other, networked movement & Assault Rifle firing (`60 → 56` synced across both windows), 2-player `AD HOC 1V1 SLAYER` scoreboard, and clean Host Pause → Quit triggering `CONNECTION SLOW...` on Guest.
+- **Next steps:** Interactive Battle Creek & Blood Gulch playtesting across two PPSSPP windows (including full 15-kill round finish → return-to-lobby rematch), then real PSP ↔ PSP hardware validation with `EBOOT.PBP` (`--duel`) and Slayer-table-cooked `bsp0.hpak` packs on both consoles.
 
 | Checkout | Location |
 | --- | --- |

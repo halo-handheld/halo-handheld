@@ -203,3 +203,27 @@ def check(args, sticks, sockets):
     tap(1, 'cross')
     time.sleep(1)
     snap('ready')
+    # Host starts the 1v1 Battle Creek match!
+    tap(0, 'start')
+    time.sleep(0.35)
+    snap('loading')
+    time.sleep(2.2)
+    snap('countdown')
+    time.sleep(3.6)
+    snap('playing')
+    # Exercise live networked movement, weapon swap, firing, and Ad Hoc scoreboard on both peers
+    request(sockets[0], 'input.buttons.press', button='triangle', duration=28)
+    request(sockets[1], 'input.buttons.press', button='triangle', duration=18)
+    time.sleep(0.9)
+    request(sockets[0], 'input.buttons.press', button='rtrigger', duration=14)
+    request(sockets[1], 'input.buttons.press', button='rtrigger', duration=14)
+    time.sleep(0.7)
+    snap('combat')
+    # Open Scoreboard on Host via Pause -> Scoreboard, then return cleanly to Pause -> Quit
+    tap(0, 'start', 'down', 'cross')
+    time.sleep(0.4)
+    snap('scoreboard')
+    # Circle exits Scoreboard -> PauseMenu (cursor=0), then 4x Down -> Quit to Main Menu -> Cross
+    tap(0, 'circle', 'down', 'down', 'down', 'down', 'cross')
+    time.sleep(1.5)
+    snap('after_leave')

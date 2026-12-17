@@ -366,6 +366,14 @@ struct AlignedClut([u32; 256]);
 static mut TEAM_COLOR_CLUTS: [[AlignedClut; MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT] =
     [[AlignedClut([0; 256]); MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT];
 
+/// Render-only interpolated poses for a live Ad Hoc duel replica (never written back into `World`).
+pub struct DuelRenderOverrides {
+    pub remote_idx: usize,
+    pub remote_pos: [f32; 3],
+    pub remote_yaw: f32,
+    pub proj_pos: [Option<[f32; 3]>; 28],
+}
+
 pub struct SharedAssets {
     pub data_ptr: *const u8,
     pub data_len: usize,
@@ -1036,6 +1044,7 @@ impl SharedAssets {
         cam_up: [f32; 3],
         fog_abgr: u32,
         dyn_lights: &[DynLight],
+        overrides: Option<&DuelRenderOverrides>,
         tex_changes: &mut u32,
     ) -> (u32, u32, u32) {
         HELD_WEAPON_COUNT = 0;
@@ -1228,16 +1237,19 @@ impl SharedAssets {
             {
                 continue;
             }
-            let edx = b.pos[0] - cam_pos[0];
-            let edy = b.pos[1] - cam_pos[1];
-            let edz = b.pos[2] - cam_pos[2];
+            let bpos = overrides
+                .filter(|o| o.remote_idx == i)
+                .map_or(b.pos, |o| o.remote_pos);
+            let edx = bpos[0] - cam_pos[0];
+            let edy = bpos[1] - cam_pos[1];
+            let edz = bpos[2] - cam_pos[2];
             let d2 = edx * edx + edy * edy + edz * edz;
             if !is_dead_player && d2 > max_bip_d2 {
                 continue;
             }
             if !is_dead_player {
-                let emin = [b.pos[0] - 0.35, b.pos[1] - 0.35, b.pos[2]];
-                let emax = [b.pos[0] + 0.35, b.pos[1] + 0.35, b.pos[2] + 0.85];
+                let emin = [bpos[0] - 0.35, bpos[1] - 0.35, bpos[2]];
+                let emax = [bpos[0] + 0.35, bpos[1] + 0.35, bpos[2] + 0.85];
                 let mut visible = true;
                 for pl in frustum_planes {
                     let px = if pl[0] >= 0.0 { emax[0] } else { emin[0] };
@@ -1455,6 +1467,9 @@ impl SharedAssets {
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
                 let b = &world.bipeds[i];
+                let (bpos, byaw) = overrides
+                    .filter(|o| o.remote_idx == i)
+                    .map_or((b.pos, b.yaw), |o| (o.remote_pos, o.remote_yaw));
                 let flinch = if b.flinch_ticks > 0 && key_mid == 11 {
                     -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)
                 } else if b.hit_flash_ticks > 0 {
@@ -1466,18 +1481,18 @@ impl SharedAssets {
                 let (draw_z, draw_yaw) = if let Some((vi, seat)) = seated_info {
                     let v = &world.vehicles[vi];
                     match seat {
-                        halo_sim::vehicle::SeatRole::Gunner => (b.pos[2] - 0.12, v.turret_yaw),
+                        halo_sim::vehicle::SeatRole::Gunner => (bpos[2] - 0.12, v.turret_yaw),
                         halo_sim::vehicle::SeatRole::Driver => {
                             if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
-                                (b.pos[2] - 0.16, v.yaw)
+                                (bpos[2] - 0.16, v.yaw)
                             } else {
-                                (b.pos[2] - 0.18, v.yaw)
+                                (bpos[2] - 0.18, v.yaw)
                             }
                         }
-                        halo_sim::vehicle::SeatRole::Passenger => (b.pos[2] - 0.18, v.yaw),
+                        halo_sim::vehicle::SeatRole::Passenger => (bpos[2] - 0.18, v.yaw),
                     }
                 } else {
-                    (b.pos[2], b.yaw)
+                    (bpos[2], byaw)
                 };
 
                 // Exact VFPU `Mat4`: Warthog riders inherit full 3D `(forward, left, up)` hull roll/pitch!
@@ -1489,9 +1504,9 @@ impl SharedAssets {
                             halo_sim::vehicle::SeatRole::Gunner => 0.12f32,
                             _ => 0.18f32,
                         };
-                        let sx = b.pos[0] - v.up[0] * drop;
-                        let sy = b.pos[1] - v.up[1] * drop;
-                        let sz = b.pos[2] - v.up[2] * drop;
+                        let sx = bpos[0] - v.up[0] * drop;
+                        let sy = bpos[1] - v.up[1] * drop;
+                        let sz = bpos[2] - v.up[2] * drop;
                         let mut m_seat = Mat4 {
                             cols: [
                                 [v.forward[0], v.forward[1], v.forward[2], 0.0],
@@ -1505,12 +1520,12 @@ impl SharedAssets {
                         }
                         m_seat.mul(&Mat4::from_rotation_y(0.14))
                     } else {
-                        Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
+                        Mat4::from_translation(Vec3::new(bpos[0], bpos[1], draw_z))
                             .mul(&Mat4::from_rotation_z(draw_yaw))
                             .mul(&Mat4::from_rotation_y(0.14))
                     }
                 } else {
-                    Mat4::from_translation(Vec3::new(b.pos[0], b.pos[1], draw_z))
+                    Mat4::from_translation(Vec3::new(bpos[0], bpos[1], draw_z))
                         .mul(&Mat4::from_rotation_z(draw_yaw))
                 };
                 if b.crouching && b.health > 0.0 && seated_info.is_none() {
@@ -1911,15 +1926,18 @@ impl SharedAssets {
 
         // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + glowing Plasma Bolts / Bullets)
         let mut bolt_cnt = 0usize;
-        for p in &world.projectiles {
+        for (pi, p) in world.projectiles.iter().enumerate() {
             if !p.active {
                 continue;
             }
+            let ppos = overrides
+                .and_then(|o| o.proj_pos.get(pi).copied().flatten())
+                .unwrap_or(p.pos);
             if p.kind == ProjectileKind::FragGrenade {
                 if let Some(gm) = gren_m {
                     sys::sceGumMatrixMode(MatrixMode::Model);
                     sys::sceGumLoadIdentity();
-                    let pos = ScePspFVector3 { x: p.pos[0], y: p.pos[1], z: p.pos[2] + 0.015 };
+                    let pos = ScePspFVector3 { x: ppos[0], y: ppos[1], z: ppos[2] + 0.015 };
                     sys::sceGumTranslate(&pos);
                     let scl = ScePspFVector3 { x: 2.35, y: 2.35, z: 2.35 };
                     sys::sceGumScale(&scl);
@@ -1956,10 +1974,13 @@ impl SharedAssets {
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
                 let mut wi = 0usize;
-                for p in &world.projectiles {
+                for (pi, p) in world.projectiles.iter().enumerate() {
                     if !p.active {
                         continue;
                     }
+                    let ppos = overrides
+                        .and_then(|o| o.proj_pos.get(pi).copied().flatten())
+                        .unwrap_or(p.pos);
                     if matches!(p.kind, ProjectileKind::PlasmaGrenade | ProjectileKind::OverchargedPlasma | ProjectileKind::FuelRod) {
                         let (base_r, amp_r, c) = match p.kind {
                             ProjectileKind::FuelRod => (
@@ -1985,7 +2006,7 @@ impl SharedAssets {
                         let ux = cam_up[0] * pulse;
                         let uy = cam_up[1] * pulse;
                         let uz = cam_up[2] * pulse;
-                        let (x, y, z) = (p.pos[0], p.pos[1], p.pos[2]);
+                        let (x, y, z) = (ppos[0], ppos[1], ppos[2]);
                         verts.add(wi).write(SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz });
                         verts.add(wi + 1).write(SimpleVert { color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz });
                         verts.add(wi + 2).write(SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz });
@@ -2006,7 +2027,7 @@ impl SharedAssets {
                         let ux = cam_up[0] * w;
                         let uy = cam_up[1] * w;
                         let uz = cam_up[2] * w;
-                        let (x, y, z) = (p.pos[0], p.pos[1], p.pos[2]);
+                        let (x, y, z) = (ppos[0], ppos[1], ppos[2]);
                         verts.add(wi).write(SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz });
                         verts.add(wi + 1).write(SimpleVert { color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz });
                         verts.add(wi + 2).write(SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz });
@@ -2031,15 +2052,15 @@ impl SharedAssets {
                     };
                     let c_tail = c_head & 0x00FF_FFFF;
                     let tail = [
-                        p.pos[0] - p.vel[0] * tail_dt,
-                        p.pos[1] - p.vel[1] * tail_dt,
-                        p.pos[2] - p.vel[2] * tail_dt,
+                        ppos[0] - p.vel[0] * tail_dt,
+                        ppos[1] - p.vel[1] * tail_dt,
+                        ppos[2] - p.vel[2] * tail_dt,
                     ];
                     let ux = cam_up[0] * w;
                     let uy = cam_up[1] * w;
                     let uz = cam_up[2] * w;
-                    let v0 = SimpleVert { color: c_head, x: p.pos[0] - ux, y: p.pos[1] - uy, z: p.pos[2] - uz };
-                    let v1 = SimpleVert { color: c_head, x: p.pos[0] + ux, y: p.pos[1] + uy, z: p.pos[2] + uz };
+                    let v0 = SimpleVert { color: c_head, x: ppos[0] - ux, y: ppos[1] - uy, z: ppos[2] - uz };
+                    let v1 = SimpleVert { color: c_head, x: ppos[0] + ux, y: ppos[1] + uy, z: ppos[2] + uz };
                     let v2 = SimpleVert { color: c_tail, x: tail[0] + ux * 0.25, y: tail[1] + uy * 0.25, z: tail[2] + uz * 0.25 };
                     let v3 = SimpleVert { color: c_tail, x: tail[0] - ux * 0.25, y: tail[1] - uy * 0.25, z: tail[2] - uz * 0.25 };
                     verts.add(wi).write(v0);

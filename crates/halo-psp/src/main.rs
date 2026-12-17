@@ -11,6 +11,7 @@
 mod adhoc;
 mod mp_backend;
 mod mp_content;
+mod mp_session;
 mod hud;
 mod near_clip;
 mod fp_renderer;
@@ -1322,7 +1323,9 @@ unsafe fn psp_main_inner() {
     // out of the PSP stack and separate from live mission and rendering data.
     static mut MP_SCRATCH: mp_backend::Scratch = mp_backend::Scratch::new();
     let platform = mp_backend::Platform::new(&mut *core::ptr::addr_of_mut!(MP_SCRATCH));
-    let mut multiplayer = halo_menu::lobby::network::Network::attach(&mut menu, platform);
+    let mut multiplayer = halo_menu::lobby::network::Network::attach(&mut menu, platform).with_play(&mut menu);
+    let mut duel_session = mp_session::DuelSession::Idle;
+    let mut last_duel_phase: Option<halo_sim::multiplayer::PlayPhase> = None;
     menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
     {
@@ -1442,16 +1445,28 @@ unsafe fn psp_main_inner() {
 
 
 
+        let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
         let select_down = (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0;
-        let use_is_select = world.controls.bindings[halo_sim::controls::Action::Use as usize].primary
+        let use_is_select = controls_cfg.table.bindings[halo_sim::controls::Action::Use as usize].primary
             == halo_sim::controls::btn::SELECT;
-        let pi_sel = world.player_index;
-        let near_veh_now = world.near_enterable_vehicle(pi_sel);
-        let in_veh_now = world.biped_vehicle(pi_sel).is_some();
+        let (near_veh_now, in_veh_now, pickup_prompt_active, in_any_cutscene) = {
+            let w_ro: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
+            let pi_sel = w_ro.player_index;
+            (
+                w_ro.near_enterable_vehicle(pi_sel),
+                w_ro.biped_vehicle(pi_sel).is_some(),
+                w_ro.pickup_hud.prompt_active,
+                !duel_session.is_playing()
+                    && (w_ro.hs_vm.cinematic_active
+                        || w_ro.hs_vm.camera_control
+                        || w_ro.hs_vm.letterbox
+                        || w_ro.script_vm.cutscene.active),
+            )
+        };
         if !select_down {
             select_wait_release = false;
             select_hold_ticks = 0;
-        } else if near_veh_now || (use_is_select && (world.pickup_hud.prompt_active || in_veh_now)) {
+        } else if near_veh_now || (use_is_select && (pickup_prompt_active || in_veh_now)) {
             // Holding Select next to a Warthog/Ghost (or pickup / exiting vehicle) must NEVER pop up the leaderboard!
             select_wait_release = true;
             select_hold_ticks = 0;
@@ -1464,10 +1479,6 @@ unsafe fn psp_main_inner() {
             select_hold_ticks = 0;
         }
         // Phase 9: Update halo-menu (Main Menu, Mission Select, Pause, Controls & Settings)
-        let in_any_cutscene = world.hs_vm.cinematic_active
-            || world.hs_vm.camera_control
-            || world.hs_vm.letterbox
-            || world.script_vm.cutscene.active;
         let previous_screen = menu.screen;
         let mut pending_mission_load = queued_launch.take().map(|mid| (mid, 0u16, false));
         let menu_act = if pending_mission_load.is_some() {
@@ -1477,14 +1488,6 @@ unsafe fn psp_main_inner() {
         } else {
             menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, in_any_cutscene)
         };
-        if previous_screen == MenuScreen::AdHocLobby || menu.screen == MenuScreen::AdHocLobby {
-            let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
-            multiplayer.frame(&mut menu, pad_tick, now_ms);
-            if TRACE_ENABLED && menu.network_progress() != last_lobby {
-                last_lobby = menu.network_progress();
-                mark!("MP {}", last_lobby);
-            }
-        }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
         if let MenuAction::StartMission(id, diff) = menu_act {
@@ -1492,6 +1495,10 @@ unsafe fn psp_main_inner() {
         }
         match menu_act {
             MenuAction::ExitGame => {
+                if !duel_session.is_idle() {
+                    drop(duel_session);
+                    multiplayer.leave_game(&mut menu, now_ms);
+                }
                 debug_log_flush();
                 rec_inp_flush();
                 sys::sceKernelExitGame();
@@ -1499,20 +1506,25 @@ unsafe fn psp_main_inner() {
             }
             MenuAction::SaveControls => {
                 save_controls_bin(&controls_cfg);
-                apply_controls_to_world(world, &controls_cfg);
+                if duel_session.is_playing() {
+                    duel_session.sync_controls(&controls_cfg);
+                } else if duel_session.is_idle() {
+                    apply_controls_to_world(&mut *world_ptr, &controls_cfg);
+                }
             }
             MenuAction::SaveCheckpoint => {
-                if !chk_buf_ptr.is_null() {
+                if duel_session.is_idle() && !chk_buf_ptr.is_null() {
+                    let w_mut = &mut *world_ptr;
                     let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
-                    if write_checkpoint_bin(world, active_mission_id, streamer.active_bsp, cbuf) {
+                    if write_checkpoint_bin(w_mut, active_mission_id, streamer.active_bsp, cbuf) {
                         menu.has_checkpoint = true;
-                        world.script_vm.trigger_game_save();
-                        world.script_vm.pending_checkpoint = false;
+                        w_mut.script_vm.trigger_game_save();
+                        w_mut.script_vm.pending_checkpoint = false;
                     }
                 }
             }
             MenuAction::LoadCheckpoint => {
-                if !chk_buf_ptr.is_null() {
+                if duel_session.is_idle() && !chk_buf_ptr.is_null() {
                     let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
                     pending_mission_load = checkpoint_target(cbuf);
                     if pending_mission_load.is_none() {
@@ -1521,11 +1533,244 @@ unsafe fn psp_main_inner() {
                 }
             }
             MenuAction::StartMission(mid, _) => {
+                if !duel_session.is_idle() {
+                    duel_session = mp_session::DuelSession::Idle;
+                    multiplayer.leave_game(&mut menu, now_ms);
+                }
                 queued_launch = Some(mid);
                 // Keep the frontend active until draw_loading has been presented.
                 menu.screen = MenuScreen::MainMenu;
             }
             _ => {}
+        }
+
+        // MP-08e: Service live Ad Hoc lobby, cancellable map loading, and 1v1 gameplay.
+        let mut duel_sim_ms = 0.0f32;
+        if duel_session.is_playing() {
+            if menu.is_frontend() {
+                duel_session = mp_session::DuelSession::Idle;
+                last_duel_phase = None;
+                multiplayer.leave_game(&mut menu, now_ms);
+                audio::silence_vehicle_engine();
+                mark!("MP PLAY_LEAVE");
+            } else {
+                let t_duel_start = sys::sceKernelGetSystemTimeLow();
+                let mut end_reason: Option<Option<&'static str>> = None;
+                let mut link_alive = true;
+                if let mp_session::DuelSession::Playing { duel, ticket, controls } = &mut duel_session {
+                    let mv = if menu.is_open() || duel.phase() != halo_sim::multiplayer::PlayPhase::Playing {
+                        halo_sim::multiplayer::Movement::default()
+                    } else {
+                        mp_session::DuelSession::sample_movement(controls, &controls_cfg, pad_tick)
+                    };
+                    link_alive = multiplayer.tick_game(&mut menu, now_ms, duel, mv);
+                    if link_alive {
+                        let ph = duel.phase();
+                        if TRACE_ENABLED && last_duel_phase != Some(ph) {
+                            last_duel_phase = Some(ph);
+                            match ph {
+                                halo_sim::multiplayer::PlayPhase::Waiting => mark!("MP DUEL_WAIT"),
+                                halo_sim::multiplayer::PlayPhase::Countdown { .. } => mark!("MP DUEL_COUNTDOWN"),
+                                halo_sim::multiplayer::PlayPhase::Playing => mark!("MP DUEL_PLAYING"),
+                                halo_sim::multiplayer::PlayPhase::Results => mark!("MP DUEL_RESULTS"),
+                                halo_sim::multiplayer::PlayPhase::Aborted => mark!("MP DUEL_ABORTED"),
+                            }
+                        }
+                        let still_valid = menu.lobby().is_some_and(|r| {
+                            r.load_failure().is_none()
+                                && r.load_status().is_some_and(|s| s.ticket == *ticket && s.confirmed)
+                        });
+                        if !still_valid {
+                            let msg = menu.lobby().and_then(|r| {
+                                if r.last_result().is_some() {
+                                    Some("ROUND COMPLETE")
+                                } else {
+                                    r.load_failure().map(halo_menu::lobby::network::load_failure_message)
+                                }
+                            });
+                            end_reason = Some(msg);
+                        } else {
+                            let dw = duel.world();
+                            let pl = dw.player();
+                            let (sy, cy) = halo_sim::sim_sin_cos(pl.yaw);
+                            let listener_right = [sy, -cy, 0.0];
+                            audio::submit_tick_events(
+                                dw.audio_queue.slice(),
+                                pl.eye_pos(),
+                                listener_right,
+                                dw.tick_count,
+                                voice_stress,
+                            );
+                            audio::silence_vehicle_engine();
+                        }
+                    }
+                }
+                duel_sim_ms = us_to_ms(elapsed_us(t_duel_start, sys::sceKernelGetSystemTimeLow()));
+                if !link_alive {
+                    duel_session = mp_session::DuelSession::Idle;
+                    last_duel_phase = None;
+                    audio::silence_vehicle_engine();
+                    mark!("MP PLAY_DISCONNECT");
+                } else if let Some(msg) = end_reason {
+                    duel_session = mp_session::DuelSession::Idle;
+                    last_duel_phase = None;
+                    multiplayer.return_to_lobby(&mut menu, pad_tick, msg);
+                    audio::silence_vehicle_engine();
+                    mark!("MP LOBBY_RETURN");
+                }
+            }
+        } else {
+            if previous_screen == MenuScreen::AdHocLobby
+                || menu.screen == MenuScreen::AdHocLobby
+                || !duel_session.is_idle()
+            {
+                multiplayer.frame(&mut menu, pad_tick, now_ms);
+                if TRACE_ENABLED && menu.network_progress() != last_lobby {
+                    last_lobby = menu.network_progress();
+                    mark!("MP {}", last_lobby);
+                }
+            }
+            // Start incremental cancellable device load when the lobby emits a ticket.
+            if duel_session.is_idle() && menu.screen == MenuScreen::AdHocLobby {
+                if let Some(ticket) = menu.lobby_mut().and_then(|r| r.take_load()) {
+                    if ge_in_flight {
+                        let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                        sys::sceGuSwapBuffers();
+                        draw_fb_parity = !draw_fb_parity;
+                        ge_in_flight = false;
+                    }
+                    let m = mission_by_id(ticket.rules.map as u8);
+                    let drained = streamer.drain_for_reload();
+                    let prop_slab_opt = prop_renderer::prop_slab_mut();
+                    if drained && !shared_buf_ptr.is_null() && prop_slab_opt.is_some() {
+                        streamer.reset_for_mission(m.code, 0, 0);
+                        shared_ptr = ptr::null();
+                        shared_len = 0;
+                        shared_assets.reload(ptr::null(), 0);
+                        let bsp_slab = boot_mem.section_slot_a.as_mut_slice();
+                        let shared_slab = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
+                        let prop_slab = prop_slab_opt.unwrap();
+                        duel_session = mp_session::DuelSession::Loading(mp_session::StagedLoader::new(
+                            ticket, bsp_slab, shared_slab, prop_slab,
+                        ));
+                        mark!("MP LOAD_BEGIN map={} round={}", ticket.rules.map as u8, ticket.round);
+                    } else if let Some(room) = menu.lobby_mut() {
+                        room.finish_load(ticket, Err(halo_net::lobby::LoadFailure::Read), now_ms);
+                    }
+                }
+            }
+            // Advance incremental I/O and verification one bounded slice per 30 Hz frame.
+            if matches!(duel_session, mp_session::DuelSession::Loading(_)) {
+                if menu.screen != MenuScreen::AdHocLobby || menu.lobby().is_none() {
+                    duel_session = mp_session::DuelSession::Idle;
+                    prop_renderer::clear_staged_props();
+                    mark!("MP LOAD_DROP");
+                } else {
+                    let step_res = match &mut duel_session {
+                        mp_session::DuelSession::Loading(loader) => {
+                            let room = menu.lobby_mut().unwrap();
+                            loader.step(room, &mut *world_ptr, now_ms)
+                        }
+                        _ => mp_session::LoaderStep::Pending,
+                    };
+                    match step_res {
+                        mp_session::LoaderStep::Pending => {}
+                        mp_session::LoaderStep::Aborted => {
+                            duel_session = mp_session::DuelSession::Idle;
+                            prop_renderer::clear_staged_props();
+                            mark!("MP LOAD_ABORT");
+                        }
+                        mp_session::LoaderStep::Ready { prepared, bsp_len, shared_len: sh_n, prop_len } => {
+                            let ticket = duel_session.active_ticket().unwrap();
+                            let m = mission_by_id(ticket.rules.map as u8);
+                            let mut dir = halo_prof::StackBuf::<64>::new();
+                            use core::fmt::Write;
+                            let _ = write!(dir, "ms0:/PSP/GAME/HALO/packs/{}", m.code);
+                            if let Some(info) = audio::reload_mission_audio(audio_bank_ptr, audio_bank_cap, dir.as_str()) {
+                                audio_info = info;
+                            }
+                            let props_ok = prop_renderer::publish_staged_props(prop_len);
+                            let bsp_base_len = bsp_len.saturating_sub(pack_format::slayer::TAIL_BYTES);
+                            let bsp_bytes = &boot_mem.section_slot_a.as_slice()[..bsp_base_len];
+                            if props_ok && !bsp_bytes.is_empty() {
+                                if let Some(h) = parse_header(bsp_bytes) {
+                                    if let Some((ch, _, tris)) = pack_collision(bsp_bytes, h) {
+                                        base_view_cfg = ch.view_config;
+                                        col_tri_count = tris.len();
+                                    }
+                                    loaded_nav_nodes = pack_pathfinding(bsp_bytes, h)
+                                        .map_or(0, |(ph, _, _)| ph.node_count as usize);
+                                }
+                                bsp_vram_used_bytes = upload_bsp_textures(
+                                    bsp_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs,
+                                );
+                                persist::reset();
+                                prop_renderer::set_vram_cache_region(
+                                    bsp_vram_ptr.add(bsp_vram_used_bytes),
+                                    bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                                );
+                                shared_ptr = shared_buf_ptr;
+                                shared_len = sh_n;
+                                shared_assets.reload(shared_ptr, shared_len);
+                                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+                                sys::sceKernelDcacheWritebackAll();
+                                streamer.reset_for_mission(m.code, bsp_base_len, 0);
+                                tile_is_far = [false; 256];
+                                active_mission_id = m.id;
+                                menu.active_mission_id = m.id;
+                                map_tag = match m.id { 10 => "BG", 11 => "BC", _ => "MP" };
+                                duel_session = mp_session::DuelSession::WaitingConfirm {
+                                    duel: prepared.into_network(),
+                                    ticket,
+                                };
+                                mark!("MP LOAD_READY map={} bsp={} sh={} pr={}", m.id, bsp_len, sh_n, prop_len);
+                            } else {
+                                duel_session = mp_session::DuelSession::Idle;
+                                prop_renderer::clear_staged_props();
+                                if let Some(room) = menu.lobby_mut() {
+                                    room.cancel_load(ticket.revision);
+                                }
+                                mark!("MP LOAD_GPU_FAIL");
+                            }
+                        }
+                    }
+                }
+            }
+            // Transition into active 1v1 gameplay once BOTH peers confirm load completion.
+            if matches!(duel_session, mp_session::DuelSession::WaitingConfirm { .. }) {
+                let ticket = duel_session.active_ticket().unwrap();
+                let confirmed = menu.screen == MenuScreen::AdHocLobby
+                    && menu.lobby().is_some_and(|r| {
+                        r.load_failure().is_none()
+                            && r.load_status().is_some_and(|s| s.ticket == ticket && s.confirmed)
+                    });
+                let cancelled = menu.screen != MenuScreen::AdHocLobby
+                    || menu.lobby().is_none_or(|r| {
+                        r.load_failure().is_some()
+                            || r.load_status().is_none_or(|s| s.ticket != ticket)
+                    });
+                if confirmed {
+                    let old = core::mem::replace(&mut duel_session, mp_session::DuelSession::Idle);
+                    if let mp_session::DuelSession::WaitingConfirm { duel, ticket } = old {
+                        duel_session = mp_session::DuelSession::Playing {
+                            duel,
+                            ticket,
+                            controls: controls_cfg.table,
+                        };
+                        last_duel_phase = None;
+                        menu.screen = MenuScreen::None;
+                        menu.last_sfx = MenuSfx::Forward;
+                        persist::reset();
+                        tile_is_far = [false; 256];
+                        last_vcount = sys::sceDisplayGetVcount();
+                        next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
+                        mark!("MP PLAY_START seat={}", ticket.seat as u8);
+                    }
+                } else if cancelled {
+                    duel_session = mp_session::DuelSession::Idle;
+                    mark!("MP WAIT_CANCEL");
+                }
+            }
         }
         match menu.last_sfx {
             MenuSfx::Cursor => audio::play_ui_sfx(0, frame_idx),
@@ -1534,16 +1779,19 @@ unsafe fn psp_main_inner() {
             MenuSfx::Error => audio::play_ui_sfx(3, frame_idx),
             MenuSfx::None => {}
         }
-        audio::set_title_music_active(menu.is_frontend() && queued_launch.is_none(), frame_idx);
+        audio::set_title_music_active(menu.is_frontend() && queued_launch.is_none() && !duel_session.is_playing(), frame_idx);
 
         // Phase 5 & 9: Timed HaloScript VM, trigger volumes, cutscene skip, and BSP prefetch/switch
         let t_script_start = sys::sceKernelGetSystemTimeLow();
         let start_pressed = matches!(menu_act, MenuAction::SkipCutscene);
         let mut bsp_switched_this_frame = false;
-        let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if menu.is_open() || pending_mission_load.is_some() {
+        let (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats) = if !duel_session.is_idle() {
+            (0.0f32, 0.0f32, duel_sim_ms, halo_sim::ai::AiStepStats::default())
+        } else if menu.is_open() || pending_mission_load.is_some() {
             audio::silence_vehicle_engine();
             (0.0f32, 0.0f32, 0.0f32, halo_sim::ai::AiStepStats::default())
         } else {
+        let world: &mut World = &mut *world_ptr;
         let mut script_res = halo_sim::script::ScriptStepResult::default();
         if !shared_ptr.is_null() {
             let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
@@ -1913,6 +2161,11 @@ unsafe fn psp_main_inner() {
 
         // Stop consumers before overwriting any of the fixed mission slabs.
         if let Some((target_mid, target_bsp, restore_chk)) = pending_mission_load {
+            if !duel_session.is_idle() {
+                duel_session = mp_session::DuelSession::Idle;
+                last_duel_phase = None;
+            }
+            let world: &mut World = &mut *world_ptr;
             {
                 use core::fmt::Write;
                 let mut tb = halo_prof::StackBuf::<64>::new();
@@ -2053,7 +2306,10 @@ unsafe fn psp_main_inner() {
         }
         let active_pack = streamer.active_bytes();
         let prop_col_bytes = prop_renderer::loaded_prop_bytes();
-        let cur_bsp_mask = 1u16 << (world.script_vm.current_bsp.min(15) as u16);
+        let cur_bsp_mask = {
+            let w_ro: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
+            1u16 << (w_ro.script_vm.current_bsp.min(15) as u16)
+        };
         let prop_grid_ref2 = {
             let g = &mut *(&raw mut PROP_COL_GRID);
             if !prop_col_bytes.is_empty() && !g.matches(prop_col_bytes, cur_bsp_mask) {
@@ -2061,16 +2317,19 @@ unsafe fn psp_main_inner() {
             }
             &*(&raw const PROP_COL_GRID)
         };
-        let col_world = if !active_pack.is_empty() {
-            parse_header(active_pack)
-                .and_then(|h| pack_collision(active_pack, h))
-                .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
-                .unwrap_or(CollisionWorld::EMPTY)
-        } else {
-            CollisionWorld::EMPTY
-        }.with_props(prop_col_bytes, cur_bsp_mask)
-         .with_prop_grid(prop_grid_ref2)
-         .with_broken_glass(&world.broken_glass[..world.broken_glass_count as usize]);
+        let col_world = {
+            let w_ro: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
+            if !active_pack.is_empty() {
+                parse_header(active_pack)
+                    .and_then(|h| pack_collision(active_pack, h))
+                    .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
+                    .unwrap_or(CollisionWorld::EMPTY)
+            } else {
+                CollisionWorld::EMPTY
+            }.with_props(prop_col_bytes, cur_bsp_mask)
+             .with_prop_grid(prop_grid_ref2)
+             .with_broken_glass(&w_ro.broken_glass[..w_ro.broken_glass_count as usize])
+        };
         let _ = t_sim_start;
 
         // Tier 3: Wait for previous frame's GE rasterization (which ran in parallel with this frame's CPU sim/AI/script!)
@@ -2101,12 +2360,15 @@ unsafe fn psp_main_inner() {
             let _ = ge_in_flight;
         }
 
-        if test_a30_lz_flag && active_mission_id == 1 && !a30_lz_walked && !world.hs_vm.cinematic_active && !world.hs_vm.camera_control && frame_idx > 200 {
-            a30_lz_walked = true;
-            let pi = world.player_index;
-            world.bipeds[pi].pos = [12.0, -98.0, 58.2];
-            world.bipeds[pi].yaw = 2.65;
-            world.bipeds[pi].pitch = 0.08;
+        if duel_session.is_idle() && test_a30_lz_flag && active_mission_id == 1 && !a30_lz_walked && frame_idx > 200 {
+            let w_mut: &mut World = &mut *world_ptr;
+            if !w_mut.hs_vm.cinematic_active && !w_mut.hs_vm.camera_control {
+                a30_lz_walked = true;
+                let pi = w_mut.player_index;
+                w_mut.bipeds[pi].pos = [12.0, -98.0, 58.2];
+                w_mut.bipeds[pi].yaw = 2.65;
+                w_mut.bipeds[pi].pitch = 0.08;
+            }
         }
         // QA fast-capture: when both `test_cutscene.flag` and `record_video.flag` are present, render/swap on capture ticks!
         let is_qa_keyframe = (frame_idx % 120) == 0 || frame_idx == 3180 || frame_idx == 3295 || frame_idx == 3325;
@@ -2136,7 +2398,13 @@ unsafe fn psp_main_inner() {
         sys::sceGuTexScale(1.0, 1.0);
         sys::sceGuTexOffset(0.0, 0.0);
 
-        let player = *world.player();
+        let world: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
+        let (player, duel_overrides) = match &duel_session {
+            mp_session::DuelSession::Playing { duel, ticket, .. } => {
+                mp_session::DuelSession::render_view(duel, ticket.seat, now_ms)
+            }
+            _ => (*world.player(), None),
+        };
         let view_cfg = if player.scoped {
             base_view_cfg.zoomed(1.5)
         } else {
@@ -3374,6 +3642,7 @@ unsafe fn psp_main_inner() {
                     cam_up,
                     sky_abgr,
                     active_dyn_lights,
+                    duel_overrides.as_ref(),
                     &mut texture_changes,
                 );
                 triangles_drawn += obj_tris;
@@ -3497,6 +3766,11 @@ unsafe fn psp_main_inner() {
             };
             hud::draw_hud(world, &hud_ctx)
         };
+        if !menu.is_open() {
+            if let mp_session::DuelSession::Playing { duel, ticket, .. } = &duel_session {
+                hud::draw_duel_overlay(duel.phase(), duel.connection_slow(now_ms), ticket.seat, world);
+            }
+        }
         if !menu.is_open() && select_hold_ticks >= halo_sim::controls::HOLD_TICKS as u16 && world.mp_winner < 0 {
             hud::draw_mp_scoreboard(world);
         }

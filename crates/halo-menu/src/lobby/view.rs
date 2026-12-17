@@ -104,9 +104,17 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         "READY"
     } else if c.seat() == Seat::Guest { "YOU" } else { "WAITING" };
     draw(Text(114, 126, Gold, guest));
-    draw(Text(32, 152, Ink::Header, "MATCH FORMAT"));
-    draw(Text(32, 173, Selected, roster(r)));
+    draw(Text(32, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
+    if let Some(res) = room.last_result() {
+        let mut buf = [0u8; 32];
+        let winner = if res.winner == Seat::Host { "HOST WON" } else { "GUEST WON" };
+        let line = format_score(&mut buf, winner, res.kills[0], res.kills[1]);
+        draw(Text(32, 173, Gold, line));
+    } else {
+        draw(Text(32, 173, Selected, roster(r)));
+    }
 
+    let playable = net.is_some_and(|n| n.playable);
     draw(Panel(262, 78, 460, 200));
     for (i, row) in c.rows().iter().copied().enumerate() {
         let y = 86 + i as i16 * 22;
@@ -118,12 +126,12 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
             Row::Bots => "BOTS   < ON >",
             Row::Rules if c.seat() == Seat::Guest => "VIEW RULES",
             Row::Rules => "EDIT RULES",
-            Row::Start if net.is_some() => "PLAY LOCKED",
+            Row::Start if net.is_some() && !playable => "PLAY LOCKED",
             Row::Start => "START MATCH",
             Row::Leave => "LEAVE",
             _ => continue,
         };
-        let disabled = (row == Row::Start && (net.is_some() || room.can_start(c.seat()).is_err()))
+        let disabled = (row == Row::Start && ((net.is_some() && !playable) || room.can_start(c.seat()).is_err()))
             || (row == Row::Bots && c.limits().is_some_and(|m| !m.capabilities.bots))
             || (row == Row::Ready && !room.has_guest());
         let color = if c.focused() == row {
@@ -132,6 +140,66 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         } else if disabled { Muted } else { Label };
         draw(Text(278, y, color, label));
     }
+}
+
+fn format_score<'a>(buf: &'a mut [u8; 32], prefix: &'a str, a: u16, b: u16) -> &'a str {
+    let mut n = 0usize;
+    let push_bytes = |dst: &mut [u8; 32], idx: &mut usize, src: &[u8]| {
+        for &c in src {
+            if *idx < dst.len() { dst[*idx] = c; *idx += 1; }
+        }
+    };
+    let push_num = |dst: &mut [u8; 32], idx: &mut usize, mut v: u16| {
+        let mut tmp = [0u8; 5];
+        let mut k = 0usize;
+        if v == 0 {
+            tmp[0] = b'0';
+            k = 1;
+        } else {
+            while v > 0 && k < tmp.len() {
+                tmp[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                k += 1;
+            }
+        }
+        while k > 0 {
+            k -= 1;
+            if *idx < dst.len() { dst[*idx] = tmp[k]; *idx += 1; }
+        }
+    };
+    push_bytes(buf, &mut n, prefix.as_bytes());
+    push_bytes(buf, &mut n, b"  ");
+    push_num(buf, &mut n, a);
+    push_bytes(buf, &mut n, b"-");
+    push_num(buf, &mut n, b);
+    core::str::from_utf8(&buf[..n]).unwrap_or(prefix)
+}
+
+fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
+    let r = room.rules();
+    draw(Header("LOADING MATCH"));
+    draw(Panel(28, 44, 452, 73));
+    draw(Text(43, 51, Selected, map_name(r)));
+    draw(Text(210, 51, Ink::Header, mode(r)));
+    draw(Text(339, 51, Gold, target(r)));
+    draw(Panel(28, 79, 452, 203));
+    let (headline, detail) = match room.load_status() {
+        Some(_) if room.load_failure().is_some() => ("CANCELLING MATCH", "RETURNING TO LOBBY"),
+        Some(st) if st.confirmed => ("BOTH PLAYERS READY", "STARTING MATCH"),
+        Some(st) if st.local_loaded => ("MAP LOADED", "WAITING FOR OTHER PLAYER"),
+        _ => ("LOADING MAP FILES", "VERIFYING SHARED MAP DATA"),
+    };
+    draw(Text(46, 102, Selected, headline));
+    draw(Text(46, 128, Label, detail));
+    if let Some(net) = net {
+        draw(Text(46, 146, Ink::Header, "ROOM"));
+        draw(Text(114, 146, Gold, net.code.text()));
+    }
+    draw(Focus(36, 168, 444, 191));
+    draw(Text(46, 170, Selected, "[O] CANCEL"));
+    draw(Panel(28, 207, 452, 237));
+    draw(Text(43, 213, Gold, "STAYING CONNECTED TO ROOM"));
+    draw(Text(30, 247, Muted, "[O] CANCEL"));
 }
 
 fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
@@ -179,6 +247,9 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         if display.page != NetPage::Room { return browser(display, &mut draw); }
     }
     let Some((state, c)) = &menu.room else { return };
+    if state.loading() {
+        return loading_screen(state, menu.network.as_ref(), &mut draw);
+    }
     let (hint, buttons) = match c.page() {
         Page::ConfirmLeave => return confirm_leave(c, &mut draw),
         Page::Room => {

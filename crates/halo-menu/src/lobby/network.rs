@@ -4,7 +4,11 @@ use super::{input::Controller, Lobby, Manifest, Map, Rules, Seat};
 use crate::{MenuScreen, MenuSfx, MenuState};
 use halo_net::{
     discovery::{Discovery, Label, Listing, Stage},
-    lobby::protocol::{Admission, Guest, Phase, Refusal, REFRESH_MS},
+    lobby::{
+        protocol::{Admission, Guest, Phase, Refusal, REFRESH_MS},
+        LoadFailure,
+    },
+    play::{Driver, Movement},
     transport::{Link, Peer, Transport},
 };
 use halo_sim::controls::btn;
@@ -38,14 +42,17 @@ pub(crate) struct Display {
     pub(super) more: bool,
     pub(super) cancel: bool,
     pub(super) missing: Option<Map>,
+    pub(super) playable: bool,
+    pub(super) start_requested: bool,
     pressed: u32,
 }
 
 impl Display {
-    fn new(side: Seat) -> Self {
+    fn new(side: Seat, playable: bool) -> Self {
         Self {
             page: Page::Preparing, side, code: Label::EMPTY,
-            rows: [None; VISIBLE], focus: None, more: false, cancel: false, missing: None, pressed: 0,
+            rows: [None; VISIBLE], focus: None, more: false, cancel: false, missing: None,
+            playable, start_requested: false, pressed: 0,
         }
     }
 
@@ -59,7 +66,8 @@ impl Display {
 
 impl MenuState {
     pub(crate) fn begin_network(&mut self, host: bool) {
-        self.network = Some(Display::new(if host { Seat::Host } else { Seat::Guest }));
+        let playable = self.network.as_ref().is_some_and(|d| d.playable);
+        self.network = Some(Display::new(if host { Seat::Host } else { Seat::Guest }, playable));
         self.room = None;
         self.screen = MenuScreen::AdHocLobby;
         self.last_sfx = MenuSfx::Forward;
@@ -117,13 +125,101 @@ pub struct Network<B: Backend> {
     step: Step<B::Adapter>,
     list: Browser<B::Adapter>,
     refreshed: u32,
+    playable: bool,
+    reported_failure: Option<LoadFailure>,
 }
 
 impl<B: Backend> Network<B> {
     /// Attaching enables the menu actions. No adapter or files open at boot.
     pub fn attach(menu: &mut MenuState, backend: B) -> Self {
-        menu.network = Some(Display::new(Seat::Host));
-        Self { backend, step: Step::Idle, list: List::empty(), refreshed: 0 }
+        menu.network = Some(Display::new(Seat::Host, false));
+        Self {
+            backend, step: Step::Idle, list: List::empty(), refreshed: 0,
+            playable: false, reported_failure: None,
+        }
+    }
+
+    /// Unlock live synchronized loading and 1v1 duel gameplay for devices that
+    /// drive `DuelLoad` and `NetworkDuel`.
+    pub fn with_play(mut self, menu: &mut MenuState) -> Self {
+        self.playable = true;
+        if let Some(view) = menu.network.as_mut() {
+            view.playable = true;
+        }
+        self
+    }
+
+    pub fn has_live_link(&self) -> bool {
+        matches!(self.step, Step::Live(_))
+    }
+
+    /// Service the active transport during gameplay (including Countdown, Playing,
+    /// Results, and Pause). Returns `false` if the network link closed or failed.
+    pub fn tick_game(
+        &mut self,
+        menu: &mut MenuState,
+        now: u32,
+        game: &mut impl Driver,
+        input: Movement,
+    ) -> bool {
+        let side = menu.network.as_ref().map_or(Seat::Host, |d| d.side);
+        let Step::Live(mut link) = core::mem::replace(&mut self.step, Step::Idle) else {
+            self.exit(menu, side, Some("LOBBY CLOSED"));
+            return false;
+        };
+        let Some((room, _)) = menu.room.as_mut() else {
+            self.exit(menu, side, Some("LOBBY CLOSED"));
+            return false;
+        };
+        let res = link.tick_game(room, now, game, input).map_err(B::explain);
+        let peer_err = match link.peer() {
+            Peer::Guest(guest) => match guest.phase() {
+                Phase::Rejected(reason) => Some(refusal(reason)),
+                Phase::TimedOut => Some("HOST TIMED OUT"),
+                Phase::Cancelled => Some("LOBBY CLOSED"),
+                _ => None,
+            },
+            Peer::Host(_) => None,
+        };
+        match res {
+            Ok(()) if peer_err.is_none() => {
+                self.step = Step::Live(link);
+                true
+            }
+            Ok(()) => {
+                self.exit(menu, side, peer_err);
+                false
+            }
+            Err(message) => {
+                self.exit(menu, side, Some(message));
+                false
+            }
+        }
+    }
+
+    /// Return both peers to the connected Ad Hoc lobby after a round finishes
+    /// or aborts without tearing down the live room transport.
+    pub fn return_to_lobby(&mut self, menu: &mut MenuState, input: InputTick, status: Option<&str>) {
+        if let Some((_, controller)) = menu.room.as_mut() {
+            controller.reseed(input);
+        }
+        if let Some(view) = menu.network.as_mut() {
+            view.page = Page::Room;
+            view.cancel = false;
+            view.start_requested = false;
+            view.pressed = 0;
+        }
+        menu.screen = MenuScreen::AdHocLobby;
+        if let Some(msg) = status {
+            menu.set_status(msg);
+        }
+    }
+
+    /// Explicitly leave an active match and tear down the Ad Hoc link cleanly.
+    pub fn leave_game(&mut self, menu: &mut MenuState, now: u32) {
+        let side = menu.network.as_ref().map_or(Seat::Host, |d| d.side);
+        self.close(menu, now);
+        self.exit(menu, side, None);
     }
 
     pub fn frame(&mut self, menu: &mut MenuState, input: InputTick, now: u32) {
@@ -132,6 +228,7 @@ impl<B: Backend> Network<B> {
             return;
         }
         let Some(mut view) = menu.network.take() else { return };
+        view.playable = self.playable;
         if view.cancel {
             self.close(menu, now);
             self.exit(menu, view.side, None);
@@ -154,13 +251,15 @@ impl<B: Backend> Network<B> {
         }
         menu.room = None;
         self.list = List::empty();
+        self.reported_failure = None;
     }
 
     fn exit(&mut self, menu: &mut MenuState, side: Seat, error: Option<&str>) {
         self.list = List::empty();
+        self.reported_failure = None;
         menu.leave_lobby();
         menu.cursor = if side == Seat::Host { 1 } else { 2 };
-        menu.network = Some(Display::new(side));
+        menu.network = Some(Display::new(side, self.playable));
         if let Some(message) = error {
             menu.set_status(message);
             menu.last_sfx = MenuSfx::Error;
@@ -237,6 +336,7 @@ impl<B: Backend> Network<B> {
                             .map_err(|_| "CHECK MATCH RULES")?;
                         let mut controller = Controller::new(Seat::Host, input);
                         controller.restrict(content);
+                        controller.set_playable(self.playable);
                         menu.room = Some((room, controller));
                         view.page = Page::Room;
                         return Ok(Step::Live(link));
@@ -266,9 +366,11 @@ impl<B: Backend> Network<B> {
                             if let Some(Listing { key: Key::Player(dst), .. }) = self.list.selected() {
                                 let guest = Guest::new(dst, content, self.backend.seed().max(1), now)
                                     .map_err(|_| "FAILED TO JOIN")?;
+                                let guest = if self.playable { guest.with_loader() } else { guest };
                                 let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
                                 let mut controller = Controller::new(Seat::Guest, input);
                                 controller.restrict(content);
+                                controller.set_playable(self.playable);
                                 menu.room = Some((Lobby::new(), controller));
                                 view.page = Page::Contact;
                                 menu.last_sfx = MenuSfx::Forward;
@@ -280,35 +382,77 @@ impl<B: Backend> Network<B> {
                 Ok(Step::Browse(adapter, content))
             }
             Step::Live(mut link) => {
-                let (room, controller) = menu.room.as_mut().ok_or("LOBBY CLOSED")?;
-                let accept = confirm && matches!(view.page, Page::Offer(_));
-                link.tick(room, now, accept).map_err(B::explain)?;
-                match link.peer() {
-                    Peer::Host(host) => {
-                        controller.restrict(host.compatible());
-                        if let Some(missing) = view.missing.take() {
-                            menu.set_status(self.backend.map_problem(missing).unwrap_or("MAP NOT SHARED"));
+                let mut status_err: Option<&'static str> = None;
+                let mut status_info: Option<&'static str> = None;
+                let mut joined_now = false;
+                {
+                    let (room, controller) = menu.room.as_mut().ok_or("LOBBY CLOSED")?;
+                    if view.start_requested {
+                        view.start_requested = false;
+                        self.reported_failure = None;
+                        if let Err(reason) = link.begin_load(room, now) {
+                            status_err = Some(super::view::block_message(reason));
                         }
                     }
-                    Peer::Guest(guest) => match guest.phase() {
-                        Phase::Joining => view.page = Page::Contact,
-                        Phase::Offered(rules) => view.page = Page::Offer(rules),
-                        Phase::Accepting(_) => view.page = Page::Accepting,
-                        Phase::Joined if view.page != Page::Room => {
-                            // Do not carry the Accept edge into Ready.
-                            controller.reseed(input);
-                            view.page = Page::Room;
-                            menu.last_sfx = MenuSfx::Forward;
+                    let accept = confirm && matches!(view.page, Page::Offer(_));
+                    link.tick(room, now, accept).map_err(B::explain)?;
+                    if room.loading() {
+                        self.reported_failure = None;
+                    } else if let Some(failure) = room.load_failure() {
+                        if self.reported_failure != Some(failure) {
+                            self.reported_failure = Some(failure);
+                            status_err = Some(load_failure_message(failure));
                         }
-                        Phase::Joined => {}
-                        Phase::Rejected(reason) => return Err(refusal(reason)),
-                        Phase::TimedOut => return Err("HOST TIMED OUT"),
-                        Phase::Cancelled => return Err("LOBBY CLOSED"),
-                    },
+                    } else {
+                        self.reported_failure = None;
+                    }
+                    match link.peer() {
+                        Peer::Host(host) => {
+                            controller.restrict(host.compatible());
+                            if let Some(missing) = view.missing.take() {
+                                status_info = Some(self.backend.map_problem(missing).unwrap_or("MAP NOT SHARED"));
+                            }
+                        }
+                        Peer::Guest(guest) => match guest.phase() {
+                            Phase::Joining => view.page = Page::Contact,
+                            Phase::Offered(rules) => view.page = Page::Offer(rules),
+                            Phase::Accepting(_) => view.page = Page::Accepting,
+                            Phase::Joined if view.page != Page::Room => {
+                                // Do not carry the Accept edge into Ready.
+                                controller.reseed(input);
+                                view.page = Page::Room;
+                                joined_now = true;
+                            }
+                            Phase::Joined => {}
+                            Phase::Rejected(reason) => return Err(refusal(reason)),
+                            Phase::TimedOut => return Err("HOST TIMED OUT"),
+                            Phase::Cancelled => return Err("LOBBY CLOSED"),
+                        },
+                    }
+                }
+                if joined_now {
+                    menu.last_sfx = MenuSfx::Forward;
+                }
+                if let Some(msg) = status_info {
+                    menu.set_status(msg);
+                }
+                if let Some(msg) = status_err {
+                    menu.set_status(msg);
+                    menu.last_sfx = MenuSfx::Error;
                 }
                 Ok(Step::Live(link))
             }
         }
+    }
+}
+
+pub fn load_failure_message(reason: LoadFailure) -> &'static str {
+    match reason {
+        LoadFailure::Cancelled => "MATCH LOAD CANCELLED",
+        LoadFailure::Read => "MAP FILE READ ERROR",
+        LoadFailure::Content => "MAP FILES DIFFER",
+        LoadFailure::Timeout => "MATCH LOAD TIMED OUT",
+        LoadFailure::PeerLeft => "OTHER PLAYER LEFT",
     }
 }
 
@@ -332,6 +476,8 @@ impl MenuState {
             Page::Peers if net.rows[0].is_some() => "PEER",
             Page::Offer(_) => "OFFER",
             Page::Room => match self.room.as_ref() {
+                Some((room, _)) if room.load_status().is_some_and(|s| s.confirmed) => "CONFIRMED",
+                Some((room, _)) if room.loading() => "LOADING",
                 Some((room, _)) if room.can_start(Seat::Host).is_ok() => "READY",
                 Some((room, _)) if room.has_guest() => "JOINED",
                 _ => "OPEN",

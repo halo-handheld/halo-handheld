@@ -34,6 +34,7 @@ pub enum Effect {
     Blocked(Block),
     Unsupported,
     LaunchUnavailable,
+    StartMatch,
 }
 
 pub struct Controller {
@@ -45,6 +46,7 @@ pub struct Controller {
     draft_revision: u32,
     available_maps: u16,
     network: Option<Manifest>,
+    playable: bool,
 }
 
 impl Controller {
@@ -56,6 +58,7 @@ impl Controller {
         Self {
             seat, pad, page: Page::Room, cursor: 0,
             draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX, network: None,
+            playable: false,
         }
     }
 
@@ -67,6 +70,10 @@ impl Controller {
     pub(super) fn reseed(&mut self, input: InputTick) {
         self.pad = MenuPad::new();
         self.pad.pressed(input.buttons, input.lx, input.ly, true);
+    }
+
+    pub(super) fn set_playable(&mut self, playable: bool) {
+        self.playable = playable;
     }
 
     pub(super) fn restrict(&mut self, manifest: Manifest) {
@@ -142,7 +149,15 @@ impl Controller {
             self.room_page(Row::Rules);
             return Effect::Blocked(Block::StaleRevision);
         }
-        if room.loading() { return Effect::None; }
+        if room.loading() {
+            if press & btn::CIRCLE != 0 {
+                if let Some(status) = room.load_status() {
+                    room.cancel_load(status.ticket.revision);
+                    return Effect::Back;
+                }
+            }
+            return Effect::None;
+        }
         if press & btn::CIRCLE != 0 { return self.back(); }
 
         let row = self.focused();
@@ -150,6 +165,7 @@ impl Controller {
         if self.page == Page::Room && (press & btn::START != 0 || (cross && row == Row::Start)) {
             if self.network.is_some() {
                 return match room.can_start(self.seat) {
+                    Ok(()) if self.playable => Effect::StartMatch,
                     Ok(()) => Effect::LaunchUnavailable,
                     Err(reason) => Effect::Blocked(reason),
                 };

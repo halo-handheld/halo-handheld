@@ -359,6 +359,50 @@ pub unsafe fn reload_map_pickups(world: &mut World) {
     let _ = world.load_props_pack(slice, false);
 }
 
+/// Expose the reusable prop slab for cancellable incremental multiplayer loading.
+/// Resets `PROP_PACK.len = 0` immediately so stale props are never rendered mid-load.
+pub unsafe fn prop_slab_mut() -> Option<&'static mut [u8]> {
+    PROP_PACK.len = 0;
+    if PROP_PACK.buf_ptr.is_null() {
+        return None;
+    }
+    Some(core::slice::from_raw_parts_mut(PROP_PACK.buf_ptr, PROP_PACK_CAP))
+}
+
+pub unsafe fn clear_staged_props() {
+    PROP_PACK.len = 0;
+}
+
+/// Publish already-verified multiplayer `props.hpak` bytes without mutating `World`
+/// (since `DuelLoad` has already populated synchronized duel pickups and weapon globals).
+pub unsafe fn publish_staged_props(sz: usize) -> bool {
+    PROP_PACK.len = 0;
+    if PROP_PACK.buf_ptr.is_null() || sz == 0 || sz > PROP_PACK_CAP {
+        return false;
+    }
+    sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
+    let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
+    let Some(hdr) = parse_prop_header(slice) else {
+        return false;
+    };
+    SNIPER_MODEL_IDX = u16::MAX;
+    NEEDLER_MODEL_IDX = u16::MAX;
+    ROCKET_MODEL_IDX = u16::MAX;
+    for pl in prop_placements(slice, hdr) {
+        if pl.kind == pack_format::prop_pack::PROP_KIND_WEAPON && pl.model_index != u16::MAX {
+            if pl.subtype == pack_format::prop_pack::WEAP_SUB_SNIPER && SNIPER_MODEL_IDX == u16::MAX {
+                SNIPER_MODEL_IDX = pl.model_index;
+            } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_NEEDLER && NEEDLER_MODEL_IDX == u16::MAX {
+                NEEDLER_MODEL_IDX = pl.model_index;
+            } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_ROCKET && ROCKET_MODEL_IDX == u16::MAX {
+                ROCKET_MODEL_IDX = pl.model_index;
+            }
+        }
+    }
+    PROP_PACK.len = sz;
+    true
+}
+
 /// Tier 3: Live dynamic point light (muzzle flash, plasma bolt, explosion, Chief flashlight).
 #[derive(Clone, Copy, Debug)]
 pub struct DynLight {

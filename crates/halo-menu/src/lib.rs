@@ -170,6 +170,14 @@ impl MenuState {
         }
     }
 
+    pub fn lobby(&self) -> Option<&lobby::Lobby> {
+        self.room.as_ref().map(|(r, _)| r)
+    }
+
+    pub fn lobby_mut(&mut self) -> Option<&mut lobby::Lobby> {
+        self.room.as_mut().map(|(r, _)| r)
+    }
+
     pub fn is_open(&self) -> bool {
         self.screen != MenuScreen::None
     }

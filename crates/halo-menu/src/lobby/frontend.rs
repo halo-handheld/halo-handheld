@@ -60,6 +60,12 @@ impl MenuState {
                 self.set_status("MATCH PLAY LOCKED");
                 MenuSfx::Error
             }
+            Effect::StartMatch => {
+                if let Some(display) = &mut self.network {
+                    display.start_requested = true;
+                }
+                MenuSfx::Forward
+            }
             Effect::Blocked(reason) => {
                 if reason == super::Block::MapUnavailable {
                     if let Some(display) = &mut self.network {

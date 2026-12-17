@@ -338,3 +338,76 @@ fn mp08a_missing_start_tables_show_a_pack_error_before_wlan() {
     assert!(ui.has("UPDATE BSP0.HPAK STARTS"));
     assert!(calls().is_empty());
 }
+
+#[test]
+fn mp08e_playable_lobby_starts_load_cancels_and_restarts_with_fresh_ticket() {
+    let _guard = setup();
+    let mut scratch = Scratch::new();
+    install(None);
+    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u16::MAX, false);
+    let mut network = Network::attach(&mut menu, Platform::new(&mut scratch));
+    network = network.with_play(&mut menu);
+    let font = std::env::var_os("HALO_TEST_PACKS")
+        .map(|dir| std::fs::read(std::path::Path::new(&dir).join("ui/ui.hpak")).unwrap());
+    let mut ui = Console { menu, network, now: 0, font };
+
+    let mut guest = Guest::new(LOCAL, content(), 123, 0).unwrap().with_loader();
+    let mut remote = Lobby::new();
+    ui.start(true);
+    assert!(ui.has("START MATCH") && !ui.has("PLAY LOCKED"));
+
+    // Guest joins & both ready up
+    receive(guest.poll(&mut remote, ui.now).unwrap());
+    ui.frame(0);
+    guest.receive(&mut remote, LOCAL, ui.now, &sent()).unwrap();
+    receive(guest.accept(ui.now).unwrap());
+    ui.frame(0);
+    guest.receive(&mut remote, LOCAL, ui.now, &sent()).unwrap();
+    remote.set_ready(Seat::Guest, remote.revision(), true).unwrap();
+    receive(guest.poll(&mut remote, ui.now).unwrap());
+    ui.tap(CROSS);
+    assert!(ui.has("BOTH PLAYERS READY"));
+
+    // Host starts match -> enters loading with ticket #1
+    ui.tap(START);
+    assert!(ui.has("LOADING MATCH"));
+    let t1 = ui.menu.lobby_mut().unwrap().take_load().expect("round 1 ticket");
+    assert_eq!(t1.round, 1);
+
+    // Host cancels with Circle -> returns cleanly to lobby with cleared readiness
+    ui.tap(CIRCLE);
+    assert!(ui.has("MATCH LOAD CANCELLED") && !ui.menu.lobby().unwrap().loading());
+    assert!(!ui.menu.lobby().unwrap().is_ready(Seat::Host));
+    assert!(!ui.menu.lobby().unwrap().is_ready(Seat::Guest));
+
+    // Sync the cancelled room revision to guest, both ready up again, start round #2
+    let drain = |guest: &mut Guest<Endpoint>, remote: &mut Lobby, now: u32| {
+        while !device(|d| d.tx.is_empty()) {
+            let pkt = sent();
+            if let Ok(Some(reply)) = guest.receive(remote, LOCAL, now, &pkt) {
+                receive(reply);
+            }
+        }
+    };
+    drain(&mut guest, &mut remote, ui.now);
+    ui.now += 500;
+    ui.frame(0);
+    drain(&mut guest, &mut remote, ui.now);
+    remote.set_ready(Seat::Guest, remote.revision(), true).unwrap();
+    if let Some(pkt) = guest.poll(&mut remote, ui.now) { receive(pkt); }
+    ui.tap(CROSS);
+    assert!(ui.has("BOTH PLAYERS READY"));
+    ui.tap(START);
+    let t2 = ui.menu.lobby_mut().unwrap().take_load().expect("round 2 ticket");
+    assert_eq!(t2.round, 2);
+    assert_ne!(t1, t2);
+    assert!(ui.has("LOADING MATCH"));
+
+    // Clean exit
+    ui.tap(CIRCLE);
+    ui.tap(CIRCLE);
+    ui.tap(DOWN);
+    ui.tap(CROSS);
+    assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
+    assert!(calls().ends_with(&CLEAN));
+}

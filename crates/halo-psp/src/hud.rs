@@ -699,7 +699,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair)
     {
         use pack_format::campaign::MP_BOT_NAMES;
-        let hover_name = MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()];
+        let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+            && world.mp_config.team2_bots == 0
+            && world.bipeds[0].is_player
+            && world.bipeds[1].is_player;
+        let hover_name = if is_ad_hoc_duel {
+            if world.player_index == 0 { "GUEST" } else { "HOST" }
+        } else {
+            MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let hover_r_half: i16 = if in_veh.is_some() {
             20
         } else {
@@ -1118,8 +1126,21 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
     };
     use pack_format::campaign::MP_BOT_NAMES;
 
+    let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+        && world.mp_config.team2_bots == 0
+        && world.bipeds[0].is_player
+        && world.bipeds[1].is_player;
     let name_for = |nid: u8, is_player: bool| -> &'static str {
-        if is_player {
+        if is_ad_hoc_duel {
+            let local_is_host = world.player_index == 0;
+            if is_player {
+                if local_is_host { "Host" } else { "Guest" }
+            } else if local_is_host {
+                "Guest"
+            } else {
+                "Host"
+            }
+        } else if is_player {
             "Master Chief"
         } else {
             MP_BOT_NAMES[(nid as usize) % MP_BOT_NAMES.len()]
@@ -1392,7 +1413,20 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         };
         let mut pbuf = StackBuf::<8>::new();
         let _ = write!(&mut pbuf, "{}{}", rk, suf);
-        let pname = MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()];
+        let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+            && world.mp_config.team2_bots == 0
+            && world.bipeds[0].is_player
+            && world.bipeds[1].is_player;
+        let pname = if is_ad_hoc_duel && bi < 2 {
+            match (bi, bi == world.player_index) {
+                (0, true) => "HOST (YOU)",
+                (0, false) => "HOST",
+                (1, true) => "GUEST (YOU)",
+                _ => "GUEST",
+            }
+        } else {
+            MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let mut sbuf = StackBuf::<8>::new();
         let _ = write!(&mut sbuf, "{}", b.kills);
 
@@ -1470,6 +1504,10 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     sys::sceGuEnable(GuState::CullFace);
 
     let cfg = world.mp_config;
+    let is_ad_hoc_duel = cfg.team1_bots == 0
+        && cfg.team2_bots == 0
+        && world.bipeds[0].is_player
+        && world.bipeds[1].is_player;
     let mut hdr = StackBuf::<64>::new();
     if cfg.mode == MpMode::TeamSlayer {
         let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
@@ -1481,8 +1519,14 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
             let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
         }
     } else if world.mp_winner >= 0 {
-        let wn = MP_BOT_NAMES[(world.bipeds[world.mp_winner as usize].name_id as usize) % MP_BOT_NAMES.len()];
+        let wn = if is_ad_hoc_duel {
+            if world.mp_winner == 0 { "HOST" } else { "GUEST" }
+        } else {
+            MP_BOT_NAMES[(world.bipeds[world.mp_winner as usize].name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
+    } else if is_ad_hoc_duel {
+        let _ = write!(hdr, "AD HOC 1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
     } else {
         let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
     }
@@ -1498,7 +1542,16 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let b = &world.bipeds[bi];
         let y = 66 + (row_height - 10) / 2 + (r as i16) * row_height;
         let tcol = if bi == world.player_index { 0xFF40_EEFF } else { 0xF0FF_ECE0 };
-        let pname = MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()];
+        let pname = if is_ad_hoc_duel && bi < 2 {
+            match (bi, bi == world.player_index) {
+                (0, true) => "HOST (YOU)",
+                (0, false) => "HOST",
+                (1, true) => "GUEST (YOU)",
+                _ => "GUEST",
+            }
+        } else {
+            MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
         let tname = MP_COLOR_NAMES[cidx];
         draw_text_hud_compact(58, y, tcol, pname);
@@ -1516,12 +1569,80 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         draw_text_hud_compact(414, y, scol, sb.as_str());
     }
     if world.mp_winner >= 0 {
-        let secs = (((world.mp_round_end_ticks as u32) + 29) / 30).max(1);
-        let mut ftr = StackBuf::<48>::new();
-        let _ = write!(ftr, "NEW ROUND IN {}s...     [START] MENU", secs);
-        draw_text_hud_compact(146, 236, HALO_AMBER, ftr.as_str());
+        if is_ad_hoc_duel {
+            draw_text_hud_compact(142, 236, HALO_AMBER, "RETURNING TO AD HOC LOBBY...");
+        } else {
+            let secs = (((world.mp_round_end_ticks as u32) + 29) / 30).max(1);
+            let mut ftr = StackBuf::<48>::new();
+            let _ = write!(ftr, "NEW ROUND IN {}s...     [START] MENU", secs);
+            draw_text_hud_compact(146, 236, HALO_AMBER, ftr.as_str());
+        }
     } else {
         draw_text_hud_compact(132, 236, HALO_CYAN_BRIGHT, "[HOLD SELECT] SCOREBOARD   [START] MENU");
+    }
+}
+
+/// Overlay for live Ad Hoc 1v1 countdown, slow-link warning, and end-of-round results.
+pub unsafe fn draw_duel_overlay(
+    phase: halo_sim::multiplayer::PlayPhase,
+    slow: bool,
+    seat: halo_net::lobby::Seat,
+    world: &World,
+) {
+    use halo_sim::multiplayer::PlayPhase;
+    match phase {
+        PlayPhase::Waiting | PlayPhase::Countdown { .. } => {
+            sys::sceGuDisable(GuState::DepthTest);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            draw_rect(112, 92, 368, 168, 0xCC3C_1A06);
+            draw_rect(112, 92, 368, 94, HALO_CYAN_BRIGHT);
+            draw_rect(112, 166, 368, 168, HALO_CYAN_BRIGHT);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::DepthTest);
+            sys::sceGuEnable(GuState::CullFace);
+
+            let mut msg = StackBuf::<40>::new();
+            match phase {
+                PlayPhase::Countdown { remaining } if remaining > 0 => {
+                    let secs = (remaining + 29) / 30;
+                    let _ = write!(msg, "MATCH STARTS IN {}", secs.clamp(1, 3));
+                }
+                PlayPhase::Countdown { .. } => {
+                    let _ = write!(msg, "STARTING MATCH...");
+                }
+                _ => {
+                    let _ = write!(msg, "SYNCING WITH PEER...");
+                }
+            }
+            let mw = measure_text(msg.as_str(), false);
+            draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
+            let role = if seat == halo_net::lobby::Seat::Host {
+                "AD HOC 1V1  -  HOST (RED)"
+            } else {
+                "AD HOC 1V1  -  GUEST (BLUE)"
+            };
+            let rw = measure_text(role, false);
+            draw_text_hud_compact((480 - rw) / 2, 134, HALO_CYAN_BRIGHT, role);
+        }
+        PlayPhase::Results => {
+            draw_mp_scoreboard(world);
+        }
+        _ => {}
+    }
+    if slow {
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuDisable(GuState::CullFace);
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        draw_rect(150, 26, 330, 44, 0xCC18_1038);
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::CullFace);
+        draw_text_hud_compact(172, 30, HALO_AMBER, "CONNECTION SLOW...");
     }
 }
 
