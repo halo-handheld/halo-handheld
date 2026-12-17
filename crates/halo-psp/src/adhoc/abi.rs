@@ -1,32 +1,104 @@
 //! The pinned rust-psp net.rs lacks i5/i7 annotations for these three
-//! imports. Its default MIPS o32 calls put the trailing args on the stack,
-//! but PSP firmware expects registers t0..t2. Use the SDK's own ABI bridges
-//! and raw import stubs until the bindings carry the annotations upstream.
+//! imports, and rust-psp's own `i5`/`i7` trampolines store `$ra` at `8($sp)`
+//! inside the MIPS o32 16-byte callee argument home area (safe under PPSSPP HLE,
+//! but real PSP firmware or `atpro.prx` C hooks can spill `$a2` to `8($sp)` and
+//! corrupt `$ra`). Provide dual-safe MIPS-EABI + o32 trampolines that keep `$ra`
+//! above both the home area and stack argument slots.
 #![allow(non_snake_case)]
 use core::ffi::c_void;
+
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .set push
+    .set noreorder
+
+    .global halo_net_i5
+    halo_net_i5:
+        addiu $sp, $sp, -32
+        sw    $ra, 28($sp)
+        lw    $t0, 48($sp)
+        lw    $t9, 52($sp)
+        sw    $t0, 16($sp)
+        jalr  $t9
+        nop
+        lw    $ra, 28($sp)
+        addiu $sp, $sp, 32
+        jr    $ra
+        nop
+
+    .global halo_net_i7
+    halo_net_i7:
+        addiu $sp, $sp, -40
+        sw    $ra, 36($sp)
+        lw    $t0, 56($sp)
+        lw    $t1, 60($sp)
+        lw    $t2, 64($sp)
+        lw    $t9, 68($sp)
+        sw    $t0, 16($sp)
+        sw    $t1, 20($sp)
+        sw    $t2, 24($sp)
+        jalr  $t9
+        nop
+        lw    $ra, 36($sp)
+        addiu $sp, $sp, 40
+        jr    $ra
+        nop
+
+    .set pop
+    "#
+);
 
 unsafe extern "C" {
     // These import stubs are entry addresses, never read as data.
     static __sceNetInit_stub: u8;
     static __sceNetAdhocPdpRecv_stub: u8;
     static __sceNetAdhocPdpSend_stub: u8;
-    fn i5(a: u32, b: u32, c: u32, d: u32, e: u32, stub: *const u8) -> i32;
-    fn i7(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, stub: *const u8) -> i32;
+    fn halo_net_i5(a: u32, b: u32, c: u32, d: u32, e: u32, stub: *const u8) -> i32;
+    fn halo_net_i7(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, stub: *const u8) -> i32;
 }
 
 pub unsafe fn sceNetInit(pool: i32, priority: i32, stack: i32, intr_priority: i32, intr_stack: i32) -> i32 {
-    unsafe { i5(pool as u32, priority as u32, stack as u32, intr_priority as u32,
-                intr_stack as u32, &raw const __sceNetInit_stub) }
+    unsafe {
+        halo_net_i5(
+            pool as u32,
+            priority as u32,
+            stack as u32,
+            intr_priority as u32,
+            intr_stack as u32,
+            &raw const __sceNetInit_stub,
+        )
+    }
 }
 
 pub unsafe fn sceNetAdhocPdpRecv(id: i32, mac: *mut u8, port: *mut u16, data: *mut c_void,
                                  size: *mut c_void, timeout: u32, flags: i32) -> i32 {
-    unsafe { i7(id as u32, mac as u32, port as u32, data as u32, size as u32,
-                timeout, flags as u32, &raw const __sceNetAdhocPdpRecv_stub) }
+    unsafe {
+        halo_net_i7(
+            id as u32,
+            mac as u32,
+            port as u32,
+            data as u32,
+            size as u32,
+            timeout,
+            flags as u32,
+            &raw const __sceNetAdhocPdpRecv_stub,
+        )
+    }
 }
 
 pub unsafe fn sceNetAdhocPdpSend(id: i32, mac: *mut u8, port: u16, data: *mut c_void,
                                  size: u32, timeout: u32, flags: i32) -> i32 {
-    unsafe { i7(id as u32, mac as u32, u32::from(port), data as u32, size,
-                timeout, flags as u32, &raw const __sceNetAdhocPdpSend_stub) }
+    unsafe {
+        halo_net_i7(
+            id as u32,
+            mac as u32,
+            u32::from(port),
+            data as u32,
+            size,
+            timeout,
+            flags as u32,
+            &raw const __sceNetAdhocPdpSend_stub,
+        )
+    }
 }

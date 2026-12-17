@@ -18,8 +18,6 @@ use adhoc::Endpoint;
 use std::{cell::RefCell, ffi::c_void, mem::size_of, ptr, sync::{Mutex, MutexGuard}};
 use std::collections::VecDeque;
 
-fn clear_fpu_traps() {}
-
 type Callback = unsafe extern "C" fn(i32, i32, *mut c_void);
 #[derive(Clone, Copy)]
 struct Handler(Callback, *mut c_void);

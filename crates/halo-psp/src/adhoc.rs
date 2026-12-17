@@ -82,8 +82,41 @@ const FLAGS: u32 = 3;
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 static CONTROL: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(target_os = "psp")]
+fn trace_mp(truncate: bool, msg: &str) {
+    use psp::sys::IoOpenFlags;
+    let flags = if truncate {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+    } else {
+        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+    };
+    unsafe {
+        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/mp_trace.txt\0".as_ptr(), flags, 0o777);
+        if fd.0 >= 0 {
+            let _ = sys::sceIoWrite(fd, msg.as_ptr() as *const c_void, msg.len());
+            let _ = sys::sceIoWrite(fd, b"\n".as_ptr() as *const c_void, 1);
+            let _ = sys::sceIoClose(fd);
+        }
+    }
+}
+
+#[cfg(target_os = "psp")]
+fn trace_mp_rc(stage: &str, rc: i32) {
+    use core::fmt::Write;
+    let mut buf = halo_prof::StackBuf::<96>::new();
+    let _ = write!(buf, "{stage} rc=0x{:08x} ({rc})", rc as u32);
+    trace_mp(false, buf.as_str());
+}
+
+#[cfg(not(target_os = "psp"))]
+fn trace_mp(_truncate: bool, _msg: &str) {}
+
+#[cfg(not(target_os = "psp"))]
+fn trace_mp_rc(_stage: &str, _rc: i32) {}
+
 unsafe extern "C" fn on_control(event: i32, error: i32, arg: *mut c_void) {
-    crate::clear_fpu_traps();
+    // Pure integer/atomic callback: never touch COP1/FPU registers on a firmware
+    // or plugin-owned SceNetAdhocctl thread (can fault on real PSP hardware).
     let cookie = arg as usize as u32;
     let signal = match event {
         _ if error != 0 => FAILED,
@@ -113,7 +146,16 @@ struct Stack {
 
 impl Stack {
     fn open() -> Result<Self> {
+        #[cfg(target_os = "psp")]
+        {
+            use core::fmt::Write;
+            let (free_kb, max_kb) = crate::memory::BootMemory::kernel_free_kb();
+            let mut buf = halo_prof::StackBuf::<96>::new();
+            let _ = write!(buf, "open start free_kb={free_kb} max_kb={max_kb}");
+            trace_mp(true, buf.as_str());
+        }
         wlan()?;
+        trace_mp(false, "wlan ok");
         let cookie = loop {
             let id = GENERATION.fetch_add(4, Ordering::Relaxed).wrapping_add(4);
             if id != 0 { break id; }
@@ -125,28 +167,53 @@ impl Stack {
             unknown: 0, adhoc_id: PRODUCT, unk: [0; 3],
         };
         unsafe {
-            checked("common", sys::sceUtilityLoadNetModule(NetModule::NetCommon))?;
+            trace_mp(false, "load common...");
+            let rc = sys::sceUtilityLoadNetModule(NetModule::NetCommon);
+            trace_mp_rc("load common", rc);
+            checked("common", rc)?;
             stack.common = true;
-            checked("module", sys::sceUtilityLoadNetModule(NetModule::NetAdhoc))?;
+
+            trace_mp(false, "load adhoc...");
+            let rc = sys::sceUtilityLoadNetModule(NetModule::NetAdhoc);
+            trace_mp_rc("load adhoc", rc);
+            checked("module", rc)?;
             stack.module = true;
-            checked("net", abi::sceNetInit(128 * 1024, 42, 4096, 42, 4096))?;
+
+            trace_mp(false, "sceNetInit...");
+            let rc = abi::sceNetInit(128 * 1024, 42, 4096, 42, 4096);
+            trace_mp_rc("sceNetInit", rc);
+            checked("net", rc)?;
             stack.net = true;
-            checked("adhoc", sys::sceNetAdhocInit())?;
+
+            trace_mp(false, "sceNetAdhocInit...");
+            let rc = sys::sceNetAdhocInit();
+            trace_mp_rc("sceNetAdhocInit", rc);
+            checked("adhoc", rc)?;
             stack.adhoc = true;
-            checked("control", sys::sceNetAdhocctlInit(0x2000, 0x30, &mut product))?;
+
+            trace_mp(false, "sceNetAdhocctlInit...");
+            let rc = sys::sceNetAdhocctlInit(0x4000, 0x30, &mut product);
+            trace_mp_rc("sceNetAdhocctlInit", rc);
+            checked("control", rc)?;
             stack.control = true;
-            stack.handler = Some(checked("handler", sys::sceNetAdhocctlAddHandler(
+
+            trace_mp(false, "sceNetAdhocctlAddHandler...");
+            let rc = sys::sceNetAdhocctlAddHandler(
                 Some(on_control), cookie as usize as *mut c_void,
-            ))?);
+            );
+            trace_mp_rc("sceNetAdhocctlAddHandler", rc);
+            stack.handler = Some(checked("handler", rc)?);
         }
+        trace_mp(false, "open ok");
         Ok(stack)
     }
 
     fn bind(&mut self) -> Result<()> {
         let mut mac = self.local_mac;
-        self.socket = Some(checked("PDP", unsafe {
-            sys::sceNetAdhocPdpCreate(mac.as_mut_ptr(), PORT, 8192, 0)
-        })?);
+        trace_mp(false, "sceNetAdhocPdpCreate...");
+        let rc = unsafe { sys::sceNetAdhocPdpCreate(mac.as_mut_ptr(), PORT, 8192, 0) };
+        trace_mp_rc("sceNetAdhocPdpCreate", rc);
+        self.socket = Some(checked("PDP", rc)?);
         Ok(())
     }
 
@@ -163,6 +230,7 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         if self.cookie == 0 { return; }
+        trace_mp(false, "stack drop");
         // Attempt all releases even when the switch has already been turned off.
         unsafe {
             if let Some(id) = self.socket { sys::sceNetAdhocPdpDelete(id, 0); }
@@ -191,14 +259,20 @@ impl Radio {
         let mut stack = Stack::open()?;
         let mut name = [0; 9];
         name[..8].copy_from_slice(&group_name(code));
-        checked("create", unsafe { sys::sceNetAdhocctlCreate(name.as_ptr()) })?;
+        trace_mp(false, "sceNetAdhocctlCreate...");
+        let rc = unsafe { sys::sceNetAdhocctlCreate(name.as_ptr()) };
+        trace_mp_rc("sceNetAdhocctlCreate", rc);
+        checked("create", rc)?;
         stack.active = true;
         Ok(Self::new(stack, Phase::Connecting, now_ms))
     }
 
     pub fn scan(now_ms: u32) -> Result<Self> {
         let mut stack = Stack::open()?;
-        checked("scan", unsafe { sys::sceNetAdhocctlScan() })?;
+        trace_mp(false, "sceNetAdhocctlScan...");
+        let rc = unsafe { sys::sceNetAdhocctlScan() };
+        trace_mp_rc("sceNetAdhocctlScan", rc);
+        checked("scan", rc)?;
         stack.active = true;
         Ok(Self::new(stack, Phase::Scanning, now_ms))
     }
@@ -220,7 +294,10 @@ impl Radio {
         };
         let stack = self.stack.as_mut().ok_or(Error::Closed)?;
         let result = stack.event().and_then(|_| {
-            checked("join", unsafe { sys::sceNetAdhocctlJoin(&mut scan) })
+            trace_mp(false, "sceNetAdhocctlJoin...");
+            let rc = unsafe { sys::sceNetAdhocctlJoin(&mut scan) };
+            trace_mp_rc("sceNetAdhocctlJoin", rc);
+            checked("join", rc)
         });
         self.count = 0;
         if let Err(error) = result {
@@ -262,9 +339,16 @@ impl Radio {
                 if self.phase == Phase::Connected {
                     if state != 1 { return Err(Error::LinkLost); }
                 } else if state == 1 {
-                    checked("MAC", unsafe { sys::sceWlanGetEtherAddr(stack.local_mac.as_mut_ptr()) })?;
+                    // Sony PSP firmware requires an 8-byte output buffer for sceWlanGetEtherAddr.
+                    let mut mac8 = [0u8; 8];
+                    trace_mp(false, "sceWlanGetEtherAddr...");
+                    let rc = unsafe { sys::sceWlanGetEtherAddr(mac8.as_mut_ptr()) };
+                    trace_mp_rc("sceWlanGetEtherAddr", rc);
+                    checked("MAC", rc)?;
+                    stack.local_mac.copy_from_slice(&mac8[..6]);
                     stack.bind()?;
                     self.phase = Phase::Connected;
+                    trace_mp(false, "connected ok");
                 } else if expired {
                     return Err(Error::Timeout);
                 }
