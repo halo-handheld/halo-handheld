@@ -72,6 +72,7 @@ pub struct BootMemory {
     pub section_slot_a: MemBlock,
     pub section_slot_b: MemBlock,
     pub display_block: MemBlock,
+    slot_b_target_len: usize,
 }
 
 impl BootMemory {
@@ -85,6 +86,7 @@ impl BootMemory {
             MemBlock::alloc(b"halo_dlist\0", DISPLAY_BLOCK_BYTES),
         ) {
             let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
+            let slot_b_target_len = b.len;
             return Some(Self {
                 full_40mb: true,
                 mission_arena: arena,
@@ -92,6 +94,7 @@ impl BootMemory {
                 section_slot_a: a,
                 section_slot_b: b,
                 display_block: d,
+                slot_b_target_len,
             });
         }
         // Intermediate PSP-3000 fallback (33.5 MB total) if heavy CFW plugins fragment user RAM
@@ -102,6 +105,7 @@ impl BootMemory {
             MemBlock::alloc(b"halo_d_15\0", 1536 * KB),
         ) {
             let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
+            let slot_b_target_len = b.len;
             return Some(Self {
                 full_40mb: true,
                 mission_arena: arena,
@@ -109,6 +113,7 @@ impl BootMemory {
                 section_slot_a: a,
                 section_slot_b: b,
                 display_block: d,
+                slot_b_target_len,
             });
         }
         // Fallback for 32 MB PSP-1000 mode (without MEMSIZE=1): still fits 6.25 MB b30/bsp0 without truncating!
@@ -117,6 +122,7 @@ impl BootMemory {
         let b = MemBlock::alloc(b"halo_b_fb\0", 1536 * KB)?;
         let d = MemBlock::alloc(b"halo_d_fb\0", 1 * MB)?;
         let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
+        let slot_b_target_len = b.len;
         Some(Self {
             full_40mb: false,
             mission_arena: arena,
@@ -124,7 +130,43 @@ impl BootMemory {
             section_slot_a: a,
             section_slot_b: b,
             display_block: d,
+            slot_b_target_len,
         })
+    }
+
+    pub fn has_slot_b(&self) -> bool {
+        self.section_slot_b.uid.0 >= 0 && !self.section_slot_b.ptr.is_null()
+    }
+
+    /// Release the secondary campaign streaming slot (7 MiB) back to the PSP user partition
+    /// while in Ad Hoc multiplayer so real-hardware `sceUtilityLoadNetModule` and `atpro.prx`
+    /// (`aemu_postoffice` + `NetInet` + `NetAdhoc`) have generous contiguous RAM.
+    pub fn release_slot_b(&mut self) {
+        if self.section_slot_b.uid.0 >= 0 {
+            unsafe {
+                let _ = sys::sceKernelFreePartitionMemory(self.section_slot_b.uid);
+            }
+            self.section_slot_b.uid = SceUid(-1);
+            self.section_slot_b.ptr = ptr::null_mut();
+            self.section_slot_b.len = 0;
+        }
+    }
+
+    /// Re-allocate the secondary campaign streaming slot after leaving Ad Hoc multiplayer.
+    pub fn restore_slot_b(&mut self) -> (*mut u8, usize) {
+        if self.has_slot_b() {
+            return (self.section_slot_b.ptr, self.section_slot_b.len);
+        }
+        let target = self.slot_b_target_len;
+        let restored = MemBlock::alloc(b"halo_slot_b\0", target)
+            .or_else(|| (target > 6656 * KB).then(|| MemBlock::alloc(b"halo_b_65\0", 6656 * KB)).flatten())
+            .or_else(|| (target > 1536 * KB).then(|| MemBlock::alloc(b"halo_b_fb\0", 1536 * KB)).flatten());
+        if let Some(blk) = restored {
+            self.section_slot_b = blk;
+            (self.section_slot_b.ptr, self.section_slot_b.len)
+        } else {
+            (ptr::null_mut(), 0)
+        }
     }
 }
 

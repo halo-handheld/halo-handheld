@@ -311,6 +311,23 @@ impl BspStreamer {
         false
     }
 
+    /// Update slot B pointer/capacity after draining the loader (used when releasing
+    /// slot B for Ad Hoc networking RAM and restoring it on return to campaign).
+    pub unsafe fn set_slot_b(&mut self, ptr: *mut u8, cap: usize) {
+        let sh = &mut *(&raw mut STREAM);
+        sh.slot_ptrs[1] = ptr;
+        sh.slot_caps[1] = cap;
+        sh.state.store(STATE_IDLE, Ordering::Release);
+        if ptr.is_null() || cap == 0 {
+            self.slot_lens[1] = 0;
+            self.slot_bsps[1] = u16::MAX;
+            if self.active_slot == 1 {
+                self.active_slot = 0;
+                self.slot_lens[0] = 0;
+            }
+        }
+    }
+
     /// Call only after drain_for_reload, without issuing another prefetch in between.
     pub fn reset_for_mission(&mut self, map_code: &str, bsp_len: usize, active_bsp: u16) {
         unsafe {

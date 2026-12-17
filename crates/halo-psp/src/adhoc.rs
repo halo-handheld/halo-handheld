@@ -233,16 +233,41 @@ impl Drop for Stack {
         trace_mp(false, "stack drop");
         // Attempt all releases even when the switch has already been turned off.
         unsafe {
-            if let Some(id) = self.socket { sys::sceNetAdhocPdpDelete(id, 0); }
-            if self.active { sys::sceNetAdhocctlDisconnect(); }
-            if let Some(id) = self.handler { sys::sceNetAdhocctlDelHandler(id); }
-            if self.control { sys::sceNetAdhocctlTerm(); }
-            if self.adhoc { sys::sceNetAdhocTerm(); }
-            if self.net { sys::sceNetTerm(); }
-            if self.module { sys::sceUtilityUnloadNetModule(NetModule::NetAdhoc); }
-            if self.common { sys::sceUtilityUnloadNetModule(NetModule::NetCommon); }
+            if let Some(id) = self.socket {
+                trace_mp(false, "drop pdp");
+                sys::sceNetAdhocPdpDelete(id, 0);
+            }
+            if self.active {
+                trace_mp(false, "drop disconnect");
+                sys::sceNetAdhocctlDisconnect();
+            }
+            if let Some(id) = self.handler {
+                trace_mp(false, "drop del_handler");
+                sys::sceNetAdhocctlDelHandler(id);
+            }
+            if self.control {
+                trace_mp(false, "drop adhocctl_term");
+                sys::sceNetAdhocctlTerm();
+            }
+            if self.adhoc {
+                trace_mp(false, "drop adhoc_term");
+                sys::sceNetAdhocTerm();
+            }
+            if self.net {
+                trace_mp(false, "drop net_term");
+                sys::sceNetTerm();
+            }
+            if self.module {
+                trace_mp(false, "drop unload_adhoc");
+                sys::sceUtilityUnloadNetModule(NetModule::NetAdhoc);
+            }
+            if self.common {
+                trace_mp(false, "drop unload_common");
+                sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
+            }
         }
         CONTROL.store(0, Ordering::Release);
+        trace_mp(false, "drop done");
     }
 }
 
