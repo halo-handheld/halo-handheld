@@ -2237,10 +2237,22 @@ unsafe fn psp_main_inner() {
             let m = mission_by_id(target_mid);
             let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id);
             let drained = streamer.drain_for_reload();
-            if drained && boot_mem.is_net_compact() && !adhoc::is_open_in_flight() {
-                prop_renderer::release_owned_prop_slab();
-                let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
-                streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
+            if drained {
+                if !campaign && !boot_mem.full_40mb {
+                    // In 32 MB (`atpro.prx`) mode, compact BSP slots for Local Practice MP too
+                    // so `load_map_props` can allocate an on-demand `props.hpak` slab cleanly.
+                    prop_renderer::release_owned_prop_slab();
+                    if !boot_mem.is_net_compact() {
+                        tex_pixel_ptrs.fill(ptr::null());
+                        loaded_nav_nodes = 0;
+                        let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.enter_net_mode();
+                        streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
+                    }
+                } else if boot_mem.is_net_compact() && !adhoc::is_open_in_flight() {
+                    prop_renderer::release_owned_prop_slab();
+                    let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
+                    streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
+                }
             }
             let failure = 'launch: {
                 if !drained { break 'launch Some("BSP READER BUSY"); }

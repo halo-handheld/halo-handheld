@@ -290,9 +290,6 @@ pub unsafe fn load_map_props(
     apply_unarmed_profile: bool,
 ) -> (usize, usize) {
     PROP_PACK.len = 0;
-    if PROP_PACK.buf_ptr.is_null() {
-        return (0, 0);
-    }
     let mut path_buf = [0u8; 128];
     let mut wi = 0usize;
     for &b in map_dir.as_bytes() {
@@ -313,9 +310,16 @@ pub unsafe fn load_map_props(
     }
     let sz = sys::sceIoLseek(fd, 0, IoWhence::End) as usize;
     sys::sceIoLseek(fd, 0, IoWhence::Set);
-    if sz == 0 || sz > PROP_PACK.cap {
+    if sz == 0 || sz > PROP_PACK_CAP {
         sys::sceIoClose(fd);
         return (0, 0);
+    }
+    if PROP_PACK.buf_ptr.is_null() || sz > PROP_PACK.cap {
+        let aligned = (sz + 4095) & !4095;
+        if ensure_duel_prop_slab(aligned).is_none() {
+            sys::sceIoClose(fd);
+            return (0, 0);
+        }
     }
     let mut got = 0usize;
     while got < sz {
@@ -409,10 +413,6 @@ pub unsafe fn release_owned_prop_slab() {
         PROP_PACK.buf_ptr = ptr::null_mut();
         PROP_PACK.cap = 0;
     }
-}
-
-pub unsafe fn clear_staged_props() {
-    PROP_PACK.len = 0;
 }
 
 /// Publish already-verified multiplayer `props.hpak` bytes without mutating `World`
