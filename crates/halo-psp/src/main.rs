@@ -1548,8 +1548,15 @@ unsafe fn psp_main_inner() {
         let mut duel_sim_ms = 0.0f32;
         if duel_session.is_playing() {
             if menu.is_frontend() {
+                if ge_in_flight {
+                    let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                    sys::sceGuSwapBuffers();
+                    draw_fb_parity = !draw_fb_parity;
+                    ge_in_flight = false;
+                }
                 duel_session = mp_session::DuelSession::Idle;
                 last_duel_phase = None;
+                prop_renderer::release_owned_prop_slab();
                 multiplayer.leave_game(&mut menu, now_ms);
                 audio::silence_vehicle_engine();
                 mark!("MP PLAY_LEAVE");
@@ -1607,13 +1614,27 @@ unsafe fn psp_main_inner() {
                 }
                 duel_sim_ms = us_to_ms(elapsed_us(t_duel_start, sys::sceKernelGetSystemTimeLow()));
                 if !link_alive {
+                    if ge_in_flight {
+                        let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                        sys::sceGuSwapBuffers();
+                        draw_fb_parity = !draw_fb_parity;
+                        ge_in_flight = false;
+                    }
                     duel_session = mp_session::DuelSession::Idle;
                     last_duel_phase = None;
+                    prop_renderer::release_owned_prop_slab();
                     audio::silence_vehicle_engine();
                     mark!("MP PLAY_DISCONNECT");
                 } else if let Some(msg) = end_reason {
+                    if ge_in_flight {
+                        let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                        sys::sceGuSwapBuffers();
+                        draw_fb_parity = !draw_fb_parity;
+                        ge_in_flight = false;
+                    }
                     duel_session = mp_session::DuelSession::Idle;
                     last_duel_phase = None;
+                    prop_renderer::release_owned_prop_slab();
                     multiplayer.return_to_lobby(&mut menu, pad_tick, msg);
                     audio::silence_vehicle_engine();
                     mark!("MP LOBBY_RETURN");
@@ -1653,6 +1674,7 @@ unsafe fn psp_main_inner() {
                 && !adhoc::is_open_in_flight()
                 && boot_mem.is_net_compact()
             {
+                prop_renderer::release_owned_prop_slab();
                 let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
                 streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
             }
@@ -1667,7 +1689,11 @@ unsafe fn psp_main_inner() {
                     }
                     let m = mission_by_id(ticket.rules.map as u8);
                     let drained = streamer.drain_for_reload();
-                    let prop_slab_opt = prop_renderer::prop_slab_mut();
+                    let prop_need = match ticket.rules.map {
+                        halo_net::lobby::Map::BattleCreek => 2560 * 1024,
+                        halo_net::lobby::Map::BloodGulch => 4096 * 1024,
+                    };
+                    let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
                     if drained && !shared_buf_ptr.is_null() && prop_slab_opt.is_some() {
                         streamer.reset_for_mission(m.code, 0, 0);
                         shared_ptr = ptr::null();
@@ -1681,6 +1707,7 @@ unsafe fn psp_main_inner() {
                         ));
                         mark!("MP LOAD_BEGIN map={} round={}", ticket.rules.map as u8, ticket.round);
                     } else if let Some(room) = menu.lobby_mut() {
+                        prop_renderer::release_owned_prop_slab();
                         room.finish_load(ticket, Err(halo_net::lobby::LoadFailure::Read), now_ms);
                     }
                 }
@@ -1689,7 +1716,7 @@ unsafe fn psp_main_inner() {
             if matches!(duel_session, mp_session::DuelSession::Loading(_)) {
                 if menu.screen != MenuScreen::AdHocLobby || menu.lobby().is_none() {
                     duel_session = mp_session::DuelSession::Idle;
-                    prop_renderer::clear_staged_props();
+                    prop_renderer::release_owned_prop_slab();
                     mark!("MP LOAD_DROP");
                 } else {
                     let step_res = match &mut duel_session {
@@ -1703,7 +1730,7 @@ unsafe fn psp_main_inner() {
                         mp_session::LoaderStep::Pending => {}
                         mp_session::LoaderStep::Aborted => {
                             duel_session = mp_session::DuelSession::Idle;
-                            prop_renderer::clear_staged_props();
+                            prop_renderer::release_owned_prop_slab();
                             mark!("MP LOAD_ABORT");
                         }
                         mp_session::LoaderStep::Ready { prepared, bsp_len, shared_len: sh_n, prop_len } => {
@@ -1752,7 +1779,7 @@ unsafe fn psp_main_inner() {
                                 mark!("MP LOAD_READY map={} bsp={} sh={} pr={}", m.id, bsp_len, sh_n, prop_len);
                             } else {
                                 duel_session = mp_session::DuelSession::Idle;
-                                prop_renderer::clear_staged_props();
+                                prop_renderer::release_owned_prop_slab();
                                 if let Some(room) = menu.lobby_mut() {
                                     room.cancel_load(ticket.revision);
                                 }
@@ -2211,6 +2238,7 @@ unsafe fn psp_main_inner() {
             let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id);
             let drained = streamer.drain_for_reload();
             if drained && boot_mem.is_net_compact() && !adhoc::is_open_in_flight() {
+                prop_renderer::release_owned_prop_slab();
                 let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.leave_net_mode();
                 streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
             }

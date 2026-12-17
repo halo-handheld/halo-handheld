@@ -162,14 +162,18 @@ struct SkinnedPropVert {
 
 struct PropPackSlot {
     buf_ptr: *mut u8,
+    cap: usize,
     len: usize,
+    owned_uid: sys::SceUid,
     skin_ptr: *mut SkinnedPropVert,
     skin_frame_idx: usize,
 }
 
 static mut PROP_PACK: PropPackSlot = PropPackSlot {
     buf_ptr: ptr::null_mut(),
+    cap: 0,
     len: 0,
+    owned_uid: sys::SceUid(-1),
     skin_ptr: ptr::null_mut(),
     skin_frame_idx: 0,
 };
@@ -259,14 +263,16 @@ pub unsafe fn find_named_prop_marker_world(world: &World, name_idx: i16, marker_
     Some((live_pos, look_yaw, mk_world))
 }
 
-/// Allocate the reusable `1,536 KB` prop pack buffer once at boot inside `mission_arena`.
+/// Allocate the reusable prop pack buffer once at boot inside `mission_arena`.
 pub unsafe fn alloc_prop_slab(arena: &mut Arena) -> bool {
     if !PROP_PACK.buf_ptr.is_null() {
         return true;
     }
     if let Ok(p) = arena.alloc_aligned(PROP_PACK_CAP, 16) {
         PROP_PACK.buf_ptr = p;
+        PROP_PACK.cap = PROP_PACK_CAP;
         PROP_PACK.len = 0;
+        PROP_PACK.owned_uid = sys::SceUid(-1);
         let skin_bytes = SKIN_VERTS_PER_FRAME * 2 * core::mem::size_of::<SkinnedPropVert>();
         if let Ok(sp) = arena.alloc_aligned(skin_bytes, 16) {
             PROP_PACK.skin_ptr = sp as *mut SkinnedPropVert;
@@ -307,7 +313,7 @@ pub unsafe fn load_map_props(
     }
     let sz = sys::sceIoLseek(fd, 0, IoWhence::End) as usize;
     sys::sceIoLseek(fd, 0, IoWhence::Set);
-    if sz == 0 || sz > PROP_PACK_CAP {
+    if sz == 0 || sz > PROP_PACK.cap {
         sys::sceIoClose(fd);
         return (0, 0);
     }
@@ -360,13 +366,49 @@ pub unsafe fn reload_map_pickups(world: &mut World) {
 }
 
 /// Expose the reusable prop slab for cancellable incremental multiplayer loading.
-/// Resets `PROP_PACK.len = 0` immediately so stale props are never rendered mid-load.
-pub unsafe fn prop_slab_mut() -> Option<&'static mut [u8]> {
+/// In 64 MB mode this uses the resident 9 MiB arena slab; in 32 MB (`atpro.prx`) mode where
+/// the 10 MiB arena cannot hold a 9 MiB slab, it allocates an exact-sized temporary user block
+/// (e.g. 2.5 MiB for Battle Creek / 4.0 MiB for Blood Gulch) out of the compacted Ad Hoc RAM.
+pub unsafe fn ensure_duel_prop_slab(min_bytes: usize) -> Option<&'static mut [u8]> {
     PROP_PACK.len = 0;
-    if PROP_PACK.buf_ptr.is_null() {
+    if !PROP_PACK.buf_ptr.is_null() && PROP_PACK.cap >= min_bytes {
+        return Some(core::slice::from_raw_parts_mut(PROP_PACK.buf_ptr, PROP_PACK.cap));
+    }
+    release_owned_prop_slab();
+    if !PROP_PACK.buf_ptr.is_null() {
         return None;
     }
-    Some(core::slice::from_raw_parts_mut(PROP_PACK.buf_ptr, PROP_PACK_CAP))
+    let uid = sys::sceKernelAllocPartitionMemory(
+        sys::SceSysMemPartitionId::SceKernelPrimaryUserPartition,
+        b"halo_mp_prop\0".as_ptr(),
+        sys::SceSysMemBlockTypes::Low,
+        min_bytes as u32,
+        ptr::null_mut(),
+    );
+    if uid.0 < 0 {
+        return None;
+    }
+    let ptr = sys::sceKernelGetBlockHeadAddr(uid) as *mut u8;
+    if ptr.is_null() {
+        let _ = sys::sceKernelFreePartitionMemory(uid);
+        return None;
+    }
+    PROP_PACK.owned_uid = uid;
+    PROP_PACK.buf_ptr = ptr;
+    PROP_PACK.cap = min_bytes;
+    PROP_PACK.len = 0;
+    Some(core::slice::from_raw_parts_mut(ptr, min_bytes))
+}
+
+/// Release any on-demand 32 MB multiplayer prop slab back to the PSP user partition.
+pub unsafe fn release_owned_prop_slab() {
+    PROP_PACK.len = 0;
+    if PROP_PACK.owned_uid.0 >= 0 {
+        let _ = sys::sceKernelFreePartitionMemory(PROP_PACK.owned_uid);
+        PROP_PACK.owned_uid = sys::SceUid(-1);
+        PROP_PACK.buf_ptr = ptr::null_mut();
+        PROP_PACK.cap = 0;
+    }
 }
 
 pub unsafe fn clear_staged_props() {
@@ -377,7 +419,7 @@ pub unsafe fn clear_staged_props() {
 /// (since `DuelLoad` has already populated synchronized duel pickups and weapon globals).
 pub unsafe fn publish_staged_props(sz: usize) -> bool {
     PROP_PACK.len = 0;
-    if PROP_PACK.buf_ptr.is_null() || sz == 0 || sz > PROP_PACK_CAP {
+    if PROP_PACK.buf_ptr.is_null() || sz == 0 || sz > PROP_PACK.cap {
         return false;
     }
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);

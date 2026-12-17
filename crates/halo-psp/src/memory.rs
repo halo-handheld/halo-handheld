@@ -11,9 +11,9 @@ pub const KB: usize = 1024;
 /// fitting every mission arena allocation ~18.4 MB and largest BSP `a10/bsp5` 6.40 MB / `b30/bsp0` 6.25 MB!).
 pub const MISSION_ARENA_BYTES: usize = 20 * MB;
 pub const SECTION_SLOT_BYTES: usize = 7 * MB;
-/// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.79 MB / `bloodgulch` 1.76 MB),
-/// freeing ~6 MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `Netconf` + `aemu_postoffice` never OOM.
-pub const NET_COMPACT_SLOT_A_BYTES: usize = 2304 * KB;
+/// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.75 MiB / `bloodgulch` 1.72 MiB),
+/// freeing ~6.4 MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
+pub const NET_COMPACT_SLOT_A_BYTES: usize = 1920 * KB;
 pub const DISPLAY_BLOCK_BYTES: usize = 2 * MB;
 
 #[allow(dead_code)]
