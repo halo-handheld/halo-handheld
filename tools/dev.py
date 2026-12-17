@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 Deterministic, token-saving dev/cook/test/build/capture/inspect CLI for `halo-psp-port`.
-Zero external dependencies (pure Python 3 stdlib; optional `ffmpeg` for --mp4 review reels).
+Automated pair checks need websocket-client. Video review reels need ffmpeg.
 
 Usage:
   python3 tools/dev.py temp
   python3 tools/dev.py test [filter]
   python3 tools/dev.py build
   python3 tools/dev.py probe
+  python3 tools/dev.py pair prepare|build|probe|run|check
   python3 tools/dev.py cook <map> [--bsp 0 | --shared | --props | --scripts | --all]
   python3 tools/dev.py capture <map> --frames 1,12,60 [--out <dir>] [--flags f1,f2] [--timeout 50] [--mp4]
   python3 tools/dev.py inspect <map>
@@ -58,20 +59,21 @@ def check_temp(enforce=True):
     if not os.path.exists(CHECK_TEMP):
         print("[temp] check_temp.py not found; skipping")
         return True
-    res = subprocess.run([sys.executable, CHECK_TEMP], capture_output=True, text=True)
-    out = (res.stdout + res.stderr).strip()
-    print(f"[temp] {out}")
-    if enforce and "soc_avg=" in out:
+    while True:
+        res = subprocess.run([sys.executable, CHECK_TEMP], capture_output=True, text=True)
+        out = (res.stdout + res.stderr).strip()
+        print(f"[temp] {out}")
+        if not enforce or "soc_avg=" not in out:
+            return True
         try:
             avg = float(out.split("soc_avg=")[1].split("C")[0])
-            if avg >= 56.0:
-                print(f"[temp] WARNING: soc_avg={avg:.1f}C >= 56.0C — pausing 60s to cool down...")
-                time.sleep(60)
-                out2 = subprocess.run([sys.executable, CHECK_TEMP], capture_output=True, text=True).stdout.strip()
-                print(f"[temp] post-cooldown: {out2}")
         except ValueError:
-            pass
-    return True
+            return True
+        if avg < 56.0:
+            return True
+        print(f"[temp] WARNING: soc_avg={avg:.1f}C >= 56.0C — pausing 60s to cool down...")
+        time.sleep(60)
+
 
 def run(cmd, cwd=REPO, check=True):
     print(f"+ {' '.join(cmd)}")
@@ -141,25 +143,25 @@ def cmd_probe(_args):
     pbp = os.path.join(out, "EBOOT.PBP")
     print(f"[probe] {pbp} SHA256={sha256(pbp)}")
 
-def cmd_build(_args):
+def cmd_build(_args, destination=None):
     check_temp(enforce=True)
-    run(["./tools/build-eboot.sh"])
+    run(["./tools/build-eboot.sh"] + (["--duel"] if destination else []))
     src = os.path.join(REPO, "target/mipsel-sony-psp/release/EBOOT.PBP")
-    dst = os.path.join(HALO_DIR, "EBOOT.PBP")
+    dst = os.path.join(destination or HALO_DIR, "EBOOT.PBP")
     sz = os.path.getsize(src)
     assert sz <= EBOOT_CAP_BYTES, f"EBOOT.PBP too large: {sz} > {EBOOT_CAP_BYTES}"
-    os.makedirs(HALO_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(src, dst)
     h1, h2 = sha256(src), sha256(dst)
     assert h1 == h2, "SHA-256 mismatch after staging EBOOT.PBP!"
     print(f"[build] OK EBOOT.PBP ({sz/1024:.0f} KB, MEMSIZE=1) SHA256={h1[:16]}... staged -> {dst}")
 
-def cmd_cook(args):
+def cmd_cook(args, destination=None):
     check_temp(enforce=True)
     run(["cargo", "build", "--release", "-p", "halo-cook"])
     cook_bin = os.path.join(REPO, "target/release/halo-cook")
     map_file = os.path.join(MAPS_DIR, f"{args.map}.map")
-    out_dir = os.path.join(HALO_DIR, "packs", args.map)
+    out_dir = os.path.join(destination or HALO_DIR, "packs", args.map)
     os.makedirs(out_dir, exist_ok=True)
     if not os.path.exists(map_file):
         sys.exit(f"Map not found: {map_file}")
@@ -346,6 +348,11 @@ def cmd_verify(_args):
     check_temp(enforce=False)
     print("[verify] ALL GATES PASSED (tests + MEMSIZE=1 EBOOT + SHA256 + hygiene)")
 
+def cmd_pair(args):
+    sys.dont_write_bytecode = True
+    from ppsspp_pair import pair
+    pair(args, REPO, HALO_DIR, PPSSPP, check_temp, cmd_build, cmd_cook, cmd_probe)
+
 def main():
     ap = argparse.ArgumentParser(description="halo-psp-port deterministic dev/test tool")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -358,6 +365,9 @@ def main():
     p_t.set_defaults(fn=cmd_test)
 
     sub.add_parser("probe").set_defaults(fn=cmd_probe)
+    pair = sub.add_parser("pair", help="Isolated two-instance PPSSPP test on this Mac")
+    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check"])
+    pair.set_defaults(fn=cmd_pair)
     sub.add_parser("build").set_defaults(fn=cmd_build)
 
     p_c = sub.add_parser("cook")

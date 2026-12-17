@@ -2,6 +2,9 @@
 #![no_main]
 #![feature(asm_experimental_arch)]
 
+#[path = "../../../crates/halo-psp/src/adhoc/abi.rs"]
+mod abi;
+
 use adhoc_probe::{Link, Mac, BROADCAST, PORT};
 use psp::{dprintln, sys::{self, NetModule}};
 psp::module!("linkcheck", 1, 0);
@@ -66,7 +69,7 @@ impl Network {
             self.common = true;
             checked("load ADHOC", sys::sceUtilityLoadNetModule(NetModule::NetAdhoc))?;
             self.module = true;
-            checked("net init", sys::sceNetInit(128 * 1024, 42, 4096, 42, 4096))?;
+            checked("net init", abi::sceNetInit(128 * 1024, 42, 4096, 42, 4096))?;
             self.net = true;
             checked("adhoc init", sys::sceNetAdhocInit())?;
             self.adhoc = true;
@@ -95,7 +98,7 @@ fn poll(id: i32, link: &mut Link) -> Result<()> {
         let mut source = [0u8; 6];
         let mut port = 0;
         let result = unsafe {
-            sys::sceNetAdhocPdpRecv(id, source.as_mut_ptr(), &mut port,
+            abi::sceNetAdhocPdpRecv(id, source.as_mut_ptr(), &mut port,
                 data.as_mut_ptr().cast(), (&mut len as *mut i32).cast(), 0, 1)
         };
         if result == WOULD_BLOCK { break; }
@@ -146,7 +149,7 @@ fn test_link() -> Result<&'static str> {
         if time.wrapping_sub(sent) >= interval {
             let mut packet = link.packet();
             let result = unsafe {
-                sys::sceNetAdhocPdpSend(id, dst.as_mut_ptr(), PORT,
+                abi::sceNetAdhocPdpSend(id, dst.as_mut_ptr(), PORT,
                     packet.as_mut_ptr().cast(), packet.len() as u32, 0, 1)
             };
             if result != WOULD_BLOCK {

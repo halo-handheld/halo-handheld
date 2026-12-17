@@ -1,5 +1,5 @@
 //! PSP routing and nonblocking PDP. The shared driver owns packet semantics.
-use super::{checked, group_name, sys, Endpoint, Error, Phase, Radio, Result, Room, Stack, PORT};
+use super::{abi, checked, group_name, sys, Endpoint, Error, Phase, Radio, Result, Room, Stack, PORT};
 use halo_net::{
     discovery::{Discovery, Label, Listing},
     transport::{Fault, Received, Transport, RECEIVE_CAP},
@@ -51,7 +51,7 @@ impl Transport for Radio {
         let mut len = buf.len() as i32;
         let id = stack.socket.ok_or(Error::Closed)?;
         let rc = unsafe {
-            sys::sceNetAdhocPdpRecv(id, src.mac.as_mut_ptr(), &mut src.port,
+            abi::sceNetAdhocPdpRecv(id, src.mac.as_mut_ptr(), &mut src.port,
                 buf.as_mut_ptr().cast(), (&mut len as *mut i32).cast(), 0, 1)
         };
         if rc == WOULD_BLOCK { return Ok(Received::Idle); }
@@ -77,7 +77,7 @@ impl Transport for Radio {
         let mut mac = dst.mac;
         // The SDK binding uses a mutable pointer for its input-only data.
         let rc = unsafe {
-            sys::sceNetAdhocPdpSend(id, mac.as_mut_ptr(), dst.port,
+            abi::sceNetAdhocPdpSend(id, mac.as_mut_ptr(), dst.port,
                 bytes.as_ptr().cast_mut().cast(), bytes.len() as u32, 0, 1)
         };
         if rc != WOULD_BLOCK { checked("PDP send", rc)?; }

@@ -3,6 +3,12 @@
 use core::{ffi::c_void, mem::size_of, ptr, sync::atomic::{AtomicU32, Ordering}};
 use psp::sys::{self, NetModule, SceNetAdhocctlScanInfo as Scan};
 
+#[cfg(target_os = "psp")]
+#[path = "adhoc/abi.rs"]
+mod abi;
+#[cfg(not(target_os = "psp"))]
+use psp::sys as abi;
+
 #[path = "adhoc/link.rs"]
 pub mod link;
 #[path = "adhoc/peers.rs"]
@@ -123,7 +129,7 @@ impl Stack {
             stack.common = true;
             checked("module", sys::sceUtilityLoadNetModule(NetModule::NetAdhoc))?;
             stack.module = true;
-            checked("net", sys::sceNetInit(128 * 1024, 42, 4096, 42, 4096))?;
+            checked("net", abi::sceNetInit(128 * 1024, 42, 4096, 42, 4096))?;
             stack.net = true;
             checked("adhoc", sys::sceNetAdhocInit())?;
             stack.adhoc = true;

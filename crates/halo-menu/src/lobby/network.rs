@@ -321,3 +321,22 @@ fn refusal(reason: Refusal) -> &'static str {
         Refusal::UnsupportedRules => "ROOM RULES NOT SUPPORTED",
     }
 }
+
+impl MenuState {
+    /// Milestones for the opt-in device launch trace. No addresses or player names.
+    pub fn network_progress(&self) -> &'static str {
+        if self.screen != MenuScreen::AdHocLobby { return "OFF"; }
+        let Some(net) = &self.network else { return "OFF" };
+        match net.page {
+            Page::Rooms if net.rows[0].is_some() => "DISCOVERY",
+            Page::Peers if net.rows[0].is_some() => "PEER",
+            Page::Offer(_) => "OFFER",
+            Page::Room => match self.room.as_ref() {
+                Some((room, _)) if room.can_start(Seat::Host).is_ok() => "READY",
+                Some((room, _)) if room.has_guest() => "JOINED",
+                _ => "OPEN",
+            },
+            _ => "WAIT",
+        }
+    }
+}

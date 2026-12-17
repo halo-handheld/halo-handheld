@@ -1418,6 +1418,7 @@ unsafe fn psp_main_inner() {
     mark!("READY free_kib={} largest_kib={} list_cap={} slot_a={} slot_b={} arena={} mask={}", free, largest, boot_mem.display_block.len/2, boot_mem.section_slot_a.len, boot_mem.section_slot_b.len, boot_mem.mission_arena.capacity(), installed_mask);
 
     // Show confirmation for one complete display frame before blocking on Memory Stick I/O.
+    let mut last_lobby = "OFF";
     let mut queued_launch: Option<u8> = None;
     loop {
         // --- 1. 30 Hz Simulation Tick (Steps 2.1 - 2.9), timed by cpu_sim_ms ---
@@ -1479,6 +1480,10 @@ unsafe fn psp_main_inner() {
         if previous_screen == MenuScreen::AdHocLobby || menu.screen == MenuScreen::AdHocLobby {
             let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
             multiplayer.frame(&mut menu, pad_tick, now_ms);
+            if TRACE_ENABLED && menu.network_progress() != last_lobby {
+                last_lobby = menu.network_progress();
+                mark!("MP {}", last_lobby);
+            }
         }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
