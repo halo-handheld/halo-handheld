@@ -71,8 +71,8 @@ def configure(stick, role, lan_ip=None):
 EnableAdhocServer = True
 proAdhocServer = {lan_ip}
 PortOffset = 0
-AdhocServerRelayMode = 0
-AdhocUseUdp = True
+AdhocServerRelayMode = 1
+AdhocUseUdp = False
 EnableUPnP = False"""
     else:
         win_x, win_y, win_w, win_h = 50 + role * 500, 110, 480, 272
