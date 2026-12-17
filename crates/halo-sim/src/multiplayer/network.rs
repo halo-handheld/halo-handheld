@@ -56,6 +56,8 @@ pub struct NetworkDuel<'a> {
     last_result_tx: Option<u32>,
     previous_host: Option<Player>,
     flights: projectiles::History,
+    last_effect: Option<u16>,
+    particle_frames: u8,
 }
 
 impl<'a> PreparedDuel<'a> {
@@ -68,7 +70,7 @@ impl<'a> PreparedDuel<'a> {
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
             next_input: 0, pending: Movement::default(), guest_frame_open: false, previous_host: None,
-            flights: projectiles::History::default(),
+            flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             result: None, result_acked: false, last_result_tx: None,
         }
     }
@@ -119,7 +121,7 @@ impl Driver for NetworkDuel<'_> {
                     }
                 }
             }
-            (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups, projectiles }) => {
+            (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups, projectiles, effects }) => {
                 let first = matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged;
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
@@ -141,9 +143,19 @@ impl Driver for NetworkDuel<'_> {
                     // A round's initial state establishes the event counters.
                     for (h, p) in self.duel.humans.iter_mut().zip(players) { h.shots = p.shots; }
                 }
+                // A stalled client may receive several snapshots before the
+                // next local step. Never advance gameplay on the replica.
+                if !first {
+                    let gap = tick.wrapping_sub(self.world().tick_count);
+                    self.duel.world.catch_up_particles(gap.saturating_sub(self.particle_frames as u32));
+                }
+                self.particle_frames = 0;
                 self.duel.items.restore(self.duel.world, &pickups);
                 self.flights.restore(self.duel.world, tick, &projectiles);
                 self.restore(tick, players);
+                for event in effects.unseen(&mut self.last_effect) {
+                    self.duel.world.replay_impact(event);
+                }
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
                 self.freeze_if_won(now);
@@ -302,7 +314,7 @@ impl NetworkDuel<'_> {
         };
         Ok(Some(Packet { start: self.start, tick: self.world().tick_count, body: Body::Snapshot {
             accepted: self.last_accepted, players: SEATS.map(|s| self.player(s)),
-            pickups: self.duel.items.snapshot(self.world()), projectiles,
+            pickups: self.duel.items.snapshot(self.world()), projectiles, effects: self.duel.effects,
         } }))
     }
 
@@ -340,6 +352,8 @@ impl NetworkDuel<'_> {
         self.guest_frame_open = true;
         let w = &mut *self.duel.world;
         w.audio_queue.clear_tick();
+        w.step_particles();
+        self.particle_frames = self.particle_frames.saturating_add(1);
         w.last_shot_hit = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
     }
@@ -422,17 +436,9 @@ impl NetworkDuel<'_> {
             let shield_hit = p.shield < shield && (shield <= w.bipeds[i].max_shield
                 || p.hit_flash_ticks > 0 || p.shield_delay > 0);
             if !respawned && (shield_hit || p.health < hp) {
-                if i == w.player_index {
-                    w.emit_damage_audio(i, shield, hp);
-                } else {
-                    // The replica has no particle integration step.
-                    if shield > 0. && p.shield <= 0. {
-                        w.audio_queue.push_3d(pack_format::SoundId::ShieldPopExt, p.position, 0.85);
-                    }
-                    if hp > 0. && p.health <= 0. {
-                        w.audio_queue.push_3d(pack_format::SoundId::ChiefDeathQuiet, p.position, 0.90);
-                    }
-                }
+                // Both actors are human. The shared feedback path selects
+                // local HUD audio or the remote shield burst by camera seat.
+                w.emit_damage_audio(i, shield, hp);
             }
         }
         if incoming { incoming_hit(w); }

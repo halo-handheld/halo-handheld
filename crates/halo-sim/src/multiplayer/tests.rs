@@ -932,3 +932,145 @@ fn mp08d_projectile_full_dual_burst_matches_a_single_seat_on_every_tick() {
     assert_eq!(peak, SLOTS);
     assert!(!both.world.projectiles.iter().any(|p| p.active));
 }
+
+#[test]
+fn mp08d_effect_short_flights_and_blasts_recover_once_after_loss_on_either_seat() {
+    use crate::{WeaponKind::*, WeaponSlot, MAX_PARTICLES};
+    use halo_net::play::{effects::Kind, MAX_BYTES};
+    use pack_format::SoundId;
+    let [a, b] = floor();
+    let tris = [a, b,
+        make_collision_tri([0., -8., 0.], [0., 8., 0.], [0., 0., 8.]),
+        make_collision_tri([0., 8., 0.], [0., -8., 0.], [0., 0., 8.])];
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut round = 0;
+    let mut last_wire = None::<std::vec::Vec<u8>>;
+    for (kind, cue, count, sound) in [
+        (AssaultRifle, Kind::Surface, 1, Some(SoundId::BulletImpact)),
+        (SniperRifle, Kind::SniperSurface, 1, Some(SoundId::BulletImpact)),
+        (Needler, Kind::NeedleSurface, 1, None),
+        (RocketLauncher, Kind::Blast, 18, Some(SoundId::FragExplode)),
+    ] {
+        for i in 0..2 {
+            round += 1;
+            let d = duel(&mut wh, &tris, Seat::Host);
+            d.world.bipeds[i].pos = [-6., 0., 0.04];
+            d.world.bipeds[1-i].pos = [6., 0., 0.04];
+            d.world.bipeds[i].weapons[0] = WeaponSlot { kind, mag_ammo: 2, reserve_ammo: 0 };
+            let ticket = LoadTicket { round, seat: Seat::Host, ..driver(&mut wg, &tris, Seat::Guest).ticket() };
+            let mut host = PreparedDuel { duel: d, ticket }.into_network();
+            let d = duel(&mut wg, &tris, Seat::Guest);
+            assert!(!d.world.particles.iter().any(|p| p.active));
+            assert!(!d.world.decals.iter().any(|p| p.active));
+            let base = MAX_PARTICLES - 3;
+            d.world.particle_cursor = base;
+            let mut guest = PreparedDuel { duel: d, ticket: LoadTicket { seat: Seat::Guest, ..ticket } }.into_network();
+            if let Some(old) = &last_wire { assert!(Packet::decode(guest.ticket(), old).is_none()); }
+            let first = start_host(&mut host);
+            guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+            emit(&mut guest, 0);
+            guest.receive(200, first);
+            emit(&mut guest, 200);
+            let fire = Movement { fire: true, ..Movement::default() };
+            if i == 1 {
+                host.receive(3010, Packet { tick: 0, body: Body::Input { count: 1, samples: [fire; 3] }, ..first });
+            }
+            let mut buf = [0; MAX_BYTES];
+            let mut lost = None;
+            let mut recovered = false;
+            let mut audio = 0;
+            for t in 1..=50 {
+                let input = if t == 1 && i == 0 { fire } else { Movement::default() };
+                let now = 200 + t*33;
+                if let Some(packet) = host.step(now+2800, input).unwrap() {
+                    let wire = packet.encode(ticket, &mut buf).unwrap();
+                    let packet = Packet::decode(guest.ticket(), wire).unwrap();
+                    let Body::Snapshot { effects, .. } = packet.body else { panic!() };
+                    let event = effects.unseen(&mut None).next();
+                    if event.is_some() && lost.is_none() {
+                        if kind == SniperRifle {
+                            assert_eq!(t, 2);
+                            assert!(!host.world().projectiles.iter().any(|f| f.active));
+                        }
+                        last_wire = Some(wire.to_vec());
+                        lost = Some(packet);
+                    } else {
+                        guest.receive(now, packet);
+                        guest.receive(now, packet);
+                        if let Some(late) = lost { guest.receive(now, late); }
+                        if lost.is_some() && !recovered {
+                            let event = event.expect("lost impact missing from next snapshot");
+                            assert_eq!(event.kind, cue);
+                            assert!((2..=3).contains(&event.age));
+                            assert_eq!(guest.world().particle_cursor, base + count);
+                            assert_eq!(guest.world().world_state_hash(), host.world().world_state_hash());
+                            for n in 0..count {
+                                let p = guest.world().particles[(base+n) % MAX_PARTICLES];
+                                assert!(p.active);
+                                assert!(host.world().particles.iter().any(|h| h.active && p.pos == h.pos
+                                    && p.ttl_ticks == h.ttl_ticks && p.color_abgr == h.color_abgr));
+                            }
+                            if matches!(cue, Kind::Surface | Kind::SniperSurface) {
+                                assert_eq!(guest.world().decal_cursor, 1);
+                                assert_eq!(guest.world().decals[0].pos, host.world().decals[0].pos);
+                                assert_eq!(guest.world().decals[0].normal, host.world().decals[0].normal);
+                            }
+                            recovered = true;
+                        }
+                    }
+                }
+                emit(&mut guest, now);
+                for e in guest.world().audio_queue.slice() {
+                    if matches!(e.sound_id, SoundId::BulletImpact | SoundId::FragExplode) {
+                        assert_eq!(Some(e.sound_id), sound);
+                        assert!(!e.is_2d && e.pos[0].abs() < 0.1);
+                        audio += 1;
+                    }
+                }
+            }
+            assert!(recovered, "{kind:?}, seat {i}");
+            assert_eq!(audio, usize::from(sound.is_some()));
+            assert_eq!(guest.world().particle_cursor, base + count);
+            assert!(!guest.world().particles.iter().any(|p| p.active));
+            assert_eq!(guest.world().wall_crossings, 0);
+        }
+    }
+}
+
+#[test]
+fn mp08d_effect_remote_shield_burst_and_local_alarm_are_distinct_and_expire() {
+    use pack_format::SoundId;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let initial = start_host(&mut driver(&mut wh, &tris, Seat::Host));
+    for victim in 0..2 {
+        let mut guest = driver(&mut wg, &tris, Seat::Guest);
+        guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..initial });
+        emit(&mut guest, 0);
+        guest.receive(200, initial);
+        emit(&mut guest, 200);
+        let mut hit = Packet { tick: 2, ..initial };
+        let Body::Snapshot { ref mut players, .. } = hit.body else { panic!() };
+        players[victim].shield = 0.;
+        guest.receive(266, hit);
+        guest.receive(266, hit);
+        emit(&mut guest, 266);
+        let events = guest.world().audio_queue.slice();
+        assert_eq!(events.len(), 1);
+        let local = victim == 1;
+        assert_eq!(events[0].is_2d, local);
+        assert_eq!(events[0].sound_id, if local { SoundId::ShieldDepleted } else { SoundId::ShieldPopExt });
+        let expected = if local { 0 } else { 6 };
+        assert_eq!(guest.world().particles.iter().filter(|p| p.active).count(), expected);
+        // The client stalls, then gets several updates in one receive batch.
+        for tick in [4, 8, 16] {
+            guest.receive(735, Packet { tick, ..hit });
+        }
+        emit(&mut guest, 735);
+        assert!(guest.world().audio_queue.slice().is_empty());
+        assert!(!guest.world().particles.iter().any(|p| p.active));
+        assert_eq!(guest.world().particle_cursor, expected);
+    }
+}

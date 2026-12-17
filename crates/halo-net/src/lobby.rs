@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode};
 
-/// Shared by all platforms. Revision 9 adds the full set of active duel projectiles.
-pub const SIMULATION_REVISION: u32 = 9;
+/// Shared by all platforms. Revision 10 adds the recent impact history.
+pub const SIMULATION_REVISION: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

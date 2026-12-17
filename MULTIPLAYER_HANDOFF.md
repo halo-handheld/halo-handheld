@@ -1,6 +1,6 @@
-# Multiplayer handoff · MP-08d persistent projectiles
+# Multiplayer handoff · MP-08d impact effects
 
-**Resume at MP-08d with short-lived effects on the guest.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
+**Resume at MP-08d with the device loading path and safe cancellation.** Work one checkpoint at a time. Each checkpoint should have its own tests, a handoff update and a commit. Stop at a clean boundary to conserve credits.
 
 | Checkout | Location |
 | --- | --- |
@@ -21,16 +21,25 @@ git log --oneline main..HEAD
 
 The current branch should be `codex/multiplayer`. Read [AGENTS.md](AGENTS.md), the [plan](docs/multiplayer.md) and [lobby preview](docs/multiplayer.html#preview). Keep the PSP build, PPSSPP staging and hardware installation on hold. The normal build command stages files in a shared emulator directory even from a different worktree.
 
+## MP-08d · Impact effects and spatial audio
+
+The multiplayer worktree includes committed main through `c9892a6`. Keep changes on `codex/multiplayer` until Gemini finishes on main.
+
+- Both peers now need [simulation revision 10](crates/halo-net/README.md#driving-a-two-player-round). The [impact history](crates/halo-net/src/play/effects.rs) retains up to 12 events across six simulation ticks. A guest uses the sequence number to replay each fresh event once. The [shared effects code](crates/halo-sim/src/impacts.rs) handles surface marks, sparks, explosions and spatial sound. Host collision, damage, score and random state stay independent of guest presentation.
+- Snapshots use 227–1,200 bytes. Events use only space left after player, pickup and flight records. Heavy bursts and long packet loss can drop cosmetics. No extra datagrams, retransmission timers or heap allocations were added. Projectile trails, scorch marks and camera shake are outside this checkpoint.
+- All 294 host tests passed with no failures or skips, including 31 MP-08d tests. The [Battle Creek replay](crates/halo-menu/tests/mp06/play.rs) matched all 47 impact sounds in order, position and volume through the paired link. Both previous 594-tick recordings still matched byte for byte. [Loss and duplicate tests](crates/halo-sim/src/multiplayer/tests.rs) covered both seats, a flight completed between updates, repeated round initialization, particle ring wrap, expiration and local versus remote shield feedback. [Protocol tests](crates/halo-net/tests/play.rs) covered malformed histories, stale rounds, sequence wrap and the full packet budget.
+- No PSP build, staging, emulator play or hardware test was performed. Live rendering and sound on a device remain unverified. The lobby Start action is still locked.
+
+**Next checkpoint** — connect the prepared duel loader to the device session in cancellable steps. Keep servicing lobby traffic while files load. Test cancellation, a peer leaving and re-entry with a new ticket before connecting match start. The installed map packs still need the Slayer start table for device play. Host tests supply it in memory.
+
 ## MP-08d · Persistent projectiles
 
 The multiplayer branch includes committed main through `c9892a6` in merge `a5fc314`. The menu conflict was resolved by keeping the multiplayer home, ad hoc lobby and all three local practice maps. The network duel still targets Battle Creek and Blood Gulch. Gemini’s main checkout remains untouched.
 
-- Both peers need [simulation revision 9](crates/halo-net/README.md#driving-a-two-player-round). Snapshots include all active needles, rockets and sniper rounds with stable slots, owners, remaining ticks, positions and velocities. The host resolves impacts and delayed hit feedback for either seat. Campaign difficulty and camera ownership no longer give the two human seats different collision or damage rules for these flights.
-- The [duel adapter](crates/halo-sim/src/multiplayer/projectiles.rs) allows 28 live slots. Two temporary slots allow the final sweep of an expiring object and a new launch in the same tick. When all slots remain occupied, the simulation suppresses an additional launch before spending inventory. The offline pool is unchanged. Snapshots range from 225 to 1,185 bytes. The [guest presentation helper](crates/halo-sim/src/multiplayer/network.rs) interpolates on a copy and snaps after gaps, removal or reuse.
+- Revision 9 added the flight records. Snapshots include all active needles, rockets and sniper rounds with stable slots, owners, remaining ticks, positions and velocities. The host resolves impacts and delayed hit feedback for either seat. Campaign difficulty and camera ownership no longer give the two human seats different collision or damage rules for these flights.
+- The [duel adapter](crates/halo-sim/src/multiplayer/projectiles.rs) allows 28 live slots. Two temporary slots allow the final sweep of an expiring object and a new launch in the same tick. When all slots remain occupied, the simulation suppresses an additional launch before spending inventory. The offline pool is unchanged. Revision 9 snapshots ranged from 225 to 1,185 bytes. The [guest presentation helper](crates/halo-sim/src/multiplayer/network.rs) interpolates on a copy and snaps after gaps, removal or reuse.
 - All 290 host tests passed, with zero failures or skips, including 27 MP-08d checks. The [paired tests](crates/halo-sim/src/multiplayer/tests.rs) cover duplicate and reordered packets, simultaneous launches, lost removals, reused slots and delayed hits after switching. Both seats reached the same tick-by-tick cadence as a solo run at peak occupancy. The [installed map checks](crates/halo-sim/src/multiplayer/items.rs) use the existing in-memory start tables and verify matching world hashes during flight on both maps. The two previous 594-tick Battle Creek recordings still match byte for byte.
-- No PSP build, staging, emulator play or hardware test was performed. Start stays locked until device integration. The guest can miss a visual that starts and ends between snapshots even when the hit and score arrive correctly.
-
-**Next checkpoint** — synchronize brief impact effects and their sounds. Cover lost event packets, duplicate suppression, a flight that ends within one snapshot interval and a round reset. Keep local cosmetic events separate from authoritative damage. Device loading, rendering, results and rematch controls remain open.
+- No PSP build, staging, emulator play or hardware test was performed. Start stays locked until device integration.
 
 ## MP-08d · Synchronized pickups, drops and respawns
 

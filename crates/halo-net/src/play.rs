@@ -6,13 +6,16 @@ use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
+pub mod effects;
+use effects::Effects;
 pub mod pickups;
 pub mod projectiles;
 use projectiles::Projectiles;
 use pickups::{PickupView, Pickups};
 const PLAYER: usize = 89;
 const BASE: usize = 5 + 2 * PLAYER;
-pub const MAX_BYTES: usize = HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES;
+pub const MAX_BYTES: usize = 1200;
+const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES + 15 <= MAX_BYTES);
 const _: () = assert!(MAX_BYTES <= crate::transport::RECEIVE_CAP);
 pub const COUNTDOWN_TICKS: u32 = 90;
 
@@ -168,7 +171,10 @@ pub enum Body {
     /// Newest sample first, followed by up to two previous ticks.
     Input { count: u8, samples: [Movement; 3] },
     /// World state at the start of tick N, after applying inputs through N-1.
-    Snapshot { accepted: Option<u32>, players: [Player; 2], pickups: Pickups, projectiles: Projectiles },
+    Snapshot {
+        accepted: Option<u32>, players: [Player; 2], pickups: Pickups,
+        projectiles: Projectiles, effects: Effects,
+    },
     ResultAck { kills: [u16; 2], deaths: [u16; 2] },
 }
 
@@ -284,12 +290,13 @@ impl Packet {
                 }
                 (3, 5 * count as usize)
             }
-            Body::Snapshot { accepted, players, pickups, projectiles } => {
+            Body::Snapshot { accepted, players, pickups, projectiles, effects } => {
                 data[0] = accepted.is_some() as u8;
                 data[1..5].copy_from_slice(&accepted.unwrap_or(0).to_le_bytes());
                 for (dst, p) in data[5..BASE].chunks_exact_mut(PLAYER).zip(players) { p.write(dst); }
                 let offset = BASE + pickups.write(&mut data[BASE..])?;
-                (4, offset + projectiles.write(&mut data[offset..])?)
+                let offset = offset + projectiles.write(&mut data[offset..])?;
+                (4, offset + effects.write(&mut data[offset..]))
             }
         };
         out[..4].copy_from_slice(MAGIC);
@@ -326,7 +333,7 @@ impl Packet {
                 }
                 Body::Input { count: (data.len()/5) as u8, samples }
             }
-            (Seat::Guest, 4, n) if n >= BASE + 10 => {
+            (Seat::Guest, 4, n) if n >= BASE + 12 => {
                 let accepted = match (data[0], word(data, 1)) {
                     (0, 0) => None,
                     (1, t) if newer(tick, t) => Some(t),
@@ -336,13 +343,14 @@ impl Packet {
                     Player::read(&data[5..5+PLAYER])?, Player::read(&data[5+PLAYER..BASE])?,
                 ];
                 let (pickups, rest) = Pickups::read_prefix(&data[BASE..])?;
-                let projectiles = Projectiles::read(rest)?;
+                let (projectiles, rest) = Projectiles::read_prefix(rest)?;
+                let effects = Effects::read(rest)?;
                 let kills = players.map(|p| p.kills);
                 if players[0].deaths < kills[1] || players[1].deaths < kills[0] { return None; }
                 if kills.iter().any(|&x| x >= ticket.rules.score_limit) {
                     RoundResult::from_totals(ticket, tick, kills, players.map(|p| p.deaths))?;
                 }
-                Body::Snapshot { accepted, players, pickups, projectiles }
+                Body::Snapshot { accepted, players, pickups, projectiles, effects }
             }
             (Seat::Host, 5, 8) => {
                 let read = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);

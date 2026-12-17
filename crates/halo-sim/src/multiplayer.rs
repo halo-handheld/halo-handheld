@@ -240,6 +240,7 @@ pub struct Duel<'a> {
     footsteps: [u8; 2],
     starts: Starts,
     items: items::Items,
+    effects: halo_net::play::effects::Effects,
 }
 
 impl<'a> Duel<'a> {
@@ -299,7 +300,7 @@ impl<'a> Duel<'a> {
             Human { next_start: index + 1, ..Human::default() }
         });
         items.install(world, col);
-        Ok(Self { world, col, humans, starts, items, footsteps: [0; 2] })
+        Ok(Self { world, col, humans, starts, items, footsteps: [0; 2], effects: Default::default() })
     }
 
     pub fn world(&self) -> &World { self.world }
@@ -313,6 +314,7 @@ impl<'a> Duel<'a> {
             return Err(DuelError::UnexpectedTick { expected: w.tick_count });
         }
         if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
+        self.effects.advance();
         w.audio_queue.clear_tick();
         w.step_announcer_and_mp_hud();
         w.last_shot_hit = false;
@@ -352,7 +354,7 @@ impl<'a> Duel<'a> {
             let kind = b.weapons[b.active_weapon as usize].kind;
             let mut controls = ControlValues::from(input);
             if controls.fire && !projectiles::has_capacity(w, kind) { controls.fire = false; }
-            let action = w.player_ranged(i, controls, col, facing[i], false);
+            let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects));
             let h = &mut self.humans[i];
             h.assisted = action.assisted;
             if action.fired {
@@ -369,7 +371,7 @@ impl<'a> Duel<'a> {
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
             }
         }
-        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire]);
+        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects));
         projectiles::finish_tick(w);
         for (i, count) in contacts.into_iter().enumerate() {
             let shots = &mut self.humans[i].shots;

@@ -9,7 +9,7 @@ fn ticket(seat: Seat) -> LoadTicket {
 fn frame(body: Body) -> Packet { Packet { start: 50, tick: 0, body } }
 
 fn snapshot(accepted: Option<u32>, players: [Player; 2]) -> Body {
-    Body::Snapshot { accepted, players, pickups: Default::default(), projectiles: Default::default() }
+    Body::Snapshot { effects: Default::default(), accepted, players, pickups: Default::default(), projectiles: Default::default() }
 }
 
 fn players() -> [Player; 2] {
@@ -27,7 +27,7 @@ fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
         (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 47),
-        (Seat::Host, Seat::Guest, snapshot(Some(u32::MAX), players()), 225),
+        (Seat::Host, Seat::Guest, snapshot(Some(u32::MAX), players()), 227),
     ] {
         let packet = frame(body);
         let mut buf = [0; MAX_BYTES];
@@ -158,10 +158,10 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
     let mut actors = players();
     actors[0].pickup = PickupView { grenades: 3, plasma: 2, charge: 8, prompt: Some(39),
         notice: 65535, kind: 6, subtype: 8, ticks: 53 };
-    let packet = frame(Body::Snapshot { projectiles: Default::default(), accepted: None, players: actors, pickups: state });
+    let packet = frame(Body::Snapshot { effects: Default::default(), projectiles: Default::default(), accepted: None, players: actors, pickups: state });
     let mut buf = [0; halo_net::play::MAX_BYTES];
     let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
-    assert_eq!(data.len(), 457);
+    assert_eq!(data.len(), 459);
     assert!(data.len() <= halo_net::transport::RECEIVE_CAP);
     let receiver = ticket(Seat::Guest);
     assert_eq!(Packet::decode(receiver, data), Some(packet));
@@ -191,11 +191,35 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
         owner: if i % 2 == 0 { Seat::Guest } else { Seat::Host },
         remaining: 7, position: [i as f32, -34., 0.1], velocity: [0., -4.5, 14.],
     })));
-    let packet = frame(Body::Snapshot { projectiles, accepted: None, players: actors, pickups: state });
+    let packet = frame(Body::Snapshot { effects: Default::default(), projectiles, accepted: None, players: actors, pickups: state });
     let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
-    assert_eq!(data.len(), MAX_BYTES);
-    assert_eq!(MAX_BYTES, 1185);
+    assert_eq!(data.len(), 1187);
+    assert_eq!(MAX_BYTES, 1200);
     assert_eq!(Packet::decode(receiver, data), Some(packet));
+
+    // Cosmetic history can shrink. The full inventory and flight set cannot.
+    use halo_net::play::effects::{Effects, Kind as Cue};
+    let encode = |effects| {
+        let p = frame(Body::Snapshot { effects, projectiles, accepted: None, players: actors, pickups: state });
+        let mut buf = [0; MAX_BYTES];
+        let wire = p.encode(ticket(Seat::Host), &mut buf).unwrap();
+        let Body::Snapshot { effects, projectiles: flights, pickups, .. } =
+            Packet::decode(receiver, wire).unwrap().body else { panic!() };
+        assert_eq!((flights, pickups), (projectiles, state));
+        (wire.len(), effects)
+    };
+    let mut effects = Effects::default();
+    effects.record(Cue::Surface, [1.; 3], [0., 0., 1.]);
+    let (len, skipped) = encode(effects);
+    assert_eq!(len, 1187);
+    let mut cursor = None;
+    assert_eq!(skipped.unseen(&mut cursor).count(), 0);
+    assert_eq!(cursor, None);
+    effects.record(Cue::Blast, [2.; 3], [0.; 3]);
+    let (len, limited) = encode(effects);
+    assert_eq!(len, MAX_BYTES);
+    assert_eq!(limited.unseen(&mut cursor).next().unwrap().kind, Cue::Blast);
+    assert_eq!(effects.unseen(&mut cursor).count(), 0);
 }
 
 #[test]
@@ -206,12 +230,12 @@ fn mp08d_projectile_wire_rejects_invalid_masks_timers_and_nonfinite_values() {
     let make = |flight| {
         let mut projectiles = Projectiles::default();
         projectiles.0[27] = Some(flight);
-        frame(Body::Snapshot { projectiles, accepted: None, players: players(), pickups: Default::default() })
+        frame(Body::Snapshot { effects: Default::default(), projectiles, accepted: None, players: players(), pickups: Default::default() })
     };
     let (host, guest) = (ticket(Seat::Host), ticket(Seat::Guest));
     let mut buf = [0; MAX_BYTES];
     let data = make(f).encode(host, &mut buf).unwrap();
-    assert_eq!(data.len(), 251);
+    assert_eq!(data.len(), 253);
     assert_eq!(data[221..226], [0, 0, 0, 8, 62]);
     let decoded = Packet::decode(guest, data).unwrap();
     assert_eq!(decoded, make(f));
@@ -238,4 +262,61 @@ fn mp08d_projectile_wire_rejects_invalid_masks_timers_and_nonfinite_values() {
         Flight { kind: Kind::Rocket, remaining: 266, velocity: [0.; 3], ..f }] {
         assert!(make(invalid).encode(host, &mut buf).is_none());
     }
+}
+
+#[test]
+fn mp08d_effect_roundtrip_rejects_invalid_event_history_and_wrong_round() {
+    use halo_net::play::effects::Kind;
+    let mut packet = frame(snapshot(None, players()));
+    let Body::Snapshot { ref mut effects, .. } = packet.body else { panic!() };
+    effects.record(Kind::Blast, [1., 2., 3.], [0.; 3]);
+    effects.advance();
+    effects.record(Kind::Surface, [0.; 3], [1., 0., 0.]);
+    let guest = ticket(Seat::Guest);
+    let mut buf = [0; MAX_BYTES];
+    let wire = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+    assert_eq!(wire.len(), 227 + 25 + 13);
+    assert_eq!(Packet::decode(guest, wire), Some(packet));
+    assert_eq!(Packet::decode(LoadTicket { round: guest.round + 1, ..guest }, wire), None);
+    assert_eq!(Packet::decode(ticket(Seat::Host), wire), None);
+    for n in 225..wire.len() {
+        let mut short = wire[..n].to_vec();
+        short[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
+        assert_eq!(Packet::decode(guest, &short), None);
+    }
+    for (at, value) in [(225, 0), (225, 15), (227, 31), (227, 2 << 5), (252, 6 << 5)] {
+        let mut bad = wire.to_vec();
+        bad[at] = value;
+        assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");
+    }
+    for (at, value) in [(228, f32::NAN), (240, 0.), (244, f32::INFINITY), (253, 65537.)] {
+        let mut bad = wire.to_vec();
+        bad[at..at+4].copy_from_slice(&value.to_le_bytes());
+        assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");
+    }
+}
+
+#[test]
+fn mp08d_effect_history_is_bounded_and_repeated_events_survive_sequence_wrap() {
+    use halo_net::play::effects::{Effects, Kind, CAPACITY, HISTORY_TICKS};
+    let mut log = Effects::default();
+    let mut cursor = None;
+    for i in 0..4095 {
+        log.record(Kind::Hit, [i as f32, 0., 0.], [0.; 3]);
+    }
+    let seen: Vec<_> = log.unseen(&mut cursor).collect();
+    assert_eq!(seen.len(), CAPACITY);
+    assert_eq!(seen[0].position[0], (4095 - CAPACITY) as f32);
+    assert_eq!(cursor, Some(4095));
+    let old = log;
+    for _ in 0..2 { log.record(Kind::Hit, [1.; 3], [0.; 3]); }
+    assert_eq!(log.unseen(&mut cursor).count(), 2);
+    assert_eq!(cursor, Some(1));
+    assert_eq!(old.unseen(&mut cursor).count(), 0);
+    assert_eq!(log.unseen(&mut cursor).count(), 0);
+    for _ in 0..HISTORY_TICKS { log.advance(); }
+    assert_eq!(log.unseen(&mut None).count(), 0);
+    log.record(Kind::Surface, [0.; 3], [0.; 3]);
+    log.record(Kind::Blast, [f32::NAN; 3], [0.; 3]);
+    assert_eq!(log.unseen(&mut cursor).count(), 0);
 }

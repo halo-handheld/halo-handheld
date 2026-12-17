@@ -64,11 +64,10 @@ impl Projectiles {
         Some(offset)
     }
 
-    pub(super) fn read(src: &[u8]) -> Option<Self> {
+    pub(super) fn read_prefix(src: &[u8]) -> Option<(Self, &[u8])> {
         let mask = u32::from_le_bytes(src.get(..4)?.try_into().ok()?);
-        if mask >> SLOTS != 0 || src.len() != 4 + RECORD * mask.count_ones() as usize {
-            return None;
-        }
+        if mask >> SLOTS != 0 { return None; }
+        let (src, rest) = src.split_at_checked(4 + RECORD * mask.count_ones() as usize)?;
         let mut out = Self::default();
         let mut rows = src[4..].chunks_exact(RECORD);
         for (slot, entry) in out.0.iter_mut().enumerate() {
@@ -87,6 +86,6 @@ impl Projectiles {
                 velocity: [14, 18, 22].map(value),
             });
         }
-        out.valid().then_some(out)
+        out.valid().then_some((out, rest))
     }
 }

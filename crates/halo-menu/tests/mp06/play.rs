@@ -218,6 +218,7 @@ fn paired_replay(ranged: bool) {
             let mut scores = [0; 2];
             let mut totals = [(0, 0); 2];
             let mut feedback = [false; 2];
+            let mut impacts = [Vec::new(), Vec::new()];
             let mut respawned = false;
             for frame in 0..700 {
                 let now = 30 + frame * 1000 / 30;
@@ -270,7 +271,21 @@ fn paired_replay(ranged: bool) {
                 if !matches!(server.phase(), PlayPhase::Playing | PlayPhase::Results) { continue; }
                 feedback[0] |= w.last_shot_hit;
                 feedback[1] |= replica.world().last_shot_hit;
+                if ranged {
+                    for (buffer, world) in impacts.iter_mut().zip([w, replica.world()]) {
+                        for e in world.audio_queue.slice() {
+                            if matches!(e.sound_id, pack_format::SoundId::BulletImpact | pack_format::SoundId::PlasmaRifleHit) {
+                                assert!(!e.is_2d && !e.is_stop);
+                                buffer.push((e.sound_id, e.pos, e.volume));
+                            }
+                        }
+                    }
+                }
                 if w.tick_count == replica.world().tick_count {
+                    // The guest may deliver two ticks together. By each accepted
+                    // snapshot the ordered sound types, positions and gains match.
+                    assert_eq!(impacts[0], impacts[1], "tick {}", w.tick_count);
+                    assert_eq!(w.decal_cursor, replica.world().decal_cursor);
                     assert_eq!(w.world_state_hash(), replica.world().world_state_hash());
                     for i in 0..2 {
                         let (a, b) = (&w.bipeds[i], &replica.world().bipeds[i]);
@@ -322,6 +337,7 @@ fn paired_replay(ranged: bool) {
             if ranged {
                 assert!(totals.iter().all(|&(shots, hits)| shots >= hits && hits > 0), "{totals:?}");
                 assert_eq!(feedback, [true, true]);
+                assert!(!impacts[1].is_empty());
                 assert!(respawned);
             }
             assert_eq!(server.world().wall_crossings, 0);

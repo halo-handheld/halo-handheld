@@ -10,7 +10,9 @@ pub mod controls;
 pub mod fp_weapon;
 pub mod groups;
 pub mod hs_vm;
+mod impacts;
 pub mod motion;
+use halo_net::play::effects::{Effects, Kind as ImpactKind};
 pub mod multiplayer;
 pub mod props;
 pub mod script;
@@ -2545,7 +2547,7 @@ impl World {
                 self.fp_weapon.on_weapon_swap(old, new);
             }
             let eye = self.bipeds[pi].eye_pos();
-            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), true).aim_dir;
+            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), None).aim_dir;
 
             if self.bipeds[pi].grenade_cd > 0 {
                 self.bipeds[pi].grenade_cd -= 1;
@@ -2611,7 +2613,7 @@ impl World {
             if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
         }
 
-        self.integrate_world(col, Some(cv), [false; 2]);
+        self.integrate_world(col, Some(cv), [false; 2], None);
     }
 
     fn player_sound(&mut self, pi: usize, id: pack_format::SoundId, volume: f32) {
@@ -2648,7 +2650,8 @@ impl World {
     // Both modes use the same collision, timing, inventory and scoring code.
     // Duels have per-seat footsteps. Offline play has one local footstep clock.
     fn player_ranged(&mut self, pi: usize, cv: ControlValues, col: CollisionWorld<'_>,
-                     (sy, cy): (f32, f32), offline: bool) -> RangedStep {
+                     (sy, cy): (f32, f32), mut effects: Option<&mut Effects>) -> RangedStep {
+        let offline = effects.is_none();
         let mut result = RangedStep::default();
         if self.bipeds[pi].active && self.bipeds[pi].health > 0. {
             let local = pi == self.player_index;
@@ -2981,7 +2984,7 @@ impl World {
                             self.spawn_particle(muzzle, [shot_dir[0] * 1.2, shot_dir[1] * 1.2, 0.25], 0xFFFF_40FF, 0.075, 4);
                         }
                         Err(wh) => {
-                            self.spawn_particle(wh.point, [wh.normal[0] * 0.9, wh.normal[1] * 0.9, wh.normal[2] * 0.9], 0xFFFF_48FF, 0.06, 5);
+                            self.impact(&mut effects, ImpactKind::NeedleBlocked, wh.point, wh.normal);
                         }
                     }
                 } else if wkind == WeaponKind::SniperRifle {
@@ -2996,8 +2999,7 @@ impl World {
                             self.spawn_particle(muzzle, [shot_dir[0] * 1.4, shot_dir[1] * 1.4, 0.14], 0xD8FF_F4DC, 0.055, 8);
                         }
                         Err(wh) => {
-                            self.add_decal(wh.point, wh.normal);
-                            self.spawn_particle(wh.point, [wh.normal[0] * 1.2, wh.normal[1] * 1.2, wh.normal[2] * 1.2 + 0.4], 0xFFE8_E0C8, 0.055, 6);
+                            self.impact(&mut effects, ImpactKind::SniperBlocked, wh.point, wh.normal);
                         }
                     }
                 } else {
@@ -3108,8 +3110,7 @@ impl World {
                         self.notify_ai_damaged(ti, pi, 35.0, prev_sh);
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         result.hit = true;
-                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hp, 0.95);
-                        self.spawn_particle(hp, [0.0, 0.0, 1.0], 0xFF40_FF60, 0.14, 10);
+                        self.impact(&mut effects, ImpactKind::Charged, hp, [0.; 3]);
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
                             self.record_kill_and_blood(pi, ti, col);
                         }
@@ -3168,20 +3169,17 @@ impl World {
                         }
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         result.hit = true;
-                        let imp_sid = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
-                            pack_format::SoundId::PlasmaRifleHit
-                        } else {
-                            pack_format::SoundId::BulletImpact
-                        };
-                        self.audio_queue.push_3d(imp_sid, hp, 0.65);
-                        let pcol = if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) { 0xFF40_40FF } else { 0xFF80_FF40 };
-                        self.spawn_particle(hp, [0.0, 0.0, 0.8], pcol, 0.055, 6);
+                        let kind = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                            ImpactKind::Plasma
+                        } else if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
+                            ImpactKind::Critical
+                        } else { ImpactKind::Hit };
+                        self.impact(&mut effects, kind, hp, [0.; 3]);
                         if prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0 {
-                            let pop_col = if self.bipeds[ti].model_id == 14 { 0xFF40_E0FF } else { 0xFFFF_F098 };
-                            for k in 0..6 {
-                                let a = (k as f32) * (core::f32::consts::TAU / 6.0);
-                                let (sa, ca) = sim_sin_cos(a);
-                                self.spawn_particle(hp, [ca * 1.8, sa * 1.8, 1.0], pop_col, 0.10, 14);
+                            if self.bipeds[ti].model_id == 14 {
+                                self.shield_sparks(hp, 0xFF40_E0FF);
+                            } else {
+                                self.impact(&mut effects, ImpactKind::ShieldBreak, hp, [0.; 3]);
                             }
                         }
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
@@ -3198,15 +3196,7 @@ impl World {
                     if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
                         self.shatter_glass_tri(wh.tri_idx, wh.point, col.tris);
                     } else {
-                        self.add_decal(wh.point, wh.normal);
-                        self.spawn_particle(
-                            wh.point,
-                            [wh.normal[0] * 1.1, wh.normal[1] * 1.1, wh.normal[2] * 1.1 + 0.35],
-                            0xFFE8_E0B8,
-                            0.045,
-                            5,
-                        );
-                        self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.45);
+                        self.impact(&mut effects, ImpactKind::Surface, wh.point, wh.normal);
                     }
                 }
                 }
@@ -3329,7 +3319,8 @@ impl World {
 
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
-    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>, duel_fire: [bool; 2]) -> [u16; 2] {
+    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>,
+                       duel_fire: [bool; 2], mut effects: Option<&mut Effects>) -> [u16; 2] {
         // Both duel owners are human. Only feedback uses the local camera.
         // Report delayed contacts separately from the tick that launched them.
         let duel = offline.is_none();
@@ -3791,14 +3782,8 @@ impl World {
                             }
                         }
                     }
-                    self.audio_queue.push_3d(pack_format::SoundId::NeedlerSupercombine, npos, 1.0);
+                    self.impact(&mut effects, ImpactKind::NeedleBurst, npos, [0.; 3]);
                     self.emit_sound(npos, 38.0, self.bipeds[owner_idx].team);
-                    for k in 0..14 {
-                        let ang = (k as f32) * (core::f32::consts::TAU / 14.0);
-                        let (sa, ca) = sim_sin_cos(ang);
-                        let col_p = if (k & 1) == 0 { 0xE0FF_48FF } else { 0xD8FF_B8FF };
-                        self.spawn_particle(npos, [ca * 2.8, sa * 2.8, 1.8 + (k % 3) as f32 * 0.4], col_p, 0.14, 13);
-                    }
                 } else if self.bipeds[bi].health > 0.0 {
                     let ps = self.bipeds[bi].shield;
                     let ph = self.bipeds[bi].health;
@@ -3807,7 +3792,7 @@ impl World {
                     if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                         self.record_kill_and_blood(owner_idx, bi, col);
                     }
-                    self.spawn_particle(npos, [0.0, 0.0, 1.4], 0xFFFF_60FF, 0.11, 10);
+                    self.impact(&mut effects, ImpactKind::NeedlePop, npos, [0.; 3]);
                 }
             }
         }
@@ -3933,10 +3918,11 @@ impl World {
                             self.last_shot_hit = true;
                         }
                         if prev_sh > 0.0 {
-                            self.spawn_particle(hp, [-dir[0] * 1.1, -dir[1] * 1.1, 0.9], 0xFFFF_D048, 0.085, 7);
+                            self.impact(&mut effects, ImpactKind::SniperShield, hp, dir);
+                        } else if self.bipeds[ti].has_alien_blood() {
+                            self.spawn_particle(hp, [-dir[0] * 0.9, -dir[1] * 0.9, 1.0], 0xFFD8_3890, 0.075, 8);
                         } else {
-                            let bcol = if self.bipeds[ti].has_alien_blood() { 0xFFD8_3890 } else { 0xFF28_28E8 };
-                            self.spawn_particle(hp, [-dir[0] * 0.9, -dir[1] * 0.9, 1.0], bcol, 0.075, 8);
+                            self.impact(&mut effects, ImpactKind::SniperBody, hp, dir);
                         }
                         if ti == self.player_index {
                             self.last_damage_dir = [-dir[0], -dir[1]];
@@ -3951,9 +3937,7 @@ impl World {
                     }
                     self.projectiles[i].active = false;
                 } else if let Some(wh) = world_hit {
-                    self.add_decal(wh.point, wh.normal);
-                    self.spawn_particle(wh.point, [wh.normal[0] * 1.4, wh.normal[1] * 1.4, wh.normal[2] * 1.4 + 0.5], 0xFFE8_E0C8, 0.055, 6);
-                    self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, wh.point, 0.65);
+                    self.impact(&mut effects, ImpactKind::SniperSurface, wh.point, wh.normal);
                     self.projectiles[i].active = false;
                 } else {
                     p.pos = [p.pos[0] + dir[0] * step_len, p.pos[1] + dir[1] * step_len, p.pos[2] + dir[2] * step_len];
@@ -4542,18 +4526,7 @@ impl World {
                         }
                         self.shatter_glass_at(ep, blast_r * 1.25, collision_tris);
                         self.emit_sound(ep, 52.0, owner_team);
-                        self.audio_queue.push_3d(pack_format::SoundId::FragExplode, ep, 1.0);
-                        for k in 0..12 {
-                            let ang = (k as f32) * (core::f32::consts::TAU / 12.0);
-                            let (sa, ca) = sim_sin_cos(ang);
-                            let col_p = if (k & 1) == 0 { 0xFF28_94FF } else { 0xE868_E8FF };
-                            self.spawn_particle(ep, [ca * 3.8, sa * 3.8, 3.0], col_p, 0.28, 18);
-                        }
-                        for k in 0..6 {
-                            let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
-                            let (sa, ca) = sim_sin_cos(ang);
-                            self.spawn_particle([ep[0], ep[1], ep[2] + 0.3], [ca * 1.8, sa * 1.8, 2.4], 0xB898_9898, 0.34, 24);
-                        }
+                        self.impact(&mut effects, ImpactKind::Blast, ep, [0.; 3]);
                         hit_something = true;
                     } else if let Some(ep) = fuel_rod_detonate {
                         // Authentic Halo CE Hunter Fuel Rod Cannon explosive radioactive-green plasma mortar!
@@ -4719,18 +4692,25 @@ impl World {
                             let is_al = self.bipeds[bi].has_alien_blood();
                             self.spawn_blood_splatter(hp, is_al, false, col);
                         }
-                        let hsid = if matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::OverchargedPlasma) {
-                            pack_format::SoundId::PlasmaRifleHit
+                        if is_needle {
+                            self.impact(&mut effects, ImpactKind::NeedleHit, hp, [0.; 3]);
                         } else {
-                            pack_format::SoundId::BulletImpact
-                        };
-                        self.audio_queue.push_3d(hsid, hp, if is_emp { 0.95 } else { 0.75 });
-                        let spark = if is_emp { 0xFF40_FF68 } else if is_needle { 0xFFFF_40FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_F040 } else { 0xFF60_C0FF };
-                        self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, if is_emp { 0.12 } else { 0.055 }, if is_emp { 10 } else { 6 });
+                            let plasma = p.kind == ProjectileKind::PlasmaBolt;
+                            let sound = if plasma || is_emp { pack_format::SoundId::PlasmaRifleHit }
+                                        else { pack_format::SoundId::BulletImpact };
+                            self.audio_queue.push_3d(sound, hp, if is_emp { 0.95 } else { 0.75 });
+                            let spark = if is_emp { 0xFF40_FF68 } else if plasma { 0xFFFF_F040 } else { 0xFF60_C0FF };
+                            self.spawn_particle(hp, [0.0, 0.0, 0.7], spark, if is_emp { 0.12 } else { 0.055 }, if is_emp { 10 } else { 6 });
+                        }
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
-                        let spark = if p.kind == ProjectileKind::OverchargedPlasma { 0xFF40_FF68 } else if p.kind == ProjectileKind::Needle { 0xFFFF_48FF } else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
-                        self.spawn_particle(wh.point, [wh.normal[0] * 0.8, wh.normal[1] * 0.8, wh.normal[2] * 0.8], spark, 0.05, 5);
+                        if p.kind == ProjectileKind::Needle {
+                            self.impact(&mut effects, ImpactKind::NeedleSurface, wh.point, wh.normal);
+                        } else {
+                            let spark = if p.kind == ProjectileKind::OverchargedPlasma { 0xFF40_FF68 }
+                                else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
+                            self.spawn_particle(wh.point, wh.normal.map(|n| n*0.8), spark, 0.05, 5);
+                        }
                         hit_something = true;
                     } else {
                         p.pos = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
@@ -4745,18 +4725,7 @@ impl World {
             }
         }
 
-        // Step 3.10: Update active particles
-        for pt in self.particles.iter_mut() {
-            if !pt.active { continue; }
-            pt.pos[0] += pt.vel[0] * DT;
-            pt.pos[1] += pt.vel[1] * DT;
-            pt.pos[2] += pt.vel[2] * DT;
-            if pt.ttl_ticks > 0 {
-                pt.ttl_ticks -= 1;
-            } else {
-                pt.active = false;
-            }
-        }
+        self.step_particles();
         // Phase 10D: Step animated doors/machines, dynamic door collision, and pickups/weapon swap!
         self.step_machines();
         self.resolve_door_collisions(col);
