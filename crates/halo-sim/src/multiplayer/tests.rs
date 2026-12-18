@@ -1140,3 +1140,48 @@ fn mp08d_networked_grenade_throw_switch_and_blast_damage_sync() {
     assert!(saw_blast_audio, "guest must hear explosion impact effect");
     assert!(host_damaged, "thrown frag must damage host across network");
 }
+
+#[test]
+fn look_sensitivity_scales_both_offline_tick_pad_and_ad_hoc_movement() {
+    let tris = floor();
+    let col = CollisionWorld::from_flat(&tris);
+    let stick_right = pack_format::InputTick { buttons: 0, lx: 255, ly: 0, _pad: [0; 2] };
+
+    // 1. Offline tick_pad: sensitivity 1 (0.40x), 5 (1.00x), 8 (1.60x), 10 (2.00x) + invert_look_y
+    let measure_offline = |sens: u8, invert: bool| -> (f32, f32) {
+        let mut w = World::new([0.0, 0.0, 0.04], 0.0);
+        let mut cfg = crate::controls::ControlsConfig::default_config();
+        cfg.sensitivity = sens;
+        cfg.invert_y = invert;
+        w.look_sensitivity = cfg.look_scale();
+        w.invert_look_y = cfg.invert_y;
+        w.tick_pad(stick_right, col);
+        (w.player().yaw, w.player().pitch)
+    };
+    let (y1, _) = measure_offline(1, false);
+    let (y5, p5) = measure_offline(5, false);
+    let (y8, p8) = measure_offline(8, false);
+    let (y10, _) = measure_offline(10, false);
+    let (_, p5_inv) = measure_offline(5, true);
+    assert!((y1 / y5 - 0.40).abs() < 0.005, "sens 1 must be 0.40x default ({y1} vs {y5})");
+    assert!((y8 / y5 - 1.60).abs() < 0.005, "sens 8 must be 1.60x default ({y8} vs {y5})");
+    assert!((y10 / y5 - 2.00).abs() < 0.005, "sens 10 must be 2.00x default ({y10} vs {y5})");
+    assert!((p8 / p5 - 1.60).abs() < 0.005, "pitch must also scale 1.60x at sens 8");
+    assert!((p5_inv + p5).abs() < 0.0001, "invert_look_y must negate pitch");
+
+    // 2. Ad Hoc Duel: Movement carries sensitivity 1..=10 without clamping full stick to 1.0!
+    let measure_duel = |sens: u8| -> (f32, f32) {
+        let mut w = World::new([0.; 3], 0.);
+        let mut d = duel(&mut w, &tris, Seat::Host);
+        let y0 = d.player(Seat::Host).yaw;
+        let m = Movement { yaw: 127, pitch: 127, sensitivity: sens, ..Movement::default() };
+        d.advance(Frame { tick: 0, host: m, guest: Movement::default() }).unwrap();
+        (d.player(Seat::Host).yaw - y0, d.player(Seat::Host).pitch)
+    };
+    let (dy5, dp5) = measure_duel(5);
+    let (dy8, dp8) = measure_duel(8);
+    let (dy10, _) = measure_duel(10);
+    assert!((dy8 / dy5 - 1.60).abs() < 0.005, "Ad Hoc sens 8 must be 1.60x sens 5 ({dy8} vs {dy5})");
+    assert!((dy10 / dy5 - 2.00).abs() < 0.005, "Ad Hoc sens 10 must be 2.00x sens 5 ({dy10} vs {dy5})");
+    assert!((dp8 / dp5 - 1.60).abs() < 0.005, "Ad Hoc pitch sens 8 must be 1.60x sens 5");
+}

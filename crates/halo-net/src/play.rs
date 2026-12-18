@@ -36,6 +36,8 @@ pub struct Movement {
     pub use_action: bool,
     pub throw_grenade: bool,
     pub change_grenade: bool,
+    /// Player look sensitivity `1..=10` (`0` = default `1.0x`), packed into top 4 bits of `flags`.
+    pub sensitivity: u8,
 }
 
 impl Movement {
@@ -299,10 +301,12 @@ impl Packet {
             Body::Input { count, samples } => {
                 if !(1..=3).contains(&count) { return None; }
                 for (dst, s) in data.chunks_exact_mut(6).zip(samples) {
+                    if s.sensitivity > 10 { return None; }
                     let flags: u16 = s.jump as u16 | (s.crouch as u16) << 1
                         | (s.melee as u16) << 2 | (s.change_weapon as u16) << 3
                         | (s.fire as u16) << 4 | (s.reload as u16) << 5 | (s.use_action as u16) << 6
-                        | (s.throw_grenade as u16) << 7 | (s.change_grenade as u16) << 8;
+                        | (s.throw_grenade as u16) << 7 | (s.change_grenade as u16) << 8
+                        | ((s.sensitivity as u16) << 12);
                     let [fl, fh] = flags.to_le_bytes();
                     dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, fl, fh]);
                 }
@@ -344,7 +348,8 @@ impl Packet {
                 let mut samples = [Movement::default(); 3];
                 for (s, src) in samples.iter_mut().zip(data.chunks_exact(6)) {
                     let flags = u16::from_le_bytes([src[4], src[5]]);
-                    if flags & !0x1ff != 0 { return None; }
+                    let sensitivity = (flags >> 12) as u8;
+                    if (flags & 0x0e00) != 0 || sensitivity > 10 { return None; }
                     *s = Movement {
                         forward: src[0] as i8, right: src[1] as i8,
                         yaw: src[2] as i8, pitch: src[3] as i8,
@@ -353,6 +358,7 @@ impl Packet {
                         fire: flags & 16 != 0, reload: flags & 32 != 0,
                         use_action: flags & 64 != 0, throw_grenade: flags & 128 != 0,
                         change_grenade: flags & 256 != 0,
+                        sensitivity,
                     };
                 }
                 Body::Input { count: (data.len() / 6) as u8, samples }

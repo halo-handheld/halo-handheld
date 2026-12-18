@@ -31,6 +31,7 @@ impl From<ControlValues> for Movement {
             jump: cv.jump, crouch: cv.crouch, melee: cv.melee, change_weapon: cv.change_weapon,
             fire: cv.fire, reload: cv.reload, use_action: cv.use_action,
             throw_grenade: cv.throw_grenade, change_grenade: cv.change_grenade,
+            sensitivity: 0,
         }
     }
 }
@@ -38,9 +39,10 @@ impl From<ControlValues> for Movement {
 impl From<Movement> for ControlValues {
     fn from(input: Movement) -> ControlValues {
         fn axis(v: i8) -> f32 { v.max(-127) as f32 / 127.0 }
+        let ls = crate::controls::sensitivity_scale(input.sensitivity);
         ControlValues {
             move_forward: axis(input.forward), move_right: axis(input.right),
-            look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
+            look_yaw: axis(input.yaw) * ls, look_pitch: axis(input.pitch) * ls,
             jump: input.jump, crouch: input.crouch, melee: input.melee, change_weapon: input.change_weapon,
             fire: input.fire, reload: input.reload, use_action: input.use_action,
             throw_grenade: input.throw_grenade, change_grenade: input.change_grenade,

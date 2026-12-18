@@ -10,8 +10,8 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
-/// Shared by all platforms. Revision 11 adds Hang 'Em High, networked grenades, and player profiles.
-pub const SIMULATION_REVISION: u32 = 11;
+/// Shared by all platforms. Revision 12 carries per-sample look sensitivity in Movement.
+pub const SIMULATION_REVISION: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {

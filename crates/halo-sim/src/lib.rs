@@ -2321,7 +2321,10 @@ impl World {
 
     /// Step the simulation by one 30 Hz tick using raw PSP pad input.
     pub fn tick_pad(&mut self, pad: InputTick, col: CollisionWorld<'_>) {
-        let cv = self.controls.update(pad);
+        let mut cv = self.controls.update(pad);
+        let ls = if self.look_sensitivity > 0.01 { self.look_sensitivity } else { 1.0 };
+        cv.look_yaw *= ls;
+        cv.look_pitch *= ls * if self.invert_look_y { -1.0 } else { 1.0 };
         self.tick_controls_world(cv, col);
     }
 

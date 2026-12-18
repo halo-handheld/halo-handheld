@@ -25,7 +25,7 @@ fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
     let m = Movement {
         jump: true, melee: true, change_weapon: true, fire: true, reload: true,
         use_action: true, throw_grenade: true, change_grenade: true,
-        pitch: -120, right: 52, ..Movement::default()
+        pitch: -120, right: 52, sensitivity: 8, ..Movement::default()
     };
     for (sender, receiver, body, size) in [
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
@@ -57,7 +57,9 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
     packet.tick = COUNTDOWN_TICKS;
     assert!(Packet::decode(host, packet.encode(guest, &mut buf).unwrap()).is_none());
     frame(Body::Input { count: 1, samples: [Movement::default(); 3] }).encode(guest, &mut buf).unwrap();
-    buf[37] = 2; // reserved high bit in u16 flags
+    buf[37] = 2; // reserved bit 9 in u16 flags
+    assert!(Packet::decode(host, &buf[..38]).is_none());
+    buf[37] = 0xB0; // sensitivity = 11 (> 10) in bits 12..15
     assert!(Packet::decode(host, &buf[..38]).is_none());
     let valid = players();
     for bad in [

@@ -780,6 +780,26 @@ pub struct ControlsConfig {
     pub table: BindingTable,
 }
 
+/// Map look sensitivity setting `1..=10` (`5` = default `1.0x`) into a responsive Halo CE
+/// turn-rate multiplier (`0.40x` at 1, `1.00x` at 5, `1.60x` at 8, `2.00x` at 10).
+/// `0` is treated as unset (`1.0x`).
+#[inline]
+pub fn sensitivity_scale(sensitivity: u8) -> f32 {
+    match sensitivity {
+        0 => 1.00,
+        1 => 0.40,
+        2 => 0.55,
+        3 => 0.70,
+        4 => 0.85,
+        5 => 1.00,
+        6 => 1.20,
+        7 => 1.40,
+        8 => 1.60,
+        9 => 1.80,
+        _ => 2.00,
+    }
+}
+
 impl ControlsConfig {
     pub const fn default_config() -> Self {
         Self {
@@ -799,11 +819,10 @@ impl ControlsConfig {
         self.table.crouch_toggle = ct;
     }
 
-    /// Sensitivity scalar applied to analog look rate (`0.5x` at 1 -> `1.0x` at 5 -> `1.75x` at 10).
+    /// Sensitivity scalar applied to look rate (`0.40x` at 1 -> `1.00x` at 5 -> `1.60x` at 8 -> `2.00x` at 10).
     #[inline]
     pub fn look_scale(&self) -> f32 {
-        let s = self.sensitivity.clamp(1, 10) as f32;
-        0.375 + s * 0.125
+        sensitivity_scale(self.sensitivity.clamp(1, 10))
     }
 
     /// Serialize to fixed 236-byte `controls.bin` buffer with CRC32 integrity check.

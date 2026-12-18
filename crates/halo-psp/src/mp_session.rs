@@ -246,13 +246,15 @@ impl DuelSession {
     }
 
     /// Translate raw PSP input using local bindings, look sensitivity, and invert-Y
-    /// into portable 5-byte `Movement`.
+    /// into portable 6-byte `Movement` without clipping high sensitivities.
     pub fn sample_movement(controls: &mut BindingTable, cfg: &ControlsConfig, pad: InputTick) -> Movement {
         let mut cv = controls.update(pad);
-        let ls = cfg.look_scale();
-        cv.look_yaw = (cv.look_yaw * ls).clamp(-1.0, 1.0);
-        cv.look_pitch = (cv.look_pitch * ls * if cfg.invert_y { -1.0 } else { 1.0 }).clamp(-1.0, 1.0);
-        Movement::from(cv)
+        if cfg.invert_y {
+            cv.look_pitch = -cv.look_pitch;
+        }
+        let mut m = Movement::from(cv);
+        m.sensitivity = cfg.sensitivity.clamp(1, 10);
+        m
     }
 
     /// Build render-only presentation poses on the guest replica without mutating `World`.
