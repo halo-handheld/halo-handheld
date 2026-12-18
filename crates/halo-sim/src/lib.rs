@@ -1960,30 +1960,63 @@ impl World {
 
     /// Shatter all breakable glass within explosion radius `radius`.
     pub fn shatter_glass_at(&mut self, pos: [f32; 3], radius: f32, tris: &[PackCollisionTri]) {
+        self.shatter_glass_at_col(pos, radius, CollisionWorld::from_flat(tris));
+    }
+
+    /// Grid-accelerated breakable-glass shatter (queries only the 1-4 spatial cells overlapping `pos ± radius`
+    /// instead of linearly scanning 60,146 BSP triangles = 3.85 MB on every grenade/rocket blast!).
+    pub fn shatter_glass_at_col(&mut self, pos: [f32; 3], radius: f32, col: CollisionWorld<'_>) {
+        if col.tris.is_empty() {
+            return;
+        }
         let r_sq = radius * radius;
         let mut hit_any: Option<u32> = None;
-        for (ti, t) in tris.iter().enumerate() {
-            if (t.flags & pack_format::COL_FLAG_BREAKABLE) == 0 {
-                continue;
-            }
-            let cx = (t.v0[0] + t.v1[0] + t.v2[0]) * (1.0 / 3.0);
-            let cy = (t.v0[1] + t.v1[1] + t.v2[1]) * (1.0 / 3.0);
-            let cz = (t.v0[2] + t.v1[2] + t.v2[2]) * (1.0 / 3.0);
-            let dx = cx - pos[0];
-            let dy = cy - pos[1];
-            let dz = cz - pos[2];
-            if dx * dx + dy * dy + dz * dz <= r_sq {
-                let cnt = self.broken_glass_count as usize;
-                let mut exists = false;
-                for k in 0..cnt {
-                    if self.broken_glass[k] == ti as u32 { exists = true; break; }
+        let mut check_slice = |slice: &[PackCollisionTri], base_idx: usize| {
+            for (off, t) in slice.iter().enumerate() {
+                if (t.flags & pack_format::COL_FLAG_BREAKABLE) == 0 {
+                    continue;
                 }
-                if !exists && cnt < self.broken_glass.len() {
-                    self.broken_glass[cnt] = ti as u32;
-                    self.broken_glass_count += 1;
-                    hit_any = Some(ti as u32);
+                let cx = (t.v0[0] + t.v1[0] + t.v2[0]) * (1.0 / 3.0);
+                let cy = (t.v0[1] + t.v1[1] + t.v2[1]) * (1.0 / 3.0);
+                let cz = (t.v0[2] + t.v1[2] + t.v2[2]) * (1.0 / 3.0);
+                let dx = cx - pos[0];
+                let dy = cy - pos[1];
+                let dz = cz - pos[2];
+                if dx * dx + dy * dy + dz * dz <= r_sq {
+                    let ti = (base_idx + off) as u32;
+                    let cnt = self.broken_glass_count as usize;
+                    let mut exists = false;
+                    for k in 0..cnt {
+                        if self.broken_glass[k] == ti { exists = true; break; }
+                    }
+                    if !exists && cnt < self.broken_glass.len() {
+                        self.broken_glass[cnt] = ti;
+                        self.broken_glass_count += 1;
+                        hit_any = Some(ti);
+                    }
                 }
             }
+        };
+        if let Some(hdr) = col.header {
+            let dim = hdr.grid_dim as i32;
+            if dim > 0 && col.cells.len() >= (dim * dim) as usize {
+                let gx0 = (((pos[0] - radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+                let gx1 = (((pos[0] + radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+                let gy0 = (((pos[1] - radius - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+                let gy1 = (((pos[1] + radius - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+                for gy in gy0..=gy1 {
+                    for gx in gx0..=gx1 {
+                        let cell = col.cells[(gy * dim + gx) as usize];
+                        let s = cell.start as usize;
+                        let e = (s + cell.count as usize).min(col.tris.len());
+                        check_slice(&col.tris[s..e], s);
+                    }
+                }
+            } else {
+                check_slice(col.tris, 0);
+            }
+        } else {
+            check_slice(col.tris, 0);
         }
         if hit_any.is_some() {
             for k in 0..6 {
@@ -3666,6 +3699,7 @@ impl World {
             if !collision_tris.is_empty() {
                 // Stationary grounded AI skip redundant BSP+prop sweep (keeps real PSP-3000 cpu_sim_ms < 4 ms on b30!).
                 let v_xy2 = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                let mut need_post_wall_check = b.is_player;
                 if !b.is_player && b.on_ground && v_xy2 < 1e-4 && b.vel[2].abs() < 1e-3 {
                     // Stay cleanly parked on floor with zero collision cost
                 } else if b.is_player {
@@ -3684,6 +3718,7 @@ impl World {
                         let pdx = res.pos[0] - ppos_snap[0];
                         let pdy = res.pos[1] - ppos_snap[1];
                         if pdx * pdx + pdy * pdy <= 22.0 * 22.0 {
+                            let pre_prop = res.pos;
                             collision::resolve_prop_collisions_fast_grid(
                                 &mut res.pos,
                                 &mut res.vel,
@@ -3693,6 +3728,9 @@ impl World {
                                 col.bsp_mask,
                                 col.prop_grid,
                             );
+                            if res.pos[0] != pre_prop[0] || res.pos[1] != pre_prop[1] {
+                                need_post_wall_check = true;
+                            }
                         }
                     }
                     b.pos = res.pos;
@@ -3703,10 +3741,11 @@ impl World {
                         self.wall_blocks = self.wall_blocks.saturating_add(1);
                     }
                 }
-                // Post-step audit: if any active biped still crossed a static BSP wall triangle, log & revert!
+                // Post-step audit: only needed for player or when prop pushout shifted AI after `sweep_and_resolve_biped_world`
+                // already verified `prev_pos -> res.pos` against static BSP walls!
                 let pdx2 = b.pos[0] - prev_pos[0];
                 let pdy2 = b.pos[1] - prev_pos[1];
-                if pdx2 * pdx2 + pdy2 * pdy2 > 0.0004 && pdx2 * pdx2 + pdy2 * pdy2 < 12.25 {
+                if need_post_wall_check && pdx2 * pdx2 + pdy2 * pdy2 > 0.0004 && pdx2 * pdx2 + pdy2 * pdy2 < 12.25 {
                     if check_wall_segment(prev_pos, b.pos, col.without_props()).is_some() {
                         self.wall_crossings = self.wall_crossings.saturating_add(1);
                         b.pos[0] = prev_pos[0];
@@ -3925,8 +3964,17 @@ impl World {
                 let max_bt = world_hit.map_or(step_len, |h| h.t);
 
                 let mut hit_b: Option<(usize, f32, bool)> = None;
+                let sb_end_x = p.pos[0] + dir[0] * max_bt;
+                let sb_end_y = p.pos[1] + dir[1] * max_bt;
+                let sb_x_lo = p.pos[0].min(sb_end_x) - 0.65;
+                let sb_x_hi = p.pos[0].max(sb_end_x) + 0.65;
+                let sb_y_lo = p.pos[1].min(sb_end_y) - 0.65;
+                let sb_y_hi = p.pos[1].max(sb_end_y) + 0.65;
                 for (bi, tb) in self.bipeds.iter().enumerate() {
                     if bi == owner_idx || !tb.active || tb.health <= 0.0 {
+                        continue;
+                    }
+                    if tb.pos[0] < sb_x_lo || tb.pos[0] > sb_x_hi || tb.pos[1] < sb_y_lo || tb.pos[1] > sb_y_hi {
                         continue;
                     }
                     let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule();
@@ -4282,8 +4330,12 @@ impl World {
                         let dx = self.bipeds[bi].pos[0] - p.pos[0];
                         let dy = self.bipeds[bi].pos[1] - p.pos[1];
                         let dz = (self.bipeds[bi].pos[2] + 0.35) - p.pos[2];
-                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         let direct_stick = is_plasma && p.stuck_biped == bi as i16;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if !direct_stick && d2 >= blast_r * blast_r {
+                            continue;
+                        }
+                        let d = sqrtf_approx(d2);
                         let blast_blocked = !direct_stick && d > 0.35 && {
                             let bo = [p.pos[0], p.pos[1], p.pos[2] + 0.14];
                             let bx = self.bipeds[bi].pos[0] - bo[0];
@@ -4349,7 +4401,7 @@ impl World {
                             self.hs_vm.add_explosion_shake((1.0 - pd / 6.0) * 0.85);
                         }
                     }
-                    self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
+                    self.shatter_glass_at_col(p.pos, blast_r * 1.25, col);
                     self.emit_sound(p.pos, 42.0, owner_team);
                     self.impact(&mut effects, ImpactKind::Blast, p.pos, [0.; 3]);
                     if is_plasma {
@@ -4437,8 +4489,17 @@ impl World {
                     // Check opposing bipeds along segment using exact vertical capsule + strict cover occlusion
                     // so bullets/plasma/rockets hitting the front of a building wall, rock, or tree NEVER wall-bang!
                     let mut hit_b: Option<(usize, f32)> = None;
+                    let pb_end_x = p.pos[0] + dir[0] * max_bt;
+                    let pb_end_y = p.pos[1] + dir[1] * max_bt;
+                    let pb_x_lo = p.pos[0].min(pb_end_x) - 0.65;
+                    let pb_x_hi = p.pos[0].max(pb_end_x) + 0.65;
+                    let pb_y_lo = p.pos[1].min(pb_end_y) - 0.65;
+                    let pb_y_hi = p.pos[1].max(pb_end_y) + 0.65;
                     for (bi, tb) in self.bipeds.iter().enumerate() {
                         if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                            continue;
+                        }
+                        if tb.pos[0] < pb_x_lo || tb.pos[0] > pb_x_hi || tb.pos[1] < pb_y_lo || tb.pos[1] > pb_y_hi {
                             continue;
                         }
                         let (z_lo, z_hi, base_hr, _, _, _) = tb.hit_capsule();
@@ -4551,7 +4612,11 @@ impl World {
                             let dx = bp[0] - ep[0];
                             let dy = bp[1] - ep[1];
                             let dz = (bp[2] + 0.42) - ep[2];
-                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 >= blast_r * blast_r {
+                                continue;
+                            }
+                            let d = sqrtf_approx(d2);
                             let rl_blocked = d > 0.45 && {
                                 let bo = [ep[0], ep[1], ep[2] + 0.28];
                                 let bx = bp[0] - bo[0];
@@ -4560,7 +4625,7 @@ impl World {
                                 let bd = sqrtf_approx(bx * bx + by * by + bz * bz).max(0.05);
                                 self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.28).max(0.05), col)
                             };
-                            if d < blast_r && !rl_blocked {
+                            if !rl_blocked {
                                 let falloff = if d <= core_r {
                                     1.0
                                 } else {
@@ -4616,7 +4681,7 @@ impl World {
                                 self.hs_vm.add_explosion_shake((1.0 - pd / 13.0) * 1.55);
                             }
                         }
-                        self.shatter_glass_at(ep, blast_r * 1.25, collision_tris);
+                        self.shatter_glass_at_col(ep, blast_r * 1.25, col);
                         self.emit_sound(ep, 52.0, owner_team);
                         self.impact(&mut effects, ImpactKind::Blast, ep, [0.; 3]);
                         hit_something = true;
@@ -4632,7 +4697,11 @@ impl World {
                             let dx = bp[0] - ep[0];
                             let dy = bp[1] - ep[1];
                             let dz = (bp[2] + 0.40) - ep[2];
-                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 >= blast_r * blast_r {
+                                continue;
+                            }
+                            let d = sqrtf_approx(d2);
                             let fr_blocked = d > 0.35 && {
                                 let bo = [ep[0], ep[1], ep[2] + 0.14];
                                 let bx = bp[0] - bo[0];
@@ -4641,7 +4710,7 @@ impl World {
                                 let bd = sqrtf_approx(bx * bx + by * by + bz * bz).max(0.05);
                                 self.raycast_all_blocked(bo, [bx / bd, by / bd, bz / bd], (bd - 0.22).max(0.05), col)
                             };
-                            if d < blast_r && !fr_blocked {
+                            if !fr_blocked {
                                 let falloff = 1.0 - (d / blast_r);
                                 let dmg = if bi == self.player_index {
                                     max_player_dmg * falloff

@@ -309,22 +309,31 @@ pub fn compute_nav_waypoint_with_doors_col(
         let c = nav_nodes[ci].centroid;
         let mut best_i = ci;
         let mut best_d2 = dist_sq_3(c, from_pos);
-        // O(4) neighbor hop: walking across adjacent nav polygons avoids scanning 4,900..22,000 nodes!
-        let ncnt = (nav_nodes[ci].neighbor_count as usize).min(4);
-        for k in 0..ncnt {
-            let nb = nav_nodes[ci].neighbors[k] as usize;
-            if nb < nav_nodes.len() {
-                let nc = nav_nodes[nb].centroid;
-                if (nc[2] - from_pos[2]).abs() < 0.85 {
-                    let nd2 = dist_sq_3(nc, from_pos);
-                    if nd2 < best_d2 {
-                        best_d2 = nd2;
-                        best_i = nb;
+        // Fast 2-hop local neighbor walk: handles wide outdoor nav polygons (b30 beach edges p50=2.35 wu,
+        // p95=6.76 wu) in O(8) instead of falling back to a 4,096-node linear scan every tick!
+        for _hop in 0..2 {
+            let cur = best_i;
+            let ncnt = (nav_nodes[cur].neighbor_count as usize).min(4);
+            let mut improved = false;
+            for k in 0..ncnt {
+                let nb = nav_nodes[cur].neighbors[k] as usize;
+                if nb < nav_nodes.len() {
+                    let nc = nav_nodes[nb].centroid;
+                    if (nc[2] - from_pos[2]).abs() < 1.35 {
+                        let nd2 = dist_sq_3(nc, from_pos);
+                        if nd2 < best_d2 {
+                            best_d2 = nd2;
+                            best_i = nb;
+                            improved = true;
+                        }
                     }
                 }
             }
+            if !improved {
+                break;
+            }
         }
-        if best_d2 < 3.24 && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 0.85 {
+        if best_d2 < 49.0 && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 1.35 {
             *cached_node = best_i as i16;
             best_i
         } else {
@@ -1097,6 +1106,7 @@ impl World {
         let los_col = col;
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
+        let mut los_verified_tid: Option<usize> = None;
         if do_los_scan {
             // Utility-scored top-4 target selection:
             // balances distance, CQB threat urgency, wounded/shield-broken finishing, and anti-dogpile spreading!
@@ -1214,6 +1224,7 @@ impl World {
                 };
                 if !blocked {
                     best_seen = Some((ti, dist, self.bipeds[ti].pos));
+                    los_verified_tid = Some(ti);
                     break;
                 }
             }
@@ -2992,9 +3003,10 @@ impl World {
                     self.bipeds[idx].pitch = lib_atan2(dz, horiz_d).clamp(-1.15, 1.15);
                     let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.01);
                     let true_dir = [dx / len, dy / len, dz / len];
-                    // Fresh pre-trigger cover check (catches targets that ducked behind a building wall,
-                    // rock, or tree between throttled LOS scans so AI never fires blindly through cover!)
-                    if (!col.tris.is_empty() || !col.prop_bytes.is_empty())
+                    // Fresh pre-trigger cover check on non-scan ticks (skips duplicate raycast when
+                    // `do_los_scan` already proved unobstructed LOS to this exact target on this tick!).
+                    if los_verified_tid != Some(ti)
+                        && (!col.tris.is_empty() || !col.prop_bytes.is_empty())
                         && self.raycast_all_blocked(my_eye, true_dir, (len - 0.25).max(0.1), col)
                     {
                         self.ai[idx].seen_target = false;
@@ -3101,6 +3113,21 @@ impl World {
             return None;
         }
         let end = (start + count).min(fps.len());
+        // Hysteresis cache: keep the already-chosen firing/cover position for 24 ticks (~0.8s)
+        // unless another squadmate claimed it (cuts 30-60 redundant full-map BSP LOS raycasts/tick on b30!).
+        let cur_fp = self.ai[idx].chosen_fp;
+        if cur_fp >= start as i16 && (cur_fp as usize) < end && ((self.tick_count as usize + idx * 7) % 24) != 0 {
+            let mut stolen = false;
+            for oi in 0..MAX_BIPEDS {
+                if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.ai[oi].chosen_fp == cur_fp {
+                    stolen = true;
+                    break;
+                }
+            }
+            if !stolen {
+                return Some(cur_fp as usize);
+            }
+        }
         let my_pos = self.bipeds[idx].pos;
         let ak = self.ai[idx].actor_kind;
         let wk = self.ai[idx].weapon_kind;
@@ -3159,7 +3186,13 @@ impl World {
         let los_col = col.without_props();
         let do_los = !los_col.tris.is_empty();
         let t_eye = [target_pos[0], target_pos[1], target_pos[2] + 0.62];
-        let max_check = if want_cover { 4 } else { 2 };
+        let max_check = if self.script_vm.mission_id == 3 {
+            if want_cover { 2 } else { 1 }
+        } else if want_cover {
+            4
+        } else {
+            2
+        };
         for (ci, &(cand_i, base_score)) in top.iter().enumerate() {
             if cand_i == usize::MAX {
                 break;

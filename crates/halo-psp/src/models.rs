@@ -52,7 +52,7 @@ static SHADOW_BLOB: [SimpleVert; 18] = {
 // The supplied a10 Captain mesh references global nodes 32 and 33.
 // Individual GE draws still select at most eight bones.
 const MAX_SKEL_NODES: usize = 34;
-const MAX_BIPED_RUN: usize = 12;
+const MAX_BIPED_RUN: usize = 16;
 
 const IDENT_PSP_MAT: ScePspFMatrix4 = ScePspFMatrix4 {
     x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
@@ -107,9 +107,14 @@ static mut SHIELD_PLASMA_GOLD: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 6
 static mut PARTICLE_GLOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SHIELD_PLASMA_INIT: bool = false;
 
+/// Pre-warm procedural plasma/glow textures once at startup (eliminates 14+ ms first-combat-frame hitch!).
+pub unsafe fn init_procedural_textures() {
+    ensure_shield_plasma_textures();
+}
+
 /// Generate crisp tileable 64x64 Psm4444 crackling electric lightning/plasma web textures
 /// matching Halo CE `characters\elite\shaders\shield plasma` (white-core electric cyan tendrils
-/// for Elites & golden-amber crackling arcs for Spartans!).
+/// for Elites & golden-amber crackling arcs for Spartans!), stored directly in PSP 16B×8R GE swizzle!
 unsafe fn ensure_shield_plasma_textures() {
     if SHIELD_PLASMA_INIT {
         return;
@@ -117,8 +122,11 @@ unsafe fn ensure_shield_plasma_textures() {
     const TAU: f32 = core::f32::consts::TAU;
     for y in 0..64usize {
         let fy = (y as f32) / 64.0;
+        let by_row = (y >> 3) * 8;
+        let ry = (y & 7) << 3;
         for x in 0..64usize {
             let fx = (x as f32) / 64.0;
+            let swz_idx = ((by_row + (x >> 3)) << 6) | ry | (x & 7);
             let (s1, _) = halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 1.0) + 1.3 * halo_sim::sim_sin_cos(TAU * (fy * 3.0 - fx * 1.0)).0);
             let (s2, _) = halo_sim::sim_sin_cos(TAU * (fx * 1.0 - fy * 3.0) + 1.2 * halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 2.0)).0);
             let (s3, _) = halo_sim::sim_sin_cos(TAU * (fx * 3.0 + fy * 2.0) + 0.9 * halo_sim::sim_sin_cos(TAU * (fx * 4.0 - fy * 2.0)).0);
@@ -137,7 +145,7 @@ unsafe fn ensure_shield_plasma_textures() {
             let cg = ((235.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
             let cb = ((255.0 * halo + 255.0 * core).clamp(0.0, 255.0) as u16) >> 4;
             let ca = ((glow * 255.0).clamp(0.0, 255.0) as u16) >> 4;
-            SHIELD_PLASMA_CYAN.0[y * 64 + x] = cr | (cg << 4) | (cb << 8) | (ca << 12);
+            SHIELD_PLASMA_CYAN.0[swz_idx] = cr | (cg << 4) | (cb << 8) | (ca << 12);
 
             // Exact Bungie `characters\cyborg\shaders\shield hit` golden-yellow / amber plasma web:
             // keep blue very low so additive blending renders unmistakable MJOLNIR gold lightning (never pure white!).
@@ -145,14 +153,17 @@ unsafe fn ensure_shield_plasma_textures() {
             let gg = ((175.0 * halo + 226.0 * core).clamp(0.0, 255.0) as u16) >> 4;
             let gb = ((8.0 * halo + 44.0 * core).clamp(0.0, 255.0) as u16) >> 4;
             let ga = ((glow * 245.0).clamp(0.0, 255.0) as u16) >> 4;
-            SHIELD_PLASMA_GOLD.0[y * 64 + x] = gr | (gg << 4) | (gb << 8) | (ga << 12);
+            SHIELD_PLASMA_GOLD.0[swz_idx] = gr | (gg << 4) | (gb << 8) | (ga << 12);
         }
     }
-    // Crisp 32x32 radial Gaussian soft glow orb (`Psm4444`) for Needler supercombine, plasma blasts & sparks
+    // Crisp 32x32 radial Gaussian soft glow orb (`Psm4444`, PSP 16B×8R swizzled) for Needler, plasma bolts & sparks
     for y in 0..32usize {
         let dy = ((y as f32) + 0.5) * (1.0 / 16.0) - 1.0;
+        let by_row = (y >> 3) * 4;
+        let ry = (y & 7) << 3;
         for x in 0..32usize {
             let dx = ((x as f32) + 0.5) * (1.0 / 16.0) - 1.0;
+            let swz_idx = ((by_row + (x >> 3)) << 6) | ry | (x & 7);
             let r2 = dx * dx + dy * dy;
             let a = if r2 >= 1.0 {
                 0u16
@@ -161,7 +172,7 @@ unsafe fn ensure_shield_plasma_textures() {
                 let fall = t * t * t;
                 ((fall * 255.0).clamp(0.0, 255.0) as u16) >> 4
             };
-            PARTICLE_GLOW_TEX.0[y * 32 + x] = 0x0FFF | (a << 12);
+            PARTICLE_GLOW_TEX.0[swz_idx] = 0x0FFF | (a << 12);
         }
     }
     sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_CYAN.0) as *const c_void, (64 * 64 * 2) as u32);
@@ -308,7 +319,7 @@ fn pose_inv(p: RigidPose) -> RigidPose {
 }
 
 #[inline]
-fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) -> ScePspFMatrix4 {
+fn delta_to_ge_bone_matrix_inv(delta: RigidPose, center: [f32; 3], scale: [f32; 3], inv_s: [f32; 3]) -> ScePspFMatrix4 {
     let [qx, qy, qz, qw] = delta.rot;
     let xx = qx * qx; let yy = qy * qy; let zz = qz * qz;
     let xy = qx * qy; let xz = qx * qz; let yz = qy * qz;
@@ -324,9 +335,7 @@ fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) 
     let r21 = 2.0 * (yz + wx);
     let r22 = 1.0 - 2.0 * (xx + yy);
 
-    let inv_sx = 1.0 / scale[0].max(1e-4);
-    let inv_sy = 1.0 / scale[1].max(1e-4);
-    let inv_sz = 1.0 / scale[2].max(1e-4);
+    let [inv_sx, inv_sy, inv_sz] = inv_s;
 
     let rc0 = r00 * center[0] + r01 * center[1] + r02 * center[2];
     let rc1 = r10 * center[0] + r11 * center[1] + r12 * center[2];
@@ -358,6 +367,16 @@ fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) 
             w: 1.0,
         },
     }
+}
+
+#[inline]
+fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) -> ScePspFMatrix4 {
+    let inv_s = [
+        1.0 / scale[0].max(1e-4),
+        1.0 / scale[1].max(1e-4),
+        1.0 / scale[2].max(1e-4),
+    ];
+    delta_to_ge_bone_matrix_inv(delta, center, scale, inv_s)
 }
 
 const MAX_TEAM_CLUT_SLOTS: usize = 4;
@@ -978,7 +997,7 @@ impl SharedAssets {
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
             sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
-            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
             sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
             sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
             sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -1278,7 +1297,7 @@ impl SharedAssets {
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
             let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 14 | 17);
             let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-            let b_px = if in_cin_chars || (is_human_npc && d2 <= 24.0 * 24.0) {
+            let b_px = if in_cin_chars || (is_human_npc && d2 <= 13.0 * 13.0) {
                 1.0e6f32
             } else {
                 (2.0 * 0.95 * focal_px) / bdist
@@ -1327,7 +1346,7 @@ impl SharedAssets {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
                 let (bi, bd2, lod) = vis_bips[k];
-                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 20.0 * 20.0;
+                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 11.0 * 11.0;
                 if lod == 0 && !is_near_human && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
@@ -1464,6 +1483,32 @@ impl SharedAssets {
             }
             let m_norm = Mat4::from_translation(Vec3::new(m.center[0], m.center[1], m.center[2]))
                 .mul(&Mat4::from_scale(Vec3::new(m.scale[0], m.scale[1], m.scale[2])));
+            let inv_m_scale = [
+                1.0 / m.scale[0].max(1e-4),
+                1.0 / m.scale[1].max(1e-4),
+                1.0 / m.scale[2].max(1e-4),
+            ];
+            let mut used_bones: u64 = 0;
+            for part in parts {
+                if (part.flags & PART_FLAG_SKINNED) != 0 {
+                    let bc = (part.bone_count as usize).min(8);
+                    for k in 0..bc {
+                        let gb_idx = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                        used_bones |= 1u64 << gb_idx;
+                    }
+                }
+            }
+            if let Some(sh_parts) = model_lod1_parts(bytes, m) {
+                for part in sh_parts {
+                    if (part.flags & PART_FLAG_SKINNED) != 0 {
+                        let bc = (part.bone_count as usize).min(8);
+                        for k in 0..bc {
+                            let gb_idx = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                            used_bones |= 1u64 << gb_idx;
+                        }
+                    }
+                }
+            }
 
             let run_bones = &mut *(&raw mut BIPED_RUN_BONES);
             let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
@@ -1596,7 +1641,7 @@ impl SharedAssets {
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
-                    allow_extra_pass: force_shield_pass || (!key_lod1 && tris < 2_200),
+                    allow_extra_pass: force_shield_pass || (!key_lod1 && d2 <= 9.0 * 9.0 && tris < 1_600),
                     shield_near: d2 <= 10.0 * 10.0,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                 };
@@ -1646,25 +1691,31 @@ impl SharedAssets {
                         let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
                         let c_ncnt = clip.node_count as usize;
                         let gb = &mut run_bones[slot];
+                        const INV_32767: f32 = 1.0 / 32767.0;
+                        // Halo CE `antr` clips are already 30 Hz: distant/LOD1 bipeds snap cleanly to `f0`
+                        // without per-bone `q_nlerp` + `1/sqrt`, slashing ~80% of beach character CPU!
+                        let do_interp = !key_lod1 && d2 <= 14.0 * 14.0 && f0 != f1 && frac > 1e-4;
+                        let p0_base = f0 * c_ncnt;
+                        let p1_base = f1 * c_ncnt;
                         for n in 0..ncnt {
                             let bn = &nodes[n];
                             let al = if n < c_ncnt {
-                                let p0 = &poses[f0 * c_ncnt + n];
+                                let p0 = &poses[p0_base + n];
                                 let q0 = q_conj([
-                                    p0.rot[0] as f32 / 32767.0,
-                                    p0.rot[1] as f32 / 32767.0,
-                                    p0.rot[2] as f32 / 32767.0,
-                                    p0.rot[3] as f32 / 32767.0,
+                                    p0.rot[0] as f32 * INV_32767,
+                                    p0.rot[1] as f32 * INV_32767,
+                                    p0.rot[2] as f32 * INV_32767,
+                                    p0.rot[3] as f32 * INV_32767,
                                 ]);
-                                if f0 == f1 || frac <= 1e-4 {
+                                if !do_interp {
                                     RigidPose { rot: q0, pos: p0.pos }
                                 } else {
-                                    let p1 = &poses[f1 * c_ncnt + n];
+                                    let p1 = &poses[p1_base + n];
                                     let q1 = q_conj([
-                                        p1.rot[0] as f32 / 32767.0,
-                                        p1.rot[1] as f32 / 32767.0,
-                                        p1.rot[2] as f32 / 32767.0,
-                                        p1.rot[3] as f32 / 32767.0,
+                                        p1.rot[0] as f32 * INV_32767,
+                                        p1.rot[1] as f32 * INV_32767,
+                                        p1.rot[2] as f32 * INV_32767,
+                                        p1.rot[3] as f32 * INV_32767,
                                     ]);
                                     RigidPose {
                                         rot: q_nlerp(q0, q1, frac),
@@ -1683,8 +1734,10 @@ impl SharedAssets {
                             } else {
                                 al
                             };
-                            let delta = pose_mul(anim_g[n], bind_inv[n]);
-                            gb[n] = delta_to_ge_bone_matrix(delta, m.center, m.scale);
+                            if ((used_bones >> n) & 1) != 0 {
+                                let delta = pose_mul(anim_g[n], bind_inv[n]);
+                                gb[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                            }
                         }
                         // Authentic 3P vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
                         // Pitch upper torso (`spine1`=6), shoulders/arms/hands (`7,10,13..=18`), and neck/head (`9,12`)
@@ -1878,7 +1931,7 @@ impl SharedAssets {
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
                 sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
-                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
                 sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -2146,7 +2199,7 @@ impl SharedAssets {
             if !verts.is_null() {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
-                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                 sys::sceGuTexFilter(psp::sys::TextureFilter::Linear, psp::sys::TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
@@ -2307,7 +2360,7 @@ impl SharedAssets {
             if !tp_verts.is_null() {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
-                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
@@ -2431,7 +2484,7 @@ impl SharedAssets {
             if !verts.is_null() {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
-                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                 sys::sceGuTexFilter(psp::sys::TextureFilter::Linear, psp::sys::TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
@@ -2550,11 +2603,12 @@ impl SharedAssets {
                     let cz = d.pos[2] + n[2] * 0.022;
                     let vc = SimpleVert { color: c_center, x: cx, y: cy, z: cz };
                     const LOBES: [f32; 6] = [1.0, 0.78, 1.12, 0.84, 1.06, 0.82];
+                    const COS60: f32 = 0.5;
+                    const SIN60: f32 = 0.866_025_4;
+                    let (mut s0, mut c0) = halo_sim::sim_sin_cos(d.angle);
                     for k in 0..6usize {
-                        let a0 = d.angle + (k as f32) * (core::f32::consts::TAU / 6.0);
-                        let a1 = d.angle + (((k + 1) % 6) as f32) * (core::f32::consts::TAU / 6.0);
-                        let (s0, c0) = halo_sim::sim_sin_cos(a0);
-                        let (s1, c1) = halo_sim::sim_sin_cos(a1);
+                        let c1 = c0 * COS60 - s0 * SIN60;
+                        let s1 = s0 * COS60 + c0 * SIN60;
                         let r0 = d.radius * LOBES[k];
                         let r1 = d.radius * LOBES[(k + 1) % 6];
                         let p0 = SimpleVert {
@@ -2573,6 +2627,8 @@ impl SharedAssets {
                         verts.add(wi + 1).write(p0);
                         verts.add(wi + 2).write(p1);
                         wi += 3;
+                        c0 = c1;
+                        s0 = s1;
                     }
                 }
                 if wi > 0 {

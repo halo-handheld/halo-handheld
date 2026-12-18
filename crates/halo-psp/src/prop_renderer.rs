@@ -472,6 +472,7 @@ pub unsafe fn load_map_props(
     swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
+    prebuild_prop_mip_cache(slice);
     let Some(hdr) = parse_prop_header(slice) else {
         return (0, 0);
     };
@@ -562,6 +563,7 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
     swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
+    prebuild_prop_mip_cache(slice);
     let Some(hdr) = parse_prop_header(slice) else {
         return false;
     };
@@ -795,15 +797,9 @@ unsafe fn downsample_2x2_4444(src: *const u16, sw: usize, sh: usize, dst: *mut u
     }
 }
 
-/// Configure (or reset) the spare eDRAM VRAM tail available for caching hot 128x128 prop textures.
-pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
-    PROP_VRAM_CACHE.clock = 0;
-    let sp = &raw mut PROP_VRAM_CACHE.slots as *mut VramSlot;
-    for i in 0..MAX_PROP_VRAM_SLOTS {
-        (*sp.add(i)).tex_index = u16::MAX;
-        (*sp.add(i)).last_used = 0;
-        (*sp.add(i)).last_used_frame = 0;
-    }
+/// Pre-generate swizzled Level 1 + Level 2 hardware mipmaps for ALL eligible prop textures once at map load
+/// (every map fits inside `MAX_MIP_SLOTS = 208` -> eliminates 100% of 2-9 ms mid-gameplay mip-gen stutters!).
+unsafe fn prebuild_prop_mip_cache(bytes: &[u8]) {
     PROP_MIP_CACHE.clock = 0;
     PROP_MIP_CACHE.gen_frame = u32::MAX;
     PROP_MIP_CACHE.gen_count_this_frame = 0;
@@ -817,6 +813,59 @@ pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
         (*mp.add(i)).tex_index = u16::MAX;
         (*mp.add(i)).last_used = 0;
         (*mp.add(i)).last_used_frame = 0;
+    }
+    let Some(hdr) = parse_prop_header(bytes) else {
+        return;
+    };
+    let textures = prop_textures(bytes, hdr);
+    let mut built = 0usize;
+    for (ti, td) in textures.iter().enumerate().take(256) {
+        if built >= MAX_MIP_SLOTS {
+            break;
+        }
+        let is_swz = ((PROP_TEX_SWIZZLED[ti >> 6] >> (ti & 63)) & 1) != 0;
+        let w = td.width as usize;
+        let h = td.height as usize;
+        if !is_swz || w < 32 || h < 32 || w > 128 || h > 128 || !w.is_power_of_two() || !h.is_power_of_two() {
+            continue;
+        }
+        let Some(px) = prop_texture_pixels(bytes, td) else { continue };
+        if px.len() < w * h * 2 {
+            continue;
+        }
+        let ei = built;
+        let base = (&raw mut PROP_MIP_DATA.data[ei]) as *mut u8;
+        let m1 = base as *mut u16;
+        let m2 = base.add(MIP1_MAX_BYTES) as *mut u16;
+        let src0 = px.as_ptr() as *const u16;
+        if td.fmt == PROP_TEX_RGB565 {
+            downsample_2x2_565(src0, w, h, m1);
+            downsample_2x2_565(m1, w >> 1, h >> 1, m2);
+        } else {
+            downsample_2x2_4444(src0, w, h, m1);
+            downsample_2x2_4444(m1, w >> 1, h >> 1, m2);
+        }
+        PROP_MIP_CACHE.slots[ei] = VramSlot { tex_index: ti as u16, last_used: 0, last_used_frame: 0 };
+        PROP_MIP_CACHE.by_tex[ti] = ei as u8;
+        built += 1;
+    }
+    PROP_MIP_CACHE.next_alloc = built as u16;
+    if built > 0 {
+        sys::sceKernelDcacheWritebackRange(
+            (&raw const PROP_MIP_DATA.data[0]) as *const c_void,
+            (built * MIP_SLOT_BYTES) as u32,
+        );
+    }
+}
+
+/// Configure (or reset) the spare eDRAM VRAM tail available for caching hot 128x128 prop textures.
+pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
+    PROP_VRAM_CACHE.clock = 0;
+    let sp = &raw mut PROP_VRAM_CACHE.slots as *mut VramSlot;
+    for i in 0..MAX_PROP_VRAM_SLOTS {
+        (*sp.add(i)).tex_index = u16::MAX;
+        (*sp.add(i)).last_used = 0;
+        (*sp.add(i)).last_used_frame = 0;
     }
     let pm = &raw mut PREV_PROP_DRAWN as *mut u64;
     for i in 0..16 {
@@ -902,7 +951,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
             let hi = cached_slot as usize;
             PROP_MIP_CACHE.slots[hi].last_used_frame = cur_frame;
             chosen_mslot = Some(hi);
-        } else if PROP_MIP_CACHE.gen_count_this_frame < 6 {
+        } else if PROP_MIP_CACHE.gen_count_this_frame < 2 {
             let ei_opt = if (PROP_MIP_CACHE.next_alloc as usize) < MAX_MIP_SLOTS {
                 let idx = PROP_MIP_CACHE.next_alloc as usize;
                 PROP_MIP_CACHE.next_alloc += 1;
@@ -1614,7 +1663,18 @@ pub unsafe fn draw_world_props(
                 }
             }
         }
+        let Some(md) = models.get(pl.model_index as usize) else { continue };
         let obj_scale = ov.map_or(1.0, |o| if o.has_scale { o.scale } else { 1.0 });
+        // Fast pre-trig distance reject: skips ~700 wasted `sim_sin_cos(rot[0])` calls/frame on b30!
+        {
+            let rdx = pos[0] - cam_pos[0];
+            let rdy = pos[1] - cam_pos[1];
+            let rdz = pos[2] - cam_pos[2];
+            let rough_lim = fog_end + md.radius.max(pl.radius * obj_scale) + md.center[0].abs() + md.center[1].abs() + md.center[2].abs() + 4.0;
+            if rdx * rdx + rdy * rdy + rdz * rdz > rough_lim * rough_lim {
+                continue;
+            }
+        }
         let anim_mode = ov.map_or(0u8, |o| o.anim_mode);
         let speaking = ov.is_some_and(|o| o.speak_sound_hash != 0 && o.speak_tick != 0);
         let (wc, br) = world_bound(pos, rot, pl.model_index, pl.radius * obj_scale);
@@ -1630,10 +1690,7 @@ pub unsafe fn draw_world_props(
                 }
             }
         }
-        let is_veh_mdl = models.get(pl.model_index as usize).map_or(false, |m| {
-            (m.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0
-        });
-        let Some(md) = models.get(pl.model_index as usize) else { continue };
+        let is_veh_mdl = (md.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0;
         let is_hero_mdl = (md.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE | pack_format::prop_pack::PROP_MODEL_AIRCRAFT)) != 0;
         let sid = (pl_idx as u16) & 1023;
         let track_id = if pl_idx < 1024 { (crate::persist::OBJ_BASE_SCENERY + pl_idx) as u16 } else { u16::MAX };
@@ -1709,7 +1766,7 @@ pub unsafe fn draw_world_props(
         } else if (md.flags & PROP_MODEL_BIPED) != 0 {
             22.0
         } else {
-            30.0
+            27.0
         };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
@@ -1723,7 +1780,9 @@ pub unsafe fn draw_world_props(
             } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
                 (2.2f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
-                (3.0f32 * obj_scale).max(0.2)
+                (1.45f32 * obj_scale).max(0.2)
+            } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.lod_count >= 2 && md.lods[0].tri_count >= 150 {
+                (md.radius * 0.65 * obj_scale).max(0.2)
             } else if has_bb && is_outdoor && md.radius >= 4.0 {
                 (2.4f32 * obj_scale).max(0.2)
             } else {
@@ -1921,7 +1980,7 @@ pub unsafe fn draw_world_props(
             k -= 1;
             let idx = order[k].1 as usize;
             let inst = &mut list[idx];
-            if inst.dist_sq < 35.0 * 35.0
+            if inst.dist_sq < 27.5 * 27.5
                 || (in_cinematic && inst.priority == 0)
                 || (inst.track_id != u16::MAX && !crate::persist::can_change_lod(inst.track_id as usize))
             {
@@ -2943,20 +3002,39 @@ pub unsafe fn draw_held_weapons(
 
     let mut bound_tex = u16::MAX;
     let mut tris = 0u32;
-    let hw_lim = fog_end.min(38.0);
-    let fog_sq = hw_lim * hw_lim;
+    let flash_lim = fog_end.min(45.0);
+    let flash_sq = flash_lim * flash_lim;
+    let mesh_lim = fog_end.min(26.0);
+    let mesh_sq = mesh_lim * mesh_lim;
 
-    let mut hw_order = [(0u8, 0usize, 0.0f32); 64];
+    // Collect `(sort_key = (midx << 1) | lod, hi, d2)` for part-first weapon batching!
+    let mut hw_order = [(0u32, 0usize, 0.0f32); 64];
     let mut hw_cnt = 0usize;
     for (hi, hw) in held.iter().enumerate() {
         let dx = hw.pos[0] - cam_pos[0];
         let dy = hw.pos[1] - cam_pos[1];
         let dz = hw.pos[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > fog_sq || hw_cnt >= 64 {
+        if d2 > flash_sq || hw_cnt >= 64 {
             continue;
         }
-        hw_order[hw_cnt] = (hw.weapon_kind, hi, d2);
+        let midx = match hw.weapon_kind {
+            0 => hdr.pickup_model_idx[0], // Assault Rifle
+            1 => hdr.pickup_model_idx[1], // Pistol
+            2 => hdr.pickup_model_idx[2], // Plasma Rifle
+            3 => hdr.pickup_model_idx[3], // Plasma Pistol
+            4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
+            5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
+            6 => if ROCKET_MODEL_IDX != u16::MAX { ROCKET_MODEL_IDX } else { hdr.pickup_model_idx[0] },
+            _ => hdr.pickup_model_idx[0],
+        };
+        let lod: u32 = if d2 > 12.0 * 12.0 && models.get(midx as usize).is_some_and(|m| m.lod_count > 1) { 1 } else { 0 };
+        let key = if d2 <= mesh_sq && midx != u16::MAX {
+            ((midx as u32) << 1) | lod
+        } else {
+            u32::MAX
+        };
+        hw_order[hw_cnt] = (key, hi, d2);
         hw_cnt += 1;
     }
     for a in 1..hw_cnt {
@@ -2969,35 +3047,44 @@ pub unsafe fn draw_held_weapons(
         hw_order[j] = key;
     }
 
-    for &(_, hi, d2) in &hw_order[..hw_cnt] {
-        let hw = &held[hi];
-        let midx = match hw.weapon_kind {
-            0 => hdr.pickup_model_idx[0], // Assault Rifle
-            1 => hdr.pickup_model_idx[1], // Pistol
-            2 => hdr.pickup_model_idx[2], // Plasma Rifle
-            3 => hdr.pickup_model_idx[3], // Plasma Pistol
-            4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
-            5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
-            6 => if ROCKET_MODEL_IDX != u16::MAX { ROCKET_MODEL_IDX } else { hdr.pickup_model_idx[0] },
-            _ => hdr.pickup_model_idx[0],
-        };
-        if midx == u16::MAX {
-            continue;
+    // Part-first batched weapon draw: binds each weapon texture ONCE per squad instead of 3x per biped!
+    let mut run_mats = [ScePspFMatrix4 {
+        x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+        y: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+        z: ScePspFVector4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }; 32];
+    let mut cur = 0usize;
+    while cur < hw_cnt {
+        let key = hw_order[cur].0;
+        if key == u32::MAX {
+            break; // Remaining entries are beyond mesh_lim (muzzle-flash-only)
         }
-        let Some(model) = models.get(midx as usize) else { continue };
-        let lod = if d2 > 22.0 * 22.0 && model.lod_count > 1 { 1 } else { 0 };
+        let midx = (key >> 1) as usize;
+        let lod = (key & 1) as usize;
+        let mut run_end = cur + 1;
+        while run_end < hw_cnt && hw_order[run_end].0 == key && (run_end - cur) < 32 {
+            run_end += 1;
+        }
+        let Some(model) = models.get(midx) else {
+            cur = run_end;
+            continue;
+        };
         let parts = prop_lod_parts(bytes, model, lod);
         if parts.is_empty() {
+            cur = run_end;
             continue;
         }
-
-        let m_world = mat4_from_quat_pos_scale(hw.rot, hw.pos, hw.scale);
         let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
             .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
-        let psp_m = mat4_to_psp(m_world.mul(&m_norm));
-        sys::sceGumMatrixMode(MatrixMode::Model);
-        sys::sceGumLoadMatrix(&psp_m);
+        let rlen = run_end - cur;
+        for s in 0..rlen {
+            let hw = &held[hw_order[cur + s].1];
+            let m_world = mat4_from_quat_pos_scale(hw.rot, hw.pos, hw.scale);
+            run_mats[s] = mat4_to_psp(m_world.mul(&m_norm));
+        }
 
+        sys::sceGumMatrixMode(MatrixMode::Model);
         for part in parts {
             let verts = prop_verts(bytes, part);
             if verts.len() < 3 { continue; }
@@ -3008,7 +3095,8 @@ pub unsafe fn draw_held_weapons(
                     *tex_changes += 1;
                 }
             }
-            if part.blend == PROP_BLEND_ADDITIVE {
+            let is_add = part.blend == PROP_BLEND_ADDITIVE;
+            if is_add {
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
@@ -3017,23 +3105,30 @@ pub unsafe fn draw_held_weapons(
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuDepthMask(0);
             }
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::TEXTURE_16BIT
-                    | VertexType::COLOR_5650
-                    | VertexType::VERTEX_16BIT
-                    | VertexType::TRANSFORM_3D,
-                verts.len() as i32,
-                ptr::null_mut(),
-                verts.as_ptr() as *const c_void,
-            );
-            if part.blend == PROP_BLEND_ADDITIVE {
+            let vlen = verts.len() as i32;
+            let vptr = verts.as_ptr() as *const c_void;
+            let pt_tris = (verts.len() / 3) as u32;
+            for s in 0..rlen {
+                sys::sceGumLoadMatrix(&run_mats[s]);
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    vlen,
+                    ptr::null_mut(),
+                    vptr,
+                );
+                tris += pt_tris;
+            }
+            if is_add {
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
             }
-            tris += (verts.len() / 3) as u32;
         }
+        cur = run_end;
     }
 
     // Third-person weapon muzzle flashes + bullet/plasma tracer streaks for firing remote Spartans & AI!

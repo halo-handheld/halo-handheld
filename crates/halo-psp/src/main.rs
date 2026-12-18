@@ -1319,6 +1319,7 @@ unsafe fn psp_main_inner() {
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
     let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
+    models::init_procedural_textures();
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
     let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
     let _bench_combat = !harness_mode && map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
@@ -2922,10 +2923,14 @@ unsafe fn psp_main_inner() {
         let us_near = elapsed_us(t_near_0, sys::sceKernelGetSystemTimeLow());
         let mut us_sky = 0u32;
         let mut us_bsp = 0u32;
+        let mut us_bsp2 = 0u32;
         let mut us_ft = 0u32;
         let mut us_obj = 0u32;
+        let mut us_hw = 0u32;
         let mut us_prop = 0u32;
         let mut us_fp = 0u32;
+        let mut t_bsp2_tris = 0u32;
+        let mut t_hw_tris = 0u32;
         let mut t_sky_tris = 0u32;
         let mut t_bsp_clip_tris = 0u32;
         let mut t_bsp_dma_tris = 0u32;
@@ -3613,6 +3618,8 @@ unsafe fn psp_main_inner() {
 
                     // Pass 2: Draw Additive & AlphaBlend BSP batches (Battle Creek water, a30 river,
                     // b30 ocean & beach surf, waterfalls, windows) AFTER ALL opaque far_tiles terrain!
+                    let t_bsp2_0 = sys::sceKernelGetSystemTimeLow();
+                    let tris_before_bsp2 = triangles_drawn;
                     if translucent_start < cmd_count {
                         let mut t_bound_tex: u16 = u16::MAX - 1;
                         let mut t_bound_preset: u8 = 255;
@@ -3696,6 +3703,8 @@ unsafe fn psp_main_inner() {
                         sys::sceGuTexOffset(0.0, 0.0);
                         apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
                     }
+                    us_bsp2 = elapsed_us(t_bsp2_0, sys::sceKernelGetSystemTimeLow());
+                    t_bsp2_tris = triangles_drawn.saturating_sub(tris_before_bsp2);
 
                     // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run 2x hardware detail pass on nearby clusters!
                     if false && is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
@@ -3906,6 +3915,7 @@ unsafe fn psp_main_inner() {
                 t_obj_tris = obj_tris;
                 triangles_drawn += obj_tris;
                 drawn_enemies_frame = drawn_enemies;
+                let t_hw_0 = sys::sceKernelGetSystemTimeLow();
                 let hw_t = prop_renderer::draw_held_weapons(
                     models::held_weapons(),
                     cam_pos,
@@ -3916,11 +3926,13 @@ unsafe fn psp_main_inner() {
                     sky_abgr,
                     &mut texture_changes,
                 );
+                us_hw = elapsed_us(t_hw_0, sys::sceKernelGetSystemTimeLow());
+                t_hw_tris = hw_t;
                 t_obj_tris += hw_t;
                 triangles_drawn += hw_t;
             }
             let t_prop_0 = sys::sceKernelGetSystemTimeLow();
-            us_obj = elapsed_us(t_obj_0, t_prop_0);
+            us_obj = elapsed_us(t_obj_0, t_prop_0).saturating_sub(us_hw);
 
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Cutscene Characters, Doors, Cryo Tubes, Trees, Pickups) ---
             {
@@ -3935,7 +3947,7 @@ unsafe fn psp_main_inner() {
                     if hs_cam_active { 12_500u32 } else { 10_500u32 }
                 } else if in_cin {
                     12_000u32
-                } else if active_mission_id == 1 {
+                } else if active_mission_id == 1 || active_mission_id == 3 {
                     6_800u32
                 } else {
                     9_800u32
@@ -4242,17 +4254,19 @@ unsafe fn psp_main_inner() {
                 world.wall_crossings
             );
             debug_log_push(csv_line.as_str());
-            if debug_log_flag && (frame_idx == 10 || frame_idx == 60 || frame_idx == 120 || frame_idx == 200) {
+            if debug_log_flag && (frame_idx == 10 || frame_idx == 60 || frame_idx == 120 || frame_idx == 200 || frame_idx == 250) {
                 let pp = prop_renderer::LAST_PROP_PROF;
-                let mut pb = halo_prof::StackBuf::<384>::new();
+                let mut pb = halo_prof::StackBuf::<448>::new();
                 let _ = writeln!(
                     pb,
-                    "f={} total_list={:.2}ms | near={:.2} sky={:.2}({}t) bsp={:.2}(clip:{}t dma:{}t) ft={:.2}(near:{}t far:{}t) obj={:.2}({}t) prop={:.2}({}t) fp={:.2}({}t) | prop_detail: cull={:.2} pose={:.2} skin={:.2}({}v) clip={:.2}({}t) draw={:.2} spec={}t tex={}",
+                    "f={} total_list={:.2}ms | near={:.2} sky={:.2}({}t) bsp={:.2}(clip:{}t dma:{}t) bsp2={:.2}({}t) ft={:.2}(near:{}t far:{}t) obj={:.2}({}t) hw={:.2}({}t) prop={:.2}({}t) fp={:.2}({}t) | prop_detail: cull={:.2} pose={:.2} skin={:.2}({}v) clip={:.2}({}t) draw={:.2} spec={}t tex={}",
                     frame_idx, cpu_list_ms,
                     us_to_ms(us_near), us_to_ms(us_sky), t_sky_tris,
                     us_to_ms(us_bsp), t_bsp_clip_tris, t_bsp_dma_tris,
+                    us_to_ms(us_bsp2), t_bsp2_tris,
                     us_to_ms(us_ft), t_ft_near_tris, far_tile_triangles,
-                    us_to_ms(us_obj), t_obj_tris,
+                    us_to_ms(us_obj), t_obj_tris.saturating_sub(t_hw_tris),
+                    us_to_ms(us_hw), t_hw_tris,
                     us_to_ms(us_prop), t_prop_tris,
                     us_to_ms(us_fp), t_fp_tris,
                     us_to_ms(pp[0]), us_to_ms(pp[1]), us_to_ms(pp[2]), pp[5],
