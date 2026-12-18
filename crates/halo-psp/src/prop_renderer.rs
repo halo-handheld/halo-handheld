@@ -26,10 +26,144 @@ use psp_math::{Mat4, Vec3};
 
 const PROP_PACK_CAP: usize = 9216 * 1024;
 const MAX_VISIBLE_PROPS: usize = 1024;
-/// Double-buffered scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (`2 x 36,864 x 20 B = 1.44 MB`).
-const SKIN_VERTS_PER_FRAME: usize = 45_056;
+/// Scratch vertices for smooth 2-bone linear-blend skinning of visible bipeds (same 1.72 MB slab, 0 extra RAM):
+/// - `2 x SKIN_VERTS_PER_FRAME` (65,536 verts): ping-pong dynamic double-buffer for moving/cutscene actors
+/// - `STATIC_SKIN_VERTS` (24,576 verts): bump-allocated read-only static pose cache for frozen corpses & idle props!
+const SKIN_VERTS_PER_FRAME: usize = 32_768;
+const STATIC_SKIN_VERTS: usize = 24_576;
+const TOTAL_SKIN_VERTS: usize = SKIN_VERTS_PER_FRAME * 2 + STATIC_SKIN_VERTS;
+const MAX_STATIC_SKIN_ENTRIES: usize = 64;
 const MAX_BLEND_SLOTS: usize = 64;
 const BLEND_TICKS: u8 = 6;
+
+#[derive(Clone, Copy)]
+struct StaticSkinEntry {
+    key_hash: u64,
+    vert_off: u32,
+    vert_count: u32,
+}
+
+static mut STATIC_SKIN_ENTRIES: [StaticSkinEntry; MAX_STATIC_SKIN_ENTRIES] = [StaticSkinEntry {
+    key_hash: 0,
+    vert_off: 0,
+    vert_count: 0,
+}; MAX_STATIC_SKIN_ENTRIES];
+static mut STATIC_SKIN_ENTRY_CNT: usize = 0;
+static mut STATIC_SKIN_CURSOR: usize = 0;
+/// Tracks `(name_idx, last_pose_hash, stable_frames, pose_in_key, cached_bones)` so poses unchanged
+/// for >= 2 frames promote into the read-only static skin cache AND skip `animated_pose`!
+static mut BIPED_STABLE_TRACK: [(i16, u64, u8, u64, [Mat4; 12]); 48] =
+    [(-1, 0, 0, 0, [Mat4::IDENTITY; 12]); 48];
+static mut PROP_BIPED_POSE_HASH: [u64; 48] = [0; 48];
+static mut PROP_BIPED_IS_STATIC: [bool; 48] = [false; 48];
+/// Bitset of prop textures swizzled in-place into PSP GE 16B x 8R tiled layout on load.
+static mut PROP_TEX_SWIZZLED: [u64; 4] = [0; 4];
+static mut SWZ_BAND_TMP: [u16; 512 * 8] = [0; 512 * 8];
+
+unsafe fn reset_static_skin_cache() {
+    STATIC_SKIN_ENTRY_CNT = 0;
+    STATIC_SKIN_CURSOR = 0;
+    for t in (&mut *(&raw mut BIPED_STABLE_TRACK)).iter_mut() {
+        *t = (-1, 0, 0, 0, [Mat4::IDENTITY; 12]);
+    }
+}
+
+/// Swizzle all 16-bit prop textures in-place into PSP GE native 16B x 8R tiled layout once at load time.
+/// Eliminates linear-texture GE cache thrashing (-44..-65% fill penalty on PSP-3000) with zero extra RAM!
+unsafe fn swizzle_prop_textures_in_place(buf: *mut u8, sz: usize) {
+    PROP_TEX_SWIZZLED = [0; 4];
+    let slice = core::slice::from_raw_parts(buf as *const u8, sz);
+    let Some(hdr) = parse_prop_header(slice) else {
+        return;
+    };
+    let tex_count = (hdr.tex_count as usize).min(256);
+    let tex_off = hdr.tex_off as usize;
+    let tex_stride = core::mem::size_of::<PackPropTex>();
+    if tex_off + tex_count * tex_stride > sz {
+        return;
+    }
+    let tmp = &mut *(&raw mut SWZ_BAND_TMP);
+    for ti in 0..tex_count {
+        let td = *(buf.add(tex_off + ti * tex_stride) as *const PackPropTex);
+        let w = td.width as usize;
+        let h = td.height as usize;
+        let doff = td.data_off as usize;
+        let dlen = td.data_len as usize;
+        let need = w.saturating_mul(h).saturating_mul(2);
+        if w < 8 || h < 8 || w > 512 || (w & 7) != 0 || (h & 7) != 0 || (doff & 15) != 0 || dlen < need || doff + need > sz {
+            continue;
+        }
+        let px_base = buf.add(doff) as *mut u16;
+        let row_blocks = w >> 3;
+        let band_u16 = w << 3; // 8 rows of u16 pixels
+        for by in 0..(h >> 3) {
+            let band_ptr = px_base.add(by * band_u16);
+            ptr::copy_nonoverlapping(band_ptr, tmp.as_mut_ptr(), band_u16);
+            let mut out_i = 0usize;
+            for bx in 0..row_blocks {
+                let col_base = bx << 3;
+                for r in 0..8usize {
+                    let src_row = r * w + col_base;
+                    for c in 0..8usize {
+                        *band_ptr.add(out_i) = tmp[src_row + c];
+                        out_i += 1;
+                    }
+                }
+            }
+        }
+        PROP_TEX_SWIZZLED[ti >> 6] |= 1u64 << (ti & 63);
+    }
+}
+
+#[inline]
+fn hash_biped_pose(model_idx: u16, lod_level: u8, bones: &[Mat4; 12]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325u64
+        ^ ((model_idx as u64) << 16)
+        ^ (lod_level as u64);
+    for m in bones {
+        for col in &m.cols {
+            for &v in col {
+                // Quantize tiny FP noise (1e-4) while remaining exact for any real bone motion
+                let q = (v * 4096.0) as i32 as u64;
+                h = (h ^ q).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+unsafe fn note_biped_pose_stability(name_idx: i16, pose_hash: u64, pose_in_key: u64, bones: &[Mat4; 12]) -> bool {
+    if name_idx < 0 {
+        return false;
+    }
+    let tr = &mut *(&raw mut BIPED_STABLE_TRACK);
+    let mut free_slot = usize::MAX;
+    for (i, slot) in tr.iter_mut().enumerate() {
+        if slot.0 == name_idx {
+            if slot.1 == pose_hash {
+                if slot.2 < 4 {
+                    slot.2 += 1;
+                }
+                slot.3 = pose_in_key;
+                slot.4 = *bones;
+                return slot.2 >= 2;
+            } else {
+                slot.1 = pose_hash;
+                slot.2 = 0;
+                slot.3 = pose_in_key;
+                slot.4 = *bones;
+                return false;
+            }
+        }
+        if slot.0 < 0 && free_slot == usize::MAX {
+            free_slot = i;
+        }
+    }
+    if free_slot != usize::MAX {
+        tr[free_slot] = (name_idx, pose_hash, 0, pose_in_key, *bones);
+    }
+    false
+}
 
 #[derive(Clone, Copy)]
 struct BipedBlendSlot {
@@ -273,7 +407,7 @@ pub unsafe fn alloc_prop_slab(arena: &mut Arena) -> bool {
         PROP_PACK.cap = PROP_PACK_CAP;
         PROP_PACK.len = 0;
         PROP_PACK.owned_uid = sys::SceUid(-1);
-        let skin_bytes = SKIN_VERTS_PER_FRAME * 2 * core::mem::size_of::<SkinnedPropVert>();
+        let skin_bytes = TOTAL_SKIN_VERTS * core::mem::size_of::<SkinnedPropVert>();
         if let Ok(sp) = arena.alloc_aligned(skin_bytes, 16) {
             PROP_PACK.skin_ptr = sp as *mut SkinnedPropVert;
         }
@@ -334,6 +468,8 @@ pub unsafe fn load_map_props(
     if got != sz {
         return (0, 0);
     }
+    reset_static_skin_cache();
+    swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
     let Some(hdr) = parse_prop_header(slice) else {
@@ -422,6 +558,8 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
     if PROP_PACK.buf_ptr.is_null() || sz == 0 || sz > PROP_PACK.cap {
         return false;
     }
+    reset_static_skin_cache();
+    swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
     let Some(hdr) = parse_prop_header(slice) else {
@@ -570,43 +708,61 @@ static mut PROP_MIP_CACHE: PropMipMeta = PropMipMeta {
 /// Sticky previous-frame prop bitset (1024 placements) so borderline distant trees/rocks never pop!
 static mut PREV_PROP_DRAWN: [u64; 16] = [0u64; 16];
 
+#[inline(always)]
+unsafe fn swz_read_u16(src: *const u16, row_blocks: usize, x: usize, y: usize) -> u16 {
+    let idx = (((y >> 3) * row_blocks + (x >> 3)) << 6) | ((y & 7) << 3) | (x & 7);
+    *src.add(idx)
+}
+
+#[inline(always)]
+unsafe fn swz_write_u16(dst: *mut u16, row_blocks: usize, x: usize, y: usize, val: u16) {
+    let idx = (((y >> 3) * row_blocks + (x >> 3)) << 6) | ((y & 7) << 3) | (x & 7);
+    *dst.add(idx) = val;
+}
+
 #[inline]
 unsafe fn downsample_2x2_565(src: *const u16, sw: usize, sh: usize, dst: *mut u16) {
     let dw = sw >> 1;
     let dh = sh >> 1;
+    let src_rb = sw >> 3;
+    let dst_rb = dw >> 3;
     for y in 0..dh {
-        let r0 = src.add((y * 2) * sw);
-        let r1 = src.add((y * 2 + 1) * sw);
-        let out = dst.add(y * dw);
+        let sy0 = y << 1;
+        let sy1 = sy0 + 1;
         for x in 0..dw {
-            let p0 = *r0.add(x * 2) as u32;
-            let p1 = *r0.add(x * 2 + 1) as u32;
-            let p2 = *r1.add(x * 2) as u32;
-            let p3 = *r1.add(x * 2 + 1) as u32;
+            let sx0 = x << 1;
+            let sx1 = sx0 + 1;
+            let p0 = swz_read_u16(src, src_rb, sx0, sy0) as u32;
+            let p1 = swz_read_u16(src, src_rb, sx1, sy0) as u32;
+            let p2 = swz_read_u16(src, src_rb, sx0, sy1) as u32;
+            let p3 = swz_read_u16(src, src_rb, sx1, sy1) as u32;
             let r = ((p0 & 0x1F) + (p1 & 0x1F) + (p2 & 0x1F) + (p3 & 0x1F) + 2) >> 2;
             let g = (((p0 >> 5) & 0x3F) + ((p1 >> 5) & 0x3F) + ((p2 >> 5) & 0x3F) + ((p3 >> 5) & 0x3F) + 2) >> 2;
             let b = (((p0 >> 11) & 0x1F) + ((p1 >> 11) & 0x1F) + ((p2 >> 11) & 0x1F) + ((p3 >> 11) & 0x1F) + 2) >> 2;
-            *out.add(x) = (r | (g << 5) | (b << 11)) as u16;
+            swz_write_u16(dst, dst_rb, x, y, (r | (g << 5) | (b << 11)) as u16);
         }
     }
 }
 
-/// Alpha-weighted 2x2 downsample for Psm4444 foliage textures with 1.25x alpha coverage preservation
+/// Alpha-weighted 2x2 downsample for swizzled Psm4444 foliage textures with 1.25x alpha coverage preservation
 /// so distant tree canopies stay solid & lush instead of sparkling or dissolving!
 #[inline]
 unsafe fn downsample_2x2_4444(src: *const u16, sw: usize, sh: usize, dst: *mut u16) {
     let dw = sw >> 1;
     let dh = sh >> 1;
+    let src_rb = sw >> 3;
+    let dst_rb = dw >> 3;
     for y in 0..dh {
-        let r0 = src.add((y * 2) * sw);
-        let r1 = src.add((y * 2 + 1) * sw);
-        let out = dst.add(y * dw);
+        let sy0 = y << 1;
+        let sy1 = sy0 + 1;
         for x in 0..dw {
+            let sx0 = x << 1;
+            let sx1 = sx0 + 1;
             let ps = [
-                *r0.add(x * 2) as u32,
-                *r0.add(x * 2 + 1) as u32,
-                *r1.add(x * 2) as u32,
-                *r1.add(x * 2 + 1) as u32,
+                swz_read_u16(src, src_rb, sx0, sy0) as u32,
+                swz_read_u16(src, src_rb, sx1, sy0) as u32,
+                swz_read_u16(src, src_rb, sx0, sy1) as u32,
+                swz_read_u16(src, src_rb, sx1, sy1) as u32,
             ];
             let mut wr = 0u32;
             let mut wg = 0u32;
@@ -634,7 +790,7 @@ unsafe fn downsample_2x2_4444(src: *const u16, sw: usize, sh: usize, dst: *mut u
                 ((sr + 2) >> 2, (sg + 2) >> 2, (sb + 2) >> 2)
             };
             let a = (((wa * 5) + 8) >> 4).min(15);
-            *out.add(x) = (r | (g << 4) | (b << 8) | (a << 12)) as u16;
+            swz_write_u16(dst, dst_rb, x, y, (r | (g << 4) | (b << 8) | (a << 12)) as u16);
         }
     }
 }
@@ -730,7 +886,10 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
 
     let w = td.width as usize;
     let h = td.height as usize;
-    let can_mip = w >= 32 && h >= 32 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
+    let is_swz = (tex_index as usize) < 256
+        && ((PROP_TEX_SWIZZLED[(tex_index as usize) >> 6] >> (tex_index & 63)) & 1) != 0;
+    let swz_flag: i32 = if is_swz { 1 } else { 0 };
+    let can_mip = is_swz && w >= 32 && h >= 32 && w <= 128 && h <= 128 && w.is_power_of_two() && h.is_power_of_two() && px.len() >= w * h * 2;
     let mut chosen_mslot: Option<usize> = None;
     if can_mip {
         if PROP_MIP_CACHE.gen_frame != cur_frame {
@@ -790,7 +949,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
         let base = (&raw const PROP_MIP_DATA.data[mslot]) as *const u8;
         let m1_ptr = base as *const c_void;
         let m2_ptr = base.add(MIP1_MAX_BYTES) as *const c_void;
-        sys::sceGuTexMode(fmt, 2, 0, 0);
+        sys::sceGuTexMode(fmt, 2, 0, swz_flag);
         sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
         sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.8);
         sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
@@ -799,7 +958,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
         sys::sceGuTexImage(MipmapLevel::Level1, (w >> 1) as i32, (h >> 1) as i32, (w >> 1) as i32, m1_ptr);
         sys::sceGuTexImage(MipmapLevel::Level2, (w >> 2) as i32, (h >> 2) as i32, (w >> 2) as i32, m2_ptr);
     } else {
-        sys::sceGuTexMode(fmt, 0, 0, 0);
+        sys::sceGuTexMode(fmt, 0, 0, swz_flag);
         sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
         sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
         sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
@@ -991,6 +1150,7 @@ fn eval_biped_hierarchy(
         + (inst.name_idx.max(0) as f32) * 17.0) * (1.0 / 30.0);
     let is_talking = inst.speaking;
     let is_walking = inst.is_moving && !inst.seated;
+    let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
 
     let walk_cadence = phase * 3.6;
     let (s_bob, _) = halo_sim::sim_sin_cos(walk_cadence * 2.0);
@@ -999,11 +1159,15 @@ fn eval_biped_hierarchy(
     } else if inst.seated && !use_real_sit {
         root_delta.z = -0.14;
     }
-    let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.0 } else { 1.1 });
-    let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.8 } else { 0.9 });
-    let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.2 + 0.8);
-    e[1] = [0.0, st * if is_talking { 0.03 } else { 0.012 }, st * 0.02];
-    e[2] = [0.0, sh1 * if is_talking { 0.06 } else { 0.02 }, sh2 * 0.08];
+    // Keep live cutscene actors & speaking/walking props breathing smoothly; outside cutscenes,
+    // static background biped props (like a30 dead_marine_1/2/3 & pilot_intro) hold their exact cooked pose!
+    if in_cin || is_talking || is_walking || inst.seated {
+        let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.0 } else { 1.1 });
+        let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.8 } else { 0.9 });
+        let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.2 + 0.8);
+        e[1] = [0.0, st * if is_talking { 0.03 } else { 0.012 }, st * 0.02];
+        e[2] = [0.0, sh1 * if is_talking { 0.06 } else { 0.02 }, sh2 * 0.08];
+    }
 
     if is_walking {
         let (sw, cw) = halo_sim::sim_sin_cos(walk_cadence);
@@ -1273,6 +1437,10 @@ unsafe fn ensure_prop_interior_pvs(bsp_bytes: &[u8], prop_bytes: &[u8], active_b
     }
 }
 
+/// Lightweight per-frame prop pass counters for `debug_log.flag` profiling:
+/// `[0=us_cull_sort, 1=us_pose, 2=us_skin, 3=us_clip, 4=us_draw, 5=skin_verts, 6=clip_tris, 7=spec_tris]`.
+pub static mut LAST_PROP_PROF: [u32; 8] = [0; 8];
+
 /// Draw all frustum-visible scenery props, animated doors/machines, and live floor pickups.
 /// Automatically enforces `tri_budget` so total frame triangles stay `<= 15,000` at 30 fps!
 pub unsafe fn draw_world_props(
@@ -1290,6 +1458,8 @@ pub unsafe fn draw_world_props(
     tri_budget: u32,
     tex_changes: &mut u32,
 ) -> u32 {
+    let t_p0 = sys::sceKernelGetSystemTimeLow();
+    LAST_PROP_PROF = [0; 8];
     if PROP_PACK.buf_ptr.is_null() || PROP_PACK.len == 0 || tri_budget < 60 {
         return 0;
     }
@@ -1500,8 +1670,9 @@ pub unsafe fn draw_world_props(
         } else {
             fog_lim
         };
-        let close_guard = br + 3.5;
-        let in_view = d2 <= close_guard * close_guard || sphere_in_frustum(frustum_planes, wc, br);
+        // Padded frustum test (+0.65 wu) keeps every enclosing pod/cryotube/door 100% watertight
+        // while culling close high-poly props & corpses strictly behind the player's back!
+        let in_view = sphere_in_frustum(frustum_planes, wc, br + 0.65);
         if track_id != u16::MAX && d2 <= vis_lim * vis_lim && in_view {
             crate::persist::mark_visible(track_id as usize);
         }
@@ -1531,22 +1702,36 @@ pub unsafe fn draw_world_props(
         // Request LOD0 smoothly via select_prop_lod starting at 28-30 wu (8-10 wu = 3.5-4.4s walk margin > 3.0s dwell
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
-        let lod0_r = if in_cinematic { 32.0 } else if has_bb { 28.0 } else { 30.0 };
+        let lod0_r = if in_cinematic {
+            32.0
+        } else if has_bb {
+            24.0
+        } else if (md.flags & PROP_MODEL_BIPED) != 0 {
+            22.0
+        } else {
+            30.0
+        };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            // Giant outdoor palm/pine trees (rad 5.6..7.9 wu) otherwise stay at 600-717 tri LOD0 past 100 wu;
-            // capping LOD radius at 2.4 wu smoothly transitions mid-island trees (>33 wu) to crisp 3D LOD1 (124-206 tris)
-            // while keeping near trees (<=28 wu) at full LOD0 and far trees (>91 wu) as clean billboards!
-            let eff_rad = if has_bb && is_outdoor && md.radius >= 4.0 {
+            // Giant outdoor palm/pine trees (a30 m[0] rad=3.54, m[1] rad=7.75; b30 palms rad=5.6..7.9)
+            // otherwise stay at 522-717 tri LOD0 / 152 tri LOD1 all the way to fog_end; capping LOD radius
+            // transitions mid-range trees (>24 wu) cleanly to 3D LOD1 (152t) and far trees (>75.5 wu) to 2t billboards!
+            let eff_rad = if !in_cinematic && is_outdoor && has_bb && md.radius >= 3.0 {
+                (2.0f32 * obj_scale).max(0.2)
+            } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
+                (2.2f32 * obj_scale).max(0.2)
+            } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
+                (3.0f32 * obj_scale).max(0.2)
+            } else if has_bb && is_outdoor && md.radius >= 4.0 {
                 (2.4f32 * obj_scale).max(0.2)
             } else {
                 (md.radius * obj_scale).max(0.2)
             };
             (2.0 * eff_rad * focal_px) / dist
         };
-        let bb_pre_r = 80.0f32;
+        let bb_pre_r = 76.0f32;
         let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
             let bb_prev = md.lod_count.saturating_sub(2) as usize;
             screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
@@ -1596,8 +1781,9 @@ pub unsafe fn draw_world_props(
         let dz = wc[2] - cam_pos[2];
         let d2 = dx * dx + dy * dy + dz * dz;
         let m_tid = if mi < 128 { (crate::persist::OBJ_BASE_MACHINE + mi) as u16 } else { u16::MAX };
-        let close_guard = br + 3.5;
-        let in_view = d2 <= close_guard * close_guard || sphere_in_frustum(frustum_planes, wc, br);
+        // Padded frustum test (+0.65 wu) keeps every enclosing pod/cryotube/door 100% watertight
+        // while culling close high-poly props & corpses strictly behind the player's back!
+        let in_view = sphere_in_frustum(frustum_planes, wc, br + 0.65);
         let fog_lim = fog_end + br;
         if m_tid != u16::MAX && d2 <= fog_lim * fog_lim && in_view {
             crate::persist::mark_visible(m_tid as usize);
@@ -1744,7 +1930,7 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = 78.0f32;
+            let bb_bud_r = 75.5f32;
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {
@@ -1796,6 +1982,8 @@ pub unsafe fn draw_world_props(
 
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuTexScale(16.0, 16.0);
+    let t_p1 = sys::sceKernelGetSystemTimeLow();
+    LAST_PROP_PROF[0] = t_p1.wrapping_sub(t_p0);
 
     // Option A: Pre-evaluate VFPU hierarchical skeletal matrices (with 6-tick smooth cross-clip blending)
     // and cache parent transforms + models for exact named-marker `objects_attach` / `vehicle_load_magic`!
@@ -1814,8 +2002,38 @@ pub unsafe fn draw_world_props(
         let Some(model) = models.get(inst.model_idx as usize) else { continue };
         let mut bslot = u8::MAX;
         if (model.flags & PROP_MODEL_BIPED) != 0 && biped_slot_cnt < biped_bones.len() {
-            let bones = animated_pose(world, script_bytes, bytes, model, inst);
-            biped_bones[biped_slot_cnt] = bones;
+            // Skip recomputing 12-bone VFPU hierarchy for frozen static corpses (dead_marine_1/2/3, pilot_intro!)
+            let can_cache_pose = !in_cinematic
+                && !inst.is_moving
+                && !inst.speaking
+                && !inst.seated
+                && inst.name_idx >= 0;
+            let pose_in_key = ((inst.model_idx as u64) << 48)
+                | ((inst.lod_level as u64) << 40)
+                | ((inst.cut_anim_idx as u64) << 24)
+                | ((inst.cut_anim_tick as u64) << 8)
+                | (inst.anim_mode as u64);
+            let mut reused = false;
+            if can_cache_pose {
+                let tr = &*(&raw const BIPED_STABLE_TRACK);
+                for slot in tr {
+                    if slot.0 == inst.name_idx && slot.2 >= 2 && slot.3 == pose_in_key {
+                        biped_bones[biped_slot_cnt] = slot.4;
+                        PROP_BIPED_POSE_HASH[biped_slot_cnt] = slot.1;
+                        PROP_BIPED_IS_STATIC[biped_slot_cnt] = true;
+                        reused = true;
+                        break;
+                    }
+                }
+            }
+            if !reused {
+                let bones = animated_pose(world, script_bytes, bytes, model, inst);
+                let phash = hash_biped_pose(inst.model_idx, inst.lod_level, &bones);
+                let is_static = note_biped_pose_stability(inst.name_idx, phash, pose_in_key, &bones);
+                biped_bones[biped_slot_cnt] = bones;
+                PROP_BIPED_POSE_HASH[biped_slot_cnt] = phash;
+                PROP_BIPED_IS_STATIC[biped_slot_cnt] = is_static;
+            }
             bslot = biped_slot_cnt as u8;
             inst_biped_slot[ii] = bslot;
             biped_slot_cnt += 1;
@@ -1826,6 +2044,9 @@ pub unsafe fn draw_world_props(
             parent_cache_cnt += 1;
         }
     }
+
+    let t_p2 = sys::sceKernelGetSystemTimeLow();
+    LAST_PROP_PROF[1] = t_p2.wrapping_sub(t_p1);
 
     let mut tris_drawn = 0u32;
     let mut last_tex: u16 = u16::MAX;
@@ -1927,8 +2148,23 @@ pub unsafe fn draw_world_props(
                         run_end += 1;
                     }
                     if run_end - ii >= 2 {
+                        static mut PROP_BATCH_MATS: [ScePspFMatrix4; 128] = [ScePspFMatrix4 {
+                            x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+                            y: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+                            z: ScePspFVector4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+                            w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                        }; 128];
+                        let run_n = (run_end - ii).min(128);
+                        let run_end = ii + run_n;
                         let m_norm = Mat4::from_translation(Vec3::new(model.center[0], model.center[1], model.center[2]))
                             .mul(&Mat4::from_scale(Vec3::new(model.scale[0], model.scale[1], model.scale[2])));
+                        // Precompute each instance's world*norm matrix ONCE across all parts (halves CPU trig/matrix work for 2-part pine trees!)
+                        let bmats = &mut *(&raw mut PROP_BATCH_MATS);
+                        for idx_in_run in 0..run_n {
+                            let rinst = &list[order[ii + idx_in_run].1 as usize];
+                            let mw = Mat4::from_trs_zyx(rinst.pos, rinst.rot[0], rinst.rot[1], rinst.rot[2], [rinst.scale; 3]);
+                            bmats[idx_in_run] = mat4_to_psp(mw.mul(&m_norm));
+                        }
                         for part in parts {
                             let is_trans = part.blend == PROP_BLEND_ALPHA_BLEND || part.blend == PROP_BLEND_ADDITIVE;
                             if (pass == 0 && is_trans) || (pass == 1 && !is_trans) {
@@ -1984,12 +2220,9 @@ pub unsafe fn draw_world_props(
                             }
                             let vptr = verts.as_ptr() as *const c_void;
                             let vlen = verts.len() as i32;
-                            for k in ii..run_end {
-                                let rinst = &list[order[k].1 as usize];
-                                let mw = Mat4::from_trs_zyx(rinst.pos, rinst.rot[0], rinst.rot[1], rinst.rot[2], [rinst.scale; 3]);
-                                let psp_m = mat4_to_psp(mw.mul(&m_norm));
-                                sys::sceGumMatrixMode(MatrixMode::Model);
-                                sys::sceGumLoadMatrix(&psp_m);
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            for idx_in_run in 0..run_n {
+                                sys::sceGumLoadMatrix(&bmats[idx_in_run]);
                                 sys::sceGumDrawArray(
                                     GuPrimitive::Triangles,
                                     VertexType::TEXTURE_16BIT
@@ -2198,60 +2431,110 @@ pub unsafe fn draw_world_props(
                     last_blend = eff_blend;
                 }
 
-                // Smooth 2-bone linear blend skinning for bipeds (0 elbow/shoulder seams, 1 draw call per texture!)
+                // Smooth 2-bone linear blend skinning for bipeds (with 2-frame-stable read-only static pose cache!)
                 let skin = if inst_biped_slot[ii] != u8::MAX && part.skin_off != 0 && !skin_buf_base.is_null() {
                     prop_part_skin(bytes, part)
                 } else {
                     &[]
                 };
-                let use_skin = !skin.is_empty() && skin.len() == verts.len() && skin_cursor + verts.len() <= SKIN_VERTS_PER_FRAME;
-                let (draw_vtype, draw_ptr) = if use_skin {
+                let can_skin = !skin.is_empty() && skin.len() == verts.len();
+                let mut cached_static_ptr: *const SkinnedPropVert = ptr::null();
+                let mut alloc_static_dst: *mut SkinnedPropVert = ptr::null_mut();
+                let mut static_part_key = 0u64;
+                if can_skin {
                     let bslot = inst_biped_slot[ii] as usize;
-                    let bones = &biped_bones[bslot];
-                    let dst = skin_buf_base.add(skin_cursor);
-                    let sx = model.scale[0] * (1.0f32 / 32767.0);
-                    let sy = model.scale[1] * (1.0f32 / 32767.0);
-                    let sz = model.scale[2] * (1.0f32 / 32767.0);
-                    let cx = model.center[0];
-                    let cy = model.center[1];
-                    let cz = model.center[2];
-                    let inv255 = 1.0f32 / 255.0;
-                    for vi in 0..verts.len() {
-                        let pv = &verts[vi];
-                        let sk = &skin[vi];
-                        let px = cx + (pv.x as f32) * sx;
-                        let py = cy + (pv.y as f32) * sy;
-                        let pz = cz + (pv.z as f32) * sz;
-                        let l0 = ((sk.limbs & 0x0F) as usize).min(11);
-                        let l1 = ((sk.limbs >> 4) as usize).min(11);
-                        let m0 = &bones[l0].cols;
-                        let x0 = m0[0][0] * px + m0[1][0] * py + m0[2][0] * pz + m0[3][0];
-                        let y0 = m0[0][1] * px + m0[1][1] * py + m0[2][1] * pz + m0[3][1];
-                        let z0 = m0[0][2] * px + m0[1][2] * py + m0[2][2] * pz + m0[3][2];
-                        let (ox, oy, oz) = if l0 == l1 || sk.weight0 >= 252 {
-                            (x0, y0, z0)
-                        } else {
-                            let w0 = (sk.weight0 as f32) * inv255;
-                            let w1 = 1.0 - w0;
-                            let m1 = &bones[l1].cols;
-                            let x1 = m1[0][0] * px + m1[1][0] * py + m1[2][0] * pz + m1[3][0];
-                            let y1 = m1[0][1] * px + m1[1][1] * py + m1[2][1] * pz + m1[3][1];
-                            let z1 = m1[0][2] * px + m1[1][2] * py + m1[2][2] * pz + m1[3][2];
-                            (x0 * w0 + x1 * w1, y0 * w0 + y1 * w1, z0 * w0 + z1 * w1)
-                        };
-                        *dst.add(vi) = SkinnedPropVert {
-                            u: pv.u,
-                            v: pv.v,
-                            color: pv.color,
-                            _pad: 0,
-                            x: ox,
-                            y: oy,
-                            z: oz,
-                        };
+                    if PROP_BIPED_IS_STATIC[bslot] {
+                        static_part_key = PROP_BIPED_POSE_HASH[bslot]
+                            ^ (part.vert_off as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let static_base = PROP_PACK.skin_ptr.add(SKIN_VERTS_PER_FRAME * 2);
+                        for si in 0..STATIC_SKIN_ENTRY_CNT {
+                            let e = STATIC_SKIN_ENTRIES[si];
+                            if e.key_hash == static_part_key && e.vert_count == verts.len() as u32 {
+                                cached_static_ptr = static_base.add(e.vert_off as usize);
+                                break;
+                            }
+                        }
+                        if cached_static_ptr.is_null()
+                            && STATIC_SKIN_ENTRY_CNT < MAX_STATIC_SKIN_ENTRIES
+                            && STATIC_SKIN_CURSOR + verts.len() <= STATIC_SKIN_VERTS
+                        {
+                            alloc_static_dst = static_base.add(STATIC_SKIN_CURSOR);
+                        }
                     }
-                    let byte_len = verts.len() * core::mem::size_of::<SkinnedPropVert>();
-                    sys::sceKernelDcacheWritebackRange(dst as *const c_void, byte_len as u32);
-                    skin_cursor += verts.len();
+                }
+                let use_skin = can_skin
+                    && (!cached_static_ptr.is_null()
+                        || !alloc_static_dst.is_null()
+                        || skin_cursor + verts.len() <= SKIN_VERTS_PER_FRAME);
+                let (draw_vtype, draw_ptr) = if use_skin {
+                    let dst_ptr: *const SkinnedPropVert = if !cached_static_ptr.is_null() {
+                        cached_static_ptr
+                    } else {
+                        let t_sk0 = sys::sceKernelGetSystemTimeLow();
+                        let bslot = inst_biped_slot[ii] as usize;
+                        let bones = &biped_bones[bslot];
+                        let dst = if !alloc_static_dst.is_null() {
+                            alloc_static_dst
+                        } else {
+                            skin_buf_base.add(skin_cursor)
+                        };
+                        let sx = model.scale[0] * (1.0f32 / 32767.0);
+                        let sy = model.scale[1] * (1.0f32 / 32767.0);
+                        let sz = model.scale[2] * (1.0f32 / 32767.0);
+                        let cx = model.center[0];
+                        let cy = model.center[1];
+                        let cz = model.center[2];
+                        let inv255 = 1.0f32 / 255.0;
+                        for vi in 0..verts.len() {
+                            let pv = &verts[vi];
+                            let sk = &skin[vi];
+                            let px = cx + (pv.x as f32) * sx;
+                            let py = cy + (pv.y as f32) * sy;
+                            let pz = cz + (pv.z as f32) * sz;
+                            let l0 = ((sk.limbs & 0x0F) as usize).min(11);
+                            let l1 = ((sk.limbs >> 4) as usize).min(11);
+                            let m0 = &bones[l0].cols;
+                            let x0 = m0[0][0] * px + m0[1][0] * py + m0[2][0] * pz + m0[3][0];
+                            let y0 = m0[0][1] * px + m0[1][1] * py + m0[2][1] * pz + m0[3][1];
+                            let z0 = m0[0][2] * px + m0[1][2] * py + m0[2][2] * pz + m0[3][2];
+                            let (ox, oy, oz) = if l0 == l1 || sk.weight0 >= 252 {
+                                (x0, y0, z0)
+                            } else {
+                                let w0 = (sk.weight0 as f32) * inv255;
+                                let w1 = 1.0 - w0;
+                                let m1 = &bones[l1].cols;
+                                let x1 = m1[0][0] * px + m1[1][0] * py + m1[2][0] * pz + m1[3][0];
+                                let y1 = m1[0][1] * px + m1[1][1] * py + m1[2][1] * pz + m1[3][1];
+                                let z1 = m1[0][2] * px + m1[1][2] * py + m1[2][2] * pz + m1[3][2];
+                                (x0 * w0 + x1 * w1, y0 * w0 + y1 * w1, z0 * w0 + z1 * w1)
+                            };
+                            *dst.add(vi) = SkinnedPropVert {
+                                u: pv.u,
+                                v: pv.v,
+                                color: pv.color,
+                                _pad: 0,
+                                x: ox,
+                                y: oy,
+                                z: oz,
+                            };
+                        }
+                        let byte_len = verts.len() * core::mem::size_of::<SkinnedPropVert>();
+                        sys::sceKernelDcacheWritebackRange(dst as *const c_void, byte_len as u32);
+                        if !alloc_static_dst.is_null() {
+                            STATIC_SKIN_ENTRIES[STATIC_SKIN_ENTRY_CNT] = StaticSkinEntry {
+                                key_hash: static_part_key,
+                                vert_off: STATIC_SKIN_CURSOR as u32,
+                                vert_count: verts.len() as u32,
+                            };
+                            STATIC_SKIN_ENTRY_CNT += 1;
+                            STATIC_SKIN_CURSOR += verts.len();
+                        } else {
+                            skin_cursor += verts.len();
+                        }
+                        LAST_PROP_PROF[2] = LAST_PROP_PROF[2].wrapping_add(sys::sceKernelGetSystemTimeLow().wrapping_sub(t_sk0));
+                        LAST_PROP_PROF[5] = LAST_PROP_PROF[5].wrapping_add(verts.len() as u32);
+                        dst as *const SkinnedPropVert
+                    };
 
                     let psp_m = mat4_to_psp(m_world);
                     sys::sceGumMatrixMode(MatrixMode::Model);
@@ -2261,7 +2544,7 @@ pub unsafe fn draw_world_props(
                             | VertexType::COLOR_5650
                             | VertexType::VERTEX_32BITF
                             | VertexType::TRANSFORM_3D,
-                        dst as *const c_void,
+                        dst_ptr as *const c_void,
                     )
                 } else {
                     // Unskinned static prop or sliding door leaf
@@ -2279,18 +2562,61 @@ pub unsafe fn draw_world_props(
                     } else {
                         m_world.mul(&m_norm)
                     };
-                    let np = frustum_planes[0];
-                    let near_dist = inst.pos[0] * np[0] + inst.pos[1] * np[1] + inst.pos[2] * np[2] + np[3];
-                    let is_inside_or_close = near_dist < (model.radius + 0.50)
-                        && inst.dist_sq <= (model.radius + 1.0) * (model.radius + 1.0);
+                    // Tight world-AABB proximity check so tall distant beams (e.g. a30 first_beam_emitter r=177.7
+                    // 150 wu away!) NEVER enter CPU clipping, while pod_of_death/cryotube_1 stay 100% watertight inside!
+                    let sc = inst.scale;
+                    let wcx = m_world.cols[3][0] + model.center[0] * sc;
+                    let wcy = m_world.cols[3][1] + model.center[1] * sc;
+                    let wcz = m_world.cols[3][2] + model.center[2] * sc;
+                    let tilted = inst.rot[1].abs() > 0.05 || inst.rot[2].abs() > 0.05;
+                    let (ex, ey, ez) = if tilted {
+                        let r3 = model.radius * sc;
+                        (r3, r3, r3)
+                    } else {
+                        let r_xy = model.scale[0].max(model.scale[1]) * sc;
+                        (r_xy, r_xy, model.scale[2] * sc)
+                    };
+                    let pmin = [wcx - ex, wcy - ey, wcz - ez];
+                    let pmax = [wcx + ex, wcy + ey, wcz + ez];
+                    let cam_fwd = [frustum_planes[0][0], frustum_planes[0][1], frustum_planes[0][2]];
+                    let near_val = -(cam_pos[0] * cam_fwd[0] + cam_pos[1] * cam_fwd[1] + cam_pos[2] * cam_fwd[2] + frustum_planes[0][3]);
+                    // Fast behind-near-plane skip: close props behind the player's back (which passed
+                    // close_guard in culling) never enter draw_clipped_prop_mat4 or waste GE transform!
+                    let fx = if cam_fwd[0] >= 0.0 { pmax[0] } else { pmin[0] };
+                    let fy = if cam_fwd[1] >= 0.0 { pmax[1] } else { pmin[1] };
+                    let fz = if cam_fwd[2] >= 0.0 { pmax[2] } else { pmin[2] };
+                    let max_d = (fx - cam_pos[0]) * cam_fwd[0]
+                        + (fy - cam_pos[1]) * cam_fwd[1]
+                        + (fz - cam_pos[2]) * cam_fwd[2];
+                    if max_d < near_val {
+                        continue;
+                    }
+                    let cnx = cam_pos[0].clamp(pmin[0], pmax[0]) - cam_pos[0];
+                    let cny = cam_pos[1].clamp(pmin[1], pmax[1]) - cam_pos[1];
+                    let cnz = cam_pos[2].clamp(pmin[2], pmax[2]) - cam_pos[2];
+                    let aabb_d2 = cnx * cnx + cny * cny + cnz * cnz;
+                    let is_hollow_or_large = (model.flags
+                        & (pack_format::prop_pack::PROP_MODEL_CRASH_POD
+                            | pack_format::prop_pack::PROP_MODEL_VEHICLE
+                            | pack_format::prop_pack::PROP_MODEL_AIRCRAFT
+                            | pack_format::prop_pack::PROP_MODEL_LIFT_DOOR
+                            | pack_format::prop_pack::PROP_MODEL_DOUBLE_LEAF)) != 0
+                        || model.radius >= 1.8;
+                    let clip_dist2 = if is_hollow_or_large { 0.85 * 0.85 } else { 0.25 * 0.25 };
+                    let is_inside_or_close = aabb_d2 <= clip_dist2
+                        && crate::near_clip::aabb_crosses_near(pmin, pmax, cam_pos, cam_fwd, near_val + 0.55);
                     if is_inside_or_close {
                         // Interior pods (`pod_of_death`, `intro_pod_2`), cryo tubes, close doors & vehicles:
-                        // disable backface culling when camera is inside the hull & 5-plane CPU clip!
-                        if inst.dist_sq <= (model.radius + 1.5) * (model.radius + 1.5) {
+                        // disable backface culling when camera is inside/grazing the hull & 5-plane CPU clip!
+                        if aabb_d2 <= 0.45 * 0.45 {
                             sys::sceGuDisable(GuState::CullFace);
                             last_blend = 0xFF;
                         }
-                        tris_drawn += crate::near_clip::draw_clipped_prop_mat4(verts, &m_final, frustum_planes);
+                        let t_cl0 = sys::sceKernelGetSystemTimeLow();
+                        let ct = crate::near_clip::draw_clipped_prop_mat4(verts, &m_final, frustum_planes);
+                        LAST_PROP_PROF[3] = LAST_PROP_PROF[3].wrapping_add(sys::sceKernelGetSystemTimeLow().wrapping_sub(t_cl0));
+                        LAST_PROP_PROF[6] = LAST_PROP_PROF[6].wrapping_add(ct);
+                        tris_drawn += ct;
                         continue;
                     }
                     let psp_m = mat4_to_psp(m_final);
@@ -2349,12 +2675,14 @@ pub unsafe fn draw_world_props(
                         sys::sceGuDepthMask(0);
                         sys::sceGuDisable(GuState::Blend);
                         last_blend = 0xFF;
+                        LAST_PROP_PROF[7] = LAST_PROP_PROF[7].wrapping_add(pt_tris);
                         tris_drawn += pt_tris;
                     }
                 }
             }
         }
     }
+    LAST_PROP_PROF[4] = sys::sceKernelGetSystemTimeLow().wrapping_sub(t_p2);
 
     // Draw authentic Halo CE crashing Bumblebee volumetric fire & billowing smoke puffs (14 soft radial octagons!)
     if in_cinematic {

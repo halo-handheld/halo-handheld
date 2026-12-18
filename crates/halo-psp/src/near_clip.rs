@@ -80,10 +80,10 @@ impl WorkVert {
 
 #[inline(always)]
 fn unpack_565(c: u16) -> (f32, f32, f32) {
-    let r = (((c & 0x1F) as u32) * 255 / 31) as f32;
-    let g = ((((c >> 5) & 0x3F) as u32) * 255 / 63) as f32;
-    let b = ((((c >> 11) & 0x1F) as u32) * 255 / 31) as f32;
-    (r, g, b)
+    let r5 = (c & 0x1F) as u32;
+    let g6 = ((c >> 5) & 0x3F) as u32;
+    let b5 = ((c >> 11) & 0x1F) as u32;
+    (((r5 << 3) | (r5 >> 2)) as f32, ((g6 << 2) | (g6 >> 4)) as f32, ((b5 << 3) | (b5 >> 2)) as f32)
 }
 
 #[inline(always)]
@@ -295,11 +295,14 @@ unsafe fn clip_tri_5planes(
 
 /// CPU 5-plane frustum clip quantized BSP/tile `PackVertex` triangles in normalized `[-1, 1]`
 /// local space under `Model = Translate(center) * Scale(scale)` — bit-identical to unclipped chunks!
+/// `safe_d` is the eye-space distance beyond which triangles stay on the zero-copy 16-bit GE DMA path
+/// (`1.15` for normal clusters/tiles with edges `<= 10 wu`; `18.0` for giant `>180 wu` ocean clusters).
 pub unsafe fn draw_clipped_pack_tris(
     verts: &[PackVertex],
     center: [f32; 3],
     scale: [f32; 3],
     frustum_planes: &[[f32; 4]; 6],
+    safe_d: f32,
 ) -> u32 {
     if verts.len() < 3 {
         return 0;
@@ -324,13 +327,18 @@ pub unsafe fn draw_clipped_pack_tris(
     }
 
     // `wp[0]` is a unit world-space normal, so `dot(lp[0], v_local) + lp[0][3]` IS exact world-unit distance
-    // to the near plane! Normal small triangles with all 3 vertices > 1.15 wu in front of near stay inside GE 4096 guard band;
-    // giant ocean/seabed clusters (scale > 120 wu, 64-wu tris like b30 ocean) need 18.0 wu so off-axis corners never overflow ±2048 px!
-    let safe_d: f32 = if scale[0] > 120.0 || scale[1] > 120.0 { 18.0f32 } else { 1.15f32 };
+    // to the near plane!
     let lx = lp[0][0] * INV_32768;
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
     let lw = lp[0][3];
+    // Pre-scale the 4 side planes by INV_32768 so off-screen triangles reject before unpacking colors/WorkVert!
+    let sp = [
+        [lp[1][0] * INV_32768, lp[1][1] * INV_32768, lp[1][2] * INV_32768, lp[1][3]],
+        [lp[2][0] * INV_32768, lp[2][1] * INV_32768, lp[2][2] * INV_32768, lp[2][3]],
+        [lp[3][0] * INV_32768, lp[3][1] * INV_32768, lp[3][2] * INV_32768, lp[3][3]],
+        [lp[4][0] * INV_32768, lp[4][1] * INV_32768, lp[4][2] * INV_32768, lp[4][3]],
+    ];
 
     // Single-pass zero-copy contiguous-run GE DMA fast-path: submit runs of safe (> SAFE_D) 16-bit
     // triangles directly to GE hardware with ZERO i16->f32 conversion, CLIP_STAGE copies, or dcache flushes!
@@ -342,9 +350,12 @@ pub unsafe fn draw_clipped_pack_tris(
         let pv0 = &verts[i];
         let pv1 = &verts[i + 1];
         let pv2 = &verts[i + 2];
-        let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
-        let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
-        let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
+        let x0 = pv0.x as f32; let y0 = pv0.y as f32; let z0 = pv0.z as f32;
+        let x1 = pv1.x as f32; let y1 = pv1.y as f32; let z1 = pv1.z as f32;
+        let x2 = pv2.x as f32; let y2 = pv2.y as f32; let z2 = pv2.z as f32;
+        let nd0 = x0 * lx + y0 * ly + z0 * lz + lw;
+        let nd1 = x1 * lx + y1 * ly + z1 * lz + lw;
+        let nd2 = x2 * lx + y2 * ly + z2 * lz + lw;
         if nd0 > safe_d && nd1 > safe_d && nd2 > safe_d {
             if run_start == usize::MAX {
                 run_start = i;
@@ -368,23 +379,65 @@ pub unsafe fn draw_clipped_pack_tris(
         if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
             continue;
         }
+        // Fast side-plane trivial reject / accept in quantized coords before touching WorkVert!
+        let mut outside = false;
+        let mut all_in = nd0 >= 0.0 && nd1 >= 0.0 && nd2 >= 0.0;
+        for pl in &sp {
+            let d0 = x0 * pl[0] + y0 * pl[1] + z0 * pl[2] + pl[3];
+            let d1 = x1 * pl[0] + y1 * pl[1] + z1 * pl[2] + pl[3];
+            let d2 = x2 * pl[0] + y2 * pl[1] + z2 * pl[2] + pl[3];
+            if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+                outside = true;
+                break;
+            }
+            if d0 < 0.0 || d1 < 0.0 || d2 < 0.0 {
+                all_in = false;
+            }
+        }
+        if outside {
+            continue;
+        }
+        if all_in {
+            let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
+            if stage_cnt + 3 > FLUSH_CAP {
+                flush_stage(&mut stage_cnt);
+            }
+            buf[stage_cnt] = ClippedVert {
+                u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv0.color565),
+                x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
+            };
+            buf[stage_cnt + 1] = ClippedVert {
+                u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv1.color565),
+                x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
+            };
+            buf[stage_cnt + 2] = ClippedVert {
+                u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv2.color565),
+                x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
+            };
+            stage_cnt += 3;
+            emitted_tris += 1;
+            continue;
+        }
         let (r0, g0, b0) = unpack_565(pv0.color565);
         let (r1, g1, b1) = unpack_565(pv1.color565);
         let (r2, g2, b2) = unpack_565(pv2.color565);
         let v0 = WorkVert {
             u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
             r: r0, g: g0, b: b0,
-            x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
+            x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
         };
         let v1 = WorkVert {
             u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
             r: r1, g: g1, b: b1,
-            x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
+            x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
         };
         let v2 = WorkVert {
             u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
             r: r2, g: g2, b: b2,
-            x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
+            x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
         };
         clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
     }
@@ -656,6 +709,12 @@ pub unsafe fn draw_clipped_prop_mat4(
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
     let lw = lp[0][3];
+    let sp = [
+        [lp[1][0] * INV_32768, lp[1][1] * INV_32768, lp[1][2] * INV_32768, lp[1][3]],
+        [lp[2][0] * INV_32768, lp[2][1] * INV_32768, lp[2][2] * INV_32768, lp[2][3]],
+        [lp[3][0] * INV_32768, lp[3][1] * INV_32768, lp[3][2] * INV_32768, lp[3][3]],
+        [lp[4][0] * INV_32768, lp[4][1] * INV_32768, lp[4][2] * INV_32768, lp[4][3]],
+    ];
 
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;
@@ -665,9 +724,12 @@ pub unsafe fn draw_clipped_prop_mat4(
         let pv0 = &verts[i];
         let pv1 = &verts[i + 1];
         let pv2 = &verts[i + 2];
-        let nd0 = (pv0.x as f32) * lx + (pv0.y as f32) * ly + (pv0.z as f32) * lz + lw;
-        let nd1 = (pv1.x as f32) * lx + (pv1.y as f32) * ly + (pv1.z as f32) * lz + lw;
-        let nd2 = (pv2.x as f32) * lx + (pv2.y as f32) * ly + (pv2.z as f32) * lz + lw;
+        let x0 = pv0.x as f32; let y0 = pv0.y as f32; let z0 = pv0.z as f32;
+        let x1 = pv1.x as f32; let y1 = pv1.y as f32; let z1 = pv1.z as f32;
+        let x2 = pv2.x as f32; let y2 = pv2.y as f32; let z2 = pv2.z as f32;
+        let nd0 = x0 * lx + y0 * ly + z0 * lz + lw;
+        let nd1 = x1 * lx + y1 * ly + z1 * lz + lw;
+        let nd2 = x2 * lx + y2 * ly + z2 * lz + lw;
         if nd0 > SAFE_D && nd1 > SAFE_D && nd2 > SAFE_D {
             if run_start == usize::MAX {
                 run_start = i;
@@ -691,23 +753,64 @@ pub unsafe fn draw_clipped_prop_mat4(
         if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
             continue;
         }
+        let mut outside = false;
+        let mut all_in = nd0 >= 0.0 && nd1 >= 0.0 && nd2 >= 0.0;
+        for pl in &sp {
+            let d0 = x0 * pl[0] + y0 * pl[1] + z0 * pl[2] + pl[3];
+            let d1 = x1 * pl[0] + y1 * pl[1] + z1 * pl[2] + pl[3];
+            let d2 = x2 * pl[0] + y2 * pl[1] + z2 * pl[2] + pl[3];
+            if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+                outside = true;
+                break;
+            }
+            if d0 < 0.0 || d1 < 0.0 || d2 < 0.0 {
+                all_in = false;
+            }
+        }
+        if outside {
+            continue;
+        }
+        if all_in {
+            let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
+            if stage_cnt + 3 > FLUSH_CAP {
+                flush_stage(&mut stage_cnt);
+            }
+            buf[stage_cnt] = ClippedVert {
+                u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv0.color),
+                x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
+            };
+            buf[stage_cnt + 1] = ClippedVert {
+                u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv1.color),
+                x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
+            };
+            buf[stage_cnt + 2] = ClippedVert {
+                u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+                color: rgb565_to_abgr8888(pv2.color),
+                x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
+            };
+            stage_cnt += 3;
+            emitted_tris += 1;
+            continue;
+        }
         let (r0, g0, b0) = unpack_565(pv0.color);
         let (r1, g1, b1) = unpack_565(pv1.color);
         let (r2, g2, b2) = unpack_565(pv2.color);
         let v0 = WorkVert {
             u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
             r: r0, g: g0, b: b0,
-            x: pv0.x as f32 * INV_32768, y: pv0.y as f32 * INV_32768, z: pv0.z as f32 * INV_32768,
+            x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
         };
         let v1 = WorkVert {
             u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
             r: r1, g: g1, b: b1,
-            x: pv1.x as f32 * INV_32768, y: pv1.y as f32 * INV_32768, z: pv1.z as f32 * INV_32768,
+            x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
         };
         let v2 = WorkVert {
             u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
             r: r2, g: g2, b: b2,
-            x: pv2.x as f32 * INV_32768, y: pv2.y as f32 * INV_32768, z: pv2.z as f32 * INV_32768,
+            x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
         };
         clip_tri_5planes(v0, v1, v2, &lp, SAFE_D, &mut stage_cnt, &mut emitted_tris);
     }

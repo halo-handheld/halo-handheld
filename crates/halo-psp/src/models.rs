@@ -1318,7 +1318,7 @@ impl SharedAssets {
             7_600
         } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
             4_200
-        } else if world.script_vm.mission_id == 3 {
+        } else if world.script_vm.mission_id == 1 || world.script_vm.mission_id == 3 {
             5_800
         } else {
             7_500

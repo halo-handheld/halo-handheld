@@ -1395,7 +1395,20 @@ unsafe fn psp_main_inner() {
             .mission_arena
             .alloc(480 * 272 * 2)
             .map(|p| p as *mut u16)
-            .unwrap_or(ptr::null_mut())
+            .unwrap_or_else(|_| {
+                let uid = sys::sceKernelAllocPartitionMemory(
+                    sys::SceSysMemPartitionId::SceKernelPrimaryUserPartition,
+                    b"vid_rb\0".as_ptr(),
+                    sys::SceSysMemBlockTypes::Low,
+                    (480 * 272 * 2) as u32,
+                    ptr::null_mut(),
+                );
+                if uid.0 >= 0 {
+                    sys::sceKernelGetBlockHeadAddr(uid) as *mut u16
+                } else {
+                    ptr::null_mut()
+                }
+            })
     } else {
         ptr::null_mut()
     };
@@ -2816,61 +2829,110 @@ unsafe fn psp_main_inner() {
         // in open flat areas, and probes both cardinal walls AND all 5 forward frustum rays (bottom-center,
         // bottom-left/right corners, top corners) projecting hit distance onto `fwd` so hillsides, downward pitch,
         // crouching, and overhangs NEVER get sliced by the near plane!
+        let t_near_0 = sys::sceKernelGetSystemTimeLow();
         if !hs_cam_active && world.hs_vm.loaded && world.hs_vm.player_in_cryotube {
             near_plane = 0.06f32;
         } else if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
-            let mut min_z_clear = 0.90f32;
-            let cardinal_probes = [
-                [1.0f32, 0.0, 0.0],
-                [-1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, -1.0, 0.0],
-                [0.0, 0.0, -1.0],
-                fwd,
-            ];
-            for dir in cardinal_probes {
-                if let Some(h) = raycast_world(cam_pos, dir, min_z_clear, col_world) {
-                    if h.t < min_z_clear {
-                        min_z_clear = h.t;
-                    }
-                }
-            }
-            let htx = half_tan_y * (480.0f32 / 272.0f32);
-            let hty = half_tan_y;
-            let frustum_raw = [
-                [fwd[0] - cam_up[0] * hty, fwd[1] - cam_up[1] * hty, fwd[2] - cam_up[2] * hty],
-                [fwd[0] - cam_up[0] * hty - right[0] * htx, fwd[1] - cam_up[1] * hty - right[1] * htx, fwd[2] - cam_up[2] * hty - right[2] * htx],
-                [fwd[0] - cam_up[0] * hty + right[0] * htx, fwd[1] - cam_up[1] * hty + right[1] * htx, fwd[2] - cam_up[2] * hty + right[2] * htx],
-                [fwd[0] + cam_up[0] * hty - right[0] * htx, fwd[1] + cam_up[1] * hty - right[1] * htx, fwd[2] + cam_up[2] * hty - right[2] * htx],
-                [fwd[0] + cam_up[0] * hty + right[0] * htx, fwd[1] + cam_up[1] * hty + right[1] * htx, fwd[2] + cam_up[2] * hty + right[2] * htx],
-            ];
-            for raw in frustum_raw {
-                let len = psp_math::sqrtf_approx(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).max(1e-4);
-                let inv = 1.0f32 / len;
-                let u = [raw[0] * inv, raw[1] * inv, raw[2] * inv];
-                let cos_a = (u[0] * fwd[0] + u[1] * fwd[1] + u[2] * fwd[2]).max(0.25);
-                let max_ray = (min_z_clear / cos_a).min(1.50);
-                if let Some(h) = raycast_world(cam_pos, u, max_ray, col_world) {
-                    let z_hit = h.t * cos_a;
-                    if z_hit < min_z_clear {
-                        min_z_clear = z_hit;
-                    }
-                }
-            }
-            let max_near = if player.crouching {
-                0.30f32
-            } else if is_outdoor {
-                0.52f32
+            // Cache adaptive near_plane when camera pose/crouch/BSP barely changed (~0.00 ms stationary
+            // instead of re-probing 11 rays against nearby high-poly props like a30's pod_of_death!).
+            static mut NEAR_CACHE_VALID: bool = false;
+            static mut NEAR_CACHE_POS: [f32; 3] = [0.0; 3];
+            static mut NEAR_CACHE_FWD: [f32; 3] = [0.0; 3];
+            static mut NEAR_CACHE_CROUCH: bool = false;
+            static mut NEAR_CACHE_BSP: u32 = u32::MAX;
+            static mut NEAR_CACHE_MID: u8 = u8::MAX;
+            static mut NEAR_CACHE_VAL: f32 = 0.48;
+            let moved_sq = (cam_pos[0] - NEAR_CACHE_POS[0]) * (cam_pos[0] - NEAR_CACHE_POS[0])
+                + (cam_pos[1] - NEAR_CACHE_POS[1]) * (cam_pos[1] - NEAR_CACHE_POS[1])
+                + (cam_pos[2] - NEAR_CACHE_POS[2]) * (cam_pos[2] - NEAR_CACHE_POS[2]);
+            let fwd_dot = fwd[0] * NEAR_CACHE_FWD[0] + fwd[1] * NEAR_CACHE_FWD[1] + fwd[2] * NEAR_CACHE_FWD[2];
+            if NEAR_CACHE_VALID
+                && moved_sq < 0.018 * 0.018
+                && fwd_dot > 0.999
+                && NEAR_CACHE_CROUCH == player.crouching
+                && NEAR_CACHE_BSP == streamer.active_bsp as u32
+                && NEAR_CACHE_MID == active_mission_id
+            {
+                near_plane = NEAR_CACHE_VAL;
             } else {
-                0.36f32
-            };
-            let min_near = if is_outdoor { 0.14f32 } else { 0.14f32 };
-            near_plane = (min_z_clear * 0.72).clamp(min_near, max_near);
+                let max_near = if player.crouching {
+                    0.30f32
+                } else if is_outdoor {
+                    0.52f32
+                } else {
+                    0.36f32
+                };
+                let min_near = 0.14f32;
+                let min_stop = min_near / 0.72f32;
+                let mut min_z_clear = 0.90f32;
+                let htx = half_tan_y * (480.0f32 / 272.0f32);
+                let hty = half_tan_y;
+                // Probe forward, down & frustum corners first; early-exit once already clamped to min_near!
+                let primary_probes = [fwd, [0.0, 0.0, -1.0]];
+                for dir in primary_probes {
+                    if min_z_clear <= min_stop { break; }
+                    if let Some(h) = raycast_world(cam_pos, dir, min_z_clear, col_world) {
+                        if h.t < min_z_clear { min_z_clear = h.t; }
+                    }
+                }
+                if min_z_clear > min_stop {
+                    let frustum_raw = [
+                        [fwd[0] - cam_up[0] * hty, fwd[1] - cam_up[1] * hty, fwd[2] - cam_up[2] * hty],
+                        [fwd[0] - cam_up[0] * hty - right[0] * htx, fwd[1] - cam_up[1] * hty - right[1] * htx, fwd[2] - cam_up[2] * hty - right[2] * htx],
+                        [fwd[0] - cam_up[0] * hty + right[0] * htx, fwd[1] - cam_up[1] * hty + right[1] * htx, fwd[2] - cam_up[2] * hty + right[2] * htx],
+                        [fwd[0] + cam_up[0] * hty - right[0] * htx, fwd[1] + cam_up[1] * hty - right[1] * htx, fwd[2] + cam_up[2] * hty - right[2] * htx],
+                        [fwd[0] + cam_up[0] * hty + right[0] * htx, fwd[1] + cam_up[1] * hty + right[1] * htx, fwd[2] + cam_up[2] * hty + right[2] * htx],
+                    ];
+                    for raw in frustum_raw {
+                        if min_z_clear <= min_stop { break; }
+                        let len = psp_math::sqrtf_approx(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).max(1e-4);
+                        let inv = 1.0f32 / len;
+                        let u = [raw[0] * inv, raw[1] * inv, raw[2] * inv];
+                        let cos_a = (u[0] * fwd[0] + u[1] * fwd[1] + u[2] * fwd[2]).max(0.25);
+                        let max_ray = (min_z_clear / cos_a).min(1.50);
+                        if let Some(h) = raycast_world(cam_pos, u, max_ray, col_world) {
+                            let z_hit = h.t * cos_a;
+                            if z_hit < min_z_clear { min_z_clear = z_hit; }
+                        }
+                    }
+                }
+                if min_z_clear > min_stop {
+                    let cardinal_probes = [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+                    for dir in cardinal_probes {
+                        if min_z_clear <= min_stop { break; }
+                        if let Some(h) = raycast_world(cam_pos, dir, min_z_clear, col_world) {
+                            if h.t < min_z_clear { min_z_clear = h.t; }
+                        }
+                    }
+                }
+                near_plane = (min_z_clear * 0.72).clamp(min_near, max_near);
+                NEAR_CACHE_VALID = true;
+                NEAR_CACHE_POS = cam_pos;
+                NEAR_CACHE_FWD = fwd;
+                NEAR_CACHE_CROUCH = player.crouching;
+                NEAR_CACHE_BSP = streamer.active_bsp as u32;
+                NEAR_CACHE_MID = active_mission_id;
+                NEAR_CACHE_VAL = near_plane;
+            }
         }
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumLoadIdentity();
         sys::sceGumPerspective(fov_deg, 480.0 / 272.0, near_plane, far_plane);
         let frustum = Frustum::from_camera(cam_pos, fwd, right, cam_up, half_tan_y, 480.0 / 272.0, near_plane, far_plane);
+        let us_near = elapsed_us(t_near_0, sys::sceKernelGetSystemTimeLow());
+        let mut us_sky = 0u32;
+        let mut us_bsp = 0u32;
+        let mut us_ft = 0u32;
+        let mut us_obj = 0u32;
+        let mut us_prop = 0u32;
+        let mut us_fp = 0u32;
+        let mut t_sky_tris = 0u32;
+        let mut t_bsp_clip_tris = 0u32;
+        let mut t_bsp_dma_tris = 0u32;
+        let mut t_ft_near_tris = 0u32;
+        let mut t_obj_tris = 0u32;
+        let mut t_prop_tris = 0u32;
+        let mut t_fp_tris = 0u32;
 
         let mut triangles_drawn: u32 = 0;
         let mut far_tile_triangles: u32 = 0;
@@ -2902,6 +2964,7 @@ unsafe fn psp_main_inner() {
             sys::sceGumLoadMatrix(&view_mat);
 
             // Outdoor sky dome + retail skybox model on ALL outdoor missions (a30, Blood Gulch, Battle Creek, etc.)
+            let t_sky_0 = sys::sceKernelGetSystemTimeLow();
             if is_outdoor {
                 sys::sceGuDisable(GuState::Fog);
                 sys::sceGuDisable(GuState::Texture2D);
@@ -3000,7 +3063,10 @@ unsafe fn psp_main_inner() {
                     sys::sceGuFog(fog_start, fog_end, sky_abgr);
                 }
             }
+            us_sky = elapsed_us(t_sky_0, sys::sceKernelGetSystemTimeLow());
+            t_sky_tris = triangles_drawn;
 
+            let t_bsp_0 = sys::sceKernelGetSystemTimeLow();
             let bytes = active_pack;
             let mut b30_vis_mask = [0u64; 4];
             let mut b30_vis_mask_valid = false;
@@ -3088,7 +3154,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if b30_ext_cin { 16_000 } else if b30_bay_cin { 12_500 } else if hs_cam_active { 14_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if active_mission_id == 3 && is_outdoor { 10_500 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if b30_ext_cin { 16_000 } else if b30_bay_cin { 12_500 } else if hs_cam_active { 14_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 10_500 } else if (active_mission_id == 1 || active_mission_id == 3) && is_outdoor { 10_500 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -3136,7 +3202,7 @@ unsafe fn psp_main_inner() {
                             let clip_pad = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 0.65 } else { 1.2 };
                             if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + clip_pad) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                    verts, cl.center, cl.scale, &frustum.planes,
+                                    verts, cl.center, cl.scale, &frustum.planes, 1.15f32,
                                 );
                             } else {
                                 sys::sceGumMatrixMode(MatrixMode::Model);
@@ -3209,11 +3275,18 @@ unsafe fn psp_main_inner() {
                             bound_tex = b.texture_index;
                         }
                         if let Some(verts) = batch_vertices(bytes, b) {
-                            let cl_clip_margin = if cl.scale[0] > 120.0 || cl.scale[1] > 120.0 { near_plane + 18.0 } else { near_plane + 1.2 };
+                            // Only giant >180 wu ocean clusters (b30 seabed/ocean with 64-wu quads) need the 18 wu
+                            // guard-band margin; normal canyon/island clusters (edges <= 9 wu) use 1.2 wu so ~95% stay on hardware DMA!
+                            let is_giant_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
+                                || (cl.aabb_max[1] - cl.aabb_min[1]) > 180.0;
+                            let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
+                            let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
                             if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
-                                triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                    verts, cl.center, cl.scale, &frustum.planes,
+                                let ct = near_clip::draw_clipped_pack_tris(
+                                    verts, cl.center, cl.scale, &frustum.planes, cl_safe_d,
                                 );
+                                t_bsp_clip_tris += ct;
+                                triangles_drawn += ct;
                                 bound_cluster = u16::MAX;
                             } else {
                                 if cmd.cluster_idx != bound_cluster {
@@ -3235,12 +3308,16 @@ unsafe fn psp_main_inner() {
                                     ptr::null_mut(),
                                     verts.as_ptr() as *const c_void,
                                 );
-                                triangles_drawn += (verts.len() / 3) as u32;
+                                let dt = (verts.len() / 3) as u32;
+                                t_bsp_dma_tris += dt;
+                                triangles_drawn += dt;
                             }
                         }
                     }
 
                     sys::sceGuTexOffset(0.0, 0.0);
+                    let t_ft_0 = sys::sceKernelGetSystemTimeLow();
+                    us_bsp = elapsed_us(t_bsp_0, t_ft_0);
                     // Outdoor distant terrain tiles (active on Halo `a30` & `b30`)
                     if let Some((fhdr, far_tiles)) = pack_far_tiles(bytes, hdr) {
                         let (sw_out, sw_in) = if b30_ext_cin {
@@ -3253,6 +3330,8 @@ unsafe fn psp_main_inner() {
                             (50.0f32, 40.0f32)
                         } else if active_mission_id == 3 {
                             (52.0f32, 42.0f32)
+                        } else if active_mission_id == 1 && !hs_cam_active && !world.hs_vm.cinematic_active {
+                            (54.0f32, 44.0f32)
                         } else {
                             (95.0f32, 82.0f32)
                         };
@@ -3288,7 +3367,9 @@ unsafe fn psp_main_inner() {
                         let mut far_list_len = 0usize;
                         let near_cmds = &mut *(&raw mut BSP_NEAR_TILE_CMDS);
                         let mut near_cmd_cnt = 0usize;
-                        let is_bg_or_b30 = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID || active_mission_id == 3;
+                        let is_tuned_outdoor = active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                            || active_mission_id == 3
+                            || (active_mission_id == 1 && !hs_cam_active && !world.hs_vm.cinematic_active);
                         for &(ti, depth) in &ft_order[..ft_cnt] {
                             let tile = &far_tiles[ti];
                             if tile_is_far[ti] {
@@ -3298,13 +3379,13 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 65.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else { 58.0 };
+                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 65.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else if active_mission_id == 1 { 42.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_200 } else if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 { 3_800 } else { 6_000 }
+                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_200 } else if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 || active_mission_id == 1 { 3_600 } else { 6_000 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
-                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_bg_or_b30 { 16.0 } else { 10.0 }
-                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else if active_mission_id == 3 { 48.0 } else { 72.0 }));
+                                && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_tuned_outdoor { 16.0 } else { 10.0 }
+                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else if active_mission_id == 3 || active_mission_id == 1 { 48.0 } else { 72.0 }));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -3369,9 +3450,11 @@ unsafe fn psp_main_inner() {
                                     tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 1.2,
                                 );
                                 if tile_needs_clip {
-                                    triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                        verts, tile.center, tile.scale, &frustum.planes,
+                                    let ct = near_clip::draw_clipped_pack_tris(
+                                        verts, tile.center, tile.scale, &frustum.planes, 1.15f32,
                                     );
+                                    t_ft_near_tris += ct;
+                                    triangles_drawn += ct;
                                     bound_ntile = u16::MAX;
                                 } else {
                                     if ti_u16 != bound_ntile {
@@ -3390,7 +3473,9 @@ unsafe fn psp_main_inner() {
                                         ptr::null_mut(),
                                         verts.as_ptr() as *const c_void,
                                     );
-                                    triangles_drawn += (verts.len() / 3) as u32;
+                                    let dt = (verts.len() / 3) as u32;
+                                    t_ft_near_tris += dt;
+                                    triangles_drawn += dt;
                                 }
                             }
                         }
@@ -3451,7 +3536,7 @@ unsafe fn psp_main_inner() {
                                     sys::sceGuTexScale(dsc, dsc);
                                     let dt = if tile_needs_clip {
                                         tile_mat_set = false;
-                                        near_clip::draw_clipped_pack_tris(verts, tile.center, tile.scale, &frustum.planes)
+                                        near_clip::draw_clipped_pack_tris(verts, tile.center, tile.scale, &frustum.planes, 1.15f32)
                                     } else {
                                         if !tile_mat_set {
                                             sys::sceGumMatrixMode(MatrixMode::Model);
@@ -3524,6 +3609,7 @@ unsafe fn psp_main_inner() {
                             sys::sceGuEnable(GuState::CullFace);
                         }
                     }
+                    us_ft = elapsed_us(t_ft_0, sys::sceKernelGetSystemTimeLow());
 
                     // Pass 2: Draw Additive & AlphaBlend BSP batches (Battle Creek water, a30 river,
                     // b30 ocean & beach surf, waterfalls, windows) AFTER ALL opaque far_tiles terrain!
@@ -3574,10 +3660,13 @@ unsafe fn psp_main_inner() {
                                 t_bound_tex = b.texture_index;
                             }
                             if let Some(verts) = batch_vertices(bytes, b) {
-                                let cl_clip_margin = if cl.scale[0] > 120.0 || cl.scale[1] > 120.0 { near_plane + 18.0 } else { near_plane + 1.2 };
+                                let is_giant_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
+                                    || (cl.aabb_max[1] - cl.aabb_min[1]) > 180.0;
+                                let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
+                                let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
                                 if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
                                     triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                        verts, cl.center, cl.scale, &frustum.planes,
+                                        verts, cl.center, cl.scale, &frustum.planes, cl_safe_d,
                                     );
                                     t_bound_cluster = u16::MAX;
                                 } else {
@@ -3659,7 +3748,7 @@ unsafe fn psp_main_inner() {
                                 sys::sceGuTexScale(dsc, dsc);
                                 let dt = if cl_clip {
                                     mat_set = false;
-                                    near_clip::draw_clipped_pack_tris(verts, cl.center, cl.scale, &frustum.planes)
+                                    near_clip::draw_clipped_pack_tris(verts, cl.center, cl.scale, &frustum.planes, 1.15f32)
                                 } else {
                                     if !mat_set {
                                         sys::sceGumMatrixMode(MatrixMode::Model);
@@ -3796,6 +3885,7 @@ unsafe fn psp_main_inner() {
             // render armored Marines riding across from Chief in the troop bay + his FP Assault Rifle!
             persist::begin_frame(cam_pos, streamer.active_bsp as u8);
             let show_pelican_fp = active_mission_id == 3 && world.hs_vm.player_in_cryotube && !hs_cam_active;
+            let t_obj_0 = sys::sceKernelGetSystemTimeLow();
             if show_pelican_fp || !(hs_cam_active || world.hs_vm.cinematic_active) {
                 let focal_px = 272.0f32 / (2.0f32 * half_tan_y.max(0.05));
                 let (obj_tris, drawn_enemies, _unmodeled_proj) = shared_assets.draw_world_objects(
@@ -3813,9 +3903,10 @@ unsafe fn psp_main_inner() {
                     duel_overrides.as_ref(),
                     &mut texture_changes,
                 );
+                t_obj_tris = obj_tris;
                 triangles_drawn += obj_tris;
                 drawn_enemies_frame = drawn_enemies;
-                triangles_drawn += prop_renderer::draw_held_weapons(
+                let hw_t = prop_renderer::draw_held_weapons(
                     models::held_weapons(),
                     cam_pos,
                     right,
@@ -3825,7 +3916,11 @@ unsafe fn psp_main_inner() {
                     sky_abgr,
                     &mut texture_changes,
                 );
+                t_obj_tris += hw_t;
+                triangles_drawn += hw_t;
             }
+            let t_prop_0 = sys::sceKernelGetSystemTimeLow();
+            us_obj = elapsed_us(t_obj_0, t_prop_0);
 
             // --- 2c. Phase 10D: Placed Map Objects (Scenery, Cutscene Characters, Doors, Cryo Tubes, Trees, Pickups) ---
             {
@@ -3840,6 +3935,8 @@ unsafe fn psp_main_inner() {
                     if hs_cam_active { 12_500u32 } else { 10_500u32 }
                 } else if in_cin {
                     12_000u32
+                } else if active_mission_id == 1 {
+                    6_800u32
                 } else {
                     9_800u32
                 };
@@ -3859,11 +3956,15 @@ unsafe fn psp_main_inner() {
                     prop_budget,
                     &mut texture_changes,
                 );
+                t_prop_tris = p_tris;
                 triangles_drawn += p_tris;
             }
+            let t_fp_0 = sys::sceKernelGetSystemTimeLow();
+            us_prop = elapsed_us(t_prop_0, t_fp_0);
 
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
+            let tris_before_fp = triangles_drawn;
             if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
@@ -3895,6 +3996,8 @@ unsafe fn psp_main_inner() {
                 );
                 triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
             }
+            t_fp_tris = triangles_drawn - tris_before_fp;
+            us_fp = elapsed_us(t_fp_0, sys::sceKernelGetSystemTimeLow());
         }
 
         // --- 4. Step 2.10: Minimal GE Sprite HUD + Debug Sync Check ---
@@ -4047,11 +4150,11 @@ unsafe fn psp_main_inner() {
                 } else {
                     let _ = write!(
                         l1,
-                        "FPS:{:.0} C:{:.1} T:{} NR:{:.2}",
+                        "FPS:{:.0} C:{:.1} L:{:.1} T:{}",
                         fps_est,
                         cpu_sim_ms + cpu_ai_ms + cpu_list_ms,
+                        cpu_list_ms,
                         triangles_drawn,
-                        near_plane
                     );
                 }
                 font::draw_text_msx(106, 1, 0xFF60_FFFF, l1.as_str());
@@ -4139,6 +4242,34 @@ unsafe fn psp_main_inner() {
                 world.wall_crossings
             );
             debug_log_push(csv_line.as_str());
+            if debug_log_flag && (frame_idx == 10 || frame_idx == 60 || frame_idx == 120 || frame_idx == 200) {
+                let pp = prop_renderer::LAST_PROP_PROF;
+                let mut pb = halo_prof::StackBuf::<384>::new();
+                let _ = writeln!(
+                    pb,
+                    "f={} total_list={:.2}ms | near={:.2} sky={:.2}({}t) bsp={:.2}(clip:{}t dma:{}t) ft={:.2}(near:{}t far:{}t) obj={:.2}({}t) prop={:.2}({}t) fp={:.2}({}t) | prop_detail: cull={:.2} pose={:.2} skin={:.2}({}v) clip={:.2}({}t) draw={:.2} spec={}t tex={}",
+                    frame_idx, cpu_list_ms,
+                    us_to_ms(us_near), us_to_ms(us_sky), t_sky_tris,
+                    us_to_ms(us_bsp), t_bsp_clip_tris, t_bsp_dma_tris,
+                    us_to_ms(us_ft), t_ft_near_tris, far_tile_triangles,
+                    us_to_ms(us_obj), t_obj_tris,
+                    us_to_ms(us_prop), t_prop_tris,
+                    us_to_ms(us_fp), t_fp_tris,
+                    us_to_ms(pp[0]), us_to_ms(pp[1]), us_to_ms(pp[2]), pp[5],
+                    us_to_ms(pp[3]), pp[6], us_to_ms(pp[4]), pp[7], texture_changes,
+                );
+                sys::sceIoMkdir(b"ms0:/PSP/GAME/HALO/perf\0".as_ptr(), 0o777);
+                let flags = if frame_idx == 10 {
+                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+                } else {
+                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+                };
+                let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/perf/pass_breakdown.txt\0".as_ptr(), flags, 0o777);
+                if fd.0 >= 0 {
+                    sys::sceIoWrite(fd, pb.as_bytes().as_ptr() as *const c_void, pb.as_bytes().len());
+                    sys::sceIoClose(fd);
+                }
+            }
             if record_video && (frame_idx % 90) == 89 {
                 debug_log_flush();
             }
