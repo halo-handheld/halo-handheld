@@ -22,11 +22,15 @@ fn players() -> [Player; 2] {
 
 #[test]
 fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
-    let m = Movement { jump: true, melee: true, change_weapon: true, fire: true, reload: true, use_action: true, pitch: -120, right: 52, ..Movement::default() };
+    let m = Movement {
+        jump: true, melee: true, change_weapon: true, fire: true, reload: true,
+        use_action: true, throw_grenade: true, change_grenade: true,
+        pitch: -120, right: 52, ..Movement::default()
+    };
     for (sender, receiver, body, size) in [
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
-        (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 47),
+        (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 50),
         (Seat::Host, Seat::Guest, snapshot(Some(u32::MAX), players()), 227),
     ] {
         let packet = frame(body);
@@ -53,8 +57,8 @@ fn mp08c_rejects_invalid_actions_timers_floats_and_impossible_acknowledgments() 
     packet.tick = COUNTDOWN_TICKS;
     assert!(Packet::decode(host, packet.encode(guest, &mut buf).unwrap()).is_none());
     frame(Body::Input { count: 1, samples: [Movement::default(); 3] }).encode(guest, &mut buf).unwrap();
-    buf[36] = 128;
-    assert!(Packet::decode(host, &buf[..37]).is_none());
+    buf[37] = 2; // reserved high bit in u16 flags
+    assert!(Packet::decode(host, &buf[..38]).is_none());
     let valid = players();
     for bad in [
         Player { anim_phase: f32::NAN, ..valid[0] }, Player { anim_clip: 5, ..valid[0] },
@@ -134,13 +138,13 @@ fn mp08d_confirmed_ranged_feedback_has_valid_ids_and_bounded_timers() {
     let guest = ticket(Seat::Guest);
     assert_eq!(Packet::decode(guest, &buf[..len]), Some(packet));
     for offset in [37, 37 + 89] {
-        for (field, value) in [(40, 16), (75, 7), (76, 29), (77, 126), (78, 13), (79, 23), (80, 53)] {
+        for (field, value) in [(40, 32), (75, 7), (76, 29), (77, 126), (78, 13), (79, 23), (80, 53)] {
             let mut bad = buf;
             bad[offset + field] = value;
             assert_eq!(Packet::decode(guest, &bad[..len]), None);
         }
     }
-    let action = Movement { fire: true, reload: true, use_action: true, ..Movement::default() };
+    let action = Movement { fire: true, reload: true, use_action: true, throw_grenade: true, change_grenade: true, ..Movement::default() };
     assert_eq!(action.held(), Movement::default());
 }
 
@@ -187,7 +191,7 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
     // Maximum item pressure and active flights must fit together.
     use halo_net::play::projectiles::{Flight, Kind, Projectiles};
     let projectiles = Projectiles(core::array::from_fn(|i| Some(Flight {
-        kind: [Kind::Needle, Kind::Rocket, Kind::Sniper][i % 3],
+        kind: [Kind::Needle, Kind::Rocket, Kind::Sniper, Kind::FragGrenade, Kind::PlasmaGrenade][i % 5],
         owner: if i % 2 == 0 { Seat::Guest } else { Seat::Host },
         remaining: 7, position: [i as f32, -34., 0.1], velocity: [0., -4.5, 14.],
     })));
@@ -236,7 +240,7 @@ fn mp08d_projectile_wire_rejects_invalid_masks_timers_and_nonfinite_values() {
     let mut buf = [0; MAX_BYTES];
     let data = make(f).encode(host, &mut buf).unwrap();
     assert_eq!(data.len(), 253);
-    assert_eq!(data[221..226], [0, 0, 0, 8, 62]);
+    assert_eq!(data[221..226], [0, 0, 0, 8, 122]);
     let decoded = Packet::decode(guest, data).unwrap();
     assert_eq!(decoded, make(f));
     assert_eq!(decoded.encode(host, &mut [0; MAX_BYTES]).unwrap(), data);
@@ -246,7 +250,7 @@ fn mp08d_projectile_wire_rejects_invalid_masks_timers_and_nonfinite_values() {
         bad[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
         assert!(Packet::decode(guest, &bad).is_none());
     }
-    for (at, value) in [(221, 1), (224, 0), (224, 16), (225, 63), (225, 6), (225, 70), (226, 128)] {
+    for (at, value) in [(221, 1), (224, 0), (224, 16), (225, 125), (225, 10), (225, 138), (226, 128)] {
         let mut bad = data.to_vec();
         bad[at] = value;
         assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");

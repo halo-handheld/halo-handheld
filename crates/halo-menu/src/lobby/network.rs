@@ -273,7 +273,8 @@ impl<B: Backend> Network<B> {
         match step {
             Step::Idle => Ok(Step::Prepare), // Display the preflight frame before card I/O.
             Step::Prepare => {
-                let manifest = self.backend.prepare()?;
+                let mut manifest = self.backend.prepare()?;
+                manifest.profile = menu.profile;
                 if manifest.available() == 0 { return Err("NO COMPATIBLE MAPS"); }
                 if manifest.simulation == 0 { return Err("INCOMPATIBLE BUILD"); }
                 view.page = Page::Opening;
@@ -342,6 +343,7 @@ impl<B: Backend> Network<B> {
                         let peer = Peer::Host(Admission::new(content, seed));
                         let link = Link::new(adapter, peer).map_err(B::explain)?;
                         let mut room = Lobby::new();
+                        room.set_profile(Seat::Host, content.profile);
                         let map = Map::ALL.into_iter().find(|&m| content.maps[m] != 0)
                             .ok_or("NO COMPATIBLE MAPS")?;
                         room.apply_rules(Seat::Host, Rules { map, ..Rules::DUEL })
@@ -366,10 +368,12 @@ impl<B: Backend> Network<B> {
                                 .map_err(|_| "FAILED TO JOIN")?
                                 .with_loader();
                             let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
+                            let mut room = Lobby::new();
+                            room.set_profile(Seat::Guest, content.profile);
                             let mut controller = Controller::new(Seat::Guest, input);
                             controller.restrict(content);
                             controller.set_playable(self.playable);
-                            menu.room = Some((Lobby::new(), controller));
+                            menu.room = Some((room, controller));
                             view.page = Page::Contact;
                             return Ok(Step::Live(link));
                         }
@@ -446,7 +450,16 @@ impl<B: Backend> Network<B> {
                         Peer::Host(host) => {
                             controller.restrict(host.compatible());
                             if let Some(missing) = view.missing.take() {
-                                status_info = Some(self.backend.map_problem(missing).unwrap_or("MAP NOT SHARED"));
+                                status_info = Some(
+                                    self.backend.map_problem(missing)
+                                        .or_else(|| {
+                                            Map::ALL
+                                                .into_iter()
+                                                .filter(|&m| m != room.rules().map)
+                                                .find_map(|m| self.backend.map_problem(m))
+                                        })
+                                        .unwrap_or("MAP NOT SHARED"),
+                                );
                             }
                         }
                         Peer::Guest(guest) => match guest.phase() {

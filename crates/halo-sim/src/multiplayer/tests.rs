@@ -235,7 +235,11 @@ fn mp07_invalid_rules_or_unusable_starts_leave_world_intact() {
 fn mp07_supplied_scenario_starts_and_cooked_collision() {
     let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
     let packs = std::env::var("HALO_TEST_PACKS").expect("set HALO_TEST_PACKS with HALO_AUDIT_MAPS");
-    for (map, name, count) in [(Map::BattleCreek, "beavercreek", 22), (Map::BloodGulch, "bloodgulch", 16)] {
+    for (map, name, count) in [
+        (Map::BattleCreek, "beavercreek", 22),
+        (Map::BloodGulch, "bloodgulch", 16),
+        (Map::HangEmHigh, "hangemhigh", 28),
+    ] {
         let scenario = halo_tags::HaloMap::open(std::format!("{maps}/{name}.map")).unwrap();
         let locations = scenario.slayer_starts(0).unwrap();
         assert_eq!(locations.len(), count, "{name}");
@@ -1073,4 +1077,66 @@ fn mp08d_effect_remote_shield_burst_and_local_alarm_are_distinct_and_expire() {
         assert!(!guest.world().particles.iter().any(|p| p.active));
         assert_eq!(guest.world().particle_cursor, expected);
     }
+}
+
+#[test]
+fn mp08d_networked_grenade_throw_switch_and_blast_damage_sync() {
+    use pack_format::SoundId;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let ticket_h = LoadTicket { session: 8, attempt: 7, revision: 6, round: 5, digest: 4,
+                                seat: Seat::Host, rules: Rules::DUEL };
+    let pd = PreparedDuel { duel: duel(&mut wh, &tris, Seat::Host), ticket: ticket_h };
+    pd.duel.world.bipeds[0].pos = [0.0, 0.0, 0.04];
+    pd.duel.world.bipeds[1].pos = [2.2, 0.0, 0.04];
+    pd.duel.world.bipeds[1].yaw = core::f32::consts::PI;
+    pd.duel.world.bipeds[1].pitch = -1.15;
+    pd.duel.world.bipeds[1].grenades = 2;
+    pd.duel.world.bipeds[1].plasma_grenades = 2;
+    let mut host = pd.into_network();
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+
+    // Guest switches grenade type (Frag -> Plasma -> Frag), then throws a Frag toward Host.
+    let mut saw_grenade_in_flight = false;
+    let mut saw_blast_audio = false;
+    let mut host_damaged = false;
+    let mut g_now = 233u32;
+    let mut h_now = 3033u32;
+    for step in 0..110 {
+        let g_in = Movement {
+            change_grenade: step == 0 || step == 2,
+            throw_grenade: step == 4,
+            ..Movement::default()
+        };
+        if let Some(pkt) = guest.step(g_now, g_in).unwrap() {
+            host.receive(h_now, pkt);
+        }
+        if let Some(snap) = host.step(h_now, Movement::default()).unwrap() {
+            let mut buf = [0u8; halo_net::play::MAX_BYTES];
+            let wire = snap.encode(host.ticket(), &mut buf).unwrap();
+            let decoded = Packet::decode(guest.ticket(), wire).unwrap();
+            guest.receive(g_now + 10, decoded);
+        }
+        if guest.world().projectiles.iter().any(|p| p.active && p.kind == crate::ProjectileKind::FragGrenade) {
+            saw_grenade_in_flight = true;
+        }
+        if guest.world().audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FragExplode) {
+            saw_blast_audio = true;
+        }
+        if host.world().bipeds[0].shield < 75.0 || host.world().bipeds[0].health < 75.0 {
+            host_damaged = true;
+        }
+        g_now += 33;
+        h_now += 33;
+    }
+    assert_eq!(host.world().bipeds[1].grenades, 1, "host should consume guest's thrown frag");
+    assert_eq!(guest.world().bipeds[1].grenades, 1, "guest HUD should match remaining frags");
+    assert!(saw_grenade_in_flight, "guest must see thrown frag grenade flying");
+    assert!(saw_blast_audio, "guest must hear explosion impact effect");
+    assert!(host_damaged, "thrown frag must damage host across network");
 }

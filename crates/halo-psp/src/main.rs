@@ -799,6 +799,53 @@ fn save_controls_bin(cfg: &ControlsConfig) {
     }
 }
 
+fn load_profile_bin() -> pack_format::campaign::PlayerProfile {
+    use pack_format::campaign::{PlayerProfile, PROFILE_FILE_SIZE};
+    let mut raw = [0u8; PROFILE_FILE_SIZE];
+    unsafe {
+        let fd = sys::sceIoOpen(
+            b"ms0:/PSP/GAME/HALO/profile.bin\0".as_ptr(),
+            IoOpenFlags::RD_ONLY,
+            0o777,
+        );
+        if fd.0 >= 0 {
+            let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
+            sys::sceIoClose(fd);
+            if n as usize == raw.len() {
+                if let Some(p) = PlayerProfile::decode_file(&raw) {
+                    return p;
+                }
+            }
+        }
+        // Fallback: seed initial profile name from PSP XMB system nickname
+        let mut nick = [0u8; 32];
+        if sys::sceUtilityGetSystemParamString(
+            sys::SystemParamId::StringNickname,
+            nick.as_mut_ptr(),
+            nick.len() as i32,
+        ) == 0
+        {
+            return PlayerProfile::from_bytes(&nick, 0);
+        }
+    }
+    PlayerProfile::DEFAULT
+}
+
+fn save_profile_bin(profile: pack_format::campaign::PlayerProfile) {
+    let raw = profile.encode_file();
+    unsafe {
+        let fd = sys::sceIoOpen(
+            b"ms0:/PSP/GAME/HALO/profile.bin\0".as_ptr(),
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+            0o777,
+        );
+        if fd.0 >= 0 {
+            sys::sceIoWrite(fd, raw.as_ptr() as *const c_void, raw.len());
+            sys::sceIoClose(fd);
+        }
+    }
+}
+
 fn apply_controls_to_world(world: &mut World, cfg: &ControlsConfig) {
     world.controls = cfg.table;
     world.aim_assist_mode = cfg.aim_assist;
@@ -1323,6 +1370,9 @@ unsafe fn psp_main_inner() {
         MenuScreen::None
     };
     let mut menu = MenuState::new(start_screen, installed_mask, has_chk);
+    let loaded_profile = load_profile_bin();
+    menu.set_profile(loaded_profile);
+    hud::set_mp_profiles(loaded_profile, None);
     // Exclusive to the main thread for this game lifetime. Keep card scratch
     // out of the PSP stack and separate from live mission and rendering data.
     static mut MP_SCRATCH: mp_backend::Scratch = mp_backend::Scratch::new();
@@ -1492,6 +1542,11 @@ unsafe fn psp_main_inner() {
         } else {
             menu.update_with_stick(pad_tick.buttons, pad_tick.lx, pad_tick.ly, &mut controls_cfg, in_any_cutscene)
         };
+        if menu.profile_dirty {
+            menu.profile_dirty = false;
+            save_profile_bin(menu.profile);
+            hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
+        }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
         if let MenuAction::StartMission(id, diff) = menu_act {
@@ -1696,6 +1751,7 @@ unsafe fn psp_main_inner() {
                     let prop_need = match ticket.rules.map {
                         halo_net::lobby::Map::BattleCreek => 2560 * 1024,
                         halo_net::lobby::Map::BloodGulch => 4096 * 1024,
+                        halo_net::lobby::Map::HangEmHigh => 3200 * 1024,
                     };
                     let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
                     if drained && !shared_buf_ptr.is_null() && prop_slab_opt.is_some() {
@@ -1775,7 +1831,7 @@ unsafe fn psp_main_inner() {
                                 tile_is_far = [false; 256];
                                 active_mission_id = m.id;
                                 menu.active_mission_id = m.id;
-                                map_tag = match m.id { 10 => "BG", 11 => "BC", _ => "MP" };
+                                map_tag = match m.id { 10 => "BG", 11 => "BC", 12 => "HH", _ => "MP" };
                                 duel_session = mp_session::DuelSession::WaitingConfirm {
                                     duel: prepared.into_network(),
                                     ticket,
@@ -1809,6 +1865,7 @@ unsafe fn psp_main_inner() {
                 if confirmed {
                     let old = core::mem::replace(&mut duel_session, mp_session::DuelSession::Idle);
                     if let mp_session::DuelSession::WaitingConfirm { duel, ticket } = old {
+                        hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
                         duel_session = mp_session::DuelSession::Playing {
                             duel,
                             ticket,

@@ -23,7 +23,34 @@ use halo_sim::script::{
 use halo_sim::controls::{button_name, Action, BindingTable};
 use halo_sim::{sim_sin_cos, WeaponKind, World};
 use pack_format::campaign::mission_by_id;
+use pack_format::campaign::{MP_COLOR_COUNT, MP_COLOR_NAMES, PlayerProfile};
 use pack_format::hud_pack::HudSpriteId;
+
+static mut LOCAL_PROFILE: PlayerProfile = PlayerProfile::DEFAULT;
+static mut DUEL_PROFILES: [PlayerProfile; 2] = [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT];
+
+/// Update active player profile names/colors displayed in HUD nametags, scoreboards, and countdowns.
+pub fn set_mp_profiles(local: PlayerProfile, duel: Option<[PlayerProfile; 2]>) {
+    unsafe {
+        *core::ptr::addr_of_mut!(LOCAL_PROFILE) = local;
+        if let Some(dp) = duel {
+            *core::ptr::addr_of_mut!(DUEL_PROFILES) = dp;
+        }
+    }
+}
+
+fn mp_seat_name(bi: usize, is_ad_hoc_duel: bool, player_index: usize, name_id: u8) -> &'static str {
+    use pack_format::campaign::MP_BOT_NAMES;
+    unsafe {
+        if is_ad_hoc_duel && bi < 2 {
+            (*core::ptr::addr_of!(DUEL_PROFILES))[bi].as_str()
+        } else if bi == player_index {
+            (*core::ptr::addr_of!(LOCAL_PROFILE)).as_str()
+        } else {
+            MP_BOT_NAMES[(name_id as usize) % MP_BOT_NAMES.len()]
+        }
+    }
+}
 use psp::sys::{self, BlendFactor, BlendOp, GuState};
 
 // Classic Halo CE ABGR (`0xAABBGGRR`) visor palette
@@ -720,7 +747,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         && world.bipeds[0].is_player
                         && world.bipeds[1].is_player;
                     let hover_name = if is_ad_hoc_duel {
-                        if world.player_index == 0 { "GUEST" } else { "HOST" }
+                        let remote_idx = 1usize.saturating_sub(world.player_index);
+                        mp_seat_name(remote_idx, true, world.player_index, world.reticle_hover_name_id)
                     } else {
                         MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
                     };
@@ -1425,16 +1453,7 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
             && world.mp_config.team2_bots == 0
             && world.bipeds[0].is_player
             && world.bipeds[1].is_player;
-        let pname = if is_ad_hoc_duel && bi < 2 {
-            match (bi, bi == world.player_index) {
-                (0, true) => "HOST (YOU)",
-                (0, false) => "HOST",
-                (1, true) => "GUEST (YOU)",
-                _ => "GUEST",
-            }
-        } else {
-            MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()]
-        };
+        let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
         let mut sbuf = StackBuf::<8>::new();
         let _ = write!(&mut sbuf, "{}", b.kills);
 
@@ -1527,11 +1546,8 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
             let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
         }
     } else if world.mp_winner >= 0 {
-        let wn = if is_ad_hoc_duel {
-            if world.mp_winner == 0 { "HOST" } else { "GUEST" }
-        } else {
-            MP_BOT_NAMES[(world.bipeds[world.mp_winner as usize].name_id as usize) % MP_BOT_NAMES.len()]
-        };
+        let widx = world.mp_winner as usize;
+        let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
         let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
     } else if is_ad_hoc_duel {
         let _ = write!(hdr, "AD HOC 1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
@@ -1550,16 +1566,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let b = &world.bipeds[bi];
         let y = 66 + (row_height - 10) / 2 + (r as i16) * row_height;
         let tcol = if bi == world.player_index { 0xFF40_EEFF } else { 0xF0FF_ECE0 };
-        let pname = if is_ad_hoc_duel && bi < 2 {
-            match (bi, bi == world.player_index) {
-                (0, true) => "HOST (YOU)",
-                (0, false) => "HOST",
-                (1, true) => "GUEST (YOU)",
-                _ => "GUEST",
-            }
-        } else {
-            MP_BOT_NAMES[(b.name_id as usize) % MP_BOT_NAMES.len()]
-        };
+        let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
         let tname = MP_COLOR_NAMES[cidx];
         draw_text_hud_compact(58, y, tcol, pname);
@@ -1627,13 +1634,17 @@ pub unsafe fn draw_duel_overlay(
             }
             let mw = measure_text(msg.as_str(), false);
             draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
-            let role = if seat == halo_net::lobby::Seat::Host {
-                "AD HOC 1V1  -  HOST (RED)"
+            let seat_idx = seat as usize;
+            let p_prof = unsafe { DUEL_PROFILES[seat_idx.min(1)] };
+            let col_name = MP_COLOR_NAMES[(p_prof.ffa_color as usize) % MP_COLOR_COUNT];
+            let mut role = StackBuf::<48>::new();
+            if seat == halo_net::lobby::Seat::Host {
+                let _ = write!(role, "{} (HOST)  -  {}", p_prof.as_str(), col_name);
             } else {
-                "AD HOC 1V1  -  GUEST (BLUE)"
-            };
-            let rw = measure_text(role, false);
-            draw_text_hud_compact((480 - rw) / 2, 134, HALO_CYAN_BRIGHT, role);
+                let _ = write!(role, "{}  -  {}", p_prof.as_str(), col_name);
+            }
+            let rw = measure_text(role.as_str(), false);
+            draw_text_hud_compact((480 - rw) / 2, 134, HALO_CYAN_BRIGHT, role.as_str());
         }
         PlayPhase::Results => {
             draw_mp_scoreboard(world);

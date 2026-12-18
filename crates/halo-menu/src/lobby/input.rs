@@ -45,6 +45,7 @@ pub struct Controller {
     draft: Rules,
     draft_revision: u32,
     available_maps: u16,
+    last_missing_map: Option<super::Map>,
     network: Option<Manifest>,
     playable: bool,
 }
@@ -57,9 +58,13 @@ impl Controller {
         pad.pressed(entry.buttons, entry.lx, entry.ly, true);
         Self {
             seat, pad, page: Page::Room, cursor: 0,
-            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX, network: None,
-            playable: false,
+            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
+            last_missing_map: None, network: None, playable: false,
         }
+    }
+
+    pub(super) fn last_missing_map(&self) -> Option<super::Map> {
+        self.last_missing_map
     }
 
     pub fn with_available_maps(mut self, mask: u16) -> Self {
@@ -215,9 +220,32 @@ impl Controller {
             Row::Map | Row::Mode | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
                 if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
                 let mut next = self.draft;
-                adjust(&mut next, row, !cross && horizontal == btn::LEFT);
-                if self.available_maps & (next.map.mask()) == 0 {
-                    return Effect::Blocked(Block::MapUnavailable);
+                let left = !cross && horizontal == btn::LEFT;
+                if row == Row::Map {
+                    let mut cand = next.map;
+                    let mut found = None;
+                    let mut first_missing = None;
+                    for _ in 1..super::Map::ALL.len() {
+                        cand = if left { cand.prev() } else { cand.next() };
+                        if self.available_maps & cand.mask() != 0 {
+                            found = Some(cand);
+                            break;
+                        } else if first_missing.is_none() {
+                            first_missing = Some(cand);
+                        }
+                    }
+                    let Some(chosen) = found else {
+                        self.last_missing_map = first_missing;
+                        return Effect::Blocked(Block::MapUnavailable);
+                    };
+                    self.last_missing_map = None;
+                    next.map = chosen;
+                } else {
+                    adjust(&mut next, row, left);
+                    if self.available_maps & (next.map.mask()) == 0 {
+                        self.last_missing_map = Some(next.map);
+                        return Effect::Blocked(Block::MapUnavailable);
+                    }
                 }
                 if self.network.is_some_and(|m| !m.capabilities.supports(next)) {
                     return Effect::Unsupported;

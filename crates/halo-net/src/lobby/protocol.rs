@@ -15,12 +15,12 @@ pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
 use super::{Bots, LoadFailure, LoadStage, Rules};
-use pack_format::campaign::{Difficulty, MpMode};
+use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
 pub const VERSION: u8 = 1;
 const HEADER: usize = 24;
-pub const MAX_PACKET: usize = HEADER + 13;
+pub const MAX_PACKET: usize = HEADER + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -43,7 +43,13 @@ pub enum Message {
     Hello(Manifest),
     Offer(Rules),
     Accept,
-    State { rules: Rules, host_ready: bool, guest_ready: bool },
+    State {
+        rules: Rules,
+        host_ready: bool,
+        guest_ready: bool,
+        host_profile: PlayerProfile,
+        guest_profile: PlayerProfile,
+    },
     Ready(bool),
     Leave,
     Reject(Refusal),
@@ -114,18 +120,22 @@ impl Packet {
                 data[..4].copy_from_slice(&m.simulation.to_le_bytes());
                 data[4..8].copy_from_slice(&m.maps[Map::BattleCreek].to_le_bytes());
                 data[8..12].copy_from_slice(&m.maps[Map::BloodGulch].to_le_bytes());
-                data[12] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
-                (1, 13)
+                data[12..16].copy_from_slice(&m.maps[Map::HangEmHigh].to_le_bytes());
+                data[16] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
+                data[17..30].copy_from_slice(&m.profile.to_wire());
+                (1, 30)
             }
             Message::Offer(r) => {
                 data[..5].copy_from_slice(&write_rules(r)?);
                 (2, 5)
             }
             Message::Accept => (3, 0),
-            Message::State { rules, host_ready, guest_ready } => {
+            Message::State { rules, host_ready, guest_ready, host_profile, guest_profile } => {
                 data[..5].copy_from_slice(&write_rules(rules)?);
                 data[5] = host_ready as u8 | ((guest_ready as u8) << 1);
-                (4, 6)
+                data[6..19].copy_from_slice(&host_profile.to_wire());
+                data[19..32].copy_from_slice(&guest_profile.to_wire());
+                (4, 32)
             }
             Message::Ready(ready) => { data[0] = ready as u8; (5, 1) }
             Message::Leave => (6, 0),
@@ -175,21 +185,28 @@ impl Packet {
         // Every indexed read below follows an exact header or payload size check.
         let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
         let message = match (bytes[5], data.len()) {
-            (1, 13) => {
-                if data[12] & !3 != 0 { return Err(Error::Fields); }
+            (1, 30) => {
+                if data[16] & !3 != 0 { return Err(Error::Fields); }
+                let profile = PlayerProfile::from_wire(&data[17..30]).ok_or(Error::Fields)?;
                 Message::Hello(Manifest {
-                    simulation: word(24), maps: Maps::new(word(28), word(32)),
-                    capabilities: Capabilities { team_slayer: data[12] & 1 != 0, bots: data[12] & 2 != 0 },
+                    simulation: word(24),
+                    maps: Maps::new(word(28), word(32), word(36)),
+                    capabilities: Capabilities { team_slayer: data[16] & 1 != 0, bots: data[16] & 2 != 0 },
+                    profile,
                 })
             }
             (2, 5) => Message::Offer(read_rules(data)?),
             (3, 0) => Message::Accept,
-            (4, 6) => {
+            (4, 32) => {
                 if data[5] & !3 != 0 { return Err(Error::Fields); }
+                let host_profile = PlayerProfile::from_wire(&data[6..19]).ok_or(Error::Fields)?;
+                let guest_profile = PlayerProfile::from_wire(&data[19..32]).ok_or(Error::Fields)?;
                 Message::State {
                     rules: read_rules(data)?,
                     host_ready: data[5] & 1 != 0,
                     guest_ready: data[5] & 2 != 0,
+                    host_profile,
+                    guest_profile,
                 }
             }
             (5, 1) if data[0] <= 1 => Message::Ready(data[0] != 0),

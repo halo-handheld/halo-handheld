@@ -16,6 +16,11 @@ impl Particle {
 impl World {
     pub(super) fn step_particles(&mut self) {
         for pt in &mut self.particles { pt.advance(); }
+        for vb in &mut self.visual_bolts {
+            if !vb.active { continue; }
+            for k in 0..3 { vb.pos[k] += vb.vel[k] * DT; }
+            if vb.ttl_ticks > 1 { vb.ttl_ticks -= 1; } else { vb.active = false; }
+        }
     }
 
     pub(super) fn catch_up_particles(&mut self, ticks: u32) {
@@ -24,6 +29,14 @@ impl World {
             // No loop proportional to a remote tick gap.
             if ticks > pt.ttl_ticks as u32 { pt.active = false; }
             else { for _ in 0..ticks { pt.advance(); } }
+        }
+        for vb in self.visual_bolts.iter_mut().filter(|v| v.active) {
+            if ticks >= vb.ttl_ticks as u32 { vb.active = false; }
+            else {
+                let dt_all = DT * (ticks as f32);
+                for k in 0..3 { vb.pos[k] += vb.vel[k] * dt_all; }
+                vb.ttl_ticks = vb.ttl_ticks.saturating_sub(ticks as u8);
+            }
         }
     }
 

@@ -1,21 +1,21 @@
 //! Shared pad handling for preview and connected rooms.
 use super::input::{Controller, Effect};
-use super::{Lobby, Rules, Seat};
+use super::{Lobby, Map, Rules, Seat};
 use crate::{MenuScreen, MenuSfx, MenuState};
-use pack_format::campaign::{BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID};
 use pack_format::InputTick;
 
 impl MenuState {
     pub(crate) fn open_lobby(&mut self, entry: InputTick) {
         let mask = self.installed_missions_mask;
+        let Some(map) = Map::ALL.into_iter().find(|&m| mask & m.mask() != 0) else {
+            self.set_status("INSTALL A MULTIPLAYER MAP FIRST");
+            self.last_sfx = MenuSfx::Error;
+            return;
+        };
         let mut room = Lobby::new();
-        if mask & (1 << BATTLE_CREEK_MISSION_ID) == 0 {
-            if mask & (1 << BLOOD_GULCH_MISSION_ID) == 0 {
-                self.set_status("INSTALL A MULTIPLAYER MAP FIRST");
-                self.last_sfx = MenuSfx::Error;
-                return;
-            }
-            let rules = Rules { map: super::Map::BloodGulch, ..Rules::DUEL };
+        room.set_profile(Seat::Host, self.profile);
+        if map != Rules::DUEL.map {
+            let rules = Rules { map, ..Rules::DUEL };
             if room.apply_rules(Seat::Host, rules).is_err() {
                 self.last_sfx = MenuSfx::Error;
                 return;
@@ -69,7 +69,9 @@ impl MenuState {
             Effect::Blocked(reason) => {
                 if reason == super::Block::MapUnavailable {
                     if let Some(display) = &mut self.network {
-                        display.missing = Some(room.rules().map.other());
+                        display.missing = controller
+                            .last_missing_map()
+                            .or_else(|| Some(room.rules().map.other()));
                     }
                 }
                 self.set_status(super::view::block_message(reason));

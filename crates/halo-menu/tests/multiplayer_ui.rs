@@ -112,7 +112,7 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
         if pack.is_some() { check_layout(m, pack.as_deref()); }
     };
     let mut m = home(BOTH);
-    for _ in 0..4 { check(&m); tap(&mut m, DOWN); }
+    for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
     tap(&mut m, DOWN);
     tap(&mut m, CROSS);
     for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
@@ -130,4 +130,76 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
     check(&m);
     tap(&mut m, DOWN);
     check(&m);
+}
+
+#[test]
+fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
+    use pack_format::campaign::{HANG_EM_HIGH_MISSION_ID as HANG, PlayerProfile};
+    let pack = std::env::var_os("HALO_TEST_PACKS")
+        .map(|dir| std::fs::read(std::path::Path::new(&dir).join("ui/ui.hpak")).unwrap());
+    let check = |m: &MenuState| {
+        check_layout(m, None);
+        if pack.is_some() { check_layout(m, pack.as_deref()); }
+    };
+
+    let all_maps = BOTH | (1 << HANG);
+    let mut m = home(all_maps);
+    // Navigate to PLAYER PROFILE (index 3) and enter it
+    for _ in 0..3 { tap(&mut m, DOWN); }
+    tap(&mut m, CROSS);
+    assert_eq!(m.screen, MenuScreen::PlayerProfile);
+
+    // Cycle preset name via Triangle -> MASTER CHIEF (12 chars max!)
+    tap(&mut m, TRIANGLE);
+    assert_eq!(m.profile.as_str(), "MASTER CHIEF");
+    assert!(m.profile_dirty);
+
+    // Edit FFA color (row 1): Red -> Blue -> Green
+    tap(&mut m, DOWN);
+    tap(&mut m, RIGHT);
+    tap(&mut m, RIGHT);
+    assert_eq!(m.profile.ffa_color, 2);
+
+    // Edit name inline via Cross + Square (backspace) + Cross
+    tap(&mut m, UP);
+    tap(&mut m, CROSS);
+    assert!(m.editing_name);
+    tap(&mut m, TRIANGLE); // PLAYER 1
+    tap(&mut m, CROSS);
+    assert!(!m.editing_name);
+    assert_eq!(m.profile.as_str(), "PLAYER 1");
+
+    // Set max-length 12-char host name and enter Ad Hoc Lobby
+    m.set_profile(PlayerProfile::from_str_with_color("MASTER CHIEF", 5));
+    tap(&mut m, CIRCLE);
+    assert_eq!((m.screen, m.cursor), (MenuScreen::MultiplayerHome, 3));
+    check(&m);
+
+    // Open Host Ad Hoc Lobby (index 1)
+    tap(&mut m, UP);
+    tap(&mut m, UP);
+    tap(&mut m, CROSS);
+    assert_eq!(m.screen, MenuScreen::AdHocLobby);
+    // Simulate a Guest joining with a 12-char name too!
+    {
+        let room = m.lobby_mut().unwrap();
+        room.set_guest_present(true);
+        room.set_profile(halo_menu::lobby::Seat::Guest, PlayerProfile::from_str_with_color("NOBLE SIX 12", 3));
+    }
+    check(&m);
+    assert!(has(&m, "MASTER CHIEF (HOST)"), "host must show Name (HOST)");
+    assert!(has(&m, "NOBLE SIX 12"), "guest must show Name without parentheses");
+    assert!(!has(&m, "NOBLE SIX 12 (GUEST)"), "guest must not have parentheses");
+
+    // Cycle across all 3 maps: Battle Creek -> Blood Gulch -> Hang 'Em High -> Battle Creek
+    for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
+    assert!(has(&m, "BATTLE CREEK"));
+    tap(&mut m, RIGHT);
+    assert!(has(&m, "BLOOD GULCH"));
+    check(&m);
+    tap(&mut m, RIGHT);
+    assert!(has(&m, "HANG 'EM HIGH"));
+    check(&m);
+    tap(&mut m, RIGHT);
+    assert!(has(&m, "BATTLE CREEK"));
 }

@@ -30,6 +30,7 @@ impl From<ControlValues> for Movement {
             yaw: axis(cv.look_yaw), pitch: axis(cv.look_pitch),
             jump: cv.jump, crouch: cv.crouch, melee: cv.melee, change_weapon: cv.change_weapon,
             fire: cv.fire, reload: cv.reload, use_action: cv.use_action,
+            throw_grenade: cv.throw_grenade, change_grenade: cv.change_grenade,
         }
     }
 }
@@ -42,6 +43,7 @@ impl From<Movement> for ControlValues {
             look_yaw: axis(input.yaw), look_pitch: axis(input.pitch),
             jump: input.jump, crouch: input.crouch, melee: input.melee, change_weapon: input.change_weapon,
             fire: input.fire, reload: input.reload, use_action: input.use_action,
+            throw_grenade: input.throw_grenade, change_grenade: input.change_grenade,
             ..ControlValues::default()
         }
     }
@@ -209,12 +211,16 @@ impl<'a> DuelLoad<'a> {
             room.finish_load(ticket, Err(LoadFailure::Content), now);
             return Err(LoadFailure::Content);
         }
-        let duel = checked.map_err(DuelError::InvalidStarts)
+        let mut duel = checked.map_err(DuelError::InvalidStarts)
             .and_then(|(base, table)| Duel::from_parts(world, ticket.rules, ticket.seat, base, table, self.props))
             .map_err(|_| {
                 room.finish_load(ticket, Err(LoadFailure::Content), now);
                 LoadFailure::Content
             })?;
+        duel.set_armor_colors([
+            room.profile(Seat::Host).ffa_color,
+            room.profile(Seat::Guest).ffa_color,
+        ]);
         room.finish_load(ticket, Ok(actual), now);
         Ok(Some(PreparedDuel { duel, ticket }))
     }
@@ -238,6 +244,7 @@ pub struct Duel<'a> {
     col: CollisionWorld<'a>,
     humans: [Human; 2],
     footsteps: [u8; 2],
+    armor_colors: [u8; 2],
     starts: Starts,
     items: items::Items,
     effects: halo_net::play::effects::Effects,
@@ -300,7 +307,19 @@ impl<'a> Duel<'a> {
             Human { next_start: index + 1, ..Human::default() }
         });
         items.install(world, col);
-        Ok(Self { world, col, humans, starts, items, footsteps: [0; 2], effects: Default::default() })
+        Ok(Self {
+            world, col, humans, starts, items,
+            footsteps: [0; 2], armor_colors: [0, 1], effects: Default::default(),
+        })
+    }
+
+    pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        self.armor_colors = [colors[0] % cap, colors[1] % cap];
+        self.world.bipeds[0].armor_color = self.armor_colors[0];
+        self.world.bipeds[1].armor_color = self.armor_colors[1];
+        self.world.mp_config.team1_color = self.armor_colors[0];
+        self.world.mp_config.team2_color = self.armor_colors[1];
     }
 
     pub fn world(&self) -> &World { self.world }
@@ -349,7 +368,11 @@ impl<'a> Duel<'a> {
             } else { *timer -= 1; }
             // Keep counting down through death, including the losing frame.
             b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
-            if b.health <= 0. || w.mp_winner >= 0 { continue; }
+            b.throw_anim_ticks = b.throw_anim_ticks.saturating_sub(1);
+            if b.health <= 0. || w.mp_winner >= 0 {
+                b.grenade_cd = b.grenade_cd.saturating_sub(1);
+                continue;
+            }
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
             let mut controls = ControlValues::from(input);
@@ -364,6 +387,10 @@ impl<'a> Duel<'a> {
             if action.hit {
                 h.shots.hits = h.shots.hits.wrapping_add(1);
                 if i != w.player_index { incoming_hit(w); }
+            }
+            if w.mp_winner < 0 {
+                let can_throw = projectiles::has_grenade_capacity(w);
+                w.player_grenade(i, controls, eye, col, can_throw);
             }
             if input.melee && w.mp_winner < 0 {
                 let (sy, cy) = facing[i];
@@ -420,6 +447,7 @@ impl<'a> Duel<'a> {
         let Some((index, start)) = self.starts.pick(h.next_start, occupied) else { return };
         let kills = b.kills;
         *b = spawn(seat, start);
+        b.armor_color = self.armor_colors[i];
         b.kills = kills;
         b.deaths = h.deaths;
         h.next_start = index + 1;

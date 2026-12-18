@@ -152,7 +152,7 @@ fn mp08a_preflight_rejects_stale_truncated_or_swapped_starts_per_map() {
         });
         let packs = prepare();
         assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().reason, Failure::Starts(expected), "{fault}");
-        assert_eq!(packs.manifest().available(), Map::BloodGulch.mask());
+        assert_eq!(packs.manifest().available(), Map::BloodGulch.mask() | Map::HangEmHigh.mask());
     }
 }
 
@@ -186,7 +186,11 @@ fn mp08a_source_to_pack_to_lobby_and_duel_for_both_installed_maps() {
     let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
     let packs = std::env::var_os("HALO_TEST_PACKS").expect("set HALO_TEST_PACKS with HALO_AUDIT_MAPS");
     install(Some(packs.into()));
-    for (map, count) in [(Map::BattleCreek, 22), (Map::BloodGulch, 16)] {
+    for (map, count) in [
+        (Map::BattleCreek, 22),
+        (Map::BloodGulch, 16),
+        (Map::HangEmHigh, 28),
+    ] {
         let id = map as u8;
         let code = mission_by_id(id).code;
         let scenario = halo_tags::HaloMap::open(format!("{maps}/{code}.map")).unwrap();

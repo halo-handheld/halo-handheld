@@ -275,6 +275,108 @@ pub unsafe fn draw_menu(
                 }
             });
         }
+        MenuScreen::PlayerProfile => {
+            use pack_format::campaign::{
+                MpMode, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, PROFILE_NAME_MAX,
+            };
+            draw_screen_header("PLAYER PROFILE");
+
+            let cidx = (menu.profile.ffa_color as usize) % MP_COLOR_COUNT;
+            let armor_abgr = MP_COLOR_ABGR[cidx];
+
+            // Left panel: Callsign editor + Default FFA Armor Color + Save & Back
+            draw_halo_panel(16, 46, 290, 232);
+            let row_boxes: [(i16, i16); 3] = [(58, 104), (112, 156), (170, 196)];
+            let (by0, by1) = row_boxes[menu.cursor.min(2)];
+            draw_selection_bar(22, by0, 284, by1);
+
+            // Row 0: Callsign / Player Name
+            let name_col = if menu.cursor == 0 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_small(30, 62, COL_HALO_HEADER, if menu.editing_name { "EDIT CALLSIGN" } else { "PLAYER NAME" });
+            if menu.editing_name {
+                // Draw interactive 12-slot arcade character boxes
+                begin_2d();
+                for slot in 0..PROFILE_NAME_MAX {
+                    let sx = 30 + (slot as i16) * 20;
+                    let sy = 80i16;
+                    let active = slot == menu.name_cursor;
+                    let bg = if active { 0xC8FF_C040 } else if slot < menu.name_draft_len { 0x8030_1808 } else { 0x4818_0C04 };
+                    draw_rect(sx, sy, sx + 17, sy + 18, bg);
+                    if active {
+                        draw_rect(sx, sy - 2, sx + 17, sy, COL_HALO_GOLD);
+                        draw_rect(sx, sy + 18, sx + 17, sy + 20, COL_HALO_GOLD);
+                    }
+                }
+                end_2d();
+                for slot in 0..PROFILE_NAME_MAX {
+                    let sx = 30 + (slot as i16) * 20;
+                    let ch = if slot < menu.name_draft_len {
+                        menu.name_draft[slot]
+                    } else if slot == menu.name_cursor {
+                        b'_'
+                    } else {
+                        0
+                    };
+                    if ch != 0 {
+                        let tmp = [ch];
+                        let s = core::str::from_utf8(&tmp).unwrap_or(" ");
+                        let col = if slot == menu.name_cursor { COL_HALO_SEL_TEXT } else { COL_HALO_GOLD };
+                        draw_text_small(sx + 4, 83, col, s);
+                    }
+                }
+            } else {
+                draw_text_large(30, 79, if menu.cursor == 0 { COL_HALO_GOLD } else { name_col }, menu.profile.as_str());
+            }
+
+            // Row 1: Default FFA Armor Color
+            let col_lbl = if menu.cursor == 1 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_small(30, 116, COL_HALO_HEADER, "DEFAULT FFA COLOR");
+            begin_2d();
+            draw_rect(30, 134, 52, 148, 0xFFFF_FFFF);
+            draw_rect(32, 136, 50, 146, armor_abgr);
+            end_2d();
+            let mut cbuf = StackBuf::<24>::new();
+            let _ = write!(cbuf, "< {} >", MP_COLOR_NAMES[cidx]);
+            draw_text_small(60, 135, if menu.cursor == 1 { COL_HALO_GOLD } else { col_lbl }, cbuf.as_str());
+
+            // Row 2: Save & Back
+            let back_col = if menu.cursor == 2 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_large(30, 174, back_col, "SAVE & BACK");
+
+            if !menu.status_str().is_empty() {
+                draw_text_small(30, 210, COL_HALO_GOLD, menu.status_str());
+            }
+
+            // Right panel: Spartan Profile Badge Preview
+            draw_halo_panel(298, 46, 466, 232);
+            draw_text_small(310, 56, COL_HALO_HEADER, "SPARTAN ID");
+            begin_2d();
+            draw_rect(314, 76, 450, 144, 0x90FF_D060);
+            draw_rect(316, 78, 448, 142, 0xD820_1006);
+            // Bold Spartan armor color stripe
+            draw_rect(320, 82, 444, 138, armor_abgr & 0x00FF_FFFF | 0x5800_0000);
+            draw_rect(320, 82, 330, 138, armor_abgr);
+            end_2d();
+            if crate::hud_assets::begin_hud_atlas() {
+                crate::hud::draw_mp_gametype_badge(362, 92, MpMode::SlayerFfa, menu.profile.ffa_color);
+                crate::hud_assets::end_hud_atlas();
+            }
+            let preview_name = if menu.editing_name { menu.name_draft_str() } else { menu.profile.as_str() };
+            let pw = measure_text(preview_name, true);
+            let px = (382 - pw / 2).clamp(306, 456 - pw.max(1));
+            draw_text_large(px, 154, COL_HALO_SEL_TEXT, preview_name);
+            let mut abuf = StackBuf::<24>::new();
+            let _ = write!(abuf, "ARMOR: {}", MP_COLOR_NAMES[cidx]);
+            draw_text_small(312, 182, armor_abgr, abuf.as_str());
+            draw_text_small(308, 202, COL_HALO_MUTED, "USED IN FFA & AD HOC");
+
+            let footer = if menu.editing_name {
+                "[UP/DN] CHAR  [L/R] SLOT  [SQ] DEL  [TRI] PRESET  [X] DONE"
+            } else {
+                "[X] EDIT / SELECT   [L/R] COLOR   [TRI] PRESET   [O] BACK"
+            };
+            draw_text_small(18, 250, COL_HALO_MUTED, footer);
+        }
         MenuScreen::MultiplayerSelect => {
             use pack_format::campaign::{
                 MpMatchConfig, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID,

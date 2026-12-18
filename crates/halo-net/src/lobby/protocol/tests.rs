@@ -2,7 +2,10 @@ use super::*;
 use crate::lobby::{Lobby, Seat};
 
 const BUILD: Manifest = Manifest {
-    simulation: 7, maps: Maps::new(11, 10), capabilities: Capabilities::ALL,
+    simulation: 7,
+    maps: Maps::new(11, 10, 12),
+    capabilities: Capabilities::ALL,
+    profile: PlayerProfile::DEFAULT,
 };
 const A: u16 = 12;
 const B: u16 = 14;
@@ -53,7 +56,13 @@ fn golden_bytes_round_trip_and_reject_every_truncation() {
     for message in [
         Message::Hello(BUILD), Message::Offer(Rules::DUEL), Message::Offer(teams),
         Message::Accept, Message::Ready(false), Message::Leave,
-        Message::State { rules: teams, host_ready: false, guest_ready: true },
+        Message::State {
+            rules: teams,
+            host_ready: false,
+            guest_ready: true,
+            host_profile: PlayerProfile::DEFAULT,
+            guest_profile: PlayerProfile::GUEST_DEFAULT,
+        },
         Message::Reject(Refusal::Full), Message::Reject(Refusal::Closed),
         Message::Reject(Refusal::Simulation), Message::Reject(Refusal::Map),
         Message::Reject(Refusal::UnsupportedRules),
@@ -104,9 +113,9 @@ fn strict_rules_and_reserved_bits() {
     buf[25] = 1;
     buf[27] = 1;
     assert_eq!(Packet::decode(&buf[..len]), Err(Error::Rules));
-    hello().encode(&mut buf).unwrap();
-    buf[36] = 4;
-    assert_eq!(Packet::decode(&buf), Err(Error::Fields));
+    let hlen = hello().encode(&mut buf).unwrap().len();
+    buf[24 + 16] = 4;
+    assert_eq!(Packet::decode(&buf[..hlen]), Err(Error::Fields));
 }
 
 #[test]
@@ -135,14 +144,14 @@ fn incompatible_peers_do_not_reserve_the_seat() {
     let mut room = Lobby::new();
     for (manifest, reason) in [
         (Manifest { simulation: 8, ..BUILD }, Refusal::Simulation),
-        (Manifest { maps: Maps::new(0, 10), ..BUILD }, Refusal::Map),
-        (Manifest { maps: Maps::new(88, 10), ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(0, 10, 12), ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(88, 10, 12), ..BUILD }, Refusal::Map),
     ] {
         let p = Packet { message: Message::Hello(manifest), ..hello() };
         let refusal = send(&mut host, &mut room, B, 0, p).unwrap().unwrap();
         assert_eq!(refusal.message, Message::Reject(reason));
     }
-    let limited = Manifest { capabilities: Capabilities::DUEL, maps: Maps::new(11, 0), ..BUILD };
+    let limited = Manifest { capabilities: Capabilities::DUEL, maps: Maps::new(11, 0, 0), ..BUILD };
     let pkt = Packet { message: Message::Hello(limited), ..hello() };
     send(&mut host, &mut room, A, 1, pkt).unwrap();
     assert_eq!(host.check_rules(Rules::DUEL), Ok(()));

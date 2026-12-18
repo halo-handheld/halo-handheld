@@ -455,7 +455,11 @@ mod tests {
     fn mp08d_pickup_guest_swap_and_prompt_recover_on_both_installed_maps() {
         let Ok(maps) = std::env::var("HALO_AUDIT_MAPS") else { return };
         let packs = std::env::var("HALO_TEST_PACKS").unwrap();
-        for (map, name) in [(Map::BattleCreek, "beavercreek"), (Map::BloodGulch, "bloodgulch")] {
+        for (map, name) in [
+            (Map::BattleCreek, "beavercreek"),
+            (Map::BloodGulch, "bloodgulch"),
+            (Map::HangEmHigh, "hangemhigh"),
+        ] {
             let mut bytes = std::fs::read(std::format!("{packs}/{name}/bsp0.hpak")).unwrap();
             if matches!(slayer::split(map as u8, &bytes), Err(slayer::Error::Missing)) {
                 let src = halo_tags::HaloMap::open(std::format!("{maps}/{name}.map")).unwrap();

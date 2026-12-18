@@ -13,6 +13,8 @@ pub enum Kind {
     Needle,
     Rocket,
     Sniper,
+    FragGrenade,
+    PlasmaGrenade,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,11 +28,13 @@ pub struct Flight {
 
 impl Flight {
     fn valid(&self) -> bool {
-        // The last movement step for a needle or rocket can leave zero ticks.
+        // The last movement step for a needle, rocket, or grenade can leave zero ticks.
         let (timer, speed) = match self.kind {
             Kind::Needle => (self.remaining <= 42, 32.),
             Kind::Rocket => (self.remaining <= 265, 32.),
             Kind::Sniper => ((1..=7).contains(&self.remaining), 1024.),
+            Kind::FragGrenade => (self.remaining <= 180, 32.),
+            Kind::PlasmaGrenade => (self.remaining <= 120, 32.),
         };
         timer && self.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
             && self.velocity.iter().all(|v| v.is_finite() && v.abs() <= speed)
@@ -51,8 +55,14 @@ impl Projectiles {
             let Some(f) = entry else { continue };
             mask |= 1 << slot;
             let row = &mut dst[offset..offset + RECORD];
-            let kind = match f.kind { Kind::Needle => 0, Kind::Rocket => 1, Kind::Sniper => 2 };
-            let flags = kind | ((f.owner == Seat::Guest) as u16) << 2 | f.remaining << 3;
+            let kind = match f.kind {
+                Kind::Needle => 0,
+                Kind::Rocket => 1,
+                Kind::Sniper => 2,
+                Kind::FragGrenade => 3,
+                Kind::PlasmaGrenade => 4,
+            };
+            let flags = kind | ((f.owner == Seat::Guest) as u16) << 3 | f.remaining << 4;
             row[..2].copy_from_slice(&flags.to_le_bytes());
             let values = f.position.into_iter().chain(f.velocity);
             for (dst, v) in row[2..].chunks_exact_mut(4).zip(values) {
@@ -74,14 +84,19 @@ impl Projectiles {
             if mask & (1 << slot) == 0 { continue; }
             let row = rows.next()?;
             let flags = u16::from_le_bytes([row[0], row[1]]);
-            let kind = match flags & 3 {
-                0 => Kind::Needle, 1 => Kind::Rocket, 2 => Kind::Sniper, _ => return None,
+            let kind = match flags & 7 {
+                0 => Kind::Needle,
+                1 => Kind::Rocket,
+                2 => Kind::Sniper,
+                3 => Kind::FragGrenade,
+                4 => Kind::PlasmaGrenade,
+                _ => return None,
             };
             let value = |i| f32::from_bits(super::word(row, i));
             *entry = Some(Flight {
                 kind,
-                owner: if flags & 4 == 0 { Seat::Host } else { Seat::Guest },
-                remaining: flags >> 3,
+                owner: if flags & 8 == 0 { Seat::Host } else { Seat::Guest },
+                remaining: flags >> 4,
                 position: [2, 6, 10].map(value),
                 velocity: [14, 18, 22].map(value),
             });

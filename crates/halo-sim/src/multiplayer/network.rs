@@ -202,6 +202,8 @@ impl Driver for NetworkDuel<'_> {
                 reload: self.pending.reload || local.reload,
                 use_action: self.pending.use_action || local.use_action,
                 fire: self.pending.fire || local.fire,
+                throw_grenade: self.pending.throw_grenade || local.throw_grenade,
+                change_grenade: self.pending.change_grenade || local.change_grenade,
                 ..local
             };
             if self.next_input.wrapping_sub(self.world().tick_count) < MAX_PENDING {
@@ -332,6 +334,8 @@ impl NetworkDuel<'_> {
             shots: h.shots, assisted: h.assisted, fire_cooldown: b.fire_cooldown,
             reload_timer: b.reload_timer, fire_anim_ticks: b.fire_anim_ticks,
             hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
+            selected_grenade: b.selected_grenade, grenade_cd: b.grenade_cd,
+            throw_anim_ticks: b.throw_anim_ticks,
             pickup: halo_net::play::pickups::PickupView {
                 grenades: b.grenades, plasma: b.plasma_grenades,
                 charge: b.overshield_charge_ticks, ..h.pickup
@@ -371,6 +375,9 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
+            let threw_grenade = !respawned && p.grenade_cd > b.grenade_cd;
+            let switched_grenade = !respawned && p.selected_grenade != b.selected_grenade
+                && p.pickup.grenades == b.grenades && p.pickup.plasma == b.plasma_grenades;
             b.active_weapon = p.inventory.active;
             b.weapons = p.inventory.slots.map(|item| crate::WeaponSlot {
                 kind: crate::weapon_kind_from_sub(item.kind),
@@ -397,6 +404,7 @@ impl NetworkDuel<'_> {
                         // The opening frame may have been lost. Step advances once after receive.
                         w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
                     }
+                    if threw_grenade { w.fp_weapon.on_throw_grenade(current); }
                     if melee { w.fp_weapon.on_melee(current); }
                 }
             } else {
@@ -404,6 +412,9 @@ impl NetworkDuel<'_> {
             }
             b.grenades = p.pickup.grenades;
             b.plasma_grenades = p.pickup.plasma;
+            b.selected_grenade = p.selected_grenade;
+            b.grenade_cd = p.grenade_cd;
+            b.throw_anim_ticks = p.throw_anim_ticks;
             b.overshield_charge_ticks = p.pickup.charge;
             b.fire_cooldown = p.fire_cooldown;
             b.reload_timer = p.reload_timer;
@@ -429,7 +440,38 @@ impl NetworkDuel<'_> {
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
                 shots: p.shots, assisted: p.assisted, pickup: p.pickup };
-            if fired { w.play_fire_sound(i, shot_kind, false); }
+            if fired {
+                w.play_fire_sound(i, shot_kind, false);
+                // Show luminous flying Halo CE plasma bolt on the guest replica too!
+                if matches!(shot_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
+                    let (sy, cy) = crate::sim_sin_cos(p.yaw);
+                    let (sp, cp) = crate::sim_sin_cos(p.pitch);
+                    let sdir = [cy * cp, sy * cp, sp];
+                    let eye = [
+                        p.position[0],
+                        p.position[1],
+                        p.position[2] + if p.crouching { crate::PLAYER_EYE_CROUCH } else { crate::PLAYER_EYE_STAND },
+                    ];
+                    let bpos = [
+                        eye[0] + sdir[0] * 0.42 + sy * 0.08,
+                        eye[1] + sdir[1] * 0.42 - cy * 0.08,
+                        eye[2] + sdir[2] * 0.42 - 0.06,
+                    ];
+                    let bvel = [sdir[0] * 36.0, sdir[1] * 36.0, sdir[2] * 36.0];
+                    let bkind = if shot_kind == crate::WeaponKind::PlasmaPistol { 1 } else { 0 };
+                    w.spawn_visual_bolt(bkind, bpos, bvel, 12);
+                }
+            }
+            if threw_grenade {
+                if i == w.player_index {
+                    w.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                } else {
+                    w.audio_queue.push_3d(pack_format::SoundId::FragThrow, p.position, 0.88);
+                }
+            }
+            if switched_grenade && i == w.player_index {
+                w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+            }
             if reloading { w.play_reload_sound(i, current); }
             // Above the normal cap the shield drains on its own. That decay
             // must not make the guest hear damage on each snapshot.

@@ -375,6 +375,8 @@ pub struct DuelRenderOverrides {
     pub remote_idx: usize,
     pub remote_pos: [f32; 3],
     pub remote_yaw: f32,
+    pub remote_pitch: f32,
+    pub remote_crouching: bool,
     pub proj_pos: [Option<[f32; 3]>; 28],
 }
 
@@ -1471,9 +1473,11 @@ impl SharedAssets {
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
                 let b = &world.bipeds[i];
-                let (bpos, byaw) = overrides
+                let (bpos, byaw, bpitch, bcrouch) = overrides
                     .filter(|o| o.remote_idx == i)
-                    .map_or((b.pos, b.yaw), |o| (o.remote_pos, o.remote_yaw));
+                    .map_or((b.pos, b.yaw, b.pitch, b.crouching), |o| {
+                        (o.remote_pos, o.remote_yaw, o.remote_pitch, o.remote_crouching)
+                    });
                 let flinch = if b.flinch_ticks > 0 && key_mid == 11 {
                     -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)
                 } else if b.hit_flash_ticks > 0 {
@@ -1532,9 +1536,12 @@ impl SharedAssets {
                     Mat4::from_translation(Vec3::new(bpos[0], bpos[1], draw_z))
                         .mul(&Mat4::from_rotation_z(draw_yaw))
                 };
-                if b.crouching && b.health > 0.0 && seated_info.is_none() {
+                let crouch_z = if bcrouch && b.health > 0.0 && seated_info.is_none() {
                     mw = mw.mul(&Mat4::from_scale(Vec3::new(1.0, 1.0, 0.78)));
-                }
+                    0.78f32
+                } else {
+                    1.0f32
+                };
                 if b.health <= 0.0 && b.death_flying && !b.on_ground {
                     let (fs, fc) = halo_sim::sim_sin_cos(b.anim_phase * 7.5);
                     mw = mw.mul(&Mat4::from_rotation_y(-0.58 - 0.16 * fs))
@@ -1679,6 +1686,40 @@ impl SharedAssets {
                             let delta = pose_mul(anim_g[n], bind_inv[n]);
                             gb[n] = delta_to_ge_bone_matrix(delta, m.center, m.scale);
                         }
+                        // Authentic 3P vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
+                        // Pitch upper torso (`spine1`=6), shoulders/arms/hands (`7,10,13..=18`), and neck/head (`9,12`)
+                        // around `spine1` so other players clearly see looking up/down AND the held weapon follows!
+                        if ncnt == 19 && b.health > 0.0 && seated_info.is_none() && bpitch.abs() > 0.01 {
+                            let aim_p = bpitch.clamp(-1.15, 1.15);
+                            let q_torso = q_from_axis_y(-aim_p * 0.72);
+                            let piv_t = anim_g[6].pos;
+                            const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
+                            for &un in &UPPER_NODES {
+                                let rel = [
+                                    anim_g[un].pos[0] - piv_t[0],
+                                    anim_g[un].pos[1] - piv_t[1],
+                                    anim_g[un].pos[2] - piv_t[2],
+                                ];
+                                let rpos = q_rot(q_torso, rel);
+                                anim_g[un].pos = [piv_t[0] + rpos[0], piv_t[1] + rpos[1], piv_t[2] + rpos[2]];
+                                anim_g[un].rot = q_mul(q_torso, anim_g[un].rot);
+                            }
+                            // Extra subtle head tilt so the helmet tracks vertical look naturally
+                            let q_head = q_from_axis_y(-aim_p * 0.28);
+                            let piv_n = anim_g[9].pos;
+                            let hrel = [
+                                anim_g[12].pos[0] - piv_n[0],
+                                anim_g[12].pos[1] - piv_n[1],
+                                anim_g[12].pos[2] - piv_n[2],
+                            ];
+                            let hrpos = q_rot(q_head, hrel);
+                            anim_g[12].pos = [piv_n[0] + hrpos[0], piv_n[1] + hrpos[1], piv_n[2] + hrpos[2]];
+                            anim_g[12].rot = q_mul(q_head, anim_g[12].rot);
+                            for &un in &UPPER_NODES {
+                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                gb[un] = delta_to_ge_bone_matrix(delta, m.center, m.scale);
+                            }
+                        }
                         if wants_weapon {
                             if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
                                 if hn < ncnt {
@@ -1707,14 +1748,17 @@ impl SharedAssets {
                     };
                     let (w_pos, w_rot) = if has_hand {
                         let rp = q_rot(bip_rot, hand_local.pos);
-                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2]], q_mul(bip_rot, hand_local.rot))
+                        // Apply the exact same `crouch_z` (0.78) vertical scale as the biped mesh so
+                        // crouching lowers the held weapon cleanly with the Spartan's hands!
+                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2] * crouch_z], q_mul(bip_rot, hand_local.rot))
                     } else {
                         let foff = if key_mid == 4 { [0.16, -0.14, 0.28] } else { [0.22, -0.14, 0.44] };
                         let rp = q_rot(bip_rot, foff);
-                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2]], bip_rot)
+                        let p_rot = if ncnt == 19 { q_mul(bip_rot, q_from_axis_y(-bpitch * 0.72)) } else { bip_rot };
+                        ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2] * crouch_z], p_rot)
                     };
                     let (sy_a, cy_a) = halo_sim::sim_sin_cos(draw_yaw);
-                    let (sp_a, cp_a) = halo_sim::sim_sin_cos(b.pitch);
+                    let (sp_a, cp_a) = halo_sim::sim_sin_cos(bpitch);
                     let aim_dir = [cy_a * cp_a, sy_a * cp_a, sp_a];
                     let w_scale = if key_mid == 3 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
                     HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
@@ -1933,8 +1977,10 @@ impl SharedAssets {
             }
         }
 
-        // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + glowing Plasma Bolts / Bullets)
+        // 2. Step 3.2 & 4.5: Projectiles in flight (Frag Grenade mesh + Bullets/Rockets/Needles + Halo CE Glowing Plasma)
         let mut bolt_cnt = 0usize;
+        let mut plasma_orb_cnt = 0usize;
+        let mut plasma_bolt_cnt = 0usize;
         for (pi, p) in world.projectiles.iter().enumerate() {
             if !p.active {
                 continue;
@@ -1964,10 +2010,20 @@ impl SharedAssets {
                     unmodeled_projectiles += 1;
                     bolt_cnt += 1; // Fallback only if FragGrenade 3D mesh is absent from shared.hpak
                 }
-            } else if p.kind == ProjectileKind::PlasmaGrenade {
-                bolt_cnt += 1; // Drawn as iconic glowing pulsing blue-cyan Covenant plasma orb!
+            } else if matches!(p.kind, ProjectileKind::PlasmaGrenade | ProjectileKind::OverchargedPlasma | ProjectileKind::FuelRod) {
+                plasma_orb_cnt += 1;
+            } else if p.kind == ProjectileKind::PlasmaBolt {
+                plasma_bolt_cnt += 1;
             } else {
                 bolt_cnt += 1;
+            }
+        }
+        for vb in &world.visual_bolts {
+            if !vb.active { continue; }
+            if vb.kind == 2 {
+                plasma_orb_cnt += 1;
+            } else {
+                plasma_bolt_cnt += 1;
             }
         }
         if bolt_cnt > 0 {
@@ -1987,46 +2043,21 @@ impl SharedAssets {
                     if !p.active {
                         continue;
                     }
+                    if matches!(
+                        p.kind,
+                        ProjectileKind::PlasmaGrenade
+                            | ProjectileKind::OverchargedPlasma
+                            | ProjectileKind::FuelRod
+                            | ProjectileKind::PlasmaBolt
+                    ) {
+                        continue;
+                    }
                     let ppos = overrides
                         .and_then(|o| o.proj_pos.get(pi).copied().flatten())
                         .unwrap_or(p.pos);
-                    if matches!(p.kind, ProjectileKind::PlasmaGrenade | ProjectileKind::OverchargedPlasma | ProjectileKind::FuelRod) {
-                        let (base_r, amp_r, c) = match p.kind {
-                            ProjectileKind::FuelRod => (
-                                0.145f32,
-                                0.045f32,
-                                if (world.tick_count & 2) == 0 { 0xFF40_FF60 } else { 0xFF20_E848 },
-                            ),
-                            ProjectileKind::OverchargedPlasma => (
-                                0.085f32,
-                                0.028f32,
-                                if (world.tick_count & 2) == 0 { 0xFF58_FF80 } else { 0xFF30_E050 },
-                            ),
-                            _ => (
-                                0.095f32,
-                                0.035f32,
-                                if (p.fuse_ticks & 2) == 0 { 0xFFFF_F060 } else { 0xFFFF_B820 },
-                            ),
-                        };
-                        let pulse = base_r + amp_r * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.85).0;
-                        let rx = cam_right[0] * pulse;
-                        let ry = cam_right[1] * pulse;
-                        let rz = cam_right[2] * pulse;
-                        let ux = cam_up[0] * pulse;
-                        let uy = cam_up[1] * pulse;
-                        let uz = cam_up[2] * pulse;
-                        let (x, y, z) = (ppos[0], ppos[1], ppos[2]);
-                        verts.add(wi).write(SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz });
-                        verts.add(wi + 1).write(SimpleVert { color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz });
-                        verts.add(wi + 2).write(SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz });
-                        verts.add(wi + 3).write(SimpleVert { color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz });
-                        verts.add(wi + 4).write(SimpleVert { color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz });
-                        verts.add(wi + 5).write(SimpleVert { color: c, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz });
-                        wi += 6;
-                        continue;
-                    } else if p.kind == ProjectileKind::FragGrenade {
+                    if p.kind == ProjectileKind::FragGrenade {
                         if gren_m.is_some() {
-                            continue; // Drawn cleanly as authentic 3D Bungie frag mesh + circular smoke trail!
+                            continue;
                         }
                         let w = 0.042f32;
                         let c = 0xCC70_8C70;
@@ -2046,16 +2077,12 @@ impl SharedAssets {
                         wi += 6;
                         continue;
                     }
-                    // Authentic Halo CE subtle gunfire: short translucent hairline bullet tracers,
-                    // compact plasma teardrops, and crisp needle shards with smooth 0%-alpha tapered tails!
                     let (c_head, tail_dt, w) = if p.kind == ProjectileKind::Rocket {
                         (0xFF30_A4FFu32, 0.055f32, 0.068f32)
                     } else if p.kind == ProjectileKind::SniperBullet {
                         (0xF0D8_F4FFu32, 0.008f32, 0.011f32)
                     } else if p.kind == ProjectileKind::Needle {
                         (0xCCFF_58FFu32, 0.020f32, 0.011f32)
-                    } else if p.kind == ProjectileKind::PlasmaBolt {
-                        (0xC4FF_D450u32, 0.015f32, 0.014f32)
                     } else {
                         (0x5884_D4ECu32, 0.013f32, 0.0055f32)
                     };
@@ -2080,19 +2107,185 @@ impl SharedAssets {
                     verts.add(wi + 5).write(v3);
                     wi += 6;
                 }
-                sys::sceGumDrawArray(
-                    GuPrimitive::Triangles,
-                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                    wi as i32,
-                    ptr::null_mut(),
-                    verts as *const c_void,
-                );
+                if wi > 0 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        verts as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
                 sys::sceGuDepthMask(0);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
-                tris += (wi / 3) as u32;
+            }
+        }
+
+        // 2a. Authentic Halo CE Luminous Plasma Bolts, Overcharged EMP Orbs & Plasma Grenades!
+        // Uses smooth radial `PARTICLE_GLOW_TEX` (zero flat square edges!) with layered outer corona,
+        // velocity-aligned glowing plasma comet tail, and blazing white-hot inner core!
+        if plasma_orb_cnt > 0 || plasma_bolt_cnt > 0 {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct PlasmaVert {
+                u: f32,
+                v: f32,
+                color: u32,
+                x: f32,
+                y: f32,
+                z: f32,
+            }
+            // Up to 24 verts (4 quads) per plasma bolt/orb: outer glow + hot core + streak sheath + inner core filament
+            let total_verts = (plasma_orb_cnt * 18) + (plasma_bolt_cnt * 24);
+            let verts = sys::sceGuGetMemory((total_verts * core::mem::size_of::<PlasmaVert>()) as i32)
+                as *mut PlasmaVert;
+            if !verts.is_null() {
+                ensure_shield_plasma_textures();
+                sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexFilter(psp::sys::TextureFilter::Linear, psp::sys::TextureFilter::Linear);
+                sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, (&raw const PARTICLE_GLOW_TEX.0) as *const c_void);
+                sys::sceGuTexFlush();
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                sys::sceGuDepthMask(1);
+                sys::sceGumMatrixMode(MatrixMode::Model);
+                sys::sceGumLoadIdentity();
+
+                let mut wi = 0usize;
+                let push_billboard = |verts: *mut PlasmaVert, wi: &mut usize, c: [f32; 3], r: f32, col: u32| {
+                    let rx = cam_right[0] * r;
+                    let ry = cam_right[1] * r;
+                    let rz = cam_right[2] * r;
+                    let ux = cam_up[0] * r;
+                    let uy = cam_up[1] * r;
+                    let uz = cam_up[2] * r;
+                    let (x, y, z) = (c[0], c[1], c[2]);
+                    let v0 = PlasmaVert { u: 0.0, v: 0.0, color: col, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
+                    let v1 = PlasmaVert { u: 1.0, v: 0.0, color: col, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
+                    let v2 = PlasmaVert { u: 1.0, v: 1.0, color: col, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
+                    let v3 = PlasmaVert { u: 0.0, v: 1.0, color: col, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz };
+                    verts.add(*wi).write(v0);
+                    verts.add(*wi + 1).write(v1);
+                    verts.add(*wi + 2).write(v2);
+                    verts.add(*wi + 3).write(v0);
+                    verts.add(*wi + 4).write(v2);
+                    verts.add(*wi + 5).write(v3);
+                    *wi += 6;
+                };
+                let push_plasma_bolt = |verts: *mut PlasmaVert, wi: &mut usize, head: [f32; 3], vel: [f32; 3], c_outer: u32, c_mid: u32, c_core: u32, len: f32, w_outer: f32| {
+                    let spd = psp_math::sqrtf_approx(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).max(0.01);
+                    let vd = [vel[0] / spd, vel[1] / spd, vel[2] / spd];
+                    let to_cam = [cam_pos[0] - head[0], cam_pos[1] - head[1], cam_pos[2] - head[2]];
+                    let sx0 = vd[1] * to_cam[2] - vd[2] * to_cam[1];
+                    let sy0 = vd[2] * to_cam[0] - vd[0] * to_cam[2];
+                    let sz0 = vd[0] * to_cam[1] - vd[1] * to_cam[0];
+                    let sl = psp_math::sqrtf_approx(sx0 * sx0 + sy0 * sy0 + sz0 * sz0);
+                    let side = if sl > 0.005 { [sx0 / sl, sy0 / sl, sz0 / sl] } else { cam_up };
+                    // 1. Soft glowing circular plasma head halo + intense white-hot core (zero square edges even head-on!)
+                    push_billboard(verts, wi, head, w_outer * 1.65, c_outer);
+                    push_billboard(verts, wi, head, w_outer * 0.72, c_core);
+                    // 2. Velocity-aligned glowing plasma comet sheath + white inner core filament
+                    for &(half_w, blen, col_h, col_t) in &[
+                        (w_outer, len, c_mid, c_outer & 0x00FF_FFFF),
+                        (w_outer * 0.42, len * 0.68, c_core, c_mid & 0x00FF_FFFF),
+                    ] {
+                        let nose = [head[0] + vd[0] * (half_w * 0.8), head[1] + vd[1] * (half_w * 0.8), head[2] + vd[2] * (half_w * 0.8)];
+                        let tail = [head[0] - vd[0] * blen, head[1] - vd[1] * blen, head[2] - vd[2] * blen];
+                        let rx = side[0] * half_w;
+                        let ry = side[1] * half_w;
+                        let rz = side[2] * half_w;
+                        let v0 = PlasmaVert { u: 0.0, v: 0.50, color: col_h, x: nose[0] - rx, y: nose[1] - ry, z: nose[2] - rz };
+                        let v1 = PlasmaVert { u: 1.0, v: 0.50, color: col_h, x: nose[0] + rx, y: nose[1] + ry, z: nose[2] + rz };
+                        let v2 = PlasmaVert { u: 1.0, v: 0.98, color: col_t, x: tail[0] + rx * 0.22, y: tail[1] + ry * 0.22, z: tail[2] + rz * 0.22 };
+                        let v3 = PlasmaVert { u: 0.0, v: 0.98, color: col_t, x: tail[0] - rx * 0.22, y: tail[1] - ry * 0.22, z: tail[2] - rz * 0.22 };
+                        verts.add(*wi).write(v0);
+                        verts.add(*wi + 1).write(v1);
+                        verts.add(*wi + 2).write(v2);
+                        verts.add(*wi + 3).write(v0);
+                        verts.add(*wi + 4).write(v2);
+                        verts.add(*wi + 5).write(v3);
+                        *wi += 6;
+                    }
+                };
+                let push_plasma_orb = |verts: *mut PlasmaVert, wi: &mut usize, c: [f32; 3], r: f32, c_outer: u32, c_mid: u32, c_core: u32| {
+                    push_billboard(verts, wi, c, r * 1.95, c_outer);
+                    push_billboard(verts, wi, c, r * 1.15, c_mid);
+                    push_billboard(verts, wi, c, r * 0.58, c_core);
+                };
+
+                let t_p = (world.tick_count as f32) * 0.85;
+                let pulse_wave = halo_sim::sim_sin_cos(t_p).0;
+                for (pi, p) in world.projectiles.iter().enumerate() {
+                    if !p.active { continue; }
+                    let ppos = overrides
+                        .and_then(|o| o.proj_pos.get(pi).copied().flatten())
+                        .unwrap_or(p.pos);
+                    match p.kind {
+                        ProjectileKind::PlasmaBolt => {
+                            // Classic Halo CE Covenant blue-cyan luminous plasma teardrop
+                            push_plasma_bolt(verts, &mut wi, ppos, p.vel, 0xC8FF_9820, 0xF0FF_D858, 0xFFFF_FAF0, 0.56, 0.048);
+                        }
+                        ProjectileKind::PlasmaGrenade => {
+                            let r = 0.095 + 0.025 * pulse_wave;
+                            let flash = (p.fuse_ticks & 2) == 0;
+                            push_plasma_orb(
+                                verts, &mut wi, ppos, r,
+                                if flash { 0xD0FF_A818 } else { 0xB8FF_7810 },
+                                if flash { 0xF4FF_E860 } else { 0xE0FF_C430 },
+                                0xFFFF_FCF4,
+                            );
+                        }
+                        ProjectileKind::OverchargedPlasma => {
+                            let r = 0.095 + 0.024 * pulse_wave;
+                            push_plasma_orb(verts, &mut wi, ppos, r, 0xC838_F048, 0xF068_FF80, 0xFFFF_FFF0);
+                        }
+                        ProjectileKind::FuelRod => {
+                            let r = 0.145 + 0.035 * pulse_wave;
+                            push_plasma_orb(verts, &mut wi, ppos, r, 0xD024_E844, 0xF450_FF70, 0xFFE8_FFE8);
+                        }
+                        _ => {}
+                    }
+                }
+                for vb in &world.visual_bolts {
+                    if !vb.active { continue; }
+                    match vb.kind {
+                        // Plasma Rifle: iconic Halo CE electric cobalt-cyan bolt with white-hot core
+                        0 => push_plasma_bolt(verts, &mut wi, vb.pos, vb.vel, 0xD0FF_A020, 0xF4FF_DC60, 0xFFFF_FCF4, 0.62, 0.052),
+                        // Plasma Pistol: vivid Halo CE neon emerald-green bolt with white-hot core
+                        1 => push_plasma_bolt(verts, &mut wi, vb.pos, vb.vel, 0xD030_F048, 0xF468_FF80, 0xFFF0_FFF4, 0.52, 0.048),
+                        // Overcharged Plasma Pistol EMP sphere
+                        _ => push_plasma_orb(verts, &mut wi, vb.pos, 0.11 + 0.025 * pulse_wave, 0xD838_F44C, 0xF878_FF88, 0xFFFF_FFF4),
+                    }
+                }
+                if wi > 0 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF
+                            | VertexType::COLOR_8888
+                            | VertexType::VERTEX_32BITF
+                            | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        verts as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
+                sys::sceGuDepthMask(0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::CullFace);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
         }
 
@@ -2239,11 +2432,13 @@ impl SharedAssets {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+                sys::sceGuTexFilter(psp::sys::TextureFilter::Linear, psp::sys::TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
                 sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, (&raw const PARTICLE_GLOW_TEX.0) as *const c_void);
+                sys::sceGuTexFlush();
                 sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);

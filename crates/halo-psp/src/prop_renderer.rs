@@ -2865,8 +2865,8 @@ pub unsafe fn draw_held_weapons(
                     wi += 6;
                 }
 
-                // 3. Fast streaking bullet/plasma tracer exiting the barrel on fresh shots (2 tris = 6 verts)
-                if is_peak && matches!(hw.weapon_kind, 0 | 1 | 2 | 3) {
+                // 3. Fast streaking bullet tracer exiting the barrel on fresh ballistic shots (plasma uses luminous bolts in models.rs)
+                if is_peak && matches!(hw.weapon_kind, 0 | 1) {
                     let t_start = 0.25f32;
                     let t_len = if hw.weapon_kind == 2 || hw.weapon_kind == 3 { 2.6f32 } else { 3.8f32 };
                     let tw = if hw.weapon_kind == 2 || hw.weapon_kind == 3 { 0.024f32 } else { 0.015f32 };

@@ -194,7 +194,7 @@ impl<A: Copy + Eq> Guest<A> {
                 if pkt.revision != self.revision { return Err(Error::StaleRevision); }
                 room.progress(round, digest, stage)?;
             }
-            Message::State { rules, host_ready, guest_ready } => {
+            Message::State { rules, host_ready, guest_ready, host_profile, guest_profile } => {
                 if !matches!(self.phase, Phase::Accepting(_) | Phase::Joined) {
                     return Err(Error::NotAdmitted);
                 }
@@ -205,6 +205,8 @@ impl<A: Copy + Eq> Guest<A> {
                     room.rules = rules;
                     room.revision = pkt.revision;
                     room.guest_present = true;
+                    room.set_profile(Seat::Host, host_profile);
+                    room.set_profile(Seat::Guest, guest_profile);
                     if room.barrier.take().is_some() && room.result.is_none() {
                         room.failure = Some(room.failure.unwrap_or(LoadFailure::Cancelled));
                     } else {
@@ -217,6 +219,8 @@ impl<A: Copy + Eq> Guest<A> {
                 } else if self.phase == Phase::Joined && pkt.revision == self.revision {
                     if room.loading { return Err(Error::Closed); }
                     if room.rules() != rules { return Err(Error::Rules); }
+                    room.set_profile(Seat::Host, host_profile);
+                    room.set_profile(Seat::Guest, guest_profile);
                     // A snapshot can predate the most recent pad press. Keep
                     // the guest's desired value and resend it until peers agree.
                     room.ready[Seat::Host as usize] = host_ready;

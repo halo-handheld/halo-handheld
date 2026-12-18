@@ -34,12 +34,17 @@ pub struct Movement {
     pub fire: bool,
     pub reload: bool,
     pub use_action: bool,
+    pub throw_grenade: bool,
+    pub change_grenade: bool,
 }
 
 impl Movement {
     /// Never replay an edge when substituting a missing continuous sample.
     pub fn held(self) -> Self {
-        Self { jump: false, melee: false, change_weapon: false, fire: false, reload: false, use_action: false, ..self }
+        Self {
+            jump: false, melee: false, change_weapon: false, fire: false, reload: false,
+            use_action: false, throw_grenade: false, change_grenade: false, ..self
+        }
     }
 }
 
@@ -138,6 +143,9 @@ pub struct Player {
     pub fire_anim_ticks: u8,
     pub hit_flash_ticks: u8,
     pub shield_depleted_ticks: u8,
+    pub selected_grenade: u8,
+    pub grenade_cd: u8,
+    pub throw_anim_ticks: u8,
 }
 
 /// Immutable totals from the winning snapshot. These values never represent
@@ -212,9 +220,13 @@ impl Player {
             .zip([x, y, z, a, b, c, self.yaw, self.pitch, self.health, self.shield]) {
             out.copy_from_slice(&value.to_le_bytes());
         }
-        dst[40] = self.grounded as u8 | (self.ladder as u8) << 1 | (self.crouching as u8) << 2 | (self.assisted as u8) << 3;
-        dst[41] = self.coyote;
-        dst[42] = self.jump_buffer;
+        dst[40] = self.grounded as u8
+            | (self.ladder as u8) << 1
+            | (self.crouching as u8) << 2
+            | (self.assisted as u8) << 3
+            | ((self.selected_grenade & 1) << 4);
+        dst[41] = (self.coyote & 7) | ((self.grenade_cd & 31) << 3);
+        dst[42] = (self.jump_buffer & 7) | ((self.throw_anim_ticks & 15) << 3);
         dst[43] = self.next_start;
         for (out, value) in dst[44..54].chunks_exact_mut(2).zip([
             self.respawn.unwrap_or(u16::MAX), self.deaths, self.kills, self.shield_delay, self.death_ticks,
@@ -240,7 +252,7 @@ impl Player {
             velocity: [float(12), float(16), float(20)],
             yaw: float(24), pitch: float(28), health: float(32), shield: float(36),
             grounded: src[40] & 1 != 0, ladder: src[40] & 2 != 0, crouching: src[40] & 4 != 0,
-            coyote: src[41], jump_buffer: src[42], next_start: src[43],
+            coyote: src[41] & 7, jump_buffer: src[42] & 7, next_start: src[43],
             respawn: (short(44) != u16::MAX).then_some(short(44)),
             deaths: short(46), kills: short(48), shield_delay: short(50), death_ticks: short(52), melee_cooldown: src[54],
             anim_clip: src[55], anim_phase: float(56),
@@ -248,10 +260,14 @@ impl Player {
             shots: Shots { fired: short(71), hits: short(73), last_kind: src[75] },
             assisted: src[40] & 8 != 0, fire_cooldown: src[76], reload_timer: src[77],
             fire_anim_ticks: src[78], hit_flash_ticks: src[79], shield_depleted_ticks: src[80],
+            selected_grenade: (src[40] >> 4) & 1,
+            grenade_cd: src[41] >> 3,
+            throw_anim_ticks: (src[42] >> 3) & 15,
             pickup: PickupView::read(&src[81..89]),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !15 != 0 || p.melee_cooldown > 20 || !p.valid_equipment()
+        if src[40] & !31 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 20 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
+            || !p.valid_equipment()
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS
             || !p.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
@@ -282,13 +298,15 @@ impl Packet {
             }
             Body::Input { count, samples } => {
                 if !(1..=3).contains(&count) { return None; }
-                for (dst, s) in data.chunks_exact_mut(5).zip(samples) {
-                    let flags = s.jump as u8 | (s.crouch as u8) << 1
-                        | (s.melee as u8) << 2 | (s.change_weapon as u8) << 3
-                        | (s.fire as u8) << 4 | (s.reload as u8) << 5 | (s.use_action as u8) << 6;
-                    dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, flags]);
+                for (dst, s) in data.chunks_exact_mut(6).zip(samples) {
+                    let flags: u16 = s.jump as u16 | (s.crouch as u16) << 1
+                        | (s.melee as u16) << 2 | (s.change_weapon as u16) << 3
+                        | (s.fire as u16) << 4 | (s.reload as u16) << 5 | (s.use_action as u16) << 6
+                        | (s.throw_grenade as u16) << 7 | (s.change_grenade as u16) << 8;
+                    let [fl, fh] = flags.to_le_bytes();
+                    dst.copy_from_slice(&[s.forward as u8, s.right as u8, s.yaw as u8, s.pitch as u8, fl, fh]);
                 }
-                (3, 5 * count as usize)
+                (3, 6 * count as usize)
             }
             Body::Snapshot { accepted, players, pickups, projectiles, effects } => {
                 data[0] = accepted.is_some() as u8;
@@ -322,16 +340,22 @@ impl Packet {
         let body = match (ticket.seat, bytes[5], data.len()) {
             (Seat::Guest, 1, 0) if tick < COUNTDOWN_TICKS => Body::Countdown,
             (Seat::Host, 2, 0) if tick < COUNTDOWN_TICKS => Body::Ack,
-            (Seat::Host, 3, 5 | 10 | 15) => {
+            (Seat::Host, 3, 6 | 12 | 18) => {
                 let mut samples = [Movement::default(); 3];
-                for (s, src) in samples.iter_mut().zip(data.chunks_exact(5)) {
-                    if src[4] & !127 != 0 { return None; }
-                    *s = Movement { forward: src[0] as i8, right: src[1] as i8,
-                        yaw: src[2] as i8, pitch: src[3] as i8, jump: src[4]&1 != 0, crouch: src[4]&2 != 0,
-                        melee: src[4]&4 != 0, change_weapon: src[4]&8 != 0,
-                        fire: src[4]&16 != 0, reload: src[4]&32 != 0, use_action: src[4]&64 != 0 };
+                for (s, src) in samples.iter_mut().zip(data.chunks_exact(6)) {
+                    let flags = u16::from_le_bytes([src[4], src[5]]);
+                    if flags & !0x1ff != 0 { return None; }
+                    *s = Movement {
+                        forward: src[0] as i8, right: src[1] as i8,
+                        yaw: src[2] as i8, pitch: src[3] as i8,
+                        jump: flags & 1 != 0, crouch: flags & 2 != 0,
+                        melee: flags & 4 != 0, change_weapon: flags & 8 != 0,
+                        fire: flags & 16 != 0, reload: flags & 32 != 0,
+                        use_action: flags & 64 != 0, throw_grenade: flags & 128 != 0,
+                        change_grenade: flags & 256 != 0,
+                    };
                 }
-                Body::Input { count: (data.len()/5) as u8, samples }
+                Body::Input { count: (data.len() / 6) as u8, samples }
             }
             (Seat::Guest, 4, n) if n >= BASE + 12 => {
                 let accepted = match (data[0], word(data, 1)) {

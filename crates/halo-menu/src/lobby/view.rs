@@ -34,7 +34,11 @@ pub(super) fn block_message(reason: Block) -> &'static str {
 }
 
 fn map_name(r: Rules) -> &'static str {
-    if r.map == super::Map::BattleCreek { "BATTLE CREEK" } else { "BLOOD GULCH" }
+    match r.map {
+        super::Map::BattleCreek => "BATTLE CREEK",
+        super::Map::BloodGulch => "BLOOD GULCH",
+        super::Map::HangEmHigh => "HANG 'EM HIGH",
+    }
 }
 
 fn mode(r: Rules) -> &'static str {
@@ -63,26 +67,54 @@ fn roster(r: Rules) -> &'static str {
 
 fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Header("MULTIPLAYER"));
-    draw(Panel(42, 59, 438, 186));
+    draw(Panel(42, 55, 438, 189));
     let live = menu.network.is_some();
     let choices = [
         ("LOCAL PRACTICE", "PLAY OFFLINE WITH OR WITHOUT BOTS"),
         ("HOST AD HOC", if live { "OPEN A TWO PLAYER ROOM" } else { "SET UP A LOBBY - RADIO OFFLINE" }),
         ("JOIN AD HOC", if live { "FIND A ROOM AND CHOOSE A HOST" } else { "JOIN UNAVAILABLE - NETWORKING PENDING" }),
+        ("PLAYER PROFILE", "SET YOUR CALLSIGN AND DEFAULT FFA ARMOR COLOR"),
         ("BACK", "RETURN TO MAIN MENU"),
     ];
     for (i, (label, _)) in choices.iter().enumerate() {
-        let y = 71 + i as i16 * 29;
+        let y = 63 + i as i16 * 24;
         let selected = menu.cursor == i;
-        if selected { draw(Focus(51, y - 3, 429, y + 18)); }
+        if selected { draw(Focus(51, y - 2, 429, y + 17)); }
         draw(Text(65, y, if selected { Selected } else { Label }, label));
         if i == 1 { draw(Text(298, y, Gold, if live { "1V1" } else { "SETUP ONLY" })); }
         if i == 2 { draw(Text(298, y, if live { Gold } else { Muted }, if live { "SCAN" } else { "UNAVAILABLE" })); }
+        if i == 3 { draw(Text(298, y, Gold, menu.profile.as_str())); }
     }
-    let hint = if menu.status_str().is_empty() { choices[menu.cursor].1 } else { menu.status_str() };
+    let hint = if menu.status_str().is_empty() {
+        choices[menu.cursor.min(choices.len() - 1)].1
+    } else {
+        menu.status_str()
+    };
     draw(Panel(42, 193, 438, 227));
     draw(Text(57, 202, Gold, hint));
     draw(Text(43, 247, Muted, "[X] SELECT    [O] BACK"));
+}
+
+fn format_host_label<'a>(buf: &'a mut [u8; 24], name: &str) -> &'a str {
+    let mut n = 0usize;
+    for &b in name.as_bytes() {
+        if n < 12 { buf[n] = b; n += 1; }
+    }
+    for &b in b" (HOST)" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("SPARTAN (HOST)")
+}
+
+fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
+    let mut n = 0usize;
+    for &b in name.as_bytes() {
+        if n < 12 { buf[n] = b; n += 1; }
+    }
+    for &b in b" WON" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
 
 fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
@@ -93,30 +125,48 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
     draw(Text(185, 51, Ink::Header, mode(r)));
     draw(Text(339, 51, Ink::Header, target(r)));
 
-    draw(Panel(20, 78, 257, 200));
+    draw(Panel(20, 78, 290, 200));
     if let Some(net) = net {
-        draw(Text(32, 85, Ink::Header, "ROOM"));
-        draw(Text(114, 85, Gold, net.code.text()));
-    } else { draw(Text(32, 85, Ink::Header, "HUMAN SEATS")); }
-    draw(Text(32, 106, Label, "HOST"));
-    draw(Text(114, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
-    draw(Text(32, 126, Label, "GUEST"));
-    let guest = if !room.has_guest() { "OPEN" } else if room.is_ready(Seat::Guest) {
-        "READY"
-    } else if c.seat() == Seat::Guest { "YOU" } else { "WAITING" };
-    draw(Text(114, 126, Gold, guest));
-    draw(Text(32, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
-    if let Some(res) = room.last_result() {
-        let mut buf = [0u8; 32];
-        let winner = if res.winner == Seat::Host { "HOST WON" } else { "GUEST WON" };
-        let line = format_score(&mut buf, winner, res.kills[0], res.kills[1]);
-        draw(Text(32, 173, Gold, line));
+        draw(Text(30, 85, Ink::Header, "ROOM"));
+        draw(Text(100, 85, Gold, net.code.text()));
     } else {
-        draw(Text(32, 173, Selected, roster(r)));
+        draw(Text(30, 85, Ink::Header, "PLAYERS"));
+    }
+    let host_prof = room.profile(Seat::Host);
+    let mut hbuf = [0u8; 24];
+    let host_label = format_host_label(&mut hbuf, host_prof.as_str());
+    draw(Text(30, 106, Label, host_label));
+    draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
+
+    if room.has_guest() {
+        let guest_prof = room.profile(Seat::Guest);
+        draw(Text(30, 126, Label, guest_prof.as_str()));
+        let guest_status = if room.is_ready(Seat::Guest) {
+            "READY"
+        } else if c.seat() == Seat::Guest {
+            "YOU"
+        } else {
+            "WAITING"
+        };
+        draw(Text(224, 126, Gold, guest_status));
+    } else {
+        draw(Text(30, 126, Muted, "PLAYER 2"));
+        draw(Text(224, 126, Gold, "OPEN"));
+    }
+
+    draw(Text(30, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
+    if let Some(res) = room.last_result() {
+        let mut wbuf = [0u8; 20];
+        let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
+        let mut buf = [0u8; 32];
+        let line = format_score(&mut buf, winner, res.kills[0], res.kills[1]);
+        draw(Text(30, 173, Gold, line));
+    } else {
+        draw(Text(30, 173, Selected, roster(r)));
     }
 
     let playable = net.is_some_and(|n| n.playable);
-    draw(Panel(262, 78, 460, 200));
+    draw(Panel(295, 78, 460, 200));
     for (i, row) in c.rows().iter().copied().enumerate() {
         let y = 86 + i as i16 * 22;
         let label = match row {
@@ -136,10 +186,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
             || (row == Row::Bots && c.limits().is_some_and(|m| !m.capabilities.bots))
             || (row == Row::Ready && !room.has_guest());
         let color = if c.focused() == row {
-            draw(Focus(268, y - 2, 454, y + 17));
+            draw(Focus(301, y - 2, 454, y + 17));
             Selected
         } else if disabled { Muted } else { Label };
-        draw(Text(278, y, color, label));
+        draw(Text(310, y, color, label));
     }
 }
 
@@ -228,7 +278,11 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Panel(314, 44, 460, 200));
     draw(MapThumb(324, 54, 450, 148, r.map as u8));
     draw(Text(324, 158, Ink::Header, map_name(r)));
-    let tag = if r.map == super::Map::BloodGulch { "VEHICLES" } else { "CANYON" };
+    let tag = match r.map {
+        super::Map::BloodGulch => "VEHICLES",
+        super::Map::BattleCreek => "CANYON",
+        super::Map::HangEmHigh => "CATWALKS",
+    };
     draw(Text(324, 176, Muted, tag));
 }
 
@@ -279,7 +333,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     draw(Panel(20, 205, 460, 239));
     draw(Text(31, 214, Gold, if menu.status_str().is_empty() { hint } else { menu.status_str() }));
     if menu.network.is_some() {
-        draw(Text(357, 214, Muted, if c.seat() == Seat::Guest { "GUEST" } else { "HOST" }));
+        draw(Text(344, 214, Muted, state.profile(c.seat()).as_str()));
     } else { draw(Text(316, 214, Muted, "SETUP ONLY")); }
     draw(Text(23, 247, Muted, buttons));
 }

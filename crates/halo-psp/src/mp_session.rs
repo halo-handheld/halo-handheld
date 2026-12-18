@@ -282,6 +282,8 @@ impl DuelSession {
             remote_idx: 0,
             remote_pos: hp.position,
             remote_yaw: hp.yaw,
+            remote_pitch: hp.pitch,
+            remote_crouching: hp.crouching,
             proj_pos,
         };
         (local_player, Some(overrides))

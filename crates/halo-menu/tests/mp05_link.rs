@@ -12,7 +12,10 @@ use pack_format::InputTick;
 const HOST: u16 = 1;
 const GUEST: u16 = 2;
 const CONTENT: Manifest = Manifest {
-    simulation: 7, maps: Maps::new(11, 10), capabilities: Capabilities::ALL,
+    simulation: 7,
+    maps: Maps::new(11, 10, 12),
+    capabilities: Capabilities::ALL,
+    profile: pack_format::campaign::PlayerProfile::DEFAULT,
 };
 
 type Datagram = Vec<u8>;
@@ -275,7 +278,7 @@ fn mp05_bad_sources_and_duplicate_snapshots_cannot_keep_a_dead_host_alive() {
 #[test]
 fn mp05_rejection_and_cancel_before_offer_are_terminal() {
     let mut link = Link::new();
-    let bad = Manifest { maps: Maps::new(0, 10), ..CONTENT };
+    let bad = Manifest { maps: Maps::new(0, 10, 12), ..CONTENT };
     link.client = Guest::new(HOST, bad, 80, 0).unwrap();
     let hello = link.outbound();
     let reject = link.to_host(&hello).unwrap().unwrap();

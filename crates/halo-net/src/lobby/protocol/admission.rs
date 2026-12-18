@@ -139,6 +139,8 @@ impl<A: Copy + Eq> Admission<A> {
                 rules: room.rules(),
                 host_ready: room.is_ready(Seat::Host),
                 guest_ready: room.is_ready(Seat::Guest),
+                host_profile: self.local.profile,
+                guest_profile: p.manifest.profile,
             }
         };
         let (session, attempt) = (p.session, p.attempt);
@@ -207,6 +209,8 @@ impl<A: Copy + Eq> Admission<A> {
                 let offer = p.reservation.ok_or(Error::NotAdmitted)?;
                 if offer.offered_revision != pkt.revision { return Err(Error::StaleRevision); }
                 room.set_guest_present(true);
+                room.set_profile(Seat::Host, self.local.profile);
+                room.set_profile(Seat::Guest, p.manifest.profile);
             }
             Message::Ready(value) if p.reservation.is_none() => {
                 room.set_ready(Seat::Guest, pkt.revision, value).map_err(|_| Error::NotAdmitted)?;

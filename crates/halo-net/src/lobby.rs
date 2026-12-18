@@ -8,10 +8,10 @@ mod load;
 pub use load::{LoadedMap, LoadFailure, LoadStage, LoadStatus, LoadTicket, LOAD_TIMEOUT_MS};
 pub use content::{Capabilities, Manifest, Map, Maps};
 
-use pack_format::campaign::{Difficulty, MpMode};
+use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
-/// Shared by all platforms. Revision 10 adds the recent impact history.
-pub const SIMULATION_REVISION: u32 = 10;
+/// Shared by all platforms. Revision 11 adds Hang 'Em High, networked grenades, and player profiles.
+pub const SIMULATION_REVISION: u32 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
@@ -82,6 +82,7 @@ pub struct Lobby {
     rules: Rules,
     guest_present: bool,
     ready: [bool; 2],
+    profiles: [PlayerProfile; 2],
     loading: bool,
     barrier: Option<load::Barrier>,
     failure: Option<LoadFailure>,
@@ -95,6 +96,7 @@ impl Lobby {
             rules: Rules::DUEL,
             guest_present: false,
             ready: [false; 2],
+            profiles: [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT],
             loading: false, barrier: None, failure: None, result: None,
         }
     }
@@ -104,6 +106,11 @@ impl Lobby {
     pub fn loading(&self) -> bool { self.loading }
     pub fn has_guest(&self) -> bool { self.guest_present }
     pub fn is_ready(&self, seat: Seat) -> bool { self.ready[seat as usize] }
+    pub fn profile(&self, seat: Seat) -> PlayerProfile { self.profiles[seat as usize] }
+    pub fn profiles(&self) -> [PlayerProfile; 2] { self.profiles }
+    pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
+        self.profiles[seat as usize] = profile;
+    }
 
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -132,6 +139,9 @@ impl Lobby {
         if self.guest_present != present {
             let interrupted = self.barrier.is_some();
             self.guest_present = present;
+            if !present {
+                self.profiles[Seat::Guest as usize] = PlayerProfile::GUEST_DEFAULT;
+            }
             self.invalidate();
             if interrupted { self.failure = Some(LoadFailure::PeerLeft); }
         }

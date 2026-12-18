@@ -1,16 +1,19 @@
 //! Logical content identity, independent of local filenames and platform addresses.
 use super::{protocol::Refusal, Bots, Rules};
-use pack_format::campaign::{BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, MpMode};
+use pack_format::campaign::{
+    BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, HANG_EM_HIGH_MISSION_ID, MpMode, PlayerProfile,
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Map {
     BattleCreek = BATTLE_CREEK_MISSION_ID,
     BloodGulch = BLOOD_GULCH_MISSION_ID,
+    HangEmHigh = HANG_EM_HIGH_MISSION_ID,
 }
 
 impl Map {
-    pub const ALL: [Self; 2] = [Self::BattleCreek, Self::BloodGulch];
+    pub const ALL: [Self; 3] = [Self::BattleCreek, Self::BloodGulch, Self::HangEmHigh];
 
     pub fn from_id(id: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|&map| map as u8 == id)
@@ -18,8 +21,24 @@ impl Map {
 
     pub const fn mask(self) -> u16 { 1 << self as u8 }
 
+    pub const fn next(self) -> Self {
+        match self {
+            Self::BattleCreek => Self::BloodGulch,
+            Self::BloodGulch => Self::HangEmHigh,
+            Self::HangEmHigh => Self::BattleCreek,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::BattleCreek => Self::HangEmHigh,
+            Self::BloodGulch => Self::BattleCreek,
+            Self::HangEmHigh => Self::BloodGulch,
+        }
+    }
+
     pub fn other(self) -> Self {
-        match self { Self::BattleCreek => Self::BloodGulch, Self::BloodGulch => Self::BattleCreek }
+        self.next()
     }
 }
 
@@ -28,7 +47,7 @@ impl Map {
 pub struct Maps<T>([T; Map::ALL.len()]);
 
 impl<T> Maps<T> {
-    pub const fn new(creek: T, gulch: T) -> Self { Self([creek, gulch]) }
+    pub const fn new(creek: T, gulch: T, hangemhigh: T) -> Self { Self([creek, gulch, hangemhigh]) }
     pub fn from_fn(mut f: impl FnMut(Map) -> T) -> Self { Self(Map::ALL.map(&mut f)) }
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Maps<U> { Maps(self.0.map(f)) }
 }
@@ -36,7 +55,11 @@ impl<T> Maps<T> {
 impl<T> core::ops::Index<Map> for Maps<T> {
     type Output = T;
     fn index(&self, map: Map) -> &T {
-        &self.0[match map { Map::BattleCreek => 0, Map::BloodGulch => 1 }]
+        &self.0[match map {
+            Map::BattleCreek => 0,
+            Map::BloodGulch => 1,
+            Map::HangEmHigh => 2,
+        }]
     }
 }
 
@@ -63,6 +86,7 @@ pub struct Manifest {
     pub simulation: u32,
     pub maps: Maps<u32>,
     pub capabilities: Capabilities,
+    pub profile: PlayerProfile,
 }
 
 impl Manifest {
@@ -78,6 +102,7 @@ impl Manifest {
                 team_slayer: self.capabilities.team_slayer && remote.capabilities.team_slayer,
                 bots: self.capabilities.bots && remote.capabilities.bots,
             },
+            profile: PlayerProfile::DEFAULT,
         }
     }
 

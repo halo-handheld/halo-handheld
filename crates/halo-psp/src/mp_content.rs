@@ -48,6 +48,7 @@ impl Catalog {
             maps: self.maps.map(|result| result.unwrap_or(0)),
             // Initial network capability is two humans in free-for-all.
             capabilities: Capabilities::DUEL,
+            profile: pack_format::campaign::PlayerProfile::DEFAULT,
         }
     }
 }

@@ -20,6 +20,13 @@ pub(super) fn has_capacity(w: &World, kind: WeaponKind) -> bool {
     w.projectiles[..POOL].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < SLOTS
 }
 
+pub(super) fn has_grenade_capacity(w: &World) -> bool {
+    if w.projectiles[..SLOTS].iter().any(|p| !p.active) {
+        return true;
+    }
+    w.projectiles[..POOL].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < SLOTS
+}
+
 pub(super) fn finish_tick(w: &mut World) {
     let (stable, temporary) = w.projectiles[..POOL].split_at_mut(SLOTS);
     for launch in temporary.iter_mut().filter(|p| p.active) {
@@ -40,6 +47,8 @@ pub(super) fn snapshot(w: &World) -> Option<Projectiles> {
                 ProjectileKind::Needle => Kind::Needle,
                 ProjectileKind::Rocket => Kind::Rocket,
                 ProjectileKind::SniperBullet => Kind::Sniper,
+                ProjectileKind::FragGrenade => Kind::FragGrenade,
+                ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
                 _ => return None,
             },
             owner: *SEATS.get(p.owner_biped as usize)?,
@@ -67,12 +76,17 @@ impl History {
                 Kind::Needle => ProjectileKind::Needle,
                 Kind::Rocket => ProjectileKind::Rocket,
                 Kind::Sniper => ProjectileKind::SniperBullet,
+                Kind::FragGrenade => ProjectileKind::FragGrenade,
+                Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
             };
             let owner = slot(f.owner) as u16;
-            // Each supported timer decreases once per tick after launch.
-            // A recycled slot has a different expiry even for the same owner.
-            if adjacent && p.active && p.kind == kind && p.owner_biped == owner
-                && p.fuse_ticks.checked_sub(2) == Some(f.remaining) {
+            // Each supported timer decreases once per tick after launch (frag grenades
+            // can also clamp their fuse on first bounce, so accept nearby motion too).
+            let same_flight = p.fuse_ticks.checked_sub(2) == Some(f.remaining)
+                || (matches!(kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
+                    && f.remaining <= p.fuse_ticks
+                    && (0..3).all(|k| (p.pos[k] - f.position[k]).abs() < 2.5));
+            if adjacent && p.active && p.kind == kind && p.owner_biped == owner && same_flight {
                 *old = Some(p.pos);
             }
             *p = Projectile {

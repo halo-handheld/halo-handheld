@@ -50,7 +50,28 @@ pub fn blam_real_seed_random(seed: &mut u32) -> f32 {
 pub const MAX_BIPEDS: usize = 64;
 pub const MAX_PROJECTILES: usize = 128;
 pub const MAX_PARTICLES: usize = 256; // PLAN.md particle budget
+pub const MAX_VISUAL_BOLTS: usize = 24;
 pub const MAX_DECALS: usize = 32;     // PLAN.md bullet-hole decal budget (Step 3.11)
+
+#[derive(Clone, Copy, Debug)]
+pub struct VisualBolt {
+    pub active: bool,
+    /// `0` = Plasma Rifle electric cyan, `1` = Plasma Pistol emerald green, `2` = Overcharged EMP orb.
+    pub kind: u8,
+    pub ttl_ticks: u8,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+}
+
+impl VisualBolt {
+    pub const EMPTY: Self = Self {
+        active: false,
+        kind: 0,
+        ttl_ticks: 0,
+        pos: [0.0; 3],
+        vel: [0.0; 3],
+    };
+}
 pub const MAX_BLOOD_DECALS: usize = 48; // Persistent ground blood & scorch stains
 pub const DECAL_BULLET: u8 = 0;
 pub const DECAL_BLOOD_RED: u8 = 1;
@@ -1024,6 +1045,8 @@ pub struct World {
     pub projectiles: [Projectile; MAX_PROJECTILES],
     pub particles: [Particle; MAX_PARTICLES],
     pub particle_cursor: usize,
+    pub visual_bolts: [VisualBolt; MAX_VISUAL_BOLTS],
+    pub visual_bolt_cursor: usize,
     pub decals: [Decal; MAX_DECALS],
     pub decal_cursor: usize,
     pub next_decal_id: u32,
@@ -1227,6 +1250,8 @@ impl World {
             projectiles: [Projectile::EMPTY; MAX_PROJECTILES],
             particles: [Particle::EMPTY; MAX_PARTICLES],
             particle_cursor: 0,
+            visual_bolts: [VisualBolt::EMPTY; MAX_VISUAL_BOLTS],
+            visual_bolt_cursor: 0,
             decals: [Decal::EMPTY; MAX_DECALS],
             decal_cursor: 0,
             next_decal_id: 1,
@@ -1800,6 +1825,22 @@ impl World {
 
     pub fn active_decal_count(&self) -> usize {
         self.decals.iter().filter(|d| d.active).count()
+    }
+
+    /// Spawn a visual-only glowing plasma bolt in the 24-slot ring buffer (zero sim/net side effects).
+    pub fn spawn_visual_bolt(&mut self, kind: u8, pos: [f32; 3], vel: [f32; 3], ttl_ticks: u8) {
+        if ttl_ticks == 0 {
+            return;
+        }
+        let idx = self.visual_bolt_cursor % MAX_VISUAL_BOLTS;
+        self.visual_bolt_cursor = self.visual_bolt_cursor.wrapping_add(1);
+        self.visual_bolts[idx] = VisualBolt {
+            active: true,
+            kind,
+            ttl_ticks,
+            pos,
+            vel,
+        };
     }
 
     /// Spawn a particle into the fixed 256-slot ring buffer (Step 3.10, never exceeds 256).
@@ -2553,66 +2594,7 @@ impl World {
             let eye = self.bipeds[pi].eye_pos();
             let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), None).aim_dir;
 
-            if self.bipeds[pi].grenade_cd > 0 {
-                self.bipeds[pi].grenade_cd -= 1;
-            }
-            // Switch Grenade Type (L + D-Right): toggle Frag <-> Plasma
-            if cv.change_grenade {
-                if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].plasma_grenades > 0 {
-                    self.bipeds[pi].selected_grenade = 1;
-                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
-                } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].grenades > 0 {
-                    self.bipeds[pi].selected_grenade = 0;
-                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
-                }
-            }
-            if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].grenades == 0 && self.bipeds[pi].plasma_grenades > 0 {
-                self.bipeds[pi].selected_grenade = 1;
-            } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades == 0 && self.bipeds[pi].grenades > 0 {
-                self.bipeds[pi].selected_grenade = 0;
-            }
-
-            // Authentic Halo CE Frag & Sticky Plasma Grenade throw (L tap)
-            if cv.throw_grenade && self.bipeds[pi].grenade_cd == 0 && !self.fp_weapon.unarmed {
-                let use_plasma = self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades > 0;
-                let can_throw = if use_plasma { self.bipeds[pi].plasma_grenades > 0 } else { self.bipeds[pi].grenades > 0 };
-                if can_throw {
-                    let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                    if use_plasma {
-                        self.bipeds[pi].plasma_grenades -= 1;
-                    } else {
-                        self.bipeds[pi].grenades -= 1;
-                    }
-                    self.bipeds[pi].grenade_cd = 18;
-                    self.bipeds[pi].throw_anim_ticks = 14;
-                    self.bipeds[pi].reload_timer = 0;
-                    self.fp_weapon.on_throw_grenade(wkind);
-                    // Pure un-magnetized camera aim vector so throwing up high soars straight along look pitch!
-                    let (gy_s, gy_c) = sim_sin_cos(self.bipeds[pi].yaw);
-                    let (gp_s, gp_c) = sim_sin_cos(self.bipeds[pi].pitch);
-                    let throw_dir = [gp_c * gy_c, gp_c * gy_s, gp_s];
-                    let spawn_t = self.raycast_all(eye, throw_dir, 0.36, col)
-                        .map_or(0.30f32, |h| (h.t - 0.09).max(0.05));
-                    let gpos = [
-                        eye[0] + throw_dir[0] * spawn_t,
-                        eye[1] + throw_dir[1] * spawn_t,
-                        eye[2] + throw_dir[2] * spawn_t - 0.04,
-                    ];
-                    // Retail Halo CE Frag (`air_gravity_scale = 0.50`, crisp high-arc throw velocity)!
-                    let throw_spd = if use_plasma { 8.4f32 } else { 9.2f32 };
-                    let up_flick = 1.25 * (1.0 - throw_dir[2].max(0.0) * 0.35);
-                    let gvel = [
-                        throw_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
-                        throw_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
-                        throw_dir[2] * throw_spd + up_flick,
-                    ];
-                    let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
-                    // Retail `frag grenade.proj`: detonation_timer_starts = after_first_bounce (180-tick airborne failsafe)!
-                    let fuse = if use_plasma { 120 } else { 180 };
-                    let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
-                    self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
-                }
-            }
+            self.player_grenade(pi, cv, eye, col, true);
 
             if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
         }
@@ -3078,6 +3060,24 @@ impl World {
                         ];
                         self.spawn_particle(tp, [0.0, 0.0, 0.12], 0xD8FF_F4DC, 0.045, 16);
                     }
+                } else if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                    // Authentic Halo CE luminous flying plasma bolt streak (cyan for Plasma Rifle,
+                    // emerald green for Plasma Pistol, blazing overcharged EMP sphere on charge release).
+                    let bolt_end = hit_biped.map(|(_, t)| t).unwrap_or(world_hit_t).min(eff_fire_range);
+                    let bolt_spd = if emp_release_fire { 24.0f32 } else { 36.0f32 };
+                    let start_t = 0.42f32.min((bolt_end - 0.15).max(0.05));
+                    let travel = (bolt_end - start_t).max(0.2);
+                    let ttl = (((travel / (bolt_spd * DT)) as u32) + 1).clamp(2, 26) as u8;
+                    let (sy, cy) = sim_sin_cos(self.bipeds[pi].yaw);
+                    // Offset slightly right/down from camera eye so bolt visibly exits the weapon barrel!
+                    let bpos = [
+                        eye[0] + shot_dir[0] * start_t + sy * 0.08,
+                        eye[1] + shot_dir[1] * start_t - cy * 0.08,
+                        eye[2] + shot_dir[2] * start_t - 0.06,
+                    ];
+                    let bvel = [shot_dir[0] * bolt_spd, shot_dir[1] * bolt_spd, shot_dir[2] * bolt_spd];
+                    let bkind = if emp_release_fire { 2 } else if wkind == WeaponKind::PlasmaPistol { 1 } else { 0 };
+                    self.spawn_visual_bolt(bkind, bpos, bvel, ttl);
                 }
                 // FP muzzle flash is rendered in 3D camera space using real Bungie `flash h ar fp` / `flash h pistol` bitmaps.
                 if let Some((ti, hit_t)) = hit_biped {
@@ -3211,6 +3211,87 @@ impl World {
     }
 
     // One action path for both simulation modes. Camera and viewmodel
+    /// Shared Halo CE grenade switch & throw handler for both offline and Ad Hoc multiplayer seats.
+    pub(crate) fn player_grenade(
+        &mut self,
+        pi: usize,
+        cv: ControlValues,
+        eye: [f32; 3],
+        col: CollisionWorld<'_>,
+        allow_throw: bool,
+    ) {
+        let local = pi == self.player_index;
+        if self.bipeds[pi].grenade_cd > 0 {
+            self.bipeds[pi].grenade_cd -= 1;
+        }
+        // Switch Grenade Type: toggle Frag <-> Plasma
+        if cv.change_grenade {
+            if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].plasma_grenades > 0 {
+                self.bipeds[pi].selected_grenade = 1;
+                if local {
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                }
+            } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].grenades > 0 {
+                self.bipeds[pi].selected_grenade = 0;
+                if local {
+                    self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+                }
+            }
+        }
+        if self.bipeds[pi].selected_grenade == 0 && self.bipeds[pi].grenades == 0 && self.bipeds[pi].plasma_grenades > 0 {
+            self.bipeds[pi].selected_grenade = 1;
+        } else if self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades == 0 && self.bipeds[pi].grenades > 0 {
+            self.bipeds[pi].selected_grenade = 0;
+        }
+
+        // Authentic Halo CE Frag & Sticky Plasma Grenade throw
+        let unarmed = local && self.fp_weapon.unarmed;
+        if allow_throw && cv.throw_grenade && self.bipeds[pi].grenade_cd == 0 && !unarmed {
+            let use_plasma = self.bipeds[pi].selected_grenade == 1 && self.bipeds[pi].plasma_grenades > 0;
+            let can_throw = if use_plasma { self.bipeds[pi].plasma_grenades > 0 } else { self.bipeds[pi].grenades > 0 };
+            if can_throw {
+                let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+                if use_plasma {
+                    self.bipeds[pi].plasma_grenades -= 1;
+                } else {
+                    self.bipeds[pi].grenades -= 1;
+                }
+                self.bipeds[pi].grenade_cd = 18;
+                self.bipeds[pi].throw_anim_ticks = 14;
+                self.bipeds[pi].reload_timer = 0;
+                if local {
+                    self.fp_weapon.on_throw_grenade(wkind);
+                }
+                // Pure un-magnetized camera aim vector so throwing up high soars straight along look pitch!
+                let (gy_s, gy_c) = sim_sin_cos(self.bipeds[pi].yaw);
+                let (gp_s, gp_c) = sim_sin_cos(self.bipeds[pi].pitch);
+                let throw_dir = [gp_c * gy_c, gp_c * gy_s, gp_s];
+                let spawn_t = self.raycast_all(eye, throw_dir, 0.36, col)
+                    .map_or(0.30f32, |h| (h.t - 0.09).max(0.05));
+                let gpos = [
+                    eye[0] + throw_dir[0] * spawn_t,
+                    eye[1] + throw_dir[1] * spawn_t,
+                    eye[2] + throw_dir[2] * spawn_t - 0.04,
+                ];
+                let throw_spd = if use_plasma { 8.4f32 } else { 9.2f32 };
+                let up_flick = 1.25 * (1.0 - throw_dir[2].max(0.0) * 0.35);
+                let gvel = [
+                    throw_dir[0] * throw_spd + self.bipeds[pi].vel[0] * 0.35,
+                    throw_dir[1] * throw_spd + self.bipeds[pi].vel[1] * 0.35,
+                    throw_dir[2] * throw_spd + up_flick,
+                ];
+                let kind = if use_plasma { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                let fuse = if use_plasma { 120 } else { 180 };
+                let _ = self.spawn_projectile(kind, pi as u16, gpos, gvel, fuse);
+                if local {
+                    self.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                } else {
+                    self.audio_queue.push_3d(pack_format::SoundId::FragThrow, eye, 0.88);
+                }
+            }
+        }
+    }
+
     // feedback belong only to the participant viewing this world.
     fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) {
         let player_team = self.bipeds[pi].team;
@@ -3233,19 +3314,21 @@ impl World {
                 let dy = tc[1] - eye[1];
                 let dz = tc[2] - eye[2];
                 let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                if dist > 2.25 || dz.abs() > 1.35 {
+                // Authentic Halo CE close-quarters melee reach (~1.20 wu strike, 1.38 wu lunge cone;
+                // retail melee.jpt! radius = 0.50 wu + 0.25 + 0.25 biped radii + brief lunge).
+                if dist > 1.38 || dz.abs() > 0.95 {
                     continue;
                 }
                 let inv_d = 1.0 / dist.max(0.05);
                 let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
                 let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                if fwd_dot < 0.40 && dist > 0.75 {
+                if fwd_dot < 0.45 && dist > 0.65 {
                     continue;
                 }
                 if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
                     continue;
                 }
-                let score = dist - fwd_dot * 0.65;
+                let score = dist - fwd_dot * 0.55;
                 if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
                     best_m = Some((ti, dist, dir, score));
                 }
@@ -3253,23 +3336,23 @@ impl World {
 
             let mut melee_hit: Option<(usize, f32, f32)> = None;
             if let Some((ti, dist, dir, _)) = best_m {
-                if dist >= 0.70 {
+                if dist >= 0.62 {
                     let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
-                    self.bipeds[pi].vel[0] += (dir[0] / hlen) * 3.4;
-                    self.bipeds[pi].vel[1] += (dir[1] / hlen) * 3.4;
+                    self.bipeds[pi].vel[0] += (dir[0] / hlen) * 2.2;
+                    self.bipeds[pi].vel[1] += (dir[1] / hlen) * 2.2;
                 }
-                if dist <= 2.10 {
+                if dist <= 1.20 {
                     let ps = self.bipeds[ti].shield;
                     let ph = self.bipeds[ti].health;
                     let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
                     let back_dot = dir[0] * tcy + dir[1] * tsy;
+                    // Classic Halo melee balance: 2 front/side hits kill a full-shielded Spartan
+                    // (75 shield + 75 health = 150 HP -> 80..85 dmg/hit), 1 hit from directly behind!
                     let base_dmg = match wkind {
-                        WeaponKind::RocketLauncher => 60.0,
-                        WeaponKind::SniperRifle => 55.0,
-                        WeaponKind::Pistol | WeaponKind::PlasmaRifle => 50.0,
-                        _ => 45.0,
+                        WeaponKind::RocketLauncher | WeaponKind::SniperRifle => 85.0,
+                        _ => 80.0,
                     };
-                    let dmg = if back_dot > 0.35 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
+                    let dmg = if back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
                         (ps + ph + 25.0).max(250.0)
                     } else {
                         base_dmg
@@ -4228,6 +4311,7 @@ impl World {
                                 self.launch_explosive_death(bi, p.pos, falloff, gpow);
                             }
                             self.emit_damage_audio(bi, ps, ph);
+                            contact(owner_idx, bi);
                             if owner_idx == self.player_index && bi != self.player_index {
                                 self.last_shot_hit = true;
                             }
@@ -4264,12 +4348,13 @@ impl World {
                     }
                     self.shatter_glass_at(p.pos, blast_r * 1.25, collision_tris);
                     self.emit_sound(p.pos, 42.0, owner_team);
-                    self.audio_queue.push_3d(pack_format::SoundId::FragExplode, p.pos, 1.0);
-                    let exp_col = if is_plasma { 0xFFFF_D840 } else { 0xFF30_90FF };
-                    for k in 0..10 {
-                        let ang = (k as f32) * (core::f32::consts::TAU / 10.0);
-                        let (sa, ca) = sim_sin_cos(ang);
-                        self.spawn_particle(p.pos, [ca * 2.8, sa * 2.8, 2.3], exp_col, 0.20, 15);
+                    self.impact(&mut effects, ImpactKind::Blast, p.pos, [0.; 3]);
+                    if is_plasma {
+                        for k in 0..8 {
+                            let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+                            let (sa, ca) = sim_sin_cos(ang);
+                            self.spawn_particle(p.pos, [ca * 2.8, sa * 2.8, 2.3], 0xFFFF_D840, 0.22, 14);
+                        }
                     }
                     self.projectiles[i].active = false;
                 }
@@ -9140,14 +9225,36 @@ mod tier2_opence_parity_tests {
         for _ in 0..3 { ws.tick_controls(ControlValues::default(), &floor); }
         assert!(ws.bipeds[ei].health <= 0.0, "Sniper Rifle headshot must 1-shot kill through full shields!");
 
-        // Left D-Pad default Melee: misses enemy BEHIND player, hits enemy in front, and 1-hit back-smacks!
+        // Left D-Pad default Melee: misses out-of-range enemy (1.65 wu), misses enemy BEHIND player,
+        // 2-hit kills from front/side, and 1-hit back-smacks from directly behind!
         let mut wm = World::new([0.0, 0.0, 0.0], 0.0);
-        let behind = wm.spawn_ai_actor(7, 1, 0, [-1.1, 0.0, 0.0], 0.0, 0, 0).unwrap();
-        let front_back = wm.spawn_ai_actor(7, 1, 0, [1.65, 0.0, 0.0], 0.0, 0, 0).unwrap(); // facing AWAY (+X)!
+        let far_front = wm.spawn_ai_actor(7, 1, 0, [1.65, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
         let left_tick = InputTick { buttons: controls::btn::LEFT, lx: 128, ly: 128, _pad: [0; 2] };
         wm.tick_pad(left_tick, CollisionWorld::EMPTY);
-        assert_eq!(wm.bipeds[behind].shield, wm.bipeds[behind].max_shield, "Melee must NOT hit enemy behind player!");
-        assert!(wm.bipeds[front_back].health <= 0.0, "Melee from behind in cone must 1-hit Back-Smack kill!");
+        assert_eq!(wm.bipeds[far_front].shield, wm.bipeds[far_front].max_shield, "Halo CE melee must NOT reach 1.65 wu!");
+
+        // Front melee: exact 2-hit kill on a full-shielded Spartan (75 shield + 75 health)
+        let mut wf = World::new([0.0, 0.0, 0.0], 0.0);
+        let front = wf.spawn_ai_actor(7, 1, 0, [0.95, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        wf.bipeds[front].vel = [0.0; 3];
+        wf.tick_pad(left_tick, CollisionWorld::EMPTY);
+        assert_eq!(wf.bipeds[front].shield, 0.0, "First front melee must pop full shields!");
+        assert!(wf.bipeds[front].health > 0.0, "Full-shielded enemy must survive 1st front melee!");
+        // Reset position & cooldown for 2nd melee hit
+        wf.bipeds[0].pos = [0.0, 0.0, 0.0];
+        wf.bipeds[0].melee_cooldown = 0;
+        wf.bipeds[front].pos = [0.95, 0.0, 0.0];
+        wf.tick_pad(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] }, CollisionWorld::EMPTY);
+        wf.tick_pad(left_tick, CollisionWorld::EMPTY);
+        assert!(wf.bipeds[front].health <= 0.0, "Second front melee must finish enemy (2-hit Halo CE kill)!");
+
+        // Back-smack assassination at close range: 1-hit kill!
+        let mut wb = World::new([0.0, 0.0, 0.0], 0.0);
+        let behind = wb.spawn_ai_actor(7, 1, 0, [-0.95, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        let front_back = wb.spawn_ai_actor(7, 1, 0, [1.00, 0.0, 0.0], 0.0, 0, 0).unwrap(); // facing AWAY (+X)!
+        wb.tick_pad(left_tick, CollisionWorld::EMPTY);
+        assert_eq!(wb.bipeds[behind].shield, wb.bipeds[behind].max_shield, "Melee must NOT hit enemy behind player!");
+        assert!(wb.bipeds[front_back].health <= 0.0, "Melee from behind at close range must 1-hit Back-Smack kill!");
 
         // Bot shield recharge: after shield delay expires, bot enters recharging state and refills shields
         let mut wr = World::new([0.0, 0.0, 0.0], 0.0);

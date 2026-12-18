@@ -758,7 +758,9 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 y: f32,
                 z: f32,
             }
-            let verts = sys::sceGuGetMemory((6 * core::mem::size_of::<FlashVert>()) as i32)
+            let is_plasma_fp = weap.weapon_id == 2 || weap.weapon_id == 3;
+            let vert_cap = if is_plasma_fp { 12 } else { 6 };
+            let verts = sys::sceGuGetMemory((vert_cap * core::mem::size_of::<FlashVert>()) as i32)
                 as *mut FlashVert;
             if !verts.is_null() {
                 bind_fp_tex(bytes, td);
@@ -806,9 +808,16 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 };
                 let ang0 = (world.tick_count as f32) * if plasma_charging { -0.55 } else { 2.13 };
 
-                let layers = [(base_r, ang0, col0)];
+                let layers: &[(f32, f32, u32)] = if is_plasma_fp {
+                    &[
+                        (base_r * 1.15, ang0, col0),
+                        (base_r * 0.54, -ang0 * 0.72 + 0.78, 0xF0FF_FAF4),
+                    ]
+                } else {
+                    &[(base_r, ang0, col0)]
+                };
                 let mut wi = 0usize;
-                for &(rad, ang, col) in &layers {
+                for &(rad, ang, col) in layers {
                     let (s_a, c_a) = halo_sim::sim_sin_cos(ang);
                     let rx = c_a * rad;
                     let ry = s_a * rad;
@@ -836,7 +845,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                     ptr::null_mut(),
                     verts as *const c_void,
                 );
-                tris_drawn += 2;
+                tris_drawn += (wi / 3) as u32;
             }
         }
     }

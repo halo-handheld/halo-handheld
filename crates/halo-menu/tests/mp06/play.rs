@@ -252,7 +252,7 @@ fn paired_replay(ranged: bool) {
                     let distance = dx.hypot(dy);
                     let delta = dy.atan2(dx) - me.yaw;
                     let turn = delta.sin().atan2(delta.cos());
-                    let close = distance < if approach { 0.21 } else { 1.65 };
+                    let close = distance < if approach { 0.21 } else { 1.05 };
                     Movement {
                         yaw: (turn * 850.).clamp(-110., 110.) as i8,
                         forward: if turn.abs() > 1.05 || close { 0 } else { 112 },
