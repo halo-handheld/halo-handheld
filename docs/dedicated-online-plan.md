@@ -15,7 +15,7 @@
 | **Phase 1 · In-Game IP UI + Laptop LAN** | 2 PSPs on home Wi-Fi → Mac laptop running `halo-relay` | 1v1 Slayer (Battle Creek & Blood Gulch) with **zero `relay.txt` USB edits** | Both PSPs enter your Mac's LAN IP directly in-game, save it as a favorite, join a room, finish a round, and rematch. Native Ad Hoc stays untouched on its own menu item. |
 | **Phase 2 · Scale to 3v3 & Headless `halo-server`** | Mac laptop running authoritative `halo-server` (no PSP host) | Up to **3v3 Team Slayer** & **6-player FFA** + Blood Gulch Warthogs/Ghosts + Hang 'Em High + real PSP nicknames | Server owns `halo-sim` at 30 Hz; PSPs stay locked at 30 fps with `< 1 ms` net work and `<= 1,200 B` UDP snapshots; host quit never kills a match. |
 | **Phase 3 · Cross-Network Internet Play** | PSP #1 (home Wi-Fi) ↔ PSP #2 (phone hotspot / friend's Wi-Fi) | Same 3v3 / FFA over real internet (50–150 ms RTT) | Single UDP port (`27400/udp`), zero player-side router port forwarding, ping indicator, lag-compensated hit-reg, DNS hostname support, and rate limiting. |
-| **Phase 4 · 24/7 Budget Cloud Server** | Cheap Linux VPS ($0–$5/mo) running static Rust `halo-server` 24/7 | Always-on community rooms anyone with a PSP can join anytime | `systemd` service, firewall (`ufw`), auto-restart, health metrics, and optional default community server bookmark. |
+| **Phase 4 · 24/7 Budget Cloud Server** | [Linux VPS pilot](public-server-hosting-plan.md) running `halo-server` at $5/month | Always-on community rooms anyone with a PSP can join anytime | `systemd` service, firewall (`ufw`), auto-restart, health metrics, and optional default community server bookmark. |
 
 ---
 
@@ -60,11 +60,7 @@ Our current [halo-relay](../crates/halo-relay/src/lib.rs) forwards UDP packets w
 3. **24/7 Always-On Rooms:** A dedicated server can keep rooms alive 24/7 with automatic map rotation and zero dependency on any single PSP staying awake.
 
 ### Headless Rust Dedicated Server (`crates/halo-server`)
-Because `halo-sim` and `halo-net` are already `#![no_std]` pure Rust with zero graphics/audio dependencies, we can compile a **single ~2 MB static Linux/macOS binary** (`halo-server`) that runs the exact same physics, collision, weapon, pickup, and vehicle logic headless:
-
-- **Server Map Data:** Loads only `bsp0.hpak` (collision + Slayer/Team spawn tables) and `props.hpak` (pickup placements + prop collision) for Battle Creek, Blood Gulch, and Hang 'Em High — **< 10 MB total on disk**, zero textures or audio required.
-- **Per-Room Footprint:** ~15–25 MB RAM per active room, `< 0.3 ms` CPU per 30 Hz tick (< 1% of 1 vCPU per full 3v3 room).
-- **Symmetric PSP Load:** Every PSP — whether 1v1 or 3v3 — sends **1 input stream** (~1.9 KB/s) and receives **1 snapshot stream** (~9 KB/s).
+[The dedicated server](../crates/halo-server/src/main.rs) already runs one authoritative 1v1 arena. It reads `bsp0.hpak`, `shared.hpak` and `props.hpak` for the selected map. The six-player design below is proposed. Measure Linux CPU, memory and bandwidth under load during the [cloud pilot](public-server-hosting-plan.md).
 
 ### Wire Protocol Upgrade (`HPGM v1 → HPGM v2`) & 3v3 Packet Budget
 Currently [halo-net/src/play.rs](../crates/halo-net/src/play.rs) encodes `PLAYER = 89` bytes (`2 × 89 = 178 B`). Scaling naively to 6 players would consume `534 B` before projectiles, pickups, vehicles, and effects.
@@ -91,42 +87,9 @@ For **3v3 (`MAX_PLAYERS = 6`)**, `HPGM v2` packs each player into **~48 bytes** 
 
 ---
 
-## 4. 24/7 Server Sizing & Budget Hosting Analysis (VPS vs. Bare Metal)
+## 4. Public multiplayer and 24/7 hosting
 
-### Exact Resource & Bandwidth Math for a Max 3v3 Server
-| Metric | 1 Full 3v3 Room (6 Players) | 5 Concurrent 3v3 Rooms (30 Players) |
-| --- | --- | --- |
-| **Inbound traffic** (30 Hz × ~64 B × 6) | ~11.5 KB/s (~0.09 Mbps) | ~58 KB/s (~0.46 Mbps) |
-| **Outbound traffic** (15 Hz × ~600 B avg × 6) | ~54 KB/s (~0.43 Mbps) | ~270 KB/s (~2.16 Mbps) |
-| **Monthly transfer (4 hrs/day active)** | **~28 GB / month** | ~140 GB / month |
-| **Monthly transfer (100% full 24/7/365)** | **~170 GB / month** | ~850 GB / month |
-| **RAM usage** (Rust binary + OS + rooms) | ~120 MB total (~25 MB server) | ~250 MB total |
-| **CPU usage** (30 Hz `halo-sim`) | < 1% of 1 vCPU | ~3–5% of 1 vCPU |
-| **Disk usage** (OS + binary + 3 map packs) | < 2 GB | < 2 GB |
-
-> **Key Takeaway:** Because the server is a zero-dependency native Rust UDP binary with no GPU and tiny map collision slabs, **even a 1 vCPU / 512 MB–1 GB VPS easily runs 5–10 simultaneous 3v3 matches!** You do **not** need a bare-metal server for 3v3.
-
-### Real Budget Cloud VPS vs. Bare-Metal Comparison (US Regions, Late 2026)
-
-| Option | Type | Monthly Cost | Specs & Transfer | Static IPv4 | Pros / Cons for PSP UDP Gaming |
-| --- | --- | --- | --- | --- | --- |
-| **Oracle Cloud Always Free** | Cloud VPS (ARM64) | **$0 / mo** | Up to 2 Ampere OCPUs, 12 GB RAM, 10 TB/mo | **Included free** | Unbeatable $0 cost & huge headroom. *Caveats:* US regions can be out of free-tier ARM stock at signup, and Oracle may reclaim instances flagged as idle (keep active metrics/health activity or upgrade to Pay-As-You-Go while staying inside free limits). |
-| **RackNerd KVM (Annual Promo)** | Budget VPS | **~$1–$2 / mo** ($10–$25/yr upfront) | 1 vCPU, 1 GB RAM, 20 GB SSD, 2–3 TB/mo (LA, NY, Chicago, Dallas) | **Included** | Absolute cheapest reliable US paid box with locked renewal rate. Older SolusVM panel; annual prepay required. |
-| **AWS Lightsail** | Cloud VPS | **$3.50–$5 / mo** | 1–2 vCPU, 512 MB–1 GB RAM, 1–2 TB/mo | **Included** | Flat predictable AWS billing, great US routing, simple firewall UI for `27400/udp`. |
-| **OVHcloud VPS Starter** | Cloud VPS | **~$4.50–$5 / mo** | 2 vCPU, 2–4 GB RAM, unmetered/high cap | **Included** | **Best paid value for public UDP game servers:** includes enterprise **Arbor/Corero anti-DDoS** (crucial if you publish the IP publicly so UDP floods don't knock it offline). |
-| **DigitalOcean / Linode (Akamai) / Vultr** | Cloud VPS | **$4–$5 / mo** | 1 vCPU, 512 MB (DO $4) or 1 GB (Linode/Vultr $5), 500 GB–1 TB/mo | **Included** | Cleanest dashboards, hourly billing (spin up/down freely for pennies during testing), rock-solid US pings with zero UDP throttling. |
-| **Hetzner Cloud (US)** | Cloud VPS | **~$7–$20+ / mo** | 2 vCPU, 1 TB US traffic | Extra (~$0.60/mo) | After 2026 structural price increases in US locations, Hetzner US is no longer the cheapest US pick (still decent in EU). |
-| **OVH Kimsufi (US)** | Bare Metal | **~$20–$24 / mo** (+ ~$20 setup) | 4-core Xeon-D, 16–32 GB RAM, 500 Mbps | **Included** | Dedicated physical CPU (zero noisy neighbors), **but 4–10× overkill** for a 3v3 Rust server (99% of RAM/CPU sits idle). |
-| **Hetzner Server Auction** | Bare Metal (EU only) | **~€40–€55 / mo** | Refurbished i7/i9/Xeon, 64 GB RAM | **Included** | Amazing raw hardware per euro, **but EU-only** (+80–120 ms added latency for US players) and massive overkill for 3v3. |
-
-### Recommended Budget Path
-1. **Now (Testing on Home Network): $0/mo** — Run `halo-relay` / `halo-server` directly on your Mac laptop while testing your two PSPs on home Wi-Fi.
-2. **First Cross-Network & 24/7 Trial: $0/mo or $4.50–$5/mo**
-   - Try **Oracle Cloud Always Free** first if US East/Central ARM capacity is available (set a Pay-As-You-Go billing upgrade with a $1 budget alert so your free-tier VM is never idle-reclaimed).
-   - If you want zero signup friction and built-in **UDP DDoS protection** for a public 24/7 IP, pick **OVHcloud VPS Starter (~$4.50–$5/mo)** or **Linode Nanode / Vultr ($5/mo)** in a central US region (Dallas / Chicago / Virginia) so East & West Coast players both stay under ~45–60 ms!
-   - If you want the absolute lowest paid yearly bill: **RackNerd ~$12–$18/year** (~1.25/mo) in Chicago or Dallas.
-3. **Optional Domain Name (~$10/yr via Cloudflare Registrar at-cost):** Point an `A` record (e.g. `play.halohandheld.org`) to your server's IPv4 so if you ever switch VPS providers, existing PSPs keep connecting without re-entering a new IP.
-4. **Skip Bare Metal** unless the community grows to 50+ concurrent 3v3 rooms (300+ simultaneous players) on a single machine.
+Use the [Phase 4 hosting plan](public-server-hosting-plan.md) for provider pricing, traffic calculations, the private trial, public access checks and rollback. Start with one $5/month Akamai Nanode and benchmark a single arena before increasing capacity. Keep the current server restricted to trusted players.
 
 ---
 
@@ -177,7 +140,7 @@ For **3v3 (`MAX_PLAYERS = 6`)**, `HPGM v2` packs each player into **~48 bytes** 
   1. One-command static Linux release build for `halo-server`.
   2. Minimal `systemd` unit (unprivileged `halo` user, automatic restart on crash, log rotation) + `ufw` firewall allowing only SSH (`22/tcp`) and Halo UDP (`27400/udp`).
   3. Lightweight HTTP/CLI status readout (active rooms, player count, uptime, packet loss) so you can check server health from your phone or laptop.
-  4. **Verification Gate:** 72-hour soak test on your chosen $0–$5/mo VPS with real PSPs joining from separate networks anytime without manual restarts.
+  4. **Verification Gate:** 72-hour soak test on the [pilot VPS](public-server-hosting-plan.md) with real PSPs joining from separate networks anytime without manual restarts.
 
 ---
 

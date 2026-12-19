@@ -40,6 +40,7 @@ See the [dedicated server guide](docs/dedicated-server.md) for controls, reconne
 
 ## Documentation
 
+- [Public multiplayer and 24/7 hosting plan](docs/public-server-hosting-plan.md)
 - [Cutscene motion, hangar staging and the Halo horizon](docs/cutscene-motion.md)
 - [Campaign update, installation, crash tracing and replay results](docs/mission-update.md)
 - [PSP launch investigation, hardware test and performance plan](docs/mission-launch-and-parity.md)
