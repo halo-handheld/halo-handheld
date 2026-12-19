@@ -1755,17 +1755,17 @@ impl World {
                 }
                 if !ally_near {
                     let flush_chance = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 8u32,
-                        pack_format::campaign::Difficulty::Normal => 18u32,
-                        pack_format::campaign::Difficulty::Heroic => 30u32,
-                        pack_format::campaign::Difficulty::Legendary => 44u32,
+                        pack_format::campaign::Difficulty::Easy => 5u32,
+                        pack_format::campaign::Difficulty::Normal => 10u32,
+                        pack_format::campaign::Difficulty::Heroic => 26u32,
+                        pack_format::campaign::Difficulty::Legendary => 40u32,
                     };
                     if (self.next_rand_u32() % 100) < flush_chance {
                         self.bipeds[idx].grenades -= 1;
                         self.ai[idx].grenade_cd = match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => 720,
-                            pack_format::campaign::Difficulty::Normal => 560,
-                            pack_format::campaign::Difficulty::Heroic => 400,
+                            pack_format::campaign::Difficulty::Easy => 840,
+                            pack_format::campaign::Difficulty::Normal => 680,
+                            pack_format::campaign::Difficulty::Heroic => 420,
                             pack_format::campaign::Difficulty::Legendary => 280,
                         };
                         let inv_d = 1.0 / fdist.max(0.1);
@@ -2590,12 +2590,12 @@ impl World {
                 (bl, si, bp, bs, sp, 0.78f32)
             } else {
                 match (actor_kind, weapon_kind) {
-                    (ACTOR_HUNTER, _) => (1u8, 20u8, 62u8, 12.5f32, 0.060f32, 0.30f32),
-                    (ACTOR_ELITE, 5) => (5u8, 4u8, 36u8, 12.0f32, 0.175f32, 0.68f32), // Elite Needler
-                    (ACTOR_ELITE, _) => (4u8, 5u8, 34u8, if vs_player { 10.5f32 } else { 13.5f32 }, 0.145f32, 0.56f32), // Elite Plasma Rifle
-                    (ACTOR_GRUNT, 5) => (5u8, 5u8, 30u8, 12.0f32, 0.170f32, 0.55f32), // Grunt Needler
-                    (ACTOR_GRUNT, _) => (3u8, 6u8, 44u8, if vs_player { 9.0f32 } else { 12.0f32 }, 0.235f32, 0.45f32), // Grunt Plasma Pistol
-                    (ACTOR_JACKAL, _) => (3u8, 5u8, 42u8, if vs_player { 9.5f32 } else { 12.5f32 }, 0.155f32, 0.65f32), // Jackal Plasma Pistol
+                    (ACTOR_HUNTER, _) => (1u8, 20u8, 68u8, 12.5f32, 0.075f32, 0.28f32),
+                    (ACTOR_ELITE, 5) => (4u8, 5u8, 52u8, 11.0f32, 0.210f32, 0.56f32), // Elite Needler
+                    (ACTOR_ELITE, _) => (4u8, 5u8, 42u8, if vs_player { 10.0f32 } else { 13.0f32 }, 0.165f32, 0.50f32), // Elite Plasma Rifle
+                    (ACTOR_GRUNT, 5) => (4u8, 6u8, 50u8, 10.5f32, 0.220f32, 0.44f32), // Grunt Needler
+                    (ACTOR_GRUNT, _) => (3u8, 7u8, 52u8, if vs_player { 8.8f32 } else { 11.5f32 }, 0.255f32, 0.38f32), // Grunt Plasma Pistol
+                    (ACTOR_JACKAL, _) => (3u8, 6u8, 50u8, if vs_player { 9.2f32 } else { 12.0f32 }, 0.180f32, 0.55f32), // Jackal Plasma Pistol
                     (_, 4) => (1u8, 24u8, 72u8, 46.0f32, 0.065f32, 0.95f32), // Marine Sniper Rifle
                     (ACTOR_CAPTAIN | ACTOR_CREWMAN, 1) => (2u8, 8u8, 36u8, 22.0f32, 0.140f32, 0.58f32), // Keyes / Security Pistol
                     _ => (3u8, 3u8, 34u8, if vs_player { 18.0f32 } else { 24.0f32 }, 0.165f32, 0.74f32), // Marine / Sgt. Johnson AR (`10 rps`)
@@ -2612,10 +2612,10 @@ impl World {
                     }
                 } else {
                     match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 0.18f32,
-                        pack_format::campaign::Difficulty::Normal => 0.38f32,
-                        pack_format::campaign::Difficulty::Heroic => 0.70f32,
-                        pack_format::campaign::Difficulty::Legendary => 0.94f32,
+                        pack_format::campaign::Difficulty::Easy => 0.14f32,
+                        pack_format::campaign::Difficulty::Normal => 0.25f32,
+                        pack_format::campaign::Difficulty::Heroic => 0.65f32,
+                        pack_format::campaign::Difficulty::Legendary => 0.92f32,
                     }
                 }
             } else {
@@ -2669,9 +2669,20 @@ impl World {
                         }
                     }
                 }
-                if !ally_near && (self.next_rand_u32() % 100) < 42 {
+                let def_g_chance = match self.difficulty {
+                    pack_format::campaign::Difficulty::Easy => 4u32,
+                    pack_format::campaign::Difficulty::Normal => 10u32,
+                    pack_format::campaign::Difficulty::Heroic => 24u32,
+                    pack_format::campaign::Difficulty::Legendary => 38u32,
+                };
+                if !ally_near && (self.next_rand_u32() % 100) < def_g_chance {
                     self.bipeds[idx].grenades -= 1;
-                    self.ai[idx].grenade_cd = 480;
+                    self.ai[idx].grenade_cd = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 840,
+                        pack_format::campaign::Difficulty::Normal => 660,
+                        pack_format::campaign::Difficulty::Heroic => 480,
+                        pack_format::campaign::Difficulty::Legendary => 360,
+                    };
                     let inv_d = 1.0 / dist.max(0.1);
                     let speed = (dist * 1.15).clamp(4.8, 8.6);
                     let gpos = [my_eye[0] + dx * inv_d * 0.35, my_eye[1] + dy * inv_d * 0.35, my_eye[2] + 0.1];
@@ -2980,10 +2991,10 @@ impl World {
                             tup
                         } else {
                             match self.difficulty {
-                                pack_format::campaign::Difficulty::Easy => (1.85f32, 1.55f32, 0u8),
-                                pack_format::campaign::Difficulty::Normal => (1.30f32, 1.15f32, 0u8),
-                                pack_format::campaign::Difficulty::Heroic => (0.88f32, 0.86f32, 1u8),
-                                pack_format::campaign::Difficulty::Legendary => (0.60f32, 0.62f32, 1u8),
+                                pack_format::campaign::Difficulty::Easy => (2.10f32, 1.85f32, 0u8),
+                                pack_format::campaign::Difficulty::Normal => (1.68f32, 1.52f32, 0u8),
+                                pack_format::campaign::Difficulty::Heroic => (0.96f32, 0.95f32, 1u8),
+                                pack_format::campaign::Difficulty::Legendary => (0.64f32, 0.66f32, 1u8),
                             }
                         }
                     } else if is_mp_bot {
@@ -2994,8 +3005,13 @@ impl World {
                             (0.24f32, 0.36f32, 3u8)
                         }
                     } else {
-                        // Campaign AI-vs-AI (Marines vs Covenant): authentic paced Halo CE firefights!
-                        (0.75f32, 0.85f32, 0u8)
+                        // Campaign AI-vs-AI (Marines vs Covenant): authentic paced Halo CE firefights
+                        // so Marines on b30 beach & a30 canyon survive and fight alongside Chief!
+                        if my_team == TEAM_COVENANT {
+                            (1.18f32, 1.25f32, 0u8)
+                        } else {
+                            (0.85f32, 0.92f32, 0u8)
+                        }
                     };
                     // OpenCE `actor_combat.c:1259-1281`: playfighting AI skirmishes widen error 2x & shorten bursts 0.6x!
                     let playfight_ai = !vs_player && !is_mp_bot && self.bipeds[idx].playfight;

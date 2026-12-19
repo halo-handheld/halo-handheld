@@ -106,6 +106,13 @@ static mut UI_ENTRIES: [PackSoundEntry; 4] = [PackSoundEntry {
 }; 4];
 static mut UI_PRESENT: [bool; 4] = [false; 4];
 static UI_THEME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Freeze/unfreeze all in-world voices (cutscene/mission dialogue, engine, world SFX) when paused,
+/// keeping menu UI clicks (`use_ui_bank`) responsive and resuming dialogue at the exact sample on unpause.
+pub fn set_world_paused(paused: bool) {
+    WORLD_PAUSED.store(paused, Ordering::Relaxed);
+}
 
 /// Dedicated mixer voice slots exclusively reserved for streaming music & dialogue.
 /// Non-stream SFX / UI clicks only allocate from `FIRST_SFX_VOICE_SLOT..MAX_VOICES` so a
@@ -1708,12 +1715,18 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
         let mut active_cnt = 0u32;
         let mut finished_mask = 0u32;
         let ui_bank_ptr = unsafe { if UI_BANK_LEN > 0 { (&raw const UI_BANK_BUF.0) as *const u8 } else { core::ptr::null() } };
+        let world_paused = WORLD_PAUSED.load(Ordering::Relaxed);
         if !bank_ptr.is_null() || !ui_bank_ptr.is_null() {
             unsafe {
                 let acc_ptr = mix_acc.as_mut_ptr();
                 for vi in 0..MAX_VOICES {
                     let v = &mut voices[vi];
                     if !v.active {
+                        continue;
+                    }
+                    // When gameplay is paused, freeze dialogue, music, engine, and world SFX without advancing
+                    // their stream/sample cursors so everything resumes cleanly at the exact spot upon unpausing!
+                    if world_paused && !v.use_ui_bank {
                         continue;
                     }
                     active_cnt += 1;

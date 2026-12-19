@@ -2231,7 +2231,11 @@ impl SharedAssets {
             };
             if let Some(m) = vmodel {
                 let vdist = psp_math::sqrtf_approx(vd2).max(0.25);
-                let v_px = (2.0 * r_cull * focal_px) / vdist;
+                let v_px = if vd2 <= 34.0 * 34.0 {
+                    1.0e6f32
+                } else {
+                    (2.0 * r_cull * focal_px) / vdist
+                };
                 let vlod = if vi < 32 {
                     crate::persist::select_shared_lod(
                         crate::persist::OBJ_BASE_VEHICLE + vi,
@@ -2399,10 +2403,12 @@ impl SharedAssets {
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
             let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 14 | 17);
             let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-            let b_px = if in_cin_chars || (is_human_npc && d2 <= 16.5 * 16.5) {
+            // Real PSP-3000 benchmarks show ample GE headroom: keep ALL characters crisp LOD0 inside 24 wu!
+            let lod0_r = if is_human_npc { 28.0f32 } else { 24.0f32 };
+            let b_px = if in_cin_chars || d2 <= lod0_r * lod0_r {
                 1.0e6f32
             } else {
-                (2.0 * 0.95 * focal_px) / bdist
+                (2.0 * 1.15 * focal_px) / bdist
             };
             let lod = if i < 32 {
                 if b.health > 0.0 {
@@ -2436,20 +2442,20 @@ impl SharedAssets {
         }
         let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
         let max_char_tris: u32 = if in_cin_chars {
-            7_600
+            8_800
         } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-            4_800
+            7_400
         } else if world.script_vm.mission_id == 1 || world.script_vm.mission_id == 3 {
-            6_800
+            8_600
         } else {
-            7_800
+            9_600
         };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
                 let (bi, bd2, lod) = vis_bips[k];
-                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 14.0 * 14.0;
-                if lod == 0 && !is_near_human && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
+                let is_near_char = bd2 <= 24.0 * 24.0;
+                if lod == 0 && !is_near_char && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
                             far_idx = Some(k);

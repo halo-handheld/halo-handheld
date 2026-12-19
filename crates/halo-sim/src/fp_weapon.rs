@@ -91,22 +91,24 @@ impl FpWeaponController {
             (WeaponKind::PlasmaPistol, FpAnimState::ThrowGrenade) => 37,
             (WeaponKind::PlasmaPistol, FpAnimState::Posing) => 119,
 
-            (WeaponKind::SniperRifle, FpAnimState::Firing) => 16,
-            (WeaponKind::SniperRifle, FpAnimState::ReloadFull) => 72,
-            (WeaponKind::SniperRifle, FpAnimState::ReloadEmpty) => 90,
-            (WeaponKind::SniperRifle, FpAnimState::Ready) => 32,
+            // Exact retail Xbox `weapons\sniper rifle\fp\fp.antr` clip lengths
+            (WeaponKind::SniperRifle, FpAnimState::Firing) => 19,
+            (WeaponKind::SniperRifle, FpAnimState::ReloadFull) => 83,
+            (WeaponKind::SniperRifle, FpAnimState::ReloadEmpty) => 94,
+            (WeaponKind::SniperRifle, FpAnimState::Ready) => 29,
             (WeaponKind::SniperRifle, FpAnimState::PutAway) => 11,
             (WeaponKind::SniperRifle, FpAnimState::Melee) => 36,
             (WeaponKind::SniperRifle, FpAnimState::ThrowGrenade) => 37,
-            (WeaponKind::SniperRifle, FpAnimState::Posing) => 110,
+            (WeaponKind::SniperRifle, FpAnimState::Posing) => 166,
 
-            (WeaponKind::Needler, FpAnimState::Firing) => 14,
-            (WeaponKind::Needler, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 54,
-            (WeaponKind::Needler, FpAnimState::Ready) => 22,
+            // Exact retail Xbox `weapons\needler\fp\fp.antr` clip lengths (Melee = 48f, Reload = 70f!)
+            (WeaponKind::Needler, FpAnimState::Firing) => 8,
+            (WeaponKind::Needler, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 70,
+            (WeaponKind::Needler, FpAnimState::Ready) => 23,
             (WeaponKind::Needler, FpAnimState::PutAway) => 11,
-            (WeaponKind::Needler, FpAnimState::Melee) => 34,
-            (WeaponKind::Needler, FpAnimState::ThrowGrenade) => 36,
-            (WeaponKind::Needler, FpAnimState::Posing) => 96,
+            (WeaponKind::Needler, FpAnimState::Melee) => 48,
+            (WeaponKind::Needler, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::Needler, FpAnimState::Posing) => 88,
 
             // Exact retail Xbox `weapons\rocket launcher\fp\fp.antr` clip lengths
             (WeaponKind::RocketLauncher, FpAnimState::Firing) => 28,
