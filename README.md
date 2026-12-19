@@ -4,6 +4,8 @@ Native `#![no_std]` Rust port of **Halo: Combat Evolved** for the **Sony PlaySta
 
 ## Documentation
 
+- [Host or join a dedicated Slayer match](docs/dedicated-server.md)
+
 - [Cutscene motion, hangar staging and the Halo horizon](docs/cutscene-motion.md)
 - [Campaign update, installation, crash tracing and replay results](docs/mission-update.md)
 - [PSP launch investigation, hardware test and performance plan](docs/mission-launch-and-parity.md)

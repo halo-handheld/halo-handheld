@@ -256,7 +256,7 @@ pub unsafe fn draw_menu(
             );
         }
 
-        MenuScreen::MultiplayerHome | MenuScreen::AdHocLobby => {
+        MenuScreen::MultiplayerHome | MenuScreen::DedicatedServer | MenuScreen::AdHocLobby => {
             use halo_menu::lobby::view::{draw_frontend, Draw, Ink};
             draw_frontend(menu, |item| match item {
                 Draw::Header(text) => draw_screen_header(text),

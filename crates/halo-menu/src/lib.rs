@@ -23,6 +23,7 @@ pub enum MenuScreen {
     MainMenu,
     MissionSelect,
     MultiplayerHome,
+    DedicatedServer,
     PlayerProfile,
     AdHocLobby,
     MultiplayerSelect,
@@ -147,6 +148,7 @@ pub struct MenuState {
     pub status_buf: [u8; 48],
     pub status_len: usize,
     pub status_ticks: u16,
+    pub server: lobby::server::Server,
     pad: MenuPad,
     network: Option<lobby::network::Display>,
     room: Option<(lobby::Lobby, lobby::input::Controller)>,
@@ -181,6 +183,7 @@ impl MenuState {
             status_len: 0,
             status_ticks: 0,
             pad: MenuPad::new(),
+            server: lobby::server::Server::DEFAULT,
             network: None,
             room: None,
         }
@@ -216,6 +219,7 @@ impl MenuState {
     pub fn is_frontend(&self) -> bool {
         match self.screen {
             MenuScreen::MainMenu
+            | MenuScreen::DedicatedServer
             | MenuScreen::MultiplayerHome
             | MenuScreen::PlayerProfile
             | MenuScreen::AdHocLobby
@@ -295,7 +299,7 @@ impl MenuState {
             MenuScreen::None => 0,
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
-            MenuScreen::MultiplayerHome => 5,
+            MenuScreen::MultiplayerHome | MenuScreen::DedicatedServer => 6,
             MenuScreen::PlayerProfile => 3,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 4,                      // Blood Gulch, Battle Creek, Hang 'Em High, BACK
@@ -339,6 +343,11 @@ impl MenuState {
 
         if self.status_ticks > 0 {
             self.status_ticks -= 1;
+        }
+
+        if self.screen == MenuScreen::DedicatedServer {
+            self.server_input(pressed);
+            return MenuAction::Stay;
         }
 
         // Keep the outer edge detector current while the lobby owns focus,
@@ -549,9 +558,13 @@ impl MenuState {
                     }
                 }
             }
-            MenuScreen::AdHocLobby => {} // handled before the generic menu cursor
+            MenuScreen::DedicatedServer | MenuScreen::AdHocLobby => {} // handled before the generic menu cursor
             MenuScreen::MultiplayerHome => {
-                if back || (confirm && self.cursor == 4) {
+                if confirm && self.cursor == 4 && !back {
+                    self.screen = MenuScreen::DedicatedServer;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Forward;
+                } else if back || (confirm && self.cursor == 5) {
                     self.screen = MenuScreen::MainMenu;
                     self.cursor = 2;
                     self.last_sfx = MenuSfx::Back;

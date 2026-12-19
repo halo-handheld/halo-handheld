@@ -4,3 +4,4 @@ pub mod input;
 pub mod network;
 mod frontend;
 pub mod view;
+pub mod server;

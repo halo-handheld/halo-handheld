@@ -56,6 +56,10 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
     if args.action == 'online':
         launch_online(args, repo, sticks[0], emulator)
         return
+    if args.action in ('dedicated', 'server-check', 'server-lan'):
+        check_temp()
+        dedicated_pair(args, repo, sticks[:1] if args.action == 'server-lan' else sticks, emulator)
+        return
     if args.action == 'relay-check':
         check_temp()
         launch_relay_check(args, repo, sticks, emulator)
@@ -341,15 +345,52 @@ def launch_lan(args, stick, emulator):
                 proc.wait()
 
 
-def launch(args, sticks, emulator):
-    automated = args.action != 'run'
+def dedicated_pair(args, repo, sticks, emulator):
+    path = sticks[0].parent / 'server.log'
+    files = [stick / 'PSP/GAME/HALO/server.txt' for stick in sticks]
+    if any(not f.with_name('EBOOT.PBP').exists() for f in files):
+        raise SystemExit('Run python3 tools/dev.py pair prepare first.')
+    backups = [f.read_bytes() if f.exists() else None for f in files]
+    ip = (args.ip or detect_lan_ip()) if args.action == 'server-lan' else '127.0.0.1'
+    address = f'{ip}:{args.port}'
+    with path.open('w') as out:
+        proc = subprocess.Popen(['target/release/halo-server', '--bind', address, '--map', args.map],
+                                cwd=repo, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            time.sleep(.5)
+            if proc.poll() is not None:
+                raise SystemExit(path.read_text())
+            print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
+            for f in files:
+                f.write_text(address + '\n0\n', encoding='ascii')
+            launch(args, sticks, emulator, dedicated=True)
+            if args.action == 'server-check':
+                log = path.read_text()
+                import re
+                both_fired = re.search(r'fired=[1-9][0-9]*,[1-9][0-9]*', log)
+                if not both_fired or log.count('Playing tick=60 ') < 2 or 'Left seat' not in log:
+                    raise SystemExit('Dedicated match check failed. See ' + str(path))
+                print('[pair] Dedicated match passed', path)
+        finally:
+            proc.terminate()
+            proc.wait()
+            for f, backup in zip(files, backups):
+                if backup is None:
+                    f.unlink(missing_ok=True)
+                else:
+                    f.write_bytes(backup)
+
+
+def launch(args, sticks, emulator, dedicated=False):
+    automated = args.action not in ('run', 'dedicated', 'server-lan')
     title = 'LINKCHECK' if args.action == 'probe' else 'HALO'
     processes = []
     sockets = []
     try:
         for role, stick in enumerate(sticks):
-            configure(stick, role)
-            set_relay_txt(stick, None)
+            configure(stick, role, online=dedicated)
+            if not dedicated:
+                set_relay_txt(stick, None)
             pbp = stick / 'PSP/GAME' / title / 'EBOOT.PBP'
             if not pbp.is_file():
                 raise SystemExit('Run python3 tools/dev.py pair prepare first.')
@@ -358,7 +399,7 @@ def launch(args, sticks, emulator):
             command = [emulator, '--memstick=' + str(stick), '--windowed',
                        '--xres=480', '--yres=272', '--no-recent', '--no-save-config',
                        '--skip-logo', '--pause-menu-exit', '--escape-exit',
-                       '--port-offset=10000', '--log=' + str(log)]
+                       '--port-offset=' + ('0' if dedicated else '10000'), '--log=' + str(log)]
             if automated:
                 command.extend(['--debugger=' + str(19420+role), '--loglevel=4'])
             env = dict(os.environ, XDG_CONFIG_HOME=str(stick / 'config'))
@@ -374,7 +415,7 @@ def launch(args, sticks, emulator):
             if proc.poll() is not None:
                 raise SystemExit(f'Check {stick / "console.log"}')
         if automated:
-            check(args, sticks, sockets)
+            check(args, sticks, sockets, prefix="server_" if dedicated else "")
         else:
             for proc in processes:
                 proc.wait()
@@ -449,21 +490,41 @@ def check(args, sticks, sockets, prefix=''):
         time.sleep(6)
         snap('probe')
         return
-    tap(0, 'down', 'down', 'cross', 'down', 'cross')
-    time.sleep(3)
-    tap(1, 'down', 'down', 'cross', 'down', 'down', 'cross')
-    time.sleep(4)
-    snap('discovery')
-    # One-click Join: pressing Cross on the room skips peer selection & offer screens and lands straight in lobby!
-    tap(1, 'cross')
-    time.sleep(2.2)
-    snap('room')
-    tap(0, 'cross')
-    tap(1, 'cross')
-    time.sleep(1)
-    snap('ready')
-    # Host starts the 1v1 Battle Creek match!
-    tap(0, 'start')
+    if args.action == 'server-check':
+        for i in (0, 1):
+            tap(i, 'down', 'down', 'cross')
+        snap('menu')
+        for i in (0, 1):
+            tap(i, 'up', 'up', 'cross')
+        snap('address')
+        for i in (0, 1):
+            tap(i, 'cross')
+        time.sleep(4)
+        snap('discovery')
+        for i in (0, 1):
+            tap(i, 'cross')
+        time.sleep(2.5)
+        snap('room')
+        tap(0, 'cross')
+        time.sleep(.8)
+        snap('ready')
+        tap(1, 'cross')
+    else:
+        tap(0, 'down', 'down', 'cross', 'down', 'cross')
+        time.sleep(3)
+        tap(1, 'down', 'down', 'cross', 'down', 'down', 'cross')
+        time.sleep(4)
+        snap('discovery')
+        # One-click Join: pressing Cross on the room skips peer selection & offer screens and lands straight in lobby!
+        tap(1, 'cross')
+        time.sleep(2.2)
+        snap('room')
+        tap(0, 'cross')
+        tap(1, 'cross')
+        time.sleep(1)
+        snap('ready')
+        # Host starts the 1v1 Battle Creek match!
+        tap(0, 'start')
     time.sleep(0.35)
     snap('loading')
     time.sleep(2.2)
@@ -486,3 +547,14 @@ def check(args, sticks, sockets, prefix=''):
     tap(0, 'circle', 'down', 'down', 'down', 'down', 'cross')
     time.sleep(1.5)
     snap('after_leave')
+    if args.action == 'server-check':
+        # The first player reconnects to the surviving player's open slot.
+        tap(0, 'cross')
+        time.sleep(3)
+        tap(0, 'cross')
+        time.sleep(2)
+        snap('rejoined')
+        tap(0, 'cross')
+        tap(1, 'cross')
+        time.sleep(9)
+        snap('rematch')

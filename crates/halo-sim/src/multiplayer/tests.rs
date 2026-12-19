@@ -1185,3 +1185,32 @@ fn look_sensitivity_scales_both_offline_tick_pad_and_ad_hoc_movement() {
     assert!((dy10 / dy5 - 2.00).abs() < 0.005, "Ad Hoc sens 10 must be 2.00x sens 5 ({dy10} vs {dy5})");
     assert!((dp8 / dp5 - 1.60).abs() < 0.005, "Ad Hoc pitch sens 8 must be 1.60x sens 5");
 }
+
+#[test]
+fn dedicated_authority_selects_retail_rows_and_guests_agree_before_tick_zero() {
+    use halo_net::play::dedicated_start;
+    let tris = floor();
+    let mut world = World::new([0.; 3], 0.);
+    let mut seen = [false; 3];
+    for seed in [3, 93, 773, 2901, 19011, 119872, 0x1284f16d] {
+        let mut host = duel(&mut world, &tris, Seat::Host);
+        let rows = host.dedicated_starts(seed);
+        seen[rows[0]] = true;
+        let positions = SEATS.map(|s| host.player(s).pos);
+        assert_ne!(positions[0], positions[1]);
+        for i in 0..2 {
+            let mut client = driver(&mut world, &tris, Seat::Guest);
+            client.enable_dedicated_starts();
+            client.receive(0, Packet { start: 31, tick: 0, body: Body::Countdown });
+            assert_eq!(client.phase(), PlayPhase::Waiting);
+            let start = dedicated_start(seed, [rows[1-i],rows[i]]).unwrap();
+            client.receive(10, Packet { start, tick: 0, body: Body::Countdown });
+            assert_eq!(client.world().player().pos, positions[i]);
+            assert_eq!(client.world().bipeds[0].pos, positions[1-i]);
+            assert_eq!(client.world().tick_count, 0);
+        }
+    }
+    assert!(seen.iter().filter(|&&v| v).count() > 1);
+    assert!(dedicated_start(1, [0,32]).is_none());
+    assert!(dedicated_start(1, [1,1]).is_none());
+}

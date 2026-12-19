@@ -1,5 +1,7 @@
 # Dedicated Online Server & 3v3 Plan (PSP Infrastructure Mode)
 
+> **Implemented on main** — [Dedicated 1v1 LAN server and direct IP setup](dedicated-server.md). The larger roadmap below includes future work.
+
 **Halo Handheld PSP · Dedicated Server, In-Game IP Browser & 24/7 Budget Hosting Roadmap**
 
 > Companion to [docs/multiplayer.md](multiplayer.md). Native PSP ↔ PSP Ad Hoc remains completely offline and plugin-free; this plan covers **Dedicated Online Play** over standard Infrastructure Wi-Fi (`sceNetApctl` + `sceNetInet`, full 64 MB RAM, zero `atpro.prx`) scaling from **two PSPs on your home Wi-Fi (laptop server)** → **3v3 (6-player) authoritative matches** → **cross-network internet play** → **24/7 budget cloud hosting**.

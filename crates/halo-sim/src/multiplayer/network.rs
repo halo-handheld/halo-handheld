@@ -38,6 +38,7 @@ pub struct NetworkDuel<'a> {
     duel: Duel<'a>,
     ticket: LoadTicket,
     phase: PlayPhase,
+    dedicated: bool,
     start: u32,
     since: u32,
     sent: u16,
@@ -65,7 +66,7 @@ impl<'a> PreparedDuel<'a> {
     /// loader can finish before the peer is ready, leaving the driver idle.
     pub fn into_network(self) -> NetworkDuel<'a> {
         NetworkDuel {
-            duel: self.duel, ticket: self.ticket, phase: PlayPhase::Waiting,
+            duel: self.duel, ticket: self.ticket, phase: PlayPhase::Waiting, dedicated: false,
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
@@ -100,6 +101,8 @@ impl Driver for NetworkDuel<'_> {
             }
             (Seat::Guest, PlayPhase::Waiting | PlayPhase::Countdown { .. }, Body::Countdown) => {
                 if tick >= COUNTDOWN_TICKS || self.countdown.is_some_and(|t| t >= tick) { return; }
+                if self.dedicated && self.phase == PlayPhase::Waiting
+                    && !self.duel.apply_starts(halo_net::play::dedicated_rows(start)) { return; }
                 self.start = start;
                 self.countdown = Some(tick);
                 self.pending_ack = true;
@@ -137,7 +140,7 @@ impl Driver for NetworkDuel<'_> {
                 if !projectiles.valid() || !self.duel.items.accepts(self.world(), &pickups, &players) {
                     return;
                 }
-                self.previous_host = (!first).then(|| self.player(Seat::Host));
+                self.previous_host = (!first).then(|| self.duel.player_state(Seat::Host));
                 self.begin_guest_frame();
                 if first && tick == 0 {
                     // A round's initial state establishes the event counters.
@@ -239,6 +242,8 @@ impl Driver for NetworkDuel<'_> {
 }
 
 impl NetworkDuel<'_> {
+    pub fn enable_dedicated_starts(&mut self) { self.dedicated = true; }
+
     pub fn phase(&self) -> PlayPhase { self.phase }
     pub fn world(&self) -> &World { self.duel.world() }
     pub fn last_accepted(&self) -> Option<u32> { self.last_accepted }
@@ -311,42 +316,10 @@ impl NetworkDuel<'_> {
     }
 
     fn snapshot(&mut self) -> Result<Option<Packet>, LoadFailure> {
-        let Some(projectiles) = projectiles::snapshot(self.world()) else {
+        let Some(body) = self.duel.snapshot_body(self.last_accepted) else {
             return self.abort(LoadFailure::Content);
         };
-        Ok(Some(Packet { start: self.start, tick: self.world().tick_count, body: Body::Snapshot {
-            accepted: self.last_accepted, players: SEATS.map(|s| self.player(s)),
-            pickups: self.duel.items.snapshot(self.world()), projectiles, effects: self.duel.effects,
-        } }))
-    }
-
-    fn player(&self, seat: Seat) -> Player {
-        let b = self.duel.player(seat);
-        let h = self.duel.humans[slot(seat)];
-        Player {
-            position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
-            health: b.health, shield: b.shield, grounded: b.on_ground,
-            ladder: b.on_ladder, crouching: b.crouching, coyote: h.coyote,
-            jump_buffer: h.jump_buffer, respawn: h.respawn, deaths: h.deaths,
-            kills: b.kills, shield_delay: b.shield_delay_ticks, death_ticks: b.death_ticks,
-            next_start: h.next_start as u8, melee_cooldown: b.melee_cooldown,
-            anim_clip: b.anim_clip, anim_phase: b.anim_phase,
-            shots: h.shots, assisted: h.assisted, fire_cooldown: b.fire_cooldown,
-            reload_timer: b.reload_timer, fire_anim_ticks: b.fire_anim_ticks,
-            hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
-            selected_grenade: b.selected_grenade, grenade_cd: b.grenade_cd,
-            throw_anim_ticks: b.throw_anim_ticks,
-            pickup: halo_net::play::pickups::PickupView {
-                grenades: b.grenades, plasma: b.plasma_grenades,
-                charge: b.overshield_charge_ticks, ..h.pickup
-            },
-            inventory: Inventory {
-                active: b.active_weapon,
-                slots: b.weapons.map(|item| InventorySlot {
-                    kind: item.kind as u8, magazine: item.mag_ammo, reserve: item.reserve_ammo,
-                }),
-            },
-        }
+        Ok(Some(Packet { start: self.start, tick: self.world().tick_count, body }))
     }
 
     // Link receives zero or more packets before step. Clear once per guest
@@ -516,7 +489,7 @@ impl NetworkDuel<'_> {
     /// Rendering only. Predict the guest on a copy, so reconciliation cannot
     /// repeat a world event, change the acknowledged tick or advance a timer.
     pub fn presentation(&self, seat: Seat, now: u32) -> Player {
-        let mut p = self.player(seat);
+        let mut p = self.duel.player_state(seat);
         if self.ticket.seat == Seat::Host || self.phase != PlayPhase::Playing || p.respawn.is_some() {
             return p;
         }
@@ -558,5 +531,45 @@ impl NetworkDuel<'_> {
         }
         Player { position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
             grounded: b.on_ground, ladder: b.on_ladder, crouching: b.crouching, ..p }
+    }
+}
+
+impl Duel<'_> {
+    /// Shared wire representation for local hosts and headless servers.
+    pub fn snapshot_body(&self, accepted: Option<u32>) -> Option<Body> {
+        Some(Body::Snapshot {
+            accepted, players: SEATS.map(|s| self.player_state(s)),
+            pickups: self.items.snapshot(self.world()),
+            projectiles: projectiles::snapshot(self.world())?, effects: self.effects,
+        })
+    }
+
+    fn player_state(&self, seat: Seat) -> Player {
+        let b = self.player(seat);
+        let h = self.humans[slot(seat)];
+        Player {
+            position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
+            health: b.health, shield: b.shield, grounded: b.on_ground,
+            ladder: b.on_ladder, crouching: b.crouching, coyote: h.coyote,
+            jump_buffer: h.jump_buffer, respawn: h.respawn, deaths: h.deaths,
+            kills: b.kills, shield_delay: b.shield_delay_ticks, death_ticks: b.death_ticks,
+            next_start: h.next_start as u8, melee_cooldown: b.melee_cooldown,
+            anim_clip: b.anim_clip, anim_phase: b.anim_phase,
+            shots: h.shots, assisted: h.assisted, fire_cooldown: b.fire_cooldown,
+            reload_timer: b.reload_timer, fire_anim_ticks: b.fire_anim_ticks,
+            hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
+            selected_grenade: b.selected_grenade, grenade_cd: b.grenade_cd,
+            throw_anim_ticks: b.throw_anim_ticks,
+            pickup: halo_net::play::pickups::PickupView {
+                grenades: b.grenades, plasma: b.plasma_grenades,
+                charge: b.overshield_charge_ticks, ..h.pickup
+            },
+            inventory: Inventory {
+                active: b.active_weapon,
+                slots: b.weapons.map(|item| InventorySlot {
+                    kind: item.kind as u8, magazine: item.mag_ammo, reserve: item.reserve_ammo,
+                }),
+            },
+        }
     }
 }

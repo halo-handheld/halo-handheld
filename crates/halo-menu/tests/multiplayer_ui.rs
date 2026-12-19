@@ -112,7 +112,7 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
         if pack.is_some() { check_layout(m, pack.as_deref()); }
     };
     let mut m = home(BOTH);
-    for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
+    for _ in 0..m.row_count() { check(&m); tap(&mut m, DOWN); }
     tap(&mut m, DOWN);
     tap(&mut m, CROSS);
     for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
@@ -202,4 +202,31 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     check(&m);
     tap(&mut m, RIGHT);
     assert!(has(&m, "BATTLE CREEK"));
+}
+
+#[test]
+fn dedicated_server_edit_address_wifi_and_return() {
+    let mut menu=home(BOTH);
+    let ui=std::env::var_os("HALO_TEST_PACKS").and_then(|p|
+        std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).ok());
+    for key in [UP,UP,CROSS] { tap(&mut menu,key); }
+    assert_eq!(menu.screen,MenuScreen::DedicatedServer);
+    assert!(menu.is_frontend());
+    check_layout(&menu,ui.as_deref());
+    menu.server.endpoint.ip=[0;4];
+    tap(&mut menu,CROSS);
+    assert!(has(&menu,"CHECK SERVER ADDRESS"));
+    for key in [DOWN,RIGHT,R,RIGHT,L,RIGHT,UP,RIGHT] { tap(&mut menu,key); }
+    assert_eq!(menu.server.endpoint.ip,[255,10,246,1]);
+    menu.server.endpoint.port=1;
+    tap(&mut menu,DOWN);
+    assert_eq!(menu.server.endpoint.port,65535);
+    check_layout(&menu,ui.as_deref());
+    tap(&mut menu,RIGHT);
+    tap(&mut menu,DOWN);
+    assert_eq!(menu.server.endpoint.ap_index,10);
+    check_layout(&menu,ui.as_deref());
+    tap(&mut menu,CIRCLE);
+    assert_eq!((menu.screen,menu.cursor),(MenuScreen::MultiplayerHome,4));
+    check_layout(&menu,ui.as_deref());
 }

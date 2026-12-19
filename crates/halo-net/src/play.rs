@@ -19,6 +19,17 @@ const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTE
 const _: () = assert!(MAX_BYTES <= crate::transport::RECEIVE_CAP);
 pub const COUNTDOWN_TICKS: u32 = 90;
 
+/// Dedicated sessions use the low ten bits of the opaque countdown ID
+/// for two validated Slayer row numbers, always [opponent, local].
+pub fn dedicated_start(nonce: u32, rows: [usize; 2]) -> Option<u32> {
+    if rows[0] >= 32 || rows[1] >= 32 || rows[0] == rows[1] { return None; }
+    Some((nonce << 10) | (rows[0] as u32) << 5 | rows[1] as u32)
+}
+
+pub fn dedicated_rows(start: u32) -> [usize; 2] {
+    [((start >> 5) & 31) as usize, (start & 31) as usize]
+}
+
 /// Quantized after mapping local controls. Jump, melee and change_weapon are one-tick edges.
 /// Fire is sampled every tick. A missing sample can only repeat crouch and axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

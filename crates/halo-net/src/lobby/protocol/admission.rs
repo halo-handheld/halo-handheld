@@ -139,7 +139,7 @@ impl<A: Copy + Eq> Admission<A> {
                 rules: room.rules(),
                 host_ready: room.is_ready(Seat::Host),
                 guest_ready: room.is_ready(Seat::Guest),
-                host_profile: self.local.profile,
+                host_profile: room.profile(Seat::Host),
                 guest_profile: p.manifest.profile,
             }
         };

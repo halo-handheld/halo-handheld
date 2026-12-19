@@ -45,6 +45,14 @@ impl Backend for Platform<'_> {
     #[cfg(not(target_os = "psp"))]
     type Adapter = Radio;
 
+    #[cfg(target_os = "psp")]
+    fn dedicated(&mut self, cfg: halo_net::relay::RelayConfig, now: u32)
+        -> Result<Self::Adapter, &'static str> {
+        if !crate::inet::save_server(cfg) { return Err("CANNOT SAVE SERVER ADDRESS"); }
+        crate::inet::OnlineRadio::scan(cfg, now)
+            .map(crate::radio::DeviceRadio::Online).map_err(Self::explain)
+    }
+
     fn prepare(&mut self) -> Result<Manifest, &'static str> {
         let catalog = Catalog::prepare(&mut self.scratch.0);
         let manifest = catalog.manifest();

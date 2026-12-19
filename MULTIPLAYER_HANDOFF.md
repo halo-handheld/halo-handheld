@@ -1,4 +1,16 @@
-# Multiplayer handoff · Dedicated UDP Relay (`halo-relay`) & Playable Real PSP ↔ Mac PPSSPP
+# Multiplayer handoff · Dedicated 1v1 on main
+
+The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
+
+## Dedicated LAN checkpoint
+
+- [How to join, host and test](docs/dedicated-server.md) covers the Mac, two PPSSPP instances and PSP Infrastructure Wi-Fi. Quick start in this prepared checkout is `python3 tools/dev.py pair dedicated`. For one emulator and a second device on the LAN use `python3 tools/dev.py pair server-lan`. The launcher prints the address.
+- [halo-server](crates/halo-server/src/main.rs) runs a single headless 30 Hz Slayer arena per process. [Round logic](crates/halo-server/src/round.rs) uses the existing simulation, input history, seat-specific snapshots, projectile owners, score acknowledgments and bounded retries. Both clients are guests. An exit reopens a seat and ends the round. The older `halo-relay` still supports player-hosted rooms.
+- [Dedicated Server](crates/halo-menu/src/lobby/server.rs) remembers one address, UDP port and Wi-Fi slot in `server.txt`. The standard Host and Join choices retain the legacy relay setting when `relay.txt` is present. The dedicated client ignores that file. No files were installed to a PSP or the shared PPSSPP game.
+- Local verification covered two PPSSPP clients on Battle Creek, Blood Gulch and Hang 'Em High. Server logs showed both clients firing. The guest remained in the lobby after the other player quit. On all three maps the departing client rejoined and started another match. All 309 workspace host tests passed with the installed packs and original map audit enabled.
+- Next checks are a full 15-kill finish with both result acknowledgments, another round after that finish, and real PSP versus Mac over LAN. Exercise asymmetric delay and loss before expanding to six players. Internet access, account security, vehicles, team rules and a multi-server browser remain future work.
+
+## Previous handoff · Dedicated UDP relay and PSP to Mac
 
 **Playable Real PSP (full 64 MB RAM, no `atpro.prx`) ↔ Mac PPSSPP 1v1 multiplayer is verified live over our dedicated Rust UDP relay server (`halo-relay`) on `codex/multiplayer`!** Isolated private PPSSPP memory sticks live under `target/ppsspp-pair/{host,guest}`, leaving `~/.config/ppsspp/PSP/GAME/HALO` and Gemini's `main` checkout untouched.
 

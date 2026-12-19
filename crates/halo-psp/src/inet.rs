@@ -123,8 +123,34 @@ fn trace_inet_rc(stage: &str, rc: i32) {
 
 /// Read `ms0:/PSP/GAME/HALO/relay.txt` if present and valid.
 pub fn load_relay_config() -> Option<RelayConfig> {
+    read_config(RELAY_CFG_PATH)
+}
+
+const SERVER_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/server.txt\0";
+
+pub fn saved_server() -> Option<RelayConfig> {
+    read_config(SERVER_PATH)
+}
+
+pub fn save_server(cfg: RelayConfig) -> bool {
+    use core::fmt::Write;
+    if saved_server() == Some(cfg) { return true; }
+    let mut data = halo_prof::StackBuf::<48>::new();
+    let [a,b,c,d] = cfg.ip;
+    let _ = write!(data, "{a}.{b}.{c}.{d}:{}\n{}\n", cfg.port, cfg.ap_index);
+    let bytes = data.as_str().as_bytes();
     unsafe {
-        let fd = sys::sceIoOpen(RELAY_CFG_PATH.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        let fd = sys::sceIoOpen(SERVER_PATH.as_ptr(),
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC, 0o777);
+        if fd.0 < 0 { return false; }
+        let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len());
+        sys::sceIoClose(fd) == 0 && n == bytes.len() as i32
+    }
+}
+
+fn read_config(path: &'static [u8]) -> Option<RelayConfig> {
+    unsafe {
+        let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 < 0 {
             return None;
         }

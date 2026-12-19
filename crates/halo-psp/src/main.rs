@@ -1371,6 +1371,10 @@ unsafe fn psp_main_inner() {
         MenuScreen::None
     };
     let mut menu = MenuState::new(start_screen, installed_mask, has_chk);
+    if let Some(endpoint) = inet::saved_server() {
+        menu.server.endpoint = endpoint;
+    }
+    menu.server.legacy_relay = inet::load_relay_config().is_some();
     let loaded_profile = load_profile_bin();
     menu.set_profile(loaded_profile);
     hud::set_mp_profiles(loaded_profile, None);
@@ -1878,7 +1882,8 @@ unsafe fn psp_main_inner() {
                     });
                 if confirmed {
                     let old = core::mem::replace(&mut duel_session, mp_session::DuelSession::Idle);
-                    if let mp_session::DuelSession::WaitingConfirm { duel, ticket } = old {
+                    if let mp_session::DuelSession::WaitingConfirm { mut duel, ticket } = old {
+                        if menu.server.active { duel.enable_dedicated_starts(); }
                         hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
                         duel_session = mp_session::DuelSession::Playing {
                             duel,

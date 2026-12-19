@@ -1550,7 +1550,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
         let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
     } else if is_ad_hoc_duel {
-        let _ = write!(hdr, "AD HOC 1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
+        let _ = write!(hdr, "1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
     } else {
         let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
     }
@@ -1585,7 +1585,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     }
     if world.mp_winner >= 0 {
         if is_ad_hoc_duel {
-            draw_text_hud_compact(142, 236, HALO_AMBER, "RETURNING TO AD HOC LOBBY...");
+            draw_text_hud_compact(142, 236, HALO_AMBER, "RETURNING TO LOBBY...");
         } else {
             let secs = (((world.mp_round_end_ticks as u32) + 29) / 30).max(1);
             let mut ftr = StackBuf::<48>::new();
