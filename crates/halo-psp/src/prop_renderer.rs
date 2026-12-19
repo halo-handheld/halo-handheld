@@ -2177,35 +2177,35 @@ pub unsafe fn draw_world_props(
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
         let lod0_r = if in_cinematic {
-            42.0
+            34.0
         } else if has_bb {
-            40.0
+            22.0
         } else if (md.flags & PROP_MODEL_BIPED) != 0 {
-            36.0
+            24.0
         } else {
-            44.0
+            24.5
         };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            // Giant outdoor palm/pine trees: keep crisp 3D LOD0 out to 40 wu, 3D LOD1 out to 92 wu, billboards beyond 92 wu!
+            // Outdoor palm/pine trees & rocks: crisp 3D LOD0 inside 24-28 wu, 3D LOD1 out to 78 wu, billboards beyond 78 wu!
             let eff_rad = if !in_cinematic && is_outdoor && has_bb && md.radius >= 3.0 {
-                (2.8f32 * obj_scale).max(0.2)
+                (2.2f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
-                (3.0f32 * obj_scale).max(0.2)
+                (2.4f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
-                (2.1f32 * obj_scale).max(0.2)
+                (1.75f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.lod_count >= 2 && md.lods[0].tri_count >= 150 {
-                (md.radius * 0.85 * obj_scale).max(0.2)
+                (md.radius * 0.72 * obj_scale).max(0.2)
             } else if has_bb && is_outdoor && md.radius >= 4.0 {
-                (3.0f32 * obj_scale).max(0.2)
+                (2.5f32 * obj_scale).max(0.2)
             } else {
                 (md.radius * obj_scale).max(0.2)
             };
             (2.0 * eff_rad * focal_px) / dist
         };
-        let bb_pre_r = 92.0f32;
+        let bb_pre_r = 78.0f32;
         let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
             let bb_prev = md.lod_count.saturating_sub(2) as usize;
             screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
@@ -2213,7 +2213,7 @@ pub unsafe fn draw_world_props(
             screen_px
         };
         let mut lod_level = crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count);
-        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 91.5 * 91.5 {
+        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 77.5 * 77.5 {
             lod_level = md.lod_count.saturating_sub(2);
         }
         let is_dead = (pl.flags & pack_format::prop_pack::PROP_FLAG_DEAD_CORPSE) != 0
@@ -2274,7 +2274,7 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(m.model_index as usize) else { continue };
-        let m_px = if !is_outdoor || d2 <= 40.0 * 40.0 {
+        let m_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
@@ -2330,7 +2330,7 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(pk.model_index as usize) else { continue };
-        let pk_px = if !is_outdoor || d2 <= 40.0 * 40.0 {
+        let pk_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
@@ -2399,22 +2399,24 @@ pub unsafe fn draw_world_props(
     };
     if is_outdoor && planned_tris > tri_budget {
         shell_sort(order, cnt);
-        // 2. Calm farthest-first LOD degradation (OUTDOOR ONLY, >= 42 wu, NEVER billboard < 92 wu!).
+        // 2. Calm farthest-first LOD degradation (OUTDOOR ONLY, >= 22-24 wu, NEVER billboard < 77.5 wu!):
+        //    keeps 100% of near props (< 20 wu) at crisp LOD0 while preventing 20-30k triangle overruns on b30/beavercreek!
         let mut k = cnt;
         while k > 0 && planned_tris > tri_budget {
             k -= 1;
             let idx = order[k].1 as usize;
             let inst = &mut list[idx];
-            if inst.dist_sq < 42.0 * 42.0
+            let Some(model) = models.get(inst.model_idx as usize) else { continue };
+            let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
+            let min_dg_r = if has_bb { 22.5f32 } else { 25.0f32 };
+            if inst.dist_sq < min_dg_r * min_dg_r
                 || (in_cinematic && inst.priority == 0)
                 || (inst.track_id != u16::MAX && !crate::persist::can_change_lod(inst.track_id as usize))
             {
                 continue;
             }
-            let Some(model) = models.get(inst.model_idx as usize) else { continue };
-            let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = 91.5f32;
+            let bb_bud_r = 77.5f32;
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {

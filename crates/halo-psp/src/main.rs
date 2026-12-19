@@ -3489,16 +3489,16 @@ unsafe fn psp_main_inner() {
                             // Wide Silent Cartographer island flyover: keep ENTIRE visible island face (up to 240 wu) at crisp full BSP!
                             (240.0f32, 215.0f32)
                         } else if b30_bay_cin {
-                            // Echo 419 beach approach: full crisp beach/arch/cliffs out to 76 wu while distant back-island uses far_tiles!
-                            (76.0f32, 64.0f32)
+                            // Echo 419 beach approach: full crisp beach/arch/cliffs out to 72 wu while distant back-island uses far_tiles!
+                            (72.0f32, 60.0f32)
                         } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                            (86.0f32, 72.0f32)
+                            (78.0f32, 66.0f32)
                         } else if active_mission_id == 3 {
-                            (82.0f32, 68.0f32)
+                            (76.0f32, 64.0f32)
                         } else if active_mission_id == 1 && !hs_cam_active && !world.hs_vm.cinematic_active {
-                            (88.0f32, 74.0f32)
+                            (82.0f32, 68.0f32)
                         } else {
-                            (100.0f32, 86.0f32)
+                            (95.0f32, 82.0f32)
                         };
                         let mut near_tile_tris = 0u32;
                         apply_surface_preset(SurfacePreset::Opaque, sky_abgr);
@@ -3544,13 +3544,13 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 72.0 } else if hs_cam_active { 96.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 66.0 } else if active_mission_id == 3 { 64.0 } else if active_mission_id == 1 { 68.0 } else { 68.0 };
+                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 68.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 58.0 } else if active_mission_id == 3 { 58.0 } else if active_mission_id == 1 { 62.0 } else { 64.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 7_400 } else if hs_cam_active { 8_000 } else if active_mission_id == 3 { 6_400 } else { 7_200 }
+                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_800 } else if hs_cam_active { 7_400 } else if active_mission_id == 3 { 5_800 } else { 6_600 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
                                 && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_tuned_outdoor { 16.0 } else { 10.0 }
-                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 66.0 } else if active_mission_id == 3 { 64.0 } else if active_mission_id == 1 { 68.0 } else { 72.0 }));
+                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 58.0 } else if active_mission_id == 3 { 58.0 } else if active_mission_id == 1 { 62.0 } else { 70.0 }));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -4179,17 +4179,19 @@ unsafe fn psp_main_inner() {
                 let prop_budget: u32 = if !is_outdoor {
                     24_000u32
                 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                    8_200u32
+                    6_800u32
+                } else if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                    7_000u32
                 } else if active_mission_id == 3 && in_cin {
-                    if hs_cam_active { 12_500u32 } else { 10_500u32 }
+                    if hs_cam_active { 10_800u32 } else { 9_200u32 }
                 } else if in_cin {
-                    12_000u32
+                    11_000u32
                 } else if active_mission_id == 3 {
-                    9_200u32
+                    7_200u32
                 } else if active_mission_id == 1 {
-                    10_800u32
+                    8_800u32
                 } else {
-                    11_200u32
+                    9_200u32
                 };
                 let vis_mask_opt = if b30_vis_mask_valid { Some(&b30_vis_mask) } else { None };
                 let p_tris = prop_renderer::draw_world_props(

@@ -124,12 +124,12 @@ unsafe fn restore_world_dyn_lights(dyn_lights: &[DynLight]) {
 #[inline]
 unsafe fn set_world_model_material(model_id: u32) {
     let (spec_col, spec_pow) = match model_id {
-        // Master Chief / MP Spartans: crisp satin MJOLNIR armor + bright gold visor glint
-        14 => (0x0096_9696u32, 12.0f32),
+        // Master Chief / MP Spartans: crisp 1-pass metallic MJOLNIR armor + bright gold visor glint (0 extra tris!)
+        14 => (0x00A8_A8A8u32, 13.0f32),
         // Covenant glossy alloy (Elites, Hunters, Ghosts, Banshees, Dropships)
-        3 | 7 | 9 | 15 | 16 => (0x00AE_A8BCu32, 14.5f32),
+        3 | 7 | 9 | 15 | 16 => (0x00C0_B4CCu32, 15.0f32),
         // UNSC military steel vehicles (Warthog, Pelican)
-        6 | 8 => (0x0082_8A80u32, 10.5f32),
+        6 | 8 => (0x008A_9288u32, 11.0f32),
         // Marines, Grunts, Jackals, Crewmen, Captain, Sgt. Johnson: soft satin sheen (never plastic!)
         _ => (0x0046_4646u32, 6.0f32),
     };
@@ -232,7 +232,6 @@ struct BipedRunMeta {
     shield_fx: u8,
     allow_extra_pass: bool,
     shield_near: bool,
-    env_near: bool,
     shield_phase: f32,
 }
 
@@ -242,7 +241,6 @@ impl BipedRunMeta {
         shield_fx: 0,
         allow_extra_pass: false,
         shield_near: false,
-        env_near: false,
         shield_phase: 0.0,
     };
 }
@@ -2562,6 +2560,7 @@ impl SharedAssets {
         let spirit_m = self.find_model(ModelId::CovenantDropship);
 
         // 0. Phase 6: Draw active vehicles (Warthog, Banshee, Pelican, Covenant Dropship) + blob shadows!
+        let mut veh_env_used = false;
         for (vi, v) in world.vehicles.iter().enumerate() {
             if !v.active {
                 continue;
@@ -2603,7 +2602,7 @@ impl SharedAssets {
             };
             if let Some(m) = vmodel {
                 let vdist = psp_math::sqrtf_approx(vd2).max(0.25);
-                let v_px = if vd2 <= 34.0 * 34.0 {
+                let v_px = if vd2 <= 26.0 * 26.0 {
                     1.0e6f32
                 } else {
                     (2.0 * r_cull * focal_px) / vdist
@@ -2643,9 +2642,10 @@ impl SharedAssets {
                             tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                         } else {
                             tris += self.draw_model(m, &mut bound_tex, tex_changes);
-                            if vd2 <= 22.0 * 22.0 {
+                            if !veh_env_used && vd2 <= 12.0 * 12.0 {
+                                veh_env_used = true;
                                 tris += self.draw_model_env_map(
-                                    m, cam_right, cam_up, 0x002A_2E26, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                                    m, cam_right, cam_up, 0x0024_2822, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
                                 );
                             }
                         }
@@ -2666,8 +2666,9 @@ impl SharedAssets {
                         tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                     } else {
                         tris += self.draw_model(m, &mut bound_tex, tex_changes);
-                        if vd2 <= 22.0 * 22.0 && matches!(v.model_id(), 7 | 16) {
-                            let v_env_tint = if v.model_id() == 16 { 0x004C_263C } else { 0x0046_2A3C };
+                        if !veh_env_used && vd2 <= 12.0 * 12.0 && matches!(v.model_id(), 7 | 16) {
+                            veh_env_used = true;
+                            let v_env_tint = if v.model_id() == 16 { 0x0046_2438 } else { 0x0040_2838 };
                             tris += self.draw_model_env_map(
                                 m, cam_right, cam_up, v_env_tint, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
                             );
@@ -2786,12 +2787,12 @@ impl SharedAssets {
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
             let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 14 | 17);
             let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-            // Real PSP-3000 benchmarks show ample GE headroom: keep ALL characters crisp LOD0 inside 24 wu!
-            let lod0_r = if is_human_npc { 28.0f32 } else { 24.0f32 };
+            // Keep close characters crisp LOD0 inside 17-20 wu while allowing smooth 3D LOD1 past 17 wu on crowded maps!
+            let lod0_r = if is_human_npc { 20.0f32 } else { 17.0f32 };
             let b_px = if in_cin_chars || d2 <= lod0_r * lod0_r {
                 1.0e6f32
             } else {
-                (2.0 * 1.15 * focal_px) / bdist
+                (2.0 * 1.00 * focal_px) / bdist
             };
             let lod = if i < 32 {
                 if b.health > 0.0 {
@@ -2825,19 +2826,21 @@ impl SharedAssets {
         }
         let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
         let max_char_tris: u32 = if in_cin_chars {
-            8_800
-        } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-            7_400
+            8_000
+        } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+        {
+            5_800
         } else if world.script_vm.mission_id == 1 || world.script_vm.mission_id == 3 {
-            8_600
+            6_800
         } else {
-            9_600
+            7_800
         };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
                 let (bi, bd2, lod) = vis_bips[k];
-                let is_near_char = bd2 <= 24.0 * 24.0;
+                let is_near_char = bd2 <= 17.0 * 17.0;
                 if lod == 0 && !is_near_char && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
@@ -3005,8 +3008,6 @@ impl SharedAssets {
             let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
             let run_meta = &mut *(&raw mut BIPED_RUN_META);
             let mut any_shield = false;
-            let mut any_env = false;
-            let bip_env_capable = !key_lod1 && matches!(key_mid, 3 | 14 | 15);
 
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
@@ -3141,16 +3142,11 @@ impl SharedAssets {
                 if eff_shield_fx > 0 {
                     any_shield = true;
                 }
-                let env_near = bip_env_capable && d2 <= 16.0 * 16.0;
-                if env_near {
-                    any_env = true;
-                }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
                     allow_extra_pass: force_shield_pass || (!key_lod1 && d2 <= 9.0 * 9.0 && tris < 1_600),
                     shield_near: d2 <= 10.0 * 10.0,
-                    env_near,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                 };
 
@@ -3493,111 +3489,6 @@ impl SharedAssets {
                 sys::sceGuLightMode(LightMode::SingleColor);
             }
             sys::sceGuDisable(GuState::Blend);
-
-            // V8 Batched 3P Hardware Spherical Environment Reflection (`GU_ENVIRONMENT_MAP`) on close
-            // Spartans (`14`), Elites (`3`), and Hunters (`15`) — uses exact `parts` with `DepthFunc::Equal`!
-            if any_env {
-                ensure_shield_plasma_textures();
-                let lu = ScePspFVector3 { x: cam_right[0], y: cam_right[1], z: cam_right[2] };
-                let lv = ScePspFVector3 { x: -cam_up[0], y: -cam_up[1], z: -cam_up[2] };
-                let env_tint = match key_mid {
-                    14 => 0x0026_2E34u32, // Satin MJOLNIR armor + gold visor chrome glint
-                    15 => 0x004E_2834u32, // Glossy Hunter indigo-cobalt carapace
-                    _ => 0x0048_2C24u32,  // Sleek Elite metallic cobalt alloy
-                };
-                sys::sceGuLight(2, LightType::Directional, LightComponent::DIFFUSE, &lu);
-                sys::sceGuLight(3, LightType::Directional, LightComponent::DIFFUSE, &lv);
-                sys::sceGuTexMapMode(TextureMapMode::EnvironmentMap, 2, 3);
-                sys::sceGuEnable(GuState::Texture2D);
-                sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 1);
-                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
-                sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
-                sys::sceGuTexScale(1.0, 1.0);
-                sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, env_chrome_ptr());
-                sys::sceGuTexFlush();
-                sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
-                sys::sceGuEnable(GuState::Blend);
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, env_tint, 0x00FF_FFFF);
-                sys::sceGuDepthFunc(DepthFunc::Equal);
-                sys::sceGuDepthMask(1);
-                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
-                bound_tex = u16::MAX - 1;
-                *tex_changes += 1;
-
-                for part in parts {
-                    if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
-                        continue;
-                    }
-                    if (part.flags & PART_FLAG_SKINNED) != 0 && !anims.is_empty() {
-                        if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
-                            let bc = (part.bone_count as usize).min(8);
-                            let vlen = vcnt as i32;
-                            let pt_tris = (vcnt / 3) as u32;
-                            let vtype_bits = (shared_weights_vtype(part)
-                                | VertexType::TEXTURE_16BIT
-                                | VertexType::COLOR_5650
-                                | VertexType::NORMAL_8BIT
-                                | VertexType::VERTEX_16BIT
-                                | VertexType::TRANSFORM_3D)
-                                .bits();
-                            for slot in 0..run_len {
-                                if !run_meta[slot].env_near {
-                                    continue;
-                                }
-                                sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
-                                let gb = &run_bones[slot];
-                                for k in 0..bc {
-                                    let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
-                                    sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
-                                }
-                                sys::sceGuDrawArray(
-                                    GuPrimitive::Triangles,
-                                    VertexType::from_bits_truncate(vtype_bits),
-                                    vlen,
-                                    ptr::null_mut(),
-                                    vptr,
-                                );
-                                tris += pt_tris;
-                            }
-                        }
-                    } else if let Some(verts) = model_part_lit_vertices(bytes, part) {
-                        let vlen = verts.len() as i32;
-                        let vptr = verts.as_ptr() as *const c_void;
-                        let pt_tris = (verts.len() / 3) as u32;
-                        for slot in 0..run_len {
-                            if !run_meta[slot].env_near {
-                                continue;
-                            }
-                            sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
-                            sys::sceGuDrawArray(
-                                GuPrimitive::Triangles,
-                                VertexType::TEXTURE_16BIT
-                                    | VertexType::COLOR_5650
-                                    | VertexType::NORMAL_8BIT
-                                    | VertexType::VERTEX_16BIT
-                                    | VertexType::TRANSFORM_3D,
-                                vlen,
-                                ptr::null_mut(),
-                                vptr,
-                            );
-                            tris += pt_tris;
-                        }
-                    }
-                }
-
-                sys::sceGuTexMapMode(TextureMapMode::TextureCoords, 0, 0);
-                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
-                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
-                sys::sceGuTexScale(32.0, 32.0);
-                sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
-                sys::sceGuDepthMask(0);
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-                sys::sceGuDisable(GuState::Blend);
-                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
-                restore_world_dyn_lights(dyn_lights);
-            }
 
             // Batched Personal Energy Shield Plasma Shell pass (binds VRAM SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
             if any_shield {

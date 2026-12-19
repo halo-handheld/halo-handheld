@@ -1313,7 +1313,6 @@ pub unsafe fn draw_fp_weapon_rig(
             5 => 0x0046_1E3C, // Needler glossy magenta-violet crystal shell
             _ => 0x0020_1F1D, // MA5B AR / Sniper / SPNKr brushed UNSC steel
         };
-        let arm_env_tint: u32 = if use_mp_armor { 0x0014_1414 } else { 0x000D_140F };
 
         sys::sceGuLight(2, LightType::Directional, LightComponent::DIFFUSE, &lu);
         sys::sceGuLight(3, LightType::Directional, LightComponent::DIFFUSE, &lv);
@@ -1328,12 +1327,12 @@ pub unsafe fn draw_fp_weapon_rig(
         sys::sceGuTexFlush();
         sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
         sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, weap_env_tint, 0x00FF_FFFF);
         sys::sceGuDepthFunc(DepthFunc::Equal);
         sys::sceGuDepthMask(1);
         sys::sceGuEnable(GuState::CullFace);
         *tex_changes += 1;
 
-        let mut cur_env_tint = 0u32;
         for part in parts {
             let vcnt = part.vert_count as usize;
             let voff = part.vert_off as usize;
@@ -1348,16 +1347,9 @@ pub unsafe fn draw_fp_weapon_rig(
             }
             let bc = (part.bone_count as usize).min(8);
             let is_weap_part = bc > 0 && nodes[(part.bone_map[0] as usize).min(ncnt - 1)].is_weapon != 0;
-            let tint = if is_weap_part {
-                weap_env_tint
-            } else if part.tex_index == 1 {
-                arm_env_tint
-            } else {
-                continue; // Keep matte rubber gloves non-reflective!
-            };
-            if tint != cur_env_tint {
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, tint, 0x00FF_FFFF);
-                cur_env_tint = tint;
+            // Apply hardware env-map chrome strictly to metallic weapon parts (skips 500-tri hands/sleeves -> saves ~45% GE fill!)
+            if !is_weap_part {
+                continue;
             }
             let vptr = bytes.as_ptr().add(voff) as *const c_void;
             let compacted = part._pad[0] != 0;

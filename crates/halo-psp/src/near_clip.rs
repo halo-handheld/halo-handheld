@@ -359,6 +359,65 @@ pub unsafe fn draw_clipped_pack_tris(
     // ~1,500-2,000 invisible beyond-fog giant ocean/seabed triangles on Silent Cartographer (`b30`)!
     let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 96.0;
 
+    // Fast integer i16 AABB 5-plane frustum reject + whole-batch hardware DMA fast-path!
+    {
+        let mut ix0 = i16::MAX;
+        let mut ix1 = i16::MIN;
+        let mut iy0 = i16::MAX;
+        let mut iy1 = i16::MIN;
+        let mut iz0 = i16::MAX;
+        let mut iz1 = i16::MIN;
+        for v in verts {
+            if v.x < ix0 { ix0 = v.x; }
+            if v.x > ix1 { ix1 = v.x; }
+            if v.y < iy0 { iy0 = v.y; }
+            if v.y > iy1 { iy1 = v.y; }
+            if v.z < iz0 { iz0 = v.z; }
+            if v.z > iz1 { iz1 = v.z; }
+        }
+        let fx0 = ix0 as f32; let fx1 = ix1 as f32;
+        let fy0 = iy0 as f32; let fy1 = iy1 as f32;
+        let fz0 = iz0 as f32; let fz1 = iz1 as f32;
+        let min_nd = (if lx >= 0.0 { fx0 } else { fx1 }) * lx
+            + (if ly >= 0.0 { fy0 } else { fy1 }) * ly
+            + (if lz >= 0.0 { fz0 } else { fz1 }) * lz
+            + lw;
+        let max_nd = (if lx >= 0.0 { fx1 } else { fx0 }) * lx
+            + (if ly >= 0.0 { fy1 } else { fy0 }) * ly
+            + (if lz >= 0.0 { fz1 } else { fz0 }) * lz
+            + lw;
+        if max_nd < 0.0 || min_nd > far_d {
+            return 0;
+        }
+        let mut all_inside_sides = true;
+        for p in &sp {
+            let max_sd = (if p[0] >= 0.0 { fx1 } else { fx0 }) * p[0]
+                + (if p[1] >= 0.0 { fy1 } else { fy0 }) * p[1]
+                + (if p[2] >= 0.0 { fz1 } else { fz0 }) * p[2]
+                + p[3];
+            if max_sd < 0.0 {
+                return 0;
+            }
+            let min_sd = (if p[0] >= 0.0 { fx0 } else { fx1 }) * p[0]
+                + (if p[1] >= 0.0 { fy0 } else { fy1 }) * p[1]
+                + (if p[2] >= 0.0 { fz0 } else { fz1 }) * p[2]
+                + p[3];
+            if min_sd < -12.0 {
+                all_inside_sides = false;
+            }
+        }
+        if min_nd > safe_d && max_nd <= far_d && (all_inside_sides || verts.len() <= 192) {
+            sys::sceGuDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+                verts.len() as i32,
+                core::ptr::null_mut(),
+                verts.as_ptr() as *const c_void,
+            );
+            return (verts.len() / 3) as u32;
+        }
+    }
+
     // Single-pass zero-copy contiguous-run GE DMA fast-path:
     // Both safe (`nd > safe_d`) AND fully-inside-frustum (`all_in`) triangles stay directly in the
     // 12-byte 16-bit hardware DMA run with ZERO i16->f32 unpack, CLIP_STAGE copy, or sceGuGetMemory!
