@@ -28,7 +28,7 @@ struct SimpleVert {
     z: f32,
 }
 
-#[repr(C, align(16))]
+#[repr(C, align(4))]
 #[derive(Clone, Copy)]
 struct TexShadowVert {
     u: f32,
@@ -38,6 +38,8 @@ struct TexShadowVert {
     y: f32,
     z: f32,
 }
+
+const _: () = assert!(core::mem::size_of::<TexShadowVert>() == 24);
 
 /// Soft alpha-textured contact shadow quad (2 tris on Z = +0.02, sampled from `CONTACT_SHADOW_TEX` in eDRAM!).
 static SHADOW_QUAD: [TexShadowVert; 6] = {
@@ -218,6 +220,7 @@ pub unsafe fn init_procedural_textures(vram_ptr: *mut u8, vram_cap: usize) {
         ptr::copy_nonoverlapping((&raw const CONTACT_SHADOW_TEX.0) as *const u8, p_shad, SMALL_BYTES);
         ptr::copy_nonoverlapping((&raw const BLOOD_SPLAT_TEX.0) as *const u8, p_blood, SMALL_BYTES);
         ptr::copy_nonoverlapping((&raw const SUN_CORONA_TEX.0) as *const u8, p_sun, SMALL_BYTES);
+        sys::sceKernelDcacheWritebackRange(vram_ptr as *const c_void, TOTAL_BYTES as u32);
         FX_VRAM_CYAN_PTR = p_cyan as *const c_void;
         FX_VRAM_GOLD_PTR = p_gold as *const c_void;
         FX_VRAM_GLOW_PTR = p_glow as *const c_void;
@@ -560,9 +563,12 @@ pub unsafe fn draw_outdoor_sun_flare(
     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
     sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
     sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, sun_corona_ptr());
+    sys::sceGuTexFlush();
     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
     sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
     sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGuTexOffset(0.0, 0.0);
     sys::sceGuDrawArray(
         GuPrimitive::Triangles,
         VertexType::TEXTURE_32BITF
@@ -1715,14 +1721,17 @@ impl SharedAssets {
                 if vd2 <= 55.0 * 55.0 && (v.kind != halo_sim::vehicle::VehicleKind::Warthog || v.on_ground) {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::CullFace);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                 sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, contact_shadow_ptr());
+                sys::sceGuTexFlush();
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
                 sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
@@ -1745,6 +1754,7 @@ impl SharedAssets {
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::CullFace);
                 bound_tex = u16::MAX - 1;
                 tris += (SHADOW_QUAD.len() / 3) as u32;
                 }
@@ -2560,14 +2570,17 @@ impl SharedAssets {
                 if !shad_started {
                     ensure_shield_plasma_textures();
                     sys::sceGuEnable(GuState::Texture2D);
+                    sys::sceGuDisable(GuState::CullFace);
                     sys::sceGuEnable(GuState::Blend);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                     sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
                     sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, contact_shadow_ptr());
+                    sys::sceGuTexFlush();
                     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                     sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
                     sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
                     sys::sceGuTexScale(1.0, 1.0);
+                    sys::sceGuTexOffset(0.0, 0.0);
                     sys::sceGuDepthMask(1);
                     sys::sceGumMatrixMode(MatrixMode::Model);
                     shad_started = true;
@@ -2589,6 +2602,7 @@ impl SharedAssets {
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::CullFace);
                 bound_tex = u16::MAX - 1;
             }
         }
@@ -3147,6 +3161,7 @@ impl SharedAssets {
             sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
             sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
             sys::sceGuTexScale(1.0, 1.0);
+            sys::sceGuTexOffset(0.0, 0.0);
             sys::sceGuDepthMask(1);
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumLoadIdentity();
@@ -3163,6 +3178,7 @@ impl SharedAssets {
                 }
                 let tex_ptr = if pass_scorch { contact_shadow_ptr() } else { blood_splat_ptr() };
                 sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, tex_ptr);
+                sys::sceGuTexFlush();
                 *tex_changes += 1;
                 let mut wi = 0usize;
                 for d in &world.blood_decals {
@@ -3194,9 +3210,9 @@ impl SharedAssets {
                     let vy = (-u0[1] * sa + v0[1] * ca) * r;
                     let vz = (-u0[2] * sa + v0[2] * ca) * r;
                     let col = match d.kind {
-                        halo_sim::DECAL_BLOOD_ALIEN => 0xF0E6_3884u32, // Vivid glowing Covenant blue-violet blood!
-                        halo_sim::DECAL_SCORCH => 0xD814_1312u32,      // Soft charred soot grenade/rocket crater!
-                        _ => 0xF012_149Cu32,                           // Rich crimson Human/Spartan blood splatter!
+                        halo_sim::DECAL_BLOOD_ALIEN => 0xF4F0_4896u32, // Vivid glowing Covenant blue-violet blood!
+                        halo_sim::DECAL_SCORCH => 0xDC14_1312u32,      // Soft charred soot grenade/rocket crater!
+                        _ => 0xF414_16B4u32,                           // Rich crimson Human/Spartan blood splatter!
                     };
                     let cx = d.pos[0] + n[0] * 0.022;
                     let cy = d.pos[1] + n[1] * 0.022;
