@@ -91,7 +91,50 @@ pub fn map_shader_preset(kind: ShaderSurfaceKind) -> SurfacePreset {
 
 fn is_large_floor_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
-    s.contains("beach") || s.contains("sand") || s.contains("grass") || s.contains("ground") || s.contains("cliff") || s.contains("water") || s.contains("waves")
+    s.contains("beach")
+        || s.contains("sand")
+        || s.contains("grass")
+        || s.contains("ground")
+        || s.contains("cliff")
+        || s.contains("water")
+        || s.contains("waves")
+        || s.contains("glass")
+        || s.contains("window")
+        || s.contains("stream")
+        || s.contains("river")
+}
+
+/// Shaders eligible for a hardware 2x swizzled PsmT8 micro-detail pass (priority 0 = terrain/cliffs,
+/// priority 1 = Forerunner structures, metal ship decks, bulkheads & stone walls).
+fn detail_shader_priority(shader_path: &str) -> Option<u8> {
+    if is_outdoor_terrain_shader(shader_path) {
+        return Some(0);
+    }
+    let s = shader_path.to_ascii_lowercase();
+    if s.contains("cliff") || s.contains("rock") || s.contains("dirt") || s.contains("mud") {
+        return Some(0);
+    }
+    if s.contains("forerunner")
+        || s.contains("metal")
+        || s.contains("steel")
+        || s.contains("floor")
+        || s.contains("deck")
+        || s.contains("wall")
+        || s.contains("panel")
+        || s.contains("stone")
+        || s.contains("concrete")
+        || s.contains("arch")
+        || s.contains("bridge")
+        || s.contains("bulkhead")
+        || s.contains("corridor")
+        || s.contains("grate")
+        || s.contains("base")
+        || s.contains("ramp")
+        || s.contains("pillar")
+    {
+        return Some(1);
+    }
+    None
 }
 
 /// Primary outdoor valley floor / cliff shaders that benefit hugely from 256x256 PsmDxt1 (32 KB each).
@@ -302,7 +345,10 @@ pub fn cook_bsp_with_pathfinding(
                     let preset = map_shader_preset(st.surface_kind) as u8;
                     let dim: u16 = if preset == SurfacePreset::Opaque as u8 && is_macro_terrain_shader(&st.shader_path) && bm.width >= 256 {
                         256
-                    } else if preset == SurfacePreset::Opaque as u8 || preset == SurfacePreset::AlphaTest as u8 || is_large_floor_shader(&st.shader_path) {
+                    } else if preset == SurfacePreset::Opaque as u8
+                        || preset == SurfacePreset::AlphaTest as u8
+                        || ((is_large_floor_shader(&st.shader_path) || st.shader_class == "swat" || st.shader_class == "sgla") && bm.width >= 128)
+                    {
                         128
                     } else {
                         64
@@ -465,65 +511,76 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
-    // Outdoor close-up 2x detail maps cooked as swizzled mipmapped PsmT8 (349-510 Mpix/s on PSP-3000,
-    // NEVER DXT1 which stalls GE at 43 Mpix/s!). Adds only 2-4 deduplicated 128x128 maps (~42-85 KB VRAM).
-    if opts.cook_textures && opts.view_config.far_plane >= 100.0 {
-        for (si, st) in bsp.shader_textures.iter().enumerate() {
-            let base_ti = shader_to_pack_tex[si];
-            if base_ti == u16::MAX || st.detail_scale <= 0.5 || !is_outdoor_terrain_shader(&st.shader_path) {
-                continue;
-            }
-            let Some(ref dbm) = st.detail_bitmap else { continue };
-            if dbm.width == 0 || dbm.height == 0 || dbm.rgba.is_empty() {
-                continue;
-            }
-            // Content hash to deduplicate identical detail bitmaps (e.g. `detail grass` shared across 6 shaders!)
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((dbm.width as u64) << 32) ^ (dbm.height as u64);
-            for &b in dbm.rgba.iter().step_by(17) {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01B3);
-            }
-            let det_ti = if let Some(&existing) = detail_tex_cache.get(&h) {
-                existing
-            } else {
-                // Normalize detail map around neutral 128 (0.50 -> 1.0x in PSP `2 * Src * Dst` blend!)
-                // with balanced micro-contrast (~0.61..1.42x) complementing the mid-range base bake.
-                let mut sum_rgb = [0u64; 3];
-                let px_cnt = (dbm.rgba.len() / 4).max(1) as u64;
-                for px in dbm.rgba.chunks_exact(4) {
-                    sum_rgb[0] += px[0] as u64;
-                    sum_rgb[1] += px[1] as u64;
-                    sum_rgb[2] += px[2] as u64;
+    // V3 Close-up 2x detail maps cooked as swizzled mipmapped PsmT8 (349-510 Mpix/s on PSP-3000,
+    // NEVER DXT1 which stalls GE at 43 Mpix/s!). Covers terrain, cliffs, Forerunner structures & ship decks
+    // while capping unique deduplicated 128x128 detail textures to <= 8 per BSP (~45-174 KB VRAM).
+    if opts.cook_textures {
+        const MAX_UNIQUE_DETAIL_MAPS: usize = 8;
+        for prio in 0..=1u8 {
+            for (si, st) in bsp.shader_textures.iter().enumerate() {
+                let base_ti = shader_to_pack_tex[si];
+                if base_ti == u16::MAX
+                    || st.detail_scale <= 0.5
+                    || map_shader_preset(st.surface_kind) != SurfacePreset::Opaque
+                    || detail_shader_priority(&st.shader_path) != Some(prio)
+                {
+                    continue;
                 }
-                let mean = [
-                    (sum_rgb[0] / px_cnt).max(16) as f32,
-                    (sum_rgb[1] / px_cnt).max(16) as f32,
-                    (sum_rgb[2] / px_cnt).max(16) as f32,
-                ];
-                let mut norm_rgba = dbm.rgba.clone();
-                for px in norm_rgba.chunks_exact_mut(4) {
-                    for c in 0..3 {
-                        let rel = (px[c] as f32 - mean[c]) * 0.58 + 128.0;
-                        px[c] = rel.clamp(78.0, 182.0) as u8;
+                let Some(ref dbm) = st.detail_bitmap else { continue };
+                if dbm.width == 0 || dbm.height == 0 || dbm.rgba.is_empty() {
+                    continue;
+                }
+                // Content hash to deduplicate identical detail bitmaps (e.g. `detail grass` shared across 6 shaders!)
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((dbm.width as u64) << 32) ^ (dbm.height as u64);
+                for &b in dbm.rgba.iter().step_by(17) {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+                let det_ti = if let Some(&existing) = detail_tex_cache.get(&h) {
+                    existing
+                } else {
+                    if detail_tex_cache.len() >= MAX_UNIQUE_DETAIL_MAPS {
+                        continue;
                     }
-                    px[3] = 255;
-                }
-                let (ct, _) = cook_texture_clut8_mipmapped(&norm_rgba, dbm.width, dbm.height, 128, 128, false);
-                let idx = cooked_textures.len() as u16;
-                cooked_textures.push((ct, SurfacePreset::Opaque as u8));
-                tex_is_dxt1.push(false);
-                tex_dxt1_bytes.push(Vec::new());
-                tex_detail_link.push((u16::MAX, 0));
-                detail_tex_cache.insert(h, idx);
-                idx
-            };
-            // Cap scale cleanly to 480x272 PSP pixel density (`<= 144` avoids distant grass moire while keeping blades crisp!)
-            let eff_scale = if st.detail_scale > 160.0 {
-                144u16
-            } else {
-                (st.detail_scale.round() as u16).clamp(4, 144)
-            };
-            tex_detail_link[base_ti as usize] = (det_ti, eff_scale);
+                    // Normalize detail map around neutral 128 (0.50 -> 1.0x in PSP `2 * Src * Dst` blend!)
+                    // with balanced micro-contrast (~0.61..1.42x) complementing the mid-range base bake.
+                    let mut sum_rgb = [0u64; 3];
+                    let px_cnt = (dbm.rgba.len() / 4).max(1) as u64;
+                    for px in dbm.rgba.chunks_exact(4) {
+                        sum_rgb[0] += px[0] as u64;
+                        sum_rgb[1] += px[1] as u64;
+                        sum_rgb[2] += px[2] as u64;
+                    }
+                    let mean = [
+                        (sum_rgb[0] / px_cnt).max(16) as f32,
+                        (sum_rgb[1] / px_cnt).max(16) as f32,
+                        (sum_rgb[2] / px_cnt).max(16) as f32,
+                    ];
+                    let mut norm_rgba = dbm.rgba.clone();
+                    for px in norm_rgba.chunks_exact_mut(4) {
+                        for c in 0..3 {
+                            let rel = (px[c] as f32 - mean[c]) * 0.58 + 128.0;
+                            px[c] = rel.clamp(78.0, 182.0) as u8;
+                        }
+                        px[3] = 255;
+                    }
+                    let (ct, _) = cook_texture_clut8_mipmapped(&norm_rgba, dbm.width, dbm.height, 128, 128, false);
+                    let idx = cooked_textures.len() as u16;
+                    cooked_textures.push((ct, SurfacePreset::Opaque as u8));
+                    tex_is_dxt1.push(false);
+                    tex_dxt1_bytes.push(Vec::new());
+                    tex_detail_link.push((u16::MAX, 0));
+                    detail_tex_cache.insert(h, idx);
+                    idx
+                };
+                // Cap scale cleanly to 480x272 PSP pixel density (`<= 144` avoids distant grass moire while keeping blades crisp!)
+                let eff_scale = if st.detail_scale > 160.0 {
+                    144u16
+                } else {
+                    (st.detail_scale.round() as u16).clamp(2, 144)
+                };
+                tex_detail_link[base_ti as usize] = (det_ti, eff_scale);
+            }
         }
     }
 

@@ -6,12 +6,12 @@ use psp::sys::{self, SceSysMemBlockTypes, SceSysMemPartitionId, SceUid};
 
 pub const MB: usize = 1024 * 1024;
 pub const KB: usize = 1024;
-/// Real PSP-3000 (`MEMSIZE=1`) safe boot map: 22 + 7 + 7 + 2 = 38 MB total
-/// (leaves ~10 MB free in user partition even under ARK-4 CFW + plugins after Checkpoint 2A freed
-/// 1.92 MiB of `.bss`, while comfortably fitting 256x256 FP textures, higher-LOD mipmapped shared
-/// packs, and largest BSP `a10/bsp5` 6.40 MB / `b30/bsp0` 6.25 MB!).
+/// Real PSP-3000 (`MEMSIZE=1`) safe boot map: 22 + 8 + 8 + 2 = 40 MB total
+/// (leaves ~8.1 MB free in user partition under ARK-4 CFW after Checkpoint 2A freed 1.92 MiB of
+/// `.bss`, while comfortably fitting 256x256 FP textures, higher-LOD mipmapped shared packs, and
+/// largest BSP `a10/bsp5` 7.78 MB / `a10/bsp6` 7.00 MB / `b30/bsp0` 6.38 MB!).
 pub const MISSION_ARENA_BYTES: usize = 22 * MB;
-pub const SECTION_SLOT_BYTES: usize = 7 * MB;
+pub const SECTION_SLOT_BYTES: usize = 8 * MB;
 /// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.75 MiB / `bloodgulch` 1.72 MiB),
 /// freeing ~6.4 MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
 pub const NET_COMPACT_SLOT_A_BYTES: usize = 1920 * KB;

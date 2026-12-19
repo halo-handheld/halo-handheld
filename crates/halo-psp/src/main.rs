@@ -218,11 +218,11 @@ fn make_ts_mat(center: [f32; 3], scale: [f32; 3]) -> sys::ScePspFMatrix4 {
 #[inline]
 fn shared_vram_cap_for_mission(mission_id: u8) -> usize {
     if pack_format::campaign::MpMatchConfig::is_mp_mission(mission_id) {
-        256 * 1024 // MP live shared = 176 KB -> leaves 840 KB for BSP (100% in VRAM!)
+        256 * 1024 // MP live shared = 240 KB -> leaves 720 KB for MP BSP (100% in VRAM!)
     } else if mission_id == 0 {
-        608 * 1024 // a10 live shared = 576 KB -> leaves 440 KB for a10 BSP (100% in VRAM!)
+        576 * 1024 // a10 live shared -> leaves 400 KB for a10 BSP + indoor detail maps!
     } else {
-        368 * 1024 // a30/b30: core combat bipeds + vehicles -> leaves 648 KB for foreground BSP!
+        400 * 1024 // a30/b30: mipmapped core Covenant + vehicles -> leaves 576 KB for BSP + detail maps!
     }
 }
 
@@ -3567,15 +3567,15 @@ unsafe fn psp_main_inner() {
                             }
                         }
 
-                        // Halo CE Outdoor Terrain Revamp: PSP GE Hardware 2x Near-Field Detail-Map Pass
+                        // V3 Halo CE Outdoor Terrain: PSP GE Hardware 2x Near-Field Detail-Map Pass
                         // using swizzled mipmapped PsmT8 (`349-510 Mpix/s`!) + `2 * Src * Dst` blend +
-                        // `Fog(5.5, 16.0, 0x0080_8080)` for razor-sharp close-up grass/sand/rock with zero pop!
+                        // `Fog(8.0, 24.0, 0x0080_8080)` for razor-sharp close/mid grass/sand/rock with zero pop!
                         let mut detail_tris_used = 0u32;
                         if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
                             let mut det_state_on = false;
                             let mut bound_det_tex: u16 = u16::MAX;
                             for &(ti, depth) in &ft_order[..ft_cnt] {
-                                if depth > 16.0 || detail_tris_used >= 1_100 {
+                                if depth > 24.0 || detail_tris_used >= 1_800 {
                                     break;
                                 }
                                 let tile = &far_tiles[ti];
@@ -3594,7 +3594,7 @@ unsafe fn psp_main_inner() {
                                     }
                                     let Some(verts) = batch_vertices(bytes, b) else { continue };
                                     let btris = b.real_tri_count();
-                                    if detail_tris_used > 0 && detail_tris_used + btris > 1_200 { continue; }
+                                    if detail_tris_used > 0 && detail_tris_used + btris > 1_950 { continue; }
                                     if !det_state_on {
                                         sys::sceGuEnable(GuState::Texture2D);
                                         sys::sceGuEnable(GuState::Blend);
@@ -3603,7 +3603,7 @@ unsafe fn psp_main_inner() {
                                         sys::sceGuDepthFunc(DepthFunc::Equal);
                                         sys::sceGuDepthMask(1);
                                         sys::sceGuEnable(GuState::Fog);
-                                        sys::sceGuFog(5.5, 16.0, 0x0080_8080);
+                                        sys::sceGuFog(8.0, 24.0, 0x0080_8080);
                                         det_state_on = true;
                                     }
                                     if base_tx.detail_tex_index != bound_det_tex {
@@ -3776,14 +3776,25 @@ unsafe fn psp_main_inner() {
                     us_bsp2 = elapsed_us(t_bsp2_0, sys::sceKernelGetSystemTimeLow());
                     t_bsp2_tris = triangles_drawn.saturating_sub(tris_before_bsp2);
 
-                    // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run swizzled mipmapped
-                    // PsmT8 2x hardware detail pass on nearby clusters (`<= 16 wu`)!
-                    if is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
+                    // V3 Swizzled Mipmapped PsmT8 2x Hardware Detail Pass on nearby BSP clusters:
+                    //   - Blood Gulch / Battle Creek (no far_tiles): 24 wu terrain + cliff + base detail
+                    //   - b30 / a30 (far_tiles present): 18 wu Forerunner towers, arches & cliff tunnels
+                    //   - a10 / Hang 'Em High / b30 underground (indoor): 14 wu brushed metal ship decks & walls
+                    if !hs_cam_active && !world.hs_vm.cinematic_active && !in_space_cutscene {
+                        let has_ft = pack_far_tiles(bytes, hdr).is_some();
+                        let (det_max, det_start, det_cap) = if is_outdoor && !has_ft {
+                            (24.0f32, 8.0f32, 1_800u32)
+                        } else if is_outdoor {
+                            (18.0f32, 6.0f32, 1_100u32)
+                        } else {
+                            (14.0f32, 4.5f32, 1_100u32)
+                        };
+                        let det_max_sq = det_max * det_max;
                         let mut det_state_on = false;
                         let mut bound_det_tex: u16 = u16::MAX;
                         let mut cl_det_tris = 0u32;
                         for &(ci, dist_sq) in &vis_pairs[..vis_count] {
-                            if dist_sq > 16.0 * 16.0 || cl_det_tris >= 1_100 {
+                            if dist_sq > det_max_sq || cl_det_tris >= det_cap {
                                 break;
                             }
                             let cl = &clusters[ci];
@@ -3801,6 +3812,7 @@ unsafe fn psp_main_inner() {
                                 }
                                 let Some(verts) = batch_vertices(bytes, b) else { continue };
                                 let btris = b.real_tri_count();
+                                if cl_det_tris > 0 && cl_det_tris + btris > det_cap + 150 { continue; }
                                 if !det_state_on {
                                     sys::sceGuEnable(GuState::Texture2D);
                                     sys::sceGuEnable(GuState::Blend);
@@ -3809,7 +3821,7 @@ unsafe fn psp_main_inner() {
                                     sys::sceGuDepthFunc(DepthFunc::Equal);
                                     sys::sceGuDepthMask(1);
                                     sys::sceGuEnable(GuState::Fog);
-                                    sys::sceGuFog(5.5, 16.0, 0x0080_8080);
+                                    sys::sceGuFog(det_start, det_max, 0x0080_8080);
                                     det_state_on = true;
                                 }
                                 if base_tx.detail_tex_index != bound_det_tex {
@@ -3854,7 +3866,11 @@ unsafe fn psp_main_inner() {
                             sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                             sys::sceGuDepthMask(0);
                             sys::sceGuDisable(GuState::Blend);
-                            sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                            if disable_cutscene_fog {
+                                sys::sceGuDisable(GuState::Fog);
+                            } else {
+                                sys::sceGuFog(fog_start, fog_end, sky_abgr);
+                            }
                         }
                     }
 
