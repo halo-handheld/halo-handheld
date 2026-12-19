@@ -489,6 +489,269 @@ pub unsafe fn draw_clipped_pack_tris(
     emitted_tris
 }
 
+/// Dispatch CPU 5-plane frustum clipping for either a raw `Triangles` or stitched `TriangleStrip` BSP batch.
+#[inline]
+pub unsafe fn draw_clipped_pack_batch(
+    verts: &[PackVertex],
+    is_strip: bool,
+    real_tris: u32,
+    center: [f32; 3],
+    scale: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+    safe_d: f32,
+) -> u32 {
+    if is_strip {
+        draw_clipped_pack_strip(verts, real_tris, center, scale, frustum_planes, safe_d)
+    } else {
+        draw_clipped_pack_tris(verts, center, scale, frustum_planes, safe_d)
+    }
+}
+
+/// CPU 5-plane frustum clipper for stitched non-indexed `GuPrimitive::TriangleStrip` BSP batches.
+/// Keeps whole safe strips AND even-aligned safe interior sub-runs on the zero-copy 16-bit hardware
+/// `TriangleStrip` DMA path, clipping only triangles that genuinely straddle the frustum.
+unsafe fn draw_clipped_pack_strip(
+    verts: &[PackVertex],
+    real_tris: u32,
+    center: [f32; 3],
+    scale: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+    safe_d: f32,
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    sys::sceGumUpdateMatrix();
+    let psp_m = make_ts_psp_mat(center, scale);
+    sys::sceGuSetMatrix(MatrixMode::Model, &psp_m);
+
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let mut lp = [[0.0f32; 4]; 5];
+    for k in 0..5 {
+        lp[k] = [
+            wp[k][0] * scale[0],
+            wp[k][1] * scale[1],
+            wp[k][2] * scale[2],
+            wp[k][0] * center[0] + wp[k][1] * center[1] + wp[k][2] * center[2] + wp[k][3],
+        ];
+    }
+    let lx = lp[0][0] * INV_32768;
+    let ly = lp[0][1] * INV_32768;
+    let lz = lp[0][2] * INV_32768;
+    let lw = lp[0][3];
+    let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 2.0;
+
+    // Fast whole-strip accept/reject check: avoids unpacking any triangles when the strip doesn't cross near/far.
+    let mut min_nd = f32::INFINITY;
+    let mut max_nd = f32::NEG_INFINITY;
+    for v in verts {
+        let nd = v.x as f32 * lx + v.y as f32 * ly + v.z as f32 * lz + lw;
+        if nd < min_nd { min_nd = nd; }
+        if nd > max_nd { max_nd = nd; }
+    }
+    if max_nd < 0.0 || min_nd > far_d {
+        return 0;
+    }
+    if min_nd > safe_d && max_nd <= far_d {
+        sys::sceGuDrawArray(
+            GuPrimitive::TriangleStrip,
+            VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
+            verts.len() as i32,
+            core::ptr::null_mut(),
+            verts.as_ptr() as *const c_void,
+        );
+        return real_tris;
+    }
+
+    let sp = [
+        [lp[1][0] * INV_32768, lp[1][1] * INV_32768, lp[1][2] * INV_32768, lp[1][3]],
+        [lp[2][0] * INV_32768, lp[2][1] * INV_32768, lp[2][2] * INV_32768, lp[2][3]],
+        [lp[3][0] * INV_32768, lp[3][1] * INV_32768, lp[3][2] * INV_32768, lp[3][3]],
+        [lp[4][0] * INV_32768, lp[4][1] * INV_32768, lp[4][2] * INV_32768, lp[4][3]],
+    ];
+
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut run_start = usize::MAX;
+    let mut run_end = 0usize;
+    let mut run_real_tris = 0u32;
+
+    macro_rules! flush_run {
+        () => {
+            if run_start != usize::MAX {
+                if run_real_tris > 0 && run_end >= run_start + 3 {
+                    sys::sceGuDrawArray(
+                        GuPrimitive::TriangleStrip,
+                        VertexType::TEXTURE_16BIT
+                            | VertexType::COLOR_5650
+                            | VertexType::VERTEX_16BIT
+                            | VertexType::TRANSFORM_3D,
+                        (run_end - run_start) as i32,
+                        core::ptr::null_mut(),
+                        verts.as_ptr().add(run_start) as *const c_void,
+                    );
+                    emitted_tris += run_real_tris;
+                }
+                run_start = usize::MAX;
+                run_end = 0;
+                run_real_tris = 0;
+            }
+        };
+    }
+
+    for i in 0..verts.len().saturating_sub(2) {
+        let a = &verts[i];
+        let b = &verts[i + 1];
+        let c = &verts[i + 2];
+        if (a.x == b.x && a.y == b.y && a.z == b.z)
+            || (b.x == c.x && b.y == c.y && b.z == c.z)
+            || (a.x == c.x && a.y == c.y && a.z == c.z)
+        {
+            if run_start != usize::MAX {
+                run_end = i + 3;
+            }
+            continue;
+        }
+        let (pv0, pv1, pv2) = if (i & 1) == 0 { (a, b, c) } else { (b, a, c) };
+        let x0 = pv0.x as f32; let y0 = pv0.y as f32; let z0 = pv0.z as f32;
+        let x1 = pv1.x as f32; let y1 = pv1.y as f32; let z1 = pv1.z as f32;
+        let x2 = pv2.x as f32; let y2 = pv2.y as f32; let z2 = pv2.z as f32;
+        let nd0 = x0 * lx + y0 * ly + z0 * lz + lw;
+        let nd1 = x1 * lx + y1 * ly + z1 * lz + lw;
+        let nd2 = x2 * lx + y2 * ly + z2 * lz + lw;
+        if nd0 > safe_d && nd1 > safe_d && nd2 > safe_d {
+            if nd0 > far_d && nd1 > far_d && nd2 > far_d {
+                flush_run!();
+                continue;
+            }
+            if run_start != usize::MAX {
+                run_end = i + 3;
+                run_real_tris += 1;
+                continue;
+            } else if (i & 1) == 0 {
+                run_start = i;
+                run_end = i + 3;
+                run_real_tris = 1;
+                continue;
+            } else {
+                let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
+                if stage_cnt + 3 > FLUSH_CAP {
+                    flush_stage(&mut stage_cnt);
+                }
+                buf[stage_cnt] = ClippedVert {
+                    u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv0.color565),
+                    x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
+                };
+                buf[stage_cnt + 1] = ClippedVert {
+                    u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv1.color565),
+                    x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
+                };
+                buf[stage_cnt + 2] = ClippedVert {
+                    u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv2.color565),
+                    x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
+                };
+                stage_cnt += 3;
+                emitted_tris += 1;
+                continue;
+            }
+        }
+        if nd0 < 0.0 && nd1 < 0.0 && nd2 < 0.0 {
+            flush_run!();
+            continue;
+        }
+        let mut outside = false;
+        let mut all_in = nd0 >= 0.0 && nd1 >= 0.0 && nd2 >= 0.0;
+        for pl in &sp {
+            let d0 = x0 * pl[0] + y0 * pl[1] + z0 * pl[2] + pl[3];
+            let d1 = x1 * pl[0] + y1 * pl[1] + z1 * pl[2] + pl[3];
+            let d2 = x2 * pl[0] + y2 * pl[1] + z2 * pl[2] + pl[3];
+            if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+                outside = true;
+                break;
+            }
+            if d0 < 0.0 || d1 < 0.0 || d2 < 0.0 {
+                all_in = false;
+            }
+        }
+        if all_in {
+            if run_start != usize::MAX {
+                run_end = i + 3;
+                run_real_tris += 1;
+                continue;
+            } else if (i & 1) == 0 {
+                run_start = i;
+                run_end = i + 3;
+                run_real_tris = 1;
+                continue;
+            } else {
+                let buf = &mut *core::ptr::addr_of_mut!(CLIP_STAGE);
+                if stage_cnt + 3 > FLUSH_CAP {
+                    flush_stage(&mut stage_cnt);
+                }
+                buf[stage_cnt] = ClippedVert {
+                    u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv0.color565),
+                    x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
+                };
+                buf[stage_cnt + 1] = ClippedVert {
+                    u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv1.color565),
+                    x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
+                };
+                buf[stage_cnt + 2] = ClippedVert {
+                    u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+                    color: rgb565_to_abgr8888(pv2.color565),
+                    x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
+                };
+                stage_cnt += 3;
+                emitted_tris += 1;
+                continue;
+            }
+        }
+        flush_run!();
+        if outside {
+            continue;
+        }
+        let (r0, g0, b0) = unpack_565(pv0.color565);
+        let (r1, g1, b1) = unpack_565(pv1.color565);
+        let (r2, g2, b2) = unpack_565(pv2.color565);
+        let v0 = WorkVert {
+            u: pv0.u as f32 * INV_32768, v: pv0.v as f32 * INV_32768,
+            r: r0, g: g0, b: b0,
+            x: x0 * INV_32768, y: y0 * INV_32768, z: z0 * INV_32768,
+        };
+        let v1 = WorkVert {
+            u: pv1.u as f32 * INV_32768, v: pv1.v as f32 * INV_32768,
+            r: r1, g: g1, b: b1,
+            x: x1 * INV_32768, y: y1 * INV_32768, z: z1 * INV_32768,
+        };
+        let v2 = WorkVert {
+            u: pv2.u as f32 * INV_32768, v: pv2.v as f32 * INV_32768,
+            r: r2, g: g2, b: b2,
+            x: x2 * INV_32768, y: y2 * INV_32768, z: z2 * INV_32768,
+        };
+        clip_tri_5planes(v0, v1, v2, &lp, safe_d, &mut stage_cnt, &mut emitted_tris);
+    }
+    if run_start != usize::MAX && run_real_tris > 0 && run_end >= run_start + 3 {
+        sys::sceGuDrawArray(
+            GuPrimitive::TriangleStrip,
+            VertexType::TEXTURE_16BIT
+                | VertexType::COLOR_5650
+                | VertexType::VERTEX_16BIT
+                | VertexType::TRANSFORM_3D,
+            (run_end - run_start) as i32,
+            core::ptr::null_mut(),
+            verts.as_ptr().add(run_start) as *const c_void,
+        );
+        emitted_tris += run_real_tris;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
 /// CPU 5-plane frustum clip quantized `PackPropVert` triangles (skybox dome & Halo ring).
 pub unsafe fn draw_clipped_prop_tris(
     verts: &[PackPropVert],

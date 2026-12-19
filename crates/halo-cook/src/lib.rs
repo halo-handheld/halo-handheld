@@ -10,12 +10,13 @@ pub mod lod_simplify;
 pub mod prop_pack;
 pub mod script_pack;
 pub mod hud_pack;
+pub mod strip;
 pub mod ui_pack;
 
 use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
 use far_terrain::{build_far_terrain_with_overflow, is_outdoor_terrain_shader};
 use pack_format::{
-    quantize_pos, rgb_to_psp5650, set_cluster_visible, COL_FLAG_BREAKABLE, COL_FLAG_CLIMBABLE, PackBatch, PackCluster, PackFarHeader,
+    quantize_pos, rgb_to_psp5650, set_cluster_visible, BATCH_FLAG_STRIP, COL_FLAG_BREAKABLE, COL_FLAG_CLIMBABLE, PackBatch, PackCluster, PackFarHeader,
     PackCollisionCell, PackCollisionHeader, PackCollisionTri, COLLISION_GRID_DIM, PackFarTile, PackHeader, PackNavNode, PackPathfindingHeader, PackTexture, PackVertex,
     SurfacePreset, ViewConfig, PACK_MAGIC, PACK_VERSION, TEX_FMT_DXT1,
 };
@@ -464,10 +465,12 @@ pub fn cook_bsp_with_pathfinding(
         }
     }
 
-    if false && opts.cook_textures {
+    // Outdoor close-up 2x detail maps cooked as swizzled mipmapped PsmT8 (349-510 Mpix/s on PSP-3000,
+    // NEVER DXT1 which stalls GE at 43 Mpix/s!). Adds only 2-4 deduplicated 128x128 maps (~42-85 KB VRAM).
+    if opts.cook_textures && opts.view_config.far_plane >= 100.0 {
         for (si, st) in bsp.shader_textures.iter().enumerate() {
             let base_ti = shader_to_pack_tex[si];
-            if base_ti == u16::MAX || st.detail_scale <= 0.5 {
+            if base_ti == u16::MAX || st.detail_scale <= 0.5 || !is_outdoor_terrain_shader(&st.shader_path) {
                 continue;
             }
             let Some(ref dbm) = st.detail_bitmap else { continue };
@@ -484,7 +487,7 @@ pub fn cook_bsp_with_pathfinding(
                 existing
             } else {
                 // Normalize detail map around neutral 128 (0.50 -> 1.0x in PSP `2 * Src * Dst` blend!)
-                // with crisp balanced micro-contrast (~0.56..1.47x) for razor-sharp grass blades & rock crags.
+                // with balanced micro-contrast (~0.61..1.42x) complementing the mid-range base bake.
                 let mut sum_rgb = [0u64; 3];
                 let px_cnt = (dbm.rgba.len() / 4).max(1) as u64;
                 for px in dbm.rgba.chunks_exact(4) {
@@ -500,19 +503,16 @@ pub fn cook_bsp_with_pathfinding(
                 let mut norm_rgba = dbm.rgba.clone();
                 for px in norm_rgba.chunks_exact_mut(4) {
                     for c in 0..3 {
-                        let rel = (px[c] as f32 - mean[c]) * 0.72 + 128.0;
-                        px[c] = rel.clamp(72.0, 188.0) as u8;
+                        let rel = (px[c] as f32 - mean[c]) * 0.58 + 128.0;
+                        px[c] = rel.clamp(78.0, 182.0) as u8;
                     }
                     px[3] = 255;
                 }
-                let (dxt, _) = texture::cook_texture_psp_dxt1(&norm_rgba, dbm.width, dbm.height, 128, 128);
+                let (ct, _) = cook_texture_clut8_mipmapped(&norm_rgba, dbm.width, dbm.height, 128, 128, false);
                 let idx = cooked_textures.len() as u16;
-                cooked_textures.push((
-                    texture::CookedTexture { width: 128, height: 128, mip_count: 1, palette_abgr: [0; 256], swizzled_pixels: Vec::new() },
-                    SurfacePreset::Opaque as u8,
-                ));
-                tex_is_dxt1.push(true);
-                tex_dxt1_bytes.push(dxt);
+                cooked_textures.push((ct, SurfacePreset::Opaque as u8));
+                tex_is_dxt1.push(false);
+                tex_dxt1_bytes.push(Vec::new());
                 tex_detail_link.push((u16::MAX, 0));
                 detail_tex_cache.insert(h, idx);
                 idx
@@ -1015,6 +1015,7 @@ pub fn cook_bsp_with_pathfinding(
         for ((preset, tex_idx), group) in grouped {
             align16(&mut buf);
             let v_off = buf.len() as u32;
+            let mut raw_verts = Vec::with_capacity(group.len() * 3);
             for t in &group {
                 // Shift out-of-range UVs by a whole integer per triangle so tiled water/terrain never clamps!
                 let du = if t.uv.iter().any(|uv| uv[0].abs() > 30.0) {
@@ -1032,24 +1033,29 @@ pub fn cook_bsp_with_pathfinding(
                     let u = ((t.uv[vi][0] - du).clamp(-31.9, 31.9) * 1024.0) as i16;
                     let v = ((t.uv[vi][1] - dv).clamp(-31.9, 31.9) * 1024.0) as i16;
                     let c = t.color[vi];
-                    let pv = PackVertex {
+                    raw_verts.push(PackVertex {
                         u,
                         v,
                         color565: rgb_to_psp5650(c[0], c[1], c[2]),
                         x: q[0],
                         y: q[1],
                         z: q[2],
-                    };
-                    buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                    });
                 }
             }
+            let (flags, emit_verts) = if let Some(sv) = strip::stripify_pack_verts(&raw_verts) {
+                (BATCH_FLAG_STRIP, sv)
+            } else {
+                (0u8, raw_verts)
+            };
+            buf.extend_from_slice(bytemuck::cast_slice(&emit_verts));
             batches.push(PackBatch {
                 texture_index: tex_idx,
                 preset,
-                _pad: 0,
+                flags,
                 vertices_offset: v_off,
-                vertex_count: (group.len() * 3) as u32,
-                _reserved: 0,
+                vertex_count: emit_verts.len() as u32,
+                tri_count: group.len() as u32,
             });
         }
 
@@ -1106,30 +1112,36 @@ pub fn cook_bsp_with_pathfinding(
                 for ((preset, tex_idx), group) in grouped {
                     align16(&mut buf);
                     let v_off = buf.len() as u32;
+                    let mut raw_verts = Vec::with_capacity(group.len() * 3);
                     for t in &group {
                         for vi in 0..3 {
                             let q = quantize_pos(t.p[vi], center, scale);
                             let u = (t.uv[vi][0].clamp(-31.9, 31.9) * 1024.0) as i16;
                             let v = (t.uv[vi][1].clamp(-31.9, 31.9) * 1024.0) as i16;
                             let c = t.color[vi];
-                            let pv = PackVertex {
+                            raw_verts.push(PackVertex {
                                 u,
                                 v,
                                 color565: rgb_to_psp5650(c[0], c[1], c[2]),
                                 x: q[0],
                                 y: q[1],
                                 z: q[2],
-                            };
-                            buf.extend_from_slice(bytemuck::bytes_of(&pv));
+                            });
                         }
                     }
+                    let (flags, emit_verts) = if let Some(sv) = strip::stripify_pack_verts(&raw_verts) {
+                        (BATCH_FLAG_STRIP, sv)
+                    } else {
+                        (0u8, raw_verts)
+                    };
+                    buf.extend_from_slice(bytemuck::cast_slice(&emit_verts));
                     batches.push(PackBatch {
                         texture_index: tex_idx,
                         preset,
-                        _pad: 0,
+                        flags,
                         vertices_offset: v_off,
-                        vertex_count: (group.len() * 3) as u32,
-                        _reserved: 0,
+                        vertex_count: emit_verts.len() as u32,
+                        tri_count: group.len() as u32,
                     });
                 }
                 align16(&mut buf);

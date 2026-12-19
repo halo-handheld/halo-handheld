@@ -3339,8 +3339,8 @@ unsafe fn psp_main_inner() {
                             let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
                             let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
                             if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
-                                let ct = near_clip::draw_clipped_pack_tris(
-                                    verts, cl.center, cl.scale, &frustum.planes, cl_safe_d,
+                                let ct = near_clip::draw_clipped_pack_batch(
+                                    verts, b.is_strip(), b.real_tri_count(), cl.center, cl.scale, &frustum.planes, cl_safe_d,
                                 );
                                 t_bsp_clip_tris += ct;
                                 triangles_drawn += ct;
@@ -3351,8 +3351,9 @@ unsafe fn psp_main_inner() {
                                     sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                     bound_cluster = cmd.cluster_idx;
                                 }
+                                let prim = if b.is_strip() { GuPrimitive::TriangleStrip } else { GuPrimitive::Triangles };
                                 sys::sceGuDrawArray(
-                                    GuPrimitive::Triangles,
+                                    prim,
                                     VertexType::TEXTURE_16BIT
                                         | VertexType::COLOR_5650
                                         | VertexType::VERTEX_16BIT
@@ -3361,7 +3362,7 @@ unsafe fn psp_main_inner() {
                                     ptr::null_mut(),
                                     verts.as_ptr() as *const c_void,
                                 );
-                                let dt = (verts.len() / 3) as u32;
+                                let dt = b.real_tri_count();
                                 t_bsp_dma_tris += dt;
                                 triangles_drawn += dt;
                             }
@@ -3503,8 +3504,8 @@ unsafe fn psp_main_inner() {
                                     tile.aabb_min, tile.aabb_max, cam_pos, fwd, near_plane + 1.2,
                                 );
                                 if tile_needs_clip {
-                                    let ct = near_clip::draw_clipped_pack_tris(
-                                        verts, tile.center, tile.scale, &frustum.planes, 1.15f32,
+                                    let ct = near_clip::draw_clipped_pack_batch(
+                                        verts, b.is_strip(), b.real_tri_count(), tile.center, tile.scale, &frustum.planes, 1.15f32,
                                     );
                                     t_ft_near_tris += ct;
                                     triangles_drawn += ct;
@@ -3515,14 +3516,15 @@ unsafe fn psp_main_inner() {
                                         sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                         bound_ntile = ti_u16;
                                     }
+                                    let prim = if b.is_strip() { GuPrimitive::TriangleStrip } else { GuPrimitive::Triangles };
                                     sys::sceGuDrawArray(
-                                        GuPrimitive::Triangles,
+                                        prim,
                                         VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                         verts.len() as i32,
                                         ptr::null_mut(),
                                         verts.as_ptr() as *const c_void,
                                     );
-                                    let dt = (verts.len() / 3) as u32;
+                                    let dt = b.real_tri_count();
                                     t_ft_near_tris += dt;
                                     triangles_drawn += dt;
                                 }
@@ -3530,14 +3532,14 @@ unsafe fn psp_main_inner() {
                         }
 
                         // Halo CE Outdoor Terrain Revamp: PSP GE Hardware 2x Near-Field Detail-Map Pass
-                        // (`BlendFunc(Add, DstColor, SrcColor)` = exact Xbox `senv` `2 * Src * Dst` +
-                        // `Fog(7.0, 23.0, 0x0080_8080)` = zero-pop per-pixel fade to 1.0x at 23 wu!).
+                        // using swizzled mipmapped PsmT8 (`349-510 Mpix/s`!) + `2 * Src * Dst` blend +
+                        // `Fog(5.5, 16.0, 0x0080_8080)` for razor-sharp close-up grass/sand/rock with zero pop!
                         let mut detail_tris_used = 0u32;
-                        if false && is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
+                        if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active {
                             let mut det_state_on = false;
                             let mut bound_det_tex: u16 = u16::MAX;
                             for &(ti, depth) in &ft_order[..ft_cnt] {
-                                if depth > 20.0 || detail_tris_used >= 1_400 {
+                                if depth > 16.0 || detail_tris_used >= 1_100 {
                                     break;
                                 }
                                 let tile = &far_tiles[ti];
@@ -3555,7 +3557,8 @@ unsafe fn psp_main_inner() {
                                         continue;
                                     }
                                     let Some(verts) = batch_vertices(bytes, b) else { continue };
-                                    if detail_tris_used > 0 && detail_tris_used + (verts.len() / 3) as u32 > 1_500 { continue; }
+                                    let btris = b.real_tri_count();
+                                    if detail_tris_used > 0 && detail_tris_used + btris > 1_200 { continue; }
                                     if !det_state_on {
                                         sys::sceGuEnable(GuState::Texture2D);
                                         sys::sceGuEnable(GuState::Blend);
@@ -3564,46 +3567,40 @@ unsafe fn psp_main_inner() {
                                         sys::sceGuDepthFunc(DepthFunc::Equal);
                                         sys::sceGuDepthMask(1);
                                         sys::sceGuEnable(GuState::Fog);
-                                        sys::sceGuFog(6.5, 20.0, 0x0080_8080);
+                                        sys::sceGuFog(5.5, 16.0, 0x0080_8080);
                                         det_state_on = true;
                                     }
                                     if base_tx.detail_tex_index != bound_det_tex {
                                         let dtx = &textures[dti];
-                                        if dtx.mip_count == TEX_FMT_DXT1 {
-                                            sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
-                                        } else {
-                                            let pal_ptr = bytes.as_ptr().add(dtx.palette_offset as usize) as *const c_void;
-                                            sys::sceGuClutLoad(32, pal_ptr);
-                                            sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                        bind_bsp_texture(bytes, dtx, tex_pixel_ptrs[dti]);
+                                        if dtx.mip_count > 1 && dtx.mip_count != TEX_FMT_DXT1 {
+                                            sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.2);
                                         }
-                                        sys::sceGuTexImage(MipmapLevel::None, dtx.width as i32, dtx.height as i32, dtx.width as i32, tex_pixel_ptrs[dti]);
                                         bound_det_tex = base_tx.detail_tex_index;
-                                        bound_tex = u16::MAX - 1;
                                         texture_changes += 1;
                                     }
                                     let dsc = 32.0 * (base_tx.detail_scale as f32);
                                     sys::sceGuTexScale(dsc, dsc);
                                     let dt = if tile_needs_clip {
                                         tile_mat_set = false;
-                                        near_clip::draw_clipped_pack_tris(verts, tile.center, tile.scale, &frustum.planes, 1.15f32)
+                                        near_clip::draw_clipped_pack_batch(
+                                            verts, b.is_strip(), btris, tile.center, tile.scale, &frustum.planes, 1.15f32,
+                                        )
                                     } else {
                                         if !tile_mat_set {
-                                            sys::sceGumMatrixMode(MatrixMode::Model);
-                                            sys::sceGumLoadIdentity();
-                                            let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
-                                            let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
-                                            sys::sceGumTranslate(&trans);
-                                            sys::sceGumScale(&scl);
+                                            let m = make_ts_mat(tile.center, tile.scale);
+                                            sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                             tile_mat_set = true;
                                         }
-                                        sys::sceGumDrawArray(
-                                            GuPrimitive::Triangles,
+                                        let prim = if b.is_strip() { GuPrimitive::TriangleStrip } else { GuPrimitive::Triangles };
+                                        sys::sceGuDrawArray(
+                                            prim,
                                             VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                             verts.len() as i32,
                                             ptr::null_mut(),
                                             verts.as_ptr() as *const c_void,
                                         );
-                                        (verts.len() / 3) as u32
+                                        btris
                                     };
                                     detail_tris_used += dt;
                                     triangles_drawn += dt;
@@ -3712,8 +3709,8 @@ unsafe fn psp_main_inner() {
                                 let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
                                 let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
                                 if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
-                                    triangles_drawn += near_clip::draw_clipped_pack_tris(
-                                        verts, cl.center, cl.scale, &frustum.planes, cl_safe_d,
+                                    triangles_drawn += near_clip::draw_clipped_pack_batch(
+                                        verts, b.is_strip(), b.real_tri_count(), cl.center, cl.scale, &frustum.planes, cl_safe_d,
                                     );
                                     t_bound_cluster = u16::MAX;
                                 } else {
@@ -3722,8 +3719,9 @@ unsafe fn psp_main_inner() {
                                         sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                         t_bound_cluster = cmd.cluster_idx;
                                     }
+                                    let prim = if b.is_strip() { GuPrimitive::TriangleStrip } else { GuPrimitive::Triangles };
                                     sys::sceGuDrawArray(
-                                        GuPrimitive::Triangles,
+                                        prim,
                                         VertexType::TEXTURE_16BIT
                                             | VertexType::COLOR_5650
                                             | VertexType::VERTEX_16BIT
@@ -3732,7 +3730,7 @@ unsafe fn psp_main_inner() {
                                         ptr::null_mut(),
                                         verts.as_ptr() as *const c_void,
                                     );
-                                    triangles_drawn += (verts.len() / 3) as u32;
+                                    triangles_drawn += b.real_tri_count();
                                 }
                             }
                         }
@@ -3742,13 +3740,14 @@ unsafe fn psp_main_inner() {
                     us_bsp2 = elapsed_us(t_bsp2_0, sys::sceKernelGetSystemTimeLow());
                     t_bsp2_tris = triangles_drawn.saturating_sub(tris_before_bsp2);
 
-                    // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run 2x hardware detail pass on nearby clusters!
-                    if false && is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
+                    // Outdoor maps without far_tiles (e.g. Blood Gulch / Battle Creek): run swizzled mipmapped
+                    // PsmT8 2x hardware detail pass on nearby clusters (`<= 16 wu`)!
+                    if is_outdoor && !hs_cam_active && pack_far_tiles(bytes, hdr).is_none() {
                         let mut det_state_on = false;
                         let mut bound_det_tex: u16 = u16::MAX;
                         let mut cl_det_tris = 0u32;
                         for &(ci, dist_sq) in &vis_pairs[..vis_count] {
-                            if dist_sq > 20.0 * 20.0 || cl_det_tris >= 1_600 {
+                            if dist_sq > 16.0 * 16.0 || cl_det_tris >= 1_100 {
                                 break;
                             }
                             let cl = &clusters[ci];
@@ -3765,6 +3764,7 @@ unsafe fn psp_main_inner() {
                                     continue;
                                 }
                                 let Some(verts) = batch_vertices(bytes, b) else { continue };
+                                let btris = b.real_tri_count();
                                 if !det_state_on {
                                     sys::sceGuEnable(GuState::Texture2D);
                                     sys::sceGuEnable(GuState::Blend);
@@ -3773,19 +3773,15 @@ unsafe fn psp_main_inner() {
                                     sys::sceGuDepthFunc(DepthFunc::Equal);
                                     sys::sceGuDepthMask(1);
                                     sys::sceGuEnable(GuState::Fog);
-                                    sys::sceGuFog(6.5, 20.0, 0x0080_8080);
+                                    sys::sceGuFog(5.5, 16.0, 0x0080_8080);
                                     det_state_on = true;
                                 }
                                 if base_tx.detail_tex_index != bound_det_tex {
                                     let dtx = &textures[dti];
-                                    if dtx.mip_count == TEX_FMT_DXT1 {
-                                        sys::sceGuTexMode(TexturePixelFormat::PsmDxt1, 0, 0, 0);
-                                    } else {
-                                        let pal_ptr = bytes.as_ptr().add(dtx.palette_offset as usize) as *const c_void;
-                                        sys::sceGuClutLoad(32, pal_ptr);
-                                        sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                                    bind_bsp_texture(bytes, dtx, tex_pixel_ptrs[dti]);
+                                    if dtx.mip_count > 1 && dtx.mip_count != TEX_FMT_DXT1 {
+                                        sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.2);
                                     }
-                                    sys::sceGuTexImage(MipmapLevel::None, dtx.width as i32, dtx.height as i32, dtx.width as i32, tex_pixel_ptrs[dti]);
                                     bound_det_tex = base_tx.detail_tex_index;
                                     texture_changes += 1;
                                 }
@@ -3793,25 +3789,24 @@ unsafe fn psp_main_inner() {
                                 sys::sceGuTexScale(dsc, dsc);
                                 let dt = if cl_clip {
                                     mat_set = false;
-                                    near_clip::draw_clipped_pack_tris(verts, cl.center, cl.scale, &frustum.planes, 1.15f32)
+                                    near_clip::draw_clipped_pack_batch(
+                                        verts, b.is_strip(), btris, cl.center, cl.scale, &frustum.planes, 1.15f32,
+                                    )
                                 } else {
                                     if !mat_set {
-                                        sys::sceGumMatrixMode(MatrixMode::Model);
-                                        sys::sceGumLoadIdentity();
-                                        let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
-                                        let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
-                                        sys::sceGumTranslate(&trans);
-                                        sys::sceGumScale(&scl);
+                                        let m = make_ts_mat(cl.center, cl.scale);
+                                        sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                         mat_set = true;
                                     }
-                                    sys::sceGumDrawArray(
-                                        GuPrimitive::Triangles,
+                                    let prim = if b.is_strip() { GuPrimitive::TriangleStrip } else { GuPrimitive::Triangles };
+                                    sys::sceGuDrawArray(
+                                        prim,
                                         VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                         verts.len() as i32,
                                         ptr::null_mut(),
                                         verts.as_ptr() as *const c_void,
                                     );
-                                    (verts.len() / 3) as u32
+                                    btris
                                 };
                                 cl_det_tris += dt;
                                 triangles_drawn += dt;

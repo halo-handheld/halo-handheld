@@ -87,6 +87,9 @@ pub struct PackTexture {
     pub _pad: [u8; 10],
 }
 
+/// `PackBatch::flags` bit 0: vertex buffer is a stitched `GuPrimitive::TriangleStrip`.
+pub const BATCH_FLAG_STRIP: u8 = 1 << 0;
+
 /// One material draw batch inside a cluster (16 bytes, sorted opaque/alpha-test -> additive/blend).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -95,12 +98,32 @@ pub struct PackBatch {
     pub texture_index: u16,
     /// `SurfacePreset` as u8.
     pub preset: u8,
-    pub _pad: u8,
+    /// Batch flags (`BATCH_FLAG_STRIP` = non-indexed `GuPrimitive::TriangleStrip`).
+    pub flags: u8,
     /// Byte offset from start of pack to `PackVertex` array (16-byte aligned).
     pub vertices_offset: u32,
-    /// Number of vertices (3 per triangle).
+    /// Number of vertices (3 per triangle for `Triangles`, or stitched strip vertex count).
     pub vertex_count: u32,
-    pub _reserved: u32,
+    /// Non-degenerate triangle count (`0` in legacy packs -> `vertex_count / 3`).
+    pub tri_count: u32,
+}
+
+impl PackBatch {
+    #[inline]
+    pub const fn is_strip(&self) -> bool {
+        (self.flags & BATCH_FLAG_STRIP) != 0
+    }
+
+    #[inline]
+    pub const fn real_tri_count(&self) -> u32 {
+        if self.tri_count > 0 {
+            self.tri_count
+        } else if self.is_strip() {
+            self.vertex_count.saturating_sub(2)
+        } else {
+            self.vertex_count / 3
+        }
+    }
 }
 
 /// One cluster record inside the pack's cluster table (80 bytes, 16-byte aligned).
