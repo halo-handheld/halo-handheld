@@ -11080,8 +11080,11 @@ mod tier2_opence_parity_tests {
         assert_eq!(w3.bipeds[ei3].health, hp3, "Point-blank rocket into building wall MUST NOT damage behind wall!");
 
         // Case D: Real Battle Creek & Blood Gulch rocks & trees MUST block short-range raycast_world (span <= 16) AND raycast_blocked_world!
-        let bc_bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak";
-        let bc_prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/props.hpak";
+        let base = std::env::var("HALO_TEST_PACKS").unwrap_or_else(|_| {
+            std::format!("{}/.config/ppsspp/PSP/GAME/HALO/packs", std::env::var("HOME").unwrap())
+        });
+        let bc_bsp_path = std::format!("{base}/beavercreek/bsp0.hpak");
+        let bc_prop_path = std::format!("{base}/beavercreek/props.hpak");
         if let (Ok(bsp_bytes), Ok(prop_bytes)) = (std::fs::read(bc_bsp_path), std::fs::read(bc_prop_path)) {
             let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
             let (b_chdr, b_cells, b_tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
@@ -11091,7 +11094,8 @@ mod tier2_opence_parity_tests {
             let models = pack_format::prop_pack::prop_models(&prop_bytes, phdr);
             let placements = pack_format::prop_pack::prop_placements(&prop_bytes, phdr);
 
-            let mut rocks_tested = 0usize;
+            let mut ferns_tested = 0usize;
+            let mut legacy_solids = 0usize;
             let mut trees_tested = 0usize;
             for pl in placements {
                 if pl.kind != 0 || (pl.bsp_mask & 1) == 0 || pl.model_index == u16::MAX {
@@ -11099,15 +11103,22 @@ mod tier2_opence_parity_tests {
                 }
                 let m = &models[pl.model_index as usize];
                 if pl.model_index == 3 {
-                    // Aim through the actual rock mass center (`pl.pos.z + m.center.z`) at short range (span <= 16!)
-                    let orig = [pl.pos[0] - (m.radius + 1.2), pl.pos[1], pl.pos[2] + m.center[2]];
-                    let max_t = m.radius * 2.0 + 2.4;
-                    let hit = collision::raycast_world(orig, [1.0, 0.0, 0.0], max_t, bc_col);
-                    assert!(hit.is_some(), "Short-range bullet MUST hit Battle Creek rock at {:?}", pl.pos);
-                    assert!(collision::raycast_blocked_world(orig, [1.0, 0.0, 0.0], max_t, bc_col), "LOS MUST be blocked by Battle Creek rock");
-                    rocks_tested += 1;
-                } else if pl.model_index == 0 || pl.model_index == 1 {
-                    // Both tall pine (`TREE_TRUNK`) AND leafy oak (`OPAQUE_MESH` trunk) MUST block bullets & LOS!
+                    // Battle Creek slot 3 is a fern. Newer packs use cutout leaves.
+                    let parts = pack_format::prop_pack::prop_parts(&prop_bytes, m);
+                    assert!(!parts.is_empty());
+                    if parts.iter().any(|p| p.blend == pack_format::prop_pack::PROP_BLEND_ALPHA_TEST) {
+                        assert!(parts.iter().all(|p| p.blend != pack_format::prop_pack::PROP_BLEND_OPAQUE));
+                        ferns_tested += 1;
+                    } else {
+                        // Older private profiles cooked this slot as an opaque mesh.
+                        let orig = [pl.pos[0] - (m.radius + 1.2), pl.pos[1], pl.pos[2] + m.center[2]];
+                        let max_t = m.radius * 2.0 + 2.4;
+                        assert!(collision::raycast_world(orig, [1., 0., 0.], max_t, bc_col).is_some());
+                        assert!(collision::raycast_blocked_world(orig, [1., 0., 0.], max_t, bc_col));
+                        legacy_solids += 1;
+                    }
+                } else if pl.model_index == 0 || pl.model_index == 1 || pl.model_index == 2 {
+                    // Pine and oak trunks must still block shots and sight lines.
                     let t_orig = [pl.pos[0] - 2.0, pl.pos[1], pl.pos[2] + 0.8];
                     let hit = collision::raycast_world(t_orig, [1.0, 0.0, 0.0], 4.0, bc_col);
                     assert!(hit.is_some(), "Short-range bullet MUST hit Battle Creek tree trunk m[{}] at {:?}", pl.model_index, pl.pos);
@@ -11115,11 +11126,11 @@ mod tier2_opence_parity_tests {
                     trees_tested += 1;
                 }
             }
-            assert!(rocks_tested >= 5, "Expected >= 5 Battle Creek rocks verified, got {}", rocks_tested);
-            assert!(trees_tested >= 2, "Expected >= 2 Battle Creek tree trunks verified, got {}", trees_tested);
+            assert!(ferns_tested + legacy_solids >= 5, "Expected at least five Battle Creek fern placements");
+            assert!(trees_tested >= 3, "Expected >= 3 Battle Creek tree trunks verified, got {}", trees_tested);
         }
-        let bg_bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak";
-        let bg_prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/bloodgulch/props.hpak";
+        let bg_bsp_path = std::format!("{base}/bloodgulch/bsp0.hpak");
+        let bg_prop_path = std::format!("{base}/bloodgulch/props.hpak");
         if let (Ok(bsp_bytes), Ok(prop_bytes)) = (std::fs::read(bg_bsp_path), std::fs::read(bg_prop_path)) {
             let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
             let (b_chdr, b_cells, b_tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
@@ -11131,12 +11142,20 @@ mod tier2_opence_parity_tests {
             for pl in placements {
                 if pl.kind != 0 || (pl.bsp_mask & 1) == 0 || pl.model_index == u16::MAX { continue; }
                 let m = &models[pl.model_index as usize];
-                if matches!(pl.model_index, 1 | 2 | 3 | 5 | 7) {
+                let legacy_solid = pl.model_index == 5 && pack_format::prop_pack::prop_parts(&prop_bytes, m)
+                    .iter().all(|p| p.blend != pack_format::prop_pack::PROP_BLEND_ALPHA_TEST);
+                if matches!(pl.model_index, 0 | 1 | 2 | 3 | 7) || legacy_solid {
                     let orig = [pl.pos[0] - (m.radius + 1.2), pl.pos[1], pl.pos[2] + m.center[2]];
                     let max_t = m.radius * 2.0 + 2.4;
                     assert!(collision::raycast_world(orig, [1.0, 0.0, 0.0], max_t, bg_col).is_some(), "Bullet MUST hit Blood Gulch cover boulder m[{}] at {:?}", pl.model_index, pl.pos);
                     assert!(collision::raycast_blocked_world(orig, [1.0, 0.0, 0.0], max_t, bg_col), "LOS MUST be blocked by Blood Gulch cover boulder");
                     bg_rocks += 1;
+                } else if pl.model_index == 5 {
+                    let parts = pack_format::prop_pack::prop_parts(&prop_bytes, m);
+                    assert!(
+                        parts.iter().filter(|p| p.blend == pack_format::prop_pack::PROP_BLEND_ALPHA_TEST).count() >= 3,
+                        "Blood Gulch plant_broadleaf_tall m[5] leaves must use alpha-test cutout"
+                    );
                 }
             }
             assert!(bg_rocks >= 10, "Expected >= 10 Blood Gulch boulders verified, got {}", bg_rocks);
