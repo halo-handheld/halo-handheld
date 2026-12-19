@@ -14,6 +14,9 @@ fn slot(seat: Seat) -> usize {
 
 pub use halo_net::play::Movement;
 mod network;
+mod rewind;
+pub use rewind::{ShotHistory, MAX_REWIND};
+pub(crate) use rewind::Targets;
 mod items;
 mod projectiles;
 pub use network::{NetworkDuel, PlayPhase};
@@ -139,6 +142,27 @@ impl Starts {
         Ok(pool)
     }
 
+    // players.c find_best_starting_location_index and game_engine.c
+    // game_engine_get_distance_rating_for_spawn for a single FFA enemy.
+    fn rated(&self, seed: &mut u32, other: Option<[f32; 3]>) -> Option<usize> {
+        let mut best = None;
+        let mut high = 0.0;
+        for (i, start) in self.entries[..self.len].iter().enumerate() {
+            let mut rating = 1.;
+            if let Some([x,y,z]) = other {
+                let [a,b,c] = start.position;
+                let (dx,dy,dz) = (x-a,y-b,z-c);
+                let d = crate::sqrtf_approx(dx*dx + dy*dy + dz*dz);
+                rating = ((d - 2.) / 3.).clamp(0., 1.);
+            }
+            let roll = crate::blam_real_seed_random(seed);
+            // Compare squared scores to avoid a second square root per row.
+            let score = rating * rating * roll;
+            if score > high { high = score; best = Some(i); }
+        }
+        best
+    }
+
     fn pick(&self, cursor: usize, other: Option<[f32; 3]>) -> Option<(usize, SlayerStart)> {
         // game_engine_get_distance_rating_for_spawn, one FFA opponent.
         // Rating is zero through 2 units and rises to full at 5. Squared
@@ -247,6 +271,7 @@ pub struct Duel<'a> {
     humans: [Human; 2],
     footsteps: [u8; 2],
     armor_colors: [u8; 2],
+    server_seed: Option<u32>,
     starts: Starts,
     items: items::Items,
     effects: halo_net::play::effects::Effects,
@@ -267,8 +292,15 @@ impl<'a> Duel<'a> {
     pub fn from_bsp(
         world: &'a mut World, rules: Rules, local: Seat, pack: &'a [u8],
     ) -> Result<Self, DuelError> {
+        Self::from_map(world, rules, local, pack, &[])
+    }
+
+    /// A dedicated host uses the same collision, item placements and start table as the clients.
+    pub fn from_map(
+        world: &'a mut World, rules: Rules, local: Seat, pack: &'a [u8], props: &'a [u8],
+    ) -> Result<Self, DuelError> {
         let (base, table) = slayer::split(rules.map as u8, pack).map_err(DuelError::InvalidStarts)?;
-        Self::from_parts(world, rules, local, base, table, &[])
+        Self::from_parts(world, rules, local, base, table, props)
     }
 
     fn from_parts(
@@ -311,8 +343,36 @@ impl<'a> Duel<'a> {
         items.install(world, col);
         Ok(Self {
             world, col, humans, starts, items,
-            footsteps: [0; 2], armor_colors: [0, 1], effects: Default::default(),
+            footsteps: [0; 2], server_seed: None, armor_colors: [0, 1], effects: Default::default(),
         })
+    }
+
+    // Keep the exact cooked row order on both devices. The authority picks
+    // indices only once and sends them with the countdown in each view's order.
+    pub fn dedicated_starts(&mut self, mut seed: u32) -> [usize; 2] {
+        let initial = self.humans.map(|h| h.next_start - 1);
+        if self.world.tick_count != 0 { return initial; }
+        let pair = self.starts.rated(&mut seed, None).and_then(|a| {
+            let b = self.starts.rated(&mut seed, Some(self.starts.entries[a].position))?;
+            Some([a,b])
+        }).unwrap_or(initial);
+        self.server_seed = Some(seed);
+        self.apply_starts(pair);
+        pair
+    }
+
+    fn apply_starts(&mut self, indices: [usize; 2]) -> bool {
+        if self.world.tick_count != 0 || indices[0] == indices[1]
+            || indices.iter().any(|&i| i >= self.starts.len) { return false; }
+        for seat in SEATS {
+            let i = slot(seat);
+            let index = indices[i];
+            let mut b = spawn(seat, self.starts.entries[index]);
+            b.armor_color = self.armor_colors[i];
+            self.world.bipeds[i] = b;
+            self.humans[i].next_start = index + 1;
+        }
+        true
     }
 
     pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
@@ -330,11 +390,21 @@ impl<'a> Duel<'a> {
 
     /// Consume exactly one complete pair. A stale or future frame has no effects.
     pub fn advance(&mut self, frame: Frame) -> Result<(), DuelError> {
-        let w = &mut *self.world;
+        self.check_frame(&frame)?;
+        self.advance_checked(frame, Targets::default(), Targets::default())
+    }
+
+    fn check_frame(&self, frame: &Frame) -> Result<(), DuelError> {
+        let w = self.world();
         if frame.tick != w.tick_count {
             return Err(DuelError::UnexpectedTick { expected: w.tick_count });
         }
         if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
+        Ok(())
+    }
+
+    fn advance_checked(&mut self, frame: Frame, rays: Targets, bullets: Targets) -> Result<(), DuelError> {
+        let w = &mut *self.world;
         self.effects.advance();
         w.audio_queue.clear_tick();
         w.step_announcer_and_mp_hud();
@@ -379,7 +449,11 @@ impl<'a> Duel<'a> {
             let kind = b.weapons[b.active_weapon as usize].kind;
             let mut controls = ControlValues::from(input);
             if controls.fire && !projectiles::has_capacity(w, kind) { controls.fire = false; }
-            let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects));
+            let targets = match kind {
+                crate::WeaponKind::Needler | crate::WeaponKind::RocketLauncher => Targets::default(),
+                _ => rays,
+            };
+            let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects), targets);
             let h = &mut self.humans[i];
             h.assisted = action.assisted;
             if action.fired {
@@ -400,7 +474,7 @@ impl<'a> Duel<'a> {
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
             }
         }
-        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects));
+        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects), bullets);
         projectiles::finish_tick(w);
         for (i, count) in contacts.into_iter().enumerate() {
             let shots = &mut self.humans[i].shots;
@@ -446,7 +520,10 @@ impl<'a> Duel<'a> {
             w.death_cam_yaw += 0.022;
         }
         if remaining != 0 { return; }
-        let Some((index, start)) = self.starts.pick(h.next_start, occupied) else { return };
+        let chosen = if let Some(seed) = self.server_seed.as_mut() {
+            self.starts.rated(seed, occupied).map(|i| (i, self.starts.entries[i]))
+        } else { self.starts.pick(h.next_start, occupied) };
+        let Some((index, start)) = chosen else { return };
         let kills = b.kills;
         *b = spawn(seat, start);
         b.armor_color = self.armor_colors[i];

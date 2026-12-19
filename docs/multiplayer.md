@@ -336,6 +336,6 @@ Now that native Infrastructure Wi-Fi UDP (`halo-relay` + `sceNetApctl`/`sceNetIn
 - Separating offline **Ad Hoc** from a new **`ONLINE SERVER`** menu with an in-game **Direct IPv4/Port entry UI & saved server list (`SERVERS.TXT`)**,
 - Testing two PSPs on a home LAN against a laptop-hosted server first,
 - Scaling to an authoritative **3v3 (6-player) headless Rust server (`halo-server`)** with compact `HPGM v2` snapshots, Team Slayer, Hang 'Em High, real nicknames, and Blood Gulch vehicles, and
-- Budget **24/7 cloud VPS vs. bare-metal hosting** analysis ($0–$5/mo options)
+- [Public internet play and 24/7 hosting](public-server-hosting-plan.md) with a $5/month pilot
 
 lives in **[docs/dedicated-online-plan.md](dedicated-online-plan.md)**.

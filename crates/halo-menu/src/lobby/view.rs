@@ -69,20 +69,23 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Header("MULTIPLAYER"));
     draw(Panel(42, 55, 438, 189));
     let live = menu.network.is_some();
+    let relay = menu.server.legacy_relay;
     let choices = [
         ("LOCAL PRACTICE", "PLAY OFFLINE WITH OR WITHOUT BOTS"),
-        ("HOST AD HOC", if live { "OPEN A TWO PLAYER ROOM" } else { "SET UP A LOBBY - RADIO OFFLINE" }),
-        ("JOIN AD HOC", if live { "FIND A ROOM AND CHOOSE A HOST" } else { "JOIN UNAVAILABLE - NETWORKING PENDING" }),
+        (if relay {"HOST RELAY"} else {"HOST AD HOC"}, if live { "OPEN A TWO PLAYER ROOM" } else { "SET UP A LOBBY - RADIO OFFLINE" }),
+        (if relay {"JOIN RELAY"} else {"JOIN AD HOC"}, if live { "FIND A ROOM AND CHOOSE A HOST" } else { "JOIN UNAVAILABLE - NETWORKING PENDING" }),
         ("PLAYER PROFILE", "SET YOUR CALLSIGN AND DEFAULT FFA ARMOR COLOR"),
+        ("DEDICATED SERVER", "JOIN A SERVER BY IP ADDRESS"),
         ("BACK", "RETURN TO MAIN MENU"),
     ];
     for (i, (label, _)) in choices.iter().enumerate() {
-        let y = 63 + i as i16 * 24;
+        let y = 60 + i as i16 * 21;
         let selected = menu.cursor == i;
         if selected { draw(Focus(51, y - 2, 429, y + 17)); }
         draw(Text(65, y, if selected { Selected } else { Label }, label));
         if i == 1 { draw(Text(298, y, Gold, if live { "1V1" } else { "SETUP ONLY" })); }
         if i == 2 { draw(Text(298, y, if live { Gold } else { Muted }, if live { "SCAN" } else { "UNAVAILABLE" })); }
+        if i == 4 { draw(Text(298, y, Gold, "DIRECT IP")); }
         if i == 3 { draw(Text(298, y, Gold, menu.profile.as_str())); }
     }
     let hint = if menu.status_str().is_empty() {
@@ -119,7 +122,8 @@ fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
 
 fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
-    draw(Header("AD HOC LOBBY"));
+    let dedicated = net.is_some_and(|d| d.dedicated);
+    draw(Header(if dedicated { "SERVER LOBBY" } else { "AD HOC LOBBY" }));
     draw(Panel(20, 44, 460, 73));
     draw(Text(32, 51, Selected, map_name(r)));
     draw(Text(185, 51, Ink::Header, mode(r)));
@@ -135,7 +139,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
     let host_prof = room.profile(Seat::Host);
     let mut hbuf = [0u8; 24];
     let host_label = format_host_label(&mut hbuf, host_prof.as_str());
-    draw(Text(30, 106, Label, host_label));
+    draw(Text(30, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
     draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
 
     if room.has_guest() {
@@ -159,7 +163,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         let mut wbuf = [0u8; 20];
         let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
         let mut buf = [0u8; 32];
-        let line = format_score(&mut buf, winner, res.kills[0], res.kills[1]);
+        // Dedicated clients see themselves in the guest slot. Always put
+        // the named winner's score first on both devices.
+        let i = res.winner as usize;
+        let line = format_score(&mut buf, winner, res.kills[i], res.kills[1 - i]);
         draw(Text(30, 173, Gold, line));
     } else {
         draw(Text(30, 173, Selected, roster(r)));
@@ -301,6 +308,7 @@ fn confirm_leave(c: &Controller, draw: &mut impl FnMut(Draw<'_>)) {
 }
 
 pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
+    if menu.screen == MenuScreen::DedicatedServer { return super::server::draw(menu, &mut draw); }
     if menu.screen == MenuScreen::MultiplayerHome {
         return home(menu, &mut draw);
     }
@@ -349,12 +357,13 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         _ if net.side == Seat::Host => "HOST AD HOC",
         _ => "JOIN AD HOC",
     };
-    draw(Header(title));
+    draw(Header(if net.dedicated { "DEDICATED SERVER" } else { title }));
     draw(Panel(28, 44, 452, 73));
     let sub = match net.page {
         Preparing => "CHECKING MAP FILES",
         Opening => "STARTING NETWORK",
         Scanning => "SCANNING FOR ROOMS",
+        Rooms if net.dedicated => "AVAILABLE MATCHES",
         Rooms => "AD HOC ROOMS",
         Peers => "PLAYERS IN ROOM",
         Connecting => "CONNECTING",
@@ -381,13 +390,15 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             if selected { draw(Focus(36, y - 2, 444, y + 18)); }
             let name = if label.text().is_empty() { "PLAYER" } else { label.text() };
             draw(Text(46, y, if selected { Selected } else { Label }, name));
-            draw(Text(313, y, Gold, detail.text()));
+            draw(Text(if net.dedicated {248} else {313}, y, Gold, detail.text()));
         }
     } else {
         let message = match net.page {
             Preparing => "READING INSTALLED MAPS",
+            Rooms if net.dedicated => "NO OPEN SLOTS",
             Rooms => "NO ROOMS FOUND",
             Peers => "WAITING FOR A HOST",
+            Scanning if net.dedicated => "CONTACTING SERVER",
             Scanning => "LOOKING FOR NEARBY PLAYERS",
             Contact | Accepting => "WAITING FOR HOST REPLY",
             _ => "PLEASE WAIT",
@@ -399,11 +410,13 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Panel(28, 207, 452, 237));
     let hint = match net.page {
         Rooms if net.more => "UP / DOWN TO BROWSE MORE ROOMS",
+        Rooms if net.dedicated => "SELECT A MATCH TO JOIN",
         Rooms => "MATCH THE HOST'S ROOM CODE",
         Peers if net.focus.is_none() && net.rows[0].is_some() => "LIST CHANGED - SELECT A PLAYER",
         Peers if net.more => "UP / DOWN TO BROWSE MORE PLAYERS",
         Peers => "SELECT THE PLAYER HOSTING",
         Offer(_) => "CONFIRM THE HOST'S RULES",
+        _ if net.dedicated => "DEDICATED   /   SLAYER",
         _ => "LOCAL AD HOC   /   LOBBY ONLY",
     };
     if net.page == Peers && net.focus.is_none() && net.rows[0].is_some() {

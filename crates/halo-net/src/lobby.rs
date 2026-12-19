@@ -109,6 +109,9 @@ impl Lobby {
     pub fn profile(&self, seat: Seat) -> PlayerProfile { self.profiles[seat as usize] }
     pub fn profiles(&self) -> [PlayerProfile; 2] { self.profiles }
     pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
+        // A replacement in a persistent arena must never inherit the
+        // previous occupant's win when the lobby redraws.
+        if self.profile(seat) != profile { self.result = None; }
         self.profiles[seat as usize] = profile;
     }
 
@@ -125,7 +128,7 @@ impl Lobby {
 
     // The host reopens the room only after receiving an exact result echo.
     // A guest stays in the old round until the new lobby revision arrives.
-    pub(crate) fn finish_round(&mut self, ticket: LoadTicket, result: crate::play::RoundResult) {
+    pub fn finish_round(&mut self, ticket: LoadTicket, result: crate::play::RoundResult) {
         if result.round != ticket.round || !self.load_status().is_some_and(|s| s.confirmed && s.ticket == ticket) {
             return;
         }

@@ -1,4 +1,37 @@
-# Multiplayer handoff · Dedicated UDP Relay (`halo-relay`) & Playable Real PSP ↔ Mac PPSSPP
+# Multiplayer handoff · Dedicated 1v1 on main
+
+The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
+
+## ONL-04 · Dedicated movement and shot timing
+
+- The [delay-change check](docs/dedicated-server.md#change-delay-during-a-match) uses two ordinary PPSSPP clients. Private clients need `python3 tools/dev.py pair build` once after updating. No changes to Ad Hoc packet formats or the installed game.
+- The client buffers remote poses, predicts through short control gaps and increases its sending lead after sustained stalls. The server uses each connection’s countdown timing for a fixed three- or four-tick target history offset. This approximation has a ceiling of 133 ms. The server still owns all hits. Instant rays and traveling sniper shots use the history. Grenades, rockets, needles and melee stay live.
+- Battle Creek with 2% loss and added RTT changing from 50/50 to 50/200 ms applied 86/90 and 87/90 inputs in the measured recovery window. Whole-round coverage was 94.1% and 93.3%, then 94.0% and 92.0% on rematch.
+- Blood Gulch with 5% loss and added RTT changing from 0/100 to 150/50 ms applied 84/90 and 87/90 inputs in the same window. Whole-round coverage was 90.0% and 92.1%, then 88.0% and 93.3% on rematch. The first countdown selected distinct three- and four-tick rewind offsets.
+- The 317 passing host tests include a moving-target test for both shooting seats with pistol and sniper, plus blocked rays, stale lives, teleport resets and the live-position baseline. The separate opt-in full emulator finish test was last run for ONL-03. The live delay checks measure input delivery and firing. Aiming under real Wi-Fi jitter and the physical PSP remain unverified.
+- Suggested next check is a repeatable moving-target duel with normal client controls, measuring shot timing and corrections against the server log. Keep six-player and public hosting work separate.
+
+## ONL-03 · First-to-15 results and rematch
+
+- Use the [finish check](docs/dedicated-server.md#play-through-a-complete-first-to-15-test) with prepared private clients. Scripted controls are confined to the test server’s first match. The two clients load, receive the simulation, submit their scores and start the rematch through the regular network stack. The release binary has no scripted controller.
+- On Battle Creek at 50/100 ms added round-trip delay and 2% packet loss, both emulators confirmed a 15–1 finish on tick 4,315. The losing seat respawned 14 times and the winner once. Both returned to the same lobby, readied again and fired in the rematch. A second run at 50/200 ms and 5% loss deliberately dropped each client’s first score acknowledgment. Both retries, the final screens and the rematch passed.
+- The installed-pack regression covers immediate, delayed, incorrect and missing result replies. Host tests also exercise disconnects during loading, play and postgame. Full matches on a real PSP and across the internet remain unverified.
+
+## Dedicated timing checkpoint on main
+
+- Both PPSSPP clients now measure delay independently during countdown. The [test guide](docs/dedicated-server.md#simulate-two-different-internet-connections-on-one-mac) covers the local delay and loss controls. Rebuild private clients once with `python3 tools/dev.py pair build` if they predate this checkpoint.
+- On Battle Creek with 50/200 ms of added round-trip delay and 2% simulated loss, the previous 200 ms client supplied inputs on 68 of the first 300 simulation ticks. Its rematch timed out with zero through tick 150. In the new run that seat supplied 253/300 and 141/150 respectively. Blood Gulch also passed with 0/100 ms and 5% simulated loss. These are individual emulator runs. The checks include firing, quitting, rejoining and starting another match.
+- The full delay and loss matrix, mid-match latency changes and physical PSP testing remain open. Keep the server on trusted networks. No cloud resources were created.
+
+## Dedicated LAN checkpoint
+
+- [How to join, host and test](docs/dedicated-server.md) covers the Mac, two PPSSPP instances and PSP Infrastructure Wi-Fi. Quick start in this prepared checkout is `python3 tools/dev.py pair dedicated`. For one emulator and a second device on the LAN use `python3 tools/dev.py pair server-lan`. The launcher prints the address.
+- [halo-server](crates/halo-server/src/main.rs) runs a single headless 30 Hz Slayer arena per process. [Round logic](crates/halo-server/src/round.rs) uses the existing simulation, input history, seat-specific snapshots, projectile owners, score acknowledgments and bounded retries. Both clients are guests. An exit reopens a seat and ends the round. The older `halo-relay` still supports player-hosted rooms.
+- [Dedicated Server](crates/halo-menu/src/lobby/server.rs) remembers one address, UDP port and Wi-Fi slot in `server.txt`. The standard Host and Join choices retain the legacy relay setting when `relay.txt` is present. The dedicated client ignores that file. No files were installed to a PSP or the shared PPSSPP game.
+- Local verification covered two PPSSPP clients on Battle Creek, Blood Gulch and Hang 'Em High. Server logs showed both clients firing. The guest remained in the lobby after the other player quit. On all three maps the departing client rejoined and started another match. All 309 workspace host tests passed with the installed packs and original map audit enabled.
+- Real PSP versus Mac on the dedicated LAN server remains open. Exercise asymmetric delay and loss before expanding to six players. Internet access, account security, vehicles, team rules and a multi-server browser remain future work.
+
+## Previous handoff · Dedicated UDP relay and PSP to Mac
 
 **Playable Real PSP (full 64 MB RAM, no `atpro.prx`) ↔ Mac PPSSPP 1v1 multiplayer is verified live over our dedicated Rust UDP relay server (`halo-relay`) on `codex/multiplayer`!** Isolated private PPSSPP memory sticks live under `target/ppsspp-pair/{host,guest}`, leaving `~/.config/ppsspp/PSP/GAME/HALO` and Gemini's `main` checkout untouched.
 

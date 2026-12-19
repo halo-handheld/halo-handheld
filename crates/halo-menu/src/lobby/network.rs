@@ -18,6 +18,8 @@ use pack_format::InputTick;
 /// adapter can expose its own clock origin through the frame's now_ms.
 pub trait Backend {
     type Adapter: Discovery;
+    fn dedicated(&mut self, _config: halo_net::relay::RelayConfig, _now:u32)
+        -> Result<Self::Adapter, &'static str> { Err("SERVER PLAY UNAVAILABLE") }
     fn prepare(&mut self) -> Result<Manifest, &'static str>;
     fn map_problem(&self, _map: Map) -> Option<&'static str> { None }
     fn seed(&mut self) -> u32;
@@ -42,6 +44,7 @@ pub(crate) struct Display {
     pub(super) more: bool,
     pub(super) cancel: bool,
     pub(super) missing: Option<Map>,
+    pub(super) dedicated: bool,
     pub(super) playable: bool,
     pub(super) start_requested: bool,
     pressed: u32,
@@ -50,7 +53,7 @@ pub(crate) struct Display {
 impl Display {
     fn new(side: Seat, playable: bool) -> Self {
         Self {
-            page: Page::Preparing, side, code: Label::EMPTY,
+            dedicated: false, page: Page::Preparing, side, code: Label::EMPTY,
             rows: [None; VISIBLE], focus: None, more: false, cancel: false, missing: None,
             playable, start_requested: false, pressed: 0,
         }
@@ -67,7 +70,10 @@ impl Display {
 impl MenuState {
     pub(crate) fn begin_network(&mut self, host: bool) {
         let playable = self.network.as_ref().is_some_and(|d| d.playable);
-        self.network = Some(Display::new(if host { Seat::Host } else { Seat::Guest }, playable));
+        self.server.active = self.screen == MenuScreen::DedicatedServer;
+        let mut view = Display::new(if host { Seat::Host } else { Seat::Guest }, playable);
+        view.dedicated = self.server.active;
+        self.network = Some(view);
         self.room = None;
         self.screen = MenuScreen::AdHocLobby;
         self.last_sfx = MenuSfx::Forward;
@@ -210,7 +216,11 @@ impl<B: Backend> Network<B> {
             view.pressed = 0;
         }
         menu.screen = MenuScreen::AdHocLobby;
-        if let Some(msg) = status {
+        if menu.server.active && menu.lobby().is_some_and(|l| l.load_failure() == Some(LoadFailure::Cancelled)) {
+            // This is a revision reset after play. A map load never failed.
+            self.reported_failure = Some(LoadFailure::Cancelled);
+            menu.set_status("MATCH ENDED - LOBBY OPEN");
+        } else if let Some(msg) = status {
             menu.set_status(msg);
         }
     }
@@ -258,7 +268,13 @@ impl<B: Backend> Network<B> {
         self.list = List::empty();
         self.reported_failure = None;
         menu.leave_lobby();
-        menu.cursor = if side == Seat::Host { 1 } else { 2 };
+        if menu.server.active {
+            menu.screen = MenuScreen::DedicatedServer;
+            menu.server.active = false;
+            menu.cursor = 0;
+        } else {
+            menu.cursor = if side == Seat::Host { 1 } else { 2 };
+        }
         menu.network = Some(Display::new(side, self.playable));
         if let Some(message) = error {
             menu.set_status(message);
@@ -289,7 +305,8 @@ impl<B: Backend> Network<B> {
                     adapter
                 } else {
                     view.page = Page::Scanning;
-                    B::Adapter::scan(now).map_err(B::explain)?
+                    if view.dedicated { self.backend.dedicated(menu.server.endpoint, now)? }
+                    else { B::Adapter::scan(now).map_err(B::explain)? }
                 };
                 Ok(Step::Browse(adapter, content))
             }

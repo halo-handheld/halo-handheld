@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -27,6 +28,9 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
     root = Path(repo) / 'target' / 'ppsspp-pair'
     sticks = [root / name for name in ('host', 'guest')]
     games = [stick / 'PSP/GAME/HALO' for stick in sticks]
+    if args.action == 'finish-clip':
+        finish_clip(root)
+        return
     if args.action in ('prepare', 'build'):
         build(args, games[0])
         games[1].mkdir(parents=True, exist_ok=True)
@@ -55,6 +59,10 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         return
     if args.action == 'online':
         launch_online(args, repo, sticks[0], emulator)
+        return
+    if args.action in ('dedicated', 'server-check', 'finish-check', 'server-lan'):
+        check_temp()
+        dedicated_pair(args, repo, sticks[:1] if args.action == 'server-lan' else sticks, emulator)
         return
     if args.action == 'relay-check':
         check_temp()
@@ -341,15 +349,82 @@ def launch_lan(args, stick, emulator):
                 proc.wait()
 
 
-def launch(args, sticks, emulator):
-    automated = args.action != 'run'
+def verify_dedicated(path, check_recovery):
+    log = path.read_text()
+    rounds = log.split('Countdown\n')[1:]
+    if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
+        raise SystemExit(f'Expected a clean quit, rejoin and live rematch. See {path}')
+    for index, match in enumerate(rounds, 1):
+        rows = re.findall(r'Playing tick=(\d+) fired=(\d+),(\d+) inputs=\[(\d+), (\d+)\]', match)
+        if not rows or int(rows[-1][0]) < 90:
+            raise SystemExit(f'Round {index} did not reach tick 90. See {path}')
+        tick, shots_a, shots_b, a, b = map(int, rows[-1])
+        print(f'[pair] Round {index} applied inputs at tick {tick}: {a/tick:.1%}, {b/tick:.1%}')
+        if min(a, b) * 4 < tick * 3:
+            raise SystemExit(f'Round {index} applied inputs on fewer than 75% of ticks. See {path}')
+        if check_recovery and index == 1:
+            # Allow one second after switching, then measure a fresh three
+            # seconds, excluding the initial low-latency part of the match.
+            counts = {int(row[0]): tuple(map(int, row[-2:])) for row in rows}
+            if not {90, 180} <= counts.keys():
+                raise SystemExit(f'Missing recovery samples. See {path}')
+            recovered = [end - start for start, end in zip(counts[90], counts[180])]
+            print(f'[pair] After delay change, applied {recovered} inputs over 90 ticks')
+            if min(recovered) * 4 < 90 * 3:
+                raise SystemExit(f'Input delivery failed to recover. See {path}')
+        if index == 1 and not (shots_a and shots_b):
+            raise SystemExit(f'Both players must fire in round one. See {path}')
+
+
+def dedicated_pair(args, repo, sticks, emulator):
+    path = sticks[0].parent / 'server.log'
+    files = [stick / 'PSP/GAME/HALO/server.txt' for stick in sticks]
+    if any(not f.with_name('EBOOT.PBP').exists() for f in files):
+        raise SystemExit('Run python3 tools/dev.py pair prepare first.')
+    backups = [f.read_bytes() if f.exists() else None for f in files]
+    ip = (args.ip or detect_lan_ip()) if args.action == 'server-lan' else '127.0.0.1'
+    address = f'{ip}:{args.port}'
+    with path.open('w') as out:
+        command = ['target/release/halo-server', '--bind', address, '--map', args.map]
+        env = os.environ.copy()
+        if args.action == 'finish-check':
+            command = [args.test_server, '--ignored', '--exact', 'match_check::live_pair', '--nocapture']
+            env.update(HALO_PAIR_PORT=str(args.port), RUST_MIN_STACK=str(16 << 20))
+        proc = subprocess.Popen(command, env=env, cwd=repo, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            time.sleep(.5)
+            if proc.poll() is not None:
+                raise SystemExit(path.read_text())
+            print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
+            from pair_wan import routes
+            with routes(address, args.rtt_ms[:len(files)], args.loss_pct,
+                        play_delays=args.play_rtt_ms, lose_result_ack=args.action == 'finish-check') as endpoints:
+                for f, endpoint in zip(files, endpoints):
+                    f.write_text(endpoint + '\n0\n', encoding='ascii')
+                launch(args, sticks, emulator, dedicated=True)
+            if args.action == 'server-check':
+                verify_dedicated(path, args.play_rtt_ms is not None)
+                print('[pair] Dedicated match passed', path)
+        finally:
+            proc.terminate()
+            proc.wait()
+            for f, backup in zip(files, backups):
+                if backup is None:
+                    f.unlink(missing_ok=True)
+                else:
+                    f.write_bytes(backup)
+
+
+def launch(args, sticks, emulator, dedicated=False):
+    automated = args.action not in ('run', 'dedicated', 'server-lan')
     title = 'LINKCHECK' if args.action == 'probe' else 'HALO'
     processes = []
     sockets = []
     try:
         for role, stick in enumerate(sticks):
-            configure(stick, role)
-            set_relay_txt(stick, None)
+            configure(stick, role, online=dedicated)
+            if not dedicated:
+                set_relay_txt(stick, None)
             pbp = stick / 'PSP/GAME' / title / 'EBOOT.PBP'
             if not pbp.is_file():
                 raise SystemExit('Run python3 tools/dev.py pair prepare first.')
@@ -358,7 +433,7 @@ def launch(args, sticks, emulator):
             command = [emulator, '--memstick=' + str(stick), '--windowed',
                        '--xres=480', '--yres=272', '--no-recent', '--no-save-config',
                        '--skip-logo', '--pause-menu-exit', '--escape-exit',
-                       '--port-offset=10000', '--log=' + str(log)]
+                       '--port-offset=' + ('0' if dedicated else '10000'), '--log=' + str(log)]
             if automated:
                 command.extend(['--debugger=' + str(19420+role), '--loglevel=4'])
             env = dict(os.environ, XDG_CONFIG_HOME=str(stick / 'config'))
@@ -374,7 +449,7 @@ def launch(args, sticks, emulator):
             if proc.poll() is not None:
                 raise SystemExit(f'Check {stick / "console.log"}')
         if automated:
-            check(args, sticks, sockets)
+            check(args, sticks, sockets, prefix="server_" if dedicated else "")
         else:
             for proc in processes:
                 proc.wait()
@@ -420,8 +495,10 @@ def request(ws, event, **kwargs):
 
 def check(args, sticks, sockets, prefix=''):
     import base64
-    def snap(name):
+    def snap(name, *, first_only=False):
         for stick, ws in zip(sticks, sockets):
+            if first_only and stick != sticks[0]:
+                break
             ws.send('{"event":"cpu.stepping"}')
             try:
                 for _ in range(50):
@@ -434,7 +511,8 @@ def check(args, sticks, sockets, prefix=''):
             uri = reply['uri']
             path = stick / (prefix + name + '.png')
             path.write_bytes(base64.b64decode(uri.split(',', 1)[1]))
-            print('[pair]', path, flush=True)
+            if not first_only:
+                print('[pair]', path, flush=True)
 
     def tap(index, *buttons):
         for button in buttons:
@@ -449,27 +527,50 @@ def check(args, sticks, sockets, prefix=''):
         time.sleep(6)
         snap('probe')
         return
-    tap(0, 'down', 'down', 'cross', 'down', 'cross')
-    time.sleep(3)
-    tap(1, 'down', 'down', 'cross', 'down', 'down', 'cross')
-    time.sleep(4)
-    snap('discovery')
-    # One-click Join: pressing Cross on the room skips peer selection & offer screens and lands straight in lobby!
-    tap(1, 'cross')
-    time.sleep(2.2)
-    snap('room')
-    tap(0, 'cross')
-    tap(1, 'cross')
-    time.sleep(1)
-    snap('ready')
-    # Host starts the 1v1 Battle Creek match!
-    tap(0, 'start')
+    if args.action in ('server-check', 'finish-check'):
+        for i in (0, 1):
+            tap(i, 'down', 'down', 'cross')
+        snap('menu')
+        for i in (0, 1):
+            tap(i, 'up', 'up', 'cross')
+        snap('address')
+        for i in (0, 1):
+            tap(i, 'cross')
+        time.sleep(4)
+        snap('discovery')
+        for i in (0, 1):
+            tap(i, 'cross')
+        time.sleep(2.5)
+        snap('room')
+        tap(0, 'cross')
+        time.sleep(.8)
+        snap('ready')
+        tap(1, 'cross')
+    else:
+        tap(0, 'down', 'down', 'cross', 'down', 'cross')
+        time.sleep(3)
+        tap(1, 'down', 'down', 'cross', 'down', 'down', 'cross')
+        time.sleep(4)
+        snap('discovery')
+        # One-click Join: pressing Cross on the room skips peer selection & offer screens and lands straight in lobby!
+        tap(1, 'cross')
+        time.sleep(2.2)
+        snap('room')
+        tap(0, 'cross')
+        tap(1, 'cross')
+        time.sleep(1)
+        snap('ready')
+        # Host starts the 1v1 Battle Creek match!
+        tap(0, 'start')
     time.sleep(0.35)
     snap('loading')
     time.sleep(2.2)
     snap('countdown')
     time.sleep(3.6)
     snap('playing')
+    if args.action == 'finish-check':
+        finish_check(sticks, sockets, tap, snap)
+        return
     # Exercise live networked movement, weapon swap, firing, and Ad Hoc scoreboard on both peers
     request(sockets[0], 'input.buttons.press', button='triangle', duration=28)
     request(sockets[1], 'input.buttons.press', button='triangle', duration=18)
@@ -486,3 +587,110 @@ def check(args, sticks, sockets, prefix=''):
     tap(0, 'circle', 'down', 'down', 'down', 'down', 'cross')
     time.sleep(1.5)
     snap('after_leave')
+    if args.action == 'server-check':
+        # The first player reconnects to the surviving player's open slot.
+        tap(0, 'cross')
+        time.sleep(3)
+        tap(0, 'cross')
+        time.sleep(2)
+        snap('rejoined')
+        tap(0, 'cross')
+        tap(1, 'cross')
+        time.sleep(9)
+        snap('rematch')
+
+
+def finish_check(sticks, sockets, tap, snap):
+    root = sticks[0].parent
+    path = root / 'server.log'
+
+    def log():
+        data = path.read_text()
+        if any(msg in data for msg in ('Round cancelled', 'panicked', 'Match stopped')):
+            raise SystemExit('Interrupted match. See ' + str(path))
+        return data
+
+    def wait_for(marker, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if marker in log():
+                return
+            time.sleep(.1)
+        raise SystemExit(f'Missing {marker}. See {path}')
+
+    wait_for('Playing tick=0', 12)
+    (root / 'finish-frame-count.txt').unlink(missing_ok=True)
+    frames = sticks[0] / 'server_frames'
+    frames.mkdir(exist_ok=True)
+    start = time.monotonic()
+    n = 0
+    score = 0
+    while 'Score [15, 1]' not in (data := log()):
+        now = time.monotonic()
+        if now - start > 190:
+            raise SystemExit('No winning kill within 190s. See ' + str(path))
+        if data.count('Score ') > score:
+            score = data.count('Score ')
+            print('[pair]', data.split('Score ')[-1].splitlines()[0], flush=True)
+        # Keep debugger stalls off most of the round. Record short excerpts
+        # during the opening duel and the last two lives.
+        if now - start < 12 or score >= 14:
+            snap(f'frames/{n:04}', first_only=True)
+            n += 1
+        time.sleep(max(.02, .15 - (time.monotonic() - now)))
+    time.sleep(.4)
+    snap('results')
+    wait_for('Final score [15, 1] deaths=[1, 15]', 8)
+    data = log()
+    if data.count('Score ') != 16 or 'respawns=[1, 14]' not in data:
+        raise SystemExit('Wrong score or respawn count. See ' + str(path))
+    tick = re.search(r'Final score .* tick=(\d+)', data)[1]
+    for seat, kills, deaths in ((1, [1, 15], [15, 1]), (2, [15, 1], [1, 15])):
+        wait_for(f'Result ack seat={seat} tick={tick} kills={kills} deaths={deaths}', 1)
+    time.sleep(1.6)
+    snap('postgame')
+    for i in (0, 1):
+        tap(i, 'cross')
+    deadline = time.monotonic() + 17
+    while log().count('Playing tick=90 ') != 2:
+        if time.monotonic() > deadline:
+            raise SystemExit('Rematch did not start. See ' + str(path))
+        time.sleep(.2)
+    snap('rematch')
+    for ws in sockets:
+        request(ws, 'input.buttons.press', button='rtrigger', duration=20)
+    time.sleep(2)
+    data = log()
+    rematch = data.split('Final score')[-1]
+    if ('Playing tick=0 fired=0,0' not in rematch or
+            not re.search(r'fired=[1-9]\d*,[1-9]\d*', rematch) or 'Left seat' in data):
+        raise SystemExit('Rematch weapon check failed. See ' + str(path))
+    snap('rematch_fire')
+    (root / 'finish-frame-count.txt').write_text(str(n))
+    print('[pair] First to 15, both result acknowledgments and live rematch passed', path)
+
+
+def finish_clip(root):
+    """Encode only the excerpts and result screens from a successful run."""
+    count = root / 'finish-frame-count.txt'
+    if not count.is_file():
+        raise SystemExit('Run pair finish-check first.')
+    if not shutil.which('ffmpeg'):
+        raise SystemExit('finish-clip requires ffmpeg on PATH.')
+    host = root / 'host'
+    output = root / 'finish.mp4'
+    frames = [(host / 'server_frames' / f'{i:04}.png', 1) for i in range(int(count.read_text()))]
+    frames.extend((host / f'server_{name}.png', hold) for name, hold in
+                  [('results', 24), ('postgame', 16), ('rematch', 8), ('rematch_fire', 8)])
+    with subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'image2pipe', '-framerate', '8',
+                           '-vcodec', 'png', '-i', '-', '-an', '-vf', 'scale=480:272:flags=area',
+                           '-c:v', 'libx264', '-threads', '1', '-crf', '17', '-pix_fmt', 'yuv420p',
+                           '-movflags', '+faststart', str(output)], stdin=subprocess.PIPE) as encoder:
+        for path, repeats in frames:
+            image = path.read_bytes()
+            for _ in range(repeats):
+                encoder.stdin.write(image)
+        encoder.stdin.close()
+        if encoder.wait() != 0:
+            raise SystemExit('ffmpeg failed to encode the match.')
+    print('[pair] Silent accelerated excerpts', output)

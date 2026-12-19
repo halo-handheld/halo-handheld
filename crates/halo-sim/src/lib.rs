@@ -705,7 +705,11 @@ impl Biped {
     /// matching Halo CE `bipd` proportions so short Grunts and tall Hunters register shots & headshots accurately!
     #[inline]
     pub fn hit_capsule(&self) -> (f32, f32, f32, f32, f32, f32) {
-        if self.crouching {
+        self.hit_capsule_at(self.crouching)
+    }
+
+    fn hit_capsule_at(&self, crouching: bool) -> (f32, f32, f32, f32, f32, f32) {
+        if crouching {
             match self.model_id {
                 4 => (0.12, 0.36, 0.30, 0.26, 0.22, 0.31),  // Crouched Grunt
                 15 => (0.22, 0.72, 0.42, 0.60, 0.44, 0.66), // Crouched Hunter
@@ -2642,14 +2646,14 @@ impl World {
                 self.fp_weapon.on_weapon_swap(old, new);
             }
             let eye = self.bipeds[pi].eye_pos();
-            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), None).aim_dir;
+            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), None, multiplayer::Targets::default()).aim_dir;
 
             self.player_grenade(pi, cv, eye, col, true);
 
             if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
         }
 
-        self.integrate_world(col, Some(cv), [false; 2], None);
+        self.integrate_world(col, Some(cv), [false; 2], None, multiplayer::Targets::default());
     }
 
     fn player_sound(&mut self, pi: usize, id: pack_format::SoundId, volume: f32) {
@@ -2686,7 +2690,7 @@ impl World {
     // Both modes use the same collision, timing, inventory and scoring code.
     // Duels have per-seat footsteps. Offline play has one local footstep clock.
     fn player_ranged(&mut self, pi: usize, cv: ControlValues, col: CollisionWorld<'_>,
-                     (sy, cy): (f32, f32), mut effects: Option<&mut Effects>) -> RangedStep {
+                     (sy, cy): (f32, f32), mut effects: Option<&mut Effects>, targets: multiplayer::Targets) -> RangedStep {
         let offline = effects.is_none();
         let mut result = RangedStep::default();
         if self.bipeds[pi].active && self.bipeds[pi].health > 0. {
@@ -2784,7 +2788,8 @@ impl World {
                     }
                     // Precision headshot weapons (Sniper Rifle & M6D Pistol) check BOTH per-species head and chest
                     // so Grunts (+0.40/+0.26) & Spartans/Elites (+0.57/+0.42) aim-assist onto their actual body!
-                    let (_, _, _, _, chest_off, head_off) = tb.hit_capsule();
+                    let pose = targets.pose(ti, tb);
+                    let (_, _, _, _, chest_off, head_off) = tb.hit_capsule_at(pose.crouching);
                     let z_offs: [f32; 2] = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) {
                         [head_off, chest_off]
                     } else {
@@ -2792,7 +2797,7 @@ impl World {
                     };
                     let n_pts = if matches!(wkind, WeaponKind::SniperRifle | WeaponKind::Pistol) { 2 } else { 1 };
                     for zi in 0..n_pts {
-                        let tcenter = [tb.pos[0], tb.pos[1], tb.pos[2] + z_offs[zi]];
+                        let tcenter = [pose.pos[0], pose.pos[1], pose.pos[2] + z_offs[zi]];
                         let dx = tcenter[0] - eye[0];
                         let dy = tcenter[1] - eye[1];
                         let dz = tcenter[2] - eye[2];
@@ -3052,14 +3057,15 @@ impl World {
                     if ti == pi || !tb.active || tb.health <= 0.0 {
                         continue;
                     }
-                    let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule();
+                    let pose = targets.pose(ti, tb);
+                    let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule_at(pose.crouching);
                     // Skill-based Halo CE Sniper Rifle hitbox: realistic Spartan shoulder torso (`0.44 * base_hr` ~= 0.15 wu)
                     // and strict helmet radius (`0.30 * base_hr` ~= 0.10 wu) above head_z so near-misses miss!
                     let hr = if wkind == WeaponKind::SniperRifle { base_hr * 0.44 } else { base_hr };
-                    let z0 = tb.pos[2] + z_lo;
+                    let z0 = pose.pos[2] + z_lo;
                     let seg_len = (z_hi - z_lo).max(0.01);
-                    let wx = eye[0] - tb.pos[0];
-                    let wy = eye[1] - tb.pos[1];
+                    let wx = eye[0] - pose.pos[0];
+                    let wy = eye[1] - pose.pos[1];
                     let wz = eye[2] - z0;
                     let b_dot = shot_dir[2];
                     let d_w = shot_dir[0] * wx + shot_dir[1] * wy + shot_dir[2] * wz;
@@ -3071,15 +3077,15 @@ impl World {
                     } else {
                         0.0
                     };
-                    let qx = tb.pos[0] - eye[0];
-                    let qy = tb.pos[1] - eye[1];
+                    let qx = pose.pos[0] - eye[0];
+                    let qy = pose.pos[1] - eye[1];
                     let qz = (z0 + s_seg) - eye[2];
                     let proj = qx * shot_dir[0] + qy * shot_dir[1] + qz * shot_dir[2];
                     if proj <= 0.0 {
                         continue;
                     }
                     let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
-                    let eff_hr = if wkind == WeaponKind::SniperRifle && (z0 + s_seg) >= (tb.pos[2] + head_off_c) {
+                    let eff_hr = if wkind == WeaponKind::SniperRifle && (z0 + s_seg) >= (pose.pos[2] + head_off_c) {
                         base_hr * 0.30
                     } else {
                         hr
@@ -3134,8 +3140,9 @@ impl World {
                     let hp = [eye[0] + shot_dir[0] * hit_t, eye[1] + shot_dir[1] * hit_t, eye[2] + shot_dir[2] * hit_t];
                     let prev_sh = self.bipeds[ti].shield;
                     let prev_hp = self.bipeds[ti].health;
-                    let (_, _, _, head_off, _, _) = self.bipeds[ti].hit_capsule();
-                    let head_z = self.bipeds[ti].pos[2] + head_off;
+                    let pose = targets.pose(ti, &self.bipeds[ti]);
+                    let (_, _, _, head_off, _, _) = self.bipeds[ti].hit_capsule_at(pose.crouching);
+                    let head_z = pose.pos[2] + head_off;
                     let is_headshot = hp[2] >= head_z;
 
                     // OpenCE Jackal (`actor_kind == 4`): front gauntlet energy shield blocks frontal gunfire
@@ -3457,7 +3464,7 @@ impl World {
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
     fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>,
-                       duel_fire: [bool; 2], mut effects: Option<&mut Effects>) -> [u16; 2] {
+                       duel_fire: [bool; 2], mut effects: Option<&mut Effects>, bullets: multiplayer::Targets) -> [u16; 2] {
         // Both duel owners are human. Only feedback uses the local camera.
         // Report delayed contacts separately from the tick that launched them.
         let duel = offline.is_none();
@@ -3989,15 +3996,16 @@ impl World {
                     if bi == owner_idx || !tb.active || tb.health <= 0.0 {
                         continue;
                     }
-                    if tb.pos[0] < sb_x_lo || tb.pos[0] > sb_x_hi || tb.pos[1] < sb_y_lo || tb.pos[1] > sb_y_hi {
+                    let pose = bullets.pose(bi, tb);
+                    if pose.pos[0] < sb_x_lo || pose.pos[0] > sb_x_hi || pose.pos[1] < sb_y_lo || pose.pos[1] > sb_y_hi {
                         continue;
                     }
-                    let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule();
+                    let (z_lo, z_hi, base_hr, head_off_c, _, _) = tb.hit_capsule_at(pose.crouching);
                     let hr = base_hr * 0.44;
-                    let z0 = tb.pos[2] + z_lo;
+                    let z0 = pose.pos[2] + z_lo;
                     let seg_len = (z_hi - z_lo).max(0.01);
-                    let wx = p.pos[0] - tb.pos[0];
-                    let wy = p.pos[1] - tb.pos[1];
+                    let wx = p.pos[0] - pose.pos[0];
+                    let wy = p.pos[1] - pose.pos[1];
                     let wz = p.pos[2] - z0;
                     let b_dot = dir[2];
                     let d_w = dir[0] * wx + dir[1] * wy + dir[2] * wz;
@@ -4009,15 +4017,15 @@ impl World {
                     } else {
                         0.0
                     };
-                    let qx = tb.pos[0] - p.pos[0];
-                    let qy = tb.pos[1] - p.pos[1];
+                    let qx = pose.pos[0] - p.pos[0];
+                    let qy = pose.pos[1] - p.pos[1];
                     let qz = (z0 + s_seg) - p.pos[2];
                     let proj = qx * dir[0] + qy * dir[1] + qz * dir[2];
                     if proj <= 0.0 || proj > max_bt + hr {
                         continue;
                     }
                     let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
-                    let is_head_zone = (z0 + s_seg) >= (tb.pos[2] + head_off_c);
+                    let is_head_zone = (z0 + s_seg) >= (pose.pos[2] + head_off_c);
                     let eff_hr = if is_head_zone { base_hr * 0.30 } else { hr };
                     let hr2 = eff_hr * eff_hr;
                     if perp_sq <= hr2 {
@@ -4026,7 +4034,7 @@ impl World {
                         let behind_cover = world_hit.is_some() && proj > max_bt;
                         if !behind_cover && entry_t <= max_bt && hit_b.map_or(true, |(_, bt, _)| entry_t < bt) {
                             let hit_z = p.pos[2] + dir[2] * entry_t;
-                            let is_hs = hit_z >= tb.pos[2] + head_off_c;
+                            let is_hs = hit_z >= pose.pos[2] + head_off_c;
                             hit_b = Some((bi, entry_t, is_hs));
                         }
                     }

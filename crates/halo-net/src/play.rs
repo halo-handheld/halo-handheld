@@ -18,6 +18,20 @@ pub const MAX_BYTES: usize = 1200;
 const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES + 15 <= MAX_BYTES);
 const _: () = assert!(MAX_BYTES <= crate::transport::RECEIVE_CAP);
 pub const COUNTDOWN_TICKS: u32 = 90;
+pub const BEACON_INTERVAL: u32 = 6;
+pub const BEACONS: usize = (COUNTDOWN_TICKS / BEACON_INTERVAL) as usize;
+const _: () = assert!(COUNTDOWN_TICKS % BEACON_INTERVAL == 0 && BEACONS <= 16);
+
+/// Dedicated sessions use the low ten bits of the opaque countdown ID
+/// for two validated Slayer row numbers, always [opponent, local].
+pub fn dedicated_start(nonce: u32, rows: [usize; 2]) -> Option<u32> {
+    if rows[0] >= 32 || rows[1] >= 32 || rows[0] == rows[1] { return None; }
+    Some((nonce << 10) | (rows[0] as u32) << 5 | rows[1] as u32)
+}
+
+pub fn dedicated_rows(start: u32) -> [usize; 2] {
+    [((start >> 5) & 31) as usize, (start & 31) as usize]
+}
 
 /// Quantized after mapping local controls. Jump, melee and change_weapon are one-tick edges.
 /// Fire is sampled every tick. A missing sample can only repeat crouch and axes.
@@ -178,6 +192,8 @@ impl RoundResult {
 pub enum Body {
     Countdown,
     Ack,
+    /// Optional dedicated-server echo of a countdown Ack. Same tick and start.
+    Pong,
     /// Newest sample first, followed by up to two previous ticks.
     Input { count: u8, samples: [Movement; 3] },
     /// World state at the start of tick N, after applying inputs through N-1.
@@ -292,6 +308,7 @@ impl Packet {
         let (kind, len) = match self.body {
             Body::Countdown => (1, 0),
             Body::Ack => (2, 0),
+            Body::Pong => (6, 0),
             Body::ResultAck { kills, deaths } => {
                 for (dst, n) in data.chunks_exact_mut(2).zip(kills.into_iter().chain(deaths)) {
                     dst.copy_from_slice(&n.to_le_bytes());
@@ -343,6 +360,7 @@ impl Packet {
         let data = &bytes[HEADER..];
         let body = match (ticket.seat, bytes[5], data.len()) {
             (Seat::Guest, 1, 0) if tick < COUNTDOWN_TICKS => Body::Countdown,
+            (Seat::Guest, 6, 0) if tick < COUNTDOWN_TICKS && tick % BEACON_INTERVAL == 0 => Body::Pong,
             (Seat::Host, 2, 0) if tick < COUNTDOWN_TICKS => Body::Ack,
             (Seat::Host, 3, 6 | 12 | 18) => {
                 let mut samples = [Movement::default(); 3];

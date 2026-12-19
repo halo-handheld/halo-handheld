@@ -1,0 +1,99 @@
+# Dedicated Slayer on a local network
+
+The Mac runs one 1v1 arena named **SLAYER01**. Both players join as clients. The server owns the simulation, weapons, collision, pickups, damage, respawns and score. Each round starts when both people are ready. If someone quits, the round ends, the remaining player returns to the room, and another person can join. There are no bots or player hosts.
+
+## Try two PPSSPP windows on the Mac
+
+Run these commands in the main checkout. Run `pair prepare` on first use or after changing the maps. It uses this Mac's configured PPSSPP app, PSP build tools, installed UI and map packs, and original map files. It puts the two private game copies under `target/ppsspp-pair`. Use `pair build` after game code changes when the packs are already prepared.
+
+```sh
+python3 tools/dev.py pair prepare
+python3 tools/dev.py pair dedicated
+```
+
+1. In each window, open **Multiplayer → Dedicated Server**. The launcher fills in the loopback address and port.
+2. Press **X** for **Save and Find Match**, then **X** on **SLAYER01**. Choose **Ready** in both windows. Loading and the three-second countdown start automatically.
+3. Click a window to control that player. The supplied Mac keyboard mapping uses **S** for X, **D** for Circle, **C** for Down, **Space** for Up and **P** for Start. **Player Profile** changes the callsign and armor color.
+4. Use **Start → Quit** on one device to test leaving. Reconnect from the address screen. Close both windows to stop the launcher and its server.
+
+## Invite someone on the same Wi-Fi
+
+For one PPSSPP player and another device, run the following command. The launcher prints the Mac's address and opens one client. Keep the Mac client open while hosting this way.
+
+```sh
+python3 tools/dev.py pair server-lan --map bloodgulch
+```
+
+On the other device, use a matching game build and matching map packs. For this checkout the prepared game directory is `target/ppsspp-pair/guest/PSP/GAME/HALO`. Preserve the console's existing game and saves. Use normal PSP Infrastructure Wi-Fi with a saved network profile. The dedicated mode doesn't require a relay configuration or PRO Online plugin.
+
+In **Dedicated Server**, enter the Mac's printed IP and port. Use left and right to select a field, up and down to change it by one, L and R for tens, Square and Triangle for hundreds. Leave **Wi-Fi Profile** on **Auto** or select a saved slot from 1 through 10. Press **X** to remember the last endpoint in `server.txt` and search. On a different device, 127.0.0.1 points back to that device.
+
+The launcher supports `--ip` to choose a particular Mac interface and `--port` to change the UDP port. For two external clients, run just the server with the Mac's current Wi-Fi address. This example assumes an interface named en0.
+
+```sh
+python3 tools/dev.py server --bind "$(ipconfig getifaddr en0):27400" --map beavercreek --limit 15
+```
+
+- Choose `beavercreek`, `bloodgulch` or `hangemhigh` and a limit of 15, 25 or 50. The standalone binary is `target/release/halo-server`. Its default bind address is loopback. Use `--packs` with the directory containing the map folders if launching elsewhere.
+- A full arena shows **No Open Slots**. Rescan with Square after a seat opens. If a map differs, rebuild both clients and the server from the same packs. For connection timeouts check the LAN address, shared Wi-Fi, profile, UDP port and whether the network isolates clients.
+- Keep this prototype on a trusted LAN. It has no player authentication, encryption or public matchmaking service. Internet deployment, six-player teams, vehicles and a persistent favorites list are separate milestones.
+
+## Repeatable checks
+
+```sh
+python3 tools/dev.py pair server-check --map beavercreek --port 27409
+```
+
+This local test uses the Python websocket-client package. It drives two private PPSSPP instances, starts a match, fires both weapons, opens the scoreboard, leaves, rejoins and starts another round. The server log must show both players firing in the first match, one quit, two rounds reaching tick 90 and no cancellation. As a regression check, each seat must supply input on at least 75% of simulation ticks in each round. Inspect `target/ppsspp-pair/server.log` and the `server_*.png` captures under each profile. The launcher restores the previous private server addresses at exit.
+
+### Simulate two different internet connections on one Mac
+
+Use the following commands after preparing the private game copies. Rebuild both clients before testing a timing change. The check rebuilds only the server.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair server-check --port 27417 --rtt-ms 50 200 --loss-pct 2
+```
+
+For manual play replace `server-check` with `dedicated`. The first window gets 50 ms of added round-trip delay and the second gets 200 ms. Each local UDP forwarder applies half the delay each way and independently drops packets in each direction at the requested percentage. This includes discovery, loading, countdown and quitting. The loss generator uses fixed seeds, though real scheduling affects which packets drop. The default path bypasses both forwarders. No router or system network settings change.
+
+Each `inputs=[a, b]` log entry counts ticks where the server applied a received sample for each seat since the start of the round. Recovered samples count once. Held movement and automatic idle ticks do not count. Divide by the tick number to measure coverage. This includes initial buffering and emulator stalls, so it cannot directly measure packet loss or missed shots. The 75% check is a smoke test for severe stalls. Release criteria need separate hardware measurements.
+
+### Change delay during a match
+
+```sh
+python3 tools/dev.py pair server-check --port 27418 --rtt-ms 50 50 --play-rtt-ms 50 200 --loss-pct 2
+```
+
+Both clients start with 50 ms of added round-trip delay. At the first snapshot from tick 60 onward, the second connection jumps to 200 ms. The new settings stay in effect through the rematch. The check gives the clients one second to recover and then requires at least 68 applied inputs per seat over the next 90 ticks, in addition to the usual round checks.
+
+- **Local controls** use the countdown measurement to schedule inputs two to eight ticks ahead. If acknowledgments stall, the client increases its lead by three ticks at a time, capped at eight. It waits at least ten ticks between adjustments. The next countdown measures again. Prediction replays movement on a copy of the player. Missing controls keep continuous axes for up to two ticks and never repeat a jump or shot.
+- **Remote motion** uses the latest position and two earlier samples. At 30 Hz the normal delay is about 67 ms, with room for up to 100 ms during a burst. The view stops at the last known position. Large jumps, deaths and respawns reset smoothing.
+- **Shot registration** uses a separate countdown estimate per shooter. The server adds two presentation ticks to its median measured round trip, with a maximum of four ticks (133 ms). The `Dedicated rewind ticks` log shows both values. This estimate stays fixed for the round. It cannot fully compensate for a 200 ms connection. No packet can request a specific historical position.
+- Instant weapon rays and sniper bullet segments can test an earlier target position and crouch state. Sniper rounds still have travel time. Cover, ammunition, damage and scoring use the live simulation. Teleports and new lives discard old targets. Rockets, needles, grenades and melee use live positions. The scripted finish test sees live targets and bypasses rewind during its first round.
+
+The emulator check verifies input delivery, firing and reconnection. The separate `python3 tools/dev.py test dedicated_` tests include moving targets with and without cover, both shooting directions, packet bursts, prediction and timing recovery. Neither check measures how aiming feels on a physical PSP.
+
+### Play through a complete first-to-15 test
+
+After preparing both private clients, run the following from the repository root.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair finish-check --port 27427 --rtt-ms 50 100 --loss-pct 2
+python3 tools/dev.py pair finish-clip
+```
+
+Allow about three minutes. The Battle Creek test launches a loopback-only Rust test executable and two PPSSPP clients. During round one a controller in the test executable supplies movement and attack actions for both players. It uses a repeatable seed for normal spawn selection. Collision, weapons, damage, deaths, respawns and scorekeeping run through the game simulation. The regular server binary excludes the controller.
+
+Both clients still join, load, send inputs, receive snapshots and acknowledge the exact final score and deaths for their view. The local network simulator deliberately drops each client’s first result acknowledgment to verify retries, even if the general loss setting is zero. The server freezes the board for at least three seconds and waits up to five seconds for matching replies from both seats. During the rematch the controller is off. The launcher presses the trigger in both emulators and checks the server log for a reset and two firing players. Use `server-check` to exercise ordinary client controls through a quit and rejoin. Run one pair check at a time. They share private profiles and debugger ports.
+
+Inspect `server_results.png`, `server_postgame.png` and `server_rematch_fire.png` in both profile folders. The optional `finish-clip` command requires ffmpeg. It produces a silent, accelerated 480×272 recap at `target/ppsspp-pair/finish.mp4` using opening and closing action from the first window and stills from the results, lobby and rematch. Debugger captures can interrupt frame delivery, so use a separate run for performance measurements.
+
+## Match model
+
+The UDP framing is shared with the relay. The server terminates two independent admission and load sessions. Each sees its own player in slot 1. The server maps the other seat, scores and projectile owners into that view. It waits for both clients to load the selected map before acknowledging either. Each client's input is limited to its own seat and round. Simulation runs at 30 Hz, snapshots normally at 15 Hz with a 1,200-byte gameplay payload limit.
+
+Dedicated starts use the cooked Slayer table and collision checks. The distance rating follows the one-opponent free-for-all calculation in `game_engine_get_distance_rating_for_spawn`. Selection uses the random weighting in `find_best_starting_location_index`. The server sends each view's two start indices in the countdown so both cameras agree with tick zero. Nearby vehicle exclusion and exact retail random sequence parity remain unverified.
+
+During the countdown the dedicated server echoes each valid acknowledgment once per seat. Each client measures the median round trip on its own clock. On the first snapshot it schedules inputs one tick beyond the whole number of measured ticks, clamped to 2–8 ticks. It allows another six pending ticks for gaps between snapshots, within the server’s 16-tick window. The lead stays fixed until the next match. Ad Hoc, relay and clients receiving no timing replies retain the original two-tick lead. The optional reply uses gameplay packet type 6 with no payload. Older clients ignore it.
