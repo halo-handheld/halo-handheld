@@ -3,7 +3,7 @@
 //! - Characters (Elite, Grunt, Marine): lowest LOD, 64 px swizzled 4-bit CLUT4 textures,
 //!   split into parts using at most 8 bones per draw (PSP GE hardware skinning limit).
 use crate::map_shader_preset;
-use crate::texture::cook_texture_clut8;
+use crate::texture::cook_texture_clut8_mipmapped;
 use halo_tags::{
     ai::{fnv1a_32, ScenarioEncounters},
     anim::extract_character_anims_styled,
@@ -89,6 +89,7 @@ struct CookedSharedTex {
     height: u16,
     bpp: u8,
     preset: u8,
+    mip_count: u8,
     palette_bytes: Vec<u8>,
     pixel_bytes: Vec<u8>,
 }
@@ -127,7 +128,9 @@ pub fn cook_shared_pack(
             id,
             ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Crewman | ModelId::Captain
         );
-        let lod = if is_fp_weapon || id == ModelId::Cyborg || is_human_npc { 4 } else { 2 };
+        // V2 Visual Fidelity: upgrade Covenant & Vehicles (Elites, Grunts, Jackals, Hunters, Warthog,
+        // Ghost, Banshee, Pelican, Dropship) from Medium LOD 2 -> High LOD 3 (far crowds still use LOD1!).
+        let lod = if is_fp_weapon || id == ModelId::Cyborg || is_human_npc { 4 } else { 3 };
         if let Some(m) = map.extract_model_with_lod(path, variant_num, lod) {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
@@ -261,12 +264,14 @@ pub fn cook_shared_pack(
                     }
                     let src_rgba = tinted_rgba.as_deref().unwrap_or(&bm.rgba);
                     let dim = if is_fp_weapon { 128 } else { 128 };
-                    let (ct, _) = cook_texture_clut8(src_rgba, bm.width, bm.height, dim, dim);
+                    let is_cutout = preset == pack_format::SurfacePreset::AlphaTest as u8;
+                    let (ct, _) = cook_texture_clut8_mipmapped(src_rgba, bm.width, bm.height, dim, dim, is_cutout);
                     textures.push(CookedSharedTex {
                         width: ct.width,
                         height: ct.height,
                         bpp: 8,
                         preset,
+                        mip_count: ct.mip_count,
                         palette_bytes: bytemuck::cast_slice(&ct.palette_abgr).to_vec(),
                         pixel_bytes: ct.swizzled_pixels,
                     });
@@ -303,6 +308,8 @@ pub fn cook_shared_pack(
         let pixels_offset = buf.len() as u32;
         buf.extend_from_slice(&tx.pixel_bytes);
         texture_vram_bytes += tx.pixel_bytes.len();
+        let mut pad = [0u8; 14];
+        pad[0] = tx.mip_count;
         pack_textures[ti] = PackModelTexture {
             width: tx.width,
             height: tx.height,
@@ -311,7 +318,7 @@ pub fn cook_shared_pack(
             pixel_bytes: tx.pixel_bytes.len() as u32,
             bpp: tx.bpp,
             preset: tx.preset,
-            _pad: [0; 14],
+            _pad: pad,
         };
     }
 

@@ -13,7 +13,7 @@ use crate::prop_renderer::{eval_dyn_light_abgr, DynLight};
 use psp::sys::{
     self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, GuTexWrapMode, MatrixMode,
     MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
-    TextureEffect, TexturePixelFormat, VertexType,
+    TextureEffect, TextureFilter, TextureLevelMode, TexturePixelFormat, VertexType,
 };
 use psp_math::{Mat4, Vec3};
 
@@ -812,22 +812,72 @@ impl SharedAssets {
                 bytes.as_ptr().add(tx.palette_offset as usize) as *const c_void
             };
             sys::sceGuEnable(GuState::Texture2D);
+            let mips = if tx.bpp == 8 { (tx._pad[0] as usize).clamp(1, 4) } else { 1 };
+            let base_ptr = self.tex_ptrs[tex_idx as usize] as *const u8;
             if tx.bpp == 4 {
                 sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0x0F, 0);
                 sys::sceGuClutLoad(2, pal_ptr);
                 sys::sceGuTexMode(TexturePixelFormat::PsmT4, 0, 0, 1);
+                sys::sceGuTexImage(
+                    MipmapLevel::None,
+                    tx.width as i32,
+                    tx.height as i32,
+                    tx.width as i32,
+                    base_ptr as *const c_void,
+                );
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+            } else if mips > 1 {
+                sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
+                sys::sceGuClutLoad(32, pal_ptr);
+                let mut mw = tx.width as usize;
+                let mut mh = tx.height as usize;
+                let mut off = 0usize;
+                let max_bytes = tx.pixel_bytes as usize;
+                let mut bound_levels = 0usize;
+                const LEVELS: [MipmapLevel; 4] = [
+                    MipmapLevel::None,
+                    MipmapLevel::Level1,
+                    MipmapLevel::Level2,
+                    MipmapLevel::Level3,
+                ];
+                for lv in 0..mips {
+                    let sz = mw * mh;
+                    if mw < 16 || mh < 8 || off + sz > max_bytes {
+                        break;
+                    }
+                    sys::sceGuTexImage(
+                        LEVELS[lv],
+                        mw as i32,
+                        mh as i32,
+                        mw as i32,
+                        base_ptr.add(off) as *const c_void,
+                    );
+                    off += sz;
+                    mw >>= 1;
+                    mh >>= 1;
+                    bound_levels += 1;
+                }
+                let max_lv = bound_levels.saturating_sub(1) as i32;
+                sys::sceGuTexMode(TexturePixelFormat::PsmT8, max_lv, 0, 1);
+                if max_lv > 0 {
+                    sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
+                    sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.6);
+                } else {
+                    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                }
             } else {
                 sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
                 sys::sceGuClutLoad(32, pal_ptr);
                 sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+                sys::sceGuTexImage(
+                    MipmapLevel::None,
+                    tx.width as i32,
+                    tx.height as i32,
+                    tx.width as i32,
+                    base_ptr as *const c_void,
+                );
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
             }
-            sys::sceGuTexImage(
-                MipmapLevel::None,
-                tx.width as i32,
-                tx.height as i32,
-                tx.width as i32,
-                self.tex_ptrs[tex_idx as usize],
-            );
             *tex_changes += 1;
         } else {
             sys::sceGuDisable(GuState::Texture2D);
@@ -1225,6 +1275,7 @@ impl SharedAssets {
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
             sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
             sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
             sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
             sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
             sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -2191,6 +2242,7 @@ impl SharedAssets {
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
                 sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
                 sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, ptex);
                 sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -2623,6 +2675,7 @@ impl SharedAssets {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
@@ -2913,6 +2966,7 @@ impl SharedAssets {
             }
         }
 
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
         sys::sceGuTexScale(1.0, 1.0);
         (tris, drawn_enemies, unmodeled_projectiles)
     }
