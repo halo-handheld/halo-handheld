@@ -30,6 +30,7 @@ mod models;
 mod audio;
 mod font;
 mod menu_ui;
+mod osk;
 mod ui_assets;
 mod stream;
 #[cfg(feature = "profiler")]
@@ -1425,6 +1426,8 @@ unsafe fn psp_main_inner() {
     } else {
         MenuScreen::None
     };
+    let mut keyboard = osk::Keyboard::Idle;
+    let mut wait_for_release = false;
     let mut menu = MenuState::new(start_screen, installed_mask, has_chk);
     if let Some(endpoint) = inet::saved_server() {
         menu.server.endpoint = endpoint;
@@ -1579,8 +1582,16 @@ unsafe fn psp_main_inner() {
                 _pad: [0, 0],
             }
         };
-
-
+        // The utility samples the physical pad itself. Swallow the dismissal
+        // press until release so it cannot reopen a field or join a server.
+        // Only the low 16 bits are game controls. The WLAN switch can stay on.
+        let released = pad_tick.buttons & 0xffff == 0;
+        let pad_tick = if menu.text_request().is_some() || wait_for_release {
+            wait_for_release = !released;
+            InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }
+        } else {
+            pad_tick
+        };
 
         let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
         let select_down = (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0;
@@ -1783,10 +1794,11 @@ unsafe fn psp_main_inner() {
                 }
             }
         } else {
-            if menu.screen == MenuScreen::AdHocLobby {
-                // Always finish & swap any pending GU display list before Ad Hoc setup runs so
-                // the LCD shows the current transition frame ("OPENING WIRELESS") and GE is 100%
-                // idle if `atpro.prx` invokes Sony's `sceUtilityNetconf` dialog.
+            // On 32 MB systems the OSK needs the same reserved utility space
+            // as network setup. Drain the GE before releasing the section slots.
+            if menu.screen == MenuScreen::AdHocLobby
+                || (menu.text_request().is_some() && !boot_mem.full_40mb && !boot_mem.is_net_compact())
+            {
                 if ge_in_flight {
                     let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                     sys::sceGuSwapBuffers();
@@ -1811,6 +1823,7 @@ unsafe fn psp_main_inner() {
                 }
             }
             if menu.screen != MenuScreen::AdHocLobby
+                && menu.text_request().is_none()
                 && duel_session.is_idle()
                 && !multiplayer.has_live_link()
                 && !adhoc::is_open_in_flight()
@@ -4636,12 +4649,15 @@ unsafe fn psp_main_inner() {
             tracked = Some(frame_idx);
             mark!("SUBMITTED frame={} list_bytes={} tris={}", frame_idx, list_bytes, triangles_drawn);
         }
-        let sync_now = record_video || frame_idx == 0 || queued_launch.is_some();
+        let sync_now = record_video || frame_idx == 0 || queued_launch.is_some() || menu.text_request().is_some();
         if sync_now {
             let ge_state = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             if let Some(id) = tracked { mark!("SYNC_RETURN frame={} state={}", id, ge_state as i32); }
             let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
             last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, ge_end_us));
+            if menu.text_request().is_some() {
+                keyboard.frame(&mut menu, released);
+            }
             audio::signal_vblank_window();
             while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
                 sys::sceDisplayWaitVblankStart();

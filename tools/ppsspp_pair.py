@@ -60,6 +60,27 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
             path = stick / 'PSP/GAME/LINKCHECK'
             path.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pbp, path)
+    if args.action == 'keyboard-check':
+        check_temp()
+        stick = root / 'keyboard'
+        game = stick / 'PSP/GAME/HALO'
+        game.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(games[0] / 'EBOOT.PBP', game)
+        # Saving an endpoint requires a playable map at network preflight.
+        for code in ('ui', 'beavercreek'):
+            shutil.copytree(games[0] / 'packs' / code, game / 'packs' / code, dirs_exist_ok=True)
+        # All writes stay on a disposable stick. Even the edited endpoint is loopback.
+        profile = game / 'profile.bin'
+        endpoint = game / 'server.txt'
+        profile.unlink(missing_ok=True)
+        endpoint.write_text('127.0.0.2:27400\n0\n')
+        launch(args, [stick], emulator, dedicated=True)
+        if not profile.exists() or profile.read_bytes()[5:11] != b'HOST1\0':
+            raise SystemExit('Keyboard did not commit the edited player name.')
+        if endpoint.read_text().splitlines() != ['127.0.0.1:27401', '0']:
+            raise SystemExit('Keyboard did not commit the edited server address and port.')
+        print('[pair] Keyboard saved the player name, IPv4 address and port.')
+        return
     if args.action == 'lan':
         launch_lan(args, sticks[0], emulator)
         return
@@ -533,6 +554,26 @@ def check(args, sticks, sockets, prefix=''):
 
     time.sleep(3)
     snap('boot')
+    if args.action == 'keyboard-check':
+        def edit(name, *keys):
+            tap(0, 'cross')
+            time.sleep(.8)
+            snap(name)
+            tap(0, *keys, 'start', 'start')
+            time.sleep(.9)
+            snap(name + '_edited')
+
+        tap(0, 'down', 'down', 'cross', 'down', 'down', 'down', 'cross')
+        snap('profile')
+        edit('name', 'cross')  # append 1 to HOST
+        tap(0, 'circle', 'down', 'cross')
+        snap('address')
+        for field in ('ip', 'port'):
+            tap(0, 'down')
+            edit(field, 'circle', 'cross')  # replace the last digit with 1
+        tap(0, 'start')
+        time.sleep(1)
+        return
     if args.action == 'probe':
         tap(0, 'cross')
         tap(1, 'cross')

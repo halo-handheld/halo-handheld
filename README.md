@@ -34,8 +34,10 @@ Battle Creek (`beavercreek`) is the default. Append `--map bloodgulch` or `--map
 ### Join a match
 
 1. Use the same game build and map packs on both devices. Open **Multiplayer → Dedicated Server**.
-2. The launcher fills in the address for its PPSSPP windows. On another device, enter the host's LAN IP and port. The `server-lan` command prints both.
+2. The launcher fills in the address for its PPSSPP windows. On another device, use **Up/Down** to highlight **Server IP** or **Port** and press **X** to open the PSP keyboard. Enter the values printed by `server-lan` and follow the keyboard’s **Finish** prompt.
 3. Press **X** on **Save and Find Match**, select **SLAYER01**, then choose **Ready** on both devices to start the countdown.
+
+**Multiplayer → Player Profile → Player Name** uses the same PSP keyboard. Press **X** to edit up to 12 characters. Letters are saved in uppercase.
 
 See the [dedicated server guide](docs/dedicated-server.md) for controls, reconnecting and troubleshooting. The [first-to-15 test](docs/dedicated-server.md#play-through-a-complete-first-to-15-test) runs a scripted Battle Creek match in two PPSSPP windows, checks the final score and starts a rematch.
 

@@ -1,6 +1,6 @@
 //! Direct connect, fixed-size and independent of the handheld's network API.
 use super::view::{Draw, Ink};
-use crate::{MenuScreen, MenuSfx, MenuState};
+use crate::{MenuScreen, MenuSfx, MenuState, TextField};
 use halo_net::relay::{RelayConfig, DEFAULT_PORT};
 use halo_sim::controls::btn;
 
@@ -32,8 +32,8 @@ impl MenuState {
             self.last_sfx = MenuSfx::Back;
             return;
         }
-        let cfg = &mut self.server.endpoint;
-        if pressed & (btn::START | btn::CROSS) != 0 {
+        let cfg = &self.server.endpoint;
+        if pressed & btn::START != 0 || (self.cursor == 0 && pressed & btn::CROSS != 0) {
             if cfg.ip[0] == 0 || cfg.ip[0] >= 224 || cfg.port == 0 {
                 self.set_status("CHECK SERVER ADDRESS");
                 self.last_sfx = MenuSfx::Error;
@@ -46,109 +46,79 @@ impl MenuState {
             }
             return;
         }
-        if pressed & btn::LEFT != 0 {
-            self.cursor = (self.cursor + 5) % 6
-        } else if pressed & btn::RIGHT != 0 {
-            self.cursor = (self.cursor + 1) % 6
-        } else {
-            let delta = if pressed & btn::UP != 0 {
-                1
-            } else if pressed & btn::DOWN != 0 {
-                -1
-            } else if pressed & btn::L != 0 {
-                -10
-            } else if pressed & btn::R != 0 {
-                10
-            } else if pressed & btn::TRIANGLE != 0 {
-                100
-            } else if pressed & btn::SQUARE != 0 {
-                -100
+        let rows = self.row_count();
+        if pressed & btn::UP != 0 {
+            self.cursor = (self.cursor + rows - 1) % rows;
+        } else if pressed & btn::DOWN != 0 {
+            self.cursor = (self.cursor + 1) % rows;
+        } else if self.cursor == 3 && pressed & (btn::LEFT | btn::RIGHT | btn::CROSS) != 0 {
+            let delta = if pressed & btn::LEFT != 0 { -1 } else { 1 };
+            let cfg = &mut self.server.endpoint;
+            cfg.ap_index = (cfg.ap_index + delta).rem_euclid(11);
+            cfg.ap_ssid_len = 0;
+        } else if pressed & btn::CROSS != 0 {
+            self.request_text(if self.cursor == 1 {
+                TextField::ServerIp
             } else {
-                return;
-            };
-            match self.cursor {
-                i @ 0..=3 => cfg.ip[i] = (i32::from(cfg.ip[i]) + delta).rem_euclid(256) as u8,
-                4 => cfg.port = ((i32::from(cfg.port) - 1 + delta).rem_euclid(65535) + 1) as u16,
-                _ => {
-                    cfg.ap_index = (cfg.ap_index + delta.signum()).rem_euclid(11);
-                    cfg.ap_ssid_len = 0;
-                }
-            }
+                TextField::ServerPort
+            });
+            return;
+        } else {
+            return;
         }
         self.status_ticks = 0;
         self.last_sfx = MenuSfx::Cursor;
     }
 }
 
-fn number(mut n: u16, buf: &mut [u8; 5]) -> &str {
-    let mut start = buf.len();
-    loop {
-        start -= 1;
-        buf[start] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    core::str::from_utf8(&buf[start..]).unwrap_or("")
-}
 pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     use Draw::*;
     use Ink::{Gold, Label, Muted, Selected};
-    let cfg = menu.server.endpoint;
+    let cfg = &menu.server.endpoint;
     draw(Header("DEDICATED SERVER"));
-    draw(Panel(30, 48, 450, 144));
-    draw(Text(46, 56, Ink::Header, "SERVER IP"));
-    draw(Text(346, 56, Ink::Header, "PORT"));
-    let mut buf = [0; 5];
-    for i in 0..5 {
-        let x = if i == 4 { 346 } else { 46 + 69 * i as i16 };
-        let n = if i == 4 { cfg.port } else { cfg.ip[i] as u16 };
-        if i == menu.cursor {
-            draw(Focus(x - 6, 78, x + if i == 4 { 78 } else { 42 }, 100))
+    draw(Panel(30, 48, 450, 151));
+    let mut buf = [0; 15];
+    for (index, label) in [(1, "SERVER IP"), (2, "PORT"), (3, "WI-FI PROFILE")] {
+        let y = 58 + (index as i16 - 1) * 32;
+        let active = menu.cursor == index;
+        if active {
+            draw(Focus(38, y - 4, 442, y + 20));
         }
-        draw(Text(
-            x,
-            81,
-            if i == menu.cursor { Selected } else { Label },
-            number(n, &mut buf),
-        ));
-        if i < 3 {
-            draw(Text(x + 50, 81, Muted, "."))
-        }
+        let value = match index {
+            1 => TextField::ServerIp.value(menu, &mut buf),
+            2 => TextField::ServerPort.value(menu, &mut buf),
+            _ if cfg.ap_index == 0 => "AUTO",
+            _ => crate::text::decimal(cfg.ap_index as u16, &mut buf),
+        };
+        draw(Text(46, y, if active { Selected } else { Label }, label));
+        draw(Text(238, y, if active { Gold } else { Label }, value));
     }
-    if menu.cursor == 5 {
-        draw(Focus(39, 109, 440, 132))
+    draw(Panel(30, 158, 450, 202));
+    if menu.cursor == 0 {
+        draw(Focus(38, 167, 442, 192));
     }
-    draw(Text(46, 112, Label, "WI-FI PROFILE"));
-    draw(Text(
-        346,
-        112,
-        Gold,
-        if cfg.ap_index == 0 {
-            "AUTO"
-        } else {
-            number(cfg.ap_index as u16, &mut buf)
-        },
-    ));
-    draw(Panel(30, 151, 450, 201));
-    draw(Text(46, 156, Ink::Header, "SLAYER   /   1V1   /   NO BOTS"));
     draw(Text(
         46,
-        177,
-        Gold,
-        if menu.status_str().is_empty() {
-            "[X] SAVE AND FIND MATCH"
-        } else {
-            menu.status_str()
-        },
+        171,
+        if menu.cursor == 0 { Gold } else { Label },
+        "SAVE AND FIND MATCH",
     ));
-    draw(Panel(30, 206, 450, 234));
-    draw(Text(46, 211, Label, "LEFT/RIGHT FIELD   UP/DOWN VALUE"));
+    let hint = match menu.cursor {
+        0 => "SLAYER   /   1V1   /   NO BOTS",
+        1 => "[X] EDIT SERVER IP",
+        2 => "[X] EDIT PORT",
+        _ => "LEFT / RIGHT   AUTO OR PROFILE 1 TO 10",
+    };
+    draw(Panel(30, 207, 450, 261));
+    if menu.status_str().is_empty() {
+        draw(Text(46, 214, Ink::Header, hint));
+    } else {
+        draw(Text(46, 214, Gold, menu.status_str()));
+    }
     draw(Text(
-        31,
-        243,
+        46,
+        237,
         Muted,
-        "L/R 10   SQUARE/TRIANGLE 100   [O] BACK",
+        "UP/DOWN SELECT   START CONNECT   [O] BACK",
     ));
 }

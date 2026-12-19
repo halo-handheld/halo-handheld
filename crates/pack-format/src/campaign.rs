@@ -500,7 +500,7 @@ pub const PROFILE_NAME_PRESETS: [&str; 8] = [
     "CABOOSE",
 ];
 
-/// Valid characters in the inline D-pad profile name editor (`A-Z`, `0-9`, `-`, `_`, space).
+/// Valid characters in a saved player name (`A-Z`, `0-9`, `-`, `_`, space).
 pub const PROFILE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ";
 
 /// Persistent player profile for Multiplayer (Local Practice FFA + Ad Hoc Lobby/Match).

@@ -121,6 +121,15 @@ pub unsafe fn draw_menu(
         return;
     }
 
+    if menu.text_request().is_some() {
+        // The system keyboard is translucent. Keep the moving ring behind it,
+        // without a second layer of labels or focus bars showing through.
+        begin_2d();
+        draw_rect(0, 0, 480, 272, 0xAF28_1004);
+        end_2d();
+        return;
+    }
+
     // Only dim on PauseMenu (or if 3D Ringworld failed to load). Frontend lets Ringworld shine!
     if !menu.is_frontend() {
         begin_2d();
@@ -277,7 +286,7 @@ pub unsafe fn draw_menu(
         }
         MenuScreen::PlayerProfile => {
             use pack_format::campaign::{
-                MpMode, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, PROFILE_NAME_MAX,
+                MpMode, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES,
             };
             draw_screen_header("PLAYER PROFILE");
 
@@ -291,41 +300,13 @@ pub unsafe fn draw_menu(
             draw_selection_bar(22, by0, 284, by1);
 
             // Row 0: Callsign / Player Name
-            let name_col = if menu.cursor == 0 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_small(30, 62, COL_HALO_HEADER, if menu.editing_name { "EDIT CALLSIGN" } else { "PLAYER NAME" });
-            if menu.editing_name {
-                // Draw interactive 12-slot arcade character boxes
-                begin_2d();
-                for slot in 0..PROFILE_NAME_MAX {
-                    let sx = 30 + (slot as i16) * 20;
-                    let sy = 80i16;
-                    let active = slot == menu.name_cursor;
-                    let bg = if active { 0xC8FF_C040 } else if slot < menu.name_draft_len { 0x8030_1808 } else { 0x4818_0C04 };
-                    draw_rect(sx, sy, sx + 17, sy + 18, bg);
-                    if active {
-                        draw_rect(sx, sy - 2, sx + 17, sy, COL_HALO_GOLD);
-                        draw_rect(sx, sy + 18, sx + 17, sy + 20, COL_HALO_GOLD);
-                    }
-                }
-                end_2d();
-                for slot in 0..PROFILE_NAME_MAX {
-                    let sx = 30 + (slot as i16) * 20;
-                    let ch = if slot < menu.name_draft_len {
-                        menu.name_draft[slot]
-                    } else if slot == menu.name_cursor {
-                        b'_'
-                    } else {
-                        0
-                    };
-                    if ch != 0 {
-                        let tmp = [ch];
-                        let s = core::str::from_utf8(&tmp).unwrap_or(" ");
-                        let col = if slot == menu.name_cursor { COL_HALO_SEL_TEXT } else { COL_HALO_GOLD };
-                        draw_text_small(sx + 4, 83, col, s);
-                    }
-                }
+            draw_text_small(30, 62, COL_HALO_HEADER, "PLAYER NAME");
+            let name = menu.profile.as_str();
+            let name_col = if menu.cursor == 0 { COL_HALO_GOLD } else { COL_HALO_TEXT };
+            if measure_text(name, true) <= 250 {
+                draw_text_large(30, 79, name_col, name);
             } else {
-                draw_text_large(30, 79, if menu.cursor == 0 { COL_HALO_GOLD } else { name_col }, menu.profile.as_str());
+                draw_text_small(30, 81, name_col, name);
             }
 
             // Row 1: Default FFA Armor Color
@@ -361,20 +342,18 @@ pub unsafe fn draw_menu(
                 crate::hud::draw_mp_gametype_badge(362, 92, MpMode::SlayerFfa, menu.profile.ffa_color);
                 crate::hud_assets::end_hud_atlas();
             }
-            let preview_name = if menu.editing_name { menu.name_draft_str() } else { menu.profile.as_str() };
-            let pw = measure_text(preview_name, true);
-            let px = (382 - pw / 2).clamp(306, 456 - pw.max(1));
-            draw_text_large(px, 154, COL_HALO_SEL_TEXT, preview_name);
+            let pw = measure_text(name, true);
+            if pw <= 150 {
+                draw_text_large(382 - pw / 2, 154, COL_HALO_SEL_TEXT, name);
+            } else {
+                draw_text_small(382 - measure_text(name, false) / 2, 154, COL_HALO_SEL_TEXT, name);
+            }
             let mut abuf = StackBuf::<24>::new();
             let _ = write!(abuf, "ARMOR: {}", MP_COLOR_NAMES[cidx]);
             draw_text_small(312, 182, armor_abgr, abuf.as_str());
             draw_text_small(308, 202, COL_HALO_MUTED, "USED IN FFA & AD HOC");
 
-            let footer = if menu.editing_name {
-                "[UP/DN] CHAR  [L/R] SLOT  [SQ] DEL  [TRI] PRESET  [X] DONE"
-            } else {
-                "[X] EDIT / SELECT   [L/R] COLOR   [TRI] PRESET   [O] BACK"
-            };
+            let footer = "[X] EDIT / SELECT   [L/R] COLOR   [TRI] PRESET   [O] BACK";
             draw_text_small(18, 250, COL_HALO_MUTED, footer);
         }
         MenuScreen::MultiplayerSelect => {

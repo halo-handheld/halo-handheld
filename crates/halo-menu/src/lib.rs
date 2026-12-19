@@ -8,13 +8,15 @@
 #![no_std]
 
 pub mod lobby;
+mod text;
+pub use text::TextField;
 
 use halo_sim::controls::{
     action_name, btn, Action, AimAssistMode, Binding, ControlPreset, ControlsConfig, RemapError,
 };
 use pack_format::campaign::{
     Difficulty, MpMatchConfig, MpMode, PlayerProfile, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT,
-    MP_COLOR_COUNT, PROFILE_CHARSET, PROFILE_NAME_MAX, PROFILE_NAME_PRESETS,
+    MP_COLOR_COUNT, PROFILE_NAME_PRESETS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,10 +139,7 @@ pub struct MenuState {
     pub selected_difficulty: Difficulty,
     pub mp_config: MpMatchConfig,
     pub profile: PlayerProfile,
-    pub editing_name: bool,
-    pub name_cursor: usize,
-    pub name_draft: [u8; PROFILE_NAME_MAX],
-    pub name_draft_len: usize,
+    text_request: Option<TextField>,
     pub profile_dirty: bool,
     pub has_checkpoint: bool,
     pub awaiting_remap: Option<Action>,
@@ -171,10 +170,7 @@ impl MenuState {
             selected_difficulty: Difficulty::Normal,
             mp_config: MpMatchConfig::DEFAULT,
             profile: PlayerProfile::DEFAULT,
-            editing_name: false,
-            name_cursor: 0,
-            name_draft: PlayerProfile::DEFAULT.name,
-            name_draft_len: PlayerProfile::DEFAULT.name_len as usize,
+            text_request: None,
             profile_dirty: false,
             has_checkpoint,
             awaiting_remap: None,
@@ -191,15 +187,6 @@ impl MenuState {
 
     pub fn set_profile(&mut self, profile: PlayerProfile) {
         self.profile = profile;
-        self.name_draft = profile.name;
-        self.name_draft_len = (profile.name_len as usize).min(PROFILE_NAME_MAX);
-        self.name_cursor = 0;
-        self.editing_name = false;
-    }
-
-    pub fn name_draft_str(&self) -> &str {
-        let len = self.name_draft_len.min(PROFILE_NAME_MAX);
-        core::str::from_utf8(&self.name_draft[..len]).unwrap_or(self.profile.as_str())
     }
 
     pub fn lobby(&self) -> Option<&lobby::Lobby> {
@@ -299,7 +286,8 @@ impl MenuState {
             MenuScreen::None => 0,
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
-            MenuScreen::MultiplayerHome | MenuScreen::DedicatedServer => 6,
+            MenuScreen::MultiplayerHome => 6,
+            MenuScreen::DedicatedServer => 4,
             MenuScreen::PlayerProfile => 3,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 4,                      // Blood Gulch, Battle Creek, Hang 'Em High, BACK
@@ -341,6 +329,9 @@ impl MenuState {
         let pressed = self.pad.pressed(buttons, lx, ly, navigation);
         self.last_sfx = MenuSfx::None;
 
+        if self.text_request.is_some() {
+            return MenuAction::Stay;
+        }
         if self.status_ticks > 0 {
             self.status_ticks -= 1;
         }
@@ -405,69 +396,6 @@ impl MenuState {
                         self.last_sfx = MenuSfx::Error;
                     }
                 }
-            }
-            return MenuAction::Stay;
-        }
-
-        // Inline arcade D-pad player name editor inside Player Profile
-        if self.screen == MenuScreen::PlayerProfile && self.editing_name {
-            if (pressed & btn::LEFT) != 0 {
-                if self.name_cursor > 0 {
-                    self.name_cursor -= 1;
-                    self.last_sfx = MenuSfx::Cursor;
-                }
-            } else if (pressed & btn::RIGHT) != 0 {
-                let max_pos = self.name_draft_len.min(PROFILE_NAME_MAX - 1);
-                if self.name_cursor < max_pos {
-                    self.name_cursor += 1;
-                    if self.name_cursor == self.name_draft_len && self.name_draft_len < PROFILE_NAME_MAX {
-                        self.name_draft[self.name_cursor] = b'A';
-                        self.name_draft_len += 1;
-                    }
-                    self.last_sfx = MenuSfx::Cursor;
-                }
-            } else if (pressed & (btn::UP | btn::DOWN)) != 0 {
-                if self.name_cursor >= self.name_draft_len && self.name_draft_len < PROFILE_NAME_MAX {
-                    self.name_draft[self.name_cursor] = b'A';
-                    self.name_draft_len = self.name_cursor + 1;
-                }
-                let cur_ch = self.name_draft[self.name_cursor];
-                let idx = PROFILE_CHARSET.iter().position(|&c| c == cur_ch).unwrap_or(0);
-                let len = PROFILE_CHARSET.len();
-                let next_idx = if (pressed & btn::UP) != 0 {
-                    (idx + 1) % len
-                } else {
-                    (idx + len - 1) % len
-                };
-                self.name_draft[self.name_cursor] = PROFILE_CHARSET[next_idx];
-                self.last_sfx = MenuSfx::Cursor;
-            } else if (pressed & btn::SQUARE) != 0 {
-                if self.name_draft_len > 1 {
-                    let del = self.name_cursor.min(self.name_draft_len - 1);
-                    for j in del..(self.name_draft_len - 1) {
-                        self.name_draft[j] = self.name_draft[j + 1];
-                    }
-                    self.name_draft_len -= 1;
-                    self.name_draft[self.name_draft_len] = 0;
-                    if self.name_cursor >= self.name_draft_len {
-                        self.name_cursor = self.name_draft_len.saturating_sub(1);
-                    }
-                    self.last_sfx = MenuSfx::Back;
-                }
-            } else if (pressed & btn::TRIANGLE) != 0 {
-                let cur = self.name_draft_str();
-                let pi = PROFILE_NAME_PRESETS.iter().position(|&p| p == cur).map_or(0, |i| (i + 1) % PROFILE_NAME_PRESETS.len());
-                let next = PlayerProfile::from_str_with_color(PROFILE_NAME_PRESETS[pi], self.profile.ffa_color);
-                self.name_draft = next.name;
-                self.name_draft_len = next.name_len as usize;
-                self.name_cursor = self.name_draft_len.saturating_sub(1);
-                self.last_sfx = MenuSfx::Cursor;
-            } else if (pressed & (btn::CROSS | btn::START | btn::CIRCLE)) != 0 {
-                let committed = PlayerProfile::from_bytes(&self.name_draft[..self.name_draft_len], self.profile.ffa_color);
-                self.set_profile(committed);
-                self.profile_dirty = true;
-                self.set_status("PLAYER NAME SAVED");
-                self.last_sfx = MenuSfx::Forward;
             }
             return MenuAction::Stay;
         }
@@ -573,10 +501,6 @@ impl MenuState {
                     self.cursor = 0;
                     self.last_sfx = MenuSfx::Forward;
                 } else if confirm && self.cursor == 3 {
-                    self.name_draft = self.profile.name;
-                    self.name_draft_len = (self.profile.name_len as usize).min(PROFILE_NAME_MAX);
-                    self.name_cursor = 0;
-                    self.editing_name = false;
                     self.screen = MenuScreen::PlayerProfile;
                     self.cursor = 0;
                     self.last_sfx = MenuSfx::Forward;
@@ -597,7 +521,6 @@ impl MenuState {
             }
             MenuScreen::PlayerProfile => {
                 if back || (confirm && self.cursor == 2) {
-                    self.editing_name = false;
                     self.screen = MenuScreen::MultiplayerHome;
                     self.cursor = 3;
                     self.last_sfx = MenuSfx::Back;
@@ -605,11 +528,7 @@ impl MenuState {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
                     match self.cursor {
                         0 if confirm => {
-                            self.name_draft = self.profile.name;
-                            self.name_draft_len = (self.profile.name_len as usize).min(PROFILE_NAME_MAX);
-                            self.name_cursor = 0;
-                            self.editing_name = true;
-                            self.last_sfx = MenuSfx::Forward;
+                            self.request_text(TextField::PlayerName);
                         }
                         0 if (pressed & btn::TRIANGLE) != 0 => {
                             let cur = self.profile.as_str();

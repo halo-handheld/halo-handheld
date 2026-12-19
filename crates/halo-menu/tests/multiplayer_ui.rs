@@ -1,6 +1,6 @@
 //! Exercise the in-game menu path, including the layout used by the PSP adapter.
 use halo_menu::lobby::view::{draw_frontend, Draw};
-use halo_menu::{MenuAction, MenuScreen, MenuState};
+use halo_menu::{MenuAction, MenuScreen, MenuState, TextField};
 use halo_sim::controls::{btn::*, ControlsConfig};
 use pack_format::campaign::{BATTLE_CREEK_MISSION_ID as CREEK, BLOOD_GULCH_MISSION_ID as GULCH};
 #[path = "mp06/layout.rs"]
@@ -160,14 +160,34 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     tap(&mut m, RIGHT);
     assert_eq!(m.profile.ffa_color, 2);
 
-    // Edit name inline via Cross + Square (backspace) + Cross
+    // The keyboard owns all buttons until it returns a value or cancels.
+    m.profile_dirty = false;
     tap(&mut m, UP);
     tap(&mut m, CROSS);
-    assert!(m.editing_name);
-    tap(&mut m, TRIANGLE); // PLAYER 1
+    assert_eq!(m.text_request(), Some(TextField::PlayerName));
+    assert_eq!(TextField::PlayerName.value(&m, &mut [0; 15]), "MASTER CHIEF");
+    for b in [TRIANGLE, DOWN, CROSS, CIRCLE] { tap(&mut m, b); }
+    assert_eq!((m.screen, m.cursor), (MenuScreen::PlayerProfile, 0));
+    m.finish_text(None);
+    assert_eq!(m.text_request(), None);
     tap(&mut m, CROSS);
-    assert!(!m.editing_name);
-    assert_eq!(m.profile.as_str(), "PLAYER 1");
+    m.keyboard_failed();
+    assert_eq!(m.text_request(), None);
+    assert_eq!(m.status_str(), "KEYBOARD UNAVAILABLE");
+    assert!(!m.profile_dirty);
+    for bad in ["", "   ", "NOT@VALID", "É", "ABCDEFGHIJKLM"] {
+        tap(&mut m, CROSS);
+        m.finish_text(Some(bad));
+        assert!(!m.status_str().is_empty());
+        assert_eq!(m.profile.as_str(), "MASTER CHIEF");
+        assert!(!m.profile_dirty);
+    }
+    tap(&mut m, CROSS);
+    m.finish_text(Some("player_1-abc"));
+    assert_eq!(m.text_request(), None);
+    assert_eq!(m.profile.as_str(), "PLAYER_1-ABC");
+    assert_eq!(m.profile.ffa_color, 2);
+    assert!(m.profile_dirty);
 
     // Set max-length 12-char host name and enter Ad Hoc Lobby
     m.set_profile(PlayerProfile::from_str_with_color("MASTER CHIEF", 5));
@@ -216,14 +236,35 @@ fn dedicated_server_edit_address_wifi_and_return() {
     menu.server.endpoint.ip=[0;4];
     tap(&mut menu,CROSS);
     assert!(has(&menu,"CHECK SERVER ADDRESS"));
-    for key in [DOWN,RIGHT,R,RIGHT,L,RIGHT,UP,RIGHT] { tap(&mut menu,key); }
-    assert_eq!(menu.server.endpoint.ip,[255,10,246,1]);
-    menu.server.endpoint.port=1;
     tap(&mut menu,DOWN);
-    assert_eq!(menu.server.endpoint.port,65535);
+    assert!(has(&menu, "0.0.0.0"));
+    for bad in [None, Some("1.2.3"), Some("1.2.3.4."), Some("1.2.3.256"), Some("0.1.2.3"),
+                Some("+1.2.3.4"), Some("224.2.3.4")] {
+        tap(&mut menu,CROSS);
+        assert_eq!(menu.text_request(),Some(TextField::ServerIp));
+        menu.finish_text(bad);
+        assert_eq!(menu.server.endpoint.ip,[0;4]);
+    }
+    tap(&mut menu,CROSS);
+    menu.finish_text(Some("192.168.100.254"));
+    assert_eq!(menu.server.endpoint.ip,[192,168,100,254]);
+    assert!(has(&menu, "192.168.100.254"));
     check_layout(&menu,ui.as_deref());
-    tap(&mut menu,RIGHT);
     tap(&mut menu,DOWN);
+    let original = menu.server.endpoint.port;
+    for bad in [None, Some(""), Some("+2"), Some("0"), Some("65536"), Some("000001")] {
+        tap(&mut menu,CROSS);
+        assert_eq!(menu.text_request(),Some(TextField::ServerPort));
+        menu.finish_text(bad);
+        assert_eq!(menu.server.endpoint.port,original);
+    }
+    tap(&mut menu,CROSS);
+    menu.finish_text(Some("65535"));
+    assert_eq!(menu.server.endpoint.port,65535);
+    assert!(has(&menu, "65535"));
+    check_layout(&menu,ui.as_deref());
+    tap(&mut menu,DOWN);
+    tap(&mut menu,LEFT);
     assert_eq!(menu.server.endpoint.ap_index,10);
     check_layout(&menu,ui.as_deref());
     tap(&mut menu,CIRCLE);

@@ -1,0 +1,124 @@
+//! A single modal text request. The platform owns the keyboard and its buffers.
+use crate::{MenuSfx, MenuState};
+use halo_net::relay::parse_ipv4;
+use pack_format::campaign::{PlayerProfile, PROFILE_CHARSET, PROFILE_NAME_MAX};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextField {
+    PlayerName,
+    ServerIp,
+    ServerPort,
+}
+
+impl TextField {
+    pub const fn limit(self) -> usize {
+        match self {
+            Self::PlayerName => PROFILE_NAME_MAX,
+            Self::ServerIp => 15,
+            Self::ServerPort => 5,
+        }
+    }
+
+    /// Use the same value in the menu and in the platform's initial text.
+    pub fn value<'a>(self, menu: &'a MenuState, buf: &'a mut [u8; 15]) -> &'a str {
+        let cfg = &menu.server.endpoint;
+        match self {
+            Self::PlayerName => menu.profile.as_str(),
+            Self::ServerPort => decimal(cfg.port, buf),
+            Self::ServerIp => {
+                let mut n = 0;
+                for octet in cfg.ip {
+                    if n != 0 {
+                        buf[n] = b'.';
+                        n += 1;
+                    }
+                    let mut digits = [0; 3];
+                    let part = decimal(octet.into(), &mut digits).as_bytes();
+                    buf[n..n + part.len()].copy_from_slice(part);
+                    n += part.len();
+                }
+                core::str::from_utf8(&buf[..n]).unwrap_or("")
+            }
+        }
+    }
+}
+
+pub(crate) fn decimal(mut n: u16, buf: &mut [u8]) -> &str {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[start..]).unwrap_or("")
+}
+
+impl MenuState {
+    pub fn text_request(&self) -> Option<TextField> {
+        self.text_request
+    }
+
+    pub(crate) fn request_text(&mut self, field: TextField) {
+        self.text_request = Some(field);
+        self.status_ticks = 0;
+        self.last_sfx = MenuSfx::Forward;
+    }
+
+    pub fn keyboard_failed(&mut self) {
+        self.text_request = None;
+        self.set_status("KEYBOARD UNAVAILABLE");
+        self.last_sfx = MenuSfx::Error;
+    }
+
+    /// None cancels. Reject invalid input without silently rewriting a saved value.
+    pub fn finish_text(&mut self, input: Option<&str>) {
+        let Some(field) = self.text_request.take() else {
+            return;
+        };
+        let Some(s) = input else { return };
+        let error = match field {
+            TextField::PlayerName => {
+                if s.len() <= field.limit()
+                    && !s.trim_matches(' ').is_empty()
+                    && s.bytes()
+                        .all(|b| PROFILE_CHARSET.contains(&b.to_ascii_uppercase()))
+                {
+                    let next = PlayerProfile::from_bytes(s.as_bytes(), self.profile.ffa_color);
+                    if next.as_str() != self.profile.as_str() {
+                        self.set_profile(next);
+                        self.profile_dirty = true;
+                        self.set_status("PLAYER NAME SAVED");
+                    }
+                    return;
+                }
+                "USE A-Z  0-9  -  _  SPACE"
+            }
+            TextField::ServerIp => {
+                if let Some(ip) = parse_ipv4(s).filter(|ip| {
+                    (1..224).contains(&ip[0]) && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                }) {
+                    self.server.endpoint.ip = ip;
+                    return;
+                }
+                "CHECK SERVER ADDRESS"
+            }
+            TextField::ServerPort => {
+                if let Ok(port) = s.parse::<u16>() {
+                    if port != 0
+                        && s.len() <= field.limit()
+                        && s.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        self.server.endpoint.port = port;
+                        return;
+                    }
+                }
+                "USE PORT 1 TO 65535"
+            }
+        };
+        self.set_status(error);
+        self.last_sfx = MenuSfx::Error;
+    }
+}

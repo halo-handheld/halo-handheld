@@ -404,7 +404,7 @@ def main():
     server.add_argument("--build-only", action="store_true")
     server.set_defaults(fn=cmd_server)
     pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair, LAN Ad Hoc, or dedicated UDP relay)")
-    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
+    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "keyboard-check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
     pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh"])
     pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")

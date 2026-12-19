@@ -26,7 +26,14 @@ python3 tools/dev.py pair server-lan --map bloodgulch
 
 On the other device, use a matching game build and matching map packs. For this checkout the prepared game directory is `target/ppsspp-pair/guest/PSP/GAME/HALO`. Preserve the console's existing game and saves. Use normal PSP Infrastructure Wi-Fi with a saved network profile. The dedicated mode doesn't require a relay configuration or PRO Online plugin.
 
-In **Dedicated Server**, enter the Mac's printed IP and port. Use left and right to select a field, up and down to change it by one, L and R for tens, Square and Triangle for hundreds. Leave **Wi-Fi Profile** on **Auto** or select a saved slot from 1 through 10. Press **X** to remember the last endpoint in `server.txt` and search. On a different device, 127.0.0.1 points back to that device.
+In **Dedicated Server**, **Save and Find Match** is selected by default. Press **X** to reuse a saved endpoint. To change it, follow these steps.
+
+1. Press **Down** to select **Server IP**, then **X** to open the PSP keyboard. Enter the printed IPv4 address including the dots. On a different device, 127.0.0.1 points back to that device.
+2. Follow the keyboard’s **Finish** prompt. Select **Port** and press **X** to edit it if needed. The default is `27400`. Valid ports run from 1 through 65535.
+3. Leave **Wi-Fi Profile** on **Auto** or use **Left/Right** to select a saved slot from 1 through 10.
+4. Press **Start** from any row or **X** on **Save and Find Match** to remember the endpoint in `server.txt` and search.
+
+For a new callsign, open **Multiplayer → Player Profile → Player Name** and press **X**. The keyboard starts with the current name. Use up to 12 letters, digits, spaces, hyphens or underscores. Names are saved in uppercase. Invalid entries leave the previous value intact. In PPSSPP, **Circle** deletes a character and **Start** finishes editing. Follow the prompts on your device.
 
 The launcher supports `--ip` to choose a particular Mac interface and `--port` to change the UDP port. For two external clients, run just the server with the Mac's current Wi-Fi address. This example assumes an interface named en0.
 
@@ -45,6 +52,10 @@ python3 tools/dev.py pair server-check --map beavercreek --port 27409
 ```
 
 This local test uses the Python websocket-client package. It drives two private PPSSPP instances, starts a match, fires both weapons, opens the scoreboard, leaves, rejoins and starts another round. The server log must show both players firing in the first match, one quit, two rounds reaching tick 90 and no cancellation. As a regression check, each seat must supply input on at least 75% of simulation ticks in each round. Inspect `target/ppsspp-pair/server.log` and the `server_*.png` captures under each profile. The launcher restores the previous private server addresses at exit.
+
+### Check the PSP keyboard
+
+After `python3 tools/dev.py pair prepare`, run `python3 tools/dev.py pair keyboard-check`. Run `python3 tools/dev.py pair build` first if the game code has changed. The check opens all three keyboards in PPSSPP and reads back the edited callsign, IPv4 address and port from the saved files. It resets only its own test profile and server address under `target/ppsspp-pair/keyboard`. Screenshots are in the same directory.
 
 ### Simulate two different internet connections on one Mac
 
