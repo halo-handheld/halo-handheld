@@ -77,6 +77,7 @@ pub const DECAL_BULLET: u8 = 0;
 pub const DECAL_BLOOD_RED: u8 = 1;
 pub const DECAL_BLOOD_ALIEN: u8 = 2;
 pub const DECAL_SCORCH: u8 = 3;
+pub const DECAL_PLASMA_BURN: u8 = 4;
 
 // Halo CE biped dimensions in Halo world units (1 wu = 3.048 m)
 pub const PLAYER_RADIUS: f32 = 0.24;
@@ -971,6 +972,7 @@ pub struct Decal {
     pub kind: u8,
     pub radius: f32,
     pub angle: f32,
+    pub spawn_tick: u32,
 }
 
 impl Decal {
@@ -982,6 +984,7 @@ impl Decal {
         kind: DECAL_BULLET,
         radius: 0.09,
         angle: 0.0,
+        spawn_tick: 0,
     };
 }
 
@@ -1399,14 +1402,41 @@ impl World {
 
 
 
-    /// Add a bullet-hole decal into the 32-slot ring buffer (Step 3.11: evicts oldest when full).
-    pub fn add_decal(&mut self, pos: [f32; 3], normal: [f32; 3]) -> u32 {
+    /// Add a wall/floor impact decal (`DECAL_BULLET` or `DECAL_PLASMA_BURN`) into the 32-slot ring buffer.
+    pub fn add_decal_kind(&mut self, pos: [f32; 3], normal: [f32; 3], kind: u8, radius: f32) -> u32 {
         let idx = self.decal_cursor % MAX_DECALS;
         self.decal_cursor = self.decal_cursor.wrapping_add(1);
         let id = self.next_decal_id;
         self.next_decal_id = self.next_decal_id.wrapping_add(1);
-        self.decals[idx] = Decal { active: true, id, pos, normal, kind: DECAL_BULLET, radius: 0.08, angle: 0.0 };
+        // Deterministic rotation angle (no RNG mutation so multiplayer replicas stay bit-exact!).
+        let angle = ((id.wrapping_mul(2654435761) >> 16) as f32) * (core::f32::consts::TAU / 65536.0);
+        self.decals[idx] = Decal {
+            active: true,
+            id,
+            pos,
+            normal,
+            kind,
+            radius,
+            angle,
+            spawn_tick: self.tick_count,
+        };
         id
+    }
+
+    /// Add a bullet-hole decal into the 32-slot ring buffer (Step 3.11: evicts oldest when full).
+    pub fn add_decal(&mut self, pos: [f32; 3], normal: [f32; 3]) -> u32 {
+        self.add_decal_kind(pos, normal, DECAL_BULLET, 0.075)
+    }
+
+    /// Upgrade the most recently placed surface decal to a molten glowing-to-charred plasma burn.
+    pub fn mark_last_decal_plasma(&mut self) {
+        if self.decal_cursor > 0 {
+            let idx = (self.decal_cursor - 1) % MAX_DECALS;
+            if self.decals[idx].active {
+                self.decals[idx].kind = DECAL_PLASMA_BURN;
+                self.decals[idx].radius = 0.115;
+            }
+        }
     }
 
     /// Add a persistent ground blood stain or explosion scorch mark (`MAX_BLOOD_DECALS = 48`).
@@ -1416,7 +1446,16 @@ impl World {
         let id = self.next_decal_id;
         self.next_decal_id = self.next_decal_id.wrapping_add(1);
         let ang = self.next_rand_f32() * core::f32::consts::TAU;
-        self.blood_decals[idx] = Decal { active: true, id, pos, normal, kind, radius, angle: ang };
+        self.blood_decals[idx] = Decal {
+            active: true,
+            id,
+            pos,
+            normal,
+            kind,
+            radius,
+            angle: ang,
+            spawn_tick: self.tick_count,
+        };
     }
 
     /// Spawn authentic Halo CE blood mist particles + ground blood stain decals
@@ -3272,6 +3311,9 @@ impl World {
                         self.shatter_glass_tri(wh.tri_idx, wh.point, col.tris);
                     } else {
                         self.impact(&mut effects, ImpactKind::Surface, wh.point, wh.normal);
+                        if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                            self.mark_last_decal_plasma();
+                        }
                     }
                 }
                 }
@@ -4986,9 +5028,16 @@ impl World {
                         if p.kind == ProjectileKind::Needle {
                             self.impact(&mut effects, ImpactKind::NeedleSurface, wh.point, wh.normal);
                         } else {
+                            let is_plasma_p = matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::OverchargedPlasma);
                             let spark = if p.kind == ProjectileKind::OverchargedPlasma { 0xFF40_FF68 }
                                 else if p.kind == ProjectileKind::PlasmaBolt { 0xFFFF_D030 } else { 0xFFE0_E0E0 };
                             self.spawn_particle(wh.point, wh.normal.map(|n| n*0.8), spark, 0.05, 5);
+                            if is_plasma_p {
+                                let rad = if p.kind == ProjectileKind::OverchargedPlasma { 0.17 } else { 0.11 };
+                                self.add_decal_kind(wh.point, wh.normal, DECAL_PLASMA_BURN, rad);
+                            } else {
+                                self.add_decal(wh.point, wh.normal);
+                            }
                         }
                         hit_something = true;
                     } else {
@@ -12200,5 +12249,27 @@ mod tier2_opence_parity_tests {
         );
         assert!(w2.player().health > 0.0, "Player must not die after full b30 Pelican landing!");
         assert!(alive_m2 >= 4, "Beach Marines must not die after full b30 Pelican landing ({}/{})", alive_m2, total_m2);
+    }
+
+    #[test]
+    fn v8_bullet_and_plasma_burn_decals_deterministic_spawn_tick() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.tick_count = 42;
+        let rng_before = w.rng_state;
+        w.add_decal_kind([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], DECAL_BULLET, 0.08);
+        assert_eq!(w.rng_state, rng_before, "add_decal_kind must not mutate RNG state (MP determinism)");
+        assert!(w.decals[0].active);
+        assert_eq!(w.decals[0].kind, DECAL_BULLET);
+        assert_eq!(w.decals[0].spawn_tick, 42);
+
+        w.tick_count = 100;
+        w.add_decal([4.0, 5.0, 6.0], [1.0, 0.0, 0.0]);
+        w.mark_last_decal_plasma();
+        assert_eq!(w.rng_state, rng_before, "add_decal + mark_last_decal_plasma must preserve RNG state");
+        assert!(w.decals[1].active);
+        assert_eq!(w.decals[1].kind, DECAL_PLASMA_BURN);
+        assert_eq!(w.decals[1].spawn_tick, 100);
+        assert!(w.decals[1].radius >= 0.11);
+        assert_ne!(w.decals[0].angle, w.decals[1].angle, "Distinct decals should get distinct deterministic angles");
     }
 }

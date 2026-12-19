@@ -15,7 +15,7 @@ use psp::sys::{
     self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
     LightComponent, LightMode, LightType, MatrixMode, MipmapLevel, ScePspFMatrix4,
     ScePspFVector3, ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter,
-    TextureLevelMode, TexturePixelFormat, VertexType,
+    TextureLevelMode, TextureMapMode, TexturePixelFormat, VertexType,
 };
 
 /// V5 World-Space 4-Light Hardware Lighting environment for all 3rd-person characters & vehicles.
@@ -91,6 +91,34 @@ unsafe fn setup_world_ge_lights(env: &WorldLightEnv, dyn_lights: &[DynLight]) {
         sys::sceGuDisable(GuState::Light3);
     }
     sys::sceGuColorMaterial(LightComponent::AMBIENT | LightComponent::DIFFUSE);
+}
+
+/// Restore only Light 2 & Light 3 world dynamic point lights (used after temporary `GU_ENVIRONMENT_MAP` passes).
+unsafe fn restore_world_dyn_lights(dyn_lights: &[DynLight]) {
+    let mut l_idx = 2i32;
+    for dl in dyn_lights {
+        if l_idx > 3 {
+            break;
+        }
+        if dl.radius <= 0.1 {
+            continue;
+        }
+        let pos = ScePspFVector3 { x: dl.pos[0], y: dl.pos[1], z: dl.pos[2] };
+        let inv_r = 1.0 / dl.radius.max(1.0);
+        sys::sceGuLight(l_idx, LightType::Pointlight, LightComponent::DIFFUSE | LightComponent::SPECULAR, &pos);
+        sys::sceGuLightAtt(l_idx, 0.55, 0.35 * inv_r, 1.6 * inv_r * inv_r);
+        sys::sceGuLightColor(l_idx, LightComponent::AMBIENT, 0x0000_0000);
+        sys::sceGuLightColor(l_idx, LightComponent::DIFFUSE, pack_world_rgb(dl.color));
+        sys::sceGuLightColor(l_idx, LightComponent::SPECULAR, pack_world_rgb(dl.color));
+        sys::sceGuEnable(if l_idx == 2 { GuState::Light2 } else { GuState::Light3 });
+        l_idx += 1;
+    }
+    if l_idx <= 2 {
+        sys::sceGuDisable(GuState::Light2);
+    }
+    if l_idx <= 3 {
+        sys::sceGuDisable(GuState::Light3);
+    }
 }
 
 #[inline]
@@ -204,6 +232,7 @@ struct BipedRunMeta {
     shield_fx: u8,
     allow_extra_pass: bool,
     shield_near: bool,
+    env_near: bool,
     shield_phase: f32,
 }
 
@@ -213,6 +242,7 @@ impl BipedRunMeta {
         shield_fx: 0,
         allow_extra_pass: false,
         shield_near: false,
+        env_near: false,
         shield_phase: 0.0,
     };
 }
@@ -241,14 +271,18 @@ static mut PARTICLE_GLOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut CONTACT_SHADOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut BLOOD_SPLAT_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SUN_CORONA_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
+static mut ENV_CHROME_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
+static mut BULLET_IMPACT_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SHIELD_PLASMA_INIT: bool = false;
-/// Permanent eDRAM VRAM pointers for all 6 procedural FX textures (24 KB / 28 KB -> zero main-RAM stalls!).
+/// Permanent eDRAM VRAM pointers for all 8 procedural FX textures (28 KB / 28 KB -> zero main-RAM stalls!).
 static mut FX_VRAM_CYAN_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_GOLD_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_GLOW_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_SHADOW_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_BLOOD_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_SUN_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_ENV_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_BULLET_PTR: *const c_void = ptr::null();
 
 #[inline]
 unsafe fn shield_plasma_cyan_ptr() -> *const c_void {
@@ -304,15 +338,35 @@ unsafe fn sun_corona_ptr() -> *const c_void {
     }
 }
 
-/// Pre-warm all 6 procedural FX textures once at startup AND upload all 24 KB permanently
+#[inline]
+pub(crate) unsafe fn env_chrome_ptr() -> *const c_void {
+    ensure_shield_plasma_textures();
+    if !FX_VRAM_ENV_PTR.is_null() {
+        FX_VRAM_ENV_PTR
+    } else {
+        (&raw const ENV_CHROME_TEX.0) as *const c_void
+    }
+}
+
+#[inline]
+unsafe fn bullet_impact_ptr() -> *const c_void {
+    if !FX_VRAM_BULLET_PTR.is_null() {
+        FX_VRAM_BULLET_PTR
+    } else {
+        (&raw const BULLET_IMPACT_TEX.0) as *const c_void
+    }
+}
+
+/// Pre-warm all 8 procedural FX textures once at startup AND upload all 28 KB permanently
 /// into dedicated 2 MB eDRAM VRAM (`fx_vram`, 28 KB) before GE rendering starts!
 pub unsafe fn init_procedural_textures(vram_ptr: *mut u8, vram_cap: usize) {
     ensure_shield_plasma_textures();
     const CYAN_BYTES: usize = 64 * 64 * 2;
     const GOLD_BYTES: usize = 64 * 64 * 2;
     const SMALL_BYTES: usize = 32 * 32 * 2;
-    const TOTAL_BYTES: usize = CYAN_BYTES + GOLD_BYTES + SMALL_BYTES * 4;
-    if !vram_ptr.is_null() && vram_cap >= TOTAL_BYTES {
+    const BASE_BYTES: usize = CYAN_BYTES + GOLD_BYTES + SMALL_BYTES * 4;
+    const FULL_BYTES: usize = BASE_BYTES + SMALL_BYTES * 2;
+    if !vram_ptr.is_null() && vram_cap >= BASE_BYTES {
         let p_cyan = vram_ptr;
         let p_gold = p_cyan.add(CYAN_BYTES);
         let p_glow = p_gold.add(GOLD_BYTES);
@@ -325,13 +379,23 @@ pub unsafe fn init_procedural_textures(vram_ptr: *mut u8, vram_cap: usize) {
         ptr::copy_nonoverlapping((&raw const CONTACT_SHADOW_TEX.0) as *const u8, p_shad, SMALL_BYTES);
         ptr::copy_nonoverlapping((&raw const BLOOD_SPLAT_TEX.0) as *const u8, p_blood, SMALL_BYTES);
         ptr::copy_nonoverlapping((&raw const SUN_CORONA_TEX.0) as *const u8, p_sun, SMALL_BYTES);
-        sys::sceKernelDcacheWritebackRange(vram_ptr as *const c_void, TOTAL_BYTES as u32);
         FX_VRAM_CYAN_PTR = p_cyan as *const c_void;
         FX_VRAM_GOLD_PTR = p_gold as *const c_void;
         FX_VRAM_GLOW_PTR = p_glow as *const c_void;
         FX_VRAM_SHADOW_PTR = p_shad as *const c_void;
         FX_VRAM_BLOOD_PTR = p_blood as *const c_void;
         FX_VRAM_SUN_PTR = p_sun as *const c_void;
+        if vram_cap >= FULL_BYTES {
+            let p_env = p_sun.add(SMALL_BYTES);
+            let p_bul = p_env.add(SMALL_BYTES);
+            ptr::copy_nonoverlapping((&raw const ENV_CHROME_TEX.0) as *const u8, p_env, SMALL_BYTES);
+            ptr::copy_nonoverlapping((&raw const BULLET_IMPACT_TEX.0) as *const u8, p_bul, SMALL_BYTES);
+            FX_VRAM_ENV_PTR = p_env as *const c_void;
+            FX_VRAM_BULLET_PTR = p_bul as *const c_void;
+            sys::sceKernelDcacheWritebackRange(vram_ptr as *const c_void, FULL_BYTES as u32);
+        } else {
+            sys::sceKernelDcacheWritebackRange(vram_ptr as *const c_void, BASE_BYTES as u32);
+        }
     }
 }
 
@@ -562,6 +626,37 @@ unsafe fn ensure_shield_plasma_textures() {
                 ((val * 255.0).clamp(0.0, 255.0) as u16) >> 4
             };
             SUN_CORONA_TEX.0[swz_idx] = 0x0FFF | (a_sun << 12);
+
+            // 5. V8 Spherical Chrome / Sky-Horizon Environment Map (Psm5650 swizzled, 2 KB in eDRAM!)
+            //    High-contrast studio chrome: crisp silver-white horizon band at `dy ~ 0`, subtle cool-sky
+            //    gradient + bright solar specular glint above, and deep metallic charcoal ground bounce below.
+            let sky_t = ((-dy) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let horiz = (1.0 - (dy * 4.8).abs()).clamp(0.0, 1.0);
+            let horiz_band = horiz * horiz;
+            let sdx = dx - 0.34;
+            let sdy = dy + 0.42;
+            let sun_d2 = sdx * sdx + sdy * sdy;
+            let sun_spec = (1.0 - sun_d2 * 4.0).max(0.0);
+            let sun_peak = sun_spec * sun_spec * sun_spec;
+            let rim_glow = (r2 * 0.36).min(0.36);
+            let er = (0.06 + sky_t * 0.32 + horiz_band * 0.44 + sun_peak * 0.92 + rim_glow * 0.22).clamp(0.0, 1.0);
+            let eg = (0.07 + sky_t * 0.36 + horiz_band * 0.46 + sun_peak * 0.90 + rim_glow * 0.24).clamp(0.0, 1.0);
+            let eb = (0.09 + sky_t * 0.43 + horiz_band * 0.48 + sun_peak * 0.85 + rim_glow * 0.28).clamp(0.0, 1.0);
+            let r5 = ((er * 31.0 + 0.5) as u16).min(31);
+            let g6 = ((eg * 63.0 + 0.5) as u16).min(63);
+            let b5 = ((eb * 31.0 + 0.5) as u16).min(31);
+            ENV_CHROME_TEX.0[swz_idx] = r5 | (g6 << 5) | (b5 << 11);
+
+            // 6. V8 Crisp Halo CE Wall Bullet Hole & Plasma Burn Impact Mark (Psm4444 swizzled, 2 KB in eDRAM!)
+            //    Tight deep charred crater core + crisp subtle chipped mineral/metal edge (zero foggy grey halo!).
+            let crack_r = 0.58 + 0.12 * c3 + 0.07 * s5;
+            let hole_t = ((0.40 - r) * 7.5).clamp(0.0, 1.0);
+            let ring_t = ((crack_r - r) * 5.8).clamp(0.0, 1.0);
+            let a_bul = (hole_t * 0.96 + ring_t * 0.52).clamp(0.0, 1.0);
+            let edge_rim = ((r - 0.34) * 5.0).clamp(0.0, 1.0) * (1.0 - (r - 0.52).max(0.0) * 4.5).clamp(0.0, 1.0);
+            let lum = (3.0 + edge_rim * 8.0).clamp(3.0, 11.0) as u16;
+            let a_b4 = ((a_bul * 255.0).clamp(0.0, 255.0) as u16) >> 4;
+            BULLET_IMPACT_TEX.0[swz_idx] = lum | (lum << 4) | (lum << 8) | (a_b4 << 12);
         }
     }
     sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_CYAN.0) as *const c_void, (64 * 64 * 2) as u32);
@@ -570,6 +665,8 @@ unsafe fn ensure_shield_plasma_textures() {
     sys::sceKernelDcacheWritebackRange((&raw const CONTACT_SHADOW_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
     sys::sceKernelDcacheWritebackRange((&raw const BLOOD_SPLAT_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
     sys::sceKernelDcacheWritebackRange((&raw const SUN_CORONA_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const ENV_CHROME_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const BULLET_IMPACT_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
     SHIELD_PLASMA_INIT = true;
 }
 
@@ -618,7 +715,7 @@ pub unsafe fn draw_outdoor_sun_flare(
         y: f32,
         z: f32,
     }
-    let verts = sys::sceGuGetMemory((30 * core::mem::size_of::<Flare2DVert>()) as i32) as *mut Flare2DVert;
+    let verts = sys::sceGuGetMemory((54 * core::mem::size_of::<Flare2DVert>()) as i32) as *mut Flare2DVert;
     if verts.is_null() {
         return 0;
     }
@@ -632,24 +729,37 @@ pub unsafe fn draw_outdoor_sun_flare(
     };
     let dx_c = 240.0 - sx;
     let dy_c = 136.0 - sy;
-    let sprites: [(f32, f32, f32, u32); 5] = [
-        // 1. Main golden atmospheric sun corona
-        (sx, sy, 48.0, pack(sun_rgb[0], sun_rgb[1] * 0.94, sun_rgb[2] * 0.78, v * 0.68)),
-        // 2. Crisp blazing solar core
-        (sx, sy, 18.0, pack(1.0, 0.98, 0.92, v * 0.82)),
-        // 3. Near warm amber-gold optical ghost
-        (sx + dx_c * 0.55, sy + dy_c * 0.55, 13.0, pack(1.0, 0.84, 0.52, v * 0.22)),
-        // 4. Opposite-side Halo turquoise-cyan lens ghost
-        (sx + dx_c * 1.45, sy + dy_c * 1.45, 22.0, pack(0.45, 0.86, 1.0, v * 0.18)),
-        // 5. Far subtle peach-gold ghost
-        (sx + dx_c * 1.85, sy + dy_c * 1.85, 11.0, pack(1.0, 0.72, 0.48, v * 0.14)),
+    // Subtle full-screen warm golden glare wash when staring directly toward the unoccluded sun!
+    let direct_glare = ((z - 0.72) * 3.2).clamp(0.0, 1.0) * v;
+    let sprites: [(f32, f32, f32, f32, u32); 9] = [
+        // 0. Subtle warm atmospheric screen glare wash around sun direction
+        (sx, sy, 230.0, 165.0, pack(sun_rgb[0], sun_rgb[1] * 0.90, sun_rgb[2] * 0.68, direct_glare * 0.16)),
+        // 1. Wide golden Halo atmospheric sun corona
+        (sx, sy, 58.0, 58.0, pack(sun_rgb[0], sun_rgb[1] * 0.94, sun_rgb[2] * 0.78, v * 0.72)),
+        // 2. Horizontal anamorphic optical streak across the solar core
+        (sx, sy, 86.0, 11.0, pack(1.0, 0.95, 0.82, v * 0.42)),
+        // 3. Crisp blazing solar core
+        (sx, sy, 20.0, 20.0, pack(1.0, 0.99, 0.94, v * 0.88)),
+        // 4. Near warm amber-gold optical ghost
+        (sx + dx_c * 0.42, sy + dy_c * 0.42, 14.0, 14.0, pack(1.0, 0.86, 0.52, v * 0.25)),
+        // 5. Mid emerald-teal chromatic iris ghost
+        (sx + dx_c * 0.78, sy + dy_c * 0.78, 9.0, 9.0, pack(0.46, 0.96, 0.78, v * 0.20)),
+        // 6. Opposite-side Halo turquoise-cyan lens disc
+        (sx + dx_c * 1.38, sy + dy_c * 1.38, 26.0, 26.0, pack(0.42, 0.86, 1.0, v * 0.21)),
+        // 7. Chromatic violet-rose outer ring ghost
+        (sx + dx_c * 1.68, sy + dy_c * 1.68, 16.0, 16.0, pack(0.86, 0.52, 1.0, v * 0.16)),
+        // 8. Far subtle golden-peach glint
+        (sx + dx_c * 1.94, sy + dy_c * 1.94, 11.0, 11.0, pack(1.0, 0.74, 0.46, v * 0.17)),
     ];
     let mut wi = 0usize;
-    for &(cx, cy, rad, col) in &sprites {
-        let x0 = cx - rad;
-        let y0 = cy - rad;
-        let x1 = cx + rad;
-        let y1 = cy + rad;
+    for &(cx, cy, rx, ry, col) in &sprites {
+        if (col >> 24) < 3 {
+            continue;
+        }
+        let x0 = cx - rx;
+        let y0 = cy - ry;
+        let x1 = cx + rx;
+        let y1 = cy + ry;
         let v0 = Flare2DVert { u: 0.0, v: 0.0, color: col, x: x0, y: y0, z: 0.0 };
         let v1 = Flare2DVert { u: 32.0, v: 0.0, color: col, x: x1, y: y0, z: 0.0 };
         let v2 = Flare2DVert { u: 32.0, v: 32.0, color: col, x: x1, y: y1, z: 0.0 };
@@ -661,6 +771,9 @@ pub unsafe fn draw_outdoor_sun_flare(
         verts.add(wi + 4).write(v2);
         verts.add(wi + 5).write(v3);
         wi += 6;
+    }
+    if wi == 0 {
+        return 0;
     }
 
     ensure_shield_plasma_textures();
@@ -818,16 +931,30 @@ struct SmokeWisp {
     pos: [f32; 3],
     vel: [f32; 3],
     size: f32,
+    grow: f32,
+    rgb: u32,
+    alpha_max: u8,
+    gravity: f32,
     ttl: u8,
     max_ttl: u8,
 }
 
 impl SmokeWisp {
-    const EMPTY: Self = Self { pos: [0.0; 3], vel: [0.0; 3], size: 0.0, ttl: 0, max_ttl: 1 };
+    const EMPTY: Self = Self {
+        pos: [0.0; 3],
+        vel: [0.0; 3],
+        size: 0.0,
+        grow: 0.008,
+        rgb: 0x00D8_D4CC,
+        alpha_max: 68,
+        gravity: -0.04,
+        ttl: 0,
+        max_ttl: 1,
+    };
 }
 
 const MAX_SHELL_CASINGS: usize = 24;
-const MAX_SMOKE_WISPS: usize = 16;
+const MAX_SMOKE_WISPS: usize = 48;
 static mut SHELL_CASINGS: [ShellCasing; MAX_SHELL_CASINGS] = [ShellCasing::EMPTY; MAX_SHELL_CASINGS];
 static mut SHELL_CURSOR: usize = 0;
 static mut MUZZLE_SMOKE: [SmokeWisp; MAX_SMOKE_WISPS] = [SmokeWisp::EMPTY; MAX_SMOKE_WISPS];
@@ -835,7 +962,33 @@ static mut SMOKE_CURSOR: usize = 0;
 static mut VFX_LAST_TICK: u32 = u32::MAX;
 static mut VFX_LAST_WEAP: u8 = u8::MAX;
 static mut VFX_LAST_MAG: u16 = 0;
+static mut VFX_LAST_DECAL_ID: u32 = 0;
 static mut VFX_RNG: u32 = 0x51A7_C0DE;
+
+#[inline]
+unsafe fn push_soft_plume(
+    pos: [f32; 3],
+    vel: [f32; 3],
+    size: f32,
+    grow: f32,
+    rgb: u32,
+    alpha_max: u8,
+    gravity: f32,
+    ttl: u8,
+) {
+    MUZZLE_SMOKE[SMOKE_CURSOR % MAX_SMOKE_WISPS] = SmokeWisp {
+        pos,
+        vel,
+        size,
+        grow,
+        rgb,
+        alpha_max,
+        gravity,
+        ttl,
+        max_ttl: ttl.max(1),
+    };
+    SMOKE_CURSOR = SMOKE_CURSOR.wrapping_add(1);
+}
 
 #[inline]
 unsafe fn vfx_next_f() -> f32 {
@@ -901,18 +1054,162 @@ unsafe fn step_and_draw_weapon_vfx(
                     cam_pos[1] + cam_fwd[1] * 0.68 + cam_right[1] * 0.13 - cam_up[1] * 0.09,
                     cam_pos[2] + cam_fwd[2] * 0.68 + cam_right[2] * 0.13 - cam_up[2] * 0.09,
                 ];
-                MUZZLE_SMOKE[SMOKE_CURSOR % MAX_SMOKE_WISPS] = SmokeWisp {
-                    pos: m_pos,
-                    vel: [
+                push_soft_plume(
+                    m_pos,
+                    [
                         p.vel[0] * 0.25 + cam_fwd[0] * 0.35 + cam_right[0] * (jitter_r * 0.4),
                         p.vel[1] * 0.25 + cam_fwd[1] * 0.35 + cam_right[1] * (jitter_r * 0.4),
                         p.vel[2] * 0.25 + cam_fwd[2] * 0.35 + 0.42,
                     ],
-                    size: 0.045,
-                    ttl: 16,
-                    max_ttl: 16,
-                };
-                SMOKE_CURSOR = SMOKE_CURSOR.wrapping_add(1);
+                    0.045,
+                    0.008,
+                    0x00D8_D4CC,
+                    68,
+                    -0.04,
+                    16,
+                );
+            }
+
+            // V8-5a: Plasma Rifle / Plasma Pistol overheat & high-heat vent steam puffs!
+            let is_plasma_w = matches!(wk, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
+            if is_plasma_w
+                && (p.plasma_overheated || p.plasma_heat > 0.78)
+                && !p.scoped
+                && world.biped_vehicle(world.player_index).is_none()
+                && (world.tick_count & 1) == 0
+            {
+                let jr = (vfx_next_f() - 0.5) * 0.28;
+                let s_pos = [
+                    cam_pos[0] + cam_fwd[0] * 0.52 + cam_right[0] * (0.14 + jr * 0.15) - cam_up[0] * 0.08,
+                    cam_pos[1] + cam_fwd[1] * 0.52 + cam_right[1] * (0.14 + jr * 0.15) - cam_up[1] * 0.08,
+                    cam_pos[2] + cam_fwd[2] * 0.52 + cam_right[2] * (0.14 + jr * 0.15) - cam_up[2] * 0.08,
+                ];
+                let tint = if p.plasma_overheated { 0x00F8_E8D8 } else { 0x00F4_E4C4 };
+                push_soft_plume(
+                    s_pos,
+                    [
+                        p.vel[0] * 0.25 + cam_right[0] * jr + cam_fwd[0] * 0.18,
+                        p.vel[1] * 0.25 + cam_right[1] * jr + cam_fwd[1] * 0.18,
+                        p.vel[2] * 0.25 + 0.62,
+                    ],
+                    0.036,
+                    0.011,
+                    tint,
+                    if p.plasma_overheated { 98 } else { 64 },
+                    -0.06,
+                    15,
+                );
+            }
+
+            // V8-5b: Warthog tire dust / sand plumes & Ghost hover ground wake + shallow water splashes!
+            let mid_now = world.script_vm.mission_id;
+            let water_z: Option<f32> = match mid_now {
+                3 => Some(0.18),  // Silent Cartographer (`b30`) beach surf
+                11 => Some(-0.62), // Battle Creek (`beavercreek`) stream
+                _ => None,
+            };
+            let dust_rgb: u32 = match mid_now {
+                3 => 0x008A_B4CC,  // Warm beach sand
+                10 => 0x0074_98B2, // Blood Gulch canyon dust
+                _ => 0x0082_949E,  // Dirt / gravel dust
+            };
+            if (world.tick_count & 1) == 0 {
+                for v in &world.vehicles {
+                    if !v.active { continue; }
+                    let is_hog = v.kind == halo_sim::vehicle::VehicleKind::Warthog;
+                    let is_ghost = v.kind == halo_sim::vehicle::VehicleKind::Ghost;
+                    if !is_hog && !is_ghost { continue; }
+                    let dx = v.pos[0] - cam_pos[0];
+                    let dy = v.pos[1] - cam_pos[1];
+                    let dz = v.pos[2] - cam_pos[2];
+                    if dx * dx + dy * dy + dz * dz > 44.0 * 44.0 { continue; }
+                    let hspd2 = v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1];
+                    if hspd2 < 1.8 * 1.8 { continue; }
+                    if is_hog && !v.on_ground { continue; }
+                    let in_water = water_z.is_some_and(|wz| v.pos[2] <= wz + 0.12);
+                    let side = if (world.tick_count & 2) == 0 { 0.56f32 } else { -0.56f32 };
+                    let vl = v.left();
+                    let back = if is_hog { 0.92f32 } else { 0.55f32 };
+                    let p0 = [
+                        v.pos[0] - v.forward[0] * back + vl[0] * side,
+                        v.pos[1] - v.forward[1] * back + vl[1] * side,
+                        v.pos[2] + 0.12,
+                    ];
+                    let jx = (vfx_next_f() - 0.5) * 0.55;
+                    let jy = (vfx_next_f() - 0.5) * 0.55;
+                    if in_water {
+                        push_soft_plume(
+                            p0,
+                            [v.vel[0] * 0.18 + jx, v.vel[1] * 0.18 + jy, 1.35 + vfx_next_f() * 0.6],
+                            0.14,
+                            0.028,
+                            0x00FA_ECE0,
+                            112,
+                            0.12,
+                            18,
+                        );
+                    } else {
+                        push_soft_plume(
+                            p0,
+                            [v.vel[0] * 0.12 + jx, v.vel[1] * 0.12 + jy, 0.55 + vfx_next_f() * 0.35],
+                            0.16,
+                            0.032,
+                            dust_rgb,
+                            78,
+                            -0.02,
+                            22,
+                        );
+                    }
+                }
+            }
+
+            // V8-5c: Wading footstep & bullet/plasma impact water splashes on `b30` surf & `beavercreek` creek!
+            if let Some(wz) = water_z {
+                if (world.tick_count % 5) == 0 {
+                    for b in &world.bipeds {
+                        if !b.active || b.health <= 0.0 || b.pos[2] > wz + 0.06 { continue; }
+                        let hspd2 = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                        if hspd2 < 0.7 * 0.7 { continue; }
+                        let dx = b.pos[0] - cam_pos[0];
+                        let dy = b.pos[1] - cam_pos[1];
+                        let dz = b.pos[2] - cam_pos[2];
+                        if dx * dx + dy * dy + dz * dz > 28.0 * 28.0 { continue; }
+                        let jx = (vfx_next_f() - 0.5) * 0.5;
+                        let jy = (vfx_next_f() - 0.5) * 0.5;
+                        push_soft_plume(
+                            [b.pos[0], b.pos[1], wz + 0.04],
+                            [jx, jy, 1.15 + vfx_next_f() * 0.45],
+                            0.09,
+                            0.022,
+                            0x00FA_ECE2,
+                            104,
+                            0.14,
+                            15,
+                        );
+                    }
+                }
+                let mut newest_id = VFX_LAST_DECAL_ID;
+                for d in &world.decals {
+                    if !d.active || d.id <= VFX_LAST_DECAL_ID { continue; }
+                    if d.id > newest_id { newest_id = d.id; }
+                    if d.pos[2] <= wz + 0.14 {
+                        for _ in 0..2 {
+                            let jx = (vfx_next_f() - 0.5) * 0.7;
+                            let jy = (vfx_next_f() - 0.5) * 0.7;
+                            push_soft_plume(
+                                [d.pos[0], d.pos[1], wz + 0.05],
+                                [jx, jy, 1.45 + vfx_next_f() * 0.7],
+                                0.08,
+                                0.024,
+                                0x00FF_F4E8,
+                                122,
+                                0.16,
+                                16,
+                            );
+                        }
+                    }
+                }
+                VFX_LAST_DECAL_ID = newest_id;
             }
 
             const DT: f32 = 1.0 / 30.0;
@@ -932,8 +1229,8 @@ unsafe fn step_and_draw_weapon_vfx(
                 sw.pos[2] += sw.vel[2] * DT;
                 sw.vel[0] *= 0.90;
                 sw.vel[1] *= 0.90;
-                sw.vel[2] = sw.vel[2] * 0.92 + 0.04;
-                sw.size += 0.008;
+                sw.vel[2] = sw.vel[2] * 0.92 - sw.gravity;
+                sw.size += sw.grow;
                 sw.ttl -= 1;
             }
         }
@@ -1029,8 +1326,8 @@ unsafe fn step_and_draw_weapon_vfx(
             for sw in (&*(&raw const MUZZLE_SMOKE)).iter() {
                 if sw.ttl == 0 { continue; }
                 let life = (sw.ttl as f32) / (sw.max_ttl.max(1) as f32);
-                let a = ((life * 68.0).clamp(0.0, 72.0) as u32) << 24;
-                let col = a | 0x00D8_D4CC;
+                let a = ((life * (sw.alpha_max as f32)).clamp(0.0, 220.0) as u32) << 24;
+                let col = a | sw.rgb;
                 let s = sw.size;
                 let rx = cam_right[0] * s;
                 let ry = cam_right[1] * s;
@@ -1696,6 +1993,81 @@ impl SharedAssets {
         tris
     }
 
+    /// V8 PSP Hardware Spherical Environment Reflection (`GU_ENVIRONMENT_MAP`) pass over an already-drawn
+    /// `PackModel` whose Model matrix (including `center` & `scale`) is active on GUM!
+    unsafe fn draw_model_env_map(
+        &self,
+        model: &PackModel,
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        env_tint: u32,
+        fog_abgr: u32,
+        dyn_lights: &[DynLight],
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        ensure_shield_plasma_textures();
+        let lu = ScePspFVector3 { x: cam_right[0], y: cam_right[1], z: cam_right[2] };
+        let lv = ScePspFVector3 { x: -cam_up[0], y: -cam_up[1], z: -cam_up[2] };
+        sys::sceGuDisable(GuState::Lighting);
+        sys::sceGuLightMode(LightMode::SingleColor);
+        sys::sceGuLight(2, LightType::Directional, LightComponent::DIFFUSE, &lu);
+        sys::sceGuLight(3, LightType::Directional, LightComponent::DIFFUSE, &lv);
+        sys::sceGuTexMapMode(TextureMapMode::EnvironmentMap, 2, 3);
+        sys::sceGuEnable(GuState::Texture2D);
+        sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 1);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+        sys::sceGuTexScale(1.0, 1.0);
+        sys::sceGuTexOffset(0.0, 0.0);
+        sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, env_chrome_ptr());
+        sys::sceGuTexFlush();
+        sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, env_tint, 0x00FF_FFFF);
+        sys::sceGuDepthFunc(DepthFunc::Equal);
+        sys::sceGuDepthMask(1);
+        sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+        *bound_tex = u16::MAX - 1;
+        *tex_changes += 1;
+
+        let mut tris = 0u32;
+        for part in parts {
+            if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
+                continue;
+            }
+            if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::NORMAL_8BIT
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            }
+        }
+
+        sys::sceGuTexMapMode(TextureMapMode::TextureCoords, 0, 0);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
+        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+        sys::sceGuDepthMask(0);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+        restore_world_dyn_lights(dyn_lights);
+        tris
+    }
+
     /// Draw one `PackModel` with CPU near-plane clipping (for close vehicles touching near_plane).
     pub unsafe fn draw_model_clipped(
         &self,
@@ -2271,6 +2643,11 @@ impl SharedAssets {
                             tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                         } else {
                             tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                            if vd2 <= 22.0 * 22.0 {
+                                tris += self.draw_model_env_map(
+                                    m, cam_right, cam_up, 0x002A_2E26, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                                );
+                            }
                         }
                     }
                 } else if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
@@ -2289,6 +2666,12 @@ impl SharedAssets {
                         tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                     } else {
                         tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                        if vd2 <= 22.0 * 22.0 && matches!(v.model_id(), 7 | 16) {
+                            let v_env_tint = if v.model_id() == 16 { 0x004C_263C } else { 0x0046_2A3C };
+                            tris += self.draw_model_env_map(
+                                m, cam_right, cam_up, v_env_tint, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                            );
+                        }
                     }
                 }
 
@@ -2622,6 +3005,8 @@ impl SharedAssets {
             let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
             let run_meta = &mut *(&raw mut BIPED_RUN_META);
             let mut any_shield = false;
+            let mut any_env = false;
+            let bip_env_capable = !key_lod1 && matches!(key_mid, 3 | 14 | 15);
 
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
@@ -2713,7 +3098,17 @@ impl SharedAssets {
                 let mut shield_fx: u8 = 0;
                 let shield_is_gold = key_mid == 14;
                 if b.max_shield > 0.0 && b.health > 0.0 && (key_mid == 3 || key_mid == 14) {
-                    if b.shield_depleted_ticks > 0 {
+                    if b.overshield_charge_ticks > 0 || b.shield > b.max_shield * 1.05 {
+                        // V8 Overshield pulsing golden-white energy aura!
+                        let (sw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * 0.55 + (i as f32) * 0.7);
+                        let p01 = 0.5 + 0.5 * sw;
+                        let r = (235.0 + 20.0 * p01) as u32;
+                        let g = (195.0 + 50.0 * p01) as u32;
+                        let bl = (70.0 + 115.0 * p01) as u32;
+                        btint = (bl << 16) | (g << 8) | r;
+                        force_shield_pass = true;
+                        shield_fx = 4;
+                    } else if b.shield_depleted_ticks > 0 {
                         btint = if shield_is_gold { 0x0014_B8FF } else { 0x00FF_E880 };
                         force_shield_pass = true;
                         shield_fx = 2;
@@ -2746,11 +3141,16 @@ impl SharedAssets {
                 if eff_shield_fx > 0 {
                     any_shield = true;
                 }
+                let env_near = bip_env_capable && d2 <= 16.0 * 16.0;
+                if env_near {
+                    any_env = true;
+                }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
                     allow_extra_pass: force_shield_pass || (!key_lod1 && d2 <= 9.0 * 9.0 && tris < 1_600),
                     shield_near: d2 <= 10.0 * 10.0,
+                    env_near,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                 };
 
@@ -3094,6 +3494,111 @@ impl SharedAssets {
             }
             sys::sceGuDisable(GuState::Blend);
 
+            // V8 Batched 3P Hardware Spherical Environment Reflection (`GU_ENVIRONMENT_MAP`) on close
+            // Spartans (`14`), Elites (`3`), and Hunters (`15`) — uses exact `parts` with `DepthFunc::Equal`!
+            if any_env {
+                ensure_shield_plasma_textures();
+                let lu = ScePspFVector3 { x: cam_right[0], y: cam_right[1], z: cam_right[2] };
+                let lv = ScePspFVector3 { x: -cam_up[0], y: -cam_up[1], z: -cam_up[2] };
+                let env_tint = match key_mid {
+                    14 => 0x0026_2E34u32, // Satin MJOLNIR armor + gold visor chrome glint
+                    15 => 0x004E_2834u32, // Glossy Hunter indigo-cobalt carapace
+                    _ => 0x0048_2C24u32,  // Sleek Elite metallic cobalt alloy
+                };
+                sys::sceGuLight(2, LightType::Directional, LightComponent::DIFFUSE, &lu);
+                sys::sceGuLight(3, LightType::Directional, LightComponent::DIFFUSE, &lv);
+                sys::sceGuTexMapMode(TextureMapMode::EnvironmentMap, 2, 3);
+                sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 1);
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, env_chrome_ptr());
+                sys::sceGuTexFlush();
+                sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, env_tint, 0x00FF_FFFF);
+                sys::sceGuDepthFunc(DepthFunc::Equal);
+                sys::sceGuDepthMask(1);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                bound_tex = u16::MAX - 1;
+                *tex_changes += 1;
+
+                for part in parts {
+                    if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
+                        continue;
+                    }
+                    if (part.flags & PART_FLAG_SKINNED) != 0 && !anims.is_empty() {
+                        if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
+                            let bc = (part.bone_count as usize).min(8);
+                            let vlen = vcnt as i32;
+                            let pt_tris = (vcnt / 3) as u32;
+                            let vtype_bits = (shared_weights_vtype(part)
+                                | VertexType::TEXTURE_16BIT
+                                | VertexType::COLOR_5650
+                                | VertexType::NORMAL_8BIT
+                                | VertexType::VERTEX_16BIT
+                                | VertexType::TRANSFORM_3D)
+                                .bits();
+                            for slot in 0..run_len {
+                                if !run_meta[slot].env_near {
+                                    continue;
+                                }
+                                sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
+                                let gb = &run_bones[slot];
+                                for k in 0..bc {
+                                    let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                                    sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
+                                }
+                                sys::sceGuDrawArray(
+                                    GuPrimitive::Triangles,
+                                    VertexType::from_bits_truncate(vtype_bits),
+                                    vlen,
+                                    ptr::null_mut(),
+                                    vptr,
+                                );
+                                tris += pt_tris;
+                            }
+                        }
+                    } else if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                        let vlen = verts.len() as i32;
+                        let vptr = verts.as_ptr() as *const c_void;
+                        let pt_tris = (verts.len() / 3) as u32;
+                        for slot in 0..run_len {
+                            if !run_meta[slot].env_near {
+                                continue;
+                            }
+                            sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
+                            sys::sceGuDrawArray(
+                                GuPrimitive::Triangles,
+                                VertexType::TEXTURE_16BIT
+                                    | VertexType::COLOR_5650
+                                    | VertexType::NORMAL_8BIT
+                                    | VertexType::VERTEX_16BIT
+                                    | VertexType::TRANSFORM_3D,
+                                vlen,
+                                ptr::null_mut(),
+                                vptr,
+                            );
+                            tris += pt_tris;
+                        }
+                    }
+                }
+
+                sys::sceGuTexMapMode(TextureMapMode::TextureCoords, 0, 0);
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                sys::sceGuTexScale(32.0, 32.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+                sys::sceGuDepthMask(0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDisable(GuState::Blend);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                restore_world_dyn_lights(dyn_lights);
+            }
+
             // Batched Personal Energy Shield Plasma Shell pass (binds VRAM SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
             if any_shield {
                 ensure_shield_plasma_textures();
@@ -3116,19 +3621,21 @@ impl SharedAssets {
                 sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                 sys::sceGuDepthMask(1);
                 sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
                 bound_tex = u16::MAX - 1;
                 *tex_changes += 1;
 
                 let sh_scl = ScePspFVector3 { x: 1.048, y: 1.048, z: 1.032 };
+                let os_scl = ScePspFVector3 { x: 1.064, y: 1.064, z: 1.046 };
                 for slot in 0..run_len {
                     let rm = run_meta[slot];
                     if rm.shield_fx == 0 {
                         continue;
                     }
                     sys::sceGumLoadMatrix(&run_mats[slot]);
-                    sys::sceGumScale(&sh_scl);
+                    sys::sceGumScale(if rm.shield_fx == 4 { &os_scl } else { &sh_scl });
                     sys::sceGumUpdateMatrix();
-                    let passes: usize = if rm.shield_fx >= 2 && rm.shield_near { 2 } else { 1 };
+                    let passes: usize = if rm.shield_fx == 4 || (rm.shield_fx >= 2 && rm.shield_near) { 2 } else { 1 };
                     let gb = &run_bones[slot];
                     for pass in 0..passes {
                         let u_off = if pass == 0 { (rm.shield_phase * 1.45) % 1.0 } else { 1.0 - (rm.shield_phase * 2.15) % 1.0 };
@@ -3176,9 +3683,136 @@ impl SharedAssets {
                 sys::sceGuTexOffset(0.0, 0.0);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
 
             bi_cursor = run_end;
+        }
+
+        // V8 Batched Holographic Color-Shifting Jackal Energy Gauntlet Shields (cyan -> amber -> crimson + hit flare!)
+        {
+            let mut jackal_sh_cnt = 0usize;
+            for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
+                let b = &world.bipeds[i];
+                if b.model_id == 11 && b.health > 0.0 && b.shield > 0.0 && b.flinch_ticks == 0 && d2 <= 36.0 * 36.0 {
+                    jackal_sh_cnt += 1;
+                }
+            }
+            if jackal_sh_cnt > 0 {
+                // 8-segment curved holographic dome (24 verts per Jackal) batched in 1 single draw call!
+                let verts = sys::sceGuGetMemory((jackal_sh_cnt * 24 * core::mem::size_of::<TexShadowVert>()) as i32)
+                    as *mut TexShadowVert;
+                if !verts.is_null() {
+                    ensure_shield_plasma_textures();
+                    sys::sceGuEnable(GuState::Texture2D);
+                    sys::sceGuDisable(GuState::CullFace);
+                    sys::sceGuDisable(GuState::Dither);
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
+                    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+                    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+                    sys::sceGuTexFlush();
+                    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                    sys::sceGuTexScale(1.0, 1.0);
+                    sys::sceGuTexOffset(0.0, 0.0);
+                    sys::sceGuDepthMask(1);
+                    sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadIdentity();
+                    bound_tex = u16::MAX - 1;
+                    *tex_changes += 1;
+
+                    const RING_COS: [f32; 8] = [1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071, 0.0, 0.7071];
+                    const RING_SIN: [f32; 8] = [0.0, 0.7071, 1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071];
+                    let mut wi = 0usize;
+                    for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
+                        let b = &world.bipeds[i];
+                        if b.model_id != 11 || b.health <= 0.0 || b.shield <= 0.0 || b.flinch_ticks != 0 || d2 > 36.0 * 36.0 {
+                            continue;
+                        }
+                        let frac = (b.shield / b.max_shield.max(1.0)).clamp(0.0, 1.0);
+                        let (pw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * 0.42 + (i as f32) * 1.1);
+                        let (core_col, rim_col) = if b.hit_flash_ticks > 0 {
+                            (0xFCFF_FFFFu32, 0xF0FF_E8B8u32)
+                        } else if frac > 0.65 {
+                            // Vivid Halo CE electric cyan-blue full shield
+                            (0xC8FF_F49Cu32, 0xDCFF_B828u32)
+                        } else if frac > 0.30 {
+                            // Damaged electric amber-gold shield
+                            (0xCC70_E2FFu32, 0xE018_8CFFu32)
+                        } else {
+                            // Critical flickering crimson-orange warning shield!
+                            let flk = 0.72 + 0.28 * pw;
+                            let a_c = ((215.0 * flk) as u32) << 24;
+                            let a_r = ((235.0 * flk) as u32) << 24;
+                            (a_c | 0x0048_78FFu32, a_r | 0x0018_2EFFu32)
+                        };
+                        let (sy, cy) = psp_math::sin_cos_approx(b.yaw);
+                        let fwd = [cy, sy, 0.0f32];
+                        let left = [-sy, cy, 0.0f32];
+                        let hz = if b.crouching { 0.27f32 } else { 0.36f32 };
+                        let cx = b.pos[0] + fwd[0] * 0.30 + left[0] * 0.13;
+                        let cy_p = b.pos[1] + fwd[1] * 0.30 + left[1] * 0.13;
+                        let cz = b.pos[2] + hz;
+                        let apex = TexShadowVert {
+                            u: 0.5,
+                            v: 0.5,
+                            color: core_col,
+                            x: cx + fwd[0] * 0.075,
+                            y: cy_p + fwd[1] * 0.075,
+                            z: cz,
+                        };
+                        let rw = 0.25f32;
+                        let rh = 0.33f32;
+                        for seg in 0..8usize {
+                            let nseg = (seg + 1) & 7;
+                            let c0 = RING_COS[seg];
+                            let s0 = RING_SIN[seg];
+                            let c1 = RING_COS[nseg];
+                            let s1 = RING_SIN[nseg];
+                            let v1 = TexShadowVert {
+                                u: 0.5 + c0 * 0.44,
+                                v: 0.5 + s0 * 0.44,
+                                color: rim_col,
+                                x: cx + left[0] * (c0 * rw),
+                                y: cy_p + left[1] * (c0 * rw),
+                                z: cz + s0 * rh,
+                            };
+                            let v2 = TexShadowVert {
+                                u: 0.5 + c1 * 0.44,
+                                v: 0.5 + s1 * 0.44,
+                                color: rim_col,
+                                x: cx + left[0] * (c1 * rw),
+                                y: cy_p + left[1] * (c1 * rw),
+                                z: cz + s1 * rh,
+                            };
+                            verts.add(wi).write(apex);
+                            verts.add(wi + 1).write(v1);
+                            verts.add(wi + 2).write(v2);
+                            wi += 3;
+                        }
+                    }
+                    if wi > 0 {
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                            wi as i32,
+                            ptr::null_mut(),
+                            verts as *const c_void,
+                        );
+                        tris += (wi / 3) as u32;
+                    }
+                    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                    sys::sceGuDepthMask(0);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuDisable(GuState::Blend);
+                    sys::sceGuEnable(GuState::Dither);
+                    sys::sceGuEnable(GuState::CullFace);
+                    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                }
+            }
         }
 
         // V4 Deferred single-state soft Gaussian alpha-textured ground contact shadow pass!
@@ -3926,6 +4560,194 @@ impl SharedAssets {
                     tris += (wi / 3) as u32;
                 }
             }
+            sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            sys::sceGuDepthMask(0);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::CullFace);
+        }
+
+        // 5. V8 Wall Bullet Holes & Molten-to-Charred Plasma Burn Marks (`world.decals`)!
+        let mut imp_cnt = 0usize;
+        let mut glow_cnt = 0usize;
+        for d in &world.decals {
+            if !d.active {
+                continue;
+            }
+            let dx = d.pos[0] - cam_pos[0];
+            let dy = d.pos[1] - cam_pos[1];
+            let dz = d.pos[2] - cam_pos[2];
+            if dx * dx + dy * dy + dz * dz <= 26.0 * 26.0 {
+                imp_cnt += 1;
+                if d.kind == halo_sim::DECAL_PLASMA_BURN && world.tick_count.saturating_sub(d.spawn_tick) < 60 {
+                    glow_cnt += 1;
+                }
+            }
+        }
+        if imp_cnt > 0 {
+            ensure_shield_plasma_textures();
+            sys::sceGuEnable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+            sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+            sys::sceGuTexScale(1.0, 1.0);
+            sys::sceGuTexOffset(0.0, 0.0);
+            sys::sceGuDepthMask(1);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+
+            // Pass A: Dark chipped bullet craters + charred soot plasma burn marks (1 batched call)
+            let verts = sys::sceGuGetMemory((imp_cnt * 6 * core::mem::size_of::<TexShadowVert>()) as i32)
+                as *mut TexShadowVert;
+            if !verts.is_null() {
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, bullet_impact_ptr());
+                sys::sceGuTexFlush();
+                *tex_changes += 1;
+                let mut wi = 0usize;
+                for d in &world.decals {
+                    if !d.active {
+                        continue;
+                    }
+                    let dx = d.pos[0] - cam_pos[0];
+                    let dy = d.pos[1] - cam_pos[1];
+                    let dz = d.pos[2] - cam_pos[2];
+                    if dx * dx + dy * dy + dz * dz > 26.0 * 26.0 {
+                        continue;
+                    }
+                    let n = d.normal;
+                    let ref_v = if n[2].abs() < 0.9 { [0.0f32, 0.0, 1.0] } else { [1.0f32, 0.0, 0.0] };
+                    let t1x = n[1] * ref_v[2] - n[2] * ref_v[1];
+                    let t1y = n[2] * ref_v[0] - n[0] * ref_v[2];
+                    let t1z = n[0] * ref_v[1] - n[1] * ref_v[0];
+                    let t1l = psp_math::sqrtf_approx(t1x * t1x + t1y * t1y + t1z * t1z).max(1e-4);
+                    let u0 = [t1x / t1l, t1y / t1l, t1z / t1l];
+                    let v0 = [
+                        n[1] * u0[2] - n[2] * u0[1],
+                        n[2] * u0[0] - n[0] * u0[2],
+                        n[0] * u0[1] - n[1] * u0[0],
+                    ];
+                    let (sa, ca) = psp_math::sin_cos_approx(d.angle);
+                    let is_plasma = d.kind == halo_sim::DECAL_PLASMA_BURN;
+                    let r = d.radius * if is_plasma { 1.15 } else { 0.58 };
+                    let ux = (u0[0] * ca + v0[0] * sa) * r;
+                    let uy = (u0[1] * ca + v0[1] * sa) * r;
+                    let uz = (u0[2] * ca + v0[2] * sa) * r;
+                    let vx = (-u0[0] * sa + v0[0] * ca) * r;
+                    let vy = (-u0[1] * sa + v0[1] * ca) * r;
+                    let vz = (-u0[2] * sa + v0[2] * ca) * r;
+                    let col = if is_plasma { 0xEC1E_1A18u32 } else { 0xE858_5A5Eu32 };
+                    let cx = d.pos[0] + n[0] * 0.018;
+                    let cy = d.pos[1] + n[1] * 0.018;
+                    let cz = d.pos[2] + n[2] * 0.018;
+                    let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: cx - ux - vx, y: cy - uy - vy, z: cz - uz - vz };
+                    let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: cx + ux - vx, y: cy + uy - vy, z: cz + uz - vz };
+                    let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: cx + ux + vx, y: cy + uy + vy, z: cz + uz + vz };
+                    let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: cx - ux + vx, y: cy - uy + vy, z: cz - uz + vz };
+                    verts.add(wi).write(q0);
+                    verts.add(wi + 1).write(q1);
+                    verts.add(wi + 2).write(q2);
+                    verts.add(wi + 3).write(q0);
+                    verts.add(wi + 4).write(q2);
+                    verts.add(wi + 5).write(q3);
+                    wi += 6;
+                }
+                if wi > 0 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        verts as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
+            }
+
+            // Pass B: Molten orange-amber cooling ember core on fresh plasma burns (`age < 60` ticks = 2.0 s)
+            if glow_cnt > 0 {
+                let gverts = sys::sceGuGetMemory((glow_cnt * 6 * core::mem::size_of::<TexShadowVert>()) as i32)
+                    as *mut TexShadowVert;
+                if !gverts.is_null() {
+                    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+                    sys::sceGuTexFlush();
+                    *tex_changes += 1;
+                    sys::sceGuDisable(GuState::Dither);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+                    sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+                    let mut wi = 0usize;
+                    for d in &world.decals {
+                        if !d.active || d.kind != halo_sim::DECAL_PLASMA_BURN {
+                            continue;
+                        }
+                        let age = world.tick_count.saturating_sub(d.spawn_tick);
+                        if age >= 60 {
+                            continue;
+                        }
+                        let dx = d.pos[0] - cam_pos[0];
+                        let dy = d.pos[1] - cam_pos[1];
+                        let dz = d.pos[2] - cam_pos[2];
+                        if dx * dx + dy * dy + dz * dz > 26.0 * 26.0 {
+                            continue;
+                        }
+                        let cool = 1.0 - (age as f32) * (1.0 / 60.0);
+                        let n = d.normal;
+                        let ref_v = if n[2].abs() < 0.9 { [0.0f32, 0.0, 1.0] } else { [1.0f32, 0.0, 0.0] };
+                        let t1x = n[1] * ref_v[2] - n[2] * ref_v[1];
+                        let t1y = n[2] * ref_v[0] - n[0] * ref_v[2];
+                        let t1z = n[0] * ref_v[1] - n[1] * ref_v[0];
+                        let t1l = psp_math::sqrtf_approx(t1x * t1x + t1y * t1y + t1z * t1z).max(1e-4);
+                        let u0 = [t1x / t1l, t1y / t1l, t1z / t1l];
+                        let v0 = [
+                            n[1] * u0[2] - n[2] * u0[1],
+                            n[2] * u0[0] - n[0] * u0[2],
+                            n[0] * u0[1] - n[1] * u0[0],
+                        ];
+                        let r = d.radius * (0.82 + 0.42 * cool);
+                        let ux = u0[0] * r;
+                        let uy = u0[1] * r;
+                        let uz = u0[2] * r;
+                        let vx = v0[0] * r;
+                        let vy = v0[1] * r;
+                        let vz = v0[2] * r;
+                        let cr = (255.0 * (0.55 + 0.45 * cool).min(1.0)) as u32;
+                        let cg = (225.0 * cool * cool) as u32;
+                        let cb = (110.0 * cool * cool * cool) as u32;
+                        let ca = (242.0 * cool) as u32;
+                        let col = (ca << 24) | (cb << 16) | (cg << 8) | cr;
+                        let cx = d.pos[0] + n[0] * 0.022;
+                        let cy = d.pos[1] + n[1] * 0.022;
+                        let cz = d.pos[2] + n[2] * 0.022;
+                        let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: cx - ux - vx, y: cy - uy - vy, z: cz - uz - vz };
+                        let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: cx + ux - vx, y: cy + uy - vy, z: cz + uz - vz };
+                        let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: cx + ux + vx, y: cy + uy + vy, z: cz + uz + vz };
+                        let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: cx - ux + vx, y: cy - uy + vy, z: cz - uz + vz };
+                        gverts.add(wi).write(q0);
+                        gverts.add(wi + 1).write(q1);
+                        gverts.add(wi + 2).write(q2);
+                        gverts.add(wi + 3).write(q0);
+                        gverts.add(wi + 4).write(q2);
+                        gverts.add(wi + 5).write(q3);
+                        wi += 6;
+                    }
+                    if wi > 0 {
+                        sys::sceGumDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                            wi as i32,
+                            ptr::null_mut(),
+                            gverts as *const c_void,
+                        );
+                        tris += (wi / 3) as u32;
+                    }
+                    sys::sceGuEnable(GuState::Dither);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+                }
+            }
+
             sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
             sys::sceGuDepthMask(0);
             sys::sceGuDisable(GuState::Blend);

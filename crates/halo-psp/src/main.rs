@@ -3416,12 +3416,26 @@ unsafe fn psp_main_inner() {
                             bound_tex = b.texture_index;
                         }
                         if let Some(verts) = batch_vertices(bytes, b) {
-                            // Only giant >180 wu ocean clusters (b30 seabed/ocean with 64-wu quads) need the 18 wu
-                            // guard-band margin; normal canyon/island clusters (edges <= 9 wu) use 1.2 wu so ~95% stay on hardware DMA!
-                            let is_giant_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
+                            // Only b30's giant >180 wu ocean cluster (64-wu water quads) needs the 18 wu
+                            // guard-band margin; a30 canyon clusters (edges <= 10 wu) only need 2.4 wu,
+                            // keeping ~92%+ of a30 canyon batches on zero-copy hardware 16-bit DMA!
+                            let is_large_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
                                 || (cl.aabb_max[1] - cl.aabb_min[1]) > 180.0;
-                            let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
-                            let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
+                            let is_giant_ocean = is_large_cl && active_mission_id == 3;
+                            let cl_clip_margin = if is_giant_ocean {
+                                near_plane + 18.0
+                            } else if is_large_cl {
+                                near_plane + 4.0
+                            } else {
+                                near_plane + 1.2
+                            };
+                            let cl_safe_d = if is_giant_ocean {
+                                18.0f32
+                            } else if is_large_cl {
+                                3.8f32
+                            } else {
+                                1.15f32
+                            };
                             if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
                                 let ct = near_clip::draw_clipped_pack_batch(
                                     verts, b.is_strip(), b.real_tri_count(), cl.center, cl.scale, &frustum.planes, cl_safe_d,
@@ -3788,10 +3802,23 @@ unsafe fn psp_main_inner() {
                                 t_bound_tex = b.texture_index;
                             }
                             if let Some(verts) = batch_vertices(bytes, b) {
-                                let is_giant_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
+                                let is_large_cl = (cl.aabb_max[0] - cl.aabb_min[0]) > 180.0
                                     || (cl.aabb_max[1] - cl.aabb_min[1]) > 180.0;
-                                let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
-                                let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
+                                let is_giant_ocean = is_large_cl && active_mission_id == 3;
+                                let cl_clip_margin = if is_giant_ocean {
+                                    near_plane + 18.0
+                                } else if is_large_cl {
+                                    near_plane + 2.4
+                                } else {
+                                    near_plane + 1.2
+                                };
+                                let cl_safe_d = if is_giant_ocean {
+                                    18.0f32
+                                } else if is_large_cl {
+                                    2.35f32
+                                } else {
+                                    1.15f32
+                                };
                                 let is_water_shimmer = is_outdoor
                                     && b.preset == SurfacePreset::AlphaBlend as u8
                                     && active_mission_id != pack_format::campaign::HANG_EM_HIGH_MISSION_ID

@@ -541,18 +541,61 @@ unsafe fn draw_clipped_pack_strip(
     let lw = lp[0][3];
     let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 96.0;
 
-    // Fast whole-strip accept/reject check: avoids unpacking any triangles when the strip doesn't cross near/far.
-    let mut min_nd = f32::INFINITY;
-    let mut max_nd = f32::NEG_INFINITY;
+    let sp = [
+        [lp[1][0] * INV_32768, lp[1][1] * INV_32768, lp[1][2] * INV_32768, lp[1][3]],
+        [lp[2][0] * INV_32768, lp[2][1] * INV_32768, lp[2][2] * INV_32768, lp[2][3]],
+        [lp[3][0] * INV_32768, lp[3][1] * INV_32768, lp[3][2] * INV_32768, lp[3][3]],
+        [lp[4][0] * INV_32768, lp[4][1] * INV_32768, lp[4][2] * INV_32768, lp[4][3]],
+    ];
+
+    // Fast integer i16 AABB scan (zero float conversions per vertex!) + 5-plane frustum accept/reject:
+    // rejects completely off-screen canyon/island strips in microseconds AND keeps visible safe strips on 16-bit DMA!
+    let mut ix0 = i16::MAX;
+    let mut ix1 = i16::MIN;
+    let mut iy0 = i16::MAX;
+    let mut iy1 = i16::MIN;
+    let mut iz0 = i16::MAX;
+    let mut iz1 = i16::MIN;
     for v in verts {
-        let nd = v.x as f32 * lx + v.y as f32 * ly + v.z as f32 * lz + lw;
-        if nd < min_nd { min_nd = nd; }
-        if nd > max_nd { max_nd = nd; }
+        if v.x < ix0 { ix0 = v.x; }
+        if v.x > ix1 { ix1 = v.x; }
+        if v.y < iy0 { iy0 = v.y; }
+        if v.y > iy1 { iy1 = v.y; }
+        if v.z < iz0 { iz0 = v.z; }
+        if v.z > iz1 { iz1 = v.z; }
     }
+    let fx0 = ix0 as f32; let fx1 = ix1 as f32;
+    let fy0 = iy0 as f32; let fy1 = iy1 as f32;
+    let fz0 = iz0 as f32; let fz1 = iz1 as f32;
+    let min_nd = (if lx >= 0.0 { fx0 } else { fx1 }) * lx
+        + (if ly >= 0.0 { fy0 } else { fy1 }) * ly
+        + (if lz >= 0.0 { fz0 } else { fz1 }) * lz
+        + lw;
+    let max_nd = (if lx >= 0.0 { fx1 } else { fx0 }) * lx
+        + (if ly >= 0.0 { fy1 } else { fy0 }) * ly
+        + (if lz >= 0.0 { fz1 } else { fz0 }) * lz
+        + lw;
     if max_nd < 0.0 || min_nd > far_d {
         return 0;
     }
-    if min_nd > safe_d && max_nd <= far_d {
+    let mut all_inside_sides = true;
+    for p in &sp {
+        let max_sd = (if p[0] >= 0.0 { fx1 } else { fx0 }) * p[0]
+            + (if p[1] >= 0.0 { fy1 } else { fy0 }) * p[1]
+            + (if p[2] >= 0.0 { fz1 } else { fz0 }) * p[2]
+            + p[3];
+        if max_sd < 0.0 {
+            return 0;
+        }
+        let min_sd = (if p[0] >= 0.0 { fx0 } else { fx1 }) * p[0]
+            + (if p[1] >= 0.0 { fy0 } else { fy1 }) * p[1]
+            + (if p[2] >= 0.0 { fz0 } else { fz1 }) * p[2]
+            + p[3];
+        if min_sd < -12.0 {
+            all_inside_sides = false;
+        }
+    }
+    if min_nd > safe_d && max_nd <= far_d && (all_inside_sides || real_tris <= 64) {
         sys::sceGuDrawArray(
             GuPrimitive::TriangleStrip,
             VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
@@ -562,13 +605,6 @@ unsafe fn draw_clipped_pack_strip(
         );
         return real_tris;
     }
-
-    let sp = [
-        [lp[1][0] * INV_32768, lp[1][1] * INV_32768, lp[1][2] * INV_32768, lp[1][3]],
-        [lp[2][0] * INV_32768, lp[2][1] * INV_32768, lp[2][2] * INV_32768, lp[2][3]],
-        [lp[3][0] * INV_32768, lp[3][1] * INV_32768, lp[3][2] * INV_32768, lp[3][3]],
-        [lp[4][0] * INV_32768, lp[4][1] * INV_32768, lp[4][2] * INV_32768, lp[4][3]],
-    ];
 
     let mut stage_cnt = 0usize;
     let mut emitted_tris = 0u32;

@@ -26,7 +26,8 @@ use psp::sys::{
     self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, DisplayPixelFormat, GuPrimitive,
     GuState, GuTexWrapMode, IoOpenFlags, IoWhence, LightComponent, LightMode, LightType,
     MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4,
-    TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
+    TextureColorComponent, TextureEffect, TextureFilter, TextureMapMode, TexturePixelFormat,
+    VertexType,
 };
 
 /// Dynamic scene lighting environment passed to the PSP GE hardware-lit FP weapon renderer.
@@ -1272,7 +1273,7 @@ pub unsafe fn draw_fp_weapon_rig(
         }
     }
 
-    // Restore unlit single-color GE state before emissive muzzle flash starburst & world exit!
+    // Restore unlit single-color GE state before hardware env-map pass & emissive muzzle flash!
     if lighting_on {
         sys::sceGuDisable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SingleColor);
@@ -1281,6 +1282,135 @@ pub unsafe fn draw_fp_weapon_rig(
     sys::sceGuDisable(GuState::Light1);
     sys::sceGuDisable(GuState::Light2);
     sys::sceGuDisable(GuState::Light3);
+
+    // V8 PSP Hardware Spherical Environment Reflection (`GU_ENVIRONMENT_MAP`) on 1st-person metallic
+    // weapons & anodized MJOLNIR gauntlets! World-locked `(sun_h, world_down)` projected into PSP View
+    // space makes sky, horizon & sun reflections glide dynamically across the gun as you turn & look!
+    {
+        let shx = env.sun_dir_world[0];
+        let shy = env.sun_dir_world[1];
+        let sh_l2 = shx * shx + shy * shy;
+        let (hx, hy) = if sh_l2 > 1e-4 {
+            let inv = psp_math::rsqrtf_approx(sh_l2);
+            (shx * inv, shy * inv)
+        } else {
+            (1.0f32, 0.0f32)
+        };
+        let lu = ScePspFVector3 {
+            x: hx * env.cam_right[0] + hy * env.cam_right[1],
+            y: hx * env.cam_up[0] + hy * env.cam_up[1],
+            z: -(hx * env.cam_fwd[0] + hy * env.cam_fwd[1]),
+        };
+        let lv = ScePspFVector3 {
+            x: -env.cam_right[2],
+            y: -env.cam_up[2],
+            z: env.cam_fwd[2],
+        };
+        let weap_env_tint: u32 = match weap.weapon_id {
+            1 => 0x001A_1918, // M6D Pistol crisp silver-chrome reflection (zero white blowout!)
+            2 => 0x004A_2A1C, // Plasma Rifle iridescent cobalt Covenant alloy
+            3 => 0x0032_381C, // Plasma Pistol emerald-violet Covenant hull
+            5 => 0x0046_1E3C, // Needler glossy magenta-violet crystal shell
+            _ => 0x0020_1F1D, // MA5B AR / Sniper / SPNKr brushed UNSC steel
+        };
+        let arm_env_tint: u32 = if use_mp_armor { 0x0014_1414 } else { 0x000D_140F };
+
+        sys::sceGuLight(2, LightType::Directional, LightComponent::DIFFUSE, &lu);
+        sys::sceGuLight(3, LightType::Directional, LightComponent::DIFFUSE, &lv);
+        sys::sceGuTexMapMode(TextureMapMode::EnvironmentMap, 2, 3);
+        sys::sceGuEnable(GuState::Texture2D);
+        sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 1);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+        sys::sceGuTexScale(1.0, 1.0);
+        sys::sceGuTexOffset(0.0, 0.0);
+        sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, crate::models::env_chrome_ptr());
+        sys::sceGuTexFlush();
+        sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgb);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuDepthFunc(DepthFunc::Equal);
+        sys::sceGuDepthMask(1);
+        sys::sceGuEnable(GuState::CullFace);
+        *tex_changes += 1;
+
+        let mut cur_env_tint = 0u32;
+        for part in parts {
+            let vcnt = part.vert_count as usize;
+            let voff = part.vert_off as usize;
+            if vcnt < 3 || voff >= bytes.len() {
+                continue;
+            }
+            if part.special != FP_SPECIAL_NONE
+                || part.blend != FP_BLEND_OPAQUE
+                || (part._pad[1] & FP_PART_FLAG_NORMALS) == 0
+            {
+                continue;
+            }
+            let bc = (part.bone_count as usize).min(8);
+            let is_weap_part = bc > 0 && nodes[(part.bone_map[0] as usize).min(ncnt - 1)].is_weapon != 0;
+            let tint = if is_weap_part {
+                weap_env_tint
+            } else if part.tex_index == 1 {
+                arm_env_tint
+            } else {
+                continue; // Keep matte rubber gloves non-reflective!
+            };
+            if tint != cur_env_tint {
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, tint, 0x00FF_FFFF);
+                cur_env_tint = tint;
+            }
+            let vptr = bytes.as_ptr().add(voff) as *const c_void;
+            let compacted = part._pad[0] != 0;
+            let draw_vtype_bits = if compacted && bc == 1 {
+                let gb0 = (part.bone_map[0] as usize).min(ncnt - 1);
+                let rigid_m = mul_psp_mat(&base_model_mat, &ge_bones[gb0]);
+                sys::sceGuSetMatrix(MatrixMode::Model, &rigid_m);
+                model_is_base = false;
+                (VertexType::TEXTURE_16BIT
+                    | VertexType::COLOR_5650
+                    | VertexType::NORMAL_8BIT
+                    | VertexType::VERTEX_16BIT
+                    | VertexType::TRANSFORM_3D)
+                    .bits()
+            } else {
+                if !model_is_base {
+                    sys::sceGuSetMatrix(MatrixMode::Model, &base_model_mat);
+                    model_is_base = true;
+                }
+                let bone_n = if compacted { bc.max(1) } else { 8 };
+                for k in 0..bone_n {
+                    let gb = if k < bc { (part.bone_map[k] as usize).min(ncnt - 1) } else { 0 };
+                    sys::sceGuBoneMatrix(k as u32, &ge_bones[gb]);
+                }
+                let wv = if compacted { weights_vtype(bc) } else { VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8 };
+                (wv
+                    | VertexType::TEXTURE_16BIT
+                    | VertexType::COLOR_5650
+                    | VertexType::NORMAL_8BIT
+                    | VertexType::VERTEX_16BIT
+                    | VertexType::TRANSFORM_3D)
+                    .bits()
+            };
+            sys::sceGuDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::from_bits_truncate(draw_vtype_bits),
+                vcnt as i32,
+                ptr::null_mut(),
+                vptr,
+            );
+            tris_drawn += (vcnt / 3) as u32;
+        }
+
+        sys::sceGuTexMapMode(TextureMapMode::TextureCoords, 0, 0);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
+        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+        sys::sceGuDepthMask(0);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDisable(GuState::Blend);
+    }
 
     // Real Bungie Xbox FP muzzle flash (`flash h ar fp` / `flash h pistol` / `flash c generic muzzle`)
     // drawn right at the animated 3D `frame gun` barrel tip!
