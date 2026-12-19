@@ -4057,6 +4057,44 @@ unsafe fn psp_main_inner() {
             let t_fp_0 = sys::sceKernelGetSystemTimeLow();
             us_prop = elapsed_us(t_prop_0, t_fp_0);
 
+            // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
+            // (shared by BOTH the V4 outdoor sun corona/lens flare AND the V1 dynamic 4-light FP weapon rig!)
+            let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
+                if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+                    // Hang 'Em High: moody violet-slate Forerunner overhead lighting
+                    ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
+                } else {
+                    // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
+                    ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)
+                }
+            } else if active_mission_id == 1 {
+                // Halo (`a30`): dramatic golden-amber ring-world sun + cool highland sky fill
+                ([0.52, -0.44, 0.732], [0.98, 0.91, 0.78], [1.00, 0.95, 0.84], [0.26, 0.32, 0.42], 0.36)
+            } else if active_mission_id == 3 {
+                // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
+                ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
+            } else {
+                // Blood Gulch / Battle Creek: clear high canyon daylight
+                ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
+            };
+
+            // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
+            if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active && !world.hs_vm.player_in_cryotube && cam_pos[2] > -2.0 {
+                let sun_dot = sun_dir_world[0] * fwd[0] + sun_dir_world[1] * fwd[1] + sun_dir_world[2] * fwd[2];
+                let sun_unoccluded = sun_dot > 0.32
+                    && (col_world.tris.is_empty()
+                        || raycast_world(cam_pos, sun_dir_world, 120.0, col_world).is_none());
+                triangles_drawn += models::draw_outdoor_sun_flare(
+                    sun_dir_world,
+                    right,
+                    cam_up,
+                    fwd,
+                    half_tan_y,
+                    sun_base,
+                    sun_unoccluded,
+                );
+            }
+
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with 4-light GE hardware lighting!) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
             let tris_before_fp = triangles_drawn;
@@ -4070,25 +4108,6 @@ unsafe fn psp_main_inner() {
                     }
                 }
                 let lm = FP_LM_SMOOTH;
-                // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
-                let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
-                    if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
-                        // Hang 'Em High: moody violet-slate Forerunner overhead lighting
-                        ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
-                    } else {
-                        // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
-                        ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)
-                    }
-                } else if active_mission_id == 1 {
-                    // Halo (`a30`): dramatic golden-amber ring-world sun + cool highland sky fill
-                    ([0.52, -0.44, 0.732], [0.98, 0.91, 0.78], [1.00, 0.95, 0.84], [0.26, 0.32, 0.42], 0.36)
-                } else if active_mission_id == 3 {
-                    // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
-                    ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
-                } else {
-                    // Blood Gulch / Battle Creek: clear high canyon daylight
-                    ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
-                };
                 // Scale key light & ambient smoothly by local BSP room brightness (never crushed dark!)
                 let lm_lum = (lm[0] * 0.30 + lm[1] * 0.59 + lm[2] * 0.11).clamp(0.28, 1.0);
                 let key_scale = (0.58 + 0.52 * lm_lum).min(1.05);

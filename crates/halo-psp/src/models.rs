@@ -28,24 +28,26 @@ struct SimpleVert {
     z: f32,
 }
 
-/// Round octagon blob shadow (6 triangles around origin on Z = +0.02, Step 3.9).
-static SHADOW_BLOB: [SimpleVert; 18] = {
-    let c = SimpleVert { color: 0x9000_0000, x: 0.0, y: 0.0, z: 0.02 };
-    let r = 0.28f32;
-    let p0 = SimpleVert { color: 0x0000_0000, x: r, y: 0.0, z: 0.02 };
-    let p1 = SimpleVert { color: 0x0000_0000, x: r * 0.5, y: r * 0.866, z: 0.02 };
-    let p2 = SimpleVert { color: 0x0000_0000, x: -r * 0.5, y: r * 0.866, z: 0.02 };
-    let p3 = SimpleVert { color: 0x0000_0000, x: -r, y: 0.0, z: 0.02 };
-    let p4 = SimpleVert { color: 0x0000_0000, x: -r * 0.5, y: -r * 0.866, z: 0.02 };
-    let p5 = SimpleVert { color: 0x0000_0000, x: r * 0.5, y: -r * 0.866, z: 0.02 };
-    [
-        c, p0, p1,
-        c, p1, p2,
-        c, p2, p3,
-        c, p3, p4,
-        c, p4, p5,
-        c, p5, p0,
-    ]
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct TexShadowVert {
+    u: f32,
+    v: f32,
+    color: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+/// Soft alpha-textured contact shadow quad (2 tris on Z = +0.02, sampled from `CONTACT_SHADOW_TEX` in eDRAM!).
+static SHADOW_QUAD: [TexShadowVert; 6] = {
+    let r = 0.34f32;
+    let col = 0xA800_0000u32;
+    let v0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: -r, y: -r, z: 0.02 };
+    let v1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: r, y: -r, z: 0.02 };
+    let v2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: r, y: r, z: 0.02 };
+    let v3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: -r, y: r, z: 0.02 };
+    [v0, v1, v2, v0, v2, v3]
 };
 
 
@@ -129,11 +131,17 @@ struct AlignedGlowTex([u16; 32 * 32]);
 static mut SHIELD_PLASMA_CYAN: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
 static mut SHIELD_PLASMA_GOLD: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
 static mut PARTICLE_GLOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
+static mut CONTACT_SHADOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
+static mut BLOOD_SPLAT_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
+static mut SUN_CORONA_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SHIELD_PLASMA_INIT: bool = false;
-/// Permanent eDRAM VRAM pointers for procedural FX textures (18 KB total -> zero main-RAM texture stalls!).
+/// Permanent eDRAM VRAM pointers for all 6 procedural FX textures (24 KB / 28 KB -> zero main-RAM stalls!).
 static mut FX_VRAM_CYAN_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_GOLD_PTR: *const c_void = ptr::null();
 static mut FX_VRAM_GLOW_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_SHADOW_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_BLOOD_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_SUN_PTR: *const c_void = ptr::null();
 
 #[inline]
 unsafe fn shield_plasma_cyan_ptr() -> *const c_void {
@@ -162,23 +170,60 @@ unsafe fn particle_glow_ptr() -> *const c_void {
     }
 }
 
-/// Pre-warm procedural plasma/glow textures once at startup AND upload all 3 (18 KB) permanently
-/// into dedicated 2 MB eDRAM VRAM before GE rendering starts!
+#[inline]
+unsafe fn contact_shadow_ptr() -> *const c_void {
+    if !FX_VRAM_SHADOW_PTR.is_null() {
+        FX_VRAM_SHADOW_PTR
+    } else {
+        (&raw const CONTACT_SHADOW_TEX.0) as *const c_void
+    }
+}
+
+#[inline]
+unsafe fn blood_splat_ptr() -> *const c_void {
+    if !FX_VRAM_BLOOD_PTR.is_null() {
+        FX_VRAM_BLOOD_PTR
+    } else {
+        (&raw const BLOOD_SPLAT_TEX.0) as *const c_void
+    }
+}
+
+#[inline]
+unsafe fn sun_corona_ptr() -> *const c_void {
+    if !FX_VRAM_SUN_PTR.is_null() {
+        FX_VRAM_SUN_PTR
+    } else {
+        (&raw const SUN_CORONA_TEX.0) as *const c_void
+    }
+}
+
+/// Pre-warm all 6 procedural FX textures once at startup AND upload all 24 KB permanently
+/// into dedicated 2 MB eDRAM VRAM (`fx_vram`, 28 KB) before GE rendering starts!
 pub unsafe fn init_procedural_textures(vram_ptr: *mut u8, vram_cap: usize) {
     ensure_shield_plasma_textures();
     const CYAN_BYTES: usize = 64 * 64 * 2;
     const GOLD_BYTES: usize = 64 * 64 * 2;
-    const GLOW_BYTES: usize = 32 * 32 * 2;
-    if !vram_ptr.is_null() && vram_cap >= CYAN_BYTES + GOLD_BYTES + GLOW_BYTES {
+    const SMALL_BYTES: usize = 32 * 32 * 2;
+    const TOTAL_BYTES: usize = CYAN_BYTES + GOLD_BYTES + SMALL_BYTES * 4;
+    if !vram_ptr.is_null() && vram_cap >= TOTAL_BYTES {
         let p_cyan = vram_ptr;
-        let p_gold = vram_ptr.add(CYAN_BYTES);
-        let p_glow = vram_ptr.add(CYAN_BYTES + GOLD_BYTES);
+        let p_gold = p_cyan.add(CYAN_BYTES);
+        let p_glow = p_gold.add(GOLD_BYTES);
+        let p_shad = p_glow.add(SMALL_BYTES);
+        let p_blood = p_shad.add(SMALL_BYTES);
+        let p_sun = p_blood.add(SMALL_BYTES);
         ptr::copy_nonoverlapping((&raw const SHIELD_PLASMA_CYAN.0) as *const u8, p_cyan, CYAN_BYTES);
         ptr::copy_nonoverlapping((&raw const SHIELD_PLASMA_GOLD.0) as *const u8, p_gold, GOLD_BYTES);
-        ptr::copy_nonoverlapping((&raw const PARTICLE_GLOW_TEX.0) as *const u8, p_glow, GLOW_BYTES);
+        ptr::copy_nonoverlapping((&raw const PARTICLE_GLOW_TEX.0) as *const u8, p_glow, SMALL_BYTES);
+        ptr::copy_nonoverlapping((&raw const CONTACT_SHADOW_TEX.0) as *const u8, p_shad, SMALL_BYTES);
+        ptr::copy_nonoverlapping((&raw const BLOOD_SPLAT_TEX.0) as *const u8, p_blood, SMALL_BYTES);
+        ptr::copy_nonoverlapping((&raw const SUN_CORONA_TEX.0) as *const u8, p_sun, SMALL_BYTES);
         FX_VRAM_CYAN_PTR = p_cyan as *const c_void;
         FX_VRAM_GOLD_PTR = p_gold as *const c_void;
         FX_VRAM_GLOW_PTR = p_glow as *const c_void;
+        FX_VRAM_SHADOW_PTR = p_shad as *const c_void;
+        FX_VRAM_BLOOD_PTR = p_blood as *const c_void;
+        FX_VRAM_SUN_PTR = p_sun as *const c_void;
     }
 }
 
@@ -321,7 +366,17 @@ unsafe fn ensure_shield_plasma_textures() {
             SHIELD_PLASMA_GOLD.0[swz_idx] = gr | (gg << 4) | (gb << 8) | (ga << 12);
         }
     }
-    // Crisp 32x32 radial Gaussian soft glow orb (`Psm4444`, PSP 16B×8R swizzled) for Needler, plasma bolts & sparks
+    // Crisp 32x32 procedural swizzled Psm4444 FX textures (2 KB each, 100% resident in eDRAM!):
+    //   1. PARTICLE_GLOW_TEX  — soft radial Gaussian orb for Needler, plasma bolts & sparks
+    //   2. CONTACT_SHADOW_TEX — velvety umbra contact shadow / charred blast scorch radial falloff
+    //   3. BLOOD_SPLAT_TEX    — organic Halo CE jagged liquid splatter + outer satellite droplets
+    //   4. SUN_CORONA_TEX     — outdoor solar core + soft atmospheric halo + 6-point diffraction flare
+    const DROPLETS: [(f32, f32, f32); 4] = [
+        (0.66, 0.34, 0.14),
+        (-0.60, 0.44, 0.13),
+        (0.24, -0.72, 0.15),
+        (-0.54, -0.52, 0.12),
+    ];
     for y in 0..32usize {
         let dy = ((y as f32) + 0.5) * (1.0 / 16.0) - 1.0;
         let by_row = (y >> 3) * 4;
@@ -330,20 +385,200 @@ unsafe fn ensure_shield_plasma_textures() {
             let dx = ((x as f32) + 0.5) * (1.0 / 16.0) - 1.0;
             let swz_idx = ((by_row + (x >> 3)) << 6) | ry | (x & 7);
             let r2 = dx * dx + dy * dy;
-            let a = if r2 >= 1.0 {
+            let r = psp_math::sqrtf_approx(r2.max(1e-6));
+
+            // 1. Particle glow orb
+            let a_glow = if r2 >= 1.0 {
                 0u16
             } else {
                 let t = 1.0 - r2;
-                let fall = t * t * t;
+                ((t * t * t * 255.0).clamp(0.0, 255.0) as u16) >> 4
+            };
+            PARTICLE_GLOW_TEX.0[swz_idx] = 0x0FFF | (a_glow << 12);
+
+            // 2. Soft Gaussian contact shadow & scorch radial falloff (pure white RGB, tinted by vertex color)
+            let a_shad = if r2 >= 0.96 {
+                0u16
+            } else {
+                let t = (1.0 - r2 / 0.96).max(0.0);
+                let fall = t * t * (0.50 + 0.50 * t);
                 ((fall * 255.0).clamp(0.0, 255.0) as u16) >> 4
             };
-            PARTICLE_GLOW_TEX.0[swz_idx] = 0x0FFF | (a << 12);
+            CONTACT_SHADOW_TEX.0[swz_idx] = 0x0FFF | (a_shad << 12);
+
+            // 3. Organic Halo CE blood splatter with 3/5-harmonic irregular lobe rim + outer droplets
+            let inv_r = 1.0 / r.max(1e-3);
+            let nx = dx * inv_r;
+            let ny = dy * inv_r;
+            let c2 = nx * nx - ny * ny;
+            let s2 = 2.0 * nx * ny;
+            let c3 = nx * (4.0 * nx * nx - 3.0);
+            let s3 = ny * (3.0 - 4.0 * ny * ny);
+            let s5 = s2 * c3 + c2 * s3;
+            let lobe_r = 0.58 + 0.14 * c3 + 0.09 * s5 + 0.06 * c2;
+            let mut b_cov = ((lobe_r - r) * 6.5).clamp(0.0, 1.0);
+            for &(ox, oy, dr) in &DROPLETS {
+                let ddx = dx - ox;
+                let ddy = dy - oy;
+                let dd = psp_math::sqrtf_approx(ddx * ddx + ddy * ddy);
+                let dc = ((dr - dd) * 10.0).clamp(0.0, 0.92);
+                if dc > b_cov {
+                    b_cov = dc;
+                }
+            }
+            // Subtle darker wet rim & glossy bright core in RGB
+            let b_rgb = if b_cov > 0.05 {
+                let shade = (11.0 + (1.0 - (r / lobe_r).clamp(0.0, 1.0)) * 4.0).clamp(9.0, 15.0) as u16;
+                shade | (shade << 4) | (shade << 8)
+            } else {
+                0x0FFF
+            };
+            let a_blood = ((b_cov * 255.0).clamp(0.0, 255.0) as u16) >> 4;
+            BLOOD_SPLAT_TEX.0[swz_idx] = b_rgb | (a_blood << 12);
+
+            // 4. Outdoor Halo CE sun corona + subtle 6-point lens diffraction starburst
+            let a_sun = if r >= 1.0 {
+                0u16
+            } else {
+                let core_t = (1.0 - r * 3.1).max(0.0);
+                let halo_t = (1.0 - r).max(0.0);
+                let c3_abs = c3.abs();
+                let ray_p = c3_abs * c3_abs;
+                let ray = ray_p * ray_p * ray_p * halo_t * halo_t * 0.46;
+                let val = (core_t * core_t + halo_t * halo_t * halo_t * 0.62 + ray).clamp(0.0, 1.0);
+                ((val * 255.0).clamp(0.0, 255.0) as u16) >> 4
+            };
+            SUN_CORONA_TEX.0[swz_idx] = 0x0FFF | (a_sun << 12);
         }
     }
     sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_CYAN.0) as *const c_void, (64 * 64 * 2) as u32);
     sys::sceKernelDcacheWritebackRange((&raw const SHIELD_PLASMA_GOLD.0) as *const c_void, (64 * 64 * 2) as u32);
     sys::sceKernelDcacheWritebackRange((&raw const PARTICLE_GLOW_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const CONTACT_SHADOW_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const BLOOD_SPLAT_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
+    sys::sceKernelDcacheWritebackRange((&raw const SUN_CORONA_TEX.0) as *const c_void, (32 * 32 * 2) as u32);
     SHIELD_PLASMA_INIT = true;
+}
+
+/// V4 Halo CE Outdoor Sun Corona & 3-Ghost Lens Flare (1 single 30-vert `TRANSFORM_2D` additive GE call!).
+/// Smoothly blooms in/out when the sun clears cliffs/forerunner walls (occluded via 1 world raycast).
+pub unsafe fn draw_outdoor_sun_flare(
+    sun_dir_world: [f32; 3],
+    right: [f32; 3],
+    cam_up: [f32; 3],
+    fwd: [f32; 3],
+    half_tan_y: f32,
+    sun_rgb: [f32; 3],
+    visible: bool,
+) -> u32 {
+    static mut SUN_FLARE_VIS: f32 = 0.0;
+    let z = sun_dir_world[0] * fwd[0] + sun_dir_world[1] * fwd[1] + sun_dir_world[2] * fwd[2];
+    let target = if visible && z > 0.32 {
+        let x = sun_dir_world[0] * right[0] + sun_dir_world[1] * right[1] + sun_dir_world[2] * right[2];
+        let y = sun_dir_world[0] * cam_up[0] + sun_dir_world[1] * cam_up[1] + sun_dir_world[2] * cam_up[2];
+        let half_tan_x = half_tan_y * (480.0 / 272.0);
+        let ndc_x = x / (z * half_tan_x.max(0.05));
+        let ndc_y = y / (z * half_tan_y.max(0.05));
+        let edge_x = (1.18 - ndc_x.abs()).clamp(0.0, 0.35) * (1.0 / 0.35);
+        let edge_y = (1.18 - ndc_y.abs()).clamp(0.0, 0.35) * (1.0 / 0.35);
+        (edge_x * edge_y * ((z - 0.32) * 2.4).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    SUN_FLARE_VIS += (target - SUN_FLARE_VIS) * 0.24;
+    if SUN_FLARE_VIS < 0.02 || z <= 0.28 {
+        return 0;
+    }
+    let x = sun_dir_world[0] * right[0] + sun_dir_world[1] * right[1] + sun_dir_world[2] * right[2];
+    let y = sun_dir_world[0] * cam_up[0] + sun_dir_world[1] * cam_up[1] + sun_dir_world[2] * cam_up[2];
+    let half_tan_x = half_tan_y * (480.0 / 272.0);
+    let sx = 240.0 + (x / (z * half_tan_x.max(0.05))) * 240.0;
+    let sy = 136.0 - (y / (z * half_tan_y.max(0.05))) * 136.0;
+
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct Flare2DVert {
+        u: f32,
+        v: f32,
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+    let verts = sys::sceGuGetMemory((30 * core::mem::size_of::<Flare2DVert>()) as i32) as *mut Flare2DVert;
+    if verts.is_null() {
+        return 0;
+    }
+    let v = SUN_FLARE_VIS;
+    let pack = |r: f32, g: f32, b: f32, a: f32| -> u32 {
+        let cr = (r.clamp(0.0, 1.0) * 255.0) as u32;
+        let cg = (g.clamp(0.0, 1.0) * 255.0) as u32;
+        let cb = (b.clamp(0.0, 1.0) * 255.0) as u32;
+        let ca = (a.clamp(0.0, 1.0) * 255.0) as u32;
+        (ca << 24) | (cb << 16) | (cg << 8) | cr
+    };
+    let dx_c = 240.0 - sx;
+    let dy_c = 136.0 - sy;
+    let sprites: [(f32, f32, f32, u32); 5] = [
+        // 1. Main golden atmospheric sun corona
+        (sx, sy, 48.0, pack(sun_rgb[0], sun_rgb[1] * 0.94, sun_rgb[2] * 0.78, v * 0.68)),
+        // 2. Crisp blazing solar core
+        (sx, sy, 18.0, pack(1.0, 0.98, 0.92, v * 0.82)),
+        // 3. Near warm amber-gold optical ghost
+        (sx + dx_c * 0.55, sy + dy_c * 0.55, 13.0, pack(1.0, 0.84, 0.52, v * 0.22)),
+        // 4. Opposite-side Halo turquoise-cyan lens ghost
+        (sx + dx_c * 1.45, sy + dy_c * 1.45, 22.0, pack(0.45, 0.86, 1.0, v * 0.18)),
+        // 5. Far subtle peach-gold ghost
+        (sx + dx_c * 1.85, sy + dy_c * 1.85, 11.0, pack(1.0, 0.72, 0.48, v * 0.14)),
+    ];
+    let mut wi = 0usize;
+    for &(cx, cy, rad, col) in &sprites {
+        let x0 = cx - rad;
+        let y0 = cy - rad;
+        let x1 = cx + rad;
+        let y1 = cy + rad;
+        let v0 = Flare2DVert { u: 0.0, v: 0.0, color: col, x: x0, y: y0, z: 0.0 };
+        let v1 = Flare2DVert { u: 32.0, v: 0.0, color: col, x: x1, y: y0, z: 0.0 };
+        let v2 = Flare2DVert { u: 32.0, v: 32.0, color: col, x: x1, y: y1, z: 0.0 };
+        let v3 = Flare2DVert { u: 0.0, v: 32.0, color: col, x: x0, y: y1, z: 0.0 };
+        verts.add(wi).write(v0);
+        verts.add(wi + 1).write(v1);
+        verts.add(wi + 2).write(v2);
+        verts.add(wi + 3).write(v0);
+        verts.add(wi + 4).write(v2);
+        verts.add(wi + 5).write(v3);
+        wi += 6;
+    }
+
+    ensure_shield_plasma_textures();
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Dither);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, sun_corona_ptr());
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    sys::sceGuDrawArray(
+        GuPrimitive::Triangles,
+        VertexType::TEXTURE_32BITF
+            | VertexType::COLOR_8888
+            | VertexType::VERTEX_32BITF
+            | VertexType::TRANSFORM_2D,
+        wi as i32,
+        ptr::null_mut(),
+        verts as *const c_void,
+    );
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+    sys::sceGuEnable(GuState::Dither);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuEnable(GuState::DepthTest);
+    10
 }
 
 #[derive(Clone, Copy)]
@@ -1476,11 +1711,18 @@ impl SharedAssets {
                     }
                 }
 
-                // Scaled round blob shadow underneath vehicle (skip past 55 wu or while Warthog is airborne!)
+                // V4 Soft Gaussian alpha-textured contact shadow underneath vehicle (skip past 55 wu or while Warthog is airborne!)
                 if vd2 <= 55.0 * 55.0 && (v.kind != halo_sim::vehicle::VehicleKind::Warthog || v.on_ground) {
-                sys::sceGuDisable(GuState::Texture2D);
+                ensure_shield_plasma_textures();
+                sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, contact_shadow_ptr());
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
@@ -1490,20 +1732,21 @@ impl SharedAssets {
                     v.pos[2] + 0.02
                 };
                 let spos = ScePspFVector3 { x: vc[0], y: vc[1], z: sz };
-                let sscl = ScePspFVector3 { x: 2.8, y: 2.8, z: 1.0 };
+                let sscl = ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 };
                 sys::sceGumTranslate(&spos);
                 sys::sceGumScale(&sscl);
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
-                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                    SHADOW_BLOB.len() as i32,
+                    VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    SHADOW_QUAD.len() as i32,
                     ptr::null_mut(),
-                    SHADOW_BLOB.as_ptr() as *const c_void,
+                    SHADOW_QUAD.as_ptr() as *const c_void,
                 );
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
-                tris += (SHADOW_BLOB.len() / 3) as u32;
+                tris += (SHADOW_QUAD.len() / 3) as u32;
                 }
             }
         }
@@ -2307,17 +2550,24 @@ impl SharedAssets {
             bi_cursor = run_end;
         }
 
-        // Deferred single-state ground blob shadow pass (ZERO mid-biped texture invalidations!)
+        // V4 Deferred single-state soft Gaussian alpha-textured ground contact shadow pass!
         {
             let mut shad_started = false;
             for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
-                if d2 > 22.0 * 22.0 {
+                if d2 > 24.0 * 24.0 {
                     continue;
                 }
                 if !shad_started {
-                    sys::sceGuDisable(GuState::Texture2D);
+                    ensure_shield_plasma_textures();
+                    sys::sceGuEnable(GuState::Texture2D);
                     sys::sceGuEnable(GuState::Blend);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+                    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, contact_shadow_ptr());
+                    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+                    sys::sceGuTexScale(1.0, 1.0);
                     sys::sceGuDepthMask(1);
                     sys::sceGumMatrixMode(MatrixMode::Model);
                     shad_started = true;
@@ -2328,14 +2578,15 @@ impl SharedAssets {
                 sys::sceGumTranslate(&spos);
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
-                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                    SHADOW_BLOB.len() as i32,
+                    VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    SHADOW_QUAD.len() as i32,
                     ptr::null_mut(),
-                    SHADOW_BLOB.as_ptr() as *const c_void,
+                    SHADOW_QUAD.as_ptr() as *const c_void,
                 );
-                tris += (SHADOW_BLOB.len() / 3) as u32;
+                tris += (SHADOW_QUAD.len() / 3) as u32;
             }
             if shad_started {
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 bound_tex = u16::MAX - 1;
@@ -2869,101 +3120,114 @@ impl SharedAssets {
             }
         }
 
-        // 4. Persistent Halo CE Ground Blood Stains (Red for Humans/Spartans, Blueish-Purple for Aliens) & Scorch Marks!
-        let mut bd_cnt = 0usize;
+        // 4. V4 Persistent Halo CE Textured Organic Blood Splatters (Human Crimson / Covenant Blue-Violet) & Charred Blast Scorches!
+        let mut blood_cnt = 0usize;
+        let mut scorch_cnt = 0usize;
         for d in &world.blood_decals {
             if !d.active { continue; }
             let dx = d.pos[0] - cam_pos[0];
             let dy = d.pos[1] - cam_pos[1];
             let dz = d.pos[2] - cam_pos[2];
             if dx * dx + dy * dy + dz * dz <= 42.0 * 42.0 {
-                bd_cnt += 1;
+                if d.kind == halo_sim::DECAL_SCORCH {
+                    scorch_cnt += 1;
+                } else {
+                    blood_cnt += 1;
+                }
             }
         }
-        if bd_cnt > 0 {
-            // 6-segment organic blood pool polygon (6 triangles = 18 verts per decal)
-            let verts = sys::sceGuGetMemory((bd_cnt * 18 * core::mem::size_of::<SimpleVert>()) as i32)
-                as *mut SimpleVert;
-            if !verts.is_null() {
-                sys::sceGuDisable(GuState::Texture2D);
-                sys::sceGuDisable(GuState::CullFace);
-                sys::sceGuEnable(GuState::Blend);
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-                sys::sceGuDepthMask(1);
-                sys::sceGumMatrixMode(MatrixMode::Model);
-                sys::sceGumLoadIdentity();
+        if blood_cnt + scorch_cnt > 0 {
+            ensure_shield_plasma_textures();
+            sys::sceGuEnable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+            sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+            sys::sceGuTexScale(1.0, 1.0);
+            sys::sceGuDepthMask(1);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+
+            for pass_scorch in [true, false] {
+                let pcnt = if pass_scorch { scorch_cnt } else { blood_cnt };
+                if pcnt == 0 {
+                    continue;
+                }
+                let verts = sys::sceGuGetMemory((pcnt * 6 * core::mem::size_of::<TexShadowVert>()) as i32)
+                    as *mut TexShadowVert;
+                if verts.is_null() {
+                    continue;
+                }
+                let tex_ptr = if pass_scorch { contact_shadow_ptr() } else { blood_splat_ptr() };
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, tex_ptr);
+                *tex_changes += 1;
                 let mut wi = 0usize;
                 for d in &world.blood_decals {
-                    if !d.active { continue; }
+                    if !d.active || (d.kind == halo_sim::DECAL_SCORCH) != pass_scorch {
+                        continue;
+                    }
                     let dx = d.pos[0] - cam_pos[0];
                     let dy = d.pos[1] - cam_pos[1];
                     let dz = d.pos[2] - cam_pos[2];
                     if dx * dx + dy * dy + dz * dz > 42.0 * 42.0 { continue; }
-                    // Build tangent basis orthogonal to surface normal so stains hug hills & slopes cleanly!
                     let n = d.normal;
                     let ref_v = if n[2].abs() < 0.9 { [0.0f32, 0.0, 1.0] } else { [1.0f32, 0.0, 0.0] };
                     let t1x = n[1] * ref_v[2] - n[2] * ref_v[1];
                     let t1y = n[2] * ref_v[0] - n[0] * ref_v[2];
                     let t1z = n[0] * ref_v[1] - n[1] * ref_v[0];
                     let t1l = psp_math::sqrtf_approx(t1x * t1x + t1y * t1y + t1z * t1z).max(1e-4);
-                    let u = [t1x / t1l, t1y / t1l, t1z / t1l];
-                    let v = [
-                        n[1] * u[2] - n[2] * u[1],
-                        n[2] * u[0] - n[0] * u[2],
-                        n[0] * u[1] - n[1] * u[0],
+                    let u0 = [t1x / t1l, t1y / t1l, t1z / t1l];
+                    let v0 = [
+                        n[1] * u0[2] - n[2] * u0[1],
+                        n[2] * u0[0] - n[0] * u0[2],
+                        n[0] * u0[1] - n[1] * u0[0],
                     ];
-                    let (c_center, c_edge) = match d.kind {
-                        halo_sim::DECAL_BLOOD_ALIEN => (0xE8D8_287Au32, 0x3898_1448u32), // Deep glowing Covenant blueish-purple blood!
-                        halo_sim::DECAL_SCORCH => (0xC814_1418u32, 0x0010_1014u32),      // Dark blast scorch
-                        _ => (0xE810_1298u32, 0x3808_0854u32),                           // Rich crimson Human/Spartan blood!
+                    let (sa, ca) = psp_math::sin_cos_approx(d.angle);
+                    let r = d.radius * if pass_scorch { 1.18 } else { 1.12 };
+                    let ux = (u0[0] * ca + v0[0] * sa) * r;
+                    let uy = (u0[1] * ca + v0[1] * sa) * r;
+                    let uz = (u0[2] * ca + v0[2] * sa) * r;
+                    let vx = (-u0[0] * sa + v0[0] * ca) * r;
+                    let vy = (-u0[1] * sa + v0[1] * ca) * r;
+                    let vz = (-u0[2] * sa + v0[2] * ca) * r;
+                    let col = match d.kind {
+                        halo_sim::DECAL_BLOOD_ALIEN => 0xF0E6_3884u32, // Vivid glowing Covenant blue-violet blood!
+                        halo_sim::DECAL_SCORCH => 0xD814_1312u32,      // Soft charred soot grenade/rocket crater!
+                        _ => 0xF012_149Cu32,                           // Rich crimson Human/Spartan blood splatter!
                     };
                     let cx = d.pos[0] + n[0] * 0.022;
                     let cy = d.pos[1] + n[1] * 0.022;
                     let cz = d.pos[2] + n[2] * 0.022;
-                    let vc = SimpleVert { color: c_center, x: cx, y: cy, z: cz };
-                    const LOBES: [f32; 6] = [1.0, 0.78, 1.12, 0.84, 1.06, 0.82];
-                    const COS60: f32 = 0.5;
-                    const SIN60: f32 = 0.866_025_4;
-                    let (mut s0, mut c0) = psp_math::sin_cos_approx(d.angle);
-                    for k in 0..6usize {
-                        let c1 = c0 * COS60 - s0 * SIN60;
-                        let s1 = s0 * COS60 + c0 * SIN60;
-                        let r0 = d.radius * LOBES[k];
-                        let r1 = d.radius * LOBES[(k + 1) % 6];
-                        let p0 = SimpleVert {
-                            color: c_edge,
-                            x: cx + (u[0] * c0 + v[0] * s0) * r0,
-                            y: cy + (u[1] * c0 + v[1] * s0) * r0,
-                            z: cz + (u[2] * c0 + v[2] * s0) * r0,
-                        };
-                        let p1 = SimpleVert {
-                            color: c_edge,
-                            x: cx + (u[0] * c1 + v[0] * s1) * r1,
-                            y: cy + (u[1] * c1 + v[1] * s1) * r1,
-                            z: cz + (u[2] * c1 + v[2] * s1) * r1,
-                        };
-                        verts.add(wi).write(vc);
-                        verts.add(wi + 1).write(p0);
-                        verts.add(wi + 2).write(p1);
-                        wi += 3;
-                        c0 = c1;
-                        s0 = s1;
-                    }
+                    let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: cx - ux - vx, y: cy - uy - vy, z: cz - uz - vz };
+                    let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: cx + ux - vx, y: cy + uy - vy, z: cz + uz - vz };
+                    let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: cx + ux + vx, y: cy + uy + vy, z: cz + uz + vz };
+                    let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: cx - ux + vx, y: cy - uy + vy, z: cz - uz + vz };
+                    verts.add(wi).write(q0);
+                    verts.add(wi + 1).write(q1);
+                    verts.add(wi + 2).write(q2);
+                    verts.add(wi + 3).write(q0);
+                    verts.add(wi + 4).write(q2);
+                    verts.add(wi + 5).write(q3);
+                    wi += 6;
                 }
                 if wi > 0 {
                     sys::sceGumDrawArray(
                         GuPrimitive::Triangles,
-                        VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
                         wi as i32,
                         ptr::null_mut(),
                         verts as *const c_void,
                     );
                     tris += (wi / 3) as u32;
                 }
-                sys::sceGuDepthMask(0);
-                sys::sceGuDisable(GuState::Blend);
-                sys::sceGuEnable(GuState::CullFace);
             }
+            sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            sys::sceGuDepthMask(0);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::CullFace);
         }
 
         sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
