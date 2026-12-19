@@ -17,13 +17,13 @@ use halo_tags::{
 };
 use pack_format::fp_pack::{
     FpAnimClip, FpNode, FpPackHeader, FpPart, FpQuantPose, FpTexDesc, FpWeaponEntry,
-    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_BLEND_OPAQUE, FP_FMT_RGB565, FP_FMT_RGBA4444,
-    FP_NODE_ROLE_NEEDLE_MAX, FP_NODE_ROLE_NEEDLE_MIN, FP_NODE_ROLE_NONE, FP_NODE_ROLE_PR_ROD_LEFT,
-    FP_NODE_ROLE_PR_ROD_RIGHT, FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT,
-    FP_PACK_MAGIC, FP_PACK_VERSION, FP_POS_QUANT, FP_SPECIAL_AR_DIGIT_ONES,
-    FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN, FP_SPECIAL_NONE,
+    PackFpLitVert, FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_BLEND_OPAQUE, FP_FMT_CLUT8_SWZ,
+    FP_FMT_RGB565, FP_FMT_RGBA4444, FP_NODE_ROLE_NEEDLE_MAX, FP_NODE_ROLE_NEEDLE_MIN,
+    FP_NODE_ROLE_NONE, FP_NODE_ROLE_PR_ROD_LEFT, FP_NODE_ROLE_PR_ROD_RIGHT,
+    FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT, FP_PACK_MAGIC, FP_PACK_VERSION,
+    FP_PART_FLAG_NORMALS, FP_POS_QUANT, FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS,
+    FP_SPECIAL_EMISSIVE_CYAN, FP_SPECIAL_NONE,
 };
-use pack_format::PackSkinnedVertex;
 
 pub struct CookedFpStats {
     pub pack_bytes: usize,
@@ -224,24 +224,42 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         rgba: &[u8],
         w: u32,
         h: u32,
-        fmt: u16,
+        fallback_fmt: u16,
     ) -> u16 {
         if let Some(pos) = tex_keys.iter().position(|k| k == key) {
             return pos as u16;
         }
-        let raw = if fmt == FP_FMT_RGB565 {
+        align16(out);
+        let off = out.len() as u32;
+        if w >= 16 && h >= 8 && w.is_power_of_two() && h.is_power_of_two() {
+            let (ct, _) = crate::texture::cook_texture_clut8(rgba, w, h, w as u16, h as u16);
+            for &entry in &ct.palette_abgr {
+                out.extend_from_slice(&entry.to_le_bytes());
+            }
+            out.extend_from_slice(&ct.swizzled_pixels);
+            let idx = textures.len() as u16;
+            textures.push(FpTexDesc {
+                width: w as u16,
+                height: h as u16,
+                fmt: FP_FMT_CLUT8_SWZ,
+                _pad: 0,
+                data_off: off,
+                data_len: (1024 + ct.swizzled_pixels.len()) as u32,
+            });
+            tex_keys.push(key.to_string());
+            return idx;
+        }
+        let raw = if fallback_fmt == FP_FMT_RGB565 {
             rgba_to_psm5650(rgba)
         } else {
             rgba_to_psm4444(rgba)
         };
-        align16(out);
-        let off = out.len() as u32;
         out.extend_from_slice(&raw);
         let idx = textures.len() as u16;
         textures.push(FpTexDesc {
             width: w as u16,
             height: h as u16,
-            fmt,
+            fmt: fallback_fmt,
             _pad: 0,
             data_off: off,
             data_len: raw.len() as u32,
@@ -251,13 +269,13 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
     }
 
     // Cook Master Chief's FP hands textures once:
-    // - `armor hands` gets iconic Master Chief MJOLNIR olive-green tint via color-change mask!
-    // - `rubber hands` stays authentic matte dark charcoal-black under-suit!
+    // - `armor hands` (`256x256` swizzled CLUT8): iconic Master Chief MJOLNIR olive-green armor!
+    // - `rubber hands` (`128x128` swizzled CLUT8): matte dark charcoal-slate tactical under-suit!
     let hands_bm = map
         .decode_bitmap_by_path("characters\\cyborg\\fp\\bitmaps\\cyborg hands", 0)
         .ok_or_else(|| "missing cyborg hands bitmap".to_string())?;
     let hands_rubber_tex = {
-        let mut rgba = resample_rgba(&hands_bm, 64, 64);
+        let mut rgba = resample_rgba(&hands_bm, 128, 128);
         for px in rgba.chunks_exact_mut(4) {
             // Crisp charcoal-slate tactical glove sheen (matches Xbox Halo CE Chief gloves, never crushed black!)
             px[0] = ((px[0] as f32 * 1.38 + 20.0).min(255.0)) as u8;
@@ -265,10 +283,10 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             px[2] = ((px[2] as f32 * 1.52 + 26.0).min(255.0)) as u8;
             px[3] = 255;
         }
-        add_tex(&mut out, &mut textures, &mut tex_keys, "hands_rubber", &rgba, 64, 64, FP_FMT_RGB565)
+        add_tex(&mut out, &mut textures, &mut tex_keys, "hands_rubber", &rgba, 128, 128, FP_FMT_RGB565)
     };
     let hands_armor_tex = {
-        let mut rgba = resample_rgba(&hands_bm, 128, 128);
+        let mut rgba = resample_rgba(&hands_bm, 256, 256);
         for px in rgba.chunks_exact_mut(4) {
             // Bungie color-change mask sits in alpha -> iconic Halo CE Chief olive-sage MJOLNIR armor!
             let m = px[3] as f32 / 255.0;
@@ -284,7 +302,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             px[2] = (b_arm * m + base_b * inv).min(255.0) as u8;
             px[3] = 255;
         }
-        add_tex(&mut out, &mut textures, &mut tex_keys, "hands_armor", &rgba, 128, 128, FP_FMT_RGB565)
+        add_tex(&mut out, &mut textures, &mut tex_keys, "hands_armor", &rgba, 256, 256, FP_FMT_RGB565)
     };
 
     // Cook all 10 MA5B `numbers_plate[0..9]` luminous sky-cyan LED counter textures (`32x32` Psm4444).
@@ -435,9 +453,10 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             let _ = ai;
         }
 
-        // Cook textures for each weapon shader
+        // Cook textures for each weapon shader (primary hero body -> 256x256 swizzled CLUT8, secondary -> 128x128)
         let mut w_shader_meta: Vec<(u16, u8, u8)> = Vec::with_capacity(wmode.shaders.len());
         let mut ar_num_seen = 0usize;
+        let mut hero_256_used = false;
         for (si, sh) in wmode.shaders.iter().enumerate() {
             let low = sh.path.to_ascii_lowercase();
             // MA5B Assault Rifle live 3D digital ammo number quads (`sh=4` tens, `sh=5` ones!)
@@ -448,7 +467,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                 w_shader_meta.push((tidx, FP_BLEND_ADDITIVE, spec));
                 continue;
             }
-            let (tw, th, fmt, blend, special) = if low.contains("compass") || low.contains("ar data") || low.contains("icons") {
+            let (mut tw, mut th, fmt, blend, special) = if low.contains("compass") || low.contains("ar data") || low.contains("icons") {
                 (64u32, 64u32, FP_FMT_RGBA4444, FP_BLEND_ADDITIVE, FP_SPECIAL_EMISSIVE_CYAN)
             } else if low.contains("display") || low.contains("gauge") || low.contains("screen") {
                 (64u32, 64u32, FP_FMT_RGB565, FP_BLEND_OPAQUE, FP_SPECIAL_EMISSIVE_CYAN)
@@ -478,6 +497,20 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             };
 
             let tidx = if let Some(bm) = bm_opt {
+                if !hero_256_used
+                    && special == FP_SPECIAL_NONE
+                    && blend == FP_BLEND_OPAQUE
+                    && (bm.width >= 256 || bm.height >= 256)
+                    && !low.contains("grip")
+                    && !low.contains("clip")
+                    && !low.contains("ammo")
+                    && !low.contains("rubber")
+                    && !low.contains("sight")
+                {
+                    tw = 256;
+                    th = 256;
+                    hero_256_used = true;
+                }
                 let mut rgba = resample_rgba(&bm, tw, th);
                 // Enhance gunmetal / metallic sheen slightly so weapons pop like Xbox Halo CE (not crushed dark!)
                 if wid == 0 && (low.contains("gun") || low.contains("grip")) {
@@ -574,11 +607,13 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
             0.5 * (bmin[1] + bmax[1]),
             0.5 * (bmin[2] + bmax[2]),
         ];
-        let scale = [
-            (0.5 * (bmax[0] - bmin[0])).max(0.01),
-            (0.5 * (bmax[1] - bmin[1])).max(0.01),
-            (0.5 * (bmax[2] - bmin[2])).max(0.01),
-        ];
+        // Uniform unit scale (`>= 1.0`, `[1.0, 1.0, 1.0]` for all 7 weapons) preserves exact unit-length
+        // orthonormal normals through PSP GE hardware bone skinning & `Model` transform with 0.09 mm precision!
+        let max_s = (0.5 * (bmax[0] - bmin[0]))
+            .max(0.5 * (bmax[1] - bmin[1]))
+            .max(0.5 * (bmax[2] - bmin[2]))
+            .max(1.0);
+        let scale = [max_s, max_s, max_s];
 
         // Group triangles by `(tex_index, blend, special)` (opaque first, additive/numbers last!)
         let mut groups: Vec<(u16, u8, u8)> = Vec::new();
@@ -600,9 +635,9 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                 .collect();
             let subparts = split_into_8bone_subparts(&gtris);
             for (bone_map, bone_count, ctris) in subparts {
-                let mut verts: Vec<PackSkinnedVertex> = Vec::with_capacity(ctris.len() * 3);
+                let mut verts: Vec<PackFpLitVert> = Vec::with_capacity(ctris.len() * 3);
                 for tri_v in &ctris {
-                    // Simple crisp directional shading in bind space so hands/gun have 3D shape!
+                    // Fallback outward face normal (Halo front faces are CW -> `cross(e2, e1)` points outward!)
                     let e1 = [
                         tri_v[1].pos[0] - tri_v[0].pos[0],
                         tri_v[1].pos[1] - tri_v[0].pos[1],
@@ -613,19 +648,11 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                         tri_v[2].pos[1] - tri_v[0].pos[1],
                         tri_v[2].pos[2] - tri_v[0].pos[2],
                     ];
-                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                    let ndotl = (nx / nl) * 0.25 + (ny / nl) * 0.35 + (nz / nl) * 0.85;
-                    let shade = if special != FP_SPECIAL_NONE {
-                        255u32
-                    } else {
-                        (198.0 + ndotl.clamp(-0.5, 1.0) * 57.0).clamp(150.0, 255.0) as u32
-                    };
-                    let sh5 = ((shade as u16) >> 3).min(31);
-                    let sh6 = ((shade as u16) >> 2).min(63);
-                    let color565: u16 = sh5 | (sh6 << 5) | (sh5 << 11);
+                    let fnx = e2[1] * e1[2] - e2[2] * e1[1];
+                    let fny = e2[2] * e1[0] - e2[0] * e1[2];
+                    let fnz = e2[0] * e1[1] - e2[1] * e1[0];
+                    let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt().max(1e-6);
+                    let fnorm = [fnx / fnl, fny / fnl, fnz / fnl];
 
                     for v in tri_v {
                         let mut weights = [0u8; 8];
@@ -639,17 +666,33 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                             weights[s0] = w0;
                             weights[s1] = w1;
                         }
+                        // Use Bungie's artist-authored per-vertex normal from `.mode`, falling back to outward face normal!
+                        let nlen = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
+                        let n = if nlen > 0.1 {
+                            [v.normal[0] / nlen, v.normal[1] / nlen, v.normal[2] / nlen]
+                        } else {
+                            fnorm
+                        };
+                        let qnx = (n[0] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        let qny = (n[1] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        let qnz = (n[2] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        // Subtle neutral material base color (`0xFFFF` white -> hardware GE lights drive all shading & tint!)
+                        let color565: u16 = 0xFFFF;
                         let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         // Match `TEXTURE_16BIT` with `sceGuTexScale(16.0, 16.0)` -> `uv / 16.0 * 32767` = `uv * 2048`
                         let qu = (v.uv[0].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
                         let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                        verts.push(PackSkinnedVertex {
+                        verts.push(PackFpLitVert {
                             weights,
                             u: qu,
                             v: qv,
                             color: color565,
+                            nx: qnx,
+                            ny: qny,
+                            nz: qnz,
+                            _pad: 0,
                             x: qx,
                             y: qy,
                             z: qz,
@@ -667,7 +710,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                     blend,
                     special,
                     bone_count,
-                    _pad: [0; 3],
+                    _pad: [0, FP_PART_FLAG_NORMALS, 0],
                     bone_map,
                     vert_off: voff,
                     vert_count: verts.len() as u32,

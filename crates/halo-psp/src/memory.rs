@@ -6,10 +6,11 @@ use psp::sys::{self, SceSysMemBlockTypes, SceSysMemPartitionId, SceUid};
 
 pub const MB: usize = 1024 * 1024;
 pub const KB: usize = 1024;
-/// Real PSP-3000 (`MEMSIZE=1`) safe boot map: 20 + 7 + 7 + 2 = 36 MB total
-/// (leaves ~10 MB free in user partition even under ARK-4 CFW + plugins, while comfortably
-/// fitting every mission arena allocation ~18.4 MB and largest BSP `a10/bsp5` 6.40 MB / `b30/bsp0` 6.25 MB!).
-pub const MISSION_ARENA_BYTES: usize = 20 * MB;
+/// Real PSP-3000 (`MEMSIZE=1`) safe boot map: 22 + 7 + 7 + 2 = 38 MB total
+/// (leaves ~10 MB free in user partition even under ARK-4 CFW + plugins after Checkpoint 2A freed
+/// 1.92 MiB of `.bss`, while comfortably fitting 256x256 FP textures, higher-LOD mipmapped shared
+/// packs, and largest BSP `a10/bsp5` 6.40 MB / `b30/bsp0` 6.25 MB!).
+pub const MISSION_ARENA_BYTES: usize = 22 * MB;
 pub const SECTION_SLOT_BYTES: usize = 7 * MB;
 /// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.75 MiB / `bloodgulch` 1.72 MiB),
 /// freeing ~6.4 MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
@@ -105,9 +106,9 @@ impl BootMemory {
                 net_compact: false,
             });
         }
-        // Intermediate PSP-3000 fallback (33.5 MB total) if heavy CFW plugins fragment user RAM
+        // Intermediate PSP-3000 fallback (34.5 MB total) if heavy CFW plugins fragment user RAM
         if let (Some(m), Some(a), Some(b), Some(d)) = (
-            MemBlock::alloc(b"halo_m_20\0", 20 * MB),
+            MemBlock::alloc(b"halo_m_21\0", 21 * MB),
             MemBlock::alloc(b"halo_a_65\0", 6656 * KB),
             MemBlock::alloc(b"halo_b_65\0", 6656 * KB),
             MemBlock::alloc(b"halo_d_15\0", 1536 * KB),

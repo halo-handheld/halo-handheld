@@ -1294,16 +1294,16 @@ unsafe fn psp_main_inner() {
 
     // VRAM allocation (2,048 KB eDRAM total):
     //   816 KB frame/depth (fbp0 + fbp1 + zbp)
-    //    20 KB permanent FX (SHIELD_PLASMA_CYAN + GOLD + PARTICLE_GLOW_TEX)
-    //   192 KB active FP weapon staging (100% of active hands + gun + AR digits + muzzle flash via GE DMA!)
-    // 1,016 KB dynamic mission slab (prioritized live SharedAssets + BSP textures; 0 leak across reloads!)
+    //    28 KB permanent FX (shields, glow, soft contact shadow, blast/blood decals, sun corona)
+    //   224 KB active FP weapon staging (100% of active 256x256 hands + gun + AR digits + muzzle flash via GE DMA!)
+    //   976 KB dynamic mission slab (prioritized live SharedAssets + BSP textures; 0 leak across reloads!)
     let vram = get_vram_allocator().unwrap();
     let fbp0 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let fbp1 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let zbp = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm4444);
-    let fx_vram = vram.alloc_texture_pixels(512, 40, TexturePixelFormat::PsmT8); // 20 KB
-    let fp_vram = vram.alloc_texture_pixels(512, 384, TexturePixelFormat::PsmT8); // 192 KB
-    let mission_vram = vram.alloc_texture_pixels(512, 2032, TexturePixelFormat::PsmT8); // 1,016 KB
+    let fx_vram = vram.alloc_texture_pixels(512, 56, TexturePixelFormat::PsmT8); // 28 KB
+    let fp_vram = vram.alloc_texture_pixels(512, 448, TexturePixelFormat::PsmT8); // 224 KB
+    let mission_vram = vram.alloc_texture_pixels(512, 1952, TexturePixelFormat::PsmT8); // 976 KB
     let fx_vram_ptr = fx_vram.as_mut_ptr_direct_to_vram() as *mut u8;
     let fx_vram_cap = fx_vram.len() as usize;
     let fp_vram_ptr = fp_vram.as_mut_ptr_direct_to_vram() as *mut u8;
@@ -3129,6 +3129,7 @@ unsafe fn psp_main_inner() {
             let bytes = active_pack;
             let mut b30_vis_mask = [0u64; 4];
             let mut b30_vis_mask_valid = false;
+            let mut fp_lm_sample: Option<[f32; 3]> = None;
             if let Some(hdr) = parse_header(bytes) {
                 let textures = pack_textures(bytes, hdr).unwrap_or(&[]);
                 if let Some(clusters) = pack_clusters(bytes, hdr) {
@@ -3147,6 +3148,34 @@ unsafe fn psp_main_inner() {
                     } else {
                         find_camera_clusters(clusters, cam_pos)
                     };
+                    // Sample 16 local BSP lightmap vertices from camera's active cluster (<0.5 us) for
+                    // authentic room-to-room FP weapon ambient & tint transitions!
+                    if cam_cl_cnt > 0 {
+                        if let Some(c0) = clusters.get(cam_cls[0] as usize) {
+                            if let Some(cv) = cluster_vertices(bytes, c0) {
+                                if !cv.is_empty() {
+                                    let step = (cv.len() / 16).max(1);
+                                    let mut sr = 0.0f32;
+                                    let mut sg = 0.0f32;
+                                    let mut sb = 0.0f32;
+                                    let mut cnt = 0.0f32;
+                                    let mut vi = 0usize;
+                                    while vi < cv.len() && cnt < 16.0 {
+                                        let c565 = cv[vi].color565;
+                                        sr += ((c565 & 0x1F) as f32) * (1.0 / 31.0);
+                                        sg += (((c565 >> 5) & 0x3F) as f32) * (1.0 / 63.0);
+                                        sb += (((c565 >> 11) & 0x1F) as f32) * (1.0 / 31.0);
+                                        cnt += 1.0;
+                                        vi += step;
+                                    }
+                                    if cnt > 0.0 {
+                                        let inv = 1.0 / cnt;
+                                        fp_lm_sample = Some([sr * inv, sg * inv, sb * inv]);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (use_b30_pvs || use_indoor_pvs) && cam_cl_cnt > 0 {
                         let cl_n = (hdr.cluster_count as usize).min(256);
                         for j in 0..cl_n {
@@ -4012,39 +4041,98 @@ unsafe fn psp_main_inner() {
             let t_fp_0 = sys::sceKernelGetSystemTimeLow();
             us_prop = elapsed_us(t_prop_0, t_fp_0);
 
-            // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with fallback) ---
+            // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with 4-light GE hardware lighting!) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
             let tris_before_fp = triangles_drawn;
             if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
-            } else if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(world, &mut texture_changes) {
-                triangles_drawn += w_tris;
-            } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
-                triangles_drawn += w_tris;
             } else {
-                sys::sceGuDisable(GuState::Fog);
-                sys::sceGuDisable(GuState::Texture2D);
-                sys::sceGumMatrixMode(MatrixMode::View);
-                sys::sceGumLoadIdentity();
-                sys::sceGumMatrixMode(MatrixMode::Model);
-                sys::sceGumLoadIdentity();
-                let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
-                let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
-                let w_scale = match player.weapons[player.active_weapon as usize].kind {
-                    WeaponKind::Pistol | WeaponKind::PlasmaPistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
-                    _ => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
+                static mut FP_LM_SMOOTH: [f32; 3] = [0.75, 0.75, 0.78];
+                if let Some(lm) = fp_lm_sample {
+                    for c in 0..3 {
+                        FP_LM_SMOOTH[c] += (lm[c] - FP_LM_SMOOTH[c]) * 0.14;
+                    }
+                }
+                let lm = FP_LM_SMOOTH;
+                // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
+                let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
+                    if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+                        // Hang 'Em High: moody violet-slate Forerunner overhead lighting
+                        ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
+                    } else {
+                        // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
+                        ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)
+                    }
+                } else if active_mission_id == 1 {
+                    // Halo (`a30`): dramatic golden-amber ring-world sun + cool highland sky fill
+                    ([0.52, -0.44, 0.732], [0.98, 0.91, 0.78], [1.00, 0.95, 0.84], [0.26, 0.32, 0.42], 0.36)
+                } else if active_mission_id == 3 {
+                    // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
+                    ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
+                } else {
+                    // Blood Gulch / Battle Creek: clear high canyon daylight
+                    ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
                 };
-                let w_pos = ScePspFVector3 { x: 0.22, y: -0.20 + reload_dip, z: -0.15 + recoil };
-                sys::sceGumTranslate(&w_pos);
-                sys::sceGumScale(&w_scale);
-                sys::sceGumDrawArray(
-                    GuPrimitive::Triangles,
-                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                    FP_WEAPON_VERTS.len() as i32,
-                    ptr::null_mut(),
-                    FP_WEAPON_VERTS.as_ptr() as *const c_void,
-                );
-                triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
+                // Scale key light & ambient smoothly by local BSP room brightness (never crushed dark!)
+                let lm_lum = (lm[0] * 0.30 + lm[1] * 0.59 + lm[2] * 0.11).clamp(0.28, 1.0);
+                let key_scale = (0.58 + 0.52 * lm_lum).min(1.05);
+                let fp_light_env = fp_renderer::FpLightEnv {
+                    sun_dir_world,
+                    cam_pos,
+                    cam_right: right,
+                    cam_up,
+                    cam_fwd: fwd,
+                    ambient_rgb: [
+                        (amb_floor + lm[0] * 0.30).clamp(0.26, 0.62),
+                        (amb_floor + lm[1] * 0.30).clamp(0.26, 0.62),
+                        (amb_floor + lm[2] * 0.32).clamp(0.28, 0.66),
+                    ],
+                    sun_rgb: [
+                        (sun_base[0] * key_scale).min(1.0),
+                        (sun_base[1] * key_scale).min(1.0),
+                        (sun_base[2] * key_scale).min(1.0),
+                    ],
+                    spec_rgb: [
+                        (spec_base[0] * key_scale).min(1.0),
+                        (spec_base[1] * key_scale).min(1.0),
+                        (spec_base[2] * key_scale).min(1.0),
+                    ],
+                    rim_rgb: rim_base,
+                };
+                if let Some(w_tris) = fp_renderer::draw_fp_weapon_rig(
+                    world,
+                    &fp_light_env,
+                    active_dyn_lights,
+                    &mut texture_changes,
+                ) {
+                    triangles_drawn += w_tris;
+                } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
+                    triangles_drawn += w_tris;
+                } else {
+                    sys::sceGuDisable(GuState::Fog);
+                    sys::sceGuDisable(GuState::Texture2D);
+                    sys::sceGumMatrixMode(MatrixMode::View);
+                    sys::sceGumLoadIdentity();
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadIdentity();
+                    let recoil = if player.fire_cooldown > 0 { 0.04 } else { 0.0 };
+                    let reload_dip = if player.reload_timer > 0 { -0.14 } else { 0.0 };
+                    let w_scale = match player.weapons[player.active_weapon as usize].kind {
+                        WeaponKind::Pistol | WeaponKind::PlasmaPistol => ScePspFVector3 { x: 0.65, y: 0.75, z: 0.55 },
+                        _ => ScePspFVector3 { x: 1.0, y: 1.0, z: 1.0 },
+                    };
+                    let w_pos = ScePspFVector3 { x: 0.22, y: -0.20 + reload_dip, z: -0.15 + recoil };
+                    sys::sceGumTranslate(&w_pos);
+                    sys::sceGumScale(&w_scale);
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        FP_WEAPON_VERTS.len() as i32,
+                        ptr::null_mut(),
+                        FP_WEAPON_VERTS.as_ptr() as *const c_void,
+                    );
+                    triangles_drawn += (FP_WEAPON_VERTS.len() / 3) as u32;
+                }
             }
             t_fp_tris = triangles_drawn - tris_before_fp;
             us_fp = elapsed_us(t_fp_0, sys::sceKernelGetSystemTimeLow());

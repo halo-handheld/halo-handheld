@@ -18,6 +18,31 @@ pub const FP_POS_DEQUANT: f32 = 1.0 / 16384.0;
 
 pub const FP_FMT_RGB565: u16 = 0;
 pub const FP_FMT_RGBA4444: u16 = 1;
+/// Pre-swizzled PSP `PsmT8` (CLUT8) texture with full 32-bit `ABGR8888` palette:
+/// layout at `data_off` is `[1024 B ABGR8888 CLUT][swizzled 8-bit pixels]`.
+pub const FP_FMT_CLUT8_SWZ: u16 = 2;
+
+/// `FpPart::_pad[1]` flag: vertex buffer stores 24-byte `PackFpLitVert` with `NORMAL_8BIT` for PSP GE lighting.
+pub const FP_PART_FLAG_NORMALS: u8 = 1 << 0;
+
+/// 24-byte PSP GE hardware-skinned + hardware-lit FP vertex:
+/// `WEIGHT_8BIT | WEIGHTS8 | TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`.
+/// Note: `_pad` aligns `x: i16` to 2 bytes after the 3-byte `NORMAL_8BIT` attribute (exact PSP GE rule).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackFpLitVert {
+    pub weights: [u8; 8],
+    pub u: i16,
+    pub v: i16,
+    pub color: u16,
+    pub nx: i8,
+    pub ny: i8,
+    pub nz: i8,
+    pub _pad: u8,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
 
 pub const FP_BLEND_OPAQUE: u8 = 0;
 pub const FP_BLEND_ALPHA: u8 = 1;
