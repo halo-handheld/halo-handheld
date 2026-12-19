@@ -3744,6 +3744,11 @@ unsafe fn psp_main_inner() {
                                     || (cl.aabb_max[1] - cl.aabb_min[1]) > 180.0;
                                 let cl_clip_margin = if is_giant_cl { near_plane + 18.0 } else { near_plane + 1.2 };
                                 let cl_safe_d = if is_giant_cl { 18.0f32 } else { 1.15f32 };
+                                let is_water_shimmer = is_outdoor
+                                    && b.preset == SurfacePreset::AlphaBlend as u8
+                                    && active_mission_id != pack_format::campaign::HANG_EM_HIGH_MISSION_ID
+                                    && active_mission_id != pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                                    && b.real_tri_count() <= 320;
                                 if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, cl_clip_margin) {
                                     triangles_drawn += near_clip::draw_clipped_pack_batch(
                                         verts, b.is_strip(), b.real_tri_count(), cl.center, cl.scale, &frustum.planes, cl_safe_d,
@@ -3767,6 +3772,34 @@ unsafe fn psp_main_inner() {
                                         verts.as_ptr() as *const c_void,
                                     );
                                     triangles_drawn += b.real_tri_count();
+                                    // V6B-1: Dual-layer counter-scrolling sunlit specular water shimmer!
+                                    if is_water_shimmer {
+                                        let t_sec = (world.tick_count as f32) * (1.0 / 30.0);
+                                        let (base_u, base_v) = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                                            ((t_sec * 0.03) % 1.0, (t_sec * 0.18) % 1.0)
+                                        } else {
+                                            ((t_sec * 0.06) % 1.0, (t_sec * 0.04) % 1.0)
+                                        };
+                                        let sh_u = (1.37 - base_u * 0.78) % 1.0;
+                                        let sh_v = (base_v * 1.32 + 0.23) % 1.0;
+                                        sys::sceGuTexScale(46.0, 46.0);
+                                        sys::sceGuTexOffset(sh_u, sh_v);
+                                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, 0x002C_343A, 0x00FF_FFFF);
+                                        sys::sceGuDrawArray(
+                                            prim,
+                                            VertexType::TEXTURE_16BIT
+                                                | VertexType::COLOR_5650
+                                                | VertexType::VERTEX_16BIT
+                                                | VertexType::TRANSFORM_3D,
+                                            verts.len() as i32,
+                                            ptr::null_mut(),
+                                            verts.as_ptr() as *const c_void,
+                                        );
+                                        triangles_drawn += b.real_tri_count();
+                                        sys::sceGuTexScale(32.0, 32.0);
+                                        sys::sceGuTexOffset(base_u, base_v);
+                                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                                    }
                                 }
                             }
                         }
@@ -4089,6 +4122,25 @@ unsafe fn psp_main_inner() {
             }
             let t_fp_0 = sys::sceKernelGetSystemTimeLow();
             us_prop = elapsed_us(t_prop_0, t_fp_0);
+
+            // V6B-2: Live Projected Helmet Flashlight Spotlight onto nearby BSP walls/floors!
+            if player.flashlight
+                && !hs_cam_active
+                && !world.hs_vm.cinematic_active
+                && !in_death_cam
+                && !world.hs_vm.player_in_cryotube
+                && !col_world.tris.is_empty()
+            {
+                if let Some(fhit) = raycast_world(cam_pos, fwd, 18.0, col_world) {
+                    triangles_drawn += models::draw_flashlight_spot(
+                        fhit.point,
+                        fhit.normal,
+                        fhit.t,
+                        is_outdoor,
+                        sky_abgr,
+                    );
+                }
+            }
 
             // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
             if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active && !world.hs_vm.player_in_cryotube && cam_pos[2] > -2.0 {

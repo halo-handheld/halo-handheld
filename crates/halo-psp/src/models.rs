@@ -697,6 +697,380 @@ pub unsafe fn draw_outdoor_sun_flare(
     10
 }
 
+/// V6B-2: Live Projected Helmet Flashlight Spotlight onto BSP walls/floors (1 raycast + 4 tris in 1 GE call!).
+pub unsafe fn draw_flashlight_spot(
+    hit_pos: [f32; 3],
+    hit_normal: [f32; 3],
+    dist: f32,
+    is_outdoor: bool,
+    fog_abgr: u32,
+) -> u32 {
+    if dist < 0.45 || dist > 18.0 {
+        return 0;
+    }
+    let att = (1.0 - (dist / 18.0)).clamp(0.0, 1.0);
+    let strength = att * att * if is_outdoor { 0.34 } else { 0.68 };
+    if strength < 0.02 {
+        return 0;
+    }
+    let verts = sys::sceGuGetMemory((12 * core::mem::size_of::<TexShadowVert>()) as i32)
+        as *mut TexShadowVert;
+    if verts.is_null() {
+        return 0;
+    }
+    let n = hit_normal;
+    let ref_v = if n[2].abs() < 0.9 { [0.0f32, 0.0, 1.0] } else { [1.0f32, 0.0, 0.0] };
+    let t1x = n[1] * ref_v[2] - n[2] * ref_v[1];
+    let t1y = n[2] * ref_v[0] - n[0] * ref_v[2];
+    let t1z = n[0] * ref_v[1] - n[1] * ref_v[0];
+    let t1l = psp_math::sqrtf_approx(t1x * t1x + t1y * t1y + t1z * t1z).max(1e-4);
+    let u = [t1x / t1l, t1y / t1l, t1z / t1l];
+    let v = [
+        n[1] * u[2] - n[2] * u[1],
+        n[2] * u[0] - n[0] * u[2],
+        n[0] * u[1] - n[1] * u[0],
+    ];
+    let cx = hit_pos[0] + n[0] * 0.032;
+    let cy = hit_pos[1] + n[1] * 0.032;
+    let cz = hit_pos[2] + n[2] * 0.032;
+    let r_out = (0.72 + dist * 0.19).min(3.5);
+    let r_in = r_out * 0.44;
+    let a_out = ((strength * 255.0).clamp(0.0, 215.0) as u32) << 24;
+    let a_in = (((strength * 1.15).min(0.82) * 255.0) as u32) << 24;
+    // Cool Halo UNSC halogen beam (outer cyan-white spill + crisp bright inner hotspot)
+    let layers: [(f32, u32); 2] = [
+        (r_out, a_out | 0x00FF_DCF0),
+        (r_in, a_in | 0x00FF_F4FF),
+    ];
+    let mut wi = 0usize;
+    for &(rad, col) in &layers {
+        let ux = u[0] * rad;
+        let uy = u[1] * rad;
+        let uz = u[2] * rad;
+        let vx = v[0] * rad;
+        let vy = v[1] * rad;
+        let vz = v[2] * rad;
+        let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: cx - ux - vx, y: cy - uy - vy, z: cz - uz - vz };
+        let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: cx + ux - vx, y: cy + uy - vy, z: cz + uz - vz };
+        let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: cx + ux + vx, y: cy + uy + vy, z: cz + uz + vz };
+        let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: cx - ux + vx, y: cy - uy + vy, z: cz - uz + vz };
+        verts.add(wi).write(q0);
+        verts.add(wi + 1).write(q1);
+        verts.add(wi + 2).write(q2);
+        verts.add(wi + 3).write(q0);
+        verts.add(wi + 4).write(q2);
+        verts.add(wi + 5).write(q3);
+        wi += 6;
+    }
+
+    ensure_shield_plasma_textures();
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Dither);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+    sys::sceGuDepthMask(1);
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+    sys::sceGuTexFlush();
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGuTexOffset(0.0, 0.0);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    sys::sceGumDrawArray(
+        GuPrimitive::Triangles,
+        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+        wi as i32,
+        ptr::null_mut(),
+        verts as *const c_void,
+    );
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+    sys::sceGuDepthMask(0);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::Dither);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+    4
+}
+
+/// V7-1: Render-only ejecting spinning brass shell casings & rising muzzle gunsmoke wisps
+/// (zero `World` struct overhead, zero checkpoint/sim determinism impact!).
+#[derive(Clone, Copy)]
+struct ShellCasing {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    spin: f32,
+    spin_vel: f32,
+    ttl: u8,
+}
+
+impl ShellCasing {
+    const EMPTY: Self = Self { pos: [0.0; 3], vel: [0.0; 3], spin: 0.0, spin_vel: 0.0, ttl: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct SmokeWisp {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    size: f32,
+    ttl: u8,
+    max_ttl: u8,
+}
+
+impl SmokeWisp {
+    const EMPTY: Self = Self { pos: [0.0; 3], vel: [0.0; 3], size: 0.0, ttl: 0, max_ttl: 1 };
+}
+
+const MAX_SHELL_CASINGS: usize = 24;
+const MAX_SMOKE_WISPS: usize = 16;
+static mut SHELL_CASINGS: [ShellCasing; MAX_SHELL_CASINGS] = [ShellCasing::EMPTY; MAX_SHELL_CASINGS];
+static mut SHELL_CURSOR: usize = 0;
+static mut MUZZLE_SMOKE: [SmokeWisp; MAX_SMOKE_WISPS] = [SmokeWisp::EMPTY; MAX_SMOKE_WISPS];
+static mut SMOKE_CURSOR: usize = 0;
+static mut VFX_LAST_TICK: u32 = u32::MAX;
+static mut VFX_LAST_WEAP: u8 = u8::MAX;
+static mut VFX_LAST_MAG: u16 = 0;
+static mut VFX_RNG: u32 = 0x51A7_C0DE;
+
+#[inline]
+unsafe fn vfx_next_f() -> f32 {
+    VFX_RNG = VFX_RNG.wrapping_mul(1664525).wrapping_add(1013904223);
+    ((VFX_RNG >> 8) as f32) * (1.0 / 16777216.0)
+}
+
+unsafe fn step_and_draw_weapon_vfx(
+    world: &World,
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    fog_abgr: u32,
+) -> u32 {
+    let p = world.player();
+    let wslot = p.weapons[p.active_weapon as usize];
+    let wk = wslot.kind;
+    let wk_id = wk as u8;
+    let is_ballistic = matches!(wk, WeaponKind::AssaultRifle | WeaponKind::Pistol | WeaponKind::SniperRifle);
+
+    // Step simulation once per game tick (never double-steps when paused!)
+    if VFX_LAST_TICK != world.tick_count {
+        let reset = VFX_LAST_TICK == u32::MAX || world.tick_count < VFX_LAST_TICK || world.tick_count - VFX_LAST_TICK > 30;
+        if reset {
+            SHELL_CASINGS = [ShellCasing::EMPTY; MAX_SHELL_CASINGS];
+            MUZZLE_SMOKE = [SmokeWisp::EMPTY; MAX_SMOKE_WISPS];
+        } else {
+            // Spawn 1 spinning brass casing + 1 rising barrel gunsmoke wisp per fired ballistic round!
+            if is_ballistic
+                && !p.scoped
+                && p.zoom_level == 0
+                && world.biped_vehicle(world.player_index).is_none()
+                && p.reload_timer == 0
+                && VFX_LAST_WEAP == wk_id
+                && wslot.mag_ammo < VFX_LAST_MAG
+            {
+                let jitter_r = (vfx_next_f() - 0.5) * 0.45;
+                let jitter_u = (vfx_next_f() - 0.5) * 0.35;
+                let ej_pos = [
+                    cam_pos[0] + cam_fwd[0] * 0.42 + cam_right[0] * 0.19 - cam_up[0] * 0.11,
+                    cam_pos[1] + cam_fwd[1] * 0.42 + cam_right[1] * 0.19 - cam_up[1] * 0.11,
+                    cam_pos[2] + cam_fwd[2] * 0.42 + cam_right[2] * 0.19 - cam_up[2] * 0.11,
+                ];
+                let r_spd = 1.95 + jitter_r;
+                let u_spd = 1.15 + jitter_u;
+                let f_spd = 0.35;
+                SHELL_CASINGS[SHELL_CURSOR % MAX_SHELL_CASINGS] = ShellCasing {
+                    pos: ej_pos,
+                    vel: [
+                        p.vel[0] + cam_right[0] * r_spd + cam_up[0] * u_spd + cam_fwd[0] * f_spd,
+                        p.vel[1] + cam_right[1] * r_spd + cam_up[1] * u_spd + cam_fwd[1] * f_spd,
+                        p.vel[2] + cam_right[2] * r_spd + cam_up[2] * u_spd + cam_fwd[2] * f_spd,
+                    ],
+                    spin: vfx_next_f() * 6.28,
+                    spin_vel: 0.42 + vfx_next_f() * 0.38,
+                    ttl: 24,
+                };
+                SHELL_CURSOR = SHELL_CURSOR.wrapping_add(1);
+
+                let m_pos = [
+                    cam_pos[0] + cam_fwd[0] * 0.68 + cam_right[0] * 0.13 - cam_up[0] * 0.09,
+                    cam_pos[1] + cam_fwd[1] * 0.68 + cam_right[1] * 0.13 - cam_up[1] * 0.09,
+                    cam_pos[2] + cam_fwd[2] * 0.68 + cam_right[2] * 0.13 - cam_up[2] * 0.09,
+                ];
+                MUZZLE_SMOKE[SMOKE_CURSOR % MAX_SMOKE_WISPS] = SmokeWisp {
+                    pos: m_pos,
+                    vel: [
+                        p.vel[0] * 0.25 + cam_fwd[0] * 0.35 + cam_right[0] * (jitter_r * 0.4),
+                        p.vel[1] * 0.25 + cam_fwd[1] * 0.35 + cam_right[1] * (jitter_r * 0.4),
+                        p.vel[2] * 0.25 + cam_fwd[2] * 0.35 + 0.42,
+                    ],
+                    size: 0.045,
+                    ttl: 16,
+                    max_ttl: 16,
+                };
+                SMOKE_CURSOR = SMOKE_CURSOR.wrapping_add(1);
+            }
+
+            const DT: f32 = 1.0 / 30.0;
+            for sc in (&mut *(&raw mut SHELL_CASINGS)).iter_mut() {
+                if sc.ttl == 0 { continue; }
+                sc.pos[0] += sc.vel[0] * DT;
+                sc.pos[1] += sc.vel[1] * DT;
+                sc.pos[2] += sc.vel[2] * DT;
+                sc.vel[2] -= 9.5 * DT;
+                sc.spin += sc.spin_vel;
+                sc.ttl -= 1;
+            }
+            for sw in (&mut *(&raw mut MUZZLE_SMOKE)).iter_mut() {
+                if sw.ttl == 0 { continue; }
+                sw.pos[0] += sw.vel[0] * DT;
+                sw.pos[1] += sw.vel[1] * DT;
+                sw.pos[2] += sw.vel[2] * DT;
+                sw.vel[0] *= 0.90;
+                sw.vel[1] *= 0.90;
+                sw.vel[2] = sw.vel[2] * 0.92 + 0.04;
+                sw.size += 0.008;
+                sw.ttl -= 1;
+            }
+        }
+        VFX_LAST_TICK = world.tick_count;
+        VFX_LAST_WEAP = wk_id;
+        VFX_LAST_MAG = wslot.mag_ammo;
+    }
+
+    let mut tris = 0u32;
+
+    // 1. Draw spinning brass shell casings (1 batched untextured draw, gleaming gold-brass highlights!)
+    let mut sh_cnt = 0usize;
+    for sc in (&*(&raw const SHELL_CASINGS)).iter() {
+        if sc.ttl > 0 { sh_cnt += 1; }
+    }
+    if sh_cnt > 0 {
+        let verts = sys::sceGuGetMemory((sh_cnt * 6 * core::mem::size_of::<SimpleVert>()) as i32) as *mut SimpleVert;
+        if !verts.is_null() {
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            let mut wi = 0usize;
+            for sc in (&*(&raw const SHELL_CASINGS)).iter() {
+                if sc.ttl == 0 { continue; }
+                let (sa, ca) = psp_math::sin_cos_approx(sc.spin);
+                // Elongated spinning 7.62mm brass casing silhouette (`0.022 x 0.0075 wu`)
+                let lx = (cam_right[0] * ca + cam_up[0] * sa) * 0.014;
+                let ly = (cam_right[1] * ca + cam_up[1] * sa) * 0.014;
+                let lz = (cam_right[2] * ca + cam_up[2] * sa) * 0.014;
+                let wx = (-cam_right[0] * sa + cam_up[0] * ca) * 0.0045;
+                let wy = (-cam_right[1] * sa + cam_up[1] * ca) * 0.0045;
+                let wz = (-cam_right[2] * sa + cam_up[2] * ca) * 0.0045;
+                let glint = 0.65 + 0.35 * ca.abs();
+                let cr = (248.0 * glint) as u32;
+                let cg = (202.0 * glint) as u32;
+                let cb = (86.0 * glint) as u32;
+                let c_hi = 0xFF00_0000 | (cb << 16) | (cg << 8) | cr;
+                let c_lo = 0xFF28_6C94u32;
+                let [x, y, z] = sc.pos;
+                let v0 = SimpleVert { color: c_hi, x: x - lx - wx, y: y - ly - wy, z: z - lz - wz };
+                let v1 = SimpleVert { color: c_hi, x: x + lx - wx, y: y + ly - wy, z: z + lz - wz };
+                let v2 = SimpleVert { color: c_lo, x: x + lx + wx, y: y + ly + wy, z: z + lz + wz };
+                let v3 = SimpleVert { color: c_lo, x: x - lx + wx, y: y - ly + wy, z: z - lz + wz };
+                verts.add(wi).write(v0);
+                verts.add(wi + 1).write(v1);
+                verts.add(wi + 2).write(v2);
+                verts.add(wi + 3).write(v0);
+                verts.add(wi + 4).write(v2);
+                verts.add(wi + 5).write(v3);
+                wi += 6;
+            }
+            if wi > 0 {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    wi as i32,
+                    ptr::null_mut(),
+                    verts as *const c_void,
+                );
+                tris += (wi / 3) as u32;
+            }
+            sys::sceGuEnable(GuState::CullFace);
+        }
+    }
+
+    // 2. Draw soft rising gunsmoke wisps (alpha-blended `PARTICLE_GLOW_TEX` in eDRAM!)
+    let mut sm_cnt = 0usize;
+    for sw in (&*(&raw const MUZZLE_SMOKE)).iter() {
+        if sw.ttl > 0 { sm_cnt += 1; }
+    }
+    if sm_cnt > 0 {
+        let verts = sys::sceGuGetMemory((sm_cnt * 6 * core::mem::size_of::<TexShadowVert>()) as i32) as *mut TexShadowVert;
+        if !verts.is_null() {
+            ensure_shield_plasma_textures();
+            sys::sceGuEnable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::CullFace);
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+            sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+            sys::sceGuTexFlush();
+            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+            sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+            sys::sceGuTexScale(1.0, 1.0);
+            sys::sceGuTexOffset(0.0, 0.0);
+            sys::sceGuDepthMask(1);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+            let mut wi = 0usize;
+            for sw in (&*(&raw const MUZZLE_SMOKE)).iter() {
+                if sw.ttl == 0 { continue; }
+                let life = (sw.ttl as f32) / (sw.max_ttl.max(1) as f32);
+                let a = ((life * 68.0).clamp(0.0, 72.0) as u32) << 24;
+                let col = a | 0x00D8_D4CC;
+                let s = sw.size;
+                let rx = cam_right[0] * s;
+                let ry = cam_right[1] * s;
+                let rz = cam_right[2] * s;
+                let ux = cam_up[0] * s;
+                let uy = cam_up[1] * s;
+                let uz = cam_up[2] * s;
+                let [x, y, z] = sw.pos;
+                let v0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
+                let v1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
+                let v2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
+                let v3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: x - rx + ux, y: y - ry + uy, z: z - rz + uz };
+                verts.add(wi).write(v0);
+                verts.add(wi + 1).write(v1);
+                verts.add(wi + 2).write(v2);
+                verts.add(wi + 3).write(v0);
+                verts.add(wi + 4).write(v2);
+                verts.add(wi + 5).write(v3);
+                wi += 6;
+            }
+            if wi > 0 {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    wi as i32,
+                    ptr::null_mut(),
+                    verts as *const c_void,
+                );
+                tris += (wi / 3) as u32;
+            }
+            sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            sys::sceGuDepthMask(0);
+            sys::sceGuDisable(GuState::Blend);
+            sys::sceGuEnable(GuState::CullFace);
+            sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+        }
+    }
+    tris
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RigidPose {
     rot: [f32; 4],
@@ -3286,12 +3660,18 @@ impl SharedAssets {
             }
         }
 
-        // 3. Step 3.10: Particles (up to 256 active, drawn as feathered radial glow billboards — never hard squares!)
+        // 3. Step 3.10 + V7: Particles (velocity-stretched ricochet spark streaks, soft glow puffs + rocket/needle aura!)
         let mut p_cnt = 0usize;
         for pt in &world.particles {
             if pt.active { p_cnt += 1; }
         }
-        if p_cnt > 0 {
+        let mut extra_proj_glow = 0usize;
+        for p in &world.projectiles {
+            if p.active && matches!(p.kind, ProjectileKind::Rocket | ProjectileKind::Needle) {
+                extra_proj_glow += 2;
+            }
+        }
+        if p_cnt + extra_proj_glow > 0 {
             #[repr(C)]
             #[derive(Clone, Copy)]
             struct GlowVert {
@@ -3302,7 +3682,7 @@ impl SharedAssets {
                 y: f32,
                 z: f32,
             }
-            let verts = sys::sceGuGetMemory((p_cnt * 6 * core::mem::size_of::<GlowVert>()) as i32)
+            let verts = sys::sceGuGetMemory(((p_cnt + extra_proj_glow) * 6 * core::mem::size_of::<GlowVert>()) as i32)
                 as *mut GlowVert;
             if !verts.is_null() {
                 ensure_shield_plasma_textures();
@@ -3336,12 +3716,32 @@ impl SharedAssets {
                     let near_sc = if dist < 1.5 { (dist / 1.5).max(0.25) } else { 1.0 };
                     let s = pt.size * 1.45 * near_sc;
                     let c = pt.color_abgr;
-                    let rx = cam_right[0] * s;
-                    let ry = cam_right[1] * s;
-                    let rz = cam_right[2] * s;
-                    let ux = cam_up[0] * s;
-                    let uy = cam_up[1] * s;
-                    let uz = cam_up[2] * s;
+                    // V7-2: Stretch fast spark particles along their screen-projected velocity vector into crisp ricochet streaks!
+                    let v2 = pt.vel[0] * pt.vel[0] + pt.vel[1] * pt.vel[1] + pt.vel[2] * pt.vel[2];
+                    let (rx, ry, rz, ux, uy, uz) = if v2 > 6.5 && pt.size <= 0.11 {
+                        let vr = pt.vel[0] * cam_right[0] + pt.vel[1] * cam_right[1] + pt.vel[2] * cam_right[2];
+                        let vu = pt.vel[0] * cam_up[0] + pt.vel[1] * cam_up[1] + pt.vel[2] * cam_up[2];
+                        let vp2 = vr * vr + vu * vu;
+                        if vp2 > 0.25 {
+                            let inv_vp = psp_math::rsqrtf_approx(vp2);
+                            let nr = vr * inv_vp;
+                            let nu = vu * inv_vp;
+                            let slen = (s * 3.6).min(0.42);
+                            let swid = s * 0.48;
+                            (
+                                (cam_right[0] * nr + cam_up[0] * nu) * slen,
+                                (cam_right[1] * nr + cam_up[1] * nu) * slen,
+                                (cam_right[2] * nr + cam_up[2] * nu) * slen,
+                                (-cam_right[0] * nu + cam_up[0] * nr) * swid,
+                                (-cam_right[1] * nu + cam_up[1] * nr) * swid,
+                                (-cam_right[2] * nu + cam_up[2] * nr) * swid,
+                            )
+                        } else {
+                            (cam_right[0] * s, cam_right[1] * s, cam_right[2] * s, cam_up[0] * s, cam_up[1] * s, cam_up[2] * s)
+                        }
+                    } else {
+                        (cam_right[0] * s, cam_right[1] * s, cam_right[2] * s, cam_up[0] * s, cam_up[1] * s, cam_up[2] * s)
+                    };
                     let v0 = GlowVert { u: 0.0, v: 0.0, color: c, x: x - rx - ux, y: y - ry - uy, z: z - rz - uz };
                     let v1 = GlowVert { u: 1.0, v: 0.0, color: c, x: x + rx - ux, y: y + ry - uy, z: z + rz - uz };
                     let v2 = GlowVert { u: 1.0, v: 1.0, color: c, x: x + rx + ux, y: y + ry + uy, z: z + rz + uz };
@@ -3353,6 +3753,43 @@ impl SharedAssets {
                     verts.add(wi + 4).write(v2);
                     verts.add(wi + 5).write(v3);
                     wi += 6;
+                }
+                // V7-2: Glowing fiery exhaust plume for rockets & neon magenta aura behind flying Needler crystals!
+                for (pi, p) in world.projectiles.iter().enumerate() {
+                    if !p.active || !matches!(p.kind, ProjectileKind::Rocket | ProjectileKind::Needle) {
+                        continue;
+                    }
+                    let ppos = overrides
+                        .and_then(|o| o.proj_pos.get(pi).copied().flatten())
+                        .unwrap_or(p.pos);
+                    let (r0, c0, r1, c1, lag) = if p.kind == ProjectileKind::Rocket {
+                        (0.28f32, 0xF028_98FFu32, 0.16f32, 0xE8D0_F4FFu32, 0.018f32)
+                    } else {
+                        (0.11f32, 0xC8F0_48FFu32, 0.055f32, 0xE0FF_B8FFu32, 0.008f32)
+                    };
+                    let orbs: [([f32; 3], f32, u32); 2] = [
+                        (ppos, r0, c0),
+                        ([ppos[0] - p.vel[0] * lag, ppos[1] - p.vel[1] * lag, ppos[2] - p.vel[2] * lag], r1, c1),
+                    ];
+                    for &(op, s, col) in &orbs {
+                        let rx = cam_right[0] * s;
+                        let ry = cam_right[1] * s;
+                        let rz = cam_right[2] * s;
+                        let ux = cam_up[0] * s;
+                        let uy = cam_up[1] * s;
+                        let uz = cam_up[2] * s;
+                        let v0 = GlowVert { u: 0.0, v: 0.0, color: col, x: op[0] - rx - ux, y: op[1] - ry - uy, z: op[2] - rz - uz };
+                        let v1 = GlowVert { u: 1.0, v: 0.0, color: col, x: op[0] + rx - ux, y: op[1] + ry - uy, z: op[2] + rz - uz };
+                        let v2 = GlowVert { u: 1.0, v: 1.0, color: col, x: op[0] + rx + ux, y: op[1] + ry + uy, z: op[2] + rz + uz };
+                        let v3 = GlowVert { u: 0.0, v: 1.0, color: col, x: op[0] - rx + ux, y: op[1] - ry + uy, z: op[2] - rz + uz };
+                        verts.add(wi).write(v0);
+                        verts.add(wi + 1).write(v1);
+                        verts.add(wi + 2).write(v2);
+                        verts.add(wi + 3).write(v0);
+                        verts.add(wi + 4).write(v2);
+                        verts.add(wi + 5).write(v3);
+                        wi += 6;
+                    }
                 }
                 if wi > 0 {
                     sys::sceGumDrawArray(
@@ -3374,6 +3811,8 @@ impl SharedAssets {
                 tris += (wi / 3) as u32;
             }
         }
+        // V7-1: Ejecting brass shell casings & rising muzzle gunsmoke wisps!
+        tris += step_and_draw_weapon_vfx(world, cam_pos, cam_fwd, cam_right, cam_up, fog_abgr);
 
         // 4. V4 Persistent Halo CE Textured Organic Blood Splatters (Human Crimson / Covenant Blue-Violet) & Charred Blast Scorches!
         let mut blood_cnt = 0usize;
