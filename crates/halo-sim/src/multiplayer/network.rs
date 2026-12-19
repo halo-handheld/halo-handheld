@@ -3,14 +3,51 @@
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
-use halo_net::play::{Body, Driver, Inventory, InventorySlot, Packet, Player, RoundResult, COUNTDOWN_TICKS};
+use halo_net::play::{Body, Driver, Inventory, InventorySlot, Packet, Player, RoundResult, BEACONS, BEACON_INTERVAL, COUNTDOWN_TICKS};
 
 const HZ: u32 = crate::TICK_HZ as u32;
 const START_MS: u32 = COUNTDOWN_TICKS * 1000 / HZ;
-const RETRY_TICKS: u32 = 6;
+const RETRY_TICKS: u32 = BEACON_INTERVAL;
 const LEAD: u32 = 2;
 const WINDOW: usize = 16;
-const MAX_PENDING: u32 = 8;
+// Leave space for three two-tick snapshot intervals, even on a slow path.
+const SLACK: u32 = 6;
+const MAX_LEAD: u32 = 8;
+const _: () = assert!(MAX_LEAD + SLACK < WINDOW as u32);
+
+/// Time only our own countdown ACKs. Reordering, lost probes and unrelated
+/// clocks on the two devices must not change when simulation starts.
+#[derive(Default)]
+struct Timing {
+    sent: [Option<u32>; BEACONS],
+    samples: [u16; BEACONS],
+    count: usize,
+}
+
+impl Timing {
+    fn probe(&mut self, tick: u32) -> Option<&mut Option<u32>> {
+        if tick % BEACON_INTERVAL != 0 { return None; }
+        self.sent.get_mut((tick / BEACON_INTERVAL) as usize)
+    }
+
+    fn echo(&mut self, tick: u32, now: u32) {
+        let Some(sent) = self.probe(tick).and_then(Option::take) else { return };
+        let ms = now.wrapping_sub(sent);
+        if ms > START_MS { return; }
+        self.samples[self.count] = ms as u16;
+        self.count += 1;
+    }
+
+    fn lead(&mut self) -> u32 {
+        if self.count == 0 { return LEAD; }
+        let samples = &mut self.samples[..self.count];
+        samples.sort_unstable();
+        // A snapshot has already travelled one way before the client
+        // schedules input. Budget the full return trip and one retry tick.
+        let ms = samples[self.count / 2] as u32;
+        (ms * HZ / 1000 + 1).clamp(LEAD, MAX_LEAD)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayPhase {
@@ -39,6 +76,8 @@ pub struct NetworkDuel<'a> {
     ticket: LoadTicket,
     phase: PlayPhase,
     dedicated: bool,
+    timing: Timing,
+    lead: u32,
     start: u32,
     since: u32,
     sent: u16,
@@ -67,6 +106,7 @@ impl<'a> PreparedDuel<'a> {
     pub fn into_network(self) -> NetworkDuel<'a> {
         NetworkDuel {
             duel: self.duel, ticket: self.ticket, phase: PlayPhase::Waiting, dedicated: false,
+            timing: Timing::default(), lead: LEAD,
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
@@ -108,6 +148,9 @@ impl Driver for NetworkDuel<'_> {
                 self.pending_ack = true;
                 self.contact = Some(now);
                 self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - tick };
+            }
+            (Seat::Guest, PlayPhase::Countdown { .. }, Body::Pong) if self.dedicated => {
+                self.timing.echo(tick, now);
             }
             (Seat::Host, PlayPhase::Results, Body::ResultAck { kills, deaths }) => {
                 if self.result.is_some_and(|r| r.tick == tick && r.kills == kills && r.deaths == deaths) {
@@ -163,7 +206,8 @@ impl Driver for NetworkDuel<'_> {
                 self.phase = PlayPhase::Playing;
                 self.freeze_if_won(now);
                 self.last_accepted = accepted;
-                let target = tick.wrapping_add(LEAD);
+                if first { self.lead = self.timing.lead(); }
+                let target = tick.wrapping_add(self.lead);
                 if first || newer(target, self.next_input) { self.next_input = target; }
             }
             _ => {}
@@ -209,7 +253,7 @@ impl Driver for NetworkDuel<'_> {
                 change_grenade: self.pending.change_grenade || local.change_grenade,
                 ..local
             };
-            if self.next_input.wrapping_sub(self.world().tick_count) < MAX_PENDING {
+            if self.next_input.wrapping_sub(self.world().tick_count) < self.lead + SLACK {
                 self.history.put(self.next_input, core::mem::take(&mut self.pending));
                 self.next_input = self.next_input.wrapping_add(1);
             }
@@ -294,6 +338,9 @@ impl NetworkDuel<'_> {
             self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS.saturating_sub(tick + elapsed) };
             if !self.pending_ack { return Ok(None); }
             self.pending_ack = false;
+            if self.dedicated {
+                if let Some(sent) = self.timing.probe(tick) { *sent = Some(now); }
+            }
             self.acknowledged = true;
             return Ok(Some(Packet { start: self.start, tick, body: Body::Ack }));
         }
@@ -511,7 +558,7 @@ impl NetworkDuel<'_> {
         }
         let base = self.world().tick_count;
         let pending = self.next_input.wrapping_sub(base);
-        if pending > MAX_PENDING { return p; }
+        if pending > self.lead + SLACK { return p; }
         let mut b = *self.duel.player(seat);
         for n in 0..pending {
             let Some(input) = self.history.get(base.wrapping_add(n)) else { continue };

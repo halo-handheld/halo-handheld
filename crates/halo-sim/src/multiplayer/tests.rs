@@ -1214,3 +1214,50 @@ fn dedicated_authority_selects_retail_rows_and_guests_agree_before_tick_zero() {
     assert!(dedicated_start(1, [0,32]).is_none());
     assert!(dedicated_start(1, [1,1]).is_none());
 }
+
+#[test]
+fn dedicated_countdown_times_only_issued_acks_and_schedules_from_the_first_snapshot() {
+    use halo_net::play::{dedicated_start, MAX_BYTES};
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut first = start_host(&mut host);
+    first.start = dedicated_start(42, [0, 1]).unwrap();
+    // The initial snapshot may be lost. Both clocks can wrap during countdown.
+    first.tick = 4;
+    let origin = u32::MAX - 35;
+    for (ms, lead) in [(0, 2), (50, 2), (100, 4), (200, 7), (400, 8)] {
+        let mut guest = driver(&mut wg, &tris, Seat::Guest);
+        guest.enable_dedicated_starts();
+        let mut buf = [0; MAX_BYTES];
+        for n in 0..5 {
+            let now = origin.wrapping_add(500 * n);
+            guest.receive(now, Packet { tick: 12 * n, body: Body::Countdown, ..first });
+            let ack = emit(&mut guest, now);
+            assert_eq!(ack.body, Body::Ack);
+            let pong = Packet { body: Body::Pong, ..ack };
+            let bytes = pong.encode(host.ticket(), &mut buf).unwrap();
+            assert!(Packet::decode(host.ticket(), bytes).is_none());
+            let echo = Packet::decode(guest.ticket(), bytes).unwrap();
+            assert_eq!(echo, pong);
+            guest.receive(now, Packet { start: first.start ^ 1, ..echo });
+            guest.receive(now, Packet { tick: 6, ..echo });
+            if n == 1 { continue; } // lost
+            let end = now.wrapping_add(if n == 2 { 480 } else { ms });
+            guest.receive(end, echo);
+            guest.receive(end.wrapping_add(1), echo);
+        }
+        let now = origin.wrapping_add(3000);
+        guest.receive(now, first);
+        assert_eq!(guest.phase(), PlayPhase::Playing);
+        let first_input = emit(&mut guest, now);
+        assert_eq!(first_input.tick, first.tick + lead);
+        assert_eq!(guest.world().tick_count, first.tick);
+        for n in 1..20 {
+            let input = emit(&mut guest, now.wrapping_add(n * 33));
+            assert_eq!(input.tick, first_input.tick + n.min(5));
+            assert!(input.tick < first.tick + 16);
+        }
+    }
+}

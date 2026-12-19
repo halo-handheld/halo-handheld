@@ -357,6 +357,10 @@ def cmd_server(args):
 
 def cmd_pair(args):
     sys.dont_write_bytecode = True
+    if args.action not in ("server-check", "dedicated") and (any(args.rtt_ms) or args.loss_pct):
+        raise SystemExit("Simulated delay and loss require pair dedicated or server-check.")
+    if not all(0 <= ms <= 1000 for ms in args.rtt_ms) or not 0 <= args.loss_pct <= 100:
+        raise SystemExit("Use 0–1000 ms per player and 0–100 percent packet loss.")
     if args.action in ("server-check", "dedicated", "server-lan"):
         cmd_server(argparse.Namespace(build_only=True))
     from ppsspp_pair import pair
@@ -386,6 +390,10 @@ def main():
     pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh"])
     pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
+    pair.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("P1", "P2"),
+                      help="Added round-trip delay per player for dedicated or server-check")
+    pair.add_argument("--loss-pct", type=int, default=0,
+                      help="Simulated packet loss per direction for dedicated or server-check")
     pair.set_defaults(fn=cmd_pair)
     sub.add_parser("build").set_defaults(fn=cmd_build)
 

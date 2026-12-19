@@ -2,6 +2,12 @@
 
 The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
 
+## Dedicated timing checkpoint on main
+
+- Both PPSSPP clients now measure delay independently during countdown. The [test guide](docs/dedicated-server.md#simulate-two-different-internet-connections-on-one-mac) covers the local delay and loss controls. Rebuild private clients once with `python3 tools/dev.py pair build` if they predate this checkpoint.
+- On Battle Creek with 50/200 ms of added round-trip delay and 2% simulated loss, the previous 200 ms client supplied inputs on 68 of the first 300 simulation ticks. Its rematch timed out with zero through tick 150. In the new run that seat supplied 253/300 and 141/150 respectively. Blood Gulch also passed with 0/100 ms and 5% simulated loss. These are individual emulator runs. The checks include firing, quitting, rejoining and starting another match.
+- The full delay and loss matrix, mid-match latency changes, a complete 15-kill round with both result acknowledgments, and physical PSP testing remain open. Keep the server on trusted networks. No cloud resources were created.
+
 ## Dedicated LAN checkpoint
 
 - [How to join, host and test](docs/dedicated-server.md) covers the Mac, two PPSSPP instances and PSP Infrastructure Wi-Fi. Quick start in this prepared checkout is `python3 tools/dev.py pair dedicated`. For one emulator and a second device on the LAN use `python3 tools/dev.py pair server-lan`. The launcher prints the address.

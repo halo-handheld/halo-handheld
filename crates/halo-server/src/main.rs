@@ -196,7 +196,12 @@ impl Arena {
                                 .load_status()
                                 .is_some_and(|s| s.confirmed && s.ticket == g.tickets[i])
                             {
-                                g.receive(i, payload);
+                                if let Some(reply) = g.receive(i, payload) {
+                                    let mut buf = [0; play::MAX_BYTES];
+                                    if let Some(data) = reply.encode(g.tickets[i], &mut buf) {
+                                        c.data(&self.socket, data);
+                                    }
+                                }
                             }
                         }
                     } else if let Ok(reply) =
@@ -419,8 +424,11 @@ fn run() -> Result<(), String> {
                 {
                     if let play::Body::Snapshot { players, .. } = packets[1].body {
                         println!(
-                            "Playing tick={} fired={},{}",
-                            packets[0].tick, players[0].shots.fired, players[1].shots.fired
+                            "Playing tick={} fired={},{} inputs={:?}",
+                            packets[0].tick,
+                            players[0].shots.fired,
+                            players[1].shots.fired,
+                            g.inputs_applied()
                         );
                     }
                 }
@@ -504,6 +512,15 @@ mod tests {
             clients[i]
                 .send_to(data, game.socket.local_addr().unwrap())
                 .unwrap();
+            // A successful send does not imply the loopback datagram is
+            // already readable. Ensure even the wrong sender is exercised.
+            game.socket.set_nonblocking(false).unwrap();
+            game.socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let (_, sender) = game.socket.peek_from(&mut buf).unwrap();
+            assert_eq!(sender, addr(i));
+            game.socket.set_nonblocking(true).unwrap();
             game.receive(5, None).unwrap();
         };
         leave(2, &mut game);

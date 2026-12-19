@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -345,6 +346,23 @@ def launch_lan(args, stick, emulator):
                 proc.wait()
 
 
+def verify_dedicated(path):
+    log = path.read_text()
+    rounds = log.split('Countdown\n')[1:]
+    if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
+        raise SystemExit(f'Expected a clean quit, rejoin and live rematch. See {path}')
+    for index, match in enumerate(rounds, 1):
+        rows = re.findall(r'Playing tick=(\d+) fired=(\d+),(\d+) inputs=\[(\d+), (\d+)\]', match)
+        if not rows or int(rows[-1][0]) < 90:
+            raise SystemExit(f'Round {index} did not reach tick 90. See {path}')
+        tick, shots_a, shots_b, a, b = map(int, rows[-1])
+        print(f'[pair] Round {index} applied inputs at tick {tick}: {a/tick:.1%}, {b/tick:.1%}')
+        if min(a, b) * 4 < tick * 3:
+            raise SystemExit(f'Round {index} applied inputs on fewer than 75% of ticks. See {path}')
+        if index == 1 and not (shots_a and shots_b):
+            raise SystemExit(f'Both players must fire in round one. See {path}')
+
+
 def dedicated_pair(args, repo, sticks, emulator):
     path = sticks[0].parent / 'server.log'
     files = [stick / 'PSP/GAME/HALO/server.txt' for stick in sticks]
@@ -361,15 +379,13 @@ def dedicated_pair(args, repo, sticks, emulator):
             if proc.poll() is not None:
                 raise SystemExit(path.read_text())
             print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
-            for f in files:
-                f.write_text(address + '\n0\n', encoding='ascii')
-            launch(args, sticks, emulator, dedicated=True)
+            from pair_wan import routes
+            with routes(address, args.rtt_ms[:len(files)], args.loss_pct) as endpoints:
+                for f, endpoint in zip(files, endpoints):
+                    f.write_text(endpoint + '\n0\n', encoding='ascii')
+                launch(args, sticks, emulator, dedicated=True)
             if args.action == 'server-check':
-                log = path.read_text()
-                import re
-                both_fired = re.search(r'fired=[1-9][0-9]*,[1-9][0-9]*', log)
-                if not both_fired or log.count('Playing tick=60 ') < 2 or 'Left seat' not in log:
-                    raise SystemExit('Dedicated match check failed. See ' + str(path))
+                verify_dedicated(path)
                 print('[pair] Dedicated match passed', path)
         finally:
             proc.terminate()

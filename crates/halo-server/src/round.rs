@@ -2,7 +2,7 @@
 //! scores, weapon ownership and result acknowledgments. Only the server steps.
 use halo_net::{
     lobby::{LoadTicket, Seat},
-    play::{Body, Movement, Packet, RoundResult, COUNTDOWN_TICKS},
+    play::{Body, Movement, Packet, RoundResult, BEACON_INTERVAL, COUNTDOWN_TICKS},
 };
 use halo_sim::multiplayer::{Duel, Frame};
 
@@ -10,6 +10,7 @@ use halo_sim::multiplayer::{Duel, Frame};
 struct Inputs {
     queue: [Option<(u32, Movement)>; 16],
     accepted: Option<u32>,
+    applied: u32,
     held: Movement,
 }
 
@@ -28,6 +29,7 @@ impl Inputs {
     fn take(&mut self, tick: u32) -> Movement {
         if let Some((_, m)) = self.queue[tick as usize % 16].take() {
             self.accepted = Some(tick);
+            self.applied += 1;
             self.held = m.held();
             m
         } else if self.accepted.is_some_and(|t| tick.wrapping_sub(t) <= 2) {
@@ -67,7 +69,7 @@ pub struct Round<'a> {
     inputs: [Inputs; 2],
     start: [u32; 2],
     elapsed: u32,
-    ack: [bool; 2],
+    echoed: [u16; 2],
     last_input: [u32; 2],
     pub results: Option<[RoundResult; 2]>,
     done: [bool; 2],
@@ -91,7 +93,7 @@ impl<'a> Round<'a> {
             inputs: Default::default(),
             start,
             elapsed: 0,
-            ack: [false; 2],
+            echoed: [0; 2],
             last_input: [0; 2],
             results: None,
             done: [false; 2],
@@ -99,22 +101,27 @@ impl<'a> Round<'a> {
         }
     }
 
-    pub fn receive(&mut self, i: usize, bytes: &[u8]) {
-        let Some(pkt) = Packet::decode(self.tickets[i], bytes) else {
-            return;
-        };
+    pub fn receive(&mut self, i: usize, bytes: &[u8]) -> Option<Packet> {
+        let pkt = Packet::decode(self.tickets[i], bytes)?;
         if pkt.start != self.start[i] {
-            return;
+            return None;
         }
         let tick = self.duel.world().tick_count;
         match pkt.body {
             Body::Ack
                 if self.elapsed <= COUNTDOWN_TICKS
                     && pkt.tick < self.elapsed
-                    && pkt.tick >= COUNTDOWN_TICKS - 30
-                    && pkt.tick % 6 == 0 =>
+                    && pkt.tick % BEACON_INTERVAL == 0 =>
             {
-                self.ack[i] = true
+                // One reply per issued beacon and seat, even on repeated ACKs.
+                let bit = 1 << (pkt.tick / BEACON_INTERVAL);
+                if self.echoed[i] & bit == 0 {
+                    self.echoed[i] |= bit;
+                    return Some(Packet {
+                        body: Body::Pong,
+                        ..pkt
+                    });
+                }
             }
             Body::Input { count, samples }
                 if self.elapsed > COUNTDOWN_TICKS && self.results.is_none() =>
@@ -135,13 +142,19 @@ impl<'a> Round<'a> {
             }
             _ => {}
         }
+        None
+    }
+
+    /// Excludes held movement and neutral frames substituted after a gap.
+    pub fn inputs_applied(&self) -> [u32; 2] {
+        [self.inputs[0].applied, self.inputs[1].applied]
     }
 
     pub fn step(&mut self) -> Step {
         if self.elapsed < COUNTDOWN_TICKS {
             let tick = self.elapsed;
             self.elapsed += 1;
-            if tick % 6 != 0 {
+            if tick % BEACON_INTERVAL != 0 {
                 return Step::Wait;
             }
             return Step::Send([0, 1].map(|i| Packet {
@@ -150,7 +163,9 @@ impl<'a> Round<'a> {
                 body: Body::Countdown,
             }));
         }
-        if self.ack != [true; 2] {
+        // A timing sample from earlier in the countdown cannot arm the match.
+        const FINAL_SECOND: u32 = (COUNTDOWN_TICKS - 30) / BEACON_INTERVAL;
+        if self.echoed.iter().any(|acks| acks >> FINAL_SECOND == 0) {
             return Step::Abort;
         }
         if self.results.is_some() {
@@ -211,6 +226,68 @@ impl<'a> Round<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn dedicated_timing_echo_is_once_per_seat_and_early_probes_cannot_arm_play() {
+        use halo_net::lobby::Rules;
+        let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+            return;
+        };
+        let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
+        let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
+        let rules = Rules::DUEL;
+        let tickets = [1, 2].map(|session| LoadTicket {
+            session,
+            attempt: 1,
+            revision: 1,
+            round: 1,
+            digest: 1,
+            rules,
+            seat: Seat::Host,
+        });
+        let mut world = halo_sim::World::new([0.; 3], 0.);
+        for both_ready in [false, true] {
+            let duel = Duel::from_map(&mut world, rules, Seat::Host, &bsp, &props).unwrap();
+            let mut round = Round::new(duel, tickets, 123);
+            let mut buf = [0; halo_net::play::MAX_BYTES];
+            for tick in 0..COUNTDOWN_TICKS {
+                let Step::Send(beacons) = round.step() else {
+                    continue;
+                };
+                for (i, beacon) in beacons.into_iter().enumerate() {
+                    if !both_ready && i == 1 && tick >= COUNTDOWN_TICKS - 30 {
+                        continue;
+                    }
+                    let ack = Packet {
+                        body: Body::Ack,
+                        ..beacon
+                    };
+                    let future = Packet {
+                        tick: tick + BEACON_INTERVAL,
+                        ..ack
+                    };
+                    assert!(round
+                        .receive(i, future.encode(tickets[i], &mut buf).unwrap())
+                        .is_none());
+                    let bytes = ack.encode(tickets[i], &mut buf).unwrap();
+                    assert!(round.receive(1 - i, bytes).is_none());
+                    assert_eq!(
+                        round.receive(i, bytes),
+                        Some(Packet {
+                            body: Body::Pong,
+                            ..ack
+                        })
+                    );
+                    assert!(round.receive(i, bytes).is_none());
+                }
+            }
+            if both_ready {
+                assert!(matches!(round.step(), Step::Send(_)));
+            } else {
+                assert!(matches!(round.step(), Step::Abort));
+            }
+        }
+    }
+
+    #[test]
     fn input_is_bounded_deduplicated_and_does_not_repeat_fire() {
         let mut q = Inputs::default();
         let m = Movement {
@@ -226,5 +303,6 @@ mod tests {
         assert_eq!(q.take(9), m);
         assert_eq!(q.take(10), m.held());
         assert_eq!(q.take(12), Movement::default());
+        assert_eq!(q.applied, 1);
     }
 }

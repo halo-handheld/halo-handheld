@@ -23,6 +23,7 @@ If you only need the standalone server and already have matching cooked packs, s
 | Players | Command |
 | --- | --- |
 | Two PPSSPP windows on one Mac | `python3 tools/dev.py pair dedicated` |
+| Two local windows with simulated 50 ms and 200 ms round trips and 2% packet loss | `python3 tools/dev.py pair dedicated --rtt-ms 50 200 --loss-pct 2` |
 | One PPSSPP window and a second device on the same Wi-Fi | `python3 tools/dev.py pair server-lan` |
 | Two external devices, server only | `python3 tools/dev.py server --bind 192.168.1.42:27400` |
 

@@ -44,10 +44,25 @@ python3 tools/dev.py server --bind "$(ipconfig getifaddr en0):27400" --map beave
 python3 tools/dev.py pair server-check --map beavercreek --port 27409
 ```
 
-This local test uses the Python websocket-client package. It drives two private PPSSPP instances, starts a match, fires both weapons, opens the scoreboard, leaves, rejoins and starts another round. It checks the server log for both players firing and two rounds reaching tick 60. Inspect `target/ppsspp-pair/server.log` and the `server_*.png` captures under each profile. The launcher restores the previous private server addresses at exit.
+This local test uses the Python websocket-client package. It drives two private PPSSPP instances, starts a match, fires both weapons, opens the scoreboard, leaves, rejoins and starts another round. The server log must show both players firing in the first match, one quit, two rounds reaching tick 90 and no cancellation. As a regression check, each seat must supply input on at least 75% of simulation ticks in each round. Inspect `target/ppsspp-pair/server.log` and the `server_*.png` captures under each profile. The launcher restores the previous private server addresses at exit.
+
+### Simulate two different internet connections on one Mac
+
+Use the following commands after preparing the private game copies. Rebuild both clients before testing a timing change. The check rebuilds only the server.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair server-check --port 27417 --rtt-ms 50 200 --loss-pct 2
+```
+
+For manual play replace `server-check` with `dedicated`. The first window gets 50 ms of added round-trip delay and the second gets 200 ms. Each local UDP forwarder applies half the delay each way and independently drops packets in each direction at the requested percentage. This includes discovery, loading, countdown and quitting. The loss generator uses fixed seeds, though real scheduling affects which packets drop. The default path bypasses both forwarders. No router or system network settings change.
+
+Each `inputs=[a, b]` log entry counts ticks where the server applied a received sample for each seat since the start of the round. Recovered samples count once. Held movement and automatic idle ticks do not count. Divide by the tick number to measure coverage. This includes initial buffering and emulator stalls, so it cannot directly measure packet loss or missed shots. The 75% check is a smoke test for severe stalls. Release criteria need separate hardware measurements.
 
 ## Match model
 
 The UDP framing is shared with the relay. The server terminates two independent admission and load sessions. Each sees its own player in slot 1. The server maps the other seat, scores and projectile owners into that view. It waits for both clients to load the selected map before acknowledging either. Each client's input is limited to its own seat and round. Simulation runs at 30 Hz, snapshots normally at 15 Hz with a 1,200-byte gameplay payload limit.
 
 Dedicated starts use the cooked Slayer table and collision checks. The distance rating follows the one-opponent free-for-all calculation in `game_engine_get_distance_rating_for_spawn`. Selection uses the random weighting in `find_best_starting_location_index`. The server sends each view's two start indices in the countdown so both cameras agree with tick zero. Nearby vehicle exclusion and exact retail random sequence parity remain unverified.
+
+During the countdown the dedicated server echoes each valid acknowledgment once per seat. Each client measures the median round trip on its own clock. On the first snapshot it schedules inputs one tick beyond the whole number of measured ticks, clamped to 2–8 ticks. It allows another six pending ticks for gaps between snapshots, within the server’s 16-tick window. The lead stays fixed until the next match. Ad Hoc, relay and clients receiving no timing replies retain the original two-tick lead. The optional reply uses gameplay packet type 6 with no payload. Older clients ignore it.

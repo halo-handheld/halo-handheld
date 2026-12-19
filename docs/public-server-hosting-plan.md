@@ -26,7 +26,7 @@ Use [halo-server](../crates/halo-server/src/main.rs) for the public match. The s
 | Available on main | Still to implement or verify |
 | --- | --- |
 | One 1v1 Slayer arena per process, direct IPv4, UDP 27400, three maps, no bots | Physical PSP internet tests, Linux packaging, public admission controls, monitoring and reboot recovery |
-| 30 simulation ticks per second, normally 15 snapshots per second | Six-player FFA and 3v3 Team Slayer, WAN input timing, lag compensation and capacity measurements |
+| 30 simulation ticks per second, normally 15 snapshots per second | Six-player FFA and 3v3 Team Slayer, changing network conditions during play, lag compensation and capacity measurements |
 | A player exit ends the current round and reopens the seat | A persistent public lobby, recovery after server restart and player-friendly errors. Mid-match restoration is outside this pilot. |
 
 **Traffic estimate for one arena.** A full [gameplay snapshot](../crates/halo-net/src/play.rs) is at most 1,200 bytes. Add the [14-byte envelope](../crates/halo-net/src/relay.rs) and 28 bytes for standard IPv4 and UDP headers. Multiply 1,242 bytes by 15 snapshots per second, occupied seats and active seconds. These are decimal GB for 30 days. Control traffic, retries, updates and abuse can add more. Six-player figures assume the same per-client packet budget.
@@ -45,7 +45,7 @@ One busy arena fits the advertised full-month transfer budget under these assump
 - [ ] Finish a 15-kill round and a rematch on a physical PSP and a second device using the [LAN guide](dedicated-server.md). Record the build, map digest, scores and disconnect behavior.
 - [ ] Build a release on an x86-64 Linux build machine with the pinned Rust toolchain using `python3 tools/dev.py server --build-only`. Verify it boots on a clean matching Linux system. Keep the Mac executable and PSP EBOOT off the server.
 - [ ] Package the Linux binary, a build identifier and checksums. Supply each map's `bsp0.hpak`, `shared.hpak` and `props.hpak` privately under `packs/<map>/`. Clients need matching packs. Keep game data out of public releases and web directories.
-- [ ] Exercise the [input queue](../crates/halo-server/src/round.rs) under simulated round-trip delays of 50, 100 and 200 ms, with 0%, 2% and 5% loss. Measure late inputs and missed shots. The [current two-tick lead](../crates/halo-sim/src/multiplayer/network.rs) is about 67 ms. Check whether inputs arrive before their assigned ticks. Add adaptive lead and interpolation if needed.
+- [ ] Exercise the [input queue](../crates/halo-server/src/round.rs) under simulated round-trip delays of 50, 100 and 200 ms, with 0%, 2% and 5% loss. Measure late inputs and missed shots. Use the [two-emulator network test](dedicated-server.md#simulate-two-different-internet-connections-on-one-mac). Dedicated clients now [measure delay during countdown](../crates/halo-sim/src/multiplayer/network.rs) and choose a 2–8 tick lead. Check jitter and changes after countdown separately.
 
 ### 4B · Run a private 72-hour cloud pilot
 
