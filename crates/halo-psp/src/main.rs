@@ -218,11 +218,11 @@ fn make_ts_mat(center: [f32; 3], scale: [f32; 3]) -> sys::ScePspFMatrix4 {
 #[inline]
 fn shared_vram_cap_for_mission(mission_id: u8) -> usize {
     if pack_format::campaign::MpMatchConfig::is_mp_mission(mission_id) {
-        256 * 1024 // MP live shared = 240 KB -> leaves 720 KB for MP BSP (100% in VRAM!)
+        352 * 1024 // MP live shared (with 256px Spartan/Warthog/Ghost!) -> leaves 624 KB for MP BSP (100% in VRAM!)
     } else if mission_id == 0 {
         576 * 1024 // a10 live shared -> leaves 400 KB for a10 BSP + indoor detail maps!
     } else {
-        400 * 1024 // a30/b30: mipmapped core Covenant + vehicles -> leaves 576 KB for BSP + detail maps!
+        480 * 1024 // a30/b30: mipmapped 256px hero Covenant + vehicles -> leaves 496 KB for BSP + detail maps!
     }
 }
 
@@ -1184,7 +1184,7 @@ unsafe fn psp_main_inner() {
     let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
-    const SHARED_PACK_CAP: usize = 3200 * 1024;
+    const SHARED_PACK_CAP: usize = 3840 * 1024;
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
@@ -3970,6 +3970,38 @@ unsafe fn psp_main_inner() {
             }
             let active_dyn_lights = &dyn_lights[..dyn_light_cnt];
 
+            // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
+            // (shared by V5 3P hardware-lit characters/vehicles, V4 outdoor sun flare & V1 FP weapons!)
+            let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
+                if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+                    // Hang 'Em High: moody violet-slate Forerunner overhead lighting
+                    ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
+                } else {
+                    // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
+                    ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)
+                }
+            } else if active_mission_id == 1 {
+                // Halo (`a30`): dramatic golden-amber ring-world sun + cool highland sky fill
+                ([0.52, -0.44, 0.732], [0.98, 0.91, 0.78], [1.00, 0.95, 0.84], [0.26, 0.32, 0.42], 0.36)
+            } else if active_mission_id == 3 {
+                // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
+                ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
+            } else {
+                // Blood Gulch / Battle Creek: clear high canyon daylight
+                ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
+            };
+            let world_light_env = models::WorldLightEnv {
+                sun_dir_world,
+                sun_rgb: sun_base,
+                spec_rgb: spec_base,
+                rim_rgb: rim_base,
+                ambient_rgb: [
+                    (amb_floor + 0.14f32).min(0.60),
+                    (amb_floor + 0.14f32).min(0.60),
+                    (amb_floor + 0.16f32).min(0.64),
+                ],
+            };
+
             sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
 
             // --- 2b. Phase 3: 20 Animated Enemies, Blob Shadows, Projectiles & Particles ---
@@ -3991,6 +4023,7 @@ unsafe fn psp_main_inner() {
                     right,
                     cam_up,
                     sky_abgr,
+                    &world_light_env,
                     active_dyn_lights,
                     duel_overrides.as_ref(),
                     &mut texture_changes,
@@ -4056,27 +4089,6 @@ unsafe fn psp_main_inner() {
             }
             let t_fp_0 = sys::sceKernelGetSystemTimeLow();
             us_prop = elapsed_us(t_prop_0, t_fp_0);
-
-            // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
-            // (shared by BOTH the V4 outdoor sun corona/lens flare AND the V1 dynamic 4-light FP weapon rig!)
-            let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
-                if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
-                    // Hang 'Em High: moody violet-slate Forerunner overhead lighting
-                    ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
-                } else {
-                    // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
-                    ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)
-                }
-            } else if active_mission_id == 1 {
-                // Halo (`a30`): dramatic golden-amber ring-world sun + cool highland sky fill
-                ([0.52, -0.44, 0.732], [0.98, 0.91, 0.78], [1.00, 0.95, 0.84], [0.26, 0.32, 0.42], 0.36)
-            } else if active_mission_id == 3 {
-                // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
-                ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
-            } else {
-                // Blood Gulch / Battle Creek: clear high canyon daylight
-                ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
-            };
 
             // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
             if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active && !world.hs_vm.player_in_cryotube && cam_pos[2] > -2.0 {

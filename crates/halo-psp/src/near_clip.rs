@@ -13,7 +13,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use pack_format::prop_pack::PackPropVert;
-use pack_format::PackVertex;
+use pack_format::{PackLitVertex, PackVertex};
 use psp::sys::{self, GuPrimitive, MatrixMode, ScePspFMatrix4, ScePspFVector4, VertexType};
 
 #[inline(always)]
@@ -956,6 +956,144 @@ pub unsafe fn draw_clipped_model_tris_basis(
         let wz = world_pos[2] + fwd[2] * lx + left[2] * ly + up[2] * lz;
         let (r, g, b) = unpack_565(pv.color565);
         WorkVert { u: pv.u as f32 * INV_32768, v: pv.v as f32 * INV_32768, r, g, b, x: wx, y: wy, z: wz }
+    };
+
+    let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut i = 0usize;
+    while i + 2 < verts.len() {
+        let v0 = xform(&verts[i]);
+        let v1 = xform(&verts[i + 1]);
+        let v2 = xform(&verts[i + 2]);
+        clip_tri_5planes(v0, v1, v2, &wp, safe_d, &mut stage_cnt, &mut emitted_tris);
+        i += 3;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
+/// CPU 5-plane frustum clip a V5 `PackLitVertex` model (yaw + pitch) with matching directional sun shading!
+pub unsafe fn draw_clipped_lit_model_tris(
+    verts: &[PackLitVertex],
+    world_pos: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    model_center: [f32; 3],
+    model_scale: [f32; 3],
+    sun_dir: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    sys::sceGumUpdateMatrix();
+    sys::sceGuSetMatrix(MatrixMode::Model, &IDENT_PSP_MAT);
+
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let (sy, cy) = halo_sim::sim_sin_cos(yaw);
+    let (sp, cp) = halo_sim::sim_sin_cos(-pitch);
+    let sx = model_scale[0] * INV_32768;
+    let sy_s = model_scale[1] * INV_32768;
+    let sz = model_scale[2] * INV_32768;
+
+    let xform = |pv: &PackLitVertex| -> WorkVert {
+        let lx = model_center[0] + pv.x as f32 * sx;
+        let ly = model_center[1] + pv.y as f32 * sy_s;
+        let lz = model_center[2] + pv.z as f32 * sz;
+        let px = lx * cp + lz * sp;
+        let py = ly;
+        let pz = -lx * sp + lz * cp;
+        let wx = world_pos[0] + px * cy - py * sy;
+        let wy = world_pos[1] + px * sy + py * cy;
+        let wz = world_pos[2] + pz;
+        let nlx = pv.nx as f32 * (1.0 / 127.0);
+        let nly = pv.ny as f32 * (1.0 / 127.0);
+        let nlz = pv.nz as f32 * (1.0 / 127.0);
+        let npx = nlx * cp + nlz * sp;
+        let npz = -nlx * sp + nlz * cp;
+        let wnx = npx * cy - nly * sy;
+        let wny = npx * sy + nly * cy;
+        let wnz = npz;
+        let ndl = (wnx * sun_dir[0] + wny * sun_dir[1] + wnz * sun_dir[2]).max(0.0);
+        let lit = (0.48 + 0.52 * ndl).min(1.0);
+        let (r, g, b) = unpack_565(pv.color565);
+        WorkVert {
+            u: pv.u as f32 * INV_32768,
+            v: pv.v as f32 * INV_32768,
+            r: r * lit,
+            g: g * lit,
+            b: b * lit,
+            x: wx,
+            y: wy,
+            z: wz,
+        }
+    };
+
+    let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);
+    let mut stage_cnt = 0usize;
+    let mut emitted_tris = 0u32;
+    let mut i = 0usize;
+    while i + 2 < verts.len() {
+        let v0 = xform(&verts[i]);
+        let v1 = xform(&verts[i + 1]);
+        let v2 = xform(&verts[i + 2]);
+        clip_tri_5planes(v0, v1, v2, &wp, safe_d, &mut stage_cnt, &mut emitted_tris);
+        i += 3;
+    }
+    flush_stage(&mut stage_cnt);
+    emitted_tris
+}
+
+/// CPU 5-plane frustum clip a V5 `PackLitVertex` model using full 3D `(fwd, left, up)` basis (Warthog)!
+pub unsafe fn draw_clipped_lit_model_tris_basis(
+    verts: &[PackLitVertex],
+    world_pos: [f32; 3],
+    fwd: [f32; 3],
+    left: [f32; 3],
+    up: [f32; 3],
+    model_center: [f32; 3],
+    model_scale: [f32; 3],
+    sun_dir: [f32; 3],
+    frustum_planes: &[[f32; 4]; 6],
+) -> u32 {
+    if verts.len() < 3 {
+        return 0;
+    }
+    sys::sceGumUpdateMatrix();
+    sys::sceGuSetMatrix(MatrixMode::Model, &IDENT_PSP_MAT);
+
+    let wp = extract_5_world_planes(frustum_planes, 0.015);
+    let sx = model_scale[0] * INV_32768;
+    let sy_s = model_scale[1] * INV_32768;
+    let sz = model_scale[2] * INV_32768;
+
+    let xform = |pv: &PackLitVertex| -> WorkVert {
+        let lx = model_center[0] + pv.x as f32 * sx;
+        let ly = model_center[1] + pv.y as f32 * sy_s;
+        let lz = model_center[2] + pv.z as f32 * sz;
+        let wx = world_pos[0] + fwd[0] * lx + left[0] * ly + up[0] * lz;
+        let wy = world_pos[1] + fwd[1] * lx + left[1] * ly + up[1] * lz;
+        let wz = world_pos[2] + fwd[2] * lx + left[2] * ly + up[2] * lz;
+        let nlx = pv.nx as f32 * (1.0 / 127.0);
+        let nly = pv.ny as f32 * (1.0 / 127.0);
+        let nlz = pv.nz as f32 * (1.0 / 127.0);
+        let wnx = fwd[0] * nlx + left[0] * nly + up[0] * nlz;
+        let wny = fwd[1] * nlx + left[1] * nly + up[1] * nlz;
+        let wnz = fwd[2] * nlx + left[2] * nly + up[2] * nlz;
+        let ndl = (wnx * sun_dir[0] + wny * sun_dir[1] + wnz * sun_dir[2]).max(0.0);
+        let lit = (0.48 + 0.52 * ndl).min(1.0);
+        let (r, g, b) = unpack_565(pv.color565);
+        WorkVert {
+            u: pv.u as f32 * INV_32768,
+            v: pv.v as f32 * INV_32768,
+            r: r * lit,
+            g: g * lit,
+            b: b * lit,
+            x: wx,
+            y: wy,
+            z: wz,
+        }
     };
 
     let safe_d = 0.72 * psp_math::sqrtf_approx(wp[0][0] * wp[0][0] + wp[0][1] * wp[0][1] + wp[0][2] * wp[0][2]);

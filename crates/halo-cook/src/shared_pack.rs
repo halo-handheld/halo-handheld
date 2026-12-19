@@ -12,11 +12,12 @@ use halo_tags::{
     HaloMap,
 };
 use pack_format::{
-    quantize_pos, rgb_to_psp5650, ModelId, PackBoneNode, PackEncounter, PackEncountersHeader,
-    PackFiringPos, PackModel, PackModelPart, PackModelTexture, PackSpawnPoint, PackSquad,
-    PackBspSwitch, PackCameraPoint, PackScriptEntry, PackScriptsHeader, PackTriggerVolume,
-    PackAnimClip, PackBonePose, PackSkinnedVertex, PackVertex, SharedPackHeader, PART_FLAG_SKINNED, SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC,
-    SHARED_VERSION,
+    quantize_pos, rgb_to_psp5650, ModelId, PackAnimClip, PackBoneNode, PackBonePose,
+    PackBspSwitch, PackCameraPoint, PackEncounter, PackEncountersHeader, PackFiringPos,
+    PackLitSkinnedVertex, PackLitVertex, PackModel, PackModelPart, PackModelTexture,
+    PackScriptEntry, PackScriptsHeader, PackSpawnPoint, PackSquad, PackTriggerVolume,
+    SharedPackHeader, PART_FLAG_NORMALS, PART_FLAG_SKINNED, SCRIPT_ACT_AI_PLACE,
+    SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC, SHARED_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -152,6 +153,7 @@ pub fn cook_shared_pack(
                 used_sh[t.shader_index] = true;
             }
         }
+        let mut hero_256_used = false;
         for (si, sh) in m.shaders.iter().enumerate() {
             if !used_sh[si] {
                 continue;
@@ -263,7 +265,32 @@ pub fn cook_shared_pack(
                         }
                     }
                     let src_rgba = tinted_rgba.as_deref().unwrap_or(&bm.rgba);
-                    let dim = if is_fp_weapon { 128 } else { 128 };
+                    // V6A: Upgrade primary hero hull/armor texture to 256x256 mipmapped PsmT8 on Spartans, Elites, Warthogs & Ghosts!
+                    let slow_dim = sh.path.to_ascii_lowercase();
+                    let want_hero_256 = !hero_256_used
+                        && bm.width >= 256
+                        && bm.height >= 256
+                        && preset == pack_format::SurfacePreset::Opaque as u8
+                        && match id {
+                            ModelId::Cyborg => slow_dim.contains("armor"),
+                            ModelId::Elite => slow_dim.contains("elite") && !slow_dim.contains("eye"),
+                            ModelId::Warthog => slow_dim.contains("warthog")
+                                && !slow_dim.contains("tire")
+                                && !slow_dim.contains("decal")
+                                && !slow_dim.contains("gauge")
+                                && !slow_dim.contains("glass")
+                                && !slow_dim.contains("chain"),
+                            ModelId::Ghost => slow_dim.contains("ghost") && !slow_dim.contains("seat"),
+                            _ => false,
+                        };
+                    let dim: u16 = if want_hero_256 {
+                        hero_256_used = true;
+                        256
+                    } else if is_fp_weapon {
+                        128
+                    } else {
+                        128
+                    };
                     let is_cutout = preset == pack_format::SurfacePreset::AlphaTest as u8;
                     let (ct, _) = cook_texture_clut8_mipmapped(src_rgba, bm.width, bm.height, dim, dim, is_cutout);
                     textures.push(CookedSharedTex {
@@ -337,11 +364,12 @@ pub fn cook_shared_pack(
             }
         }
         let center = [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5];
-        let scale = [
-            ((mx[0] - mn[0]) * 0.5).max(1e-4),
-            ((mx[1] - mn[1]) * 0.5).max(1e-4),
-            ((mx[2] - mn[2]) * 0.5).max(1e-4),
-        ];
+        // V5 Uniform scale preserves exact unit-length orthonormal normals through PSP GE Model + Bone matrices!
+        let max_s = ((mx[0] - mn[0]) * 0.5)
+            .max((mx[1] - mn[1]) * 0.5)
+            .max((mx[2] - mn[2]) * 0.5)
+            .max(1e-4);
+        let scale = [max_s, max_s, max_s];
 
         // Emit skeleton nodes
         align16(&mut buf);
@@ -429,24 +457,28 @@ pub fn cook_shared_pack(
                         t.verts[2].pos[1] - t.verts[0].pos[1],
                         t.verts[2].pos[2] - t.verts[0].pos[2],
                     ];
-                    let fnx = e1[1] * e2[2] - e1[2] * e2[1];
-                    let fny = e1[2] * e2[0] - e1[0] * e2[2];
-                    let fnz = e1[0] * e2[1] - e1[1] * e2[0];
+                    // Fallback outward face normal (Halo front faces are CW -> `cross(e2, e1)` points outward!)
+                    let fnx = e2[1] * e1[2] - e2[2] * e1[1];
+                    let fny = e2[2] * e1[0] - e2[0] * e1[2];
+                    let fnz = e2[0] * e1[1] - e2[1] * e1[0];
                     let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
                     let fnorm = if fnl > 1e-6 { [fnx / fnl, fny / fnl, fnz / fnl] } else { [0.0, 0.0, 1.0] };
 
                     for v in &t.verts {
-                        // Smooth Gouraud lighting using Bungie's exact Xbox 11-11-10 authored vertex normals!
+                        // V5 Hardware Lighting: emit Bungie's exact Xbox 11-11-10 authored smooth/crease vertex normals!
                         let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
                         let n = if vnl > 0.2 {
                             [v.normal[0] / vnl, v.normal[1] / vnl, v.normal[2] / vnl]
                         } else {
                             fnorm
                         };
-                        let key = (n[0] * 0.42 + n[1] * 0.26 + n[2] * 0.87).clamp(-1.0, 1.0);
-                        let fill = (n[0] * -0.35 + n[1] * -0.25 + n[2] * 0.45).max(0.0);
-                        let shade = ((0.64 + 0.32 * (key * 0.5 + 0.5) + 0.08 * fill).clamp(0.54, 1.0) * 255.0) as u8;
-                        let col565 = rgb_to_psp5650(shade, shade, shade);
+                        let qnx = (n[0] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        let qny = (n[1] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        let qnz = (n[2] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        // Subtle bright base tint (0.86..1.0) so hardware GE lights drive full directional shading
+                        // while CPU near-clip fallback still has gentle ambient shading!
+                        let ao = ((0.86 + 0.14 * (n[2] * 0.5 + 0.5)).clamp(0.84, 1.0) * 255.0) as u8;
+                        let col565 = rgb_to_psp5650(ao, ao, ao);
 
                         let q = quantize_pos(v.pos, center, scale);
                         let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
@@ -463,21 +495,29 @@ pub fn cook_shared_pack(
                                 weights[l0] = w0;
                                 weights[l1] = w1;
                             }
-                            let sv = PackSkinnedVertex {
+                            let sv = PackLitSkinnedVertex {
                                 weights,
                                 u,
                                 v: vv,
                                 color: col565,
+                                nx: qnx,
+                                ny: qny,
+                                nz: qnz,
+                                _pad: 0,
                                 x: q[0],
                                 y: q[1],
                                 z: q[2],
                             };
                             buf.extend_from_slice(bytemuck::bytes_of(&sv));
                         } else {
-                            let pv = PackVertex {
+                            let pv = PackLitVertex {
                                 u,
                                 v: vv,
                                 color565: col565,
+                                nx: qnx,
+                                ny: qny,
+                                nz: qnz,
+                                _pad: 0,
                                 x: q[0],
                                 y: q[1],
                                 z: q[2],
@@ -497,7 +537,7 @@ pub fn cook_shared_pack(
                     bones: bones_arr,
                     vertices_offset: v_off,
                     vertex_count: (part_tris.len() * 3) as u32,
-                    flags: if is_skinned { PART_FLAG_SKINNED } else { 0 },
+                    flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS,
                     _pad: [0; 2],
                 });
             }
@@ -581,13 +621,23 @@ pub fn cook_shared_pack(
                     for t in &part_tris {
                         let e1 = [t.verts[1].pos[0] - t.verts[0].pos[0], t.verts[1].pos[1] - t.verts[0].pos[1], t.verts[1].pos[2] - t.verts[0].pos[2]];
                         let e2 = [t.verts[2].pos[0] - t.verts[0].pos[0], t.verts[2].pos[1] - t.verts[0].pos[1], t.verts[2].pos[2] - t.verts[0].pos[2]];
-                        let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                        let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                        let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-                        let shade = (188.0 + ((nx / nl) * 0.25 + (ny / nl) * 0.30 + (nz / nl) * 0.85).clamp(-0.5, 1.0) * 67.0).clamp(132.0, 255.0) as u8;
-                        let col565 = rgb_to_psp5650(shade, shade, shade);
+                        let fnx = e2[1] * e1[2] - e2[2] * e1[1];
+                        let fny = e2[2] * e1[0] - e2[0] * e1[2];
+                        let fnz = e2[0] * e1[1] - e2[1] * e1[0];
+                        let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
+                        let fnorm = if fnl > 1e-6 { [fnx / fnl, fny / fnl, fnz / fnl] } else { [0.0, 0.0, 1.0] };
                         for v in &t.verts {
+                            let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
+                            let n = if vnl > 0.2 {
+                                [v.normal[0] / vnl, v.normal[1] / vnl, v.normal[2] / vnl]
+                            } else {
+                                fnorm
+                            };
+                            let qnx = (n[0] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                            let qny = (n[1] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                            let qnz = (n[2] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                            let ao = ((0.86 + 0.14 * (n[2] * 0.5 + 0.5)).clamp(0.84, 1.0) * 255.0) as u8;
+                            let col565 = rgb_to_psp5650(ao, ao, ao);
                             let q = quantize_pos(v.pos, center, scale);
                             let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
                             let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
@@ -603,10 +653,18 @@ pub fn cook_shared_pack(
                                     weights[l0] = w0;
                                     weights[l1] = w1;
                                 }
-                                let sv = PackSkinnedVertex { weights, u, v: vv, color: col565, x: q[0], y: q[1], z: q[2] };
+                                let sv = PackLitSkinnedVertex {
+                                    weights, u, v: vv, color: col565,
+                                    nx: qnx, ny: qny, nz: qnz, _pad: 0,
+                                    x: q[0], y: q[1], z: q[2],
+                                };
                                 buf.extend_from_slice(bytemuck::bytes_of(&sv));
                             } else {
-                                let pv = PackVertex { u, v: vv, color565: col565, x: q[0], y: q[1], z: q[2] };
+                                let pv = PackLitVertex {
+                                    u, v: vv, color565: col565,
+                                    nx: qnx, ny: qny, nz: qnz, _pad: 0,
+                                    x: q[0], y: q[1], z: q[2],
+                                };
                                 buf.extend_from_slice(bytemuck::bytes_of(&pv));
                             }
                         }
@@ -622,7 +680,7 @@ pub fn cook_shared_pack(
                         bones: bones_arr,
                         vertices_offset: v_off,
                         vertex_count: (part_tris.len() * 3) as u32,
-                        flags: if is_skinned { PART_FLAG_SKINNED } else { 0 },
+                        flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS,
                         _pad: [0; 2],
                     });
                 }

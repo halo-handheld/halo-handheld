@@ -772,6 +772,9 @@ pub struct PackBoneNode {
 
 
 pub const PART_FLAG_SKINNED: u32 = 1 << 0;
+/// V5 Hardware Lighting flag: rigid parts store 16-byte `PackLitVertex` and skinned parts store
+/// 24-byte `PackLitSkinnedVertex` (both carrying Bungie's artist-authored `NORMAL_8BIT` normals).
+pub const PART_FLAG_NORMALS: u32 = 1 << 1;
 
 pub const ANIM_CLIP_IDLE: u8 = 0;
 pub const ANIM_CLIP_WALK: u8 = 1;
@@ -779,6 +782,40 @@ pub const ANIM_CLIP_FIRE: u8 = 2;
 pub const ANIM_CLIP_DIE: u8 = 3;
 /// Retail Bungie `stand airborne-dead` arms-flailing explosion flight animation.
 pub const ANIM_CLIP_AIRBORNE_DEAD: u8 = 4;
+
+/// PSP GE hardware-lit rigid model vertex (`TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackLitVertex {
+    pub u: i16,
+    pub v: i16,
+    pub color565: u16,
+    pub nx: i8,
+    pub ny: i8,
+    pub nz: i8,
+    pub _pad: u8,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
+
+/// PSP GE hardware 8-bone skinned + hardware-lit vertex
+/// (`WEIGHT_8BIT | WEIGHTS8 | TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`, 24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct PackLitSkinnedVertex {
+    pub weights: [u8; 8],
+    pub u: i16,
+    pub v: i16,
+    pub color: u16,
+    pub nx: i8,
+    pub ny: i8,
+    pub nz: i8,
+    pub _pad: u8,
+    pub x: i16,
+    pub y: i16,
+    pub z: i16,
+}
 
 /// PSP GE hardware 8-bone skinned vertex (`WEIGHT_8BIT | WEIGHTS8 | TEXTURE_16BIT | COLOR_5650 | VERTEX_16BIT`, 20 bytes).
 /// Weights are unsigned `0..=128` where `128 == 1.0`.
@@ -928,6 +965,18 @@ pub fn model_part_vertices<'a>(bytes: &'a [u8], part: &PackModelPart) -> Option<
     bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
 }
 
+pub fn model_part_lit_vertices<'a>(bytes: &'a [u8], part: &PackModelPart) -> Option<&'a [PackLitVertex]> {
+    if (part.flags & PART_FLAG_NORMALS) == 0 || (part.flags & PART_FLAG_SKINNED) != 0 {
+        return None;
+    }
+    let start = part.vertices_offset as usize;
+    let len = (part.vertex_count as usize).checked_mul(core::mem::size_of::<PackLitVertex>())?;
+    if start.checked_add(len)? > bytes.len() {
+        return None;
+    }
+    bytemuck::try_cast_slice(&bytes[start..start + len]).ok()
+}
+
 #[cfg(test)]
 mod shared_pack_tests {
     use super::*;
@@ -939,6 +988,8 @@ mod shared_pack_tests {
         assert_eq!(core::mem::size_of::<PackModel>(), 80);
         assert_eq!(core::mem::size_of::<PackModelPart>(), 32);
         assert_eq!(core::mem::size_of::<PackBoneNode>(), 32);
+        assert_eq!(core::mem::size_of::<PackLitVertex>(), 16);
+        assert_eq!(core::mem::size_of::<PackLitSkinnedVertex>(), 24);
     }
 }
 

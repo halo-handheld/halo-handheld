@@ -5,16 +5,121 @@ use core::ptr;
 use halo_sim::{Biped, ProjectileKind, WeaponKind, World};
 use psp_math::sin_cos_approx as sim_sin_cos;
 use pack_format::{
-    anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_vertices,
-    model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
-    PackModelPart, PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
+    anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_lit_vertices,
+    model_part_vertices, model_parts, parse_shared_header, shared_models, shared_textures,
+    ModelId, PackModel, PackModelPart, PackModelTexture, SurfacePreset, PART_FLAG_NORMALS,
+    PART_FLAG_SKINNED,
 };
 use crate::prop_renderer::{eval_dyn_light_abgr, DynLight};
 use psp::sys::{
-    self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, GuTexWrapMode, MatrixMode,
-    MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
-    TextureEffect, TextureFilter, TextureLevelMode, TexturePixelFormat, VertexType,
+    self, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
+    LightComponent, LightMode, LightType, MatrixMode, MipmapLevel, ScePspFMatrix4,
+    ScePspFVector3, ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter,
+    TextureLevelMode, TexturePixelFormat, VertexType,
 };
+
+/// V5 World-Space 4-Light Hardware Lighting environment for all 3rd-person characters & vehicles.
+#[derive(Clone, Copy)]
+pub struct WorldLightEnv {
+    pub sun_dir_world: [f32; 3],
+    pub sun_rgb: [f32; 3],
+    pub spec_rgb: [f32; 3],
+    pub rim_rgb: [f32; 3],
+    pub ambient_rgb: [f32; 3],
+}
+
+#[inline]
+fn pack_world_rgb(rgb: [f32; 3]) -> u32 {
+    let r = (rgb[0].clamp(0.0, 1.0) * 255.0) as u32;
+    let g = (rgb[1].clamp(0.0, 1.0) * 255.0) as u32;
+    let b = (rgb[2].clamp(0.0, 1.0) * 255.0) as u32;
+    0xFF00_0000 | (b << 16) | (g << 8) | r
+}
+
+/// Configure PSP GE World-Space 4-light rig ONCE per frame for 3rd-person characters & vehicles:
+///   Light 0: Directional sun / ceiling key (Diffuse + Separate Specular)
+///   Light 1: Opposite-hemisphere sky/bounce rim fill (Diffuse)
+///   Light 2 & Light 3: Top 2 active World-Space `DynLight` point lights (muzzle flash, plasma, explosions!)
+unsafe fn setup_world_ge_lights(env: &WorldLightEnv, dyn_lights: &[DynLight]) {
+    let sun_v = ScePspFVector3 {
+        x: env.sun_dir_world[0],
+        y: env.sun_dir_world[1],
+        z: env.sun_dir_world[2],
+    };
+    let rx = -env.sun_dir_world[0] * 0.65;
+    let ry = -env.sun_dir_world[1] * 0.65;
+    let rz = 0.58;
+    let r_inv = psp_math::rsqrtf_approx((rx * rx + ry * ry + rz * rz).max(1e-4));
+    let rim_v = ScePspFVector3 { x: rx * r_inv, y: ry * r_inv, z: rz * r_inv };
+
+    sys::sceGuAmbient(pack_world_rgb(env.ambient_rgb));
+
+    sys::sceGuLight(0, LightType::Directional, LightComponent::DIFFUSE | LightComponent::SPECULAR, &sun_v);
+    sys::sceGuLightColor(0, LightComponent::AMBIENT, 0x0000_0000);
+    sys::sceGuLightColor(0, LightComponent::DIFFUSE, pack_world_rgb(env.sun_rgb));
+    sys::sceGuLightColor(0, LightComponent::SPECULAR, pack_world_rgb(env.spec_rgb));
+    sys::sceGuEnable(GuState::Light0);
+
+    sys::sceGuLight(1, LightType::Directional, LightComponent::DIFFUSE, &rim_v);
+    sys::sceGuLightColor(1, LightComponent::AMBIENT, 0x0000_0000);
+    sys::sceGuLightColor(1, LightComponent::DIFFUSE, pack_world_rgb(env.rim_rgb));
+    sys::sceGuLightColor(1, LightComponent::SPECULAR, 0x0000_0000);
+    sys::sceGuEnable(GuState::Light1);
+
+    let mut l_idx = 2i32;
+    for dl in dyn_lights {
+        if l_idx > 3 {
+            break;
+        }
+        if dl.radius <= 0.1 {
+            continue;
+        }
+        let pos = ScePspFVector3 { x: dl.pos[0], y: dl.pos[1], z: dl.pos[2] };
+        let inv_r = 1.0 / dl.radius.max(1.0);
+        sys::sceGuLight(l_idx, LightType::Pointlight, LightComponent::DIFFUSE | LightComponent::SPECULAR, &pos);
+        sys::sceGuLightAtt(l_idx, 0.55, 0.35 * inv_r, 1.6 * inv_r * inv_r);
+        sys::sceGuLightColor(l_idx, LightComponent::AMBIENT, 0x0000_0000);
+        sys::sceGuLightColor(l_idx, LightComponent::DIFFUSE, pack_world_rgb(dl.color));
+        sys::sceGuLightColor(l_idx, LightComponent::SPECULAR, pack_world_rgb(dl.color));
+        sys::sceGuEnable(if l_idx == 2 { GuState::Light2 } else { GuState::Light3 });
+        l_idx += 1;
+    }
+    if l_idx <= 2 {
+        sys::sceGuDisable(GuState::Light2);
+    }
+    if l_idx <= 3 {
+        sys::sceGuDisable(GuState::Light3);
+    }
+    sys::sceGuColorMaterial(LightComponent::AMBIENT | LightComponent::DIFFUSE);
+}
+
+#[inline]
+unsafe fn set_world_model_material(model_id: u32) {
+    let (spec_col, spec_pow) = match model_id {
+        // Master Chief / MP Spartans: crisp satin MJOLNIR armor + bright gold visor glint
+        14 => (0x0096_9696u32, 12.0f32),
+        // Covenant glossy alloy (Elites, Hunters, Ghosts, Banshees, Dropships)
+        3 | 7 | 9 | 15 | 16 => (0x00AE_A8BCu32, 14.5f32),
+        // UNSC military steel vehicles (Warthog, Pelican)
+        6 | 8 => (0x0082_8A80u32, 10.5f32),
+        // Marines, Grunts, Jackals, Crewmen, Captain, Sgt. Johnson: soft satin sheen (never plastic!)
+        _ => (0x0046_4646u32, 6.0f32),
+    };
+    sys::sceGuEnable(GuState::Lighting);
+    sys::sceGuLightMode(LightMode::SeparateSpecularColor);
+    sys::sceGuSpecular(spec_pow);
+    sys::sceGuModelColor(0x0000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, spec_col);
+}
+
+#[inline]
+unsafe fn disable_world_ge_lights() {
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuLightMode(LightMode::SingleColor);
+    sys::sceGuDisable(GuState::Light0);
+    sys::sceGuDisable(GuState::Light1);
+    sys::sceGuDisable(GuState::Light2);
+    sys::sceGuDisable(GuState::Light3);
+}
 use psp_math::{Mat4, Vec3};
 
 pub const MAX_SHARED_TEXTURES: usize = 256;
@@ -256,11 +361,13 @@ unsafe fn shared_skinned_part_ptr(bytes: &[u8], part: &PackModelPart) -> Option<
     if vcnt < 3 || voff >= bytes.len() {
         return None;
     }
+    let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
+    let tail = if has_normals { 16usize } else { 12usize };
     let stride = if part._pad[0] == COMPACTED_PART_MAGIC {
         let bc = (part.bone_count as usize).clamp(1, 8);
-        ((bc + 1) & !1) + 12
+        ((bc + 1) & !1) + tail
     } else {
-        20
+        8 + tail
     };
     if voff.checked_add(vcnt.checked_mul(stride)?)? > bytes.len() {
         return None;
@@ -268,8 +375,8 @@ unsafe fn shared_skinned_part_ptr(bytes: &[u8], part: &PackModelPart) -> Option<
     Some((bytes.as_ptr().add(voff) as *const c_void, vcnt))
 }
 
-/// Compact all `PART_FLAG_SKINNED` parts in `shared.hpak` in-place from `WEIGHTS8` (20 B/vert)
-/// to exact `WEIGHTS{bc}` (14..20 B/vert; idempotent via `part._pad[0] == COMPACTED_PART_MAGIC`).
+/// Compact all `PART_FLAG_SKINNED` parts in `shared.hpak` in-place from `WEIGHTS8` (20 or 24 B/vert)
+/// to exact `WEIGHTS{bc}` (14..24 B/vert; idempotent via `part._pad[0] == COMPACTED_PART_MAGIC`).
 unsafe fn compact_shared_parts_in_place(buf: *mut u8, sz: usize) {
     if buf.is_null() || sz < 32 {
         return;
@@ -298,25 +405,28 @@ unsafe fn compact_shared_parts_in_place(buf: *mut u8, sz: usize) {
                 if (p.flags & PART_FLAG_SKINNED) == 0 || p._pad[0] == COMPACTED_PART_MAGIC {
                     continue;
                 }
+                let has_normals = (p.flags & PART_FLAG_NORMALS) != 0;
+                let src_stride = if has_normals { 24usize } else { 20usize };
+                let tail = if has_normals { 16usize } else { 12usize };
                 let bc = (p.bone_count as usize).clamp(1, 8);
                 let vcnt = p.vertex_count as usize;
                 let voff = p.vertices_offset as usize;
-                if vcnt == 0 || voff + vcnt * 20 > sz {
+                if vcnt == 0 || voff + vcnt * src_stride > sz {
                     continue;
                 }
                 if bc <= 7 {
                     let w_pad = (bc + 1) & !1;
-                    let new_stride = w_pad + 12;
+                    let new_stride = w_pad + tail;
                     for vi in 0..vcnt {
-                        let src = buf.add(voff + vi * 20);
+                        let src = buf.add(voff + vi * src_stride);
                         let dst = buf.add(voff + vi * new_stride);
-                        let mut tmp = [0u8; 20];
-                        ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), 20);
+                        let mut tmp = [0u8; 24];
+                        ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), src_stride);
                         ptr::copy_nonoverlapping(tmp.as_ptr(), dst, bc);
                         if w_pad > bc {
                             *dst.add(bc) = 0;
                         }
-                        ptr::copy_nonoverlapping(tmp.as_ptr().add(8), dst.add(w_pad), 12);
+                        ptr::copy_nonoverlapping(tmp.as_ptr().add(8), dst.add(w_pad), tail);
                     }
                 }
                 (*p_ptr)._pad[0] = COMPACTED_PART_MAGIC;
@@ -1146,7 +1256,18 @@ impl SharedAssets {
         let mut tris = 0u32;
         let mut depth_masked = false;
         let mut cull_disabled = false;
+        let mut lit_on = false;
         for part in parts {
+            let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
+            let want_lit = has_normals && part.preset < SurfacePreset::Additive as u8;
+            if want_lit && !lit_on {
+                set_world_model_material(model.model_id);
+                lit_on = true;
+            } else if !want_lit && lit_on {
+                sys::sceGuDisable(GuState::Lighting);
+                sys::sceGuLightMode(LightMode::SingleColor);
+                lit_on = false;
+            }
             if part.preset == SurfacePreset::Additive as u8 {
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
@@ -1163,7 +1284,20 @@ impl SharedAssets {
                 if cull_disabled { sys::sceGuEnable(GuState::CullFace); cull_disabled = false; }
             }
             self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
-            if let Some(verts) = model_part_vertices(bytes, part) {
+            if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::NORMAL_8BIT
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
                     VertexType::TEXTURE_16BIT
@@ -1176,6 +1310,10 @@ impl SharedAssets {
                 );
                 tris += (verts.len() / 3) as u32;
             }
+        }
+        if lit_on {
+            sys::sceGuDisable(GuState::Lighting);
+            sys::sceGuLightMode(LightMode::SingleColor);
         }
         if depth_masked { sys::sceGuDepthMask(0); }
         if cull_disabled { sys::sceGuEnable(GuState::CullFace); }
@@ -1191,6 +1329,7 @@ impl SharedAssets {
         world_pos: [f32; 3],
         yaw: f32,
         pitch: f32,
+        sun_dir: [f32; 3],
         frustum_planes: &[[f32; 4]; 6],
         bound_tex: &mut u16,
         tex_changes: &mut u32,
@@ -1199,6 +1338,8 @@ impl SharedAssets {
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
         let Some(parts) = model_parts(bytes, model) else { return 0 };
+        sys::sceGuDisable(GuState::Lighting);
+        sys::sceGuLightMode(LightMode::SingleColor);
         let mut tris = 0u32;
         for part in parts {
             if part.preset >= SurfacePreset::Additive as u8 {
@@ -1208,7 +1349,18 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
             }
             self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
-            if let Some(verts) = model_part_vertices(bytes, part) {
+            if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                tris += crate::near_clip::draw_clipped_lit_model_tris(
+                    verts,
+                    world_pos,
+                    yaw,
+                    pitch,
+                    model.center,
+                    model.scale,
+                    sun_dir,
+                    frustum_planes,
+                );
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
                 tris += crate::near_clip::draw_clipped_model_tris(
                     verts,
                     world_pos,
@@ -1232,6 +1384,7 @@ impl SharedAssets {
         fwd: [f32; 3],
         left: [f32; 3],
         up: [f32; 3],
+        sun_dir: [f32; 3],
         frustum_planes: &[[f32; 4]; 6],
         bound_tex: &mut u16,
         tex_changes: &mut u32,
@@ -1240,6 +1393,8 @@ impl SharedAssets {
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
         let Some(parts) = model_parts(bytes, model) else { return 0 };
+        sys::sceGuDisable(GuState::Lighting);
+        sys::sceGuLightMode(LightMode::SingleColor);
         let mut tris = 0u32;
         for part in parts {
             if part.preset >= SurfacePreset::Additive as u8 {
@@ -1249,7 +1404,19 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
             }
             self.bind_texture(bytes, textures, part.texture_index, 0, bound_tex, tex_changes);
-            if let Some(verts) = model_part_vertices(bytes, part) {
+            if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                tris += crate::near_clip::draw_clipped_lit_model_tris_basis(
+                    verts,
+                    world_pos,
+                    fwd,
+                    left,
+                    up,
+                    model.center,
+                    model.scale,
+                    sun_dir,
+                    frustum_planes,
+                );
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
                 tris += crate::near_clip::draw_clipped_model_tris_basis(
                     verts,
                     world_pos,
@@ -1285,7 +1452,18 @@ impl SharedAssets {
         sys::sceGumScale(&scl);
 
         let mut tris = 0u32;
+        let mut lit_on = false;
         for part in parts {
+            let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
+            let want_lit = has_normals && part.preset < SurfacePreset::Additive as u8;
+            if want_lit && !lit_on {
+                set_world_model_material(model.model_id);
+                lit_on = true;
+            } else if !want_lit && lit_on {
+                sys::sceGuDisable(GuState::Lighting);
+                sys::sceGuLightMode(LightMode::SingleColor);
+                lit_on = false;
+            }
             if part.preset >= SurfacePreset::Additive as u8 {
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -1293,7 +1471,20 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
             }
             self.bind_texture(bytes, textures, part.texture_index, team_clut, bound_tex, tex_changes);
-            if let Some(verts) = model_part_vertices(bytes, part) {
+            if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::NORMAL_8BIT
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
                     VertexType::TEXTURE_16BIT
@@ -1306,6 +1497,10 @@ impl SharedAssets {
                 );
                 tris += (verts.len() / 3) as u32;
             }
+        }
+        if lit_on {
+            sys::sceGuDisable(GuState::Lighting);
+            sys::sceGuLightMode(LightMode::SingleColor);
         }
         sys::sceGuDisable(GuState::Blend);
         tris
@@ -1587,6 +1782,7 @@ impl SharedAssets {
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         fog_abgr: u32,
+        light_env: &WorldLightEnv,
         dyn_lights: &[DynLight],
         overrides: Option<&DuelRenderOverrides>,
         tex_changes: &mut u32,
@@ -1600,6 +1796,7 @@ impl SharedAssets {
         sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
         sys::sceGuTexScale(32.0, 32.0);
         sys::sceGuTexOffset(0.0, 0.0);
+        setup_world_ge_lights(light_env, dyn_lights);
 
         let elite_m = self.find_model(ModelId::Elite);
         let grunt_m = self.find_model(ModelId::Grunt);
@@ -1678,7 +1875,7 @@ impl SharedAssets {
                     let vl = v.left();
                     if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                         tris += self.draw_model_clipped_basis(
-                            m, v.pos, v.forward, vl, v.up, frustum_planes, &mut bound_tex, tex_changes,
+                            m, v.pos, v.forward, vl, v.up, light_env.sun_dir_world, frustum_planes, &mut bound_tex, tex_changes,
                         );
                     } else {
                         let m_hog = Mat4 {
@@ -1700,7 +1897,7 @@ impl SharedAssets {
                     }
                 } else if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                     tris += self.draw_model_clipped(
-                        m, v.pos, v.yaw, v.pitch, frustum_planes, &mut bound_tex, tex_changes,
+                        m, v.pos, v.yaw, v.pitch, light_env.sun_dir_world, frustum_planes, &mut bound_tex, tex_changes,
                     );
                 } else {
                     sys::sceGumMatrixMode(MatrixMode::Model);
@@ -2400,8 +2597,19 @@ impl SharedAssets {
             // (eliminates VFPU GUM stack overhead on every single biped part!).
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumUpdateMatrix();
+            let mut bip_lit_on = false;
             for part in parts {
                 let is_add = part.preset >= SurfacePreset::Additive as u8;
+                let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
+                let want_lit = has_normals && !is_add;
+                if want_lit && !bip_lit_on {
+                    set_world_model_material(m.model_id);
+                    bip_lit_on = true;
+                } else if !want_lit && bip_lit_on {
+                    sys::sceGuDisable(GuState::Lighting);
+                    sys::sceGuLightMode(LightMode::SingleColor);
+                    bip_lit_on = false;
+                }
                 if is_add {
                     sys::sceGuEnable(GuState::Blend);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -2410,6 +2618,7 @@ impl SharedAssets {
                 }
                 self.bind_texture(bytes, shared_texs, part.texture_index, key_clut, &mut bound_tex, tex_changes);
 
+                let norm_flag = if has_normals { VertexType::NORMAL_8BIT } else { VertexType::empty() };
                 if (part.flags & PART_FLAG_SKINNED) != 0 && !anims.is_empty() {
                     if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
                         let bc = (part.bone_count as usize).min(8);
@@ -2418,6 +2627,7 @@ impl SharedAssets {
                         let vtype_bits = (shared_weights_vtype(part)
                             | VertexType::TEXTURE_16BIT
                             | VertexType::COLOR_5650
+                            | norm_flag
                             | VertexType::VERTEX_16BIT
                             | VertexType::TRANSFORM_3D)
                             .bits();
@@ -2437,7 +2647,9 @@ impl SharedAssets {
                             );
                             tris += pt_tris;
                             let rm = run_meta[slot];
-                            if rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
+                            // Only run legacy 2nd-pass additive dyn_tint on non-hardware-lit models!
+                            // Hardware-lit models receive Light 2 & Light 3 natively in 1 pass!
+                            if !want_lit && rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
                                 sys::sceGuEnable(GuState::Blend);
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, rm.dyn_tint, 0x00FF_FFFF);
                                 sys::sceGuDepthFunc(DepthFunc::Equal);
@@ -2456,6 +2668,25 @@ impl SharedAssets {
                                 tris += pt_tris;
                             }
                         }
+                    }
+                } else if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                    let vlen = verts.len() as i32;
+                    let vptr = verts.as_ptr() as *const c_void;
+                    let pt_tris = (verts.len() / 3) as u32;
+                    for slot in 0..run_len {
+                        sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
+                        sys::sceGuDrawArray(
+                            GuPrimitive::Triangles,
+                            VertexType::TEXTURE_16BIT
+                                | VertexType::COLOR_5650
+                                | VertexType::NORMAL_8BIT
+                                | VertexType::VERTEX_16BIT
+                                | VertexType::TRANSFORM_3D,
+                            vlen,
+                            ptr::null_mut(),
+                            vptr,
+                        );
+                        tris += pt_tris;
                     }
                 } else if let Some(verts) = model_part_vertices(bytes, part) {
                     let vlen = verts.len() as i32;
@@ -2476,6 +2707,10 @@ impl SharedAssets {
                         tris += pt_tris;
                     }
                 }
+            }
+            if bip_lit_on {
+                sys::sceGuDisable(GuState::Lighting);
+                sys::sceGuLightMode(LightMode::SingleColor);
             }
             sys::sceGuDisable(GuState::Blend);
 
@@ -2531,11 +2766,17 @@ impl SharedAssets {
                                     let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                                     sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
                                 }
+                                let sh_norm = if (part.flags & PART_FLAG_NORMALS) != 0 {
+                                    VertexType::NORMAL_8BIT
+                                } else {
+                                    VertexType::empty()
+                                };
                                 sys::sceGuDrawArray(
                                     GuPrimitive::Triangles,
                                     shared_weights_vtype(part)
                                         | VertexType::TEXTURE_16BIT
                                         | VertexType::COLOR_5650
+                                        | sh_norm
                                         | VertexType::VERTEX_16BIT
                                         | VertexType::TRANSFORM_3D,
                                     vcnt as i32,
@@ -3246,6 +3487,7 @@ impl SharedAssets {
             sys::sceGuEnable(GuState::CullFace);
         }
 
+        disable_world_ge_lights();
         sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
         sys::sceGuTexScale(1.0, 1.0);
         (tris, drawn_enemies, unmodeled_projectiles)
