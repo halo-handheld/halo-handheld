@@ -4,9 +4,9 @@ use core::ffi::c_void;
 use core::ptr;
 use halo_sim::{sim_sin_cos, Biped, ProjectileKind, WeaponKind, World};
 use pack_format::{
-    anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_skinned_vertices, model_part_vertices,
+    anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_vertices,
     model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
-    PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
+    PackModelPart, PackModelTexture, SurfacePreset, PART_FLAG_SKINNED,
 };
 use crate::prop_renderer::{eval_dyn_light_abgr, DynLight};
 use psp::sys::{
@@ -14,7 +14,6 @@ use psp::sys::{
     MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4, TextureColorComponent,
     TextureEffect, TexturePixelFormat, VertexType,
 };
-use psp::vram_alloc::SimpleVramAllocator;
 use psp_math::{Mat4, Vec3};
 
 pub const MAX_SHARED_TEXTURES: usize = 256;
@@ -106,10 +105,151 @@ static mut SHIELD_PLASMA_CYAN: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 6
 static mut SHIELD_PLASMA_GOLD: AlignedPlasmaTex = AlignedPlasmaTex([0u16; 64 * 64]);
 static mut PARTICLE_GLOW_TEX: AlignedGlowTex = AlignedGlowTex([0u16; 32 * 32]);
 static mut SHIELD_PLASMA_INIT: bool = false;
+/// Permanent eDRAM VRAM pointers for procedural FX textures (18 KB total -> zero main-RAM texture stalls!).
+static mut FX_VRAM_CYAN_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_GOLD_PTR: *const c_void = ptr::null();
+static mut FX_VRAM_GLOW_PTR: *const c_void = ptr::null();
 
-/// Pre-warm procedural plasma/glow textures once at startup (eliminates 14+ ms first-combat-frame hitch!).
-pub unsafe fn init_procedural_textures() {
+#[inline]
+unsafe fn shield_plasma_cyan_ptr() -> *const c_void {
+    if !FX_VRAM_CYAN_PTR.is_null() {
+        FX_VRAM_CYAN_PTR
+    } else {
+        (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void
+    }
+}
+
+#[inline]
+unsafe fn shield_plasma_gold_ptr() -> *const c_void {
+    if !FX_VRAM_GOLD_PTR.is_null() {
+        FX_VRAM_GOLD_PTR
+    } else {
+        (&raw const SHIELD_PLASMA_GOLD.0) as *const c_void
+    }
+}
+
+#[inline]
+unsafe fn particle_glow_ptr() -> *const c_void {
+    if !FX_VRAM_GLOW_PTR.is_null() {
+        FX_VRAM_GLOW_PTR
+    } else {
+        (&raw const PARTICLE_GLOW_TEX.0) as *const c_void
+    }
+}
+
+/// Pre-warm procedural plasma/glow textures once at startup AND upload all 3 (18 KB) permanently
+/// into dedicated 2 MB eDRAM VRAM before GE rendering starts!
+pub unsafe fn init_procedural_textures(vram_ptr: *mut u8, vram_cap: usize) {
     ensure_shield_plasma_textures();
+    const CYAN_BYTES: usize = 64 * 64 * 2;
+    const GOLD_BYTES: usize = 64 * 64 * 2;
+    const GLOW_BYTES: usize = 32 * 32 * 2;
+    if !vram_ptr.is_null() && vram_cap >= CYAN_BYTES + GOLD_BYTES + GLOW_BYTES {
+        let p_cyan = vram_ptr;
+        let p_gold = vram_ptr.add(CYAN_BYTES);
+        let p_glow = vram_ptr.add(CYAN_BYTES + GOLD_BYTES);
+        ptr::copy_nonoverlapping((&raw const SHIELD_PLASMA_CYAN.0) as *const u8, p_cyan, CYAN_BYTES);
+        ptr::copy_nonoverlapping((&raw const SHIELD_PLASMA_GOLD.0) as *const u8, p_gold, GOLD_BYTES);
+        ptr::copy_nonoverlapping((&raw const PARTICLE_GLOW_TEX.0) as *const u8, p_glow, GLOW_BYTES);
+        FX_VRAM_CYAN_PTR = p_cyan as *const c_void;
+        FX_VRAM_GOLD_PTR = p_gold as *const c_void;
+        FX_VRAM_GLOW_PTR = p_glow as *const c_void;
+    }
+}
+
+const COMPACTED_PART_MAGIC: u32 = 0xC049_AC7D;
+
+#[inline]
+fn shared_weights_vtype(part: &PackModelPart) -> VertexType {
+    if part._pad[0] != COMPACTED_PART_MAGIC {
+        return VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8;
+    }
+    match (part.bone_count as usize).clamp(1, 8) {
+        1 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS1,
+        2 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS2,
+        3 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS3,
+        4 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS4,
+        5 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS5,
+        6 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS6,
+        7 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS7,
+        _ => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8,
+    }
+}
+
+#[inline]
+unsafe fn shared_skinned_part_ptr(bytes: &[u8], part: &PackModelPart) -> Option<(*const c_void, usize)> {
+    let vcnt = part.vertex_count as usize;
+    let voff = part.vertices_offset as usize;
+    if vcnt < 3 || voff >= bytes.len() {
+        return None;
+    }
+    let stride = if part._pad[0] == COMPACTED_PART_MAGIC {
+        let bc = (part.bone_count as usize).clamp(1, 8);
+        ((bc + 1) & !1) + 12
+    } else {
+        20
+    };
+    if voff.checked_add(vcnt.checked_mul(stride)?)? > bytes.len() {
+        return None;
+    }
+    Some((bytes.as_ptr().add(voff) as *const c_void, vcnt))
+}
+
+/// Compact all `PART_FLAG_SKINNED` parts in `shared.hpak` in-place from `WEIGHTS8` (20 B/vert)
+/// to exact `WEIGHTS{bc}` (14..20 B/vert; idempotent via `part._pad[0] == COMPACTED_PART_MAGIC`).
+unsafe fn compact_shared_parts_in_place(buf: *mut u8, sz: usize) {
+    if buf.is_null() || sz < 32 {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(buf as *const u8, sz);
+    let Some(hdr) = parse_shared_header(slice) else { return };
+    let mcnt = hdr.model_count as usize;
+    let moff = hdr.models_offset as usize;
+    let m_stride = core::mem::size_of::<PackModel>();
+    let p_stride = core::mem::size_of::<PackModelPart>();
+    if moff + mcnt * m_stride > sz {
+        return;
+    }
+    for mi in 0..mcnt {
+        let m = *(buf.add(moff + mi * m_stride) as *const PackModel);
+        for (pcnt, poff) in [
+            (m.part_count as usize, m.parts_offset as usize),
+            (m.lod1_part_count as usize, m.lod1_parts_offset as usize),
+        ] {
+            if pcnt == 0 || poff == 0 || poff + pcnt * p_stride > sz {
+                continue;
+            }
+            for pi in 0..pcnt {
+                let p_ptr = buf.add(poff + pi * p_stride) as *mut PackModelPart;
+                let p = *p_ptr;
+                if (p.flags & PART_FLAG_SKINNED) == 0 || p._pad[0] == COMPACTED_PART_MAGIC {
+                    continue;
+                }
+                let bc = (p.bone_count as usize).clamp(1, 8);
+                let vcnt = p.vertex_count as usize;
+                let voff = p.vertices_offset as usize;
+                if vcnt == 0 || voff + vcnt * 20 > sz {
+                    continue;
+                }
+                if bc <= 7 {
+                    let w_pad = (bc + 1) & !1;
+                    let new_stride = w_pad + 12;
+                    for vi in 0..vcnt {
+                        let src = buf.add(voff + vi * 20);
+                        let dst = buf.add(voff + vi * new_stride);
+                        let mut tmp = [0u8; 20];
+                        ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), 20);
+                        ptr::copy_nonoverlapping(tmp.as_ptr(), dst, bc);
+                        if w_pad > bc {
+                            *dst.add(bc) = 0;
+                        }
+                        ptr::copy_nonoverlapping(tmp.as_ptr().add(8), dst.add(w_pad), 12);
+                    }
+                }
+                (*p_ptr)._pad[0] = COMPACTED_PART_MAGIC;
+            }
+        }
+    }
 }
 
 /// Generate crisp tileable 64x64 Psm4444 crackling electric lightning/plasma web textures
@@ -410,18 +550,17 @@ pub struct SharedAssets {
 }
 
 impl SharedAssets {
-    pub unsafe fn init(
-        data_ptr: *const u8,
+    /// Initialize `SharedAssets` backed by a caller-owned VRAM slab (`mission_vram` partition)
+    /// so `SharedAssets` and BSP textures share the full 1,016 KB eDRAM pool dynamically!
+    pub unsafe fn init_with_slab(
+        data_ptr: *mut u8,
         data_len: usize,
-        vram: &SimpleVramAllocator,
-        vram_remaining: usize,
+        slab_ptr: *mut u8,
+        slab_cap: usize,
+        skip_legacy_fp: bool,
     ) -> Self {
-        let slab_h = ((vram_remaining + 511) / 512).max(1) as u32;
-        let slab = vram.alloc_texture_pixels(512, slab_h, TexturePixelFormat::PsmT8);
-        let slab_ptr = slab.as_mut_ptr_direct_to_vram() as *mut u8;
-        let slab_cap = slab.len() as usize;
         let mut s = Self {
-            data_ptr,
+            data_ptr: data_ptr as *const u8,
             data_len,
             tex_ptrs: [ptr::null(); MAX_SHARED_TEXTURES],
             vram_used_bytes: 0,
@@ -429,13 +568,24 @@ impl SharedAssets {
             slab_ptr,
             slab_cap,
         };
-        s.reload(data_ptr, data_len);
+        s.reload_into_slab(data_ptr, data_len, slab_ptr, slab_cap, skip_legacy_fp);
         s
     }
 
-    /// Re-upload shared model textures into the same reusable VRAM slab (0 VRAM leak on mission switch!).
-    pub unsafe fn reload(&mut self, data_ptr: *const u8, data_len: usize) {
-        self.data_ptr = data_ptr;
+    /// Re-upload prioritized live model textures into `slab_ptr[..slab_cap]` (0 VRAM leak on mission switch!),
+    /// skipping dead legacy FP weapon models (`AssaultRifleFp`, `PistolFp`) & unreferenced textures from VRAM,
+    /// and compacting skinned vertex streams in-place to exact `WEIGHTS1..=WEIGHTS8`!
+    pub unsafe fn reload_into_slab(
+        &mut self,
+        data_ptr: *mut u8,
+        data_len: usize,
+        slab_ptr: *mut u8,
+        slab_cap: usize,
+        skip_legacy_fp: bool,
+    ) {
+        self.slab_ptr = slab_ptr;
+        self.slab_cap = slab_cap;
+        self.data_ptr = data_ptr as *const u8;
         self.data_len = data_len;
         self.tex_ptrs = [ptr::null(); MAX_SHARED_TEXTURES];
         self.vram_used_bytes = 0;
@@ -443,26 +593,77 @@ impl SharedAssets {
         if data_ptr.is_null() || data_len < 32 {
             return;
         }
-        let bytes = core::slice::from_raw_parts(data_ptr, data_len);
+        compact_shared_parts_in_place(data_ptr, data_len);
+        let bytes = core::slice::from_raw_parts(data_ptr as *const u8, data_len);
         let Some(hdr) = parse_shared_header(bytes) else { return };
         let Some(textures) = shared_textures(bytes, hdr) else { return };
 
-        let mut cursor = 0usize;
-        for (ti, tx) in textures.iter().enumerate().take(MAX_SHARED_TEXTURES) {
-            let start = tx.pixels_offset as usize;
-            let len = tx.pixel_bytes as usize;
-            if start + len > bytes.len() {
-                continue;
+        // Classify each texture by highest-priority live model that references it (lower tier = higher VRAM priority!):
+        //   0 = core combat bipeds (Elite, Grunt, Marine, Jackal, Cyborg)
+        //   1 = combat vehicles & heavy enemies (Warthog, Ghost, Hunter)
+        //   2 = supporting NPCs / aircraft / grenades
+        //   3 = legacy FP weapons (only if fp_weapons.hpak is absent)
+        //   255 = dead/unreferenced or legacy FP weapon when fp_weapons.hpak is loaded (never waste VRAM!)
+        let mut tex_prio = [255u8; MAX_SHARED_TEXTURES];
+        if let Some(models) = shared_models(bytes, hdr) {
+            for m in models {
+                let tier: u8 = match m.model_id {
+                    3 | 4 | 5 | 11 | 14 => 0,
+                    6 | 15 | 16 => 1,
+                    2 | 7 | 8 | 9 | 10 | 12 | 13 | 17 => 2,
+                    0 | 1 => if skip_legacy_fp { 255 } else { 3 },
+                    _ => 2,
+                };
+                if tier == 255 {
+                    continue;
+                }
+                for parts_opt in [model_parts(bytes, m), model_lod1_parts(bytes, m)] {
+                    if let Some(parts) = parts_opt {
+                        for p in parts {
+                            let ti = p.texture_index as usize;
+                            if ti < MAX_SHARED_TEXTURES && tier < tex_prio[ti] {
+                                tex_prio[ti] = tier;
+                            }
+                        }
+                    }
+                }
             }
-            cursor = (cursor + 15) & !15;
-            if !self.slab_ptr.is_null() && cursor + len <= self.slab_cap {
-                let dst = self.slab_ptr.add(cursor);
-                ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst, len);
-                self.tex_ptrs[ti] = dst as *const c_void;
-                cursor += len;
-                self.vram_used_bytes = cursor;
-            } else {
-                self.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
+        }
+
+        let mut cursor = 0usize;
+        let t_cnt = textures.len().min(MAX_SHARED_TEXTURES);
+        for pass in 0..4u8 {
+            for ti in 0..t_cnt {
+                if tex_prio[ti] != pass {
+                    continue;
+                }
+                let tx = &textures[ti];
+                let start = tx.pixels_offset as usize;
+                let len = tx.pixel_bytes as usize;
+                if start + len > bytes.len() {
+                    continue;
+                }
+                let aligned = (cursor + 15) & !15;
+                if !self.slab_ptr.is_null() && aligned + len <= self.slab_cap {
+                    let dst = self.slab_ptr.add(aligned);
+                    ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst, len);
+                    self.tex_ptrs[ti] = dst as *const c_void;
+                    cursor = aligned + len;
+                    self.vram_used_bytes = cursor;
+                } else {
+                    self.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
+                }
+            }
+        }
+        // Any remaining textures (e.g. unreferenced or skipped legacy FP) still get valid RAM pointers as fallback.
+        for ti in 0..t_cnt {
+            if self.tex_ptrs[ti].is_null() {
+                let tx = &textures[ti];
+                let start = tx.pixels_offset as usize;
+                let len = tx.pixel_bytes as usize;
+                if start + len <= bytes.len() {
+                    self.tex_ptrs[ti] = bytes.as_ptr().add(start) as *const c_void;
+                }
             }
         }
         // Pre-bake hardware Red/Blue CLUT palettes for Multiplayer Spartan (Cyborg) olive-green armor parts
@@ -928,25 +1129,26 @@ impl SharedAssets {
             self.bind_texture(bytes, textures, part.texture_index, team_clut, bound_tex, tex_changes);
 
             if (part.flags & PART_FLAG_SKINNED) != 0 {
-                if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
                     let bc = (part.bone_count as usize).min(8);
                     for k in 0..bc {
                         let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                         sys::sceGuBoneMatrix(k as u32, &ge_bones[global_b]);
                     }
+                    let vtype_bits = (shared_weights_vtype(part)
+                        | VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D)
+                        .bits();
                     sys::sceGumDrawArray(
                         GuPrimitive::Triangles,
-                        VertexType::WEIGHT_8BIT
-                            | VertexType::WEIGHTS8
-                            | VertexType::TEXTURE_16BIT
-                            | VertexType::COLOR_5650
-                            | VertexType::VERTEX_16BIT
-                            | VertexType::TRANSFORM_3D,
-                        sverts.len() as i32,
+                        VertexType::from_bits_truncate(vtype_bits),
+                        vcnt as i32,
                         ptr::null_mut(),
-                        sverts.as_ptr() as *const c_void,
+                        vptr,
                     );
-                    tris += (sverts.len() / 3) as u32;
+                    tris += (vcnt / 3) as u32;
                     if allow_extra_pass && dyn_tint != 0 && shield_fx == 0 && part.preset < SurfacePreset::Additive as u8 {
                         sys::sceGuEnable(GuState::Blend);
                         sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, dyn_tint, 0x00FF_FFFF);
@@ -954,21 +1156,16 @@ impl SharedAssets {
                         sys::sceGuDepthMask(1);
                         sys::sceGumDrawArray(
                             GuPrimitive::Triangles,
-                            VertexType::WEIGHT_8BIT
-                                | VertexType::WEIGHTS8
-                                | VertexType::TEXTURE_16BIT
-                                | VertexType::COLOR_5650
-                                | VertexType::VERTEX_16BIT
-                                | VertexType::TRANSFORM_3D,
-                            sverts.len() as i32,
+                            VertexType::from_bits_truncate(vtype_bits),
+                            vcnt as i32,
                             ptr::null_mut(),
-                            sverts.as_ptr() as *const c_void,
+                            vptr,
                         );
                         sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                         sys::sceGuDepthMask(0);
                         sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                         sys::sceGuDisable(GuState::Blend);
-                        tris += (sverts.len() / 3) as u32;
+                        tris += (vcnt / 3) as u32;
                     }
                 }
             } else if let Some(verts) = model_part_vertices(bytes, part) {
@@ -989,11 +1186,12 @@ impl SharedAssets {
         if shield_fx > 0 {
             ensure_shield_plasma_textures();
             let ptex = if shield_is_gold {
-                (&raw const SHIELD_PLASMA_GOLD.0) as *const c_void
+                shield_plasma_gold_ptr()
             } else {
-                (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void
+                shield_plasma_cyan_ptr()
             };
             sys::sceGuEnable(GuState::Texture2D);
+            sys::sceGuDisable(GuState::Dither);
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
             sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
@@ -1021,7 +1219,7 @@ impl SharedAssets {
                     if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_SKINNED) == 0 {
                         continue;
                     }
-                    if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                    if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
                         let bc = (part.bone_count as usize).min(8);
                         for k in 0..bc {
                             let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
@@ -1029,21 +1227,21 @@ impl SharedAssets {
                         }
                         sys::sceGumDrawArray(
                             GuPrimitive::Triangles,
-                            VertexType::WEIGHT_8BIT
-                                | VertexType::WEIGHTS8
+                            shared_weights_vtype(part)
                                 | VertexType::TEXTURE_16BIT
                                 | VertexType::COLOR_5650
                                 | VertexType::VERTEX_16BIT
                                 | VertexType::TRANSFORM_3D,
-                            sverts.len() as i32,
+                            vcnt as i32,
                             ptr::null_mut(),
-                            sverts.as_ptr() as *const c_void,
+                            vptr,
                         );
-                        tris += (sverts.len() / 3) as u32;
+                        tris += (vcnt / 3) as u32;
                     }
                 }
             }
             sys::sceGumPopMatrix();
+            sys::sceGuEnable(GuState::Dither);
             sys::sceGuEnable(GuState::CullFace);
             sys::sceGuDepthMask(0);
             sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
@@ -1297,7 +1495,7 @@ impl SharedAssets {
             let bdist = psp_math::sqrtf_approx(d2).max(0.25);
             let is_human_npc = matches!(eff_mid, 5 | 10 | 12 | 13 | 14 | 17);
             let in_cin_chars = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-            let b_px = if in_cin_chars || (is_human_npc && d2 <= 13.0 * 13.0) {
+            let b_px = if in_cin_chars || (is_human_npc && d2 <= 16.5 * 16.5) {
                 1.0e6f32
             } else {
                 (2.0 * 0.95 * focal_px) / bdist
@@ -1336,17 +1534,17 @@ impl SharedAssets {
         let max_char_tris: u32 = if in_cin_chars {
             7_600
         } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-            4_200
+            4_800
         } else if world.script_vm.mission_id == 1 || world.script_vm.mission_id == 3 {
-            5_800
+            6_800
         } else {
-            7_500
+            7_800
         };
         while char_planned_tris > max_char_tris {
             let mut far_idx: Option<usize> = None;
             for k in (0..vis_bip_cnt).rev() {
                 let (bi, bd2, lod) = vis_bips[k];
-                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 11.0 * 11.0;
+                let is_near_human = matches!(world.bipeds[bi].model_id, 5 | 10 | 12 | 13 | 14 | 17) && bd2 <= 14.0 * 14.0;
                 if lod == 0 && !is_near_human && world.bipeds[bi].health > 0.0 && (bi >= 32 || crate::persist::can_change_lod(crate::persist::OBJ_BASE_BIPED + bi)) {
                     if let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) {
                         if m.lod1_part_count > 0 && m.lod1_triangles < m.total_triangles {
@@ -1832,7 +2030,10 @@ impl SharedAssets {
             }
 
             // Part-first draw loop: bind each texture ONCE for the entire squad run!
+            // Flush Projection/View once, then submit each biped directly via `sceGuSetMatrix` + `sceGuDrawArray`
+            // (eliminates VFPU GUM stack overhead on every single biped part!).
             sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumUpdateMatrix();
             for part in parts {
                 let is_add = part.preset >= SurfacePreset::Additive as u8;
                 if is_add {
@@ -1844,26 +2045,26 @@ impl SharedAssets {
                 self.bind_texture(bytes, shared_texs, part.texture_index, key_clut, &mut bound_tex, tex_changes);
 
                 if (part.flags & PART_FLAG_SKINNED) != 0 && !anims.is_empty() {
-                    if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                    if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
                         let bc = (part.bone_count as usize).min(8);
-                        let vlen = sverts.len() as i32;
-                        let vptr = sverts.as_ptr() as *const c_void;
-                        let pt_tris = (sverts.len() / 3) as u32;
+                        let vlen = vcnt as i32;
+                        let pt_tris = (vcnt / 3) as u32;
+                        let vtype_bits = (shared_weights_vtype(part)
+                            | VertexType::TEXTURE_16BIT
+                            | VertexType::COLOR_5650
+                            | VertexType::VERTEX_16BIT
+                            | VertexType::TRANSFORM_3D)
+                            .bits();
                         for slot in 0..run_len {
-                            sys::sceGumLoadMatrix(&run_mats[slot]);
+                            sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
                             let gb = &run_bones[slot];
                             for k in 0..bc {
                                 let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                                 sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
                             }
-                            sys::sceGumDrawArray(
+                            sys::sceGuDrawArray(
                                 GuPrimitive::Triangles,
-                                VertexType::WEIGHT_8BIT
-                                    | VertexType::WEIGHTS8
-                                    | VertexType::TEXTURE_16BIT
-                                    | VertexType::COLOR_5650
-                                    | VertexType::VERTEX_16BIT
-                                    | VertexType::TRANSFORM_3D,
+                                VertexType::from_bits_truncate(vtype_bits),
                                 vlen,
                                 ptr::null_mut(),
                                 vptr,
@@ -1875,14 +2076,9 @@ impl SharedAssets {
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, rm.dyn_tint, 0x00FF_FFFF);
                                 sys::sceGuDepthFunc(DepthFunc::Equal);
                                 sys::sceGuDepthMask(1);
-                                sys::sceGumDrawArray(
+                                sys::sceGuDrawArray(
                                     GuPrimitive::Triangles,
-                                    VertexType::WEIGHT_8BIT
-                                        | VertexType::WEIGHTS8
-                                        | VertexType::TEXTURE_16BIT
-                                        | VertexType::COLOR_5650
-                                        | VertexType::VERTEX_16BIT
-                                        | VertexType::TRANSFORM_3D,
+                                    VertexType::from_bits_truncate(vtype_bits),
                                     vlen,
                                     ptr::null_mut(),
                                     vptr,
@@ -1900,8 +2096,8 @@ impl SharedAssets {
                     let vptr = verts.as_ptr() as *const c_void;
                     let pt_tris = (verts.len() / 3) as u32;
                     for slot in 0..run_len {
-                        sys::sceGumLoadMatrix(&run_mats[slot]);
-                        sys::sceGumDrawArray(
+                        sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
+                        sys::sceGuDrawArray(
                             GuPrimitive::Triangles,
                             VertexType::TEXTURE_16BIT
                                 | VertexType::COLOR_5650
@@ -1917,17 +2113,18 @@ impl SharedAssets {
             }
             sys::sceGuDisable(GuState::Blend);
 
-            // Batched Personal Energy Shield Plasma Shell pass (binds SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
+            // Batched Personal Energy Shield Plasma Shell pass (binds VRAM SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
             if any_shield {
                 ensure_shield_plasma_textures();
                 let sh_parts = model_lod1_parts(bytes, m).unwrap_or(parts);
                 let is_gold = key_mid == 14;
                 let ptex = if is_gold {
-                    (&raw const SHIELD_PLASMA_GOLD.0) as *const c_void
+                    shield_plasma_gold_ptr()
                 } else {
-                    (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void
+                    shield_plasma_cyan_ptr()
                 };
                 sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
                 sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
@@ -1948,6 +2145,7 @@ impl SharedAssets {
                     }
                     sys::sceGumLoadMatrix(&run_mats[slot]);
                     sys::sceGumScale(&sh_scl);
+                    sys::sceGumUpdateMatrix();
                     let passes: usize = if rm.shield_fx >= 2 && rm.shield_near { 2 } else { 1 };
                     let gb = &run_bones[slot];
                     for pass in 0..passes {
@@ -1960,29 +2158,29 @@ impl SharedAssets {
                             if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_SKINNED) == 0 {
                                 continue;
                             }
-                            if let Some(sverts) = model_part_skinned_vertices(bytes, part) {
+                            if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
                                 let bc = (part.bone_count as usize).min(8);
                                 for k in 0..bc {
                                     let global_b = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
                                     sys::sceGuBoneMatrix(k as u32, &gb[global_b]);
                                 }
-                                sys::sceGumDrawArray(
+                                sys::sceGuDrawArray(
                                     GuPrimitive::Triangles,
-                                    VertexType::WEIGHT_8BIT
-                                        | VertexType::WEIGHTS8
+                                    shared_weights_vtype(part)
                                         | VertexType::TEXTURE_16BIT
                                         | VertexType::COLOR_5650
                                         | VertexType::VERTEX_16BIT
                                         | VertexType::TRANSFORM_3D,
-                                    sverts.len() as i32,
+                                    vcnt as i32,
                                     ptr::null_mut(),
-                                    sverts.as_ptr() as *const c_void,
+                                    vptr,
                                 );
-                                tris += (sverts.len() / 3) as u32;
+                                tris += (vcnt / 3) as u32;
                             }
                         }
                     }
                 }
+                sys::sceGuEnable(GuState::Dither);
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuDepthMask(0);
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
@@ -2205,9 +2403,10 @@ impl SharedAssets {
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, (&raw const PARTICLE_GLOW_TEX.0) as *const c_void);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
                 sys::sceGuTexFlush();
                 sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
@@ -2337,6 +2536,7 @@ impl SharedAssets {
                 sys::sceGuDepthMask(0);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::Dither);
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
@@ -2365,8 +2565,9 @@ impl SharedAssets {
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, (&raw const SHIELD_PLASMA_CYAN.0) as *const c_void);
+                sys::sceGuTexImage(MipmapLevel::None, 64, 64, 64, shield_plasma_cyan_ptr());
                 sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
@@ -2458,6 +2659,7 @@ impl SharedAssets {
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::Dither);
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
@@ -2490,9 +2692,10 @@ impl SharedAssets {
                 sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, (&raw const PARTICLE_GLOW_TEX.0) as *const c_void);
+                sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
                 sys::sceGuTexFlush();
                 sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
@@ -2544,6 +2747,7 @@ impl SharedAssets {
                 sys::sceGuDepthMask(0);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
+                sys::sceGuEnable(GuState::Dither);
                 sys::sceGuEnable(GuState::CullFace);
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
                 tris += (wi / 3) as u32;

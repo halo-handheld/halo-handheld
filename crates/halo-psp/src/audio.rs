@@ -424,10 +424,12 @@ pub fn init_mission_audio(
         if !AUDIO_RUNNING.load(Ordering::Acquire) {
             AUDIO_RUNNING.store(true, Ordering::Release);
             let cur_prio = sys::sceKernelGetThreadCurrentPriority();
-            // PSP strict-priority scheduler (lower = higher): mixer (<0.8ms CPU / 34.8ms DMA) & stream reader
-            // MUST outrank the main render loop so heavy outdoor scenes (`a30`) NEVER starve music!
+            // PSP strict-priority scheduler (lower = higher):
+            // - Audio mixer (`mix_prio`) stays above main thread (<0.8 ms non-blocking CPU / 34.8 ms DMA) so audio never glitches.
+            // - Memory Stick stream reader (`read_prio`) MUST be strictly LOWER priority than main thread (`audio.md` §2)
+            //   so `sceIoRead` NEVER preempts the main loop with 150-250 ms real-PSP frame stalls!
             let mix_prio = (cur_prio - 4).max(16);
-            let read_prio = (cur_prio - 2).max(18);
+            let read_prio = (cur_prio + 12).min(96);
 
             let sema = sys::sceKernelCreateSema(
                 b"halo_aud_vb\0".as_ptr(),
@@ -1660,7 +1662,37 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
         // 2. Zero mix accumulator
         mix_acc.fill(0);
 
-        // 3. Decode & mix all active voices (LOCK-FREE, ZERO bounds checks!)
+        // 3. Decode & mix active voices (LOCK-FREE, ZERO bounds checks!)
+        // Always mix music (0), dialogue (1), engine (2), and the loudest `MAX_MIXED_SFX` (10) SFX voices;
+        // quieter excess SFX voices still advance their cursor cleanly without paying ADPCM decode+mix CPU!
+        const MAX_MIXED_SFX: usize = 10;
+        let mut sfx_mix_mask: u32 = 0;
+        {
+            let mut sfx_gains = [(0i32, 0usize); MAX_VOICES];
+            let mut sfx_n = 0usize;
+            for vi in FIRST_SFX_VOICE_SLOT..MAX_VOICES {
+                if voices[vi].active {
+                    let g = voices[vi].left_q15.abs().max(voices[vi].right_q15.abs());
+                    sfx_gains[sfx_n] = (g, vi);
+                    sfx_n += 1;
+                }
+            }
+            if sfx_n <= MAX_MIXED_SFX {
+                sfx_mix_mask = u32::MAX;
+            } else {
+                // Select top MAX_MIXED_SFX loudest active SFX slots (tiny N <= 13)
+                for k in 0..MAX_MIXED_SFX {
+                    let mut best = k;
+                    for j in (k + 1)..sfx_n {
+                        if sfx_gains[j].0 > sfx_gains[best].0 {
+                            best = j;
+                        }
+                    }
+                    sfx_gains.swap(k, best);
+                    sfx_mix_mask |= 1u32 << sfx_gains[k].1;
+                }
+            }
+        }
         let mut active_cnt = 0u32;
         let mut finished_mask = 0u32;
         let ui_bank_ptr = unsafe { if UI_BANK_LEN > 0 { (&raw const UI_BANK_BUF.0) as *const u8 } else { core::ptr::null() } };
@@ -1676,6 +1708,31 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     let src_bank = if v.use_ui_bank { ui_bank_ptr } else { bank_ptr };
                     if !v.is_stream && src_bank.is_null() { v.active = false; continue; }
                     let is_stereo = v.channels == 2;
+                    // Quiet excess SFX voice beyond top 10: fast-forward ADPCM block cursor without decoding!
+                    if vi >= FIRST_SFX_VOICE_SLOT && !v.is_stream && ((sfx_mix_mask >> vi) & 1) == 0 {
+                        let blk_sz = if is_stereo { XBOX_ADPCM_STEREO_BLOCK_BYTES } else { XBOX_ADPCM_MONO_BLOCK_BYTES };
+                        let rem_buf = (v.pcm_len - v.pcm_pos) as usize;
+                        if rem_buf >= MIX_SAMPLES_22K {
+                            v.pcm_pos += MIX_SAMPLES_22K as u8;
+                        } else {
+                            let need_samples = MIX_SAMPLES_22K - rem_buf;
+                            let blocks = (need_samples + XBOX_ADPCM_BLOCK_SAMPLES - 1) / XBOX_ADPCM_BLOCK_SAMPLES;
+                            v.pcm_pos = v.pcm_len;
+                            let adv_bytes = blocks * blk_sz;
+                            if v.cursor_byte + adv_bytes > v.data_end {
+                                if v.is_looping && v.data_off + blk_sz <= v.data_end {
+                                    let span = ((v.data_end - v.data_off) / blk_sz).max(1) * blk_sz;
+                                    v.cursor_byte = v.data_off + ((v.cursor_byte - v.data_off + adv_bytes) % span);
+                                } else {
+                                    v.active = false;
+                                    finished_mask |= 1u32 << vi;
+                                }
+                            } else {
+                                v.cursor_byte += adv_bytes;
+                            }
+                        }
+                        continue;
+                    }
                     // Dedicated live RPM pitch-shifted linear-interpolated vehicle engine loop!
                     if vi == ENGINE_VOICE_SLOT && !v.is_stream && !is_stereo {
                         let pitch_q8 = ENGINE_PITCH_Q8.load(Ordering::Relaxed).clamp(180, 410);

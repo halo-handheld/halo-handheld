@@ -12,21 +12,185 @@ use halo_prof::Arena;
 use halo_sim::fp_weapon::FpAnimState;
 use halo_sim::World;
 use pack_format::fp_pack::{
-    fp_clip_base_poses, fp_clip_frame_i16, fp_clips, fp_nodes, fp_part_verts, fp_parts,
-    fp_texture_pixels, fp_textures, fp_weapon_by_id, parse_fp_header, FpPackHeader, FpTexDesc,
-    FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_FMT_RGB565, FP_MAX_NODES, FP_NODE_ROLE_NEEDLE_MAX,
-    FP_NODE_ROLE_NEEDLE_MIN, FP_NODE_ROLE_PR_ROD_LEFT, FP_NODE_ROLE_PR_ROD_RIGHT,
-    FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT, FP_POS_DEQUANT,
-    FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN, FP_SPECIAL_NONE,
+    fp_clip_base_poses, fp_clip_frame_i16, fp_clips, fp_nodes, fp_parts,
+    fp_texture_pixels, fp_textures, fp_weapon_by_id, parse_fp_header, FpPackHeader,
+    FpTexDesc, FP_BLEND_ADDITIVE, FP_BLEND_ALPHA, FP_FMT_RGB565, FP_MAX_NODES,
+    FP_NODE_ROLE_NEEDLE_MAX, FP_NODE_ROLE_NEEDLE_MIN, FP_NODE_ROLE_PR_ROD_LEFT,
+    FP_NODE_ROLE_PR_ROD_RIGHT, FP_NODE_ROLE_PR_WING_LEFT, FP_NODE_ROLE_PR_WING_RIGHT,
+    FP_POS_DEQUANT, FP_SPECIAL_AR_DIGIT_ONES, FP_SPECIAL_AR_DIGIT_TENS, FP_SPECIAL_EMISSIVE_CYAN,
+    FP_SPECIAL_NONE,
 };
 use psp::sys::{
-    self, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode, IoOpenFlags,
-    IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector3, ScePspFVector4,
+    self, BlendFactor, BlendOp, DepthFunc, DisplayPixelFormat, GuPrimitive, GuState, GuTexWrapMode,
+    IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4,
     TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
 };
 
 static mut FP_PACK_PTR: *const u8 = ptr::null();
 static mut FP_PACK_LEN: usize = 0;
+/// Bitset of FP textures swizzled in-place into PSP GE 16B x 8R tiled layout on boot.
+static mut FP_TEX_SWIZZLED: u64 = 0;
+static mut FP_SWZ_BAND: [u16; 256 * 8] = [0; 256 * 8];
+/// Dedicated 192 KB eDRAM VRAM staging slab holding 100% of the active FP weapon's textures,
+/// uploaded strictly via GE `sceGuCopyImage` + `sceGuTexSync` on weapon/armor switch (zero hazard!).
+static mut FP_VRAM_PTR: *mut u8 = ptr::null_mut();
+static mut FP_VRAM_CAP: usize = 0;
+static mut FP_VRAM_LOADED_KEY: u32 = u32::MAX;
+static mut FP_VRAM_TEX_PTRS: [*const c_void; 64] = [ptr::null(); 64];
+static mut FP_VRAM_MP_ARMOR_PTR: *const c_void = ptr::null();
+
+pub unsafe fn set_fp_vram_slab(ptr: *mut u8, cap: usize) {
+    FP_VRAM_PTR = ptr;
+    FP_VRAM_CAP = cap;
+    FP_VRAM_LOADED_KEY = u32::MAX;
+    FP_VRAM_TEX_PTRS = [ptr::null(); 64];
+    FP_VRAM_MP_ARMOR_PTR = ptr::null();
+}
+
+/// Reset FP VRAM upload state (e.g. if VRAM were ever re-initialized).
+#[allow(dead_code)]
+pub unsafe fn invalidate_fp_vram() {
+    FP_VRAM_LOADED_KEY = u32::MAX;
+}
+
+#[inline]
+fn mul_psp_mat(a: &ScePspFMatrix4, b: &ScePspFMatrix4) -> ScePspFMatrix4 {
+    #[inline(always)]
+    fn col(a: &ScePspFMatrix4, v: ScePspFVector4) -> ScePspFVector4 {
+        ScePspFVector4 {
+            x: a.x.x * v.x + a.y.x * v.y + a.z.x * v.z + a.w.x * v.w,
+            y: a.x.y * v.x + a.y.y * v.y + a.z.y * v.z + a.w.y * v.w,
+            z: a.x.z * v.x + a.y.z * v.y + a.z.z * v.z + a.w.z * v.w,
+            w: a.x.w * v.x + a.y.w * v.y + a.z.w * v.z + a.w.w * v.w,
+        }
+    }
+    ScePspFMatrix4 {
+        x: col(a, b.x),
+        y: col(a, b.y),
+        z: col(a, b.z),
+        w: col(a, b.w),
+    }
+}
+
+#[inline]
+fn weights_vtype(bc: usize) -> VertexType {
+    match bc {
+        0 | 1 => VertexType::empty(),
+        2 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS2,
+        3 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS3,
+        4 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS4,
+        5 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS5,
+        6 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS6,
+        7 => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS7,
+        _ => VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8,
+    }
+}
+
+/// Swizzle all 16-bit FP weapon/hand textures in-place into PSP GE native 16B x 8R tiled layout.
+unsafe fn swizzle_fp_textures_in_place(buf: *mut u8, sz: usize) {
+    FP_TEX_SWIZZLED = 0;
+    let slice = core::slice::from_raw_parts(buf as *const u8, sz);
+    let Some(hdr) = parse_fp_header(slice) else {
+        return;
+    };
+    let tex_count = (hdr.tex_count as usize).min(64);
+    let tex_off = hdr.tex_off as usize;
+    let tex_stride = core::mem::size_of::<FpTexDesc>();
+    if tex_off + tex_count * tex_stride > sz {
+        return;
+    }
+    let tmp = &mut *(&raw mut FP_SWZ_BAND);
+    for ti in 0..tex_count {
+        let td = *(buf.add(tex_off + ti * tex_stride) as *const FpTexDesc);
+        let w = td.width as usize;
+        let h = td.height as usize;
+        let doff = td.data_off as usize;
+        let dlen = td.data_len as usize;
+        let need = w.saturating_mul(h).saturating_mul(2);
+        if w < 8 || h < 8 || w > 256 || (w & 7) != 0 || (h & 7) != 0 || (doff & 15) != 0 || dlen < need || doff + need > sz {
+            continue;
+        }
+        let px_base = buf.add(doff) as *mut u16;
+        let row_blocks = w >> 3;
+        let band_u16 = w << 3;
+        for by in 0..(h >> 3) {
+            let band_ptr = px_base.add(by * band_u16);
+            ptr::copy_nonoverlapping(band_ptr, tmp.as_mut_ptr(), band_u16);
+            let mut out_i = 0usize;
+            for bx in 0..row_blocks {
+                let col_base = bx << 3;
+                for r in 0..8usize {
+                    let src_row = r * w + col_base;
+                    for c in 0..8usize {
+                        *band_ptr.add(out_i) = tmp[src_row + c];
+                        out_i += 1;
+                    }
+                }
+            }
+        }
+        FP_TEX_SWIZZLED |= 1u64 << ti;
+    }
+}
+
+/// Compact all FP skinned parts in-place from `WEIGHTS8` (20 B/vert) to exact per-part `bone_count`
+/// (`bc == 1` -> rigid 12 B/vert; `bc == 2..=7` -> `WEIGHTS{bc}` 14..20 B/vert; idempotent via `_pad[0]`).
+unsafe fn compact_fp_parts_in_place(buf: *mut u8, sz: usize) {
+    let slice = core::slice::from_raw_parts(buf as *const u8, sz);
+    let Some(hdr) = parse_fp_header(slice) else {
+        return;
+    };
+    let wcnt = hdr.weapon_count as usize;
+    let woff = hdr.weapons_off as usize;
+    let w_stride = core::mem::size_of::<pack_format::fp_pack::FpWeaponEntry>();
+    let p_stride = core::mem::size_of::<pack_format::fp_pack::FpPart>();
+    if woff + wcnt * w_stride > sz {
+        return;
+    }
+    for wi in 0..wcnt {
+        let weap = *(buf.add(woff + wi * w_stride) as *const pack_format::fp_pack::FpWeaponEntry);
+        let pcnt = weap.part_count as usize;
+        let poff = weap.parts_off as usize;
+        if poff + pcnt * p_stride > sz {
+            continue;
+        }
+        for pi in 0..pcnt {
+            let p_ptr = buf.add(poff + pi * p_stride) as *mut pack_format::fp_pack::FpPart;
+            let p = *p_ptr;
+            if p._pad[0] != 0 {
+                continue;
+            }
+            let bc = (p.bone_count as usize).min(8);
+            let vcnt = p.vert_count as usize;
+            let voff = p.vert_off as usize;
+            if vcnt == 0 || voff + vcnt * 20 > sz {
+                continue;
+            }
+            if bc == 1 {
+                // Rigid 1-bone part -> 12 B/vert (`uv(4) + color(2) + pos(6)`), zero skinning cost!
+                for vi in 0..vcnt {
+                    let src = buf.add(voff + vi * 20 + 8);
+                    let dst = buf.add(voff + vi * 12);
+                    ptr::copy(src, dst, 12);
+                }
+            } else if bc >= 2 && bc <= 7 {
+                let w_pad = (bc + 1) & !1;
+                let new_stride = w_pad + 12;
+                for vi in 0..vcnt {
+                    let src = buf.add(voff + vi * 20);
+                    let dst = buf.add(voff + vi * new_stride);
+                    let mut tmp = [0u8; 20];
+                    ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), 20);
+                    ptr::copy_nonoverlapping(tmp.as_ptr(), dst, bc);
+                    if w_pad > bc {
+                        *dst.add(bc) = 0;
+                    }
+                    ptr::copy_nonoverlapping(tmp.as_ptr().add(8), dst.add(w_pad), 12);
+                }
+            }
+            (*p_ptr)._pad[0] = 1;
+        }
+    }
+}
 
 /// 16-byte aligned 128x128 RGB565 cache for recolored Multiplayer first-person Spartan armor
 /// gauntlets/forearms (`hands_armor`, tex index 1). Baked once per armor-color change (0 per-frame CPU/VRAM cost!).
@@ -71,9 +235,14 @@ unsafe fn ensure_mp_fp_armor_tex(bytes: &[u8], td: &FpTexDesc, armor_color: u8) 
 }
 
 unsafe fn bind_mp_fp_armor_tex() {
-    let dst = &(*(&raw const FP_ARMOR_TEX_BUF)).0;
-    sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, 0);
-    sys::sceGuTexImage(MipmapLevel::None, 128, 128, 128, dst.as_ptr() as *const c_void);
+    let swz = if (FP_TEX_SWIZZLED & (1u64 << 1)) != 0 { 1 } else { 0 };
+    let src = if !FP_VRAM_MP_ARMOR_PTR.is_null() {
+        FP_VRAM_MP_ARMOR_PTR
+    } else {
+        (&(*(&raw const FP_ARMOR_TEX_BUF)).0).as_ptr() as *const c_void
+    };
+    sys::sceGuTexMode(TexturePixelFormat::Psm5650, 0, 0, swz);
+    sys::sceGuTexImage(MipmapLevel::None, 128, 128, 128, src);
     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
     sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
     sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
@@ -251,6 +420,8 @@ pub fn init_fp_weapons(arena: &mut Arena) -> bool {
         if parse_fp_header(slice).is_none() {
             return false;
         }
+        swizzle_fp_textures_in_place(raw_ptr, sz);
+        compact_fp_parts_in_place(raw_ptr, sz);
         sys::sceKernelDcacheWritebackAll();
         FP_PACK_PTR = raw_ptr as *const u8;
         FP_PACK_LEN = sz;
@@ -269,8 +440,107 @@ fn fp_slice() -> Option<(&'static [u8], &'static FpPackHeader)> {
     }
 }
 
-unsafe fn bind_fp_tex(bytes: &[u8], td: &FpTexDesc) {
-    let Some(px) = fp_texture_pixels(bytes, td) else {
+/// Stage 100% of the active FP weapon's swizzled textures into dedicated 192 KB eDRAM VRAM via
+/// GE-command-ordered `sceGuCopyImage` + `sceGuTexSync` ONLY on weapon/armor switch (zero CPU/GE hazard!).
+unsafe fn ensure_fp_vram_uploaded(
+    bytes: &[u8],
+    hdr: &FpPackHeader,
+    weap: &pack_format::fp_pack::FpWeaponEntry,
+    parts: &[pack_format::fp_pack::FpPart],
+    textures: &[FpTexDesc],
+    use_mp_armor: bool,
+    armor_color: u8,
+) {
+    if FP_VRAM_PTR.is_null() || FP_VRAM_CAP < 8192 {
+        return;
+    }
+    let want_key = (weap.weapon_id as u32)
+        | ((use_mp_armor as u32) << 8)
+        | (((if use_mp_armor { armor_color } else { 0 }) as u32) << 16);
+    if FP_VRAM_LOADED_KEY == want_key {
+        return;
+    }
+    FP_VRAM_TEX_PTRS = [ptr::null(); 64];
+    FP_VRAM_MP_ARMOR_PTR = ptr::null();
+
+    let mut mask: u64 = 0;
+    for part in parts {
+        if (part.tex_index as usize) < 64 && (part.tex_index as usize) < textures.len() {
+            mask |= 1u64 << part.tex_index;
+        }
+    }
+    if weap.weapon_id == 0 {
+        for &dt in &hdr.ar_digit_tex {
+            if (dt as usize) < 64 && (dt as usize) < textures.len() {
+                mask |= 1u64 << dt;
+            }
+        }
+    }
+    let mtex_idx = hdr.muzzle_flash_tex[(weap.weapon_id as usize).min(3)];
+    if (mtex_idx as usize) < 64 && (mtex_idx as usize) < textures.len() {
+        mask |= 1u64 << mtex_idx;
+    }
+
+    let mut cursor = 0usize;
+    let mut uploaded_any = false;
+    for ti in 0..textures.len().min(64) {
+        if ((mask >> ti) & 1) == 0 {
+            continue;
+        }
+        let td = &textures[ti];
+        let w = td.width as usize;
+        let h = td.height as usize;
+        let need = w.saturating_mul(h).saturating_mul(2);
+        if w == 0 || h == 0 || (w & 7) != 0 || need == 0 {
+            continue;
+        }
+        let src_ptr: *const u8 = if use_mp_armor && ti == 1 && w == 128 && h == 128 {
+            (&(*(&raw const FP_ARMOR_TEX_BUF)).0).as_ptr() as *const u8
+        } else if let Some(px) = fp_texture_pixels(bytes, td) {
+            if px.len() < need { continue; }
+            px.as_ptr()
+        } else {
+            continue;
+        };
+        cursor = (cursor + 15) & !15;
+        if cursor + need > FP_VRAM_CAP {
+            continue;
+        }
+        let dst = FP_VRAM_PTR.add(cursor);
+        sys::sceGuCopyImage(
+            DisplayPixelFormat::Psm5650,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            w as i32,
+            src_ptr as *mut c_void,
+            0,
+            0,
+            w as i32,
+            dst as *mut c_void,
+        );
+        if use_mp_armor && ti == 1 {
+            FP_VRAM_MP_ARMOR_PTR = dst as *const c_void;
+        } else {
+            FP_VRAM_TEX_PTRS[ti] = dst as *const c_void;
+        }
+        cursor += need;
+        uploaded_any = true;
+    }
+    if uploaded_any {
+        sys::sceGuTexSync();
+        sys::sceGuTexFlush();
+    }
+    FP_VRAM_LOADED_KEY = want_key;
+}
+
+unsafe fn bind_fp_tex(bytes: &[u8], td: &FpTexDesc, tex_idx: u16) {
+    let src_ptr = if (tex_idx as usize) < 64 && !FP_VRAM_TEX_PTRS[tex_idx as usize].is_null() {
+        FP_VRAM_TEX_PTRS[tex_idx as usize]
+    } else if let Some(px) = fp_texture_pixels(bytes, td) {
+        px.as_ptr() as *const c_void
+    } else {
         return;
     };
     let fmt = if td.fmt == FP_FMT_RGB565 {
@@ -278,13 +548,14 @@ unsafe fn bind_fp_tex(bytes: &[u8], td: &FpTexDesc) {
     } else {
         TexturePixelFormat::Psm4444
     };
-    sys::sceGuTexMode(fmt, 0, 0, 0);
+    let swz = if (tex_idx as usize) < 64 && ((FP_TEX_SWIZZLED >> tex_idx) & 1) != 0 { 1 } else { 0 };
+    sys::sceGuTexMode(fmt, 0, 0, swz);
     sys::sceGuTexImage(
         MipmapLevel::None,
         td.width as i32,
         td.height as i32,
         td.width as i32,
-        px.as_ptr() as *const c_void,
+        src_ptr,
     );
     sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
     sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
@@ -530,14 +801,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
 
     // Right-handed rotation from Halo camera space (+X fwd, +Y left, +Z up) to PSP View (+X right, +Y up, -Z fwd):
     //   psp_x = -halo_y, psp_y = +halo_z, psp_z = -halo_x  (det = +1, exact winding preserved!)
-    let halo_to_psp = ScePspFMatrix4 {
-        x: ScePspFVector4 { x: 0.0, y: 0.0, z: -1.0, w: 0.0 },
-        y: ScePspFVector4 { x: -1.0, y: 0.0, z: 0.0, w: 0.0 },
-        z: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
-        w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
-    };
-    sys::sceGumMatrixMode(MatrixMode::Model);
-    sys::sceGumLoadMatrix(&halo_to_psp);
+    // Pre-composed `base_model_mat = halo_to_psp * Translate(center + jitter) * Scale(scale)`!
     let jitter_mag = if weap.weapon_id == 3 && p.plasma_charge > 0.12 {
         0.0022 * p.plasma_charge
     } else if weap.weapon_id == 2 && (p.plasma_heat > 0.55 || p.plasma_overheated) {
@@ -550,14 +814,19 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
     } else {
         (0.0, 0.0)
     };
-    let trans = ScePspFVector3 {
-        x: weap.center[0],
-        y: weap.center[1] + js * jitter_mag,
-        z: weap.center[2] + jc * jitter_mag,
+    let tx = weap.center[0];
+    let ty = weap.center[1] + js * jitter_mag;
+    let tz = weap.center[2] + jc * jitter_mag;
+    let base_model_mat = ScePspFMatrix4 {
+        x: ScePspFVector4 { x: 0.0, y: 0.0, z: -weap.scale[0], w: 0.0 },
+        y: ScePspFVector4 { x: -weap.scale[1], y: 0.0, z: 0.0, w: 0.0 },
+        z: ScePspFVector4 { x: 0.0, y: weap.scale[2], z: 0.0, w: 0.0 },
+        w: ScePspFVector4 { x: -ty, y: tz, z: -tx, w: 1.0 },
     };
-    let scl = ScePspFVector3 { x: weap.scale[0], y: weap.scale[1], z: weap.scale[2] };
-    sys::sceGumTranslate(&trans);
-    sys::sceGumScale(&scl);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadMatrix(&base_model_mat);
+    // Flush Projection + View + Model once so every FP part submits via direct `sceGuSetMatrix` + `sceGuDrawArray`!
+    sys::sceGumUpdateMatrix();
 
     sys::sceGuDisable(GuState::Fog);
     sys::sceGuEnable(GuState::DepthTest);
@@ -574,14 +843,23 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             .get(1)
             .is_some_and(|td| ensure_mp_fp_armor_tex(bytes, td, p.armor_color));
 
+    // Upload 100% of active weapon textures into dedicated 192 KB eDRAM VRAM via GE DMA on weapon switch!
+    ensure_fp_vram_uploaded(bytes, hdr, weap, parts, textures, use_mp_armor, p.armor_color);
+
     let mut tris_drawn = 0u32;
     let mut last_tex: u16 = u16::MAX;
+    let mut model_is_base = true;
 
     for part in parts {
-        let verts = fp_part_verts(bytes, part);
-        if verts.len() < 3 {
+        let vcnt = part.vert_count as usize;
+        if vcnt < 3 {
             continue;
         }
+        let voff = part.vert_off as usize;
+        if voff >= bytes.len() {
+            continue;
+        }
+        let vptr = bytes.as_ptr().add(voff) as *const c_void;
         // Live 3D MA5B digital ammo counter texture swap on `numbers` tens & ones quads!
         let tex_idx = match part.special {
             FP_SPECIAL_AR_DIGIT_TENS => hdr.ar_digit_tex[tens],
@@ -598,7 +876,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 *tex_changes += 1;
                 last_tex = bind_key;
             } else if let Some(td) = textures.get(tex_idx as usize) {
-                bind_fp_tex(bytes, td);
+                bind_fp_tex(bytes, td, tex_idx);
                 *tex_changes += 1;
                 last_tex = bind_key;
             }
@@ -629,24 +907,44 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             }
         }
 
-        for k in 0..8 {
-            let gb = if k < bc { (part.bone_map[k] as usize).min(ncnt - 1) } else { 0 };
-            sys::sceGuBoneMatrix(k as u32, &ge_bones[gb]);
-        }
-
-        sys::sceGumDrawArray(
-            GuPrimitive::Triangles,
-            VertexType::WEIGHT_8BIT
-                | VertexType::WEIGHTS8
+        let compacted = part._pad[0] != 0;
+        let draw_vtype_bits = if compacted && bc == 1 {
+            let gb0 = (part.bone_map[0] as usize).min(ncnt - 1);
+            let rigid_m = mul_psp_mat(&base_model_mat, &ge_bones[gb0]);
+            sys::sceGuSetMatrix(MatrixMode::Model, &rigid_m);
+            model_is_base = false;
+            (VertexType::TEXTURE_16BIT
+                | VertexType::COLOR_5650
+                | VertexType::VERTEX_16BIT
+                | VertexType::TRANSFORM_3D)
+                .bits()
+        } else {
+            if !model_is_base {
+                sys::sceGuSetMatrix(MatrixMode::Model, &base_model_mat);
+                model_is_base = true;
+            }
+            let bone_n = if compacted { bc.max(1) } else { 8 };
+            for k in 0..bone_n {
+                let gb = if k < bc { (part.bone_map[k] as usize).min(ncnt - 1) } else { 0 };
+                sys::sceGuBoneMatrix(k as u32, &ge_bones[gb]);
+            }
+            let wv = if compacted { weights_vtype(bc) } else { VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8 };
+            (wv
                 | VertexType::TEXTURE_16BIT
                 | VertexType::COLOR_5650
                 | VertexType::VERTEX_16BIT
-                | VertexType::TRANSFORM_3D,
-            verts.len() as i32,
+                | VertexType::TRANSFORM_3D)
+                .bits()
+        };
+
+        sys::sceGuDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::from_bits_truncate(draw_vtype_bits),
+            vcnt as i32,
             ptr::null_mut(),
-            verts.as_ptr() as *const c_void,
+            vptr,
         );
-        tris_drawn += (verts.len() / 3) as u32;
+        tris_drawn += (vcnt / 3) as u32;
 
         // Live Halo CE Plasma Rifle (`wid==2`) & Plasma Pistol (`wid==3`) 3D heat/overcharge gun color shift!
         // Only tints weapon meshes (`is_weapon != 0`), never Master Chief's armored hands!
@@ -710,23 +1008,18 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, src_fix, dst_fix);
                 sys::sceGuDepthFunc(DepthFunc::Equal);
                 sys::sceGuDepthMask(1);
-                sys::sceGumDrawArray(
+                sys::sceGuDrawArray(
                     GuPrimitive::Triangles,
-                    VertexType::WEIGHT_8BIT
-                        | VertexType::WEIGHTS8
-                        | VertexType::TEXTURE_16BIT
-                        | VertexType::COLOR_5650
-                        | VertexType::VERTEX_16BIT
-                        | VertexType::TRANSFORM_3D,
-                    verts.len() as i32,
+                    VertexType::from_bits_truncate(draw_vtype_bits),
+                    vcnt as i32,
                     ptr::null_mut(),
-                    verts.as_ptr() as *const c_void,
+                    vptr,
                 );
                 sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::Texture2D);
-                tris_drawn += (verts.len() / 3) as u32;
+                tris_drawn += (vcnt / 3) as u32;
             }
         }
     }
@@ -763,11 +1056,12 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             let verts = sys::sceGuGetMemory((vert_cap * core::mem::size_of::<FlashVert>()) as i32)
                 as *mut FlashVert;
             if !verts.is_null() {
-                bind_fp_tex(bytes, td);
+                bind_fp_tex(bytes, td, mtex_idx);
                 *tex_changes += 1;
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuDepthMask(1);
@@ -845,6 +1139,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                     ptr::null_mut(),
                     verts as *const c_void,
                 );
+                sys::sceGuEnable(GuState::Dither);
                 tris_drawn += (wi / 3) as u32;
             }
         }

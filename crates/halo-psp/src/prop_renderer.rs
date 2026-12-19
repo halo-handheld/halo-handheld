@@ -961,7 +961,7 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
                 let mut best_f = u32::MAX;
                 for i in 0..MAX_MIP_SLOTS {
                     let sl = PROP_MIP_CACHE.slots[i];
-                    if sl.last_used_frame != cur_frame && sl.last_used_frame < best_f {
+                    if sl.last_used_frame.saturating_add(1) < cur_frame && sl.last_used_frame < best_f {
                         best_f = sl.last_used_frame;
                         best = Some(i);
                     }
@@ -2117,6 +2117,7 @@ pub unsafe fn draw_world_props(
         ptr::null_mut()
     };
     let mut skin_cursor: usize = 0;
+    let static_skin_start: usize = STATIC_SKIN_CURSOR;
 
     // 0% T-Pose Guarantee: tally total skinned vertex count for all visible bipeds; while it exceeds
     // `SKIN_VERTS_PER_FRAME`, downgrade the FARTHEST biped down one skinned LOD until every single
@@ -2743,13 +2744,27 @@ pub unsafe fn draw_world_props(
     }
     LAST_PROP_PROF[4] = sys::sceKernelGetSystemTimeLow().wrapping_sub(t_p2);
 
+    // Targeted D-cache writeback ONLY for newly written dynamic + static skinned vertices
+    // (eliminates per-frame `sceKernelDcacheWritebackAll()` 16 KB full-cache wipe on PSP-3000!).
+    if skin_cursor > 0 && !skin_buf_base.is_null() {
+        sys::sceKernelDcacheWritebackRange(
+            skin_buf_base as *const c_void,
+            (skin_cursor * core::mem::size_of::<SkinnedPropVert>()) as u32,
+        );
+    }
+    if STATIC_SKIN_CURSOR > static_skin_start && !PROP_PACK.skin_ptr.is_null() {
+        let static_base = PROP_PACK.skin_ptr.add(SKIN_VERTS_PER_FRAME * 2 + static_skin_start);
+        sys::sceKernelDcacheWritebackRange(
+            static_base as *const c_void,
+            ((STATIC_SKIN_CURSOR - static_skin_start) * core::mem::size_of::<SkinnedPropVert>()) as u32,
+        );
+    }
+
     // Draw authentic Halo CE crashing Bumblebee volumetric fire & billowing smoke puffs (14 soft radial octagons!)
     if in_cinematic {
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct FVert { color: u32, x: f32, y: f32, z: f32 }
-        // 14 puffs * 8 radial triangles * 3 verts = 336 verts (~5.3 KB in .bss)
-        static mut POD_PUFF_VERTS: [FVert; 336] = [FVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; 336];
         // Camera right & up vectors extracted from frustum planes for crisp camera-facing billboards
         let cam_fwd = [frustum_planes[0][0], frustum_planes[0][1], frustum_planes[0][2]];
         let mut cam_r = [cam_fwd[1], -cam_fwd[0], 0.0f32];
@@ -2775,6 +2790,10 @@ pub unsafe fn draw_world_props(
             if !is_crashing_pod {
                 continue;
             }
+            let dst = sys::sceGuGetMemory((336 * core::mem::size_of::<FVert>()) as i32) as *mut FVert;
+            if dst.is_null() {
+                continue;
+            }
             let (sy, cy) = halo_sim::sim_sin_cos(inst.rot[0]);
             let (sp, cp) = halo_sim::sim_sin_cos(inst.rot[1]);
             // Exhaust vector trailing behind the diving Bumblebee (`rot[1] > 0` = nose-down -> trail goes backward & upward!)
@@ -2782,7 +2801,6 @@ pub unsafe fn draw_world_props(
             let by = -(sy * cp);
             let bz = sp.abs().max(0.28);
             let tick_f = world.tick_count as f32;
-            let dst = &raw mut POD_PUFF_VERTS as *mut FVert;
             let mut vi = 0usize;
 
             // Emit 8 billowing dark smoke puffs behind/above wings (0..8, alpha-blended)
@@ -2818,19 +2836,19 @@ pub unsafe fn draw_world_props(
                 for s in 0..8usize {
                     let (c0, s0) = (OCT_COS[s] * rad, OCT_SIN[s] * rad);
                     let (c1, s1) = (OCT_COS[s + 1] * rad, OCT_SIN[s + 1] * rad);
-                    *dst.add(vi) = center_v;
-                    *dst.add(vi + 1) = FVert {
+                    dst.add(vi).write(center_v);
+                    dst.add(vi + 1).write(FVert {
                         color: c_edge,
                         x: cx + cam_r[0] * c0 + cam_u[0] * s0,
                         y: cy_p + cam_r[1] * c0 + cam_u[1] * s0,
                         z: cz + cam_u[2] * s0,
-                    };
-                    *dst.add(vi + 2) = FVert {
+                    });
+                    dst.add(vi + 2).write(FVert {
                         color: c_edge,
                         x: cx + cam_r[0] * c1 + cam_u[0] * s1,
                         y: cy_p + cam_r[1] * c1 + cam_u[1] * s1,
                         z: cz + cam_u[2] * s1,
-                    };
+                    });
                     vi += 3;
                 }
             }
@@ -2848,17 +2866,19 @@ pub unsafe fn draw_world_props(
                 VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
                 192,
                 ptr::null_mut(),
-                &raw const POD_PUFF_VERTS as *const c_void,
+                dst as *const c_void,
             );
-            // 2. Blazing additive fireballs (6 * 24 = 144 verts)
+            // 2. Blazing additive fireballs (6 * 24 = 144 verts, no dither speckles)
+            sys::sceGuDisable(GuState::Dither);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
             sys::sceGumDrawArray(
                 GuPrimitive::Triangles,
                 VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
                 144,
                 ptr::null_mut(),
-                (&raw const POD_PUFF_VERTS as *const FVert).add(192) as *const c_void,
+                dst.add(192) as *const c_void,
             );
+            sys::sceGuEnable(GuState::Dither);
             sys::sceGuEnable(GuState::Texture2D);
             tris_drawn += 112;
         }
@@ -2870,7 +2890,6 @@ pub unsafe fn draw_world_props(
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct BVert { color: u32, x: f32, y: f32, z: f32 }
-        static mut BEACON_VERTS: [BVert; 12] = [BVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; 12];
         let pulse = ((world.tick_count / 6) & 1) == 0;
         for pl in placements {
             if pl.model_index != u16::MAX || pl.name_index < 0 || pl.name_index > 9 || (pl.bsp_mask & bsp_bit) == 0 {
@@ -2886,9 +2905,14 @@ pub unsafe fn draw_world_props(
             if dx * dx + dy * dy + dz * dz > 16.0 * 16.0 {
                 continue;
             }
+            let bv = sys::sceGuGetMemory((12 * core::mem::size_of::<BVert>()) as i32) as *mut BVert;
+            if bv.is_null() {
+                continue;
+            }
             if !drew_beacon {
                 sys::sceGuDisable(GuState::Texture2D);
                 sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuDisable(GuState::Dither);
                 sys::sceGuEnable(GuState::Blend);
                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
                 sys::sceGuDepthMask(1);
@@ -2903,7 +2927,7 @@ pub unsafe fn draw_world_props(
             };
             let r = 0.14f32;
             let p0 = pl.pos;
-            BEACON_VERTS = [
+            let verts_arr = [
                 BVert { color: col, x: p0[0] - r, y: p0[1], z: p0[2] },
                 BVert { color: col, x: p0[0], y: p0[1], z: p0[2] + r },
                 BVert { color: col, x: p0[0] + r, y: p0[1], z: p0[2] },
@@ -2917,6 +2941,7 @@ pub unsafe fn draw_world_props(
                 BVert { color: col, x: p0[0], y: p0[1] + r, z: p0[2] },
                 BVert { color: col, x: p0[0], y: p0[1], z: p0[2] - r },
             ];
+            ptr::copy_nonoverlapping(verts_arr.as_ptr(), bv, 12);
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumLoadIdentity();
             sys::sceGumDrawArray(
@@ -2924,11 +2949,12 @@ pub unsafe fn draw_world_props(
                 VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
                 12,
                 ptr::null_mut(),
-                &raw const BEACON_VERTS as *const c_void,
+                bv as *const c_void,
             );
             tris_drawn += 4;
         }
         if drew_beacon {
+            sys::sceGuEnable(GuState::Dither);
             sys::sceGuBlendFunc(
                 BlendOp::Add,
                 BlendFactor::SrcAlpha,

@@ -198,6 +198,34 @@ static mut PROP_COL_GRID: halo_sim::collision::PropCollisionGrid = halo_sim::col
 
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
+#[repr(C, align(16))]
+struct RootDlist([u32; 64]);
+/// Two 16-byte-aligned 256-byte root Direct display lists (`sceGuStart(Direct)` -> `sceGuCallList(dl)` -> `sceGuFinish()`).
+static mut ROOT_DLISTS: [RootDlist; 2] = [RootDlist([0; 64]), RootDlist([0; 64])];
+
+#[inline(always)]
+fn make_ts_mat(center: [f32; 3], scale: [f32; 3]) -> sys::ScePspFMatrix4 {
+    sys::ScePspFMatrix4 {
+        x: sys::ScePspFVector4 { x: scale[0], y: 0.0, z: 0.0, w: 0.0 },
+        y: sys::ScePspFVector4 { x: 0.0, y: scale[1], z: 0.0, w: 0.0 },
+        z: sys::ScePspFVector4 { x: 0.0, y: 0.0, z: scale[2], w: 0.0 },
+        w: sys::ScePspFVector4 { x: center[0], y: center[1], z: center[2], w: 1.0 },
+    }
+}
+
+/// Partition the 1,016 KB `mission_vram` slab between `SharedAssets` (prioritized live models) and
+/// `BSP` textures so each mission maximizes eDRAM hit rate without ever spilling core foreground art!
+#[inline]
+fn shared_vram_cap_for_mission(mission_id: u8) -> usize {
+    if pack_format::campaign::MpMatchConfig::is_mp_mission(mission_id) {
+        256 * 1024 // MP live shared = 176 KB -> leaves 840 KB for BSP (100% in VRAM!)
+    } else if mission_id == 0 {
+        608 * 1024 // a10 live shared = 576 KB -> leaves 440 KB for a10 BSP (100% in VRAM!)
+    } else {
+        368 * 1024 // a30/b30: core combat bipeds + vehicles -> leaves 648 KB for foreground BSP!
+    }
+}
+
 const SPACE_STAR_COUNT: usize = 128;
 static mut SPACE_STARS: [ColorVert; SPACE_STAR_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SPACE_STAR_COUNT];
 
@@ -279,6 +307,10 @@ fn init_sky_dome(horizon_abgr: u32) {
         sys::sceKernelDcacheWritebackRange(
             &raw const SKY_DOME as *const c_void,
             core::mem::size_of_val(&*(&raw const SKY_DOME)) as u32,
+        );
+        sys::sceKernelDcacheWritebackRange(
+            &raw const SPACE_STARS as *const c_void,
+            core::mem::size_of_val(&*(&raw const SPACE_STARS)) as u32,
         );
     }
 }
@@ -1253,11 +1285,24 @@ unsafe fn psp_main_inner() {
     sys::sceCtrlSetSamplingCycle(0);
     sys::sceCtrlSetSamplingMode(CtrlMode::Analog);
 
-    // VRAM allocation: 816 KB frame/depth + up to 1.2 MB texture cache
+    // VRAM allocation (2,048 KB eDRAM total):
+    //   816 KB frame/depth (fbp0 + fbp1 + zbp)
+    //    20 KB permanent FX (SHIELD_PLASMA_CYAN + GOLD + PARTICLE_GLOW_TEX)
+    //   192 KB active FP weapon staging (100% of active hands + gun + AR digits + muzzle flash via GE DMA!)
+    // 1,016 KB dynamic mission slab (prioritized live SharedAssets + BSP textures; 0 leak across reloads!)
     let vram = get_vram_allocator().unwrap();
     let fbp0 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let fbp1 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let zbp = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm4444);
+    let fx_vram = vram.alloc_texture_pixels(512, 40, TexturePixelFormat::PsmT8); // 20 KB
+    let fp_vram = vram.alloc_texture_pixels(512, 384, TexturePixelFormat::PsmT8); // 192 KB
+    let mission_vram = vram.alloc_texture_pixels(512, 2032, TexturePixelFormat::PsmT8); // 1,016 KB
+    let fx_vram_ptr = fx_vram.as_mut_ptr_direct_to_vram() as *mut u8;
+    let fx_vram_cap = fx_vram.len() as usize;
+    let fp_vram_ptr = fp_vram.as_mut_ptr_direct_to_vram() as *mut u8;
+    let fp_vram_cap = fp_vram.len() as usize;
+    let mission_vram_ptr = mission_vram.as_mut_ptr_direct_to_vram() as *mut u8;
+    let mission_vram_cap = mission_vram.len() as usize;
     let vram_kb = (fbp0.len() + fbp1.len() + zbp.len()) / 1024;
 
     // Step 5.7 & 5.8: Initialize dual-slot high-priority background BSP streamer
@@ -1318,8 +1363,9 @@ unsafe fn psp_main_inner() {
     };
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
-    let _fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
-    models::init_procedural_textures();
+    let fp_pack_ok = fp_renderer::init_fp_weapons(&mut boot_mem.mission_arena);
+    fp_renderer::set_fp_vram_slab(fp_vram_ptr, fp_vram_cap);
+    models::init_procedural_textures(fx_vram_ptr, fx_vram_cap);
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
     let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
     let _bench_combat = !harness_mode && map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
@@ -1414,12 +1460,19 @@ unsafe fn psp_main_inner() {
         ptr::null_mut()
     };
 
-    // VRAM allocation: shared model textures stay permanently resident (260 KB),
-    // followed by a fixed 768 KB reusable BSP texture slab (0 VRAM leak across BSP switches!).
-    let mut shared_assets = models::SharedAssets::init(shared_ptr, shared_len, &vram, 440 * 1024);
-    let bsp_vram_slab = vram.alloc_texture_pixels(512, 1536, TexturePixelFormat::PsmT8); // 768 KB
-    let bsp_vram_ptr = bsp_vram_slab.as_mut_ptr_direct_to_vram();
-    let bsp_vram_cap = bsp_vram_slab.len() as usize;
+    // Dynamic mission VRAM partitioning inside `mission_vram` (1,016 KB):
+    // Upload prioritized live `SharedAssets` textures FIRST, then hand the entire remaining tail to `BSP`!
+    let boot_shared_cap = shared_vram_cap_for_mission(active_mission_id).min(mission_vram_cap);
+    let mut shared_assets = models::SharedAssets::init_with_slab(
+        if shared_len > 0 { shared_buf_ptr } else { ptr::null_mut() },
+        shared_len,
+        mission_vram_ptr,
+        boot_shared_cap,
+        fp_pack_ok,
+    );
+    let mut shared_vram_tail = (shared_assets.vram_used_bytes + 15) & !15;
+    let mut bsp_vram_ptr = mission_vram_ptr.add(shared_vram_tail);
+    let mut bsp_vram_cap = mission_vram_cap.saturating_sub(shared_vram_tail);
     let mut tex_pixel_ptrs: [*const c_void; MAX_CACHED_TEXTURES] = [ptr::null(); MAX_CACHED_TEXTURES];
     let mut bsp_vram_used_bytes = upload_bsp_textures(
         streamer.active_bytes(),
@@ -1427,7 +1480,7 @@ unsafe fn psp_main_inner() {
         bsp_vram_cap,
         &mut tex_pixel_ptrs,
     );
-    // Tier 3: Hand unused tail of `bsp_vram_slab` (`256..512 KB` free eDRAM) to `PropVramCache`!
+    // Tier 3: Hand unused tail of `bsp_vram_slab` to `PropVramCache`!
     persist::reset();
     prop_renderer::set_vram_cache_region(
         bsp_vram_ptr.add(bsp_vram_used_bytes),
@@ -1474,6 +1527,7 @@ unsafe fn psp_main_inner() {
     let mut hud_mismatches: u32 = 0;
     let mut last_vcount = sys::sceDisplayGetVcount();
     let mut next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
+    let mut last_vblanks: u32 = VBLANKS_PER_FRAME;
     let mut last_ge_ms: f32 = 0.0;
     let mut ge_in_flight: bool = false;
     let mut draw_fb_parity: bool = false;
@@ -1772,7 +1826,7 @@ unsafe fn psp_main_inner() {
                         streamer.reset_for_mission(m.code, 0, 0);
                         shared_ptr = ptr::null();
                         shared_len = 0;
-                        shared_assets.reload(ptr::null(), 0);
+                        shared_assets.reload_into_slab(ptr::null_mut(), 0, mission_vram_ptr, 0, fp_pack_ok);
                         let bsp_slab = boot_mem.section_slot_a.as_mut_slice();
                         let shared_slab = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
                         let prop_slab = prop_slab_opt.unwrap();
@@ -1828,6 +1882,13 @@ unsafe fn psp_main_inner() {
                                     loaded_nav_nodes = pack_pathfinding(bsp_bytes, h)
                                         .map_or(0, |(ph, _, _)| ph.node_count as usize);
                                 }
+                                shared_ptr = shared_buf_ptr;
+                                shared_len = sh_n;
+                                let sh_cap = shared_vram_cap_for_mission(m.id).min(mission_vram_cap);
+                                shared_assets.reload_into_slab(shared_buf_ptr, shared_len, mission_vram_ptr, sh_cap, fp_pack_ok);
+                                shared_vram_tail = (shared_assets.vram_used_bytes + 15) & !15;
+                                bsp_vram_ptr = mission_vram_ptr.add(shared_vram_tail);
+                                bsp_vram_cap = mission_vram_cap.saturating_sub(shared_vram_tail);
                                 bsp_vram_used_bytes = upload_bsp_textures(
                                     bsp_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs,
                                 );
@@ -1836,9 +1897,6 @@ unsafe fn psp_main_inner() {
                                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
                                 );
-                                shared_ptr = shared_buf_ptr;
-                                shared_len = sh_n;
-                                shared_assets.reload(shared_ptr, shared_len);
                                 tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
                                 sys::sceKernelDcacheWritebackAll();
                                 streamer.reset_for_mission(m.code, bsp_base_len, 0);
@@ -2416,15 +2474,19 @@ unsafe fn psp_main_inner() {
                 base_view_cfg = ch.view_config;
                 col_tri_count = tris.len();
                 loaded_nav_nodes = pack_pathfinding(bytes, h).map_or(0, |(ph, _, _)| ph.node_count as usize);
+                shared_ptr = sh.as_ptr();
+                shared_len = n;
+                let sh_cap = shared_vram_cap_for_mission(m.id).min(mission_vram_cap);
+                shared_assets.reload_into_slab(shared_buf_ptr, shared_len, mission_vram_ptr, sh_cap, fp_pack_ok);
+                shared_vram_tail = (shared_assets.vram_used_bytes + 15) & !15;
+                bsp_vram_ptr = mission_vram_ptr.add(shared_vram_tail);
+                bsp_vram_cap = mission_vram_cap.saturating_sub(shared_vram_tail);
                 bsp_vram_used_bytes = upload_bsp_textures(bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
                 persist::reset();
                 prop_renderer::set_vram_cache_region(
                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
                 );
-                shared_ptr = sh.as_ptr();
-                shared_len = n;
-                shared_assets.reload(shared_ptr, shared_len);
                 tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
                 sys::sceKernelDcacheWritebackAll();
                 streamer.reset_for_mission(m.code, len, target_bsp);
@@ -2441,7 +2503,7 @@ unsafe fn psp_main_inner() {
                 if drained {
                     shared_ptr = ptr::null();
                     shared_len = 0;
-                    shared_assets.reload(shared_ptr, shared_len);
+                    shared_assets.reload_into_slab(ptr::null_mut(), 0, mission_vram_ptr, 0, fp_pack_ok);
                     world.reset_in_place([0.0, 0.0, 1.0], 0.0);
                     persist::reset();
                 }
@@ -2480,34 +2542,6 @@ unsafe fn psp_main_inner() {
         };
         let _ = t_sim_start;
 
-        // Tier 3: Wait for previous frame's GE rasterization (which ran in parallel with this frame's CPU sim/AI/script!)
-        let mut vblanks: u32 = VBLANKS_PER_FRAME;
-        if ge_in_flight {
-            let ge_state = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-            if let Some(id) = tracked { mark!("SYNC_RETURN frame={} state={}", id, ge_state as i32); }
-            let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
-            last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, ge_end_us));
-            audio::signal_vblank_window();
-            if !(test_cutscene_flag && record_video) {
-                while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
-                    sys::sceDisplayWaitVblankStart();
-                }
-            }
-            let now_vcount = sys::sceDisplayGetVcount();
-            vblanks = now_vcount.wrapping_sub(last_vcount);
-            if frame_idx > 1 && vblanks >= 3 {
-                _missed_frames += 1;
-            }
-            last_vcount = now_vcount;
-            next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
-            sys::sceGuSwapBuffers();
-            if let Some(id) = tracked.take() { mark!("SWAPPED frame={}", id); }
-            draw_fb_parity = !draw_fb_parity;
-            let _ = ge_in_flight;
-            ge_in_flight = false;
-            let _ = ge_in_flight;
-        }
-
         if duel_session.is_idle() && test_a30_lz_flag && active_mission_id == 1 && !a30_lz_walked && frame_idx > 200 {
             let w_mut: &mut World = &mut *world_ptr;
             if !w_mut.hs_vm.cinematic_active && !w_mut.hs_vm.camera_control {
@@ -2530,22 +2564,14 @@ unsafe fn psp_main_inner() {
             break;
         }
 
-        // --- 2. First-Person Camera & Display List Build (Steps 2.6, 2.7, 2.10) ---
+        // --- 2. Decoupled Display List Build (`GuContextType::Call`) ---
+        // Builds the ENTIRE frame into `dlists[frame & 1]` via uncached write-through (`0x4000_0000`)
+        // with ZERO `sceGeListUpdateStallAddr` kernel syscalls, running 100% IN PARALLEL with the
+        // previous frame's GE rasterization + VBlank scanout!
         let t_list_start = sys::sceKernelGetSystemTimeLow();
         near_clip::begin_frame();
         if mission_trace_frames > 0 { mark!("GU frame={} bsp={}", frame_idx, streamer.active_bsp); }
         let dl = dlists[(frame_idx & 1) as usize];
-        sys::sceGuStart(GuContextType::Direct, dl);
-        sys::sceGuDisable(GuState::Blend);
-        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-        sys::sceGuDisable(GuState::AlphaTest);
-        sys::sceGuEnable(GuState::DepthTest);
-        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
-        sys::sceGuDepthMask(0);
-        sys::sceGuEnable(GuState::CullFace);
-        sys::sceGuTexScale(1.0, 1.0);
-        sys::sceGuTexOffset(0.0, 0.0);
-
         let world: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
         let (player, duel_overrides) = match &duel_session {
             mp_session::DuelSession::Playing { duel, ticket, .. } => {
@@ -2570,9 +2596,25 @@ unsafe fn psp_main_inner() {
             0xFF28_201A
         };
         if is_outdoor && sky_abgr != last_sky_dome_abgr {
+            if ge_in_flight {
+                let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                sys::sceGuSwapBuffers();
+                draw_fb_parity = !draw_fb_parity;
+                ge_in_flight = false;
+            }
             init_sky_dome(sky_abgr);
             last_sky_dome_abgr = sky_abgr;
         }
+        sys::sceGuStart(GuContextType::Call, dl);
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDisable(GuState::AlphaTest);
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+        sys::sceGuDepthMask(0);
+        sys::sceGuEnable(GuState::CullFace);
+        sys::sceGuTexScale(1.0, 1.0);
+        sys::sceGuTexOffset(0.0, 0.0);
         let hs_cam_active = !menu.is_open() && world.hs_vm.loaded && world.hs_vm.camera_control;
         // 100% data-driven outer-space cutscene detection: interior mission switched to a huge >160 wu space BSP (e.g. a10_space)
         let bsp_max_span = if hs_cam_active && !is_outdoor && !active_pack.is_empty() {
@@ -2596,7 +2638,7 @@ unsafe fn psp_main_inner() {
         let clear_abgr = if !is_outdoor { 0xFF08_0402 } else { sky_abgr };
         sys::sceGuClearColor(clear_abgr);
         sys::sceGuClearDepth(0);
-        sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
+        sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT | ClearBuffer::FAST_CLEAR_BIT);
 
         let zoom_mul = match player.zoom_level { 2 => 2.6f32, 1 => 1.5f32, _ => if player.scoped { 1.5f32 } else { 1.0f32 } };
         // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog; Halo (a30) keeps alpine valley
@@ -3250,6 +3292,11 @@ unsafe fn psp_main_inner() {
                     let mut bound_cluster: u16 = u16::MAX;
                     let mut translucent_start: usize = cmd_count;
 
+                    // Flush Projection + View once so all non-clipped BSP clusters, near tiles, far tiles,
+                    // and translucent water batches submit via direct `sceGuSetMatrix` + `sceGuDrawArray`!
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumUpdateMatrix();
+
                     // Pass 1: Draw Opaque & AlphaTest BSP cluster batches BEFORE far_tiles terrain.
                     for (ci_cmd, cmd) in cmds[..cmd_count].iter().enumerate() {
                         let cl = &clusters[cmd.cluster_idx as usize];
@@ -3295,15 +3342,11 @@ unsafe fn psp_main_inner() {
                                 bound_cluster = u16::MAX;
                             } else {
                                 if cmd.cluster_idx != bound_cluster {
-                                    sys::sceGumMatrixMode(MatrixMode::Model);
-                                    sys::sceGumLoadIdentity();
-                                    let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
-                                    let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
-                                    sys::sceGumTranslate(&trans);
-                                    sys::sceGumScale(&scl);
+                                    let m = make_ts_mat(cl.center, cl.scale);
+                                    sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                     bound_cluster = cmd.cluster_idx;
                                 }
-                                sys::sceGumDrawArray(
+                                sys::sceGuDrawArray(
                                     GuPrimitive::Triangles,
                                     VertexType::TEXTURE_16BIT
                                         | VertexType::COLOR_5650
@@ -3332,11 +3375,11 @@ unsafe fn psp_main_inner() {
                             // Echo 419 beach approach: full crisp beach/arch/cliffs out to 72 wu while distant back-island uses far_tiles!
                             (72.0f32, 60.0f32)
                         } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
-                            (50.0f32, 40.0f32)
+                            (62.0f32, 50.0f32)
                         } else if active_mission_id == 3 {
-                            (52.0f32, 42.0f32)
+                            (66.0f32, 54.0f32)
                         } else if active_mission_id == 1 && !hs_cam_active && !world.hs_vm.cinematic_active {
-                            (54.0f32, 44.0f32)
+                            (68.0f32, 56.0f32)
                         } else {
                             (95.0f32, 82.0f32)
                         };
@@ -3384,13 +3427,13 @@ unsafe fn psp_main_inner() {
                             }
 
                             let over_map_cap = acc_bsp_tris + near_tile_tris > bsp_tri_budget;
-                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 65.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 36.0 } else if active_mission_id == 3 { 40.0 } else if active_mission_id == 1 { 42.0 } else { 58.0 };
+                            let min_far_depth = if b30_ext_cin { 225.0 } else if b30_bay_cin { 65.0 } else if hs_cam_active { 92.0 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else if active_mission_id == 3 { 48.0 } else if active_mission_id == 1 { 50.0 } else { 58.0 };
                             let force_far = depth >= min_far_depth
-                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_200 } else if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 3_600 } else if active_mission_id == 3 || active_mission_id == 1 { 3_600 } else { 6_000 }
+                                && (near_tile_tris > if b30_ext_cin { 12_000 } else if b30_bay_cin { 6_200 } else if hs_cam_active { 7_200 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 4_600 } else if active_mission_id == 3 || active_mission_id == 1 { 4_800 } else { 6_400 }
                                     || over_map_cap);
                             let flat_enough_for_far = depth >= min_far_depth
                                 && ((tile.aabb_max[2] - tile.aabb_min[2]) <= if is_tuned_outdoor { 16.0 } else { 10.0 }
-                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 44.0 } else if active_mission_id == 3 || active_mission_id == 1 { 48.0 } else { 72.0 }));
+                                    || (over_map_cap && depth >= if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 50.0 } else if active_mission_id == 3 || active_mission_id == 1 { 54.0 } else { 72.0 }));
                             if (tile_is_far[ti] || force_far) && tile.far_vertex_count > 0 && flat_enough_for_far {
                                 if far_list_len < far_list.len() {
                                     far_list[far_list_len] = ti;
@@ -3463,15 +3506,11 @@ unsafe fn psp_main_inner() {
                                     bound_ntile = u16::MAX;
                                 } else {
                                     if ti_u16 != bound_ntile {
-                                        sys::sceGumMatrixMode(MatrixMode::Model);
-                                        sys::sceGumLoadIdentity();
-                                        let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
-                                        let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
-                                        sys::sceGumTranslate(&trans);
-                                        sys::sceGumScale(&scl);
+                                        let m = make_ts_mat(tile.center, tile.scale);
+                                        sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                         bound_ntile = ti_u16;
                                     }
-                                    sys::sceGumDrawArray(
+                                    sys::sceGuDrawArray(
                                         GuPrimitive::Triangles,
                                         VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                         verts.len() as i32,
@@ -3591,13 +3630,9 @@ unsafe fn psp_main_inner() {
                             for &ti in &far_list[..far_list_len] {
                                 let tile = &far_tiles[ti];
                                 if let Some(verts) = far_tile_far_vertices(bytes, tile) {
-                                    sys::sceGumMatrixMode(MatrixMode::Model);
-                                    sys::sceGumLoadIdentity();
-                                    let trans = ScePspFVector3 { x: tile.center[0], y: tile.center[1], z: tile.center[2] };
-                                    let scl = ScePspFVector3 { x: tile.scale[0], y: tile.scale[1], z: tile.scale[2] };
-                                    sys::sceGumTranslate(&trans);
-                                    sys::sceGumScale(&scl);
-                                    sys::sceGumDrawArray(
+                                    let m = make_ts_mat(tile.center, tile.scale);
+                                    sys::sceGuSetMatrix(MatrixMode::Model, &m);
+                                    sys::sceGuDrawArray(
                                         GuPrimitive::Triangles,
                                         VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D,
                                         verts.len() as i32,
@@ -3678,15 +3713,11 @@ unsafe fn psp_main_inner() {
                                     t_bound_cluster = u16::MAX;
                                 } else {
                                     if cmd.cluster_idx != t_bound_cluster {
-                                        sys::sceGumMatrixMode(MatrixMode::Model);
-                                        sys::sceGumLoadIdentity();
-                                        let trans = ScePspFVector3 { x: cl.center[0], y: cl.center[1], z: cl.center[2] };
-                                        let scl = ScePspFVector3 { x: cl.scale[0], y: cl.scale[1], z: cl.scale[2] };
-                                        sys::sceGumTranslate(&trans);
-                                        sys::sceGumScale(&scl);
+                                        let m = make_ts_mat(cl.center, cl.scale);
+                                        sys::sceGuSetMatrix(MatrixMode::Model, &m);
                                         t_bound_cluster = cmd.cluster_idx;
                                     }
-                                    sys::sceGumDrawArray(
+                                    sys::sceGuDrawArray(
                                         GuPrimitive::Triangles,
                                         VertexType::TEXTURE_16BIT
                                             | VertexType::COLOR_5650
@@ -3948,7 +3979,7 @@ unsafe fn psp_main_inner() {
                 } else if in_cin {
                     12_000u32
                 } else if active_mission_id == 1 || active_mission_id == 3 {
-                    6_800u32
+                    8_200u32
                 } else {
                     9_800u32
                 };
@@ -4108,7 +4139,7 @@ unsafe fn psp_main_inner() {
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
         let debug_metrics_on = controls_cfg.debug_overlay || debug_log_flag || show_debug_overlay;
-        let fps_est = if vblanks > 0 { 60.0f32 / (vblanks as f32) } else { 30.0f32 };
+        let fps_est = if last_vblanks > 0 { 60.0f32 / (last_vblanks as f32) } else { 30.0f32 };
         let pstats = persist::end_frame();
         if debug_metrics_on {
             let active_bipeds_cnt = world.bipeds.iter().filter(|b| b.active && b.health > 0.0).count();
@@ -4289,10 +4320,46 @@ unsafe fn psp_main_inner() {
             }
         }
 
-        // Tier 3: Kick GE asynchronously so CPU runs next tick's HaloScript/AI/Physics IN PARALLEL with GE rasterization!
-        sys::sceKernelDcacheWritebackAll();
-        ge_kick_us = sys::sceKernelGetSystemTimeLow();
+        // Finish decoupled `GuContextType::Call` list (already uncached write-through via `0x4000_0000`,
+        // zero `sceKernelDcacheWritebackAll()` full-cache wipe, zero per-draw stall syscalls!).
         let list_bytes = sys::sceGuFinish();
+
+        // Wait for PREVIOUS frame's GE rasterization + VBlank scanout (which ran 100% IN PARALLEL
+        // with this frame's sim + AI + HaloScript + full display-list construction!) and swap!
+        let mut vblanks: u32 = VBLANKS_PER_FRAME;
+        if ge_in_flight {
+            let ge_state = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            if let Some(id) = tracked { mark!("SYNC_RETURN frame={} state={}", id, ge_state as i32); }
+            let ge_end_us = GE_FINISH_US.load(Ordering::Relaxed);
+            last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, ge_end_us));
+            audio::signal_vblank_window();
+            if !(test_cutscene_flag && record_video) {
+                while (sys::sceDisplayGetVcount().wrapping_sub(next_vblank) as i32) < 0 {
+                    sys::sceDisplayWaitVblankStart();
+                }
+            }
+            let now_vcount = sys::sceDisplayGetVcount();
+            vblanks = now_vcount.wrapping_sub(last_vcount);
+            if frame_idx > 1 && vblanks >= 3 {
+                _missed_frames += 1;
+            }
+            last_vcount = now_vcount;
+            next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
+            sys::sceGuSwapBuffers();
+            if let Some(id) = tracked.take() { mark!("SWAPPED frame={}", id); }
+            draw_fb_parity = !draw_fb_parity;
+            let _ = ge_in_flight;
+            ge_in_flight = false;
+            let _ = ge_in_flight;
+        }
+        last_vblanks = vblanks;
+
+        // Kick Frame N asynchronously via tiny Direct root list (2 GE syscalls/frame instead of ~500!)
+        let root_dl = (&raw mut ROOT_DLISTS[(frame_idx & 1) as usize].0) as *mut c_void;
+        ge_kick_us = sys::sceKernelGetSystemTimeLow();
+        sys::sceGuStart(GuContextType::Direct, root_dl);
+        sys::sceGuCallList(dl);
+        let _ = sys::sceGuFinish();
         if TRACE_ENABLED && (mission_trace_frames > 0 || entered_diff) {
             mission_trace_frames = mission_trace_frames.saturating_sub(1);
             tracked = Some(frame_idx);
@@ -4310,6 +4377,7 @@ unsafe fn psp_main_inner() {
             }
             let now_vcount = sys::sceDisplayGetVcount();
             vblanks = now_vcount.wrapping_sub(last_vcount);
+            last_vblanks = vblanks;
             if frame_idx > 0 && vblanks >= 3 {
                 _missed_frames += 1;
             }
@@ -4328,7 +4396,7 @@ unsafe fn psp_main_inner() {
                 } else {
                     fbp1.as_mut_ptr_direct_to_vram() as *mut c_void
                 };
-                sys::sceGuStart(GuContextType::Direct, dl);
+                sys::sceGuStart(GuContextType::Direct, root_dl);
                 sys::sceGuCopyImage(
                     DisplayPixelFormat::Psm5650,
                     0,
@@ -4387,6 +4455,10 @@ unsafe fn psp_main_inner() {
                     }
                     sys::sceIoClose(fd);
                 }
+                // Reset VBlank baseline after harness PPM disk readback/write so host screenshot I/O
+                // is never falsely counted as a dropped game frame on the next tick!
+                last_vcount = sys::sceDisplayGetVcount();
+                next_vblank = last_vcount.wrapping_add(VBLANKS_PER_FRAME);
             }
 
             sys::sceGuSwapBuffers();
@@ -4438,7 +4510,7 @@ unsafe fn psp_main_inner() {
                     kernel_max_free_kb: k_max_kb,
                     vram_fb_depth_kb: vram_kb as u32,
                     vram_bsp_tex_kb: (bsp_vram_used_bytes / 1024) as u32,
-                    vram_shared_tex_kb: (shared_assets.vram_used_bytes / 1024) as u32,
+                    vram_shared_tex_kb: ((shared_assets.vram_used_bytes + fx_vram_cap + fp_vram_cap) / 1024) as u32,
                     vram_total_kb: 2048,
                     reload_drift_bytes,
                     bsp_switches: streamer.switches_completed,
