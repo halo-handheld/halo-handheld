@@ -1381,3 +1381,117 @@ fn dedicated_prediction_matches_held_controls_and_recovers_from_a_stalled_ack() 
         assert_eq!(scheduled.tick, tick + lead);
     }
 }
+
+#[test]
+fn dedicated_lead_decays_after_stall_and_sheds_excess_cushion_without_dropping_fire() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    guest.enable_dedicated_starts();
+    let mut first = start_host(&mut host);
+    first.start = halo_net::play::dedicated_start(77, [0, 1]).unwrap();
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    emit(&mut guest, 200);
+    emit(&mut guest, 233);
+
+    // Stall until lead climbs from 2 -> 5 -> 8.
+    for tick in (2..=22).step_by(2) {
+        let now = 200 + 33 * tick;
+        guest.receive(now, Packet { tick, ..first });
+        emit(&mut guest, now);
+        emit(&mut guest, now + 16);
+    }
+    let at_peak = emit(&mut guest, 200 + 33 * 24);
+    assert!(at_peak.tick >= 22 + 8, "expected stalled lead 8, got {}", at_peak.tick - 22);
+
+    // Resume clean on-time delivery (`accepted = Some(tick)`) at steady 15 Hz snapshots / 30 Hz steps.
+    // Press fire on every odd step to verify shedding never drops a discrete button edge.
+    let mut fired_sent = 0u32;
+    let mut last_gap = 99u32;
+    for tick in (24..=360).step_by(2) {
+        let now = 200 + 33 * tick;
+        let Body::Snapshot { players, pickups, projectiles, effects, .. } = first.body else { unreachable!() };
+        let snap = Packet {
+            tick,
+            body: Body::Snapshot { accepted: Some(tick), players, pickups, projectiles, effects },
+            ..first
+        };
+        guest.receive(now, snap);
+        let p0 = guest.step(now, Movement { fire: true, ..Movement::default() }).unwrap().unwrap();
+        let p1 = guest.step(now + 16, Movement::default()).unwrap().unwrap();
+        for p in [p0, p1] {
+            if let Body::Input { samples, .. } = p.body {
+                if samples[0].fire { fired_sent += 1; }
+            }
+        }
+        last_gap = p1.tick.wrapping_sub(tick);
+    }
+    // Lead must decay all the way back to LEAD=2 and shed excess cushion so last scheduled input is tick + 3 (next_input = tick + 4 after 2 steps).
+    assert!(last_gap <= 3, "expected decayed lead+step gap <= 3 after recovery, got {last_gap}");
+    assert!(fired_sent >= 150, "expected discrete fire presses preserved across lead shedding, got {fired_sent}");
+}
+
+#[test]
+fn dedicated_lead_floor_locks_on_steady_high_rtt_without_oscillation() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    guest.enable_dedicated_starts();
+    let mut first = start_host(&mut host);
+    first.start = halo_net::play::dedicated_start(88, [0, 1]).unwrap();
+    // Simulate steady 150 ms RTT during countdown -> initial lead = 5.
+    guest.receive(0, Packet { tick: 0, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(150, Packet { tick: 0, body: Body::Pong, ..first });
+    guest.receive(200, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 200);
+    guest.receive(350, Packet { tick: 84, body: Body::Pong, ..first });
+    guest.receive(400, first);
+    assert_eq!(emit(&mut guest, 400).tick, 5);
+    emit(&mut guest, 416);
+
+    let Body::Snapshot { players, pickups, projectiles, effects, .. } = first.body else { unreachable!() };
+    let mut saw_probe_4 = false;
+    let mut changes_after_lock = 0u32;
+    let mut locked_at = None;
+    let mut prev_gap = 5u32;
+    for tick in (2u32..=220).step_by(2) {
+        let now = 400 + 33 * tick;
+        // As soon as the client probes down to lead=4 (gap shrinks below 5), report a 2-tick late ack
+        // simulating true 150 ms RTT where lead=4 is too tight.
+        let accepted = if saw_probe_4 && locked_at.is_none() {
+            locked_at = Some(tick);
+            Some(tick.saturating_sub(2))
+        } else {
+            Some(tick)
+        };
+        guest.receive(now, Packet {
+            tick,
+            body: Body::Snapshot { accepted, players, pickups, projectiles, effects },
+            ..first
+        });
+        let p0 = emit(&mut guest, now);
+        let p1 = emit(&mut guest, now + 16);
+        let gap = p0.tick.wrapping_sub(tick);
+        if gap == 4 && locked_at.is_none() { saw_probe_4 = true; }
+        if let Some(lt) = locked_at {
+            if tick > lt + 10 && gap != prev_gap {
+                changes_after_lock += 1;
+            }
+            if tick > lt + 10 {
+                assert!(gap >= 5 && gap <= 6, "expected steady floor at lead=5 after lock, got gap={gap} at tick={tick}");
+            }
+        }
+        prev_gap = gap;
+        let _ = p1;
+    }
+    assert!(saw_probe_4, "expected one downward probe before locking lead_floor");
+    assert!(locked_at.is_some(), "expected slip response to lock floor");
+    assert_eq!(changes_after_lock, 0, "lead must not oscillate once floor is locked");
+}

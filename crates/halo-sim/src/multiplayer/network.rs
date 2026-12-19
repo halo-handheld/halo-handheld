@@ -104,6 +104,11 @@ pub struct NetworkDuel<'a> {
     last_result_tx: Option<u32>,
     motion: motion::Motion,
     lead_check: u32,
+    lead_floor: u32,
+    clean_snaps: u16,
+    last_decay_tick: Option<u32>,
+    excess_snaps: u8,
+    shed_one: bool,
     flights: projectiles::History,
     last_effect: Option<u16>,
     particle_frames: u8,
@@ -122,6 +127,7 @@ impl<'a> PreparedDuel<'a> {
             #[cfg(feature = "duel-trace")]
             corrected: None,
             next_input: 0, pending: Movement::default(), guest_frame_open: false, motion: Default::default(), lead_check: 0,
+            lead_floor: LEAD, clean_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             result: None, result_acked: false, last_result_tx: None,
         }
@@ -222,13 +228,50 @@ impl Driver for NetworkDuel<'_> {
                 self.last_accepted = accepted;
                 if first {
                     self.lead = self.timing.lead();
+                    self.lead_floor = LEAD;
+                    self.clean_snaps = 0;
+                    self.last_decay_tick = None;
+                    self.excess_snaps = 0;
+                    self.shed_one = false;
                     self.lead_check = tick;
-                } else if self.dedicated && tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
-                    // A sudden RTT increase can make every sample arrive late.
-                    // Give each change time to take effect before trying again.
-                    if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
-                        self.lead = (self.lead + 3).min(MAX_LEAD);
+                } else if self.dedicated {
+                    // If a recent downward lead probe caused even a mild slip, step back
+                    // immediately and raise the floor so lead never oscillates on steady high RTT.
+                    if self.last_decay_tick.is_some_and(|dt| tick.wrapping_sub(dt) <= 24)
+                        && accepted.is_none_or(|a| tick.wrapping_sub(a) >= 2)
+                    {
+                        self.lead = (self.lead + 1).min(MAX_LEAD);
+                        self.lead_floor = self.lead;
+                        self.last_decay_tick = None;
+                        self.clean_snaps = 0;
                         self.lead_check = tick;
+                    } else if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
+                        // A sudden RTT increase can make every sample arrive late.
+                        // Give each change time to take effect before trying again.
+                        self.clean_snaps = 0;
+                        self.last_decay_tick = None;
+                        if tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
+                            self.lead = (self.lead + 3).min(MAX_LEAD);
+                            self.lead_check = tick;
+                        }
+                    } else if accepted.is_some_and(|a| tick.wrapping_sub(a) <= 1) {
+                        // On-time server acceptance: gradually decay excess lead after a stall
+                        // so moving-target shots stay close to the 133 ms server rewind ceiling.
+                        self.clean_snaps = self.clean_snaps.saturating_add(1);
+                        if self.clean_snaps >= 180 && self.lead_floor > LEAD {
+                            self.lead_floor -= 1;
+                        }
+                        if self.lead > self.lead_floor
+                            && self.clean_snaps >= 15
+                            && tick.wrapping_sub(self.lead_check) >= 24
+                        {
+                            self.lead -= 1;
+                            self.clean_snaps = 0;
+                            self.lead_check = tick;
+                            self.last_decay_tick = Some(tick);
+                        }
+                    } else {
+                        self.clean_snaps = 0;
                     }
                 }
                 // Compare against the previous render at exactly its prediction
@@ -238,7 +281,24 @@ impl Driver for NetworkDuel<'_> {
                     self.corrected = Some((self.next_input, self.presentation(Seat::Guest, now).position));
                 }
                 let target = tick.wrapping_add(self.lead);
-                if first || newer(target, self.next_input) { self.next_input = target; }
+                if first || newer(target, self.next_input) {
+                    self.next_input = target;
+                    self.excess_snaps = 0;
+                    self.shed_one = false;
+                } else if self.dedicated {
+                    // Shed sustained excess send-cursor cushion (e.g. after lead decays or clock skew)
+                    // only after 3 consecutive snapshots above target, avoiding jitter false triggers.
+                    if self.next_input != target && newer(self.next_input, target) {
+                        self.excess_snaps = self.excess_snaps.saturating_add(1);
+                        if self.excess_snaps >= 3 {
+                            self.excess_snaps = 0;
+                            self.shed_one = true;
+                        }
+                    } else {
+                        self.excess_snaps = 0;
+                        self.shed_one = false;
+                    }
+                }
             }
             _ => {}
         }
@@ -283,7 +343,8 @@ impl Driver for NetworkDuel<'_> {
                 change_grenade: self.pending.change_grenade || local.change_grenade,
                 ..local
             };
-            if self.next_input.wrapping_sub(self.world().tick_count) < self.lead + SLACK {
+            let hold_excess = core::mem::take(&mut self.shed_one);
+            if !hold_excess && self.next_input.wrapping_sub(self.world().tick_count) < self.lead + SLACK {
                 self.history.put(self.next_input, core::mem::take(&mut self.pending));
                 self.next_input = self.next_input.wrapping_add(1);
             }

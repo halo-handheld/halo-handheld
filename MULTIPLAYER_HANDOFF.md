@@ -2,17 +2,19 @@
 
 The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
 
-## ONL-04 · Live moving-target check
+## ONL-04 · Live moving-target check & input-lead decay
 
 Use the [crossing check](docs/dedicated-server.md#measure-shots-against-a-moving-player) to send simultaneous controls through two PPSSPP clients. The private test server fixes the spawn seed and records each tick. It leaves player actions, shot validation and scoring to the standard multiplayer path. The separate diagnostic build records rendered poses, snapshot corrections at matching prediction ticks and the shooter’s confirmed totals. It cannot be picked up by the normal PSP sync command.
 
-| Added RTT, shooter / runner | Loss per direction | Confirmed hits / shots | Moving hits / shots | Mean target gap, live → rewind | Largest runner correction |
-| --- | --- | --- | --- | --- | --- |
-| 50 / 100 ms | 2% | 14 / 43 | 12 / 26 | 0.3631 → 0.1737 | 0.0000 |
-| 150 / 200 ms | 5% | 14 / 43 | 12 / 28 | 0.4638 → 0.3160 | 0.0000 |
-| 50 / 100 ms | 2% plus six consecutive inputs dropped | 13 / 42 | 10 / 35 | 0.3028 → 0.1147 | 0.1407 |
+Dedicated clients now gently decay excess `lead` after a latency spike (with a dynamic `lead_floor` to prevent oscillation on steady high RTT) and shed sustained excess send-cursor cushion (`excess_snaps >= 3`) without dropping discrete button presses, while keeping the 133 ms (4-tick) server rewind ceiling unchanged.
 
-Distances are in world units. Each row is a single emulator run. Moving samples stop at first death. The server and shooter agreed on cumulative hits and shots in all three runs. The burst produced three corrections before returning to zero. On moving shots, the latest snapshot at the previous render was 5–6 ticks behind the firing tick in the first run and 8–10 ticks behind in the higher-delay run, even before interpolation. Both exceed the four-tick server cap. Next investigate how much input lead can safely decay after a stall. Keep the 133 ms rewind ceiling in place while measuring. No physical PSP or public internet connection was used.
+| Added RTT, shooter / runner | Loss per direction | Confirmed hits / shots | Moving hits / shots | Snap-to-fire gap | Mean target gap, live → rewind | Largest runner correction |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 / 100 ms | 2% | 14 / 42 | 12 / 28 | 3–4 ticks (med 4) | 0.2465 → **0.0536** (was 0.1737) | 0.1279 |
+| 150 / 200 ms | 5% | 14 / 42 | 12 / 31 | 7–9 ticks (med 7) | 0.3997 → **0.2489** (was 0.3160) | 0.0000 |
+| 50 / 100 ms | 2% plus six consecutive inputs dropped | 12 / 42 | 9 / 36 | 3–5 ticks (med 4) | 0.2531 → **0.0574** (was 0.1147) | 0.1407 |
+
+Distances are in world units. Each row is a single emulator run on unified `main` (merging `perf/psp-opt-fidelity` + `ONL-04`). Moving samples stop at first death. The server and shooter agreed on cumulative hits and shots in all three runs. At 50/100 ms RTT, shedding excess input cushion brought the snapshot-to-fire gap from 5–6 ticks down to 3–4 ticks (inside the 4-tick / 133 ms server rewind cap), cutting mean moving-target rewind error by **3.24×** (`0.1737 → 0.0536 wu`). Two deterministic unit tests (`dedicated_lead_decays_after_stall_and_sheds_excess_cushion_without_dropping_fire` and `dedicated_lead_floor_locks_on_steady_high_rtt_without_oscillation`) cover decay, button preservation, and anti-oscillation floor locking. Physical PSP and real internet validation remain next.
 
 ### Fixture compatibility
 
