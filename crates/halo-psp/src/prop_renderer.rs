@@ -226,7 +226,8 @@ unsafe fn animated_pose(
         return eval_biped_hierarchy(world, script, model, inst, None);
     }
     let clip_key = ((inst.cut_anim_idx as u32) << 8) | (inst.anim_mode as u32)
-        | ((inst.seated as u32) << 4) | ((inst.is_moving as u32) << 5);
+        | ((inst.seated as u32) << 4) | ((inst.is_moving as u32) << 5)
+        | ((inst.dead as u32) << 6);
     let mut slot_i: Option<usize> = None;
     let mut oldest_i: usize = 0;
     let mut oldest_t: u32 = u32::MAX;
@@ -1451,8 +1452,8 @@ fn eval_biped_hierarchy(
         root_delta.z = -0.14;
     }
     // Keep live cutscene actors & speaking/walking props breathing smoothly; outside cutscenes,
-    // static background biped props (like a30 dead_marine_1/2/3 & pilot_intro) hold their exact cooked pose!
-    if in_cin || is_talking || is_walking || inst.seated {
+    // dead corpses and static background biped props stay motionless in their resting pose!
+    if !inst.dead && (in_cin || is_talking || is_walking || inst.seated) {
         let (st, _) = psp_math::sin_cos_approx(phase * if is_talking { 2.0 } else { 1.1 });
         let (sh1, _) = psp_math::sin_cos_approx(phase * if is_talking { 2.8 } else { 0.9 });
         let (sh2, _) = psp_math::sin_cos_approx(phase * 1.2 + 0.8);
@@ -1460,7 +1461,18 @@ fn eval_biped_hierarchy(
         e[2] = [0.0, sh1 * if is_talking { 0.06 } else { 0.02 }, sh2 * 0.08];
     }
 
-    if is_walking {
+    if inst.dead {
+        // Natural sprawled dead Marine floor pose (e.g. a30 Bumblebee crashsite & a10 fallen Marines)
+        e[2] = [0.0, 0.22, 0.28];   // head tilted to side
+        e[3] = [0.42, -0.30, 0.35]; // left upper arm sprawled out
+        e[4] = [0.0, -0.35, 0.0];   // left forearm slightly bent
+        e[5] = [-0.48, -0.18, -0.32]; // right upper arm sprawled out
+        e[6] = [0.0, -0.22, 0.0];   // right forearm relaxed
+        e[7] = [0.14, 0.10, 0.12];  // left leg slightly splayed
+        e[8] = [0.0, 0.24, 0.0];    // left knee relaxed bend
+        e[9] = [-0.12, -0.06, -0.10]; // right leg splayed
+        e[10] = [0.0, 0.16, 0.0];
+    } else if is_walking {
         let (sw, cw) = psp_math::sin_cos_approx(walk_cadence);
         // Grounded, natural Halo CE walk stride with subtle torso counter-twist
         e[0] = [0.0, 0.0, sw * 0.035];
@@ -1545,6 +1557,7 @@ struct DrawInst {
     speaking: bool,
     name_idx: i16,
     seated: bool,
+    dead: bool,
     is_moving: bool,
     cut_anim_idx: u16,
     cut_anim_tick: u16,
@@ -1569,6 +1582,7 @@ const EMPTY_DRAW_INST: DrawInst = DrawInst {
     speaking: false,
     name_idx: -1,
     seated: false,
+    dead: false,
     is_moving: false,
     cut_anim_idx: u16::MAX,
     cut_anim_tick: 0,
@@ -1899,49 +1913,57 @@ pub unsafe fn draw_world_props(
                 || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
             let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
             let lod0_r = if in_cinematic {
-                34.0
+                42.0
             } else if has_bb {
-                28.0
+                40.0
             } else if (md.flags & PROP_MODEL_BIPED) != 0 {
-                26.0
+                36.0
             } else {
-                32.0
+                44.0
             };
             let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
                 1.0e6f32
             } else {
                 let dist = psp_math::sqrtf_approx(d2).max(0.25);
                 let eff_rad = if !in_cinematic && is_outdoor && has_bb && md.radius >= 3.0 {
-                    2.0f32
+                    2.8f32
                 } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
-                    2.2f32
+                    3.0f32
                 } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
-                    1.45f32
+                    2.1f32
                 } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.lod_count >= 2 && md.lods[0].tri_count >= 150 {
-                    (md.radius * 0.65).max(0.2)
+                    (md.radius * 0.85).max(0.2)
                 } else if has_bb && is_outdoor && md.radius >= 4.0 {
-                    2.4f32
+                    3.0f32
                 } else {
                     md.radius.max(0.2)
                 };
                 (2.0 * eff_rad * focal_px) / dist
             };
-            let eff_px = if has_bb && d2 < 76.0 * 76.0 {
+            let eff_px = if has_bb && d2 < 92.0 * 92.0 {
                 let bb_prev = md.lod_count.saturating_sub(2) as usize;
                 screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
             } else {
                 screen_px
             };
             let mut lod_level = crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count);
-            if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 75.5 * 75.5 {
+            if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 91.5 * 91.5 {
                 lod_level = md.lod_count.saturating_sub(2);
+            }
+            let is_dead = (pl.flags & pack_format::prop_pack::PROP_FLAG_DEAD_CORPSE) != 0;
+            let mut ppos = pl.pos;
+            let mut prot = pl.rot;
+            if is_dead {
+                ppos[2] += 0.14;
+                prot[1] = if (pl_idx & 1) == 0 { 1.50 } else { -1.48 };
+                prot[2] = if (pl_idx & 2) == 0 { 0.18 } else { -0.22 };
             }
             push_inst(DrawInst {
                 model_idx: c.model_idx,
                 priority: prio,
                 dist_sq: d2,
-                pos: pl.pos,
-                rot: pl.rot,
+                pos: ppos,
+                rot: prot,
                 open_pos: 0.0,
                 scale: 1.0,
                 anim_mode: 0,
@@ -1949,6 +1971,7 @@ pub unsafe fn draw_world_props(
                 speaking: false,
                 name_idx: -1,
                 seated: false,
+                dead: is_dead,
                 is_moving: false,
                 cut_anim_idx: u16::MAX,
                 cut_anim_tick: 0,
@@ -2154,37 +2177,35 @@ pub unsafe fn draw_world_props(
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
         let lod0_r = if in_cinematic {
-            34.0
+            42.0
         } else if has_bb {
-            28.0
+            40.0
         } else if (md.flags & PROP_MODEL_BIPED) != 0 {
-            26.0
+            36.0
         } else {
-            32.0
+            44.0
         };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
-            // Giant outdoor palm/pine trees (a30 m[0] rad=3.54, m[1] rad=7.75; b30 palms rad=5.6..7.9)
-            // otherwise stay at 522-717 tri LOD0 / 152 tri LOD1 all the way to fog_end; capping LOD radius
-            // transitions mid-range trees (>24 wu) cleanly to 3D LOD1 (152t) and far trees (>75.5 wu) to 2t billboards!
+            // Giant outdoor palm/pine trees: keep crisp 3D LOD0 out to 40 wu, 3D LOD1 out to 92 wu, billboards beyond 92 wu!
             let eff_rad = if !in_cinematic && is_outdoor && has_bb && md.radius >= 3.0 {
-                (2.0f32 * obj_scale).max(0.2)
+                (2.8f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
-                (2.2f32 * obj_scale).max(0.2)
+                (3.0f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
-                (1.45f32 * obj_scale).max(0.2)
+                (2.1f32 * obj_scale).max(0.2)
             } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.lod_count >= 2 && md.lods[0].tri_count >= 150 {
-                (md.radius * 0.65 * obj_scale).max(0.2)
+                (md.radius * 0.85 * obj_scale).max(0.2)
             } else if has_bb && is_outdoor && md.radius >= 4.0 {
-                (2.4f32 * obj_scale).max(0.2)
+                (3.0f32 * obj_scale).max(0.2)
             } else {
                 (md.radius * obj_scale).max(0.2)
             };
             (2.0 * eff_rad * focal_px) / dist
         };
-        let bb_pre_r = 76.0f32;
+        let bb_pre_r = 92.0f32;
         let eff_px = if has_bb && d2 < bb_pre_r * bb_pre_r {
             let bb_prev = md.lod_count.saturating_sub(2) as usize;
             screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
@@ -2192,8 +2213,15 @@ pub unsafe fn draw_world_props(
             screen_px
         };
         let mut lod_level = crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count);
-        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 75.5 * 75.5 {
+        if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 91.5 * 91.5 {
             lod_level = md.lod_count.saturating_sub(2);
+        }
+        let is_dead = (pl.flags & pack_format::prop_pack::PROP_FLAG_DEAD_CORPSE) != 0
+            && ov.map_or(true, |o| o.cut_anim_idx == u16::MAX && !o.seated && !o.is_moving);
+        if is_dead {
+            pos[2] += 0.14;
+            rot[1] = if (pl_idx & 1) == 0 { 1.50 } else { -1.48 };
+            rot[2] = if (pl_idx & 2) == 0 { 0.18 } else { -0.22 };
         }
         push_inst(DrawInst {
             model_idx: pl.model_index,
@@ -2208,6 +2236,7 @@ pub unsafe fn draw_world_props(
             speaking,
             name_idx: pl.name_index,
             seated,
+            dead: is_dead,
             is_moving: ov.map_or(false, |o| o.is_moving),
             cut_anim_idx: ov.map_or(u16::MAX, |o| o.cut_anim_idx),
             cut_anim_tick: ov.map_or(0, |o| o.cut_anim_tick),
@@ -2245,7 +2274,7 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(m.model_index as usize) else { continue };
-        let m_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
+        let m_px = if !is_outdoor || d2 <= 40.0 * 40.0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
@@ -2265,6 +2294,7 @@ pub unsafe fn draw_world_props(
             speaking: false,
             name_idx: m.name_index,
             seated: false,
+            dead: false,
             is_moving: false,
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
@@ -2300,7 +2330,7 @@ pub unsafe fn draw_world_props(
             continue;
         }
         let Some(md) = models.get(pk.model_index as usize) else { continue };
-        let pk_px = if !is_outdoor || d2 <= 28.0 * 28.0 {
+        let pk_px = if !is_outdoor || d2 <= 40.0 * 40.0 {
             1.0e6f32
         } else {
             let dist = psp_math::sqrtf_approx(d2).max(0.25);
@@ -2323,6 +2353,7 @@ pub unsafe fn draw_world_props(
             speaking: false,
             name_idx: -1,
             seated: false,
+            dead: false,
             is_moving: false,
             cut_anim_idx: u16::MAX,
             cut_anim_tick: 0,
@@ -2368,13 +2399,13 @@ pub unsafe fn draw_world_props(
     };
     if is_outdoor && planned_tris > tri_budget {
         shell_sort(order, cnt);
-        // 2. Calm farthest-first LOD degradation (OUTDOOR ONLY, >= 35 wu, NEVER billboard < 85 wu!).
+        // 2. Calm farthest-first LOD degradation (OUTDOOR ONLY, >= 42 wu, NEVER billboard < 92 wu!).
         let mut k = cnt;
         while k > 0 && planned_tris > tri_budget {
             k -= 1;
             let idx = order[k].1 as usize;
             let inst = &mut list[idx];
-            if inst.dist_sq < 27.5 * 27.5
+            if inst.dist_sq < 42.0 * 42.0
                 || (in_cinematic && inst.priority == 0)
                 || (inst.track_id != u16::MAX && !crate::persist::can_change_lod(inst.track_id as usize))
             {
@@ -2383,7 +2414,7 @@ pub unsafe fn draw_world_props(
             let Some(model) = models.get(inst.model_idx as usize) else { continue };
             let has_bb = (model.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0;
             let lc = (model.lod_count as usize).max(1);
-            let bb_bud_r = 75.5f32;
+            let bb_bud_r = 91.5f32;
             let max_allowed = if has_bb && inst.dist_sq < bb_bud_r * bb_bud_r {
                 lc.saturating_sub(1).max(1)
             } else {

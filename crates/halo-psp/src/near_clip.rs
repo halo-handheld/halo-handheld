@@ -357,7 +357,7 @@ pub unsafe fn draw_clipped_pack_tris(
     // `planes[0][3] + planes[1][3] = far - near` (exact eye-depth distance from near to far plane!).
     // Rejecting triangles with all 3 verts beyond `far_d` costs ZERO extra dot products and culls
     // ~1,500-2,000 invisible beyond-fog giant ocean/seabed triangles on Silent Cartographer (`b30`)!
-    let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 2.0;
+    let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 96.0;
 
     // Single-pass zero-copy contiguous-run GE DMA fast-path:
     // Both safe (`nd > safe_d`) AND fully-inside-frustum (`all_in`) triangles stay directly in the
@@ -539,7 +539,7 @@ unsafe fn draw_clipped_pack_strip(
     let ly = lp[0][1] * INV_32768;
     let lz = lp[0][2] * INV_32768;
     let lw = lp[0][3];
-    let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 2.0;
+    let far_d = (frustum_planes[0][3] + frustum_planes[1][3]).max(30.0) + 96.0;
 
     // Fast whole-strip accept/reject check: avoids unpacking any triangles when the strip doesn't cross near/far.
     let mut min_nd = f32::INFINITY;

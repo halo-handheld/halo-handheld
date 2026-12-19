@@ -739,6 +739,8 @@ impl HaloMap {
                             && kind == ShaderSurfaceKind::Opaque
                             && (sp_low.contains("ground")
                                 || sp_low.contains("cliff")
+                                || sp_low.contains("boulder")
+                                || sp_low.contains("bridge")
                                 || sp_low.contains("beach")
                                 || sp_low.contains("riverbed")
                                 || sp_low.contains("grass")

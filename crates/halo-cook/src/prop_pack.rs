@@ -502,6 +502,18 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     || (key.contains("pelican") && slow.contains("hull")));
             let is_cortana = key.contains("characters\\cortana") && !key.contains("cortana_chip");
             let is_cortana_fx = key.contains("cortana effects");
+            let is_foliage_leaf = slow.contains("leaves")
+                || slow.contains("bough")
+                || slow.contains("frond")
+                || slow.contains("fern")
+                || slow.contains("broadleaf top")
+                || slow.contains("broadleaf bottom")
+                || slow.contains("broadleaf stem")
+                || slow.contains("pine tree")
+                || slow.contains("stump_edges")
+                || slow.contains("vines");
+            let is_wood_trunk = !is_foliage_leaf
+                && (slow.contains("trunk") || slow.contains("bark") || slow.contains("stump"));
             let blend = if is_cortana {
                 PROP_BLEND_ALPHA_BLEND
             } else if is_cortana_fx {
@@ -512,25 +524,21 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 PROP_BLEND_ALPHA_BLEND
             } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear") || slow.contains("sky dusk") || slow.contains("water simple")) {
                 PROP_BLEND_OPAQUE
-            } else if slow.contains("leaves")
-                || slow.contains("leaf")
-                || slow.contains("foliage")
-                || slow.contains("pine")
-                || slow.contains("branch")
-                || slow.contains("fern")
-                || slow.contains("frond")
-                || slow.contains("palm")
-                || slow.contains("shrub")
-                || slow.contains("bush")
-                || ((key.contains("plants") || key.contains("shrubs") || key.contains("trees"))
-                    && !slow.contains("trunk")
-                    && !slow.contains("stump")
-                    && !slow.contains("bark")
-                    && sh.bitmap.as_ref().map_or(false, |bm| {
-                        let px_cnt = (bm.rgba.len() / 4).max(1);
-                        let trans = bm.rgba.chunks_exact(4).filter(|px| px[3] < 96).count();
-                        trans * 50 >= px_cnt
-                    }))
+            } else if is_foliage_leaf
+                || (!is_wood_trunk
+                    && (slow.contains("leaf")
+                        || slow.contains("foliage")
+                        || slow.contains("pine")
+                        || slow.contains("branch")
+                        || slow.contains("palm")
+                        || slow.contains("shrub")
+                        || slow.contains("bush")
+                        || ((key.contains("plants") || key.contains("shrubs") || key.contains("trees"))
+                            && sh.bitmap.as_ref().map_or(false, |bm| {
+                                let px_cnt = (bm.rgba.len() / 4).max(1);
+                                let trans = bm.rgba.chunks_exact(4).filter(|px| px[3] < 96).count();
+                                trans * 50 >= px_cnt
+                            }))))
             {
                 PROP_BLEND_ALPHA_TEST
             } else {

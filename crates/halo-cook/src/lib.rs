@@ -140,7 +140,12 @@ fn detail_shader_priority(shader_path: &str) -> Option<u8> {
 /// Primary outdoor valley floor / cliff / boulder arch shaders that benefit hugely from 256x256 PsmT8.
 fn is_macro_terrain_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
-    s.contains("ground") || s.contains("beach") || s.contains("cliff") || s.contains("boulder") || s.contains("riverbed")
+    s.contains("ground")
+        || s.contains("beach")
+        || s.contains("cliff")
+        || s.contains("boulder")
+        || s.contains("beavercreek bridge")
+        || s.contains("riverbed")
 }
 
 /// PSP GE hardware interprets `GU_TEXTURE_16BIT` as UNSIGNED `u16` (`0..65535`), NOT signed `i16`!

@@ -228,6 +228,7 @@ pub unsafe fn select_shared_lod(obj_id: usize, screen_px: f32, lod1_min_px: f32,
 pub unsafe fn note_budget_downgrade(obj_id: usize) {
     if obj_id < MAX_TRACKED_OBJS {
         LOD_HOLD[obj_id] = LOD_DWELL_TICKS;
+        LAST_LOD_DIR[obj_id] = 1;
     }
 }
 

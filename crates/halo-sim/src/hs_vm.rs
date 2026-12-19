@@ -1779,35 +1779,47 @@ impl HsVm {
             let uidx = self.cam_fp_obj as u16;
             if let Some((mut op, mut oyaw)) = self.resolve_obj_world_pose(uidx, view.prop_placements) {
                 let mut opitch = 0.0f32;
+                let mut oroll = 0.0f32;
                 if let Some(ov) = self.get_obj_override(uidx) {
                     if ov.attached_to != u16::MAX {
                         if let Some((pp, pyaw)) = self.resolve_obj_world_pose(ov.attached_to, view.prop_placements) {
-                            let ppitch = self.get_obj_override(ov.attached_to).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
+                            let (ppitch, proll) = self.get_obj_override(ov.attached_to).map_or((0.0, 0.0), |po| {
+                                (
+                                    if po.has_pitch { po.pitch } else { 0.0 },
+                                    if po.has_roll { po.roll } else { 0.0 },
+                                )
+                            });
                             let (sy, cy) = crate::sim_sin_cos(pyaw);
                             let (sp, cp) = crate::sim_sin_cos(ppitch);
-                            let ao = ov.attach_offset;
-                            // Rotate seat offset (+1.65 wu forward toward cockpit canopy) by BOTH yaw and pitch!
-                            let ax = ao[0] + 1.65;
-                            let ay = ao[1];
-                            let az = ao[2] + 0.44;
-                            let lx = ax * cp + az * sp;
-                            let ly = ay;
-                            let lz = -ax * sp + az * cp;
+                            let (sr, cr) = crate::sim_sin_cos(proll);
+                            // Exact raycast-verified Bumblebee cockpit canopy opening (`x=1.72, y=0.0, z=0.88`):
+                            // 100% clear above the instrument dash (`z <= 0.74`) looking straight through the
+                            // front glass windshield as the pod dives toward Halo!
+                            let (ax, ay, az) = (1.72f32, 0.0f32, 0.88f32);
+                            // Exact `Mat4::from_euler_zyx(proll, ppitch, pyaw)` transform matching prop_renderer 1:1
+                            let rx = ax;
+                            let ry = ay * cr - az * sr;
+                            let rz = ay * sr + az * cr;
+                            let lx = rx * cp + rz * sp;
+                            let ly = ry;
+                            let lz = -rx * sp + rz * cp;
                             op = [
                                 pp[0] + cy * lx - sy * ly,
                                 pp[1] + sy * lx + cy * ly,
                                 pp[2] + lz,
                             ];
                             oyaw = pyaw;
-                            opitch = (-ppitch * 0.65).clamp(-0.85, 0.85);
+                            // `from_euler_zyx` maps local `+X` to `(cy*cp, sy*cp, -sp)`, so look pitch = `-ppitch`!
+                            opitch = (-ppitch).clamp(-1.15, 1.15);
+                            oroll = proll.clamp(-0.65, 0.65);
                         }
                     } else if ov.has_pitch {
                         opitch = ov.pitch;
                     }
                 }
                 self.cam_pos = op;
-                self.cam_orient = [oyaw, opitch, 0.0];
-                self.cam_fov = 70.0;
+                self.cam_orient = [oyaw, opitch, oroll];
+                self.cam_fov = 72.0;
                 self.cam_interp_ticks = 0;
             }
         } else if self.cam_rel_obj >= 0 {
