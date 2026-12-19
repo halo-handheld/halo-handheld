@@ -64,6 +64,30 @@ static mut BIPED_RUN_BONES: [[ScePspFMatrix4; MAX_SKEL_NODES]; MAX_BIPED_RUN] =
     [[IDENT_PSP_MAT; MAX_SKEL_NODES]; MAX_BIPED_RUN];
 static mut BIPED_RUN_MATS: [ScePspFMatrix4; MAX_BIPED_RUN] = [IDENT_PSP_MAT; MAX_BIPED_RUN];
 
+/// Direct-mapped 32-slot persistent skeletal bone cache in `.bss` (~54 KB):
+/// Idle Marines, dead bodies, and 15 Hz distant LOD1 bipeds (`> 18 wu`) reuse their exact
+/// evaluated `ScePspFMatrix4` bones without repeating 24 scalar `pose_mul` + `delta_to_ge_bone_matrix_inv` calls!
+#[derive(Clone, Copy)]
+struct CachedBipedPose {
+    key: u64,
+    used_bones: u64,
+    has_hand: bool,
+    hand_local: RigidPose,
+    bones: [ScePspFMatrix4; MAX_SKEL_NODES],
+}
+
+impl CachedBipedPose {
+    const EMPTY: Self = Self {
+        key: 0,
+        used_bones: 0,
+        has_hand: false,
+        hand_local: RigidPose::IDENTITY,
+        bones: [IDENT_PSP_MAT; MAX_SKEL_NODES],
+    };
+}
+
+static mut BIPED_POSE_CACHE: [CachedBipedPose; 32] = [CachedBipedPose::EMPTY; 32];
+
 #[derive(Clone, Copy)]
 struct BipedRunMeta {
     dyn_tint: u32,
@@ -590,6 +614,10 @@ impl SharedAssets {
         self.tex_ptrs = [ptr::null(); MAX_SHARED_TEXTURES];
         self.vram_used_bytes = 0;
         self.team_clut_slot = [u8::MAX; MAX_SHARED_TEXTURES];
+        let pc = &mut *(&raw mut BIPED_POSE_CACHE);
+        for slot in pc.iter_mut() {
+            slot.key = 0;
+        }
         if data_ptr.is_null() || data_len < 32 {
             return;
         }
@@ -1891,92 +1919,125 @@ impl SharedAssets {
                         let gb = &mut run_bones[slot];
                         const INV_32767: f32 = 1.0 / 32767.0;
                         // Halo CE `antr` clips are already 30 Hz: distant/LOD1 bipeds snap cleanly to `f0`
-                        // without per-bone `q_nlerp` + `1/sqrt`, slashing ~80% of beach character CPU!
+                        // without per-bone `q_nlerp` + `1/sqrt`, and distant LOD1 bipeds (`>18 wu`) quantize
+                        // to 15 Hz (`f0 & !1`) + hit `BIPED_POSE_CACHE`, slashing ~60% of beach character CPU!
                         let do_interp = !key_lod1 && d2 <= 14.0 * 14.0 && f0 != f1 && frac > 1e-4;
-                        let p0_base = f0 * c_ncnt;
-                        let p1_base = f1 * c_ncnt;
-                        for n in 0..ncnt {
-                            let bn = &nodes[n];
-                            let al = if n < c_ncnt {
-                                let p0 = &poses[p0_base + n];
-                                let q0 = q_conj([
-                                    p0.rot[0] as f32 * INV_32767,
-                                    p0.rot[1] as f32 * INV_32767,
-                                    p0.rot[2] as f32 * INV_32767,
-                                    p0.rot[3] as f32 * INV_32767,
-                                ]);
-                                if !do_interp {
-                                    RigidPose { rot: q0, pos: p0.pos }
-                                } else {
-                                    let p1 = &poses[p1_base + n];
-                                    let q1 = q_conj([
-                                        p1.rot[0] as f32 * INV_32767,
-                                        p1.rot[1] as f32 * INV_32767,
-                                        p1.rot[2] as f32 * INV_32767,
-                                        p1.rot[3] as f32 * INV_32767,
+                        let eff_f0 = if !do_interp && key_lod1 && d2 > 18.0 * 18.0 && fcnt > 4 {
+                            f0 & !1usize
+                        } else {
+                            f0
+                        };
+                        let has_cyborg_pitch = ncnt == 19 && b.health > 0.0 && seated_info.is_none() && bpitch.abs() > 0.01;
+                        let cache_eligible = !do_interp && !has_cyborg_pitch;
+                        let cache_key: u64 = if cache_eligible {
+                            1u64
+                                | ((key_mid as u64) << 1)
+                                | ((draw_clip as u64) << 9)
+                                | ((eff_f0 as u64) << 17)
+                                | ((key_lod1 as u64) << 33)
+                                | ((wants_weapon as u64) << 34)
+                                | ((ncnt as u64) << 35)
+                        } else {
+                            0
+                        };
+                        let pcache = &mut (&mut *(&raw mut BIPED_POSE_CACHE))[i & 31];
+                        if cache_eligible && pcache.key == cache_key && pcache.used_bones == used_bones {
+                            *gb = pcache.bones;
+                            hand_local = pcache.hand_local;
+                            has_hand = pcache.has_hand;
+                        } else {
+                            let p0_base = eff_f0 * c_ncnt;
+                            let p1_base = f1 * c_ncnt;
+                            for n in 0..ncnt {
+                                let bn = &nodes[n];
+                                let al = if n < c_ncnt {
+                                    let p0 = &poses[p0_base + n];
+                                    let q0 = q_conj([
+                                        p0.rot[0] as f32 * INV_32767,
+                                        p0.rot[1] as f32 * INV_32767,
+                                        p0.rot[2] as f32 * INV_32767,
+                                        p0.rot[3] as f32 * INV_32767,
                                     ]);
-                                    RigidPose {
-                                        rot: q_nlerp(q0, q1, frac),
-                                        pos: [
-                                            p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
-                                            p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
-                                            p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
-                                        ],
+                                    if !do_interp {
+                                        RigidPose { rot: q0, pos: p0.pos }
+                                    } else {
+                                        let p1 = &poses[p1_base + n];
+                                        let q1 = q_conj([
+                                            p1.rot[0] as f32 * INV_32767,
+                                            p1.rot[1] as f32 * INV_32767,
+                                            p1.rot[2] as f32 * INV_32767,
+                                            p1.rot[3] as f32 * INV_32767,
+                                        ]);
+                                        RigidPose {
+                                            rot: q_nlerp(q0, q1, frac),
+                                            pos: [
+                                                p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
+                                                p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
+                                                p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
+                                            ],
+                                        }
+                                    }
+                                } else {
+                                    bind_l[n]
+                                };
+                                anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                                    pose_mul(anim_g[bn.parent as usize], al)
+                                } else {
+                                    al
+                                };
+                                if ((used_bones >> n) & 1) != 0 {
+                                    let delta = pose_mul(anim_g[n], bind_inv[n]);
+                                    gb[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                }
+                            }
+                            // Authentic 3P vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
+                            // Pitch upper torso (`spine1`=6), shoulders/arms/hands (`7,10,13..=18`), and neck/head (`9,12`)
+                            // around `spine1` so other players clearly see looking up/down AND the held weapon follows!
+                            if has_cyborg_pitch {
+                                let aim_p = bpitch.clamp(-1.15, 1.15);
+                                let q_torso = q_from_axis_y(-aim_p * 0.72);
+                                let piv_t = anim_g[6].pos;
+                                const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
+                                for &un in &UPPER_NODES {
+                                    let rel = [
+                                        anim_g[un].pos[0] - piv_t[0],
+                                        anim_g[un].pos[1] - piv_t[1],
+                                        anim_g[un].pos[2] - piv_t[2],
+                                    ];
+                                    let rpos = q_rot(q_torso, rel);
+                                    anim_g[un].pos = [piv_t[0] + rpos[0], piv_t[1] + rpos[1], piv_t[2] + rpos[2]];
+                                    anim_g[un].rot = q_mul(q_torso, anim_g[un].rot);
+                                }
+                                // Extra subtle head tilt so the helmet tracks vertical look naturally
+                                let q_head = q_from_axis_y(-aim_p * 0.28);
+                                let piv_n = anim_g[9].pos;
+                                let hrel = [
+                                    anim_g[12].pos[0] - piv_n[0],
+                                    anim_g[12].pos[1] - piv_n[1],
+                                    anim_g[12].pos[2] - piv_n[2],
+                                ];
+                                let hrpos = q_rot(q_head, hrel);
+                                anim_g[12].pos = [piv_n[0] + hrpos[0], piv_n[1] + hrpos[1], piv_n[2] + hrpos[2]];
+                                anim_g[12].rot = q_mul(q_head, anim_g[12].rot);
+                                for &un in &UPPER_NODES {
+                                    let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                    gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                }
+                            }
+                            if wants_weapon {
+                                if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
+                                    if hn < ncnt {
+                                        hand_local = pose_mul(anim_g[hn], m_pose);
+                                        has_hand = (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
                                     }
                                 }
-                            } else {
-                                bind_l[n]
-                            };
-                            anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
-                                pose_mul(anim_g[bn.parent as usize], al)
-                            } else {
-                                al
-                            };
-                            if ((used_bones >> n) & 1) != 0 {
-                                let delta = pose_mul(anim_g[n], bind_inv[n]);
-                                gb[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
                             }
-                        }
-                        // Authentic 3P vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
-                        // Pitch upper torso (`spine1`=6), shoulders/arms/hands (`7,10,13..=18`), and neck/head (`9,12`)
-                        // around `spine1` so other players clearly see looking up/down AND the held weapon follows!
-                        if ncnt == 19 && b.health > 0.0 && seated_info.is_none() && bpitch.abs() > 0.01 {
-                            let aim_p = bpitch.clamp(-1.15, 1.15);
-                            let q_torso = q_from_axis_y(-aim_p * 0.72);
-                            let piv_t = anim_g[6].pos;
-                            const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
-                            for &un in &UPPER_NODES {
-                                let rel = [
-                                    anim_g[un].pos[0] - piv_t[0],
-                                    anim_g[un].pos[1] - piv_t[1],
-                                    anim_g[un].pos[2] - piv_t[2],
-                                ];
-                                let rpos = q_rot(q_torso, rel);
-                                anim_g[un].pos = [piv_t[0] + rpos[0], piv_t[1] + rpos[1], piv_t[2] + rpos[2]];
-                                anim_g[un].rot = q_mul(q_torso, anim_g[un].rot);
-                            }
-                            // Extra subtle head tilt so the helmet tracks vertical look naturally
-                            let q_head = q_from_axis_y(-aim_p * 0.28);
-                            let piv_n = anim_g[9].pos;
-                            let hrel = [
-                                anim_g[12].pos[0] - piv_n[0],
-                                anim_g[12].pos[1] - piv_n[1],
-                                anim_g[12].pos[2] - piv_n[2],
-                            ];
-                            let hrpos = q_rot(q_head, hrel);
-                            anim_g[12].pos = [piv_n[0] + hrpos[0], piv_n[1] + hrpos[1], piv_n[2] + hrpos[2]];
-                            anim_g[12].rot = q_mul(q_head, anim_g[12].rot);
-                            for &un in &UPPER_NODES {
-                                let delta = pose_mul(anim_g[un], bind_inv[un]);
-                                gb[un] = delta_to_ge_bone_matrix(delta, m.center, m.scale);
-                            }
-                        }
-                        if wants_weapon {
-                            if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
-                                if hn < ncnt {
-                                    hand_local = pose_mul(anim_g[hn], m_pose);
-                                    has_hand = (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
-                                }
+                            if cache_eligible {
+                                pcache.key = cache_key;
+                                pcache.used_bones = used_bones;
+                                pcache.bones = *gb;
+                                pcache.hand_local = hand_local;
+                                pcache.has_hand = has_hand;
                             }
                         }
                     }

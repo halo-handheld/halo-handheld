@@ -473,6 +473,7 @@ pub unsafe fn load_map_props(
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
     prebuild_prop_mip_cache(slice);
+    prebuild_prop_cull_cache(slice);
     let Some(hdr) = parse_prop_header(slice) else {
         return (0, 0);
     };
@@ -564,6 +565,7 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
     prebuild_prop_mip_cache(slice);
+    prebuild_prop_cull_cache(slice);
     let Some(hdr) = parse_prop_header(slice) else {
         return false;
     };
@@ -709,6 +711,99 @@ static mut PROP_MIP_CACHE: PropMipMeta = PropMipMeta {
 
 /// Sticky previous-frame prop bitset (1024 placements) so borderline distant trees/rocks never pop!
 static mut PREV_PROP_DRAWN: [u64; 16] = [0u64; 16];
+
+/// Compact 32-byte hot culling entry for static unnamed scenery (`name_index < 0`, >90% of b30/a30 props!).
+/// Two entries fit in one 64-byte PSP L1 cache line; eliminates chasing 656-byte `PackPropModel` structs
+/// and running `sim_sin_cos(rot[0])` across 948 placements every frame!
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct HotPropCull {
+    wc: [f32; 3],
+    br: f32,
+    model_radius: f32,
+    bsp_mask: u16,
+    model_idx: u16,
+    pl_idx: u16,
+    flags: u8, // bit 0 = is_hero_mdl, bit 1 = is_veh_mdl
+    _pad: [u8; 5],
+}
+
+impl HotPropCull {
+    const EMPTY: Self = Self {
+        wc: [0.0; 3],
+        br: 0.0,
+        model_radius: 0.0,
+        bsp_mask: 0,
+        model_idx: u16::MAX,
+        pl_idx: 0,
+        flags: 0,
+        _pad: [0; 5],
+    };
+}
+
+const MAX_STATIC_PROP_CULL: usize = 1024;
+const MAX_DYN_PROP_CULL: usize = 512;
+static mut STATIC_PROP_CULL: [HotPropCull; MAX_STATIC_PROP_CULL] = [HotPropCull::EMPTY; MAX_STATIC_PROP_CULL];
+static mut STATIC_PROP_CULL_LEN: usize = 0;
+static mut DYN_PROP_INDICES: [u16; MAX_DYN_PROP_CULL] = [0; MAX_DYN_PROP_CULL];
+static mut DYN_PROP_LEN: usize = 0;
+static mut PROP_CULL_VALID: bool = false;
+
+unsafe fn prebuild_prop_cull_cache(bytes: &[u8]) {
+    STATIC_PROP_CULL_LEN = 0;
+    DYN_PROP_LEN = 0;
+    PROP_CULL_VALID = false;
+    let Some(hdr) = parse_prop_header(bytes) else {
+        return;
+    };
+    let models = prop_models(bytes, hdr);
+    let placements = prop_placements(bytes, hdr);
+    let mut s_cnt = 0usize;
+    let mut d_cnt = 0usize;
+    for (pl_idx, pl) in placements.iter().enumerate() {
+        let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
+        let is_script_mach = not_auto && pl.kind == pack_format::prop_pack::PROP_KIND_MACHINE;
+        if (pl.kind != PROP_KIND_SCENERY && !is_script_mach) || pl.model_index == u16::MAX {
+            continue;
+        }
+        if !not_auto && pl.name_index < 0 && pl_idx < MAX_STATIC_PROP_CULL && s_cnt < MAX_STATIC_PROP_CULL {
+            let Some(md) = models.get(pl.model_index as usize) else { continue };
+            let (sy, cy) = halo_sim::sim_sin_cos(pl.rot[0]);
+            let wc = [
+                pl.pos[0] + cy * md.center[0] - sy * md.center[1],
+                pl.pos[1] + sy * md.center[0] + cy * md.center[1],
+                pl.pos[2] + md.center[2],
+            ];
+            let br = md.radius.max(pl.radius) + 2.50;
+            let is_veh = (md.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0;
+            let is_hero = (md.flags
+                & (PROP_MODEL_BIPED
+                    | pack_format::prop_pack::PROP_MODEL_VEHICLE
+                    | pack_format::prop_pack::PROP_MODEL_AIRCRAFT))
+                != 0;
+            let fl = (if is_hero { 1u8 } else { 0 }) | (if is_veh { 2u8 } else { 0 });
+            STATIC_PROP_CULL[s_cnt] = HotPropCull {
+                wc,
+                br,
+                model_radius: md.radius,
+                bsp_mask: pl.bsp_mask,
+                model_idx: pl.model_index,
+                pl_idx: pl_idx as u16,
+                flags: fl,
+                _pad: [0; 5],
+            };
+            s_cnt += 1;
+        } else if d_cnt < MAX_DYN_PROP_CULL && pl_idx <= u16::MAX as usize {
+            DYN_PROP_INDICES[d_cnt] = pl_idx as u16;
+            d_cnt += 1;
+        } else {
+            return; // Overflow: fall back cleanly to full placement scan
+        }
+    }
+    STATIC_PROP_CULL_LEN = s_cnt;
+    DYN_PROP_LEN = d_cnt;
+    PROP_CULL_VALID = true;
+}
 
 #[inline(always)]
 unsafe fn swz_read_u16(src: *const u16, row_blocks: usize, x: usize, y: usize) -> u16 {
@@ -1572,7 +1667,159 @@ pub unsafe fn draw_world_props(
 
     // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Keyes, Cortana, Marines, Pelicans)
     let in_cinematic = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
-    for (pl_idx, pl) in placements.iter().enumerate() {
+    let is_space_scale = fog_end > 500.0;
+    if PROP_CULL_VALID {
+        // 1a. Fast sequential L1-cache scan over 32-byte precomputed static scenery bounds (zero `sim_sin_cos` or cold model chase!)
+        let s_len = STATIC_PROP_CULL_LEN;
+        let s_arr = &*(&raw const STATIC_PROP_CULL);
+        for ci in 0..s_len {
+            let c = &s_arr[ci];
+            if (c.bsp_mask & bsp_bit) == 0 {
+                continue;
+            }
+            let dx = c.wc[0] - cam_pos[0];
+            let dy = c.wc[1] - cam_pos[1];
+            let dz = c.wc[2] - cam_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let br = c.br;
+            let fog_lim = fog_end + br;
+            let is_hero_mdl = (c.flags & 1) != 0;
+            let pl_idx = c.pl_idx as usize;
+            let vis_lim = if is_outdoor && !is_hero_mdl && fog_end <= 500.0 {
+                let clutter_cap = if in_cinematic {
+                    if c.model_radius < 0.45 {
+                        65.0f32
+                    } else if c.model_radius < 1.05 {
+                        95.0f32
+                    } else if c.model_radius < 2.2 {
+                        120.0f32
+                    } else {
+                        fog_end
+                    }
+                } else if fog_end <= 200.0 {
+                    if c.model_radius < 0.45 {
+                        48.0f32
+                    } else if c.model_radius < 1.05 {
+                        66.0f32
+                    } else if c.model_radius < 2.2 {
+                        84.0f32
+                    } else {
+                        fog_end
+                    }
+                } else {
+                    fog_end
+                };
+                let was_drawn = pl_idx < 1024 && ((PREV_PROP_DRAWN[pl_idx >> 6] >> (pl_idx & 63)) & 1) != 0;
+                let hyst = if was_drawn { 3.0f32 } else { 0.0f32 };
+                (clutter_cap + hyst + br).min(fog_lim)
+            } else {
+                fog_lim
+            };
+            let lim = if is_space_scale && c.model_radius >= 15.0 {
+                2500.0 + br
+            } else {
+                vis_lim
+            };
+            if d2 > lim * lim {
+                continue;
+            }
+            if let Some(vmask) = vis_cluster_mask {
+                if pl_idx < 1024 && d2 > 6.0 * 6.0 {
+                    let icl = interior_cl[pl_idx];
+                    if icl >= 0 && !cluster_bit_set(vmask, icl as usize) {
+                        continue;
+                    }
+                }
+            }
+            if !sphere_in_frustum(frustum_planes, c.wc, br + 0.65) {
+                continue;
+            }
+            let track_id = if pl_idx < 1024 { (crate::persist::OBJ_BASE_SCENERY + pl_idx) as u16 } else { u16::MAX };
+            if track_id != u16::MAX && d2 <= vis_lim * vis_lim {
+                crate::persist::mark_visible(track_id as usize);
+            }
+            let pl = &placements[pl_idx];
+            let Some(md) = models.get(c.model_idx as usize) else { continue };
+            let is_veh_mdl = (c.flags & 2) != 0;
+            let prio = if is_veh_mdl || (in_cinematic && is_hero_mdl) {
+                0u8
+            } else if d2 <= 14.0 * 14.0 {
+                1u8
+            } else {
+                2u8
+            };
+            let force_lod0 = (!is_outdoor && (md.lods[0].tri_count < 1500 || d2 <= 28.0 * 28.0))
+                || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
+            let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
+            let lod0_r = if in_cinematic {
+                32.0
+            } else if has_bb {
+                24.0
+            } else if (md.flags & PROP_MODEL_BIPED) != 0 {
+                22.0
+            } else {
+                27.0
+            };
+            let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
+                1.0e6f32
+            } else {
+                let dist = psp_math::sqrtf_approx(d2).max(0.25);
+                let eff_rad = if !in_cinematic && is_outdoor && has_bb && md.radius >= 3.0 {
+                    2.0f32
+                } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.radius >= 3.0 {
+                    2.2f32
+                } else if !in_cinematic && is_outdoor && (md.flags & pack_format::prop_pack::PROP_MODEL_AIRCRAFT) != 0 && md.radius >= 4.0 {
+                    1.45f32
+                } else if !in_cinematic && is_outdoor && !is_hero_mdl && md.lod_count >= 2 && md.lods[0].tri_count >= 150 {
+                    (md.radius * 0.65).max(0.2)
+                } else if has_bb && is_outdoor && md.radius >= 4.0 {
+                    2.4f32
+                } else {
+                    md.radius.max(0.2)
+                };
+                (2.0 * eff_rad * focal_px) / dist
+            };
+            let eff_px = if has_bb && d2 < 76.0 * 76.0 {
+                let bb_prev = md.lod_count.saturating_sub(2) as usize;
+                screen_px.max(md.lods[bb_prev].min_px * 1.45 + 0.5)
+            } else {
+                screen_px
+            };
+            let mut lod_level = crate::persist::select_prop_lod(track_id as usize, eff_px, &md.lods, md.lod_count);
+            if has_bb && (lod_level as usize) + 1 >= (md.lod_count as usize) && d2 < 75.5 * 75.5 {
+                lod_level = md.lod_count.saturating_sub(2);
+            }
+            push_inst(DrawInst {
+                model_idx: c.model_idx,
+                priority: prio,
+                dist_sq: d2,
+                pos: pl.pos,
+                rot: pl.rot,
+                open_pos: 0.0,
+                scale: 1.0,
+                anim_mode: 0,
+                anim_tick: 0,
+                speaking: false,
+                name_idx: -1,
+                seated: false,
+                is_moving: false,
+                cut_anim_idx: u16::MAX,
+                cut_anim_tick: 0,
+                attached_to: u16::MAX,
+                attach_marker_hash: 0,
+                mouth_aperture: 0.0,
+                sticky_id: (pl_idx as u16) & 1023,
+                track_id,
+                lod_level,
+            });
+        }
+    }
+    // 1b. Named / script-spawned / cutscene placements (or full fallback if >1024 static placements)
+    let dyn_count = if PROP_CULL_VALID { DYN_PROP_LEN } else { placements.len() };
+    let dyn_idx_arr = &*(&raw const DYN_PROP_INDICES);
+    for di in 0..dyn_count {
+        let pl_idx = if PROP_CULL_VALID { dyn_idx_arr[di] as usize } else { di };
+        let pl = &placements[pl_idx];
         let not_auto = (pl.flags & PROP_FLAG_NOT_PLACED_AUTO) != 0;
         let is_script_mach = not_auto && pl.kind == pack_format::prop_pack::PROP_KIND_MACHINE;
         if (pl.kind != PROP_KIND_SCENERY && !is_script_mach) || pl.model_index == u16::MAX {
@@ -2168,6 +2415,10 @@ pub unsafe fn draw_world_props(
         }
     }
 
+    // Flush GUM Projection+View once so all batched & single-instance prop draws submit via direct `sceGuSetMatrix` + `sceGuDrawArray`!
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumUpdateMatrix();
+
     // Option A: Strict 2-pass transparency sorting with ZERO mid-model cutoffs!
     // Every instance accepted in Step 2 (`planned_tris`) draws 100% watertight across both passes.
     for pass in 0..2u8 {
@@ -2280,10 +2531,9 @@ pub unsafe fn draw_world_props(
                             }
                             let vptr = verts.as_ptr() as *const c_void;
                             let vlen = verts.len() as i32;
-                            sys::sceGumMatrixMode(MatrixMode::Model);
                             for idx_in_run in 0..run_n {
-                                sys::sceGumLoadMatrix(&bmats[idx_in_run]);
-                                sys::sceGumDrawArray(
+                                sys::sceGuSetMatrix(MatrixMode::Model, &bmats[idx_in_run]);
+                                sys::sceGuDrawArray(
                                     GuPrimitive::Triangles,
                                     VertexType::TEXTURE_16BIT
                                         | VertexType::COLOR_5650
@@ -2597,8 +2847,7 @@ pub unsafe fn draw_world_props(
                     };
 
                     let psp_m = mat4_to_psp(m_world);
-                    sys::sceGumMatrixMode(MatrixMode::Model);
-                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGuSetMatrix(MatrixMode::Model, &psp_m);
                     (
                         VertexType::TEXTURE_16BIT
                             | VertexType::COLOR_5650
@@ -2680,8 +2929,7 @@ pub unsafe fn draw_world_props(
                         continue;
                     }
                     let psp_m = mat4_to_psp(m_final);
-                    sys::sceGumMatrixMode(MatrixMode::Model);
-                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGuSetMatrix(MatrixMode::Model, &psp_m);
                     (
                         VertexType::TEXTURE_16BIT
                             | VertexType::COLOR_5650
@@ -2691,7 +2939,7 @@ pub unsafe fn draw_world_props(
                     )
                 };
 
-                sys::sceGumDrawArray(
+                sys::sceGuDrawArray(
                     GuPrimitive::Triangles,
                     draw_vtype,
                     verts.len() as i32,
@@ -2724,7 +2972,7 @@ pub unsafe fn draw_world_props(
                         } else {
                             VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D
                         };
-                        sys::sceGumDrawArray(
+                        sys::sceGuDrawArray(
                             GuPrimitive::Triangles,
                             spec_vtype,
                             verts.len() as i32,

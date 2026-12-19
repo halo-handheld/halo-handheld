@@ -2187,7 +2187,7 @@ unsafe fn psp_main_inner() {
             prop_renderer::loaded_prop_placements(),
         );
         if !cutscene_freezes_game {
-            if !harness_mode && !menu.is_open() && (controls_cfg.debug_overlay || record_input_flag) {
+            if !harness_mode && !menu.is_open() && record_input_flag {
                 rec_inp_push(pad_tick);
             }
             world.tick_pad(pad_tick, col_world);

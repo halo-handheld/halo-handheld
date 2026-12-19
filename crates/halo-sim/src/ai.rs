@@ -892,6 +892,7 @@ impl World {
         view: AiViewParams<'_>,
         scheduler_enabled: bool,
     ) -> AiStepStats {
+        self.refresh_spatial_masks();
         let mut stats = AiStepStats::default();
         let player_pos = self.bipeds[self.player_index].pos;
 
@@ -1079,18 +1080,25 @@ impl World {
         // and every 2nd tick otherwise so outdoor valley ambushes engage immediately!
         let is_b30_sched = self.script_vm.mission_id == 3 && scheduler_enabled;
         let do_los_scan = if (is_mp_bot || is_b30_sched) && scheduler_enabled {
-            // Open outdoor battle PSP perf (MP & b30 beach): staggered 3-4 tick scan (~100-133ms reaction)
-            // when searching, 5-6 tick refresh when already locked -> cuts raycast CPU by ~70-85%!
-            // Immediate scan whenever freshly damaged (`revenge_ticks >= 228`) so bots snap onto attackers right away!
+            // Open outdoor battle PSP perf (MP & b30 beach): de-synchronized scan cadence with zero
+            // `lcm(3, 5) = 15` herd spikes! `Hz10` actors already fire on `tick % 3 == phase_10hz`, so
+            // dividing by 3 spreads their 5 Hz scan evenly across all 6 slots; `Hz30` actors spread via
+            // coprime `idx * 2` stride. Freshly damaged actors (`revenge_ticks >= 228`) scan immediately!
             let fresh_hit = self.ai[idx].revenge_ticks >= 228;
-            let stride = if is_b30_sched {
-                if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 5usize } else { 3usize }
-            } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
-                6usize
+            if is_b30_sched && self.ai[idx].tier == AiTier::Hz10 {
+                let locked = self.ai[idx].seen_target && self.ai[idx].target_idx >= 0;
+                let h_stride = if locked { 2usize } else { 1usize };
+                fresh_hit || (((self.tick_count as usize) / 3 + (idx / 3)) % h_stride) == 0
             } else {
-                4usize
-            };
-            fresh_hit || ((self.tick_count as usize + idx) % stride) == 0
+                let stride = if is_b30_sched {
+                    if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 { 5usize } else { 3usize }
+                } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
+                    6usize
+                } else {
+                    4usize
+                };
+                fresh_hit || ((self.tick_count as usize + idx * 2) % stride) == 0
+            }
         } else {
             !scheduler_enabled
                 || has_magic_player
@@ -1211,7 +1219,13 @@ impl World {
                     }
                 }
             }
-            let max_probes = if (is_mp_bot || is_b30_sched) && scheduler_enabled { 3 } else { 4 };
+            let max_probes = if is_b30_sched && stats.active_ai >= 16 {
+                2
+            } else if (is_mp_bot || is_b30_sched) && scheduler_enabled {
+                3
+            } else {
+                4
+            };
             for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;
@@ -2372,7 +2386,7 @@ impl World {
                     || reached_cached
                     || new_behavior != prev_behavior
                     || self.ai[idx].stuck_ticks >= 12
-                    || ((self.tick_count as usize + idx * 3) % 15) == 0;
+                    || ((self.tick_count as usize + idx * 7) % 16) == 0;
                 if need_repath {
                     compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
                 } else {
@@ -3116,7 +3130,7 @@ impl World {
         // Hysteresis cache: keep the already-chosen firing/cover position for 24 ticks (~0.8s)
         // unless another squadmate claimed it (cuts 30-60 redundant full-map BSP LOS raycasts/tick on b30!).
         let cur_fp = self.ai[idx].chosen_fp;
-        if cur_fp >= start as i16 && (cur_fp as usize) < end && ((self.tick_count as usize + idx * 7) % 24) != 0 {
+        if cur_fp >= start as i16 && (cur_fp as usize) < end && ((self.tick_count as usize + idx * 7) % 25) != 0 {
             let mut stolen = false;
             for oi in 0..MAX_BIPEDS {
                 if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.ai[oi].chosen_fp == cur_fp {

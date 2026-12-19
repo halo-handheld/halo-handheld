@@ -127,10 +127,10 @@ impl BootMemory {
                 net_compact: false,
             });
         }
-        // Fallback for 32 MB PSP-1000 mode (without MEMSIZE=1): still fits 6.25 MB b30/bsp0 without truncating!
+        // Fallback for 32 MB PSP-1000 mode (without MEMSIZE=1): still fits 6.7 MB b30/bsp0 without truncating!
         let m = MemBlock::alloc(b"halo_m_fb\0", 10 * MB)?;
-        let a = MemBlock::alloc(b"halo_a_fb\0", 6656 * KB)?;
-        let b = MemBlock::alloc(b"halo_b_fb\0", 1536 * KB)?;
+        let a = MemBlock::alloc(b"halo_a_fb\0", 6912 * KB)?;
+        let b = MemBlock::alloc(b"halo_b_fb\0", 1280 * KB)?;
         let d = MemBlock::alloc(b"halo_d_fb\0", 1 * MB)?;
         let arena = unsafe { Arena::from_raw_parts(m.ptr, m.len) };
         let slot_a_target_len = a.len;

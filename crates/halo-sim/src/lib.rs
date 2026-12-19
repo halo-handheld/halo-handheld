@@ -1136,6 +1136,12 @@ pub struct World {
     pub reticle_hover_friendly: bool,
     pub reticle_hover_alpha: f32,
     pub reticle_hover_hold_ticks: u8,
+    /// Ephemeral per-tick bitmasks so `raycast_all` / `raycast_all_blocked` / `resolve_door_collisions`
+    /// skip scanning all 256 `machines` (20 KB > 16 KB PSP L1 D-cache!) on every projectile & AI raycast!
+    pub blocking_door_mask: [u64; 4],
+    pub active_veh_mask: u16,
+    pub blocking_door_bsp: u16,
+    pub blocking_door_tick: u32,
 }
 
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
@@ -1228,6 +1234,7 @@ impl World {
         w.announcer_queue = [0; 4];
         w.announcer_q_len = 0;
         w.announcer_cd_ticks = 0;
+        w.blocking_door_tick = u32::MAX;
         w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
     }
 
@@ -1322,6 +1329,10 @@ impl World {
             reticle_hover_friendly: false,
             reticle_hover_alpha: 0.0,
             reticle_hover_hold_ticks: 0,
+            blocking_door_mask: [0; 4],
+            active_veh_mask: 0,
+            blocking_door_bsp: 0,
+            blocking_door_tick: u32::MAX,
         };
         w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
         w
@@ -3454,6 +3465,7 @@ impl World {
             }
         };
         let collision_tris = col.tris;
+        self.refresh_spatial_masks();
         // 2. Integrate active bipeds (respecting Sierra-III sleeping optimization & vehicle seats)
         let mut seated_mask: u64 = 0;
         for v in &self.vehicles {
@@ -6960,6 +6972,31 @@ impl World {
             p.shield = (p.shield + 2.5).min(p.max_shield);
             p.shield_delay_ticks = 0;
         }
+        self.refresh_spatial_masks();
+    }
+
+    /// Rebuild 32-byte `blocking_door_mask` + 16-bit `active_veh_mask` once per tick so 75+ projectile
+    /// and AI LOS raycasts never thrash PSP's 16 KB L1 D-cache scanning 256 inactive/open `SimMachine` slots!
+    #[inline]
+    pub fn refresh_spatial_masks(&mut self) {
+        let cur_bsp = self.script_vm.current_bsp.min(15);
+        let bsp_bit = 1u16 << (cur_bsp as u16);
+        let mut dmask = [0u64; 4];
+        for (mi, m) in self.machines.iter().enumerate() {
+            if m.is_blocking() && (m.bsp_mask & bsp_bit) != 0 {
+                dmask[mi >> 6] |= 1u64 << (mi & 63);
+            }
+        }
+        let mut vmask = 0u16;
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if v.active {
+                vmask |= 1u16 << vi;
+            }
+        }
+        self.blocking_door_mask = dmask;
+        self.active_veh_mask = vmask;
+        self.blocking_door_bsp = cur_bsp;
+        self.blocking_door_tick = self.tick_count;
     }
 
     #[inline]
@@ -6997,6 +7034,43 @@ impl World {
         let ry_lo = origin[1].min(end_y);
         let ry_hi = origin[1].max(end_y);
 
+        let masks_valid = self.blocking_door_tick == self.tick_count
+            && self.blocking_door_bsp == self.script_vm.current_bsp.min(15);
+        if masks_valid {
+            for wi in 0..4 {
+                let mut w = self.blocking_door_mask[wi];
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let m = &self.machines[(wi << 6) + bit];
+                    let qr = m.radius + 1.8;
+                    if m.pos[0] + qr < rx_lo || m.pos[0] - qr > rx_hi || m.pos[1] + qr < ry_lo || m.pos[1] - qr > ry_hi {
+                        continue;
+                    }
+                    let (ctr, half) = self.door_obb(m, col.prop_bytes);
+                    if let Some(h) = raycast_obb(origin, dir, best_t, m.pos, m.rot[0], ctr, half) {
+                        best_t = h.t;
+                        best_hit = Some(h);
+                    }
+                }
+            }
+            let mut vm = self.active_veh_mask;
+            while vm != 0 {
+                let vi = vm.trailing_zeros() as usize;
+                vm &= vm - 1;
+                let v = &self.vehicles[vi];
+                const V_QR: f32 = 3.2;
+                if v.pos[0] + V_QR < rx_lo || v.pos[0] - V_QR > rx_hi || v.pos[1] + V_QR < ry_lo || v.pos[1] - V_QR > ry_hi {
+                    continue;
+                }
+                let (ctr, half) = v.collider_box();
+                if let Some(h) = raycast_obb(origin, dir, best_t, v.pos, v.yaw, ctr, half) {
+                    best_t = h.t;
+                    best_hit = Some(h);
+                }
+            }
+            return best_hit;
+        }
         for m in &self.machines {
             if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
                 continue;
@@ -7057,6 +7131,44 @@ impl World {
         let rx_hi = origin[0].max(end_x);
         let ry_lo = origin[1].min(end_y);
         let ry_hi = origin[1].max(end_y);
+        let masks_valid = self.blocking_door_tick == self.tick_count
+            && self.blocking_door_bsp == self.script_vm.current_bsp.min(15);
+        if masks_valid {
+            for wi in 0..4 {
+                let mut w = self.blocking_door_mask[wi];
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let m = &self.machines[(wi << 6) + bit];
+                    let qr = m.radius + 1.8;
+                    if m.pos[0] + qr < rx_lo || m.pos[0] - qr > rx_hi || m.pos[1] + qr < ry_lo || m.pos[1] - qr > ry_hi {
+                        continue;
+                    }
+                    let (ctr, half) = self.door_obb(m, col.prop_bytes);
+                    if raycast_obb(origin, dir, max_t, m.pos, m.rot[0], ctr, half).is_some() {
+                        return true;
+                    }
+                }
+            }
+            let mut vm = self.active_veh_mask;
+            while vm != 0 {
+                let vi = vm.trailing_zeros() as usize;
+                vm &= vm - 1;
+                if ignore_veh == Some(vi) {
+                    continue;
+                }
+                let v = &self.vehicles[vi];
+                const V_QR: f32 = 3.2;
+                if v.pos[0] + V_QR < rx_lo || v.pos[0] - V_QR > rx_hi || v.pos[1] + V_QR < ry_lo || v.pos[1] - V_QR > ry_hi {
+                    continue;
+                }
+                let (ctr, half) = v.collider_box();
+                if raycast_obb(origin, dir, max_t, v.pos, v.yaw, ctr, half).is_some() {
+                    return true;
+                }
+            }
+            return false;
+        }
         for m in &self.machines {
             if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
                 continue;
@@ -7110,35 +7222,53 @@ impl World {
     }
 
     fn resolve_door_collisions(&mut self, col: CollisionWorld<'_>) {
-        let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
+        let cur_bsp = self.script_vm.current_bsp.min(15);
+        let bsp_bit = 1u16 << (cur_bsp as u16);
+        let masks_valid = self.blocking_door_tick == self.tick_count && self.blocking_door_bsp == cur_bsp;
+        let dmask = if masks_valid {
+            self.blocking_door_mask
+        } else {
+            let mut dm = [0u64; 4];
+            for (mi, m) in self.machines.iter().enumerate() {
+                if m.is_blocking() && (m.bsp_mask & bsp_bit) != 0 {
+                    dm[mi >> 6] |= 1u64 << (mi & 63);
+                }
+            }
+            dm
+        };
+        if (dmask[0] | dmask[1] | dmask[2] | dmask[3]) == 0 {
+            return;
+        }
         let pr = self.gameplay.collision_radius.max(0.22);
 
         for bi in 0..MAX_BIPEDS {
             if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
                 continue;
             }
-            let mut pos = self.bipeds[bi].pos;
+            let pre_d = self.bipeds[bi].pos;
+            let mut pos = pre_d;
             let mut vel = self.bipeds[bi].vel;
             let mut on_ground = self.bipeds[bi].on_ground;
             let h = if self.bipeds[bi].crouching { 0.45 } else { 0.70 };
 
-            for mi in 0..props::MAX_MACHINES {
-                let m = &self.machines[mi];
-                if !m.is_blocking() || (m.bsp_mask & bsp_bit) == 0 {
-                    continue;
+            for wi in 0..4 {
+                let mut w = dmask[wi];
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let m = &self.machines[(wi << 6) + bit];
+                    let dx = pos[0] - m.pos[0];
+                    let dy = pos[1] - m.pos[1];
+                    let dz = pos[2] - m.pos[2];
+                    let br = m.radius + pr + 1.0;
+                    if dx * dx + dy * dy + dz * dz > br * br {
+                        continue;
+                    }
+                    let (ctr, half) = self.door_obb(m, col.prop_bytes);
+                    resolve_capsule_vs_obb(&mut pos, &mut vel, pr, h, &mut on_ground, m.pos, m.rot[0], ctr, half);
                 }
-                let dx = pos[0] - m.pos[0];
-                let dy = pos[1] - m.pos[1];
-                let dz = pos[2] - m.pos[2];
-                let br = m.radius + pr + 1.0;
-                if dx * dx + dy * dy + dz * dz > br * br {
-                    continue;
-                }
-                let (ctr, half) = self.door_obb(m, col.prop_bytes);
-                resolve_capsule_vs_obb(&mut pos, &mut vel, pr, h, &mut on_ground, m.pos, m.rot[0], ctr, half);
             }
-            let pre_d = self.bipeds[bi].pos;
-            if !col.tris.is_empty() && check_wall_segment(pre_d, pos, col.without_props()).is_some() {
+            if pos != pre_d && !col.tris.is_empty() && check_wall_segment(pre_d, pos, col.without_props()).is_some() {
                 pos[0] = pre_d[0];
                 pos[1] = pre_d[1];
                 vel[0] = 0.0;
@@ -7151,6 +7281,15 @@ impl World {
     }
 
     fn resolve_vehicle_collisions(&mut self) {
+        let mut vmask = 0u16;
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if v.active {
+                vmask |= 1u16 << vi;
+            }
+        }
+        if vmask == 0 {
+            return;
+        }
         let pr = self.gameplay.collision_radius.max(0.22);
 
         for bi in 0..MAX_BIPEDS {
@@ -7162,11 +7301,11 @@ impl World {
             let mut on_ground = self.bipeds[bi].on_ground;
             let h = if self.bipeds[bi].crouching { 0.45 } else { 0.70 };
 
-            for vi in 0..vehicle::MAX_VEHICLES {
+            let mut vm = vmask;
+            while vm != 0 {
+                let vi = vm.trailing_zeros() as usize;
+                vm &= vm - 1;
                 let v = &self.vehicles[vi];
-                if !v.active {
-                    continue;
-                }
                 let (ctr, half) = v.collider_box();
                 let br = half[0] + half[1] + half[2] + pr + 1.0;
                 let dx = pos[0] - v.pos[0];

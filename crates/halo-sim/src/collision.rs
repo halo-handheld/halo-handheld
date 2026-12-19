@@ -1103,7 +1103,9 @@ fn classify_prop_model(
     prop_bytes: &[u8],
     m: &pack_format::prop_pack::PackPropModel,
 ) -> (bool, bool) {
-    use pack_format::prop_pack::{prop_parts, PROP_BLEND_ALPHA_TEST, PROP_BLEND_OPAQUE};
+    use pack_format::prop_pack::{
+        prop_parts, PROP_BLEND_ALPHA_TEST, PROP_BLEND_OPAQUE, PROP_MODEL_BILLBOARD_LAST,
+    };
     let mut has_opaque = false;
     let mut has_alpha_test = false;
     for part in prop_parts(prop_bytes, m) {
@@ -1116,7 +1118,11 @@ fn classify_prop_model(
             has_alpha_test = true;
         }
     }
-    if has_opaque {
+    // Tall outdoor trees with billboard LOD + alpha-test canopy (e.g. b30 palms, Blood Gulch trees, a30 pines):
+    // use a slim wooden trunk cylinder instead of treating a 7-wu leafy canopy as a 278-tri solid mesh!
+    if (m.flags & PROP_MODEL_BILLBOARD_LAST) != 0 && has_alpha_test && m.scale[2] >= 2.0 {
+        (false, true)
+    } else if has_opaque {
         (true, false)
     } else if has_alpha_test && m.scale[2] > 1.5 * m.scale[0].max(m.scale[1]) {
         (false, true)
@@ -1856,9 +1862,9 @@ pub fn resolve_capsule_vs_obb(
 // every projectile step, biped move, and AI LOS raycast on real PSP-3000 hardware!
 // ---------------------------------------------------------------------------
 
-pub const PROP_GRID_DIM: usize = 16;
+pub const PROP_GRID_DIM: usize = 24;
 pub const MAX_CACHED_SOLID_PROPS: usize = 768;
-pub const MAX_PROP_GRID_REFS: usize = 4096;
+pub const MAX_PROP_GRID_REFS: usize = 6144;
 
 const CACHED_PROP_TREE: u8 = 1 << 0;
 const CACHED_PROP_OPAQUE: u8 = 1 << 1;
@@ -1974,7 +1980,7 @@ impl PropCollisionGrid {
                             op_l0 += pt.vert_count / 3;
                         }
                     }
-                    if op_l0 > 120 {
+                    if op_l0 > 48 {
                         let mut op_l1 = 0u32;
                         for pt in prop_lod_parts(prop_bytes, m, 1) {
                             if pt.blend == PROP_BLEND_OPAQUE {
@@ -2020,17 +2026,29 @@ impl PropCollisionGrid {
                 // Overflow: leave invalid so queries fall back cleanly to full linear scan.
                 return;
             }
-            let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
-            let broad_r = m.radius + center_mag + 0.5;
-            let quick_r = (pl.radius + 0.6).max(broad_r);
             let trunk_r = (m.scale[0].min(m.scale[1]) * 0.14).clamp(0.16, 0.28);
             let cyl_r = (m.scale[0].min(m.scale[1]) * 0.42).clamp(0.18, 1.35);
-            let z_lo = pl.pos[2] + m.center[2] - m.scale[2] - 0.25;
+            let is_tree_fl = (fl & CACHED_PROP_TREE) != 0;
+            let (broad_r, quick_r) = if is_tree_fl {
+                // Trees only collide via their slim vertical trunk cylinder — keep bounds tight so
+                // 103 b30 palms occupy 1 cell each instead of blanketing 9 cells of the beach!
+                let tr = (trunk_r + 0.55).max(0.75);
+                (tr, tr + 0.15)
+            } else {
+                let center_mag = m.center[0].abs() + m.center[1].abs() + m.center[2].abs();
+                let br = m.radius + center_mag + 0.5;
+                (br, (pl.radius + 0.6).max(br))
+            };
+            let z_lo = if is_tree_fl {
+                pl.pos[2] - 0.5
+            } else {
+                pl.pos[2] + m.center[2] - m.scale[2] - 0.25
+            };
             let z_hi = pl.pos[2] + m.center[2] + m.scale[2];
 
             self.props[cnt] = CachedSolidProp {
                 pos: pl.pos,
-                basis: prop_rot_basis(pl.rot),
+                basis: if is_tree_fl { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] } else { prop_rot_basis(pl.rot) },
                 broad_r,
                 quick_r,
                 trunk_r,
@@ -2043,7 +2061,7 @@ impl PropCollisionGrid {
             };
             cnt += 1;
 
-            let bound_r = broad_r + 1.25;
+            let bound_r = broad_r + if is_tree_fl { 0.45 } else { 1.25 };
             if pl.pos[0] - bound_r < min_x { min_x = pl.pos[0] - bound_r; }
             if pl.pos[0] + bound_r > max_x { max_x = pl.pos[0] + bound_r; }
             if pl.pos[1] - bound_r < min_y { min_y = pl.pos[1] - bound_r; }
@@ -2072,7 +2090,7 @@ impl PropCollisionGrid {
         let mut total_refs = 0usize;
         for i in 0..cnt {
             let cp = &self.props[i];
-            let br = cp.broad_r + 1.25;
+            let br = cp.broad_r + if (cp.flags & CACHED_PROP_TREE) != 0 { 0.45 } else { 1.25 };
             let gx0 = (((cp.pos[0] - br - self.grid_min[0]) * self.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
             let gx1 = (((cp.pos[0] + br - self.grid_min[0]) * self.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
             let gy0 = (((cp.pos[1] - br - self.grid_min[1]) * self.grid_inv_cell[1]) as i32).clamp(0, dim_i - 1);
@@ -2097,7 +2115,7 @@ impl PropCollisionGrid {
         }
         for i in 0..cnt {
             let cp = &self.props[i];
-            let br = cp.broad_r + 1.25;
+            let br = cp.broad_r + if (cp.flags & CACHED_PROP_TREE) != 0 { 0.45 } else { 1.25 };
             let gx0 = (((cp.pos[0] - br - self.grid_min[0]) * self.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
             let gx1 = (((cp.pos[0] + br - self.grid_min[0]) * self.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
             let gy0 = (((cp.pos[1] - br - self.grid_min[1]) * self.grid_inv_cell[1]) as i32).clamp(0, dim_i - 1);
@@ -2127,22 +2145,6 @@ fn test_cached_prop_ray(
     models: &[pack_format::prop_pack::PackPropModel],
 ) {
     use pack_format::prop_pack::{prop_lod_parts, prop_parts, prop_verts, PROP_BLEND_OPAQUE};
-    let broad_r = cp.broad_r;
-    let oc = [cp.pos[0] - origin[0], cp.pos[1] - origin[1], cp.pos[2] - origin[2]];
-    let proj = dot(oc, dir);
-    if proj < -broad_r || proj > *best_t + broad_r {
-        return;
-    }
-    let clamped_t = proj.clamp(0.0, *best_t);
-    let px = origin[0] + dir[0] * clamped_t - cp.pos[0];
-    let py = origin[1] + dir[1] * clamped_t - cp.pos[1];
-    let pz = origin[2] + dir[2] * clamped_t - cp.pos[2];
-    if px * px + py * py + pz * pz > broad_r * broad_r {
-        return;
-    }
-    let Some(m) = models.get(cp.model_index as usize) else {
-        return;
-    };
     if (cp.flags & CACHED_PROP_TREE) != 0 {
         let a = dir[0] * dir[0] + dir[1] * dir[1];
         if a > 1e-8 {
@@ -2155,7 +2157,7 @@ fn test_cached_prop_ray(
                 let t = (-b - sqrtf_approx(disc)) / (2.0 * a);
                 if t > 1e-4 && t < *best_t {
                     let hz = origin[2] + dir[2] * t;
-                    if hz >= cp.pos[2] - 0.5 && hz <= cp.z_hi {
+                    if hz >= cp.z_lo && hz <= cp.z_hi {
                         let hx = origin[0] + dir[0] * t;
                         let hy = origin[1] + dir[1] * t;
                         let nx = hx - cp.pos[0];
@@ -2178,6 +2180,22 @@ fn test_cached_prop_ray(
     if (cp.flags & CACHED_PROP_OPAQUE) == 0 {
         return;
     }
+    let broad_r = cp.broad_r;
+    let oc = [cp.pos[0] - origin[0], cp.pos[1] - origin[1], cp.pos[2] - origin[2]];
+    let proj = dot(oc, dir);
+    if proj < -broad_r || proj > *best_t + broad_r {
+        return;
+    }
+    let clamped_t = proj.clamp(0.0, *best_t);
+    let px = origin[0] + dir[0] * clamped_t - cp.pos[0];
+    let py = origin[1] + dir[1] * clamped_t - cp.pos[1];
+    let pz = origin[2] + dir[2] * clamped_t - cp.pos[2];
+    if px * px + py * py + pz * pz > broad_r * broad_r {
+        return;
+    }
+    let Some(m) = models.get(cp.model_index as usize) else {
+        return;
+    };
     let lorig = rot_world_to_local(&cp.basis, sub(origin, cp.pos));
     let ldir = rot_world_to_local(&cp.basis, dir);
     let bmin = [m.center[0] - m.scale[0], m.center[1] - m.scale[1], m.center[2] - m.scale[2]];
@@ -2284,6 +2302,29 @@ fn test_cached_prop_ray_blocked(
     models: &[pack_format::prop_pack::PackPropModel],
 ) -> bool {
     use pack_format::prop_pack::{prop_lod_parts, prop_parts, prop_verts, PROP_BLEND_OPAQUE};
+    if (cp.flags & CACHED_PROP_TREE) != 0 {
+        let a = dir[0] * dir[0] + dir[1] * dir[1];
+        if a > 1e-8 {
+            let fx = origin[0] - cp.pos[0];
+            let fy = origin[1] - cp.pos[1];
+            let b = 2.0 * (fx * dir[0] + fy * dir[1]);
+            let c = fx * fx + fy * fy - cp.trunk_r * cp.trunk_r;
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 {
+                let t = (-b - sqrtf_approx(disc)) / (2.0 * a);
+                if t > 1e-4 && t < max_t {
+                    let hz = origin[2] + dir[2] * t;
+                    if hz >= cp.z_lo && hz <= cp.z_hi {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (cp.flags & CACHED_PROP_OPAQUE) == 0 {
+        return false;
+    }
     let broad_r = cp.broad_r;
     let oc = [cp.pos[0] - origin[0], cp.pos[1] - origin[1], cp.pos[2] - origin[2]];
     let proj = dot(oc, dir);
@@ -2300,29 +2341,6 @@ fn test_cached_prop_ray_blocked(
     let Some(m) = models.get(cp.model_index as usize) else {
         return false;
     };
-    if (cp.flags & CACHED_PROP_TREE) != 0 {
-        let a = dir[0] * dir[0] + dir[1] * dir[1];
-        if a > 1e-8 {
-            let fx = origin[0] - cp.pos[0];
-            let fy = origin[1] - cp.pos[1];
-            let b = 2.0 * (fx * dir[0] + fy * dir[1]);
-            let c = fx * fx + fy * fy - cp.trunk_r * cp.trunk_r;
-            let disc = b * b - 4.0 * a * c;
-            if disc >= 0.0 {
-                let t = (-b - sqrtf_approx(disc)) / (2.0 * a);
-                if t > 1e-4 && t < max_t {
-                    let hz = origin[2] + dir[2] * t;
-                    if hz >= cp.pos[2] - 0.5 && hz <= cp.z_hi {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    if (cp.flags & CACHED_PROP_OPAQUE) == 0 {
-        return false;
-    }
     let lorig = rot_world_to_local(&cp.basis, sub(origin, cp.pos));
     let ldir = rot_world_to_local(&cp.basis, dir);
     let bmin = [m.center[0] - m.scale[0], m.center[1] - m.scale[1], m.center[2] - m.scale[2]];
@@ -2441,6 +2459,8 @@ pub fn raycast_props_grid(
     let rx_hi = origin[0].max(end_p[0]);
     let ry_lo = origin[1].min(end_p[1]);
     let ry_hi = origin[1].max(end_p[1]);
+    let rz_lo = origin[2].min(end_p[2]);
+    let rz_hi = origin[2].max(end_p[2]);
     let dim_i = PROP_GRID_DIM as i32;
     let gx0 = (((rx_lo - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
     let gx1 = (((rx_hi - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
@@ -2464,7 +2484,8 @@ pub fn raycast_props_grid(
                     }
                     visited[w] |= bit;
                     let cp = &g.props[pi];
-                    if cp.pos[0] + cp.quick_r < rx_lo || cp.pos[0] - cp.quick_r > rx_hi
+                    if cp.z_hi + 0.15 < rz_lo || cp.z_lo - 0.15 > rz_hi
+                        || cp.pos[0] + cp.quick_r < rx_lo || cp.pos[0] - cp.quick_r > rx_hi
                         || cp.pos[1] + cp.quick_r < ry_lo || cp.pos[1] - cp.quick_r > ry_hi
                     {
                         continue;
@@ -2515,6 +2536,9 @@ pub fn raycast_props_grid(
             }
             visited[w] |= bit;
             let cp = &g.props[pi];
+            if cp.z_hi + 0.15 < rz_lo || cp.z_lo - 0.15 > rz_hi {
+                continue;
+            }
             test_cached_prop_ray(cp, origin, dir, best_t, best_hit, prop_bytes, models);
         }
         if cx == end_x && cy == end_y {
@@ -2569,6 +2593,8 @@ pub fn raycast_props_blocked_grid(
     let rx_hi = origin[0].max(end_p[0]);
     let ry_lo = origin[1].min(end_p[1]);
     let ry_hi = origin[1].max(end_p[1]);
+    let rz_lo = origin[2].min(end_p[2]);
+    let rz_hi = origin[2].max(end_p[2]);
     let dim_i = PROP_GRID_DIM as i32;
     let gx0 = (((rx_lo - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
     let gx1 = (((rx_hi - g.grid_min[0]) * g.grid_inv_cell[0]) as i32).clamp(0, dim_i - 1);
@@ -2592,7 +2618,8 @@ pub fn raycast_props_blocked_grid(
                     }
                     visited[w] |= bit;
                     let cp = &g.props[pi];
-                    if cp.pos[0] + cp.quick_r < rx_lo || cp.pos[0] - cp.quick_r > rx_hi
+                    if cp.z_hi + 0.15 < rz_lo || cp.z_lo - 0.15 > rz_hi
+                        || cp.pos[0] + cp.quick_r < rx_lo || cp.pos[0] - cp.quick_r > rx_hi
                         || cp.pos[1] + cp.quick_r < ry_lo || cp.pos[1] - cp.quick_r > ry_hi
                     {
                         continue;
@@ -2644,6 +2671,9 @@ pub fn raycast_props_blocked_grid(
             }
             visited[w] |= bit;
             let cp = &g.props[pi];
+            if cp.z_hi + 0.15 < rz_lo || cp.z_lo - 0.15 > rz_hi {
+                continue;
+            }
             if test_cached_prop_ray_blocked(cp, origin, dir, max_t, prop_bytes, models) {
                 return true;
             }

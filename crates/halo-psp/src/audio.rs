@@ -1663,9 +1663,9 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
         mix_acc.fill(0);
 
         // 3. Decode & mix active voices (LOCK-FREE, ZERO bounds checks!)
-        // Always mix music (0), dialogue (1), engine (2), and the loudest `MAX_MIXED_SFX` (10) SFX voices;
+        // Always mix music (0), dialogue (1), engine (2), and the loudest `MAX_MIXED_SFX` (8) SFX voices;
         // quieter excess SFX voices still advance their cursor cleanly without paying ADPCM decode+mix CPU!
-        const MAX_MIXED_SFX: usize = 10;
+        const MAX_MIXED_SFX: usize = 8;
         let mut sfx_mix_mask: u32 = 0;
         {
             let mut sfx_gains = [(0i32, 0usize); MAX_VOICES];
