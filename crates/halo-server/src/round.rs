@@ -74,6 +74,8 @@ pub struct Round<'a> {
     pub results: Option<[RoundResult; 2]>,
     done: [bool; 2],
     result_wait: u32,
+    #[cfg(test)]
+    pub pads: Option<crate::match_check::Pads<'a>>,
 }
 pub enum Step {
     Wait,
@@ -98,6 +100,8 @@ impl<'a> Round<'a> {
             results: None,
             done: [false; 2],
             result_wait: 0,
+            #[cfg(test)]
+            pads: None,
         }
     }
 
@@ -137,7 +141,13 @@ impl<'a> Round<'a> {
                     .results
                     .is_some_and(|r| r[i].kills == kills && r[i].deaths == deaths)
                 {
-                    self.done[i] = true
+                    if !self.done[i] {
+                        println!(
+                            "Result ack seat={} tick={tick} kills={kills:?} deaths={deaths:?}",
+                            i + 1
+                        );
+                        self.done[i] = true;
+                    }
                 }
             }
             _ => {}
@@ -169,10 +179,16 @@ impl<'a> Round<'a> {
             return Step::Abort;
         }
         if self.results.is_some() {
-            if self.done == [true; 2] {
-                return Step::Complete;
-            }
+            // Leave a readable final board on both clients. Never step the
+            // simulation or repeat the winning action during the hold.
             self.result_wait += 1;
+            if self.done == [true; 2] {
+                return if self.result_wait >= 90 {
+                    Step::Complete
+                } else {
+                    Step::Wait
+                };
+            }
             if self.result_wait >= 150 {
                 return Step::Abort;
             }
@@ -191,6 +207,11 @@ impl<'a> Round<'a> {
                 host: self.inputs[0].take(tick),
                 guest: self.inputs[1].take(tick),
             };
+            #[cfg(test)]
+            let frame = self
+                .pads
+                .as_mut()
+                .map_or(frame, |p| p.sample(self.duel.world(), tick));
             if self.duel.advance(frame).is_err() {
                 return Step::Abort;
             }
@@ -205,6 +226,12 @@ impl<'a> Round<'a> {
                 [b[1 - i].deaths, b[i].deaths],
             )
         };
+        #[cfg(test)]
+        if self.results.is_none() {
+            if let Some(p) = &mut self.pads {
+                p.observe(self.duel.world());
+            }
+        }
         if let (Some(a), Some(b)) = (totals(0), totals(1)) {
             self.results = Some([a, b])
         }

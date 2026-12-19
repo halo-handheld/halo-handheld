@@ -4078,7 +4078,7 @@ unsafe fn psp_main_inner() {
         };
         if !menu.is_open() {
             if let mp_session::DuelSession::Playing { duel, ticket, .. } = &duel_session {
-                hud::draw_duel_overlay(duel.phase(), duel.connection_slow(now_ms), ticket.seat, world);
+                hud::draw_duel_overlay(duel.phase(), duel.connection_slow(now_ms), ticket.seat);
             }
         }
         if !menu.is_open() && select_hold_ticks >= halo_sim::controls::HOLD_TICKS as u16 && world.mp_winner < 0 {

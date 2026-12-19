@@ -2,11 +2,18 @@
 
 The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
 
+## ONL-03 · First-to-15 results and rematch
+
+- Use the [finish check](docs/dedicated-server.md#play-through-a-complete-first-to-15-test) with prepared private clients. Scripted controls are confined to the test server’s first match. The two clients load, receive the simulation, submit their scores and start the rematch through the regular network stack. The release binary has no scripted controller.
+- On Battle Creek at 50/100 ms added round-trip delay and 2% packet loss, both emulators confirmed a 15–1 finish on tick 4,315. The losing seat respawned 14 times and the winner once. Both returned to the same lobby, readied again and fired in the rematch. A second run at 50/200 ms and 5% loss deliberately dropped each client’s first score acknowledgment. Both retries, the final screens and the rematch passed.
+- The installed-pack regression covers immediate, delayed, incorrect and missing result replies. Host tests also exercise disconnects during loading, play and postgame. Full matches on a real PSP and across the internet remain unverified.
+- ONL-04 should measure changing delay during play, look at interpolation and verify hit timing against moving targets. The first-round controller supplies movement on the server, so keep using ordinary clients to measure input responsiveness.
+
 ## Dedicated timing checkpoint on main
 
 - Both PPSSPP clients now measure delay independently during countdown. The [test guide](docs/dedicated-server.md#simulate-two-different-internet-connections-on-one-mac) covers the local delay and loss controls. Rebuild private clients once with `python3 tools/dev.py pair build` if they predate this checkpoint.
 - On Battle Creek with 50/200 ms of added round-trip delay and 2% simulated loss, the previous 200 ms client supplied inputs on 68 of the first 300 simulation ticks. Its rematch timed out with zero through tick 150. In the new run that seat supplied 253/300 and 141/150 respectively. Blood Gulch also passed with 0/100 ms and 5% simulated loss. These are individual emulator runs. The checks include firing, quitting, rejoining and starting another match.
-- The full delay and loss matrix, mid-match latency changes, a complete 15-kill round with both result acknowledgments, and physical PSP testing remain open. Keep the server on trusted networks. No cloud resources were created.
+- The full delay and loss matrix, mid-match latency changes and physical PSP testing remain open. Keep the server on trusted networks. No cloud resources were created.
 
 ## Dedicated LAN checkpoint
 
@@ -14,7 +21,7 @@ The active server work is in the main checkout. The separate multiplayer directo
 - [halo-server](crates/halo-server/src/main.rs) runs a single headless 30 Hz Slayer arena per process. [Round logic](crates/halo-server/src/round.rs) uses the existing simulation, input history, seat-specific snapshots, projectile owners, score acknowledgments and bounded retries. Both clients are guests. An exit reopens a seat and ends the round. The older `halo-relay` still supports player-hosted rooms.
 - [Dedicated Server](crates/halo-menu/src/lobby/server.rs) remembers one address, UDP port and Wi-Fi slot in `server.txt`. The standard Host and Join choices retain the legacy relay setting when `relay.txt` is present. The dedicated client ignores that file. No files were installed to a PSP or the shared PPSSPP game.
 - Local verification covered two PPSSPP clients on Battle Creek, Blood Gulch and Hang 'Em High. Server logs showed both clients firing. The guest remained in the lobby after the other player quit. On all three maps the departing client rejoined and started another match. All 309 workspace host tests passed with the installed packs and original map audit enabled.
-- Next checks are a full 15-kill finish with both result acknowledgments, another round after that finish, and real PSP versus Mac over LAN. Exercise asymmetric delay and loss before expanding to six players. Internet access, account security, vehicles, team rules and a multi-server browser remain future work.
+- Real PSP versus Mac on the dedicated LAN server remains open. Exercise asymmetric delay and loss before expanding to six players. Internet access, account security, vehicles, team rules and a multi-server browser remain future work.
 
 ## Previous handoff · Dedicated UDP relay and PSP to Mac
 

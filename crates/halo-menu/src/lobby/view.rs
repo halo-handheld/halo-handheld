@@ -163,7 +163,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         let mut wbuf = [0u8; 20];
         let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
         let mut buf = [0u8; 32];
-        let line = format_score(&mut buf, winner, res.kills[0], res.kills[1]);
+        // Dedicated clients see themselves in the guest slot. Always put
+        // the named winner's score first on both devices.
+        let i = res.winner as usize;
+        let line = format_score(&mut buf, winner, res.kills[i], res.kills[1 - i]);
         draw(Text(30, 173, Gold, line));
     } else {
         draw(Text(30, 173, Selected, roster(r)));

@@ -109,6 +109,9 @@ impl Lobby {
     pub fn profile(&self, seat: Seat) -> PlayerProfile { self.profiles[seat as usize] }
     pub fn profiles(&self) -> [PlayerProfile; 2] { self.profiles }
     pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
+        // A replacement in a persistent arena must never inherit the
+        // previous occupant's win when the lobby redraws.
+        if self.profile(seat) != profile { self.result = None; }
         self.profiles[seat as usize] = profile;
     }
 

@@ -37,7 +37,7 @@ Battle Creek (`beavercreek`) is the default. Append `--map bloodgulch` or `--map
 2. The launcher fills in the address for its PPSSPP windows. On another device, enter the host's LAN IP and port. The `server-lan` command prints both.
 3. Press **X** on **Save and Find Match**, select **SLAYER01**, then choose **Ready** on both devices to start the countdown.
 
-See the [dedicated server guide](docs/dedicated-server.md) for controls, reconnecting, troubleshooting and automated tests.
+See the [dedicated server guide](docs/dedicated-server.md) for controls, reconnecting and troubleshooting. The [first-to-15 test](docs/dedicated-server.md#play-through-a-complete-first-to-15-test) runs a scripted Battle Creek match in two PPSSPP windows, checks the final score and starts a rematch.
 
 ## Documentation
 

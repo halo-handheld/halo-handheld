@@ -59,6 +59,22 @@ For manual play replace `server-check` with `dedicated`. The first window gets 5
 
 Each `inputs=[a, b]` log entry counts ticks where the server applied a received sample for each seat since the start of the round. Recovered samples count once. Held movement and automatic idle ticks do not count. Divide by the tick number to measure coverage. This includes initial buffering and emulator stalls, so it cannot directly measure packet loss or missed shots. The 75% check is a smoke test for severe stalls. Release criteria need separate hardware measurements.
 
+### Play through a complete first-to-15 test
+
+After preparing both private clients, run the following from the repository root.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair finish-check --port 27427 --rtt-ms 50 100 --loss-pct 2
+python3 tools/dev.py pair finish-clip
+```
+
+Allow about three minutes. The Battle Creek test launches a loopback-only Rust test executable and two PPSSPP clients. During round one a controller in the test executable supplies movement and attack actions for both players. It uses a repeatable seed for normal spawn selection. Collision, weapons, damage, deaths, respawns and scorekeeping run through the game simulation. The regular server binary excludes the controller.
+
+Both clients still join, load, send inputs, receive snapshots and acknowledge the exact final score and deaths for their view. The local network simulator deliberately drops each client’s first result acknowledgment to verify retries, even if the general loss setting is zero. The server freezes the board for at least three seconds and waits up to five seconds for matching replies from both seats. During the rematch the controller is off. The launcher presses the trigger in both emulators and checks the server log for a reset and two firing players. Use `server-check` to exercise ordinary client controls through a quit and rejoin. Run one pair check at a time. They share private profiles and debugger ports.
+
+Inspect `server_results.png`, `server_postgame.png` and `server_rematch_fire.png` in both profile folders. The optional `finish-clip` command requires ffmpeg. It produces a silent, accelerated 480×272 recap at `target/ppsspp-pair/finish.mp4` using opening and closing action from the first window and stills from the results, lobby and rematch. Debugger captures can interrupt frame delivery, so use a separate run for performance measurements.
+
 ## Match model
 
 The UDP framing is shared with the relay. The server terminates two independent admission and load sessions. Each sees its own player in slot 1. The server maps the other seat, scores and projectile owners into that view. It waits for both clients to load the selected map before acknowledging either. Each client's input is limited to its own seat and round. Simulation runs at 30 Hz, snapshots normally at 15 Hz with a 1,200-byte gameplay payload limit.

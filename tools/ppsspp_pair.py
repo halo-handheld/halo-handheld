@@ -28,6 +28,9 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
     root = Path(repo) / 'target' / 'ppsspp-pair'
     sticks = [root / name for name in ('host', 'guest')]
     games = [stick / 'PSP/GAME/HALO' for stick in sticks]
+    if args.action == 'finish-clip':
+        finish_clip(root)
+        return
     if args.action in ('prepare', 'build'):
         build(args, games[0])
         games[1].mkdir(parents=True, exist_ok=True)
@@ -57,7 +60,7 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
     if args.action == 'online':
         launch_online(args, repo, sticks[0], emulator)
         return
-    if args.action in ('dedicated', 'server-check', 'server-lan'):
+    if args.action in ('dedicated', 'server-check', 'finish-check', 'server-lan'):
         check_temp()
         dedicated_pair(args, repo, sticks[:1] if args.action == 'server-lan' else sticks, emulator)
         return
@@ -372,15 +375,20 @@ def dedicated_pair(args, repo, sticks, emulator):
     ip = (args.ip or detect_lan_ip()) if args.action == 'server-lan' else '127.0.0.1'
     address = f'{ip}:{args.port}'
     with path.open('w') as out:
-        proc = subprocess.Popen(['target/release/halo-server', '--bind', address, '--map', args.map],
-                                cwd=repo, stdout=out, stderr=subprocess.STDOUT)
+        command = ['target/release/halo-server', '--bind', address, '--map', args.map]
+        env = os.environ.copy()
+        if args.action == 'finish-check':
+            command = [args.test_server, '--ignored', '--exact', 'match_check::live_pair', '--nocapture']
+            env.update(HALO_PAIR_PORT=str(args.port), RUST_MIN_STACK=str(16 << 20))
+        proc = subprocess.Popen(command, env=env, cwd=repo, stdout=out, stderr=subprocess.STDOUT)
         try:
             time.sleep(.5)
             if proc.poll() is not None:
                 raise SystemExit(path.read_text())
             print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
             from pair_wan import routes
-            with routes(address, args.rtt_ms[:len(files)], args.loss_pct) as endpoints:
+            with routes(address, args.rtt_ms[:len(files)], args.loss_pct,
+                        lose_result_ack=args.action == 'finish-check') as endpoints:
                 for f, endpoint in zip(files, endpoints):
                     f.write_text(endpoint + '\n0\n', encoding='ascii')
                 launch(args, sticks, emulator, dedicated=True)
@@ -477,8 +485,10 @@ def request(ws, event, **kwargs):
 
 def check(args, sticks, sockets, prefix=''):
     import base64
-    def snap(name):
+    def snap(name, *, first_only=False):
         for stick, ws in zip(sticks, sockets):
+            if first_only and stick != sticks[0]:
+                break
             ws.send('{"event":"cpu.stepping"}')
             try:
                 for _ in range(50):
@@ -491,7 +501,8 @@ def check(args, sticks, sockets, prefix=''):
             uri = reply['uri']
             path = stick / (prefix + name + '.png')
             path.write_bytes(base64.b64decode(uri.split(',', 1)[1]))
-            print('[pair]', path, flush=True)
+            if not first_only:
+                print('[pair]', path, flush=True)
 
     def tap(index, *buttons):
         for button in buttons:
@@ -506,7 +517,7 @@ def check(args, sticks, sockets, prefix=''):
         time.sleep(6)
         snap('probe')
         return
-    if args.action == 'server-check':
+    if args.action in ('server-check', 'finish-check'):
         for i in (0, 1):
             tap(i, 'down', 'down', 'cross')
         snap('menu')
@@ -547,6 +558,9 @@ def check(args, sticks, sockets, prefix=''):
     snap('countdown')
     time.sleep(3.6)
     snap('playing')
+    if args.action == 'finish-check':
+        finish_check(sticks, sockets, tap, snap)
+        return
     # Exercise live networked movement, weapon swap, firing, and Ad Hoc scoreboard on both peers
     request(sockets[0], 'input.buttons.press', button='triangle', duration=28)
     request(sockets[1], 'input.buttons.press', button='triangle', duration=18)
@@ -574,3 +588,99 @@ def check(args, sticks, sockets, prefix=''):
         tap(1, 'cross')
         time.sleep(9)
         snap('rematch')
+
+
+def finish_check(sticks, sockets, tap, snap):
+    root = sticks[0].parent
+    path = root / 'server.log'
+
+    def log():
+        data = path.read_text()
+        if any(msg in data for msg in ('Round cancelled', 'panicked', 'Match stopped')):
+            raise SystemExit('Interrupted match. See ' + str(path))
+        return data
+
+    def wait_for(marker, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if marker in log():
+                return
+            time.sleep(.1)
+        raise SystemExit(f'Missing {marker}. See {path}')
+
+    wait_for('Playing tick=0', 12)
+    (root / 'finish-frame-count.txt').unlink(missing_ok=True)
+    frames = sticks[0] / 'server_frames'
+    frames.mkdir(exist_ok=True)
+    start = time.monotonic()
+    n = 0
+    score = 0
+    while 'Score [15, 1]' not in (data := log()):
+        now = time.monotonic()
+        if now - start > 190:
+            raise SystemExit('No winning kill within 190s. See ' + str(path))
+        if data.count('Score ') > score:
+            score = data.count('Score ')
+            print('[pair]', data.split('Score ')[-1].splitlines()[0], flush=True)
+        # Keep debugger stalls off most of the round. Record short excerpts
+        # during the opening duel and the last two lives.
+        if now - start < 12 or score >= 14:
+            snap(f'frames/{n:04}', first_only=True)
+            n += 1
+        time.sleep(max(.02, .15 - (time.monotonic() - now)))
+    time.sleep(.4)
+    snap('results')
+    wait_for('Final score [15, 1] deaths=[1, 15]', 8)
+    data = log()
+    if data.count('Score ') != 16 or 'respawns=[1, 14]' not in data:
+        raise SystemExit('Wrong score or respawn count. See ' + str(path))
+    tick = re.search(r'Final score .* tick=(\d+)', data)[1]
+    for seat, kills, deaths in ((1, [1, 15], [15, 1]), (2, [15, 1], [1, 15])):
+        wait_for(f'Result ack seat={seat} tick={tick} kills={kills} deaths={deaths}', 1)
+    time.sleep(1.6)
+    snap('postgame')
+    for i in (0, 1):
+        tap(i, 'cross')
+    deadline = time.monotonic() + 17
+    while log().count('Playing tick=90 ') != 2:
+        if time.monotonic() > deadline:
+            raise SystemExit('Rematch did not start. See ' + str(path))
+        time.sleep(.2)
+    snap('rematch')
+    for ws in sockets:
+        request(ws, 'input.buttons.press', button='rtrigger', duration=20)
+    time.sleep(2)
+    data = log()
+    rematch = data.split('Final score')[-1]
+    if ('Playing tick=0 fired=0,0' not in rematch or
+            not re.search(r'fired=[1-9]\d*,[1-9]\d*', rematch) or 'Left seat' in data):
+        raise SystemExit('Rematch weapon check failed. See ' + str(path))
+    snap('rematch_fire')
+    (root / 'finish-frame-count.txt').write_text(str(n))
+    print('[pair] First to 15, both result acknowledgments and live rematch passed', path)
+
+
+def finish_clip(root):
+    """Encode only the excerpts and result screens from a successful run."""
+    count = root / 'finish-frame-count.txt'
+    if not count.is_file():
+        raise SystemExit('Run pair finish-check first.')
+    if not shutil.which('ffmpeg'):
+        raise SystemExit('finish-clip requires ffmpeg on PATH.')
+    host = root / 'host'
+    output = root / 'finish.mp4'
+    frames = [(host / 'server_frames' / f'{i:04}.png', 1) for i in range(int(count.read_text()))]
+    frames.extend((host / f'server_{name}.png', hold) for name, hold in
+                  [('results', 24), ('postgame', 16), ('rematch', 8), ('rematch_fire', 8)])
+    with subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'image2pipe', '-framerate', '8',
+                           '-vcodec', 'png', '-i', '-', '-an', '-vf', 'scale=480:272:flags=area',
+                           '-c:v', 'libx264', '-threads', '1', '-crf', '17', '-pix_fmt', 'yuv420p',
+                           '-movflags', '+faststart', str(output)], stdin=subprocess.PIPE) as encoder:
+        for path, repeats in frames:
+            image = path.read_bytes()
+            for _ in range(repeats):
+                encoder.stdin.write(image)
+        encoder.stdin.close()
+        if encoder.wait() != 0:
+            raise SystemExit('ffmpeg failed to encode the match.')
+    print('[pair] Silent accelerated excerpts', output)

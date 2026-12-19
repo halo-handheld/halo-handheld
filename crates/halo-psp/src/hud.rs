@@ -92,19 +92,26 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let w = p.weapons[p.active_weapon as usize];
     let health_int = p.health as i32;
     let shield_int = p.shield as i32;
+    let state = HudDrawnState {
+        mag_ammo: w.mag_ammo,
+        reserve_ammo: w.reserve_ammo,
+        grenades: p.grenades,
+        health_int,
+        shield_int,
+    };
     if world.hs_vm.loaded && !world.hs_vm.show_hud {
         draw_cinematic_overlay(world);
-        return HudDrawnState {
-            mag_ammo: w.mag_ammo,
-            reserve_ammo: w.reserve_ammo,
-            grenades: p.grenades,
-            health_int,
-            shield_int,
-        };
+        return state;
+    }
+    let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
+    if is_mp && world.mp_winner >= 0 {
+        // The last death is final. No respawn prompt, reticle or live
+        // score ticker belongs under the postgame board.
+        draw_mp_scoreboard(world);
+        return state;
     }
     let in_veh = world.biped_vehicle(world.player_index);
-    let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
-    let is_mp_dead = is_mp && p.health <= 0.0 && world.mp_winner < 0;
+    let is_mp_dead = is_mp && p.health <= 0.0;
 
     // Authentic Halo CE M6D Pistol (and M41 SPNKr) 2x circular scope mask rendered BEFORE the
     // HUD visor so the darkened outer vignette dims the 3D scene while all HUD bars, MP badge,
@@ -987,17 +994,11 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
         // Authentic Halo CE MP Kill Feed ("<Victim> was killed by <Killer>"),
         // personal kill banner ("You killed <Name>"), and Kill-Streak Medal Icons!
-        if world.mp_winner < 0 {
-            draw_mp_combat_feed_and_medals(world);
-        }
+        draw_mp_combat_feed_and_medals(world);
 
         // Classic Halo CE transparent orbiting death-cam quick leaderboard (`Red leads Blue 19 to 11` + Place/Name/Score)
         if is_mp_dead {
             draw_mp_death_leaderboard(world);
-        }
-
-        if world.mp_winner >= 0 {
-            draw_mp_scoreboard(world);
         }
     }
 
@@ -1016,13 +1017,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         draw_cinematic_overlay(world);
     }
 
-    HudDrawnState {
-        mag_ammo: w.mag_ammo,
-        reserve_ammo: w.reserve_ammo,
-        grenades: p.grenades,
-        health_int,
-        shield_int,
-    }
+    state
 }
 
 /// Phase 10E: Authentic Halo CE cutscene overlay (letterbox bars, fade_in/fade_out tint, chapter title, Start skip hint).
@@ -1597,12 +1592,11 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     }
 }
 
-/// Overlay for live Ad Hoc 1v1 countdown, slow-link warning, and end-of-round results.
+/// Network duel countdown and connection warning.
 pub unsafe fn draw_duel_overlay(
     phase: halo_sim::multiplayer::PlayPhase,
     slow: bool,
     seat: halo_net::lobby::Seat,
-    world: &World,
 ) {
     use halo_sim::multiplayer::PlayPhase;
     match phase {
@@ -1646,9 +1640,8 @@ pub unsafe fn draw_duel_overlay(
             let rw = measure_text(role.as_str(), false);
             draw_text_hud_compact((480 - rw) / 2, 134, HALO_CYAN_BRIGHT, role.as_str());
         }
-        PlayPhase::Results => {
-            draw_mp_scoreboard(world);
-        }
+        // draw_hud already draws the winning scoreboard once.
+        PlayPhase::Results => return,
         _ => {}
     }
     if slow {

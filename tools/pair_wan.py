@@ -9,8 +9,8 @@ from time import monotonic
 
 
 @contextmanager
-def routes(address, delays, loss):
-    if not any(delays) and not loss:
+def routes(address, delays, loss, *, lose_result_ack=False):
+    if not any(delays) and not loss and not lose_result_ack:
         yield [address] * len(delays)
         return
     host, port = address.split(':')
@@ -19,6 +19,7 @@ def routes(address, delays, loss):
     server = (host, int(port))
     stop = Event()
     errors = []
+    lost_acks = [False] * len(delays)
 
     def forward(sock, role, delay):
         # Each player needs a stable upstream endpoint. On rejoin PPSSPP
@@ -43,6 +44,14 @@ def routes(address, delays, loss):
                 if target is None:
                     continue
                 total[downstream] += 1
+                # HLRY data has a 14-byte envelope. HPGM v1 type 5 is a
+                # ResultAck. Exercise each real client's retry independently.
+                if (lose_result_ack and not downstream and not lost_acks[role]
+                        and payload[14:20] == b'HPGM\x01\x05'):
+                    lost_acks[role] = True
+                    dropped[downstream] += 1
+                    print(f'[wan] Dropped first result acknowledgment from player {role+1}', flush=True)
+                    continue
                 if random[downstream].randrange(100) < loss:
                     dropped[downstream] += 1
                     continue
@@ -71,3 +80,5 @@ def routes(address, delays, loss):
                 thread.join()
         if errors:
             raise errors[0]
+        if lose_result_ack and not all(lost_acks):
+            raise SystemExit('Did not observe both result acknowledgments')

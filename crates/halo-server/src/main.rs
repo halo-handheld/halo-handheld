@@ -1,5 +1,7 @@
 //! Single persistent LAN arena. The relay envelope is used for discovery and
 //! framing only. Clients can never send packets to one another.
+#[cfg(test)]
+mod match_check;
 mod round;
 use halo_net::{
     lobby::{
@@ -334,6 +336,10 @@ fn run() -> Result<(), String> {
     if !rules.valid() {
         return Err("Score limit must be 15, 25 or 50".into());
     }
+    serve(bind, packs, rules)
+}
+
+fn serve(bind: String, packs: PathBuf, rules: Rules) -> Result<(), String> {
     let dir = packs.join(mission_by_id(rules.map as u8).code);
     let read = |name: &str| {
         std::fs::read(dir.join(name)).map_err(|e| format!("{} {e}", dir.join(name).display()))
@@ -380,6 +386,8 @@ fn run() -> Result<(), String> {
     let mut next = origin;
     let interval = Duration::from_secs_f64(1. / 30.);
     let mut game = None;
+    #[cfg(test)]
+    let mut first = true;
     loop {
         let now = origin.elapsed().as_millis() as u32;
         arena
@@ -404,7 +412,15 @@ fn run() -> Result<(), String> {
                     .profile(Seat::Guest)
                     .ffa_color
             }));
-            game = Some(Round::new(duel, tickets, now.wrapping_add(arena.seed)));
+            let nonce = now.wrapping_add(arena.seed);
+            #[cfg(test)]
+            let nonce = if first { match_check::SEED } else { nonce };
+            game = Some(Round::new(duel, tickets, nonce));
+            #[cfg(test)]
+            if first {
+                game.as_mut().unwrap().pads = Some(match_check::Pads::new(&bsp, &props));
+                first = false;
+            }
             println!("Countdown");
         }
         let g = game.as_mut().unwrap();
@@ -442,7 +458,10 @@ fn run() -> Result<(), String> {
                         .lobby
                         .finish_round(tickets[i], results[i])
                 }
-                println!("Final score {:?}", results[1].kills);
+                println!(
+                    "Final score {:?} deaths={:?} tick={}",
+                    results[1].kills, results[1].deaths, results[1].tick
+                );
                 arena.loading = false;
                 game = None;
             }
@@ -555,8 +574,7 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn slow_load_and_cancel_reset_both_clients_and_reject_stale_results() {
+    fn loading_pair() -> (Arena, [u32; 2]) {
         use protocol::Message::*;
         let mut s = arena();
         let mut sessions = [0; 2];
@@ -578,6 +596,28 @@ mod tests {
         }
         assert!(s.poll(3).is_none());
         assert!(s.loading);
+        (s, sessions)
+    }
+
+    #[test]
+    fn departure_during_load_invalidates_the_survivors_ticket_and_reopens_the_seat() {
+        let (mut s, _) = loading_pair();
+        let old = s.clients[1].as_mut().unwrap().lobby.take_load().unwrap();
+        s.disconnect(0);
+        assert!(s.poll(10).is_none());
+        let remaining = &mut s.clients[1].as_mut().unwrap().lobby;
+        assert!(!remaining.load_pending(old, 10));
+        assert!(!remaining.loading());
+        assert!(!remaining.is_ready(Seat::Guest));
+        assert_eq!(remaining.profile(Seat::Host), s.manifest.profile);
+        s.join(71, SocketAddr::from(([127, 0, 0, 1], 31003)), 11);
+        assert_eq!(s.clients[0].as_ref().unwrap().id, 71);
+        assert_eq!(s.clients[1].as_ref().unwrap().id, 12);
+    }
+
+    fn confirmed_pair() -> (Arena, [LoadTicket; 2]) {
+        use protocol::Message::Progress;
+        let (mut s, sessions) = loading_pair();
         let get = |s: &Arena, i: usize| s.clients[i].as_ref().unwrap().lobby.load_status().unwrap();
         let ta = get(&s, 0).ticket;
         let progress = |s: &mut Arena, i: usize, seq: u32, now: u32, stage: LoadStage| {
@@ -615,6 +655,37 @@ mod tests {
                 .as_str(),
             "TWO"
         );
+        (s, tickets)
+    }
+
+    #[test]
+    fn postgame_departure_clears_the_old_winner_without_closing_the_arena() {
+        let (mut s, tickets) = confirmed_pair();
+        for (i, t) in tickets.into_iter().enumerate() {
+            let mut kills = [1, 15];
+            if i == 1 {
+                kills.reverse();
+            }
+            let r = play::RoundResult::from_totals(t, 4315, kills, [kills[1], kills[0]]).unwrap();
+            let room = &mut s.clients[i].as_mut().unwrap().lobby;
+            room.finish_round(t, r);
+            assert_eq!(room.last_result(), Some(r));
+            assert!(!room.loading() && !room.is_ready(Seat::Guest));
+        }
+        s.loading = false;
+        assert!(s.poll(6505).is_none());
+        assert!(s.clients[1].as_ref().unwrap().lobby.last_result().is_some());
+        s.disconnect(0);
+        assert!(s.poll(6506).is_none());
+        let survivor = &s.clients[1].as_ref().unwrap().lobby;
+        assert_eq!(survivor.last_result(), None);
+        assert_eq!(survivor.profile(Seat::Host), s.manifest.profile);
+        assert!(!survivor.is_ready(Seat::Host));
+    }
+
+    #[test]
+    fn slow_load_and_cancel_reset_both_clients_and_reject_stale_results() {
+        let (mut s, tickets) = confirmed_pair();
         s.disconnect(0);
         let c = s.clients[1].as_mut().unwrap();
         assert!(!c.lobby.loading() && !c.lobby.is_ready(Seat::Guest));
