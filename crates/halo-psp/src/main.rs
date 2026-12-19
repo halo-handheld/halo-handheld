@@ -1480,13 +1480,15 @@ unsafe fn psp_main_inner() {
         bsp_vram_cap,
         &mut tex_pixel_ptrs,
     );
-    // Tier 3: Hand unused tail of `bsp_vram_slab` to `PropVramCache`!
+    // Tier 3: Statically pin hottest CLUT8 prop textures into spare `mission_vram` tail!
     persist::reset();
-    prop_renderer::set_vram_cache_region(
+    let prop_vram_used = prop_renderer::set_vram_cache_region(
         bsp_vram_ptr.add(bsp_vram_used_bytes),
         bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+        1u16 << (streamer.active_bsp & 15),
     );
-    let mut tex_vram_used_bytes: usize = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+    let mut tex_vram_used_bytes: usize = shared_assets.vram_used_bytes + bsp_vram_used_bytes + prop_vram_used;
+    sys::sceKernelDcacheWritebackAll();
 
     let mut last_sky_dome_abgr: u32 = 0xFFDC_B686;
     init_sky_dome(last_sky_dome_abgr);
@@ -1893,11 +1895,12 @@ unsafe fn psp_main_inner() {
                                     bsp_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs,
                                 );
                                 persist::reset();
-                                prop_renderer::set_vram_cache_region(
+                                let prop_vram_used = prop_renderer::set_vram_cache_region(
                                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                                    1u16,
                                 );
-                                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+                                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes + prop_vram_used;
                                 sys::sceKernelDcacheWritebackAll();
                                 streamer.reset_for_mission(m.code, bsp_base_len, 0);
                                 tile_is_far = [false; 256];
@@ -2101,11 +2104,12 @@ unsafe fn psp_main_inner() {
                 let new_bytes = streamer.active_bytes();
                 bsp_vram_used_bytes = upload_bsp_textures(new_bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
                 persist::reset();
-                prop_renderer::set_vram_cache_region(
+                let prop_vram_used = prop_renderer::set_vram_cache_region(
                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                    1u16 << (target_bsp & 15),
                 );
-                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes + prop_vram_used;
                 if let Some(nh) = parse_header(new_bytes) {
                     if let Some((ch, _, ctris)) = pack_collision(new_bytes, nh) {
                         base_view_cfg = ch.view_config;
@@ -2483,11 +2487,12 @@ unsafe fn psp_main_inner() {
                 bsp_vram_cap = mission_vram_cap.saturating_sub(shared_vram_tail);
                 bsp_vram_used_bytes = upload_bsp_textures(bytes, bsp_vram_ptr, bsp_vram_cap, &mut tex_pixel_ptrs);
                 persist::reset();
-                prop_renderer::set_vram_cache_region(
+                let prop_vram_used = prop_renderer::set_vram_cache_region(
                     bsp_vram_ptr.add(bsp_vram_used_bytes),
                     bsp_vram_cap.saturating_sub(bsp_vram_used_bytes),
+                    1u16 << (target_bsp & 15),
                 );
-                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes;
+                tex_vram_used_bytes = shared_assets.vram_used_bytes + bsp_vram_used_bytes + prop_vram_used;
                 sys::sceKernelDcacheWritebackAll();
                 streamer.reset_for_mission(m.code, len, target_bsp);
                 tile_is_far = [false; 256];

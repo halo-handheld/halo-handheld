@@ -14,11 +14,12 @@ use pack_format::prop_pack::{
     prop_placements, prop_texture_pixels, PROP_MODEL_BILLBOARD_LAST,
     prop_textures, prop_verts, PackPropModel, PackPropTex, PROP_BLEND_ADDITIVE,
     PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST, PROP_BLEND_SPECULAR, PROP_FLAG_NOT_PLACED_AUTO,
-    PROP_KIND_SCENERY, PROP_KIND_SKY, PROP_MODEL_BIPED, PROP_TEX_RGB565,
+    PROP_KIND_SCENERY, PROP_KIND_SKY, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_VEHICLE,
+    PROP_TEX_CLUT8_SWZ, PROP_TEX_RGB565,
 };
 use psp::sys::{
-    self, AlphaFunc, BlendFactor, BlendOp, DepthFunc, GuPrimitive, GuState, GuTexWrapMode,
-    IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4,
+    self, AlphaFunc, BlendFactor, BlendOp, ClutPixelFormat, DepthFunc, GuPrimitive, GuState,
+    GuTexWrapMode, IoOpenFlags, IoWhence, MatrixMode, MipmapLevel, ScePspFMatrix4,
     ScePspFVector4, TextureColorComponent, TextureEffect, TextureFilter, TextureLevelMode, TexturePixelFormat,
     VertexType,
 };
@@ -85,6 +86,11 @@ unsafe fn swizzle_prop_textures_in_place(buf: *mut u8, sz: usize) {
     let tmp = &mut *(&raw mut SWZ_BAND_TMP);
     for ti in 0..tex_count {
         let td = *(buf.add(tex_off + ti * tex_stride) as *const PackPropTex);
+        if td.fmt == PROP_TEX_CLUT8_SWZ {
+            // Already swizzled + mipmapped offline by `halo-cook` (zero load-time CPU cost!).
+            PROP_TEX_SWIZZLED[ti >> 6] |= 1u64 << (ti & 63);
+            continue;
+        }
         let w = td.width as usize;
         let h = td.height as usize;
         let doff = td.data_off as usize;
@@ -469,6 +475,7 @@ pub unsafe fn load_map_props(
         return (0, 0);
     }
     reset_static_skin_cache();
+    clear_vram_pins();
     swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
@@ -545,6 +552,7 @@ pub unsafe fn ensure_duel_prop_slab(min_bytes: usize) -> Option<&'static mut [u8
 /// Release any on-demand 32 MB multiplayer prop slab back to the PSP user partition.
 pub unsafe fn release_owned_prop_slab() {
     PROP_PACK.len = 0;
+    clear_vram_pins();
     if PROP_PACK.owned_uid.0 >= 0 {
         let _ = sys::sceKernelFreePartitionMemory(PROP_PACK.owned_uid);
         PROP_PACK.owned_uid = sys::SceUid(-1);
@@ -561,6 +569,7 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
         return false;
     }
     reset_static_skin_cache();
+    clear_vram_pins();
     swizzle_prop_textures_in_place(PROP_PACK.buf_ptr, sz);
     sys::sceKernelDcacheWritebackRange(PROP_PACK.buf_ptr as *const c_void, sz as u32);
     let slice = core::slice::from_raw_parts(PROP_PACK.buf_ptr as *const u8, sz);
@@ -649,9 +658,20 @@ fn mat4_to_psp(m: Mat4) -> ScePspFMatrix4 {
     }
 }
 
-/// Tier 3: Zero-alloc LRU eDRAM VRAM texture cache carved from spare `bsp_vram_slab` tail (`<= 16` x 32 KB slots).
-const MAX_PROP_VRAM_SLOTS: usize = 16;
-const PROP_VRAM_SLOT_BYTES: usize = 32 * 1024;
+/// Static load-time eDRAM VRAM pins for the hottest `PROP_TEX_CLUT8_SWZ` prop textures
+/// in the active BSP (populated ONCE while GE is idle on map load / BSP switch — zero mid-frame
+/// CPU/GE copy hazard, 349-510 Mpix/s eDRAM texture fillrate!).
+static mut PROP_VRAM_TEX_PTRS: [*const u8; 256] = [ptr::null(); 256];
+static mut PROP_VRAM_PINNED_COUNT: usize = 0;
+
+#[inline]
+unsafe fn clear_vram_pins() {
+    let vp = &raw mut PROP_VRAM_TEX_PTRS as *mut *const u8;
+    for i in 0..256 {
+        *vp.add(i) = ptr::null();
+    }
+    PROP_VRAM_PINNED_COUNT = 0;
+}
 
 #[derive(Clone, Copy)]
 struct VramSlot {
@@ -660,23 +680,10 @@ struct VramSlot {
     last_used_frame: u32,
 }
 
-struct PropVramCache {
-    base_ptr: *mut u8,
-    slot_count: usize,
-    clock: u32,
-    slots: [VramSlot; MAX_PROP_VRAM_SLOTS],
-}
-
-static mut PROP_VRAM_CACHE: PropVramCache = PropVramCache {
-    base_ptr: ptr::null_mut(),
-    slot_count: 0,
-    clock: 0,
-    slots: [VramSlot { tex_index: u16::MAX, last_used: 0, last_used_frame: 0 }; MAX_PROP_VRAM_SLOTS],
-};
-
-/// Hardware Trilinear Mipmap LRU cache for prop textures (Level 1 + Level 2) — eliminates distant
-/// sparkling/shimmering on trees, bushes, foliage, and rocks at zero pack-size cost!
-const MAX_MIP_SLOTS: usize = 208;
+/// Legacy fallback hardware Trilinear Mipmap cache for older 16-bit `props.hpak` files only.
+/// Modern `PROP_TEX_CLUT8_SWZ` packs embed pre-swizzled mip chains offline (`16` slots = 160 KB
+/// vs 208 slots = 2.08 MB -> saves 1.92 MiB of `.bss` RAM!).
+const MAX_MIP_SLOTS: usize = 16;
 const MIP1_MAX_BYTES: usize = 64 * 64 * 2; // 8192 bytes (Level 1 of 128x128)
 const MIP2_MAX_BYTES: usize = 32 * 32 * 2; // 2048 bytes (Level 2 of 128x128)
 const MIP_SLOT_BYTES: usize = MIP1_MAX_BYTES + MIP2_MAX_BYTES; // 10240 bytes (16-byte aligned)
@@ -918,6 +925,10 @@ unsafe fn prebuild_prop_mip_cache(bytes: &[u8]) {
         if built >= MAX_MIP_SLOTS {
             break;
         }
+        if td.fmt == PROP_TEX_CLUT8_SWZ {
+            // Pre-swizzled mip chain is already embedded inside `props.hpak`!
+            continue;
+        }
         let is_swz = ((PROP_TEX_SWIZZLED[ti >> 6] >> (ti & 63)) & 1) != 0;
         let w = td.width as usize;
         let h = td.height as usize;
@@ -953,29 +964,141 @@ unsafe fn prebuild_prop_mip_cache(bytes: &[u8]) {
     }
 }
 
-/// Configure (or reset) the spare eDRAM VRAM tail available for caching hot 128x128 prop textures.
-pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize) {
-    PROP_VRAM_CACHE.clock = 0;
-    let sp = &raw mut PROP_VRAM_CACHE.slots as *mut VramSlot;
-    for i in 0..MAX_PROP_VRAM_SLOTS {
-        (*sp.add(i)).tex_index = u16::MAX;
-        (*sp.add(i)).last_used = 0;
-        (*sp.add(i)).last_used_frame = 0;
-    }
+/// Statically pin the hottest `PROP_TEX_CLUT8_SWZ` prop textures for `cur_bsp_mask` into the
+/// unused tail of `mission_vram` ONCE while GE is idle (map load / BSP switch).
+/// Returns total eDRAM bytes uploaded so the caller can account for VRAM usage and flush D-cache.
+pub unsafe fn set_vram_cache_region(ptr: *mut u8, cap: usize, cur_bsp_mask: u16) -> usize {
+    clear_vram_pins();
     let pm = &raw mut PREV_PROP_DRAWN as *mut u64;
     for i in 0..16 {
         *pm.add(i) = 0;
     }
-    if ptr.is_null() || cap < PROP_VRAM_SLOT_BYTES {
-        PROP_VRAM_CACHE.base_ptr = ptr::null_mut();
-        PROP_VRAM_CACHE.slot_count = 0;
-        return;
+    if ptr.is_null() || cap < 4096 {
+        return 0;
     }
-    let aligned = ((ptr as usize) + 15) & !15;
-    let waste = aligned - (ptr as usize);
+    let bytes = loaded_prop_bytes();
+    let Some(hdr) = parse_prop_header(bytes) else {
+        return 0;
+    };
+    let models = prop_models(bytes, hdr);
+    let textures = prop_textures(bytes, hdr);
+    let placements = prop_placements(bytes, hdr);
+    let tex_n = textures.len().min(256);
+    if tex_n == 0 {
+        return 0;
+    }
+
+    static mut MODEL_USES: [u16; 256] = [0; 256];
+    static mut TEX_SCORES: [u32; 256] = [0; 256];
+    let mu = &mut *(&raw mut MODEL_USES);
+    let ts = &mut *(&raw mut TEX_SCORES);
+    for v in mu.iter_mut() {
+        *v = 0;
+    }
+    for v in ts.iter_mut() {
+        *v = 0;
+    }
+
+    for pl in placements {
+        if pl.kind == PROP_KIND_SKY || (pl.bsp_mask & cur_bsp_mask) == 0 {
+            continue;
+        }
+        let mi = pl.model_index as usize;
+        if mi < models.len().min(256) {
+            mu[mi] = mu[mi].saturating_add(1);
+        }
+    }
+    for &pmi in &hdr.pickup_model_idx {
+        let mi = pmi as usize;
+        if mi < models.len().min(256) && mu[mi] == 0 {
+            mu[mi] = 1;
+        }
+    }
+    for (mi, md) in models.iter().enumerate().take(256) {
+        if (md.flags & pack_format::prop_pack::PROP_MODEL_SKY) != 0 {
+            continue;
+        }
+        let is_hero = (md.flags & (PROP_MODEL_BIPED | PROP_MODEL_VEHICLE | PROP_MODEL_AIRCRAFT)) != 0;
+        let uses = mu[mi] as u32;
+        if uses == 0 && !is_hero {
+            continue;
+        }
+        let w = if uses > 0 {
+            uses.min(64) * 4 + if is_hero { 24 } else { 0 }
+        } else {
+            4
+        };
+        let max_lod = (md.lod_count as usize).clamp(1, 2);
+        for lod in 0..max_lod {
+            for part in prop_lod_parts(bytes, md, lod) {
+                let ti = part.tex_index as usize;
+                if ti < tex_n {
+                    ts[ti] = ts[ti].saturating_add(w).min(4096);
+                }
+            }
+        }
+    }
+
+    let aligned_base = ((ptr as usize) + 15) & !15;
+    let waste = aligned_base - (ptr as usize);
     let usable = cap.saturating_sub(waste);
-    PROP_VRAM_CACHE.base_ptr = aligned as *mut u8;
-    PROP_VRAM_CACHE.slot_count = (usable / PROP_VRAM_SLOT_BYTES).min(MAX_PROP_VRAM_SLOTS);
+    let vram_base = aligned_base as *mut u8;
+    let mut used = 0usize;
+    let mut pinned = 0usize;
+
+    // Pass 0: pack <= 32 KB hot prop textures first (64x64 / 128x128 mipmapped scenery, trees, rocks, crates);
+    // Pass 1: fill any leftover eDRAM tail with larger > 32 KB hero textures (e.g. 256x256 Master Chief armor).
+    for pass in 0..2u8 {
+        loop {
+            let mut best_ti = usize::MAX;
+            let mut best_val = 0u32;
+            let mut best_len = 0usize;
+            for ti in 0..tex_n {
+                if !PROP_VRAM_TEX_PTRS[ti].is_null() || ts[ti] == 0 {
+                    continue;
+                }
+                let td = &textures[ti];
+                if td.fmt != PROP_TEX_CLUT8_SWZ || td.data_len <= 1024 {
+                    continue;
+                }
+                let pix_len = (td.data_len as usize) - 1024;
+                if pass == 0 && pix_len > 32 * 1024 {
+                    continue;
+                }
+                let aligned_off = (used + 15) & !15;
+                if aligned_off + pix_len > usable {
+                    continue;
+                }
+                let kb = ((pix_len + 1023) >> 10).max(1) as u32;
+                let val = (ts[ti] << 6) / kb;
+                if val > best_val {
+                    best_val = val;
+                    best_ti = ti;
+                    best_len = pix_len;
+                }
+            }
+            if best_ti == usize::MAX {
+                break;
+            }
+            let td = &textures[best_ti];
+            let Some(px) = prop_texture_pixels(bytes, td) else {
+                ts[best_ti] = 0;
+                continue;
+            };
+            if px.len() < 1024 + best_len {
+                ts[best_ti] = 0;
+                continue;
+            }
+            let aligned_off = (used + 15) & !15;
+            let dst = vram_base.add(aligned_off);
+            ptr::copy_nonoverlapping(px.as_ptr().add(1024), dst, best_len);
+            PROP_VRAM_TEX_PTRS[best_ti] = dst as *const u8;
+            used = aligned_off + best_len;
+            pinned += 1;
+        }
+    }
+    PROP_VRAM_PINNED_COUNT = pinned;
+    waste + used
 }
 
 #[inline]
@@ -983,50 +1106,74 @@ unsafe fn bind_prop_tex(bytes: &[u8], td: &PackPropTex, tex_index: u16) {
     let Some(px) = prop_texture_pixels(bytes, td) else {
         return;
     };
+    if td.fmt == PROP_TEX_CLUT8_SWZ {
+        if px.len() <= 1024 {
+            return;
+        }
+        const MIP_LVLS: [MipmapLevel; 5] = [
+            MipmapLevel::None,
+            MipmapLevel::Level1,
+            MipmapLevel::Level2,
+            MipmapLevel::Level3,
+            MipmapLevel::Level4,
+        ];
+        let pal_ptr = px.as_ptr() as *const c_void;
+        let ti_u = tex_index as usize;
+        let vram_p = if ti_u < 256 { PROP_VRAM_TEX_PTRS[ti_u] } else { ptr::null() };
+        let pix_base = if !vram_p.is_null() { vram_p } else { px.as_ptr().add(1024) };
+        let pix_len = px.len() - 1024;
+
+        let want_mips = (td.mip_count as usize).clamp(1, 5);
+        let mut valid_mips = 0usize;
+        let mut off = 0usize;
+        let mut mw = td.width as usize;
+        let mut mh = td.height as usize;
+        while valid_mips < want_mips && mw >= 16 && mh >= 8 {
+            let lvl_bytes = mw * mh;
+            if off + lvl_bytes > pix_len {
+                break;
+            }
+            off += lvl_bytes;
+            valid_mips += 1;
+            mw >>= 1;
+            mh >>= 1;
+        }
+        if valid_mips == 0 {
+            return;
+        }
+        sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
+        sys::sceGuClutLoad(32, pal_ptr);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+        if valid_mips > 1 {
+            sys::sceGuTexMode(TexturePixelFormat::PsmT8, (valid_mips - 1) as i32, 0, 1);
+            sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.6);
+            sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
+            let mut loff = 0usize;
+            let mut w = td.width as usize;
+            let mut h = td.height as usize;
+            for lvl in 0..valid_mips {
+                sys::sceGuTexImage(MIP_LVLS[lvl], w as i32, h as i32, w as i32, pix_base.add(loff) as *const c_void);
+                loff += w * h;
+                w >>= 1;
+                h >>= 1;
+            }
+        } else {
+            sys::sceGuTexMode(TexturePixelFormat::PsmT8, 0, 0, 1);
+            sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+            sys::sceGuTexImage(MipmapLevel::None, td.width as i32, td.height as i32, td.width as i32, pix_base as *const c_void);
+        }
+        return;
+    }
+
     let is_565 = td.fmt == PROP_TEX_RGB565;
     let fmt = if is_565 {
         TexturePixelFormat::Psm5650
     } else {
         TexturePixelFormat::Psm4444
     };
-    // Change 6: Frame-safe LRU eDRAM cache! Never evict a slot already used earlier in the current GE frame;
-    // on a same-frame miss, read that frame's texture directly from main memory (`px.as_ptr()`) and still draw!
     let cur_frame = crate::persist::frame_number();
-    let mut tex_ptr = px.as_ptr() as *const c_void;
-    // Real PSP-3000 (`real-hw-gotchas.md` §1a): never copy textures into cached VRAM mid-frame
-    // (causes GE read/write freeze hazard with 0 FPS win); GE samples 16B-aligned main RAM + mip cache cleanly!
-    let sc = 0usize;
-    if sc > 0 && px.len() <= PROP_VRAM_SLOT_BYTES && !PROP_VRAM_CACHE.base_ptr.is_null() {
-        PROP_VRAM_CACHE.clock = PROP_VRAM_CACHE.clock.wrapping_add(1);
-        let clk = PROP_VRAM_CACHE.clock;
-        let mut hit_slot: Option<usize> = None;
-        let mut evict_slot: Option<usize> = None;
-        let mut lru_clk = u32::MAX;
-        for i in 0..sc {
-            let sl = PROP_VRAM_CACHE.slots[i];
-            if sl.tex_index == tex_index {
-                hit_slot = Some(i);
-                break;
-            }
-            if sl.tex_index == u16::MAX {
-                evict_slot = Some(i);
-                lru_clk = 0;
-            } else if sl.last_used_frame != cur_frame && sl.last_used < lru_clk {
-                lru_clk = sl.last_used;
-                evict_slot = Some(i);
-            }
-        }
-        if let Some(hi) = hit_slot {
-            PROP_VRAM_CACHE.slots[hi].last_used = clk;
-            PROP_VRAM_CACHE.slots[hi].last_used_frame = cur_frame;
-            tex_ptr = PROP_VRAM_CACHE.base_ptr.add(hi * PROP_VRAM_SLOT_BYTES) as *const c_void;
-        } else if let Some(ei) = evict_slot {
-            let dst = PROP_VRAM_CACHE.base_ptr.add(ei * PROP_VRAM_SLOT_BYTES);
-            ptr::copy_nonoverlapping(px.as_ptr(), dst, px.len());
-            PROP_VRAM_CACHE.slots[ei] = VramSlot { tex_index, last_used: clk, last_used_frame: cur_frame };
-            tex_ptr = dst as *const c_void;
-        }
-    }
+    let tex_ptr = px.as_ptr() as *const c_void;
 
     let w = td.width as usize;
     let h = td.height as usize;

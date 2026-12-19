@@ -26,7 +26,7 @@ use pack_format::prop_pack::{
     PROP_KIND_SKY, PROP_KIND_WEAPON, PROP_MODEL_AIRCRAFT, PROP_MODEL_BIPED, PROP_MODEL_CRASH_POD, PROP_MODEL_DOUBLE_LEAF,
     PROP_MODEL_BILLBOARD_LAST, PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE,
     PackPropLod, MAX_PROP_LODS, PROP_PACK_MAGIC,
-    PROP_PACK_VERSION, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
+    PROP_PACK_VERSION, PROP_TEX_CLUT8_SWZ, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
     WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_ROCKET, WEAP_SUB_SNIPER,
 };
 
@@ -304,7 +304,8 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     let mut out = vec![0u8; core::mem::size_of::<PropPackHeader>()];
     align16(&mut out);
 
-    // Deduplicated textures (`64x64` compact 16-bit for crisp look + tiny PSP RAM)
+    // Deduplicated pre-swizzled mipmapped CLUT8 textures (8-bit indexed + full 32-bit RGBA8888 CLUT:
+    // 2x smaller than 16-bit, zero runtime swizzle/mip CPU, 349-510 Mpix/s PSP-3000 GE fillrate!).
     let mut textures: Vec<PackPropTex> = Vec::new();
     let mut tex_keys: Vec<String> = Vec::new();
 
@@ -316,25 +317,50 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         rgba: &[u8],
         w: u32,
         h: u32,
-        fmt: u16,
+        fallback_fmt: u16,
+        want_mips: bool,
+        alpha_cutout: bool,
     ) -> u16 {
         if let Some(pos) = tex_keys.iter().position(|k| k == key) {
             return pos as u16;
         }
-        let raw = if fmt == PROP_TEX_RGB565 {
+        align16(out);
+        let off = out.len() as u32;
+        if w >= 16 && h >= 8 && w.is_power_of_two() && h.is_power_of_two() {
+            let (ct, _) = if want_mips {
+                crate::texture::cook_texture_clut8_mipmapped(rgba, w, h, w as u16, h as u16, alpha_cutout)
+            } else {
+                crate::texture::cook_texture_clut8(rgba, w, h, w as u16, h as u16)
+            };
+            for &entry in &ct.palette_abgr {
+                out.extend_from_slice(&entry.to_le_bytes());
+            }
+            out.extend_from_slice(&ct.swizzled_pixels);
+            let data_len = (1024 + ct.swizzled_pixels.len()) as u32;
+            let idx = textures.len() as u16;
+            textures.push(PackPropTex {
+                width: w as u16,
+                height: h as u16,
+                fmt: PROP_TEX_CLUT8_SWZ,
+                mip_count: ct.mip_count as u16,
+                data_off: off,
+                data_len,
+            });
+            tex_keys.push(key.to_string());
+            return idx;
+        }
+        let raw = if fallback_fmt == PROP_TEX_RGB565 {
             rgba_to_psm5650(rgba)
         } else {
             rgba_to_psm4444(rgba)
         };
-        align16(out);
-        let off = out.len() as u32;
         out.extend_from_slice(&raw);
         let idx = textures.len() as u16;
         textures.push(PackPropTex {
             width: w as u16,
             height: h as u16,
-            fmt,
-            _pad: 0,
+            fmt: fallback_fmt,
+            mip_count: 0,
             data_off: off,
             data_len: raw.len() as u32,
         });
@@ -351,7 +377,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             px[2] = 152;
             px[3] = 255;
         }
-        add_tex(&mut out, &mut textures, &mut tex_keys, "__prop_fallback", &rgba, 32, 32, PROP_TEX_RGB565)
+        add_tex(&mut out, &mut textures, &mut tex_keys, "__prop_fallback", &rgba, 32, 32, PROP_TEX_RGB565, true, false)
     };
 
     // Deduplicated prop models
@@ -608,7 +634,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     || (is_human_hero && (slow.contains("face_johnson") || (slow.contains("captain") && slow.contains("face"))))
                 {
                     (256, 256)
-                } else if is_hero_tex {
+                } else if is_hero_tex || bm.width >= 128 || bm.height >= 128 {
                     (128, 128)
                 } else {
                     (64, 64)
@@ -833,15 +859,18 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         }
                     }
                 }
+                let want_mips = !is_sky_model;
+                let alpha_cutout = blend == PROP_BLEND_ALPHA_TEST;
+                let mip_tag = if want_mips { 'm' } else { 'n' };
                 let tkey = if is_crewman && slow.contains("crewman_body") && !slow.contains("flesh") {
-                    format!("p{}x{}_v{}_{}_{}", tex_w, tex_h, variant_number.rem_euclid(4), blend, sh.path.to_ascii_lowercase())
+                    format!("p{}{}x{}_v{}_{}_{}", mip_tag, tex_w, tex_h, variant_number.rem_euclid(4), blend, sh.path.to_ascii_lowercase())
                 } else {
-                    format!("p{}x{}_{}_{}", tex_w, tex_h, blend, sh.path.to_ascii_lowercase())
+                    format!("p{}{}x{}_{}_{}", mip_tag, tex_w, tex_h, blend, sh.path.to_ascii_lowercase())
                 };
                 if is_foliage_bb {
                     shader_bb_rgba.push(Some((tex_w as u32, tex_h as u32, rgba.clone())));
                 }
-                add_tex(out, textures, tex_keys, &tkey, &rgba, tex_w, tex_h, fmt)
+                add_tex(out, textures, tex_keys, &tkey, &rgba, tex_w, tex_h, fmt, want_mips, alpha_cutout)
             } else {
                 if is_foliage_bb {
                     shader_bb_rgba.push(None);
@@ -1363,7 +1392,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let bb_opaque = bb_rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
                 if bb_opaque >= 24 {
                     let bb_key = format!("bb64_{}", cache_key);
-                    let bb_tex = add_tex(out, textures, tex_keys, &bb_key, &bb_rgba, 64, 64, PROP_TEX_RGBA4444);
+                    let bb_tex = add_tex(out, textures, tex_keys, &bb_key, &bb_rgba, 64, 64, PROP_TEX_RGBA4444, true, true);
                     // 2-triangle upright quad spanning [-1..+1] X and [-1..+1] Z at Y=0
                     let qv = |x: i16, z: i16, u: i16, v: i16| PackPropVert {
                         u,

@@ -56,6 +56,9 @@ pub const PROP_BLEND_SPECULAR: u8 = 4;
 
 pub const PROP_TEX_RGB565: u16 = 0;
 pub const PROP_TEX_RGBA4444: u16 = 1;
+/// Pre-swizzled PSP `PsmT8` (CLUT8) texture with full 32-bit `ABGR8888` palette:
+/// layout at `data_off` is `[1024 B ABGR8888 CLUT][swizzled mip0..mip_{mip_count-1}]`.
+pub const PROP_TEX_CLUT8_SWZ: u16 = 2;
 
 pub const PROP_FLAG_NOT_PLACED_AUTO: u16 = 1 << 0;
 pub const PROP_FLAG_SOLID_DOOR: u16 = 1 << 1;
@@ -212,7 +215,8 @@ pub struct PackPropTex {
     pub width: u16,
     pub height: u16,
     pub fmt: u16,
-    pub _pad: u16,
+    /// Number of pre-swizzled mip levels for `PROP_TEX_CLUT8_SWZ` (`1..=5`), or `0` for legacy 16-bit textures.
+    pub mip_count: u16,
     pub data_off: u32,
     pub data_len: u32,
 }
