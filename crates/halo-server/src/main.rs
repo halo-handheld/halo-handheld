@@ -388,6 +388,8 @@ fn serve(bind: String, packs: PathBuf, rules: Rules) -> Result<(), String> {
     let mut game = None;
     #[cfg(test)]
     let mut first = true;
+    #[cfg(test)]
+    let crossing = std::env::var_os("HALO_PAIR_CROSSING").is_some();
     loop {
         let now = origin.elapsed().as_millis() as u32;
         arena
@@ -414,10 +416,18 @@ fn serve(bind: String, packs: PathBuf, rules: Rules) -> Result<(), String> {
             }));
             let nonce = now.wrapping_add(arena.seed);
             #[cfg(test)]
-            let nonce = if first { match_check::SEED } else { nonce };
+            let nonce = if crossing {
+                match_check::CROSSING_SEED
+            } else if first {
+                match_check::SEED
+            } else {
+                nonce
+            };
             game = Some(Round::new(duel, tickets, nonce));
             #[cfg(test)]
-            if first {
+            if crossing {
+                game.as_mut().unwrap().crossing = true;
+            } else if first {
                 game.as_mut().unwrap().pads = Some(match_check::Pads::new(&bsp, &props));
                 first = false;
             }

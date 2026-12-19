@@ -78,6 +78,8 @@ pub struct Round<'a> {
     done: [bool; 2],
     result_wait: u32,
     #[cfg(test)]
+    pub crossing: bool,
+    #[cfg(test)]
     pub pads: Option<crate::match_check::Pads<'a>>,
 }
 pub enum Step {
@@ -106,6 +108,8 @@ impl<'a> Round<'a> {
             results: None,
             done: [false; 2],
             result_wait: 0,
+            #[cfg(test)]
+            crossing: false,
             #[cfg(test)]
             pads: None,
         }
@@ -246,6 +250,17 @@ impl<'a> Round<'a> {
         }
         let tick = self.duel.world().tick_count;
         let b = &self.duel.world().bipeds;
+        #[cfg(test)]
+        if self.crossing {
+            if let Some(Body::Snapshot { players, .. }) = self.duel.snapshot_body(None) {
+                let [x, y, z] = players[1].position;
+                let shots = players[0].shots;
+                println!(
+                    "Cross {tick} {x} {y} {z} {} {} {}",
+                    shots.fired, shots.hits, players[1].deaths
+                );
+            }
+        }
         let totals = |i: usize| {
             RoundResult::from_totals(
                 self.tickets[i],

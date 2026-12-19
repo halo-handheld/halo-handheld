@@ -27,14 +27,20 @@ def detect_lan_ip():
 def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
     root = Path(repo) / 'target' / 'ppsspp-pair'
     sticks = [root / name for name in ('host', 'guest')]
-    games = [stick / 'PSP/GAME/HALO' for stick in sticks]
+    title = 'CROSSING' if args.action.startswith('crossing-') else 'HALO'
+    games = [stick / 'PSP/GAME' / title for stick in sticks]
     if args.action == 'finish-clip':
         finish_clip(root)
         return
-    if args.action in ('prepare', 'build'):
+    if args.action in ('prepare', 'build', 'crossing-build', 'crossing-check'):
         build(args, games[0])
         games[1].mkdir(parents=True, exist_ok=True)
         shutil.copy2(games[0] / 'EBOOT.PBP', games[1])
+        if args.action.startswith('crossing-'):
+            if args.action == 'crossing-check':
+                check_temp()
+                dedicated_pair(args, repo, sticks, emulator)
+            return
         if args.action == 'build':
             return
         source = Path(installed) / 'packs'
@@ -387,8 +393,13 @@ def dedicated_pair(args, repo, sticks, emulator):
     with path.open('w') as out:
         command = ['target/release/halo-server', '--bind', address, '--map', args.map]
         env = os.environ.copy()
-        if args.action == 'finish-check':
+        if args.action in ('finish-check', 'crossing-check'):
             command = [args.test_server, '--ignored', '--exact', 'match_check::live_pair', '--nocapture']
+            env.pop('HALO_PAIR_CROSSING', None)
+            if args.action == 'crossing-check':
+                env['HALO_PAIR_CROSSING'] = '1'
+                for f in files:
+                    f.with_name('crossing.bin').unlink(missing_ok=True)
             env.update(HALO_PAIR_PORT=str(args.port), RUST_MIN_STACK=str(16 << 20))
         proc = subprocess.Popen(command, env=env, cwd=repo, stdout=out, stderr=subprocess.STDOUT)
         try:
@@ -398,7 +409,8 @@ def dedicated_pair(args, repo, sticks, emulator):
             print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
             from pair_wan import routes
             with routes(address, args.rtt_ms[:len(files)], args.loss_pct,
-                        play_delays=args.play_rtt_ms, lose_result_ack=args.action == 'finish-check') as endpoints:
+                        play_delays=args.play_rtt_ms, runner_burst=args.runner_burst,
+                        lose_result_ack=args.action == 'finish-check') as endpoints:
                 for f, endpoint in zip(files, endpoints):
                     f.write_text(endpoint + '\n0\n', encoding='ascii')
                 launch(args, sticks, emulator, dedicated=True)
@@ -417,7 +429,7 @@ def dedicated_pair(args, repo, sticks, emulator):
 
 def launch(args, sticks, emulator, dedicated=False):
     automated = args.action not in ('run', 'dedicated', 'server-lan')
-    title = 'LINKCHECK' if args.action == 'probe' else 'HALO'
+    title = {'probe': 'LINKCHECK', 'crossing-check': 'CROSSING'}.get(args.action, 'HALO')
     processes = []
     sockets = []
     try:
@@ -527,7 +539,7 @@ def check(args, sticks, sockets, prefix=''):
         time.sleep(6)
         snap('probe')
         return
-    if args.action in ('server-check', 'finish-check'):
+    if args.action in ('server-check', 'finish-check', 'crossing-check'):
         for i in (0, 1):
             tap(i, 'down', 'down', 'cross')
         snap('menu')
@@ -567,6 +579,10 @@ def check(args, sticks, sockets, prefix=''):
     time.sleep(2.2)
     snap('countdown')
     time.sleep(3.6)
+    if args.action == 'crossing-check':
+        from pair_crossing import run
+        run(sticks, sockets, request, snap, args.runner_burst)
+        return
     snap('playing')
     if args.action == 'finish-check':
         finish_check(sticks, sockets, tap, snap)

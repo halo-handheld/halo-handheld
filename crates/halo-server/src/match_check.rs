@@ -7,8 +7,9 @@ use halo_sim::{
 };
 use pack_format::PackNavNode;
 
-// Repeatable set of ordinary rated Slayer starts with routes through Battle Creek.
-pub const SEED: u32 = 39;
+// Ordinary rated Slayer starts with traversable routes on both the private
+// PPSSPP Battle Creek pack and the updated detail-map cook.
+pub const SEED: u32 = 10;
 
 pub struct Pads<'a> {
     col: CollisionWorld<'a>,
@@ -17,6 +18,7 @@ pub struct Pads<'a> {
     last: [u16; 2],
     respawns: [u16; 2],
     dead: [bool; 2],
+    near_ticks: [u16; 2],
 }
 
 impl<'a> Pads<'a> {
@@ -33,6 +35,7 @@ impl<'a> Pads<'a> {
             last: [0; 2],
             respawns: [0; 2],
             dead: [false; 2],
+            near_ticks: [0; 2],
         }
     }
 
@@ -42,6 +45,7 @@ impl<'a> Pads<'a> {
             let me = &b[i];
             let them = &b[1 - i];
             if me.health <= 0. || them.health <= 0. {
+                self.near_ticks[i] = 0;
                 return Movement::default();
             }
             let visible = check_wall_segment(me.eye_pos(), them.eye_pos(), self.col).is_none();
@@ -66,12 +70,33 @@ impl<'a> Pads<'a> {
             // Give both seats a death and a respawn. Never award a point here.
             let attack = i == usize::from(b[1].kills == 0);
             let close = visible && distance < 0.85;
+            // After five seconds near the same ledge, step sideways along
+            // it for a second. A wall can block sight in only one direction.
+            let near = (me.pos[0] - them.pos[0]).hypot(me.pos[1] - them.pos[1]) < 1.5;
+            let stuck = &mut self.near_ticks[i];
+            *stuck = match *stuck {
+                180.. => 0,
+                150.. => *stuck + 1,
+                _ if near => *stuck + 1,
+                _ => 0,
+            };
+            let escape = *stuck >= 150;
             Movement {
                 yaw: (turn * 1650.).clamp(-127., 127.) as i8,
                 pitch: (pitch * 1700.).clamp(-127., 127.) as i8,
-                forward: if close || turn.abs() > 1.0 { 0 } else { 127 },
+                forward: if escape || close || turn.abs() > 1.0 {
+                    0
+                } else {
+                    127
+                },
                 jump: (!visible || (them.pos[2] - me.pos[2]).abs() > 0.45) && tick % 43 == 0,
-                right: if !visible && tick % 90 < 30 { 96 } else { 0 },
+                right: if escape {
+                    127
+                } else if !visible && tick % 90 < 30 {
+                    96
+                } else {
+                    0
+                },
                 change_weapon: me.weapons[me.active_weapon as usize].mag_ammo == 0
                     && me.weapons[me.active_weapon as usize].reserve_ammo == 0
                     && tick % 15 == 0,
@@ -179,7 +204,9 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
             break;
         }
     }
-    let results = round.results.unwrap();
+    let results = round
+        .results
+        .expect("test players must reach the score limit within 5400 ticks");
     assert_eq!(results[1].kills, [15, 1]);
     assert_eq!(results[0].kills, [1, 15]);
     assert_eq!(results[0].deaths, [15, 1]);
@@ -246,7 +273,7 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
 }
 
 #[test]
-#[ignore = "requires two live PPSSPP clients via tools/dev.py pair finish-check"]
+#[ignore = "requires two live PPSSPP clients via tools/dev.py pair finish-check or crossing-check"]
 fn live_pair() {
     let port: u16 = std::env::var("HALO_PAIR_PORT").unwrap().parse().unwrap();
     serve(
@@ -255,4 +282,53 @@ fn live_pair() {
         Rules::DUEL,
     )
     .unwrap();
+}
+
+// Ordinary rated Slayer starts facing a short crossing lane.
+pub const CROSSING_SEED: u32 = 336;
+
+#[test]
+fn dedicated_crossing_lane() {
+    let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+        return;
+    };
+    let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
+    let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
+    let mut world = World::new([0.; 3], 0.);
+    let mut d = Duel::from_map(&mut world, Rules::DUEL, Seat::Host, &bsp, &props).unwrap();
+    assert_eq!(d.dedicated_starts(CROSSING_SEED), [9, 21]);
+    let mut history = halo_sim::multiplayer::ShotHistory::default();
+    let mut left = false;
+    let mut right = false;
+    for tick in 0..52 {
+        let forward = match tick {
+            20..=35 => 127,
+            36..=51 => -127,
+            _ => 0,
+        };
+        let frame = Frame {
+            tick,
+            host: Movement {
+                fire: tick >= 20,
+                ..Default::default()
+            },
+            guest: Movement {
+                forward,
+                ..Default::default()
+            },
+        };
+        d.advance_with_history(frame, &mut history, [4, 4]).unwrap();
+        let b = &d.world().bipeds;
+        let lateral = b[1].pos[0] - b[0].pos[0];
+        left |= lateral < -0.34;
+        right |= lateral > 0.34;
+    }
+    assert!(left && right);
+    let Some(play::Body::Snapshot { players, .. }) = d.snapshot_body(None) else {
+        panic!()
+    };
+    let shots = players[0].shots;
+    assert!(shots.hits > 0 && shots.fired > shots.hits);
+    assert_eq!(players[1].deaths, 0);
+    assert_eq!(d.world().wall_crossings, 0);
 }

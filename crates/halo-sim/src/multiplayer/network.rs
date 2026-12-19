@@ -95,6 +95,8 @@ pub struct NetworkDuel<'a> {
     last_accepted: Option<u32>,
     held: Movement,
     next_input: u32,
+    #[cfg(feature = "duel-trace")]
+    corrected: Option<(u32, [f32; 3])>,
     pending: Movement,
     guest_frame_open: bool,
     result: Option<RoundResult>,
@@ -117,6 +119,8 @@ impl<'a> PreparedDuel<'a> {
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
+            #[cfg(feature = "duel-trace")]
+            corrected: None,
             next_input: 0, pending: Movement::default(), guest_frame_open: false, motion: Default::default(), lead_check: 0,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             result: None, result_acked: false, last_result_tx: None,
@@ -227,6 +231,12 @@ impl Driver for NetworkDuel<'_> {
                         self.lead_check = tick;
                     }
                 }
+                // Compare against the previous render at exactly its prediction
+                // tick, before scheduling new movement. Skip overtaken cursors.
+                #[cfg(feature = "duel-trace")]
+                if !first && self.next_input.wrapping_sub(tick) <= self.lead + SLACK {
+                    self.corrected = Some((self.next_input, self.presentation(Seat::Guest, now).position));
+                }
                 let target = tick.wrapping_add(self.lead);
                 if first || newer(target, self.next_input) { self.next_input = target; }
             }
@@ -310,6 +320,12 @@ impl NetworkDuel<'_> {
 
     pub fn phase(&self) -> PlayPhase { self.phase }
     pub fn world(&self) -> &World { self.duel.world() }
+    #[cfg(feature = "duel-trace")]
+    pub fn trace_view(&self) -> (u32, Option<(u32, [f32; 3])>, u16, u16) {
+        let shots = self.duel.humans[slot(Seat::Guest)].shots;
+        (self.next_input, self.corrected, shots.fired, shots.hits)
+    }
+
     pub fn last_accepted(&self) -> Option<u32> { self.last_accepted }
 
     pub fn result(&self) -> Option<RoundResult> { self.result }

@@ -74,6 +74,27 @@ Both clients start with 50 ms of added round-trip delay. At the first snapshot f
 
 The emulator check verifies input delivery, firing and reconnection. The separate `python3 tools/dev.py test dedicated_` tests include moving targets with and without cover, both shooting directions, packet bursts, prediction and timing recovery. Neither check measures how aiming feels on a physical PSP.
 
+### Measure shots against a moving player
+
+After `pair prepare`, run one Battle Creek check at a time. The second command also drops six consecutive input packets from the runner.
+
+```sh
+python3 tools/dev.py pair crossing-check --port 27420 --rtt-ms 50 100 --loss-pct 2
+python3 tools/dev.py pair crossing-check --port 27421 --rtt-ms 50 100 --loss-pct 2 --runner-burst
+```
+
+The launcher builds a diagnostic game in `target/ppsspp-pair/build` and copies it to each private profile under `PSP/GAME/CROSSING`. It reads the prepared HALO packs. The normal game and the build used for PSP installation stay separate. The loopback test server selects ordinary Slayer starts 9 and 21 with seed 336. Both PPSSPP instances receive ordinary controller presses in parallel. One player keeps the assault rifle aimed across the lane and the other walks back and forth. No server controller supplies actions. Keep the default controls for this check.
+
+The runner burst drops six consecutive outgoing input packets starting at the first movement. This lasts longer than the built-in resend history. The burst check requires a measurable correction. Both checks require a visible crossing, hits on a moving opponent, misses, matching shooter and server totals, and at least ten samples of position reconciliation. The clients store render data in RAM and save once on pause. Screenshots are taken outside the measured interval.
+
+Look under `target/ppsspp-pair` for the following files. Save them before the next run.
+
+- `crossing-shots.csv` records shots up to and including the first kill. Each row compares the last rendered target before the control sample with the server position at the firing tick and at the rewind tick. Lateral offsets are signed distances from the shooter's horizontal aim line. Errors are 3D distances in world units. A moving target travels more than 0.01 world units during the tick ending at the rewind position.
+- `crossing-corrections.csv` measures how far the runner's predicted position changed after receiving a new snapshot, replaying to the same prediction tick before new controls. It skips frames where the server already passed that tick and excludes respawns.
+- `server.log` contains per-tick positions and cumulative firing and hit counters. Each profile's `PSP/GAME/HALO/crossing.bin` holds its render samples. The final counters include any shots after a kill, so they can exceed the number of rows in the first-life report.
+
+The distance comparison measures alignment with the displayed target. It does not simulate a second match with rewind disabled or determine whether any individual miss was caused by the network. Weapon spread, aim assist and the target's path still affect results.
+
 ### Play through a complete first-to-15 test
 
 After preparing both private clients, run the following from the repository root.

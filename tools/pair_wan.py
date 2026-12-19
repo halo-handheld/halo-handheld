@@ -9,8 +9,8 @@ from time import monotonic
 
 
 @contextmanager
-def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
-    if play_delays is None and not any(delays) and not loss and not lose_result_ack:
+def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_result_ack=False):
+    if not runner_burst and play_delays is None and not any(delays) and not loss and not lose_result_ack:
         yield [address] * len(delays)
         return
     host, port = address.split(':')
@@ -18,6 +18,7 @@ def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
         raise ValueError('WAN simulation requires the local dedicated server')
     server = (host, int(port))
     stop = Event()
+    burst_complete = Event()
     errors = []
     switched = [False] * len(delays)
     lost_acks = [False] * len(delays)
@@ -26,6 +27,7 @@ def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
         # Each player needs a stable upstream endpoint. On rejoin PPSSPP
         # can change its own source port. Keep queued replies on the old port.
         client = None
+        burst = 0
         queue = deque()
         random = [Random(27400 + 2 * role + direction) for direction in (0, 1)]
         total, dropped = [0, 0], [0, 0]
@@ -61,6 +63,17 @@ def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
                     dropped[downstream] += 1
                     print(f'[wan] Dropped first result acknowledgment from player {role+1}', flush=True)
                     continue
+                # First nonzero forward axis in the runner's newest 6-byte
+                # sample. Outlast the three-packet history and held axes.
+                if (runner_burst and role == 1 and not downstream and burst < 6
+                        and payload[14:20] == b'HPGM\x01\x03' and len(payload) >= 52
+                        and (burst or payload[46])):
+                    burst += 1
+                    dropped[downstream] += 1
+                    if burst == 6:
+                        burst_complete.set()
+                        print('[wan] Dropped six consecutive runner inputs', flush=True)
+                    continue
                 if random[downstream].randrange(100) < loss:
                     dropped[downstream] += 1
                     continue
@@ -89,6 +102,8 @@ def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
                 thread.join()
         if errors:
             raise errors[0]
+        if runner_burst and not burst_complete.is_set():
+            raise SystemExit('Did not see six runner input packets')
         if play_delays is not None and not all(switched):
             raise SystemExit('Did not observe the RTT change for both clients')
         if lose_result_ack and not all(lost_acks):

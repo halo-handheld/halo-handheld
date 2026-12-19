@@ -145,8 +145,10 @@ def cmd_probe(_args):
 
 def cmd_build(_args, destination=None):
     check_temp(enforce=True)
-    run(["./tools/build-eboot.sh"] + (["--duel"] if destination else []))
-    src = os.path.join(REPO, "target/mipsel-sony-psp/release/EBOOT.PBP")
+    trace = destination and getattr(_args, 'action', '') in ('crossing-build', 'crossing-check')
+    run(["./tools/build-eboot.sh"] + (["--duel-trace" if trace else "--duel"] if destination else []))
+    build = "target/ppsspp-pair/build" if trace else "target"
+    src = os.path.join(REPO, build, "mipsel-sony-psp/release/EBOOT.PBP")
     dst = os.path.join(destination or HALO_DIR, "EBOOT.PBP")
     sz = os.path.getsize(src)
     assert sz <= EBOOT_CAP_BYTES, f"EBOOT.PBP too large: {sz} > {EBOOT_CAP_BYTES}"
@@ -357,17 +359,19 @@ def cmd_server(args):
 
 def cmd_pair(args):
     sys.dont_write_bytecode = True
-    if args.action not in ("server-check", "finish-check", "dedicated") and (any(args.rtt_ms) or args.loss_pct):
-        raise SystemExit("Simulated delay and loss require pair dedicated, server-check or finish-check.")
+    if args.action not in ("server-check", "finish-check", "crossing-check", "dedicated") and (any(args.rtt_ms) or args.loss_pct):
+        raise SystemExit("Simulated delay and loss require pair dedicated, server-check, crossing-check or finish-check.")
     if not all(0 <= ms <= 1000 for ms in args.rtt_ms) or not 0 <= args.loss_pct <= 100:
         raise SystemExit("Use 0–1000 ms per player and 0–100 percent packet loss.")
     if args.play_rtt_ms is not None and (args.action != "server-check"
             or not all(0 <= ms <= 1000 for ms in args.play_rtt_ms)):
         raise SystemExit("--play-rtt-ms requires server-check and two delays from 0 to 1000 ms.")
-    if args.action == "finish-check":
+    if args.runner_burst and args.action != 'crossing-check':
+        raise SystemExit("--runner-burst requires pair crossing-check")
+    if args.action in ("finish-check", "crossing-check"):
         import json
         if args.map != "beavercreek" or args.ip:
-            raise SystemExit("finish-check uses Battle Creek on loopback.")
+            raise SystemExit(f"{args.action} uses Battle Creek on loopback.")
         check_temp()
         # Launch the test binary directly so cleanup reaps the actual listener.
         build = subprocess.run(["cargo", "test", "-p", "halo-server", "--no-run",
@@ -400,16 +404,18 @@ def main():
     server.add_argument("--build-only", action="store_true")
     server.set_defaults(fn=cmd_server)
     pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair, LAN Ad Hoc, or dedicated UDP relay)")
-    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "lan", "online", "relay-check", "server-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
+    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
     pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh"])
     pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
     pair.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("P1", "P2"),
-                      help="Added round-trip delay per player for dedicated, server-check or finish-check")
+                      help="Added round-trip delay per player for dedicated, server-check, crossing-check or finish-check")
+    pair.add_argument("--runner-burst", action="store_true",
+                      help="Drop six runner input packets at the first movement in crossing-check")
     pair.add_argument("--play-rtt-ms", nargs=2, type=int, metavar=("P1", "P2"),
                       help="Change added RTT at tick 60 of the first server-check match")
     pair.add_argument("--loss-pct", type=int, default=0,
-                      help="Simulated packet loss per direction for dedicated, server-check or finish-check")
+                      help="Simulated packet loss per direction for dedicated, server-check, crossing-check or finish-check")
     pair.set_defaults(fn=cmd_pair)
     sub.add_parser("build").set_defaults(fn=cmd_build)
 

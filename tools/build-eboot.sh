@@ -4,12 +4,18 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 PROFILE="release"
+BUILD_DIR="$ROOT/target"
 REPACK_ONLY=0
 DUEL=0
 EXTRA_ARGS=()
 for arg in "$@"; do
   case "$arg" in
     --duel) DUEL=1 ;;
+    --duel-trace)
+      DUEL=1
+      BUILD_DIR="$ROOT/target/ppsspp-pair/build"
+      export CARGO_TARGET_DIR="$BUILD_DIR"
+      EXTRA_ARGS+=("--features" "duel-trace") ;;
     --debug) PROFILE="debug" ;;
     --release) PROFILE="release" ;;
     --repack-only) REPACK_ONLY=1 ;;
@@ -26,7 +32,7 @@ if [[ "$REPACK_ONLY" -eq 0 ]]; then
   (cd "$ROOT/crates/halo-psp" && cargo psp ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
 fi
 
-OUT_DIR="$ROOT/target/mipsel-sony-psp/$PROFILE"
+OUT_DIR="$BUILD_DIR/mipsel-sony-psp/$PROFILE"
 PRX="$OUT_DIR/halo-psp.prx"
 SFO="$OUT_DIR/PARAM.SFO"
 PBP="$OUT_DIR/EBOOT.PBP"

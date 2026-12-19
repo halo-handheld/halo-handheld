@@ -8,6 +8,7 @@ publish.workspace = true
 [features]
 default = ["profiler"]
 profiler = []
+duel-trace = ["halo-sim/duel-trace"]
 
 [dependencies]
 halo-net.workspace = true

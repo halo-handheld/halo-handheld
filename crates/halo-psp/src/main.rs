@@ -16,6 +16,8 @@ mod radio;
 mod mp_backend;
 mod mp_content;
 mod mp_session;
+#[cfg(feature = "duel-trace")]
+mod duel_trace;
 mod hud;
 mod near_clip;
 mod fp_renderer;
@@ -2596,6 +2598,10 @@ unsafe fn psp_main_inner() {
             }
             _ => (*world.player(), None),
         };
+        #[cfg(feature = "duel-trace")]
+        if let (mp_session::DuelSession::Playing { duel, .. }, Some(view)) = (&duel_session, &duel_overrides) {
+            duel_trace::record(duel, player.pos, player.yaw, view.remote_pos, menu.is_open());
+        }
         let view_cfg = if player.scoped {
             base_view_cfg.zoomed(1.5)
         } else {

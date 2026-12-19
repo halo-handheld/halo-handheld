@@ -2,14 +2,32 @@
 
 The active server work is in the main checkout. The separate multiplayer directory is being used by the PSP performance branch. Keep those edits separate. Older sections below record earlier milestones and paths.
 
+## ONL-04 · Live moving-target check
+
+Use the [crossing check](docs/dedicated-server.md#measure-shots-against-a-moving-player) to send simultaneous controls through two PPSSPP clients. The private test server fixes the spawn seed and records each tick. It leaves player actions, shot validation and scoring to the standard multiplayer path. The separate diagnostic build records rendered poses, snapshot corrections at matching prediction ticks and the shooter’s confirmed totals. It cannot be picked up by the normal PSP sync command.
+
+| Added RTT, shooter / runner | Loss per direction | Confirmed hits / shots | Moving hits / shots | Mean target gap, live → rewind | Largest runner correction |
+| --- | --- | --- | --- | --- | --- |
+| 50 / 100 ms | 2% | 14 / 43 | 12 / 26 | 0.3631 → 0.1737 | 0.0000 |
+| 150 / 200 ms | 5% | 14 / 43 | 12 / 28 | 0.4638 → 0.3160 | 0.0000 |
+| 50 / 100 ms | 2% plus six consecutive inputs dropped | 13 / 42 | 10 / 35 | 0.3028 → 0.1147 | 0.1407 |
+
+Distances are in world units. Each row is a single emulator run. Moving samples stop at first death. The server and shooter agreed on cumulative hits and shots in all three runs. The burst produced three corrections before returning to zero. On moving shots, the latest snapshot at the previous render was 5–6 ticks behind the firing tick in the first run and 8–10 ticks behind in the higher-delay run, even before interpolation. Both exceed the four-tick server cap. Next investigate how much input lead can safely decay after a stall. Keep the 133 ms rewind ceiling in place while measuring. No physical PSP or public internet connection was used.
+
+### Fixture compatibility
+
+The full workspace run passed 322 host tests. The opt-in live test also finished 15–1 on tick 4,904 at 50/100 ms added RTT and 2% simulated loss. Both PPSSPP clients retried the dropped result acknowledgments and fired five rounds each after rejoining. The scoreboard showed both default profiles in red in free-for-all. The first-to-15 controller supplies movement only in that separate scripted first round.
+
+- The first-to-15 controller now sidesteps after five seconds in close quarters. Its previous route could stall across the creek ledge. Seed 10 completed 15–1 in host simulation on both Battle Creek packs, on tick 4,904 with the prepared emulator copies and tick 5,272 with the newer installed pack. Only the test controller uses this route.
+- The cover regression now reads `HALO_TEST_PACKS`. It retains short-range bullet and sight-line checks for legacy opaque foliage, verifies the cutout materials in the newer packs and checks real tree trunks and boulders. These test updates adapt the map findings from `0eb90df` without merging unrelated performance changes.
+
 ## ONL-04 · Dedicated movement and shot timing
 
 - The [delay-change check](docs/dedicated-server.md#change-delay-during-a-match) uses two ordinary PPSSPP clients. Private clients need `python3 tools/dev.py pair build` once after updating. No changes to Ad Hoc packet formats or the installed game.
 - The client buffers remote poses, predicts through short control gaps and increases its sending lead after sustained stalls. The server uses each connection’s countdown timing for a fixed three- or four-tick target history offset. This approximation has a ceiling of 133 ms. The server still owns all hits. Instant rays and traveling sniper shots use the history. Grenades, rockets, needles and melee stay live.
 - Battle Creek with 2% loss and added RTT changing from 50/50 to 50/200 ms applied 86/90 and 87/90 inputs in the measured recovery window. Whole-round coverage was 94.1% and 93.3%, then 94.0% and 92.0% on rematch.
 - Blood Gulch with 5% loss and added RTT changing from 0/100 to 150/50 ms applied 84/90 and 87/90 inputs in the same window. Whole-round coverage was 90.0% and 92.1%, then 88.0% and 93.3% on rematch. The first countdown selected distinct three- and four-tick rewind offsets.
-- The 317 passing host tests include a moving-target test for both shooting seats with pistol and sniper, plus blocked rays, stale lives, teleport resets and the live-position baseline. The separate opt-in full emulator finish test was last run for ONL-03. The live delay checks measure input delivery and firing. Aiming under real Wi-Fi jitter and the physical PSP remain unverified.
-- Suggested next check is a repeatable moving-target duel with normal client controls, measuring shot timing and corrections against the server log. Keep six-player and public hosting work separate.
+- The host tests include a moving-target test for both shooting seats with pistol and sniper, plus blocked rays, stale lives, teleport resets and the live-position baseline. The live delay checks measure input delivery and firing. Aiming under real Wi-Fi jitter and the physical PSP remain unverified.
 
 ## ONL-03 · First-to-15 results and rematch
 
