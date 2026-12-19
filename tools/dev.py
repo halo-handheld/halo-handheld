@@ -361,6 +361,9 @@ def cmd_pair(args):
         raise SystemExit("Simulated delay and loss require pair dedicated, server-check or finish-check.")
     if not all(0 <= ms <= 1000 for ms in args.rtt_ms) or not 0 <= args.loss_pct <= 100:
         raise SystemExit("Use 0–1000 ms per player and 0–100 percent packet loss.")
+    if args.play_rtt_ms is not None and (args.action != "server-check"
+            or not all(0 <= ms <= 1000 for ms in args.play_rtt_ms)):
+        raise SystemExit("--play-rtt-ms requires server-check and two delays from 0 to 1000 ms.")
     if args.action == "finish-check":
         import json
         if args.map != "beavercreek" or args.ip:
@@ -403,6 +406,8 @@ def main():
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
     pair.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("P1", "P2"),
                       help="Added round-trip delay per player for dedicated, server-check or finish-check")
+    pair.add_argument("--play-rtt-ms", nargs=2, type=int, metavar=("P1", "P2"),
+                      help="Change added RTT at tick 60 of the first server-check match")
     pair.add_argument("--loss-pct", type=int, default=0,
                       help="Simulated packet loss per direction for dedicated, server-check or finish-check")
     pair.set_defaults(fn=cmd_pair)

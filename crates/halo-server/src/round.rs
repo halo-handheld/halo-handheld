@@ -4,7 +4,7 @@ use halo_net::{
     lobby::{LoadTicket, Seat},
     play::{Body, Movement, Packet, RoundResult, BEACON_INTERVAL, COUNTDOWN_TICKS},
 };
-use halo_sim::multiplayer::{Duel, Frame};
+use halo_sim::multiplayer::{Duel, Frame, ShotHistory, MAX_REWIND};
 
 #[derive(Default)]
 struct Inputs {
@@ -70,6 +70,9 @@ pub struct Round<'a> {
     start: [u32; 2],
     elapsed: u32,
     echoed: [u16; 2],
+    fast_echoes: [u32; 2],
+    rewind: [usize; 2],
+    history: ShotHistory,
     last_input: [u32; 2],
     pub results: Option<[RoundResult; 2]>,
     done: [bool; 2],
@@ -96,6 +99,9 @@ impl<'a> Round<'a> {
             start,
             elapsed: 0,
             echoed: [0; 2],
+            fast_echoes: [0; 2],
+            rewind: [0; 2],
+            history: ShotHistory::default(),
             last_input: [0; 2],
             results: None,
             done: [false; 2],
@@ -121,6 +127,9 @@ impl<'a> Round<'a> {
                 let bit = 1 << (pkt.tick / BEACON_INTERVAL);
                 if self.echoed[i] & bit == 0 {
                     self.echoed[i] |= bit;
+                    if self.elapsed - pkt.tick == 1 {
+                        self.fast_echoes[i] += 1;
+                    }
                     return Some(Packet {
                         body: Body::Pong,
                         ..pkt
@@ -196,6 +205,17 @@ impl<'a> Round<'a> {
                 return Step::Wait;
             }
         } else if self.elapsed == COUNTDOWN_TICKS {
+            // Two presentation ticks plus the median observed return trip,
+            // capped at four ticks. Only one-tick returns fit below the cap.
+            // Never use a client-selected input tick as a rewind timestamp.
+            self.rewind = [0, 1].map(|i| {
+                if self.fast_echoes[i] * 2 > self.echoed[i].count_ones() {
+                    3
+                } else {
+                    MAX_REWIND
+                }
+            });
+            println!("Dedicated rewind ticks={:?}", self.rewind);
             self.elapsed += 1;
         } else {
             let tick = self.duel.world().tick_count;
@@ -212,7 +232,15 @@ impl<'a> Round<'a> {
                 .pads
                 .as_mut()
                 .map_or(frame, |p| p.sample(self.duel.world(), tick));
-            if self.duel.advance(frame).is_err() {
+            let ages = self.rewind;
+            // Test controllers observe live positions on the server.
+            #[cfg(test)]
+            let ages = if self.pads.is_some() { [0; 2] } else { ages };
+            if self
+                .duel
+                .advance_with_history(frame, &mut self.history, ages)
+                .is_err()
+            {
                 return Step::Abort;
             }
         }
@@ -275,8 +303,21 @@ mod tests {
             let duel = Duel::from_map(&mut world, rules, Seat::Host, &bsp, &props).unwrap();
             let mut round = Round::new(duel, tickets, 123);
             let mut buf = [0; halo_net::play::MAX_BYTES];
+            let mut delayed: Option<Packet> = None;
             for tick in 0..COUNTDOWN_TICKS {
-                let Step::Send(beacons) = round.step() else {
+                let step = round.step();
+                if let Some(ack) = delayed.take() {
+                    let bytes = ack.encode(tickets[1], &mut buf).unwrap();
+                    assert_eq!(
+                        round.receive(1, bytes),
+                        Some(Packet {
+                            body: Body::Pong,
+                            ..ack
+                        })
+                    );
+                    assert!(round.receive(1, bytes).is_none());
+                }
+                let Step::Send(beacons) = step else {
                     continue;
                 };
                 for (i, beacon) in beacons.into_iter().enumerate() {
@@ -296,6 +337,11 @@ mod tests {
                         .is_none());
                     let bytes = ack.encode(tickets[i], &mut buf).unwrap();
                     assert!(round.receive(1 - i, bytes).is_none());
+                    // The second seat has one fast sample and a slower median.
+                    if i == 1 && tick > 0 {
+                        delayed = Some(ack);
+                        continue;
+                    }
                     assert_eq!(
                         round.receive(i, bytes),
                         Some(Packet {
@@ -308,6 +354,7 @@ mod tests {
             }
             if both_ready {
                 assert!(matches!(round.step(), Step::Send(_)));
+                assert_eq!(round.rewind, [3, MAX_REWIND]);
             } else {
                 assert!(matches!(round.step(), Step::Abort));
             }

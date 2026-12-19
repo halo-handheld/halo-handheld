@@ -93,7 +93,9 @@ Use the [Phase 4 hosting plan](public-server-hosting-plan.md) for provider prici
 
 ---
 
-## 5. Step-by-Step Engineering Milestones
+## 5. Original engineering milestones
+
+The numbers below follow the initial proposal. For current work on `main`, follow the [multiplayer handoff](../MULTIPLAYER_HANDOFF.md). The active ONL-03 covers 1v1 results and rematches. ONL-04 covers input recovery, interpolation and hit registration. Six-player matches and vehicles remain future work.
 
 ### Milestone `ONL-01` · Separate Online Menu & In-Game IP Entry UI (Laptop LAN Ready!)
 - **Crates:** `halo-menu`, `halo-psp` (`menu_ui.rs`, `inet.rs`, `radio.rs`, `main.rs`)
@@ -144,8 +146,6 @@ Use the [Phase 4 hosting plan](public-server-hosting-plan.md) for provider prici
 
 ---
 
-## 6. Immediate Next Step (Start Today!)
-Begin with **`ONL-01`** right on `main`:
-1. Split `MULTIPLAYER` into clean **Ad Hoc** vs. **`ONLINE SERVER`**.
-2. Build the **Saved Servers + IPv4 Octet Spinner UI** (`SERVERS.TXT`) and UDP Ping probe.
-3. Test **PSP #1 + PSP #2 on your home Wi-Fi** connecting directly to your Mac laptop's `halo-relay` — completely cable-free!
+## 6. Current test path
+
+Use the [dedicated server guide](dedicated-server.md) for two private PPSSPP clients or two devices on the same Wi-Fi. The dedicated lobby uses `halo-server`. The older player-hosted relay has a separate launch path. Check physical PSP behavior before treating the emulator measurements as a hardware baseline.

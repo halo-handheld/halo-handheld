@@ -349,7 +349,7 @@ def launch_lan(args, stick, emulator):
                 proc.wait()
 
 
-def verify_dedicated(path):
+def verify_dedicated(path, check_recovery):
     log = path.read_text()
     rounds = log.split('Countdown\n')[1:]
     if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
@@ -362,6 +362,16 @@ def verify_dedicated(path):
         print(f'[pair] Round {index} applied inputs at tick {tick}: {a/tick:.1%}, {b/tick:.1%}')
         if min(a, b) * 4 < tick * 3:
             raise SystemExit(f'Round {index} applied inputs on fewer than 75% of ticks. See {path}')
+        if check_recovery and index == 1:
+            # Allow one second after switching, then measure a fresh three
+            # seconds, excluding the initial low-latency part of the match.
+            counts = {int(row[0]): tuple(map(int, row[-2:])) for row in rows}
+            if not {90, 180} <= counts.keys():
+                raise SystemExit(f'Missing recovery samples. See {path}')
+            recovered = [end - start for start, end in zip(counts[90], counts[180])]
+            print(f'[pair] After delay change, applied {recovered} inputs over 90 ticks')
+            if min(recovered) * 4 < 90 * 3:
+                raise SystemExit(f'Input delivery failed to recover. See {path}')
         if index == 1 and not (shots_a and shots_b):
             raise SystemExit(f'Both players must fire in round one. See {path}')
 
@@ -388,12 +398,12 @@ def dedicated_pair(args, repo, sticks, emulator):
             print(f'[server] {address}  {args.map}  Join via Multiplayer > Dedicated Server', flush=True)
             from pair_wan import routes
             with routes(address, args.rtt_ms[:len(files)], args.loss_pct,
-                        lose_result_ack=args.action == 'finish-check') as endpoints:
+                        play_delays=args.play_rtt_ms, lose_result_ack=args.action == 'finish-check') as endpoints:
                 for f, endpoint in zip(files, endpoints):
                     f.write_text(endpoint + '\n0\n', encoding='ascii')
                 launch(args, sticks, emulator, dedicated=True)
             if args.action == 'server-check':
-                verify_dedicated(path)
+                verify_dedicated(path, args.play_rtt_ms is not None)
                 print('[pair] Dedicated match passed', path)
         finally:
             proc.terminate()

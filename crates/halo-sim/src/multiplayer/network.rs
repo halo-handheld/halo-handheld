@@ -1,5 +1,6 @@
 //! A fixed-step host and a read-only replica. Device clocks need no shared epoch.
 //! Only Link::tick_game drives this after both load reports are confirmed.
+mod motion;
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
@@ -66,6 +67,11 @@ impl History {
         self.0[tick as usize % WINDOW].filter(|&(t, _)| t == tick).map(|(_, m)| m)
     }
 
+    // Same two-tick continuous-input fallback as the server. Never repeat actions.
+    fn held_or_idle(&self, tick: u32) -> Movement {
+        (1..=2).find_map(|age| self.get(tick.wrapping_sub(age))).map(Movement::held).unwrap_or_default()
+    }
+
     fn put(&mut self, tick: u32, input: Movement) {
         self.0[tick as usize % WINDOW] = Some((tick, input));
     }
@@ -94,7 +100,8 @@ pub struct NetworkDuel<'a> {
     result: Option<RoundResult>,
     result_acked: bool,
     last_result_tx: Option<u32>,
-    previous_host: Option<Player>,
+    motion: motion::Motion,
+    lead_check: u32,
     flights: projectiles::History,
     last_effect: Option<u16>,
     particle_frames: u8,
@@ -110,7 +117,7 @@ impl<'a> PreparedDuel<'a> {
             start: 0, since: 0, sent: 0, acknowledged: false,
             countdown: None, pending_ack: false, contact: None,
             history: History::default(), last_accepted: None, held: Movement::default(),
-            next_input: 0, pending: Movement::default(), guest_frame_open: false, previous_host: None,
+            next_input: 0, pending: Movement::default(), guest_frame_open: false, motion: Default::default(), lead_check: 0,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             result: None, result_acked: false, last_result_tx: None,
         }
@@ -183,7 +190,10 @@ impl Driver for NetworkDuel<'_> {
                 if !projectiles.valid() || !self.duel.items.accepts(self.world(), &pickups, &players) {
                     return;
                 }
-                self.previous_host = (!first).then(|| self.duel.player_state(Seat::Host));
+                if !first {
+                    let previous = (self.world().tick_count, self.duel.player_state(Seat::Host));
+                    self.motion.push(previous, tick, &players[0], now.wrapping_sub(self.contact.unwrap()), self.dedicated);
+                }
                 self.begin_guest_frame();
                 if first && tick == 0 {
                     // A round's initial state establishes the event counters.
@@ -206,7 +216,17 @@ impl Driver for NetworkDuel<'_> {
                 self.phase = PlayPhase::Playing;
                 self.freeze_if_won(now);
                 self.last_accepted = accepted;
-                if first { self.lead = self.timing.lead(); }
+                if first {
+                    self.lead = self.timing.lead();
+                    self.lead_check = tick;
+                } else if self.dedicated && tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
+                    // A sudden RTT increase can make every sample arrive late.
+                    // Give each change time to take effect before trying again.
+                    if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
+                        self.lead = (self.lead + 3).min(MAX_LEAD);
+                        self.lead_check = tick;
+                    }
+                }
                 let target = tick.wrapping_add(self.lead);
                 if first || newer(target, self.next_input) { self.next_input = target; }
             }
@@ -541,27 +561,22 @@ impl NetworkDuel<'_> {
             return p;
         }
         if seat == Seat::Host {
-            if let Some(old) = self.previous_host {
-                let elapsed = now.wrapping_sub(self.contact.unwrap());
-                let t = (elapsed as f32 * crate::TICK_HZ / 2000.).min(1.);
-                // Never slide between lives or across a large correction.
-                if t < 1. && old.respawn.is_none() && old.deaths == p.deaths
-                    && (0..3).all(|k| (p.position[k] - old.position[k]).abs() < 1.) {
-                    for k in 0..3 {
-                        p.position[k] = old.position[k] + (p.position[k] - old.position[k]) * t;
-                    }
-                    p.yaw = old.yaw + (p.yaw - old.yaw) * t;
-                    p.pitch = old.pitch + (p.pitch - old.pitch) * t;
-                }
-            }
+            self.motion.render(self.world().tick_count, &mut p, now.wrapping_sub(self.contact.unwrap()), self.dedicated);
             return p;
         }
         let base = self.world().tick_count;
         let pending = self.next_input.wrapping_sub(base);
         if pending > self.lead + SLACK { return p; }
         let mut b = *self.duel.player(seat);
+        let w = self.world();
+        let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);
         for n in 0..pending {
-            let Some(input) = self.history.get(base.wrapping_add(n)) else { continue };
+            let tick = base.wrapping_add(n);
+            let input = match self.history.get(tick) {
+                Some(input) => input,
+                None if self.dedicated => self.history.held_or_idle(tick),
+                None => continue,
+            };
             let cv = ControlValues::from(input);
             b.apply_look(cv, false);
             b.apply_movement(cv, &self.world().gameplay, true, &mut p.coyote, &mut p.jump_buffer);
@@ -569,7 +584,7 @@ impl NetworkDuel<'_> {
             let next = core::array::from_fn(|k| b.pos[k] + b.vel[k] * DT);
             let height = if b.crouching { PLAYER_HEIGHT_CROUCH } else { PLAYER_HEIGHT_STAND };
             let (hit, _) = collision::sweep_and_resolve_biped_world(
-                b.pos, next, b.vel, PLAYER_RADIUS, height, 2, self.duel.col,
+                b.pos, next, b.vel, PLAYER_RADIUS, height, 2, col,
             );
             b.pos = hit.pos;
             b.vel = hit.vel;

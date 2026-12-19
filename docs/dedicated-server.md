@@ -59,6 +59,21 @@ For manual play replace `server-check` with `dedicated`. The first window gets 5
 
 Each `inputs=[a, b]` log entry counts ticks where the server applied a received sample for each seat since the start of the round. Recovered samples count once. Held movement and automatic idle ticks do not count. Divide by the tick number to measure coverage. This includes initial buffering and emulator stalls, so it cannot directly measure packet loss or missed shots. The 75% check is a smoke test for severe stalls. Release criteria need separate hardware measurements.
 
+### Change delay during a match
+
+```sh
+python3 tools/dev.py pair server-check --port 27418 --rtt-ms 50 50 --play-rtt-ms 50 200 --loss-pct 2
+```
+
+Both clients start with 50 ms of added round-trip delay. At the first snapshot from tick 60 onward, the second connection jumps to 200 ms. The new settings stay in effect through the rematch. The check gives the clients one second to recover and then requires at least 68 applied inputs per seat over the next 90 ticks, in addition to the usual round checks.
+
+- **Local controls** use the countdown measurement to schedule inputs two to eight ticks ahead. If acknowledgments stall, the client increases its lead by three ticks at a time, capped at eight. It waits at least ten ticks between adjustments. The next countdown measures again. Prediction replays movement on a copy of the player. Missing controls keep continuous axes for up to two ticks and never repeat a jump or shot.
+- **Remote motion** uses the latest position and two earlier samples. At 30 Hz the normal delay is about 67 ms, with room for up to 100 ms during a burst. The view stops at the last known position. Large jumps, deaths and respawns reset smoothing.
+- **Shot registration** uses a separate countdown estimate per shooter. The server adds two presentation ticks to its median measured round trip, with a maximum of four ticks (133 ms). The `Dedicated rewind ticks` log shows both values. This estimate stays fixed for the round. It cannot fully compensate for a 200 ms connection. No packet can request a specific historical position.
+- Instant weapon rays and sniper bullet segments can test an earlier target position and crouch state. Sniper rounds still have travel time. Cover, ammunition, damage and scoring use the live simulation. Teleports and new lives discard old targets. Rockets, needles, grenades and melee use live positions. The scripted finish test sees live targets and bypasses rewind during its first round.
+
+The emulator check verifies input delivery, firing and reconnection. The separate `python3 tools/dev.py test dedicated_` tests include moving targets with and without cover, both shooting directions, packet bursts, prediction and timing recovery. Neither check measures how aiming feels on a physical PSP.
+
 ### Play through a complete first-to-15 test
 
 After preparing both private clients, run the following from the repository root.

@@ -14,6 +14,9 @@ fn slot(seat: Seat) -> usize {
 
 pub use halo_net::play::Movement;
 mod network;
+mod rewind;
+pub use rewind::{ShotHistory, MAX_REWIND};
+pub(crate) use rewind::Targets;
 mod items;
 mod projectiles;
 pub use network::{NetworkDuel, PlayPhase};
@@ -387,11 +390,21 @@ impl<'a> Duel<'a> {
 
     /// Consume exactly one complete pair. A stale or future frame has no effects.
     pub fn advance(&mut self, frame: Frame) -> Result<(), DuelError> {
-        let w = &mut *self.world;
+        self.check_frame(&frame)?;
+        self.advance_checked(frame, Targets::default(), Targets::default())
+    }
+
+    fn check_frame(&self, frame: &Frame) -> Result<(), DuelError> {
+        let w = self.world();
         if frame.tick != w.tick_count {
             return Err(DuelError::UnexpectedTick { expected: w.tick_count });
         }
         if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
+        Ok(())
+    }
+
+    fn advance_checked(&mut self, frame: Frame, rays: Targets, bullets: Targets) -> Result<(), DuelError> {
+        let w = &mut *self.world;
         self.effects.advance();
         w.audio_queue.clear_tick();
         w.step_announcer_and_mp_hud();
@@ -436,7 +449,11 @@ impl<'a> Duel<'a> {
             let kind = b.weapons[b.active_weapon as usize].kind;
             let mut controls = ControlValues::from(input);
             if controls.fire && !projectiles::has_capacity(w, kind) { controls.fire = false; }
-            let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects));
+            let targets = match kind {
+                crate::WeaponKind::Needler | crate::WeaponKind::RocketLauncher => Targets::default(),
+                _ => rays,
+            };
+            let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects), targets);
             let h = &mut self.humans[i];
             h.assisted = action.assisted;
             if action.fired {
@@ -457,7 +474,7 @@ impl<'a> Duel<'a> {
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
             }
         }
-        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects));
+        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects), bullets);
         projectiles::finish_tick(w);
         for (i, count) in contacts.into_iter().enumerate() {
             let shots = &mut self.humans[i].shots;

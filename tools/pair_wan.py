@@ -9,8 +9,8 @@ from time import monotonic
 
 
 @contextmanager
-def routes(address, delays, loss, *, lose_result_ack=False):
-    if not any(delays) and not loss and not lose_result_ack:
+def routes(address, delays, loss, *, play_delays=None, lose_result_ack=False):
+    if play_delays is None and not any(delays) and not loss and not lose_result_ack:
         yield [address] * len(delays)
         return
     host, port = address.split(':')
@@ -19,6 +19,7 @@ def routes(address, delays, loss, *, lose_result_ack=False):
     server = (host, int(port))
     stop = Event()
     errors = []
+    switched = [False] * len(delays)
     lost_acks = [False] * len(delays)
 
     def forward(sock, role, delay):
@@ -44,6 +45,14 @@ def routes(address, delays, loss, *, lose_result_ack=False):
                 if target is None:
                     continue
                 total[downstream] += 1
+                # The first HPGM snapshot at/after tick 60 changes the rest of
+                # the run, including the rematch. Preserve FIFO on a delay drop.
+                if (play_delays is not None and downstream and not switched[role]
+                        and payload[14:20] == b'HPGM\x01\x04'
+                        and int.from_bytes(payload[42:46], 'little') >= 60):
+                    switched[role] = True
+                    delay = play_delays[role]
+                    print(f'[wan] player={role+1} changed RTT to {delay}ms', flush=True)
                 # HLRY data has a 14-byte envelope. HPGM v1 type 5 is a
                 # ResultAck. Exercise each real client's retry independently.
                 if (lose_result_ack and not downstream and not lost_acks[role]
@@ -80,5 +89,7 @@ def routes(address, delays, loss, *, lose_result_ack=False):
                 thread.join()
         if errors:
             raise errors[0]
+        if play_delays is not None and not all(switched):
+            raise SystemExit('Did not observe the RTT change for both clients')
         if lose_result_ack and not all(lost_acks):
             raise SystemExit('Did not observe both result acknowledgments')

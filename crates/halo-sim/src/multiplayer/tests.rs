@@ -1261,3 +1261,123 @@ fn dedicated_countdown_times_only_issued_acks_and_schedules_from_the_first_snaps
         }
     }
 }
+
+#[test]
+fn dedicated_rewind_tracks_crossing_targets_for_both_seats_without_moving_them() {
+    use crate::WeaponKind::{Pistol, SniperRifle};
+    let [a, b] = floor();
+    let tris = [a, b,
+        make_collision_tri([0., -8., 0.], [0., 8., 0.], [0., 0., 8.]),
+        make_collision_tri([0., 8., 0.], [0., -8., 0.], [0., 0., 8.])];
+    let mut world = World::new([0.; 3], 0.);
+    for shooter in 0..2 {
+        for kind in [Pistol, SniperRifle] {
+            for case in ["live", "delayed", "wall", "teleport", "life", "other seat"] {
+                let mut d = duel(&mut world, if case == "wall" { &tris } else { &tris[..2] }, Seat::Host);
+                d.world.aim_assist_mode = crate::controls::AimAssistMode::Off;
+                d.world.psp_aim_assist_override = false;
+                let target = 1 - shooter;
+                let mut history = ShotHistory::default();
+                d.world.bipeds[shooter].pos = [-4., 0., 0.];
+                d.world.bipeds[shooter].weapons[0] = crate::WeaponSlot { kind, mag_ammo: 2, reserve_ammo: 0 };
+                d.world.bipeds[shooter].pitch = -0.025;
+                let mut ages = [0; 2];
+                if case != "live" { ages[if case == "other seat" { target } else { shooter }] = usize::MAX; }
+                for tick in 0..=4 {
+                    // Sniper bullets skip their launch frame and test after movement.
+                    let y = if tick == 3 && case == "teleport" { 5. } else if kind == SniperRifle {
+                        (tick as f32 - 2.).max(0.) * 0.27
+                    } else { tick as f32 * 0.135 };
+                    d.world.bipeds[target].pos = [4., y, 0.];
+                    if tick == 3 && case == "life" { d.world.bipeds[target].deaths += 1; }
+                    let mut frame = Frame { tick, ..Frame::default() };
+                    if tick == 4 {
+                        if shooter == 0 { frame.host.fire = true; } else { frame.guest.fire = true; }
+                        assert!(d.advance_with_history(Frame::default(), &mut history, ages).is_err());
+                    }
+                    d.advance_with_history(frame, &mut history, ages).unwrap();
+                }
+                if kind == SniperRifle {
+                    assert_eq!(d.world.bipeds[target].shield, 75.);
+                    d.advance_with_history(Frame { tick: 5, ..Frame::default() }, &mut history, ages).unwrap();
+                }
+                assert_eq!(d.humans[shooter].shots.fired, 1);
+                assert_eq!(d.world.bipeds[target].shield < 75., case == "delayed", "{shooter} {kind:?} {case}");
+                assert!((d.world.bipeds[target].pos[1] - 0.54).abs() < 0.001);
+            }
+        }
+    }
+}
+
+#[test]
+fn dedicated_remote_burst_uses_intermediate_pose_and_shortest_yaw_without_extrapolation() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    guest.enable_dedicated_starts();
+    let mut packet = start_host(&mut host);
+    packet.start = halo_net::play::dedicated_start(42, [0,1]).unwrap();
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..packet });
+    emit(&mut guest, 0);
+    let mut sample = |tick, x, yaw, deaths| {
+        packet.tick = tick;
+        let Body::Snapshot { players, .. } = &mut packet.body else { unreachable!() };
+        players[0].position[0] = x;
+        players[0].yaw = yaw;
+        players[0].deaths = deaths;
+        packet
+    };
+    guest.receive(200, sample(0, 0., 3.1, 0));
+    guest.receive(267, sample(2, 0.2, -3.1, 0));
+    guest.receive(267, sample(4, 0., -3.0, 0));
+    guest.receive(268, sample(2, 5., 0., 0));
+    let remote = guest.presentation(Seat::Host, 268);
+    assert!((remote.position[0] - 0.1).abs() < 0.01 && remote.yaw.abs() > 3.);
+    assert!(guest.presentation(Seat::Host, 297).position[0] > 0.19);
+    assert_eq!(guest.presentation(Seat::Host, 400).position[0], 0.);
+    assert_eq!(guest.world().bipeds[0].pos[0], 0.);
+    guest.receive(401, sample(8, 5., 0., 0));
+    assert_eq!(guest.presentation(Seat::Host, 401).position[0], 5.);
+    guest.receive(468, sample(10, 5.2, 0., 1));
+    assert_eq!(guest.presentation(Seat::Host, 468).position[0], 5.2);
+}
+
+#[test]
+fn dedicated_prediction_matches_held_controls_and_recovers_from_a_stalled_ack() {
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut reference = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    guest.enable_dedicated_starts();
+    let mut first = start_host(&mut host);
+    first.start = halo_net::play::dedicated_start(42, [0,1]).unwrap();
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    let input = Movement { forward: 127, yaw: 63, fire: true, ..Movement::default() };
+    assert_eq!(guest.step(200, input).unwrap().unwrap().tick, 2);
+    // Tick 2 is buffered, then the next snapshot jumps the send cursor to
+    // tick 4. Predict tick 3 using the same held axes as the server.
+    guest.receive(267, Packet { tick: 2, ..first });
+    let predicted = guest.presentation(Seat::Guest, 267);
+    let mut expected = duel(&mut reference, &tris, Seat::Guest);
+    for (tick, controls) in [input, input.held()].into_iter().enumerate() {
+        expected.advance(Frame { tick: tick as u32, guest: controls, ..Frame::default() }).unwrap();
+    }
+    let b = expected.player(Seat::Guest);
+    assert_eq!((predicted.position, predicted.yaw), (b.pos, b.yaw));
+    assert_eq!(guest.world().tick_count, 2);
+    assert_eq!(guest.world().player().yaw, 0.);
+    assert_eq!(predicted.shots.fired, 0);
+    for tick in (4..=40).step_by(2) {
+        let now = 200 + 33 * tick;
+        guest.receive(now, Packet { tick, ..first });
+        let scheduled = emit(&mut guest, now);
+        let lead = match tick { 0..=9 => 2, 10..=19 => 5, _ => 8 };
+        assert_eq!(scheduled.tick, tick + lead);
+    }
+}
