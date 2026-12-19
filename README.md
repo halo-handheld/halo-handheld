@@ -2,9 +2,43 @@
 
 Native `#![no_std]` Rust port of **Halo: Combat Evolved** for the **Sony PlayStation Portable (PSP-3000, `MEMSIZE=1` 64 MB mode)**. License: AGPL-3.0-only.
 
-## Documentation
+## Dedicated multiplayer quick start
 
-- [Host or join a dedicated Slayer match](docs/dedicated-server.md)
+Run these commands from the **repository root**, the folder containing `Cargo.toml` and `tools/`. The server hosts one **1v1 Slayer** match with no bots. Both players join as clients. Use a trusted local network.
+
+### First-time setup
+
+For PPSSPP on macOS, complete [Setup](#setup) and check the local settings in [tools/dev.py](tools/dev.py). Set `MAPS_DIR` to the folder containing the original `.map` files, `HALO_DIR` to the installed game folder containing `packs/`, and `PPSSPP` to the emulator executable.
+
+Run this once and again when the maps change. It prepares two private game copies under `target/ppsspp-pair/`.
+
+```sh
+python3 tools/dev.py pair prepare
+```
+
+If you only need the standalone server and already have matching cooked packs, skip preparation and use `--packs` below.
+
+### Choose how to launch
+
+| Players | Command |
+| --- | --- |
+| Two PPSSPP windows on one Mac | `python3 tools/dev.py pair dedicated` |
+| One PPSSPP window and a second device on the same Wi-Fi | `python3 tools/dev.py pair server-lan` |
+| Two external devices, server only | `python3 tools/dev.py server --bind 192.168.1.42:27400` |
+
+For **server only**, replace `192.168.1.42` with the host computer's LAN IPv4 address. The default UDP port is `27400`. Without `--bind`, the standalone server accepts connections only from the same computer. To use existing packs, append `--packs ./packs` and replace `./packs` with the directory containing the map folders.
+
+Battle Creek (`beavercreek`) is the default. Append `--map bloodgulch` or `--map hangemhigh` to any launch command to change maps. The standalone server also accepts `--limit 15`, `--limit 25` or `--limit 50`.
+
+### Join a match
+
+1. Use the same game build and map packs on both devices. Open **Multiplayer → Dedicated Server**.
+2. The launcher fills in the address for its PPSSPP windows. On another device, enter the host's LAN IP and port. The `server-lan` command prints both.
+3. Press **X** on **Save and Find Match**, select **SLAYER01**, then choose **Ready** on both devices to start the countdown.
+
+See the [dedicated server guide](docs/dedicated-server.md) for controls, reconnecting, troubleshooting and automated tests.
+
+## Documentation
 
 - [Cutscene motion, hangar staging and the Halo horizon](docs/cutscene-motion.md)
 - [Campaign update, installation, crash tracing and replay results](docs/mission-update.md)
@@ -39,5 +73,6 @@ Output: `target/mipsel-sony-psp/release/EBOOT.PBP` (staged to `~/.config/ppsspp/
 ## Active Scope
 
 - **Campaign Missions:** **The Pillar of Autumn (`a10`)**, **Halo (`a30`)**, and **The Silent Cartographer (`b30`)** (remaining missions `a50`–`d40` next via `MISSION_PORTING_PLAN.md`).
-- **Multiplayer:** **Blood Gulch (`bloodgulch`)** and **Battle Creek (`beavercreek`)** with customizable Team Slayer / FFA bots, 8 CLUT armor colors, vehicles (Warthog, Ghost), Sniper `2X`/`10X`, Frag/Plasma grenades, and PSP Scoreboard.
+- **Dedicated multiplayer** supports 1v1 Slayer on Battle Creek, Blood Gulch and Hang 'Em High.
+- **Local multiplayer:** **Blood Gulch (`bloodgulch`)** and **Battle Creek (`beavercreek`)** with customizable Team Slayer / FFA bots, 8 CLUT armor colors, vehicles (Warthog, Ghost), Sniper `2X`/`10X`, Frag/Plasma grenades, and PSP Scoreboard.
 - **Hardware / Testing:** Targeting **PSP-3000** (64 MB mode via `MEMSIZE=1`) at **30 FPS**. Hardware launch and mission completion still need confirmation. Historical performance figures describe individual runs.
