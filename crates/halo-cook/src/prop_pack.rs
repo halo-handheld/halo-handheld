@@ -512,7 +512,26 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 PROP_BLEND_ALPHA_BLEND
             } else if is_sky_model && (slow.contains("space") || slow.contains("sky clear") || slow.contains("sky dusk") || slow.contains("water simple")) {
                 PROP_BLEND_OPAQUE
-            } else if slow.contains("leaves") || slow.contains("foliage") || slow.contains("pine") || slow.contains("branch") {
+            } else if slow.contains("leaves")
+                || slow.contains("leaf")
+                || slow.contains("foliage")
+                || slow.contains("pine")
+                || slow.contains("branch")
+                || slow.contains("fern")
+                || slow.contains("frond")
+                || slow.contains("palm")
+                || slow.contains("shrub")
+                || slow.contains("bush")
+                || ((key.contains("plants") || key.contains("shrubs") || key.contains("trees"))
+                    && !slow.contains("trunk")
+                    && !slow.contains("stump")
+                    && !slow.contains("bark")
+                    && sh.bitmap.as_ref().map_or(false, |bm| {
+                        let px_cnt = (bm.rgba.len() / 4).max(1);
+                        let trans = bm.rgba.chunks_exact(4).filter(|px| px[3] < 96).count();
+                        trans * 50 >= px_cnt
+                    }))
+            {
                 PROP_BLEND_ALPHA_TEST
             } else {
                 match sh.surface_kind {
@@ -604,10 +623,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                 let mut rgba = vec![0u8; 64 * 64 * 4];
                 for y in 0..64u32 {
                     let t = (y as f32) / 63.0;
-                    // Smooth retail Halo CE Silent Cartographer ocean gradient (misty slate-steel horizon -> deep steel sea)
-                    let r = (106.0 * (1.0 - t) + 38.0 * t) as u8;
-                    let g = (126.0 * (1.0 - t) + 64.0 * t) as u8;
-                    let b = (146.0 * (1.0 - t) + 92.0 * t) as u8;
+                    // Blend smoothly from b30 foggy horizon mist `(138, 168, 192)` into deep teal-slate sea `(58, 92, 114)`
+                    let r = (138.0 * (1.0 - t) + 58.0 * t) as u8;
+                    let g = (168.0 * (1.0 - t) + 92.0 * t) as u8;
+                    let b = (192.0 * (1.0 - t) + 114.0 * t) as u8;
                     for x in 0..64u32 {
                         let i = ((y * 64 + x) * 4) as usize;
                         rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
@@ -1167,8 +1186,18 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                     let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
                     let fnorm = [nx / nl, ny / nl, nz / nl];
 
-                    let uv_shift_u = ((t.verts[0].uv[0] + t.verts[1].uv[0] + t.verts[2].uv[0]) / 3.0).floor();
-                    let uv_shift_v = ((t.verts[0].uv[1] + t.verts[1].uv[1] + t.verts[2].uv[1]) / 3.0).floor();
+                    // PSP GE `GU_TEXTURE_16BIT` is UNSIGNED `u16`: shift using non-negative floor so zero
+                    // prop/skybox/foliage triangles ever cross `0 <-> 65535`!
+                    let uv_shift_u = crate::non_negative_uv_shift(
+                        [t.verts[0].uv[0], t.verts[1].uv[0], t.verts[2].uv[0]],
+                        15.9,
+                        8.0,
+                    );
+                    let uv_shift_v = crate::non_negative_uv_shift(
+                        [t.verts[0].uv[1], t.verts[1].uv[1], t.verts[2].uv[1]],
+                        15.9,
+                        8.0,
+                    );
                     for v in &t.verts {
                         // Smooth Gouraud lighting using Bungie's exact Xbox 11-11-10 authored vertex normals!
                         let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
@@ -1190,10 +1219,10 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
                         let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                        let su = (v.uv[0] - uv_shift_u).clamp(-15.9, 15.9);
-                        let sv = (v.uv[1] - uv_shift_v).clamp(-15.9, 15.9);
-                        let qu = (su * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                        let qv = (sv * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                        let su = (v.uv[0] - uv_shift_u).clamp(0.0, 15.99);
+                        let sv = (v.uv[1] - uv_shift_v).clamp(0.0, 15.99);
+                        let qu = (su * 2048.0).round().clamp(0.0, 32767.0) as i16;
+                        let qv = (sv * 2048.0).round().clamp(0.0, 32767.0) as i16;
                         verts.push(PackPropVert { u: qu, v: qv, color: color565, x: qx, y: qy, z: qz });
                         if is_biped {
                             let mut l0 = (node_limb.get(v.node0 as usize).copied().unwrap_or(11) - 10).clamp(0, 11) as u8;
@@ -1592,6 +1621,9 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         }
         if obj.not_placed_auto {
             flags |= PROP_FLAG_NOT_PLACED_AUTO;
+        }
+        if obj.is_dead_corpse {
+            flags |= pack_format::prop_pack::PROP_FLAG_DEAD_CORPSE;
         }
         let rad = if model_index != u16::MAX {
             models[model_index as usize].radius.max(obj.bounding_radius)

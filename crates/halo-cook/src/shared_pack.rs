@@ -464,6 +464,16 @@ pub fn cook_shared_pack(
                     let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
                     let fnorm = if fnl > 1e-6 { [fnx / fnl, fny / fnl, fnz / fnl] } else { [0.0, 0.0, 1.0] };
 
+                    let du = crate::non_negative_uv_shift(
+                        [t.verts[0].uv[0], t.verts[1].uv[0], t.verts[2].uv[0]],
+                        31.9,
+                        16.0,
+                    );
+                    let dv = crate::non_negative_uv_shift(
+                        [t.verts[0].uv[1], t.verts[1].uv[1], t.verts[2].uv[1]],
+                        31.9,
+                        16.0,
+                    );
                     for v in &t.verts {
                         // V5 Hardware Lighting: emit Bungie's exact Xbox 11-11-10 authored smooth/crease vertex normals!
                         let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
@@ -481,8 +491,8 @@ pub fn cook_shared_pack(
                         let col565 = rgb_to_psp5650(ao, ao, ao);
 
                         let q = quantize_pos(v.pos, center, scale);
-                        let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
-                        let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                        let u = ((v.uv[0] - du).clamp(0.0, 31.99) * 1024.0).round() as i16;
+                        let vv = ((v.uv[1] - dv).clamp(0.0, 31.99) * 1024.0).round() as i16;
                         if is_skinned {
                             let mut weights = [0u8; 8];
                             let l0 = bones_vec.iter().position(|&b| b == v.node0).unwrap_or(0).min(7);
@@ -626,6 +636,16 @@ pub fn cook_shared_pack(
                         let fnz = e2[0] * e1[1] - e2[1] * e1[0];
                         let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt();
                         let fnorm = if fnl > 1e-6 { [fnx / fnl, fny / fnl, fnz / fnl] } else { [0.0, 0.0, 1.0] };
+                        let du = crate::non_negative_uv_shift(
+                            [t.verts[0].uv[0], t.verts[1].uv[0], t.verts[2].uv[0]],
+                            31.9,
+                            16.0,
+                        );
+                        let dv = crate::non_negative_uv_shift(
+                            [t.verts[0].uv[1], t.verts[1].uv[1], t.verts[2].uv[1]],
+                            31.9,
+                            16.0,
+                        );
                         for v in &t.verts {
                             let vnl = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
                             let n = if vnl > 0.2 {
@@ -639,8 +659,8 @@ pub fn cook_shared_pack(
                             let ao = ((0.86 + 0.14 * (n[2] * 0.5 + 0.5)).clamp(0.84, 1.0) * 255.0) as u8;
                             let col565 = rgb_to_psp5650(ao, ao, ao);
                             let q = quantize_pos(v.pos, center, scale);
-                            let u = (v.uv[0].clamp(-31.9, 31.9) * 1024.0) as i16;
-                            let vv = (v.uv[1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            let u = ((v.uv[0] - du).clamp(0.0, 31.99) * 1024.0).round() as i16;
+                            let vv = ((v.uv[1] - dv).clamp(0.0, 31.99) * 1024.0).round() as i16;
                             if is_skinned {
                                 let mut weights = [0u8; 8];
                                 let l0 = bones_vec.iter().position(|&b| b == v.node0).unwrap_or(0).min(7);

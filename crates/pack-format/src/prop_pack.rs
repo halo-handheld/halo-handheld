@@ -68,6 +68,8 @@ pub const PROP_FLAG_GROUND_VEHICLE: u16 = 1 << 4;
 /// On equipment and weapon placements only, transition_ticks holds the
 /// scenario's netgame spawn period. Old packs have this flag clear.
 pub const PROP_FLAG_NETGAME_PERIOD: u16 = 1 << 5;
+/// Placed dead biped corpse from `scnr.bipeds` (`flags bit 0 = dead`, e.g. a30 Bumblebee crashsite Marines).
+pub const PROP_FLAG_DEAD_CORPSE: u16 = 1 << 6;
 
 pub const PROP_MODEL_DOUBLE_LEAF: u16 = 1 << 0;
 pub const PROP_MODEL_LIFT_DOOR: u16 = 1 << 1;

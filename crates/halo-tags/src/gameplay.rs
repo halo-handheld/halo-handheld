@@ -123,6 +123,8 @@ pub struct ExtractedPlacedObject {
     pub machine_flags: u32,
     pub power_group: i8,
     pub pos_group: i8,
+    /// True for `scnr.bipeds` entries flagged dead (`flags & 1 != 0`, e.g. a30 crashsite Marines).
+    pub is_dead_corpse: bool,
 }
 
 /// Extract exact rev2 gameplay constants from `globals\globals`, `cyborg.bipd`/`.coll`,
@@ -497,6 +499,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 machine_flags,
                 power_group,
                 pos_group,
+                is_dead_corpse: false,
             });
         }
     }
@@ -555,15 +558,17 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         machine_flags: 0,
                         power_group: -1,
                         pos_group: -1,
+                        is_dead_corpse: false,
                     });
                 }
             }
         }
     }
 
-    // Also extract script-named cutscene character models from `scnr.bipeds` (`0x228`, palette `0x234`, stride `120`)
-    // (Captain Keyes, Cortana, Bridge Crew, Sgt. Johnson, Cryo Techs, Marines, Master Chief, Echo 419 Pilot)
-    // as `not_placed_auto` Scenery so retail HaloScript `(object_create_anew ...)` + `(object_teleport ...)` show them!
+    // Also extract script-named cutscene character models AND placed dead corpses from `scnr.bipeds`
+    // (`0x228`, palette `0x234`, stride `120`):
+    // - Script-named characters (Captain Keyes, Cortana, Bridge Crew, Sgt. Johnson, Chief, Echo 419 Pilot)
+    // - Auto-placed dead corpses (`flags bit 0 = dead`, `not_placed_auto == false`, e.g. a30 Bumblebee crashsite Marines!)
     {
         let bpal = read_palette(0x234, false);
         if let (Some(bcnt), Some(bva)) = (r_u32(&map.data, so + 0x228), r_u32(&map.data, so + 0x22C)) {
@@ -571,14 +576,20 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                 let bbase = (bva - map.magic_delta) as usize;
                 for i in 0..(bcnt as usize) {
                     let po = bbase + i * 120;
-                    if po + 32 > map.data.len() {
+                    if po + 0x50 > map.data.len() {
                         break;
                     }
                     let type_idx = r_i16(&map.data, po).unwrap_or(-1);
                     let name_idx = r_i16(&map.data, po + 2).unwrap_or(-1);
                     let not_placed_flags = r_u16(&map.data, po + 4).unwrap_or(0);
                     let variant_number = r_i16(&map.data, po + 6).unwrap_or(0);
-                    if type_idx < 0 || (type_idx as usize) >= bpal.len() || name_idx < 0 {
+                    let biped_flags = r_u32(&map.data, po + 0x4C).unwrap_or(0);
+                    let is_dead = (biped_flags & 1) != 0;
+                    let not_auto = (not_placed_flags & 1) != 0;
+                    if type_idx < 0 || (type_idx as usize) >= bpal.len() {
+                        continue;
+                    }
+                    if name_idx < 0 && !(is_dead && !not_auto) {
                         continue;
                     }
                     let pi = &bpal[type_idx as usize];
@@ -606,7 +617,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         pos,
                         rot,
                         bounding_radius: pi.bounding_radius.max(0.8),
-                        not_placed_auto: (not_placed_flags & 1) != 0,
+                        not_placed_auto: not_auto,
                         on_bsp_flags: 0,
                         position_transition_secs: 1.5,
                         door_open_secs: 2.0,
@@ -615,6 +626,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                         machine_flags: 0,
                         power_group: -1,
                         pos_group: -1,
+                        is_dead_corpse: is_dead,
                     });
                 }
             }
@@ -713,6 +725,7 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
                     machine_flags: 0,
                     power_group: -1,
                     pos_group: -1,
+                    is_dead_corpse: false,
                 });
             }
         }

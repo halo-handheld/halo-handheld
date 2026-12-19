@@ -654,6 +654,16 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                     let fnl = (fnx * fnx + fny * fny + fnz * fnz).sqrt().max(1e-6);
                     let fnorm = [fnx / fnl, fny / fnl, fnz / fnl];
 
+                    let du = crate::non_negative_uv_shift(
+                        [tri_v[0].uv[0], tri_v[1].uv[0], tri_v[2].uv[0]],
+                        15.9,
+                        8.0,
+                    );
+                    let dv = crate::non_negative_uv_shift(
+                        [tri_v[0].uv[1], tri_v[1].uv[1], tri_v[2].uv[1]],
+                        15.9,
+                        8.0,
+                    );
                     for v in tri_v {
                         let mut weights = [0u8; 8];
                         let s0 = bone_map[..bone_count as usize].iter().position(|&b| b == v.node0).unwrap_or(0);
@@ -681,9 +691,9 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                         let qx = (((v.pos[0] - center[0]) / scale[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qy = (((v.pos[1] - center[1]) / scale[1]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qz = (((v.pos[2] - center[2]) / scale[2]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                        // Match `TEXTURE_16BIT` with `sceGuTexScale(16.0, 16.0)` -> `uv / 16.0 * 32767` = `uv * 2048`
-                        let qu = (v.uv[0].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
-                        let qv = (v.uv[1].clamp(-16.0, 16.0) * 2048.0).round().clamp(-32767.0, 32767.0) as i16;
+                        // Match unsigned PSP GE `TEXTURE_16BIT` with `sceGuTexScale(16.0, 16.0)`: keep in `[0..15.99]`!
+                        let qu = ((v.uv[0] - du).clamp(0.0, 15.99) * 2048.0).round().clamp(0.0, 32767.0) as i16;
+                        let qv = ((v.uv[1] - dv).clamp(0.0, 15.99) * 2048.0).round().clamp(0.0, 32767.0) as i16;
                         verts.push(PackFpLitVert {
                             weights,
                             u: qu,

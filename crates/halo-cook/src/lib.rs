@@ -111,7 +111,7 @@ fn detail_shader_priority(shader_path: &str) -> Option<u8> {
         return Some(0);
     }
     let s = shader_path.to_ascii_lowercase();
-    if s.contains("cliff") || s.contains("rock") || s.contains("dirt") || s.contains("mud") {
+    if s.contains("cliff") || s.contains("rock") || s.contains("boulder") || s.contains("dirt") || s.contains("mud") {
         return Some(0);
     }
     if s.contains("forerunner")
@@ -137,10 +137,29 @@ fn detail_shader_priority(shader_path: &str) -> Option<u8> {
     None
 }
 
-/// Primary outdoor valley floor / cliff shaders that benefit hugely from 256x256 PsmDxt1 (32 KB each).
+/// Primary outdoor valley floor / cliff / boulder arch shaders that benefit hugely from 256x256 PsmT8.
 fn is_macro_terrain_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
-    s.contains("ground") || s.contains("beach") || s.contains("cliff") || s.contains("riverbed")
+    s.contains("ground") || s.contains("beach") || s.contains("cliff") || s.contains("boulder") || s.contains("riverbed")
+}
+
+/// PSP GE hardware interprets `GU_TEXTURE_16BIT` as UNSIGNED `u16` (`0..65535`), NOT signed `i16`!
+/// Any triangle straddling `u = 0` or `v = 0` would wrap `0 <-> 65535` (+64 UV tiles in 1 triangle!)
+/// and hit mip level 4 (solid flat untextured strip on cliffs & ocean). Shift every triangle by an
+/// integer multiple of `block` (fallback `lo.floor()`) so all 3 vertices land strictly in `[0.0 .. max_val]`.
+#[inline]
+pub(crate) fn non_negative_uv_shift(vals: [f32; 3], max_val: f32, block: f32) -> f32 {
+    let lo = vals[0].min(vals[1]).min(vals[2]);
+    let hi = vals[0].max(vals[1]).max(vals[2]);
+    if lo >= 0.0 && hi <= max_val {
+        return 0.0;
+    }
+    let snapped = (lo / block).floor() * block;
+    if hi - snapped <= max_val {
+        snapped
+    } else {
+        lo.floor()
+    }
 }
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -767,7 +786,7 @@ pub fn cook_bsp_with_pathfinding(
                 let max_e = edge_len(tri.p[0], tri.p[1])
                     .max(edge_len(tri.p[1], tri.p[2]))
                     .max(edge_len(tri.p[2], tri.p[0]));
-                if max_e > 48.0 { 64.0 } else { opts.water_edge_limit }
+                if max_e > 160.0 { 44.0 } else if max_e > 48.0 { 26.0 } else { opts.water_edge_limit }
             } else if is_floor_triangle(&tri.p) {
                 opts.floor_edge_limit
             } else {
@@ -1074,21 +1093,14 @@ pub fn cook_bsp_with_pathfinding(
             let v_off = buf.len() as u32;
             let mut raw_verts = Vec::with_capacity(group.len() * 3);
             for t in &group {
-                // Shift out-of-range UVs by a whole integer per triangle so tiled water/terrain never clamps!
-                let du = if t.uv.iter().any(|uv| uv[0].abs() > 30.0) {
-                    ((t.uv[0][0] + t.uv[1][0] + t.uv[2][0]) * (1.0 / 3.0)).floor()
-                } else {
-                    0.0
-                };
-                let dv = if t.uv.iter().any(|uv| uv[1].abs() > 30.0) {
-                    ((t.uv[0][1] + t.uv[1][1] + t.uv[2][1]) * (1.0 / 3.0)).floor()
-                } else {
-                    0.0
-                };
+                // PSP GE `GU_TEXTURE_16BIT` is UNSIGNED `u16`: keep every vertex strictly in `[0..31.99]`
+                // (never negative!) so zero cliff/ocean triangles wrap `0 <-> 65535` into mip-4 flat bands!
+                let du = non_negative_uv_shift([t.uv[0][0], t.uv[1][0], t.uv[2][0]], 31.9, 16.0);
+                let dv = non_negative_uv_shift([t.uv[0][1], t.uv[1][1], t.uv[2][1]], 31.9, 16.0);
                 for vi in 0..3 {
                     let q = quantize_pos(t.p[vi], center, scale);
-                    let u = ((t.uv[vi][0] - du).clamp(-31.9, 31.9) * 1024.0) as i16;
-                    let v = ((t.uv[vi][1] - dv).clamp(-31.9, 31.9) * 1024.0) as i16;
+                    let u = ((t.uv[vi][0] - du).clamp(0.0, 31.99) * 1024.0).round() as i16;
+                    let v = ((t.uv[vi][1] - dv).clamp(0.0, 31.99) * 1024.0).round() as i16;
                     let c = t.color[vi];
                     raw_verts.push(PackVertex {
                         u,
@@ -1171,10 +1183,12 @@ pub fn cook_bsp_with_pathfinding(
                     let v_off = buf.len() as u32;
                     let mut raw_verts = Vec::with_capacity(group.len() * 3);
                     for t in &group {
+                        let du = non_negative_uv_shift([t.uv[0][0], t.uv[1][0], t.uv[2][0]], 31.9, 16.0);
+                        let dv = non_negative_uv_shift([t.uv[0][1], t.uv[1][1], t.uv[2][1]], 31.9, 16.0);
                         for vi in 0..3 {
                             let q = quantize_pos(t.p[vi], center, scale);
-                            let u = (t.uv[vi][0].clamp(-31.9, 31.9) * 1024.0) as i16;
-                            let v = (t.uv[vi][1].clamp(-31.9, 31.9) * 1024.0) as i16;
+                            let u = ((t.uv[vi][0] - du).clamp(0.0, 31.99) * 1024.0).round() as i16;
+                            let v = ((t.uv[vi][1] - dv).clamp(0.0, 31.99) * 1024.0).round() as i16;
                             let c = t.color[vi];
                             raw_verts.push(PackVertex {
                                 u,
@@ -1555,5 +1569,25 @@ mod tests {
         assert_eq!(map_shader_preset(ShaderSurfaceKind::AlphaTest), SurfacePreset::AlphaTest);
         assert_eq!(map_shader_preset(ShaderSurfaceKind::Additive), SurfacePreset::Additive);
         assert_eq!(map_shader_preset(ShaderSurfaceKind::AlphaBlend), SurfacePreset::AlphaBlend);
+    }
+
+    #[test]
+    fn non_negative_uv_shift_eliminates_psp_u16_zero_wrap() {
+        for tri in [
+            [-0.07f32, 0.06, -0.005],
+            [-4.74, -4.82, -4.39],
+            [-57.6, -54.5, -55.0],
+            [30.5, 32.8, 31.2],
+            [0.2, 0.8, 0.5],
+        ] {
+            let d = non_negative_uv_shift(tri, 31.9, 16.0);
+            assert_eq!(d.fract(), 0.0, "UV shift must be an exact integer, got {d}");
+            for v in tri {
+                let s = v - d;
+                assert!(s >= 0.0 && s <= 31.99, "shifted UV {s} out of unsigned PSP range [0..31.99] for {tri:?}");
+            }
+        }
+        assert!(is_macro_terrain_shader("levels\\test\\beavercreek\\shaders\\beavercreek boulder"));
+        assert_eq!(detail_shader_priority("levels\\test\\beavercreek\\shaders\\beavercreek boulder"), Some(0));
     }
 }
