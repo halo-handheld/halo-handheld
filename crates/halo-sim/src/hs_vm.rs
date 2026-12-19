@@ -1087,62 +1087,6 @@ impl HsVm {
         let scripts = script_entries(bytes, hdr);
 
         // 1. Advance camera interpolation, screen fade, title timer, and pacing timers
-        if self.cam_fp_obj >= 0 {
-            // Exact ChupathingyCE `_camera_script_mode_first_person` (`camera_scripting.c:488`):
-            // locks scripted camera to `<unit>`'s eye (e.g. `chief` inside crashing `intro_pod_2` in `a30`)!
-            let uidx = self.cam_fp_obj as u16;
-            if let Some((mut op, mut oyaw)) = self.resolve_obj_world_pose(uidx, view.prop_placements) {
-                let mut opitch = 0.0f32;
-                if let Some(ov) = self.get_obj_override(uidx) {
-                    if ov.attached_to != u16::MAX {
-                        if let Some((pp, pyaw)) = self.resolve_obj_world_pose(ov.attached_to, view.prop_placements) {
-                            let ppitch = self.get_obj_override(ov.attached_to).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
-                            let (sy, cy) = crate::sim_sin_cos(pyaw);
-                            let (sp, cp) = crate::sim_sin_cos(ppitch);
-                            let ao = ov.attach_offset;
-                            // Rotate seat offset (+0.90 wu forward toward cockpit canopy) by BOTH yaw and pitch!
-                            let ax = ao[0] + 1.65;
-                            let ay = ao[1];
-                            let az = ao[2] + 0.44;
-                            let lx = ax * cp + az * sp;
-                            let ly = ay;
-                            let lz = -ax * sp + az * cp;
-                            op = [
-                                pp[0] + cy * lx - sy * ly,
-                                pp[1] + sy * lx + cy * ly,
-                                pp[2] + lz,
-                            ];
-                            oyaw = pyaw;
-                            opitch = (-ppitch * 0.65).clamp(-0.85, 0.85);
-                        }
-                    } else {
-                        if ov.has_pitch { opitch = ov.pitch; }
-                    }
-                }
-                self.cam_pos = op;
-                self.cam_orient = [oyaw, opitch, 0.0];
-                self.cam_fov = 70.0;
-                self.cam_interp_ticks = 0;
-            }
-        } else if self.cam_rel_obj >= 0 {
-            // Exact 1:1 ChupathingyCE `camera_scripting.c:407-446`: `camera_set_relative` anchors to
-            // `object->object.bounding_sphere_center` (Pelican `frame hull` Z = +1.45 wu above landing gear!)
-            // and adds `point` in WORLD AXES while keeping `orient` in WORLD AXES!
-            if let Some((op, _oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
-                let lp = self.cam_rel_local_pos;
-                let rel_ot = script_obj_types(bytes, hdr)
-                    .get(self.cam_rel_obj as usize)
-                    .copied()
-                    .unwrap_or(0);
-                let z_center = if rel_ot == 1 { 1.45f32 } else { 0.0f32 };
-                self.cam_target_pos = [op[0] + lp[0], op[1] + lp[1], op[2] + z_center + lp[2]];
-                self.cam_target_orient = self.cam_rel_local_orient;
-                if self.cam_interp_ticks == 0 {
-                    self.cam_pos = self.cam_target_pos;
-                    self.cam_orient = self.cam_target_orient;
-                }
-            }
-        }
         if self.cam_interp_ticks > 0 {
             self.cam_interp_ticks -= 1;
             let tot = self.cam_interp_total.max(1) as f32;
@@ -1221,22 +1165,43 @@ impl HsVm {
         if self.recording_ticks > 0 { self.recording_ticks -= 1; }
         if self.shake_intensity > 0.001 {
             let inten = self.shake_intensity;
-            let mt = self.shake_max_trans;
-            let mr = self.shake_max_rot;
+            let in_cockpit_cam = self.cam_fp_obj >= 0 || self.cam_rel_obj >= 0 || self.player_in_cryotube;
+            let mt_cap = if in_cockpit_cam { 0.030f32 } else { 0.14f32 };
+            let mr_cap = if in_cockpit_cam { 0.026f32 } else { 0.09f32 };
+            let mt = [
+                self.shake_max_trans[0].min(mt_cap),
+                self.shake_max_trans[1].min(mt_cap),
+                self.shake_max_trans[2].min(mt_cap),
+            ];
+            let mr = [
+                self.shake_max_rot[0].min(mr_cap),
+                self.shake_max_rot[1].min(mr_cap),
+                self.shake_max_rot[2].min(mr_cap),
+            ];
             let r0 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             let r1 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             let r2 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             let r3 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             let r4 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
             let r5 = ((self.next_local_rand() & 0xFFFF) as f32 * (2.0 / 65535.0) - 1.0) * inten;
-            self.shake_offset = [r0 * mt[0], r1 * mt[1], r2 * mt[2]];
-            self.shake_rot = [r3 * mr[0], r4 * mr[1], r5 * mr[2]];
+            // Smooth low-pass rumble (no violent single-frame white-noise teleporting inside cockpits!)
+            let blend = if in_cockpit_cam { 0.34f32 } else { 0.55f32 };
+            let tgt_off = [r0 * mt[0], r1 * mt[1], r2 * mt[2]];
+            let tgt_rot = [r3 * mr[0], r4 * mr[1], r5 * mr[2]];
+            for k in 0..3 {
+                self.shake_offset[k] += (tgt_off[k] - self.shake_offset[k]) * blend;
+                self.shake_rot[k] += (tgt_rot[k] - self.shake_rot[k]) * blend;
+            }
             if self.shake_decay > 0.0 {
                 self.shake_intensity = (self.shake_intensity - self.shake_decay).max(0.0);
             }
         } else {
-            self.shake_offset = [0.0; 3];
-            self.shake_rot = [0.0; 3];
+            for k in 0..3 {
+                self.shake_offset[k] *= 0.65;
+                self.shake_rot[k] *= 0.65;
+                if self.shake_offset[k].abs() < 1e-4 { self.shake_offset[k] = 0.0; }
+                if self.shake_rot[k].abs() < 1e-4 { self.shake_rot[k] = 0.0; }
+            }
         }
 
         // 2. Step each thread in data-array order
@@ -1583,7 +1548,11 @@ impl HsVm {
                             o.yaw = yaw;
                         }
                         o.has_yaw = true;
-                        o.pitch = -pitch;
+                        if o.has_pitch && o.rec_tick > 1 {
+                            o.pitch += (-pitch - o.pitch) * 0.16;
+                        } else {
+                            o.pitch = -pitch;
+                        }
                         o.has_pitch = true;
                         let (sy, cy) = crate::sim_sin_cos(o.yaw);
                         let (sp, cp) = crate::sim_sin_cos(pitch);
@@ -1800,6 +1769,60 @@ impl HsVm {
             {
                 if self.threads[ti].script_type != HS_SCRIPT_CONTINUOUS {
                     self.threads[ti].sleep_ticks = SLEEP_FOREVER;
+                }
+            }
+        }
+
+        // Sync attached cutscene cameras (`camera_set_first_person` / `camera_set_relative`) AFTER
+        // `obj_overrides` and script threads advance so flying pods/Pelicans have ZERO 1-tick camera lag!
+        if self.cam_fp_obj >= 0 {
+            let uidx = self.cam_fp_obj as u16;
+            if let Some((mut op, mut oyaw)) = self.resolve_obj_world_pose(uidx, view.prop_placements) {
+                let mut opitch = 0.0f32;
+                if let Some(ov) = self.get_obj_override(uidx) {
+                    if ov.attached_to != u16::MAX {
+                        if let Some((pp, pyaw)) = self.resolve_obj_world_pose(ov.attached_to, view.prop_placements) {
+                            let ppitch = self.get_obj_override(ov.attached_to).map_or(0.0, |po| if po.has_pitch { po.pitch } else { 0.0 });
+                            let (sy, cy) = crate::sim_sin_cos(pyaw);
+                            let (sp, cp) = crate::sim_sin_cos(ppitch);
+                            let ao = ov.attach_offset;
+                            // Rotate seat offset (+1.65 wu forward toward cockpit canopy) by BOTH yaw and pitch!
+                            let ax = ao[0] + 1.65;
+                            let ay = ao[1];
+                            let az = ao[2] + 0.44;
+                            let lx = ax * cp + az * sp;
+                            let ly = ay;
+                            let lz = -ax * sp + az * cp;
+                            op = [
+                                pp[0] + cy * lx - sy * ly,
+                                pp[1] + sy * lx + cy * ly,
+                                pp[2] + lz,
+                            ];
+                            oyaw = pyaw;
+                            opitch = (-ppitch * 0.65).clamp(-0.85, 0.85);
+                        }
+                    } else if ov.has_pitch {
+                        opitch = ov.pitch;
+                    }
+                }
+                self.cam_pos = op;
+                self.cam_orient = [oyaw, opitch, 0.0];
+                self.cam_fov = 70.0;
+                self.cam_interp_ticks = 0;
+            }
+        } else if self.cam_rel_obj >= 0 {
+            if let Some((op, _oyaw)) = self.resolve_obj_world_pose(self.cam_rel_obj as u16, view.prop_placements) {
+                let lp = self.cam_rel_local_pos;
+                let rel_ot = script_obj_types(bytes, hdr)
+                    .get(self.cam_rel_obj as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let z_center = if rel_ot == 1 { 1.45f32 } else { 0.0f32 };
+                self.cam_target_pos = [op[0] + lp[0], op[1] + lp[1], op[2] + z_center + lp[2]];
+                self.cam_target_orient = self.cam_rel_local_orient;
+                if self.cam_interp_ticks == 0 {
+                    self.cam_pos = self.cam_target_pos;
+                    self.cam_orient = self.cam_target_orient;
                 }
             }
         }

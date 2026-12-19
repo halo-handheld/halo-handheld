@@ -2876,15 +2876,23 @@ impl World {
                 let b = &mut self.bipeds[pi];
                 let wkind = b.weapons[b.active_weapon as usize].kind;
                 let is_plasma = matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
+                let starting_grenade = !unarmed
+                    && cv.throw_grenade
+                    && b.grenade_cd == 0
+                    && (b.grenades > 0 || b.plasma_grenades > 0);
+                let busy_throwing = b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade;
+                if busy_throwing {
+                    b.needler_ramp = 0;
+                }
                 if is_plasma {
                     let cool_rate = if b.plasma_overheated { 0.014 } else { 0.011 };
-                    if !cv.fire || b.plasma_overheated {
+                    if !cv.fire || b.plasma_overheated || busy_throwing {
                         b.plasma_heat = (b.plasma_heat - cool_rate).max(0.0);
                     }
                     if b.plasma_overheated && b.plasma_heat <= 0.15 {
                         b.plasma_overheated = false;
                     }
-                    if wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
+                    if !busy_throwing && wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
                         if cv.fire && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
                             // 1:1 Halo CE Plasma Pistol overcharge: builds smoothly to 1.0 in ~0.83s,
                             // holds ready at 1.0 while slowly draining battery (1 unit / 10 ticks),
@@ -2927,7 +2935,13 @@ impl World {
                 let b = &self.bipeds[pi];
                 let wkind = b.weapons[b.active_weapon as usize].kind;
                 let is_plasma = matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
-                if is_plasma && b.plasma_overheated {
+                let starting_grenade = cv.throw_grenade
+                    && b.grenade_cd == 0
+                    && (b.grenades > 0 || b.plasma_grenades > 0);
+                if b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade {
+                    // Throwing a grenade immediately cancels weapon firing (just like Halo CE!).
+                    false
+                } else if is_plasma && b.plasma_overheated {
                     false
                 } else if emp_release_fire {
                     b.weapons[b.active_weapon as usize].mag_ammo > 0
@@ -3314,8 +3328,11 @@ impl World {
                     self.bipeds[pi].grenades -= 1;
                 }
                 self.bipeds[pi].grenade_cd = 18;
-                self.bipeds[pi].throw_anim_ticks = 14;
+                self.bipeds[pi].throw_anim_ticks = 15;
                 self.bipeds[pi].reload_timer = 0;
+                self.bipeds[pi].plasma_charge = 0.0;
+                self.bipeds[pi].was_firing_plasma = false;
+                self.bipeds[pi].needler_ramp = 0;
                 if local {
                     self.fp_weapon.on_throw_grenade(wkind);
                 }
@@ -3905,12 +3922,22 @@ impl World {
                         let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
                         if d < blast_r {
                             let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
+                            let is_campaign_ai = !duel
+                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+                                && owner_idx != self.player_index;
                             let base_sc = if !duel && ti == self.player_index {
                                 match self.difficulty {
-                                    pack_format::campaign::Difficulty::Easy => 70.0f32,
-                                    pack_format::campaign::Difficulty::Normal => 92.0f32,
-                                    pack_format::campaign::Difficulty::Heroic => 135.0f32,
-                                    pack_format::campaign::Difficulty::Legendary => 165.0f32,
+                                    pack_format::campaign::Difficulty::Easy => 50.0f32,
+                                    pack_format::campaign::Difficulty::Normal => 68.0f32,
+                                    pack_format::campaign::Difficulty::Heroic => 118.0f32,
+                                    pack_format::campaign::Difficulty::Legendary => 155.0f32,
+                                }
+                            } else if is_campaign_ai && self.bipeds[ti].team == ai::TEAM_HUMAN {
+                                match self.difficulty {
+                                    pack_format::campaign::Difficulty::Easy => 62.0f32,
+                                    pack_format::campaign::Difficulty::Normal => 82.0f32,
+                                    pack_format::campaign::Difficulty::Heroic => 120.0f32,
+                                    pack_format::campaign::Difficulty::Legendary => 145.0f32,
                                 }
                             } else {
                                 145.0f32
@@ -4374,7 +4401,41 @@ impl World {
                                 let t = ((blast_r - d) / (blast_r - core_r)).clamp(0.0, 1.0);
                                 t * (0.60 + 0.40 * t)
                             };
-                            let dmg = if direct_stick { 260.0 } else { base_dmg * falloff };
+                            let is_camp = !duel
+                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+                            let ai_grenade_scale = if is_camp && owner_idx != self.player_index {
+                                if owner_team == self.bipeds[bi].team {
+                                    // Campaign friendly-fire AI grenades (e.g. Marines on b30 beach) never squad-wipe teammates or player!
+                                    0.12f32
+                                } else if bi == self.player_index {
+                                    match self.difficulty {
+                                        pack_format::campaign::Difficulty::Easy => 0.35f32,
+                                        pack_format::campaign::Difficulty::Normal => 0.56f32,
+                                        pack_format::campaign::Difficulty::Heroic => 0.85f32,
+                                        pack_format::campaign::Difficulty::Legendary => 1.05f32,
+                                    }
+                                } else if self.bipeds[bi].team == ai::TEAM_HUMAN {
+                                    match self.difficulty {
+                                        pack_format::campaign::Difficulty::Easy => 0.38f32,
+                                        pack_format::campaign::Difficulty::Normal => 0.52f32,
+                                        pack_format::campaign::Difficulty::Heroic => 0.82f32,
+                                        pack_format::campaign::Difficulty::Legendary => 1.00f32,
+                                    }
+                                } else {
+                                    1.0f32
+                                }
+                            } else {
+                                1.0f32
+                            };
+                            let dmg = if direct_stick {
+                                if is_camp && owner_idx != self.player_index && owner_team == self.bipeds[bi].team {
+                                    32.0
+                                } else {
+                                    260.0
+                                }
+                            } else {
+                                base_dmg * falloff * ai_grenade_scale
+                            };
                             let ps = self.bipeds[bi].shield;
                             let ph = self.bipeds[bi].health;
                             self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
@@ -4797,10 +4858,29 @@ impl World {
                             }
                         }
                         let shooter_wk = if owner_idx < MAX_BIPEDS { self.ai[owner_idx].weapon_kind } else { 0 };
+                        let is_camp_ai = !duel
+                            && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+                            && owner_idx != self.player_index;
+                        let camp_player_scale = if is_camp_ai {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 0.72f32,
+                                pack_format::campaign::Difficulty::Normal => 0.64f32,
+                                pack_format::campaign::Difficulty::Heroic => 0.90f32,
+                                pack_format::campaign::Difficulty::Legendary => 1.00f32,
+                            }
+                        } else {
+                            1.0f32
+                        };
                         let dmg = if is_emp {
-                            if bi == self.player_index { 8.0 * self.enemy_damage_multiplier() } else { 18.0 }
+                            if bi == self.player_index { 8.0 * self.enemy_damage_multiplier() * camp_player_scale } else { 18.0 }
                         } else if is_needle {
-                            if !duel && bi == self.player_index { 2.6 * self.enemy_damage_multiplier() } else { 6.5 }
+                            if !duel && bi == self.player_index {
+                                2.6 * self.enemy_damage_multiplier() * camp_player_scale
+                            } else if is_camp_ai && self.bipeds[bi].team == ai::TEAM_HUMAN {
+                                3.6
+                            } else {
+                                6.5
+                            }
                         } else if bi == self.player_index && owner_idx != self.player_index {
                             let base = match shooter_wk {
                                 4 => 18.0, // Sniper Rifle
@@ -4808,7 +4888,22 @@ impl World {
                                 _ if p.kind == ProjectileKind::PlasmaBolt => 3.0,
                                 _ => 2.5,  // Assault Rifle
                             };
-                            base * self.enemy_damage_multiplier()
+                            base * self.enemy_damage_multiplier() * camp_player_scale
+                        } else if is_camp_ai && self.bipeds[bi].team == ai::TEAM_HUMAN {
+                            // Campaign Covenant vs Marines: keep beach/corridor Marines alive and fighting alongside Chief!
+                            let m_scale = match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 0.65f32,
+                                pack_format::campaign::Difficulty::Normal => 0.85f32,
+                                pack_format::campaign::Difficulty::Heroic => 1.15f32,
+                                pack_format::campaign::Difficulty::Legendary => 1.35f32,
+                            };
+                            let base = match shooter_wk {
+                                4 => 22.0,
+                                1 => 8.5,
+                                2 | 3 => 5.6, // Plasma Rifle / Pistol
+                                _ => 5.8,
+                            };
+                            base * m_scale
                         } else if owner_idx != self.player_index {
                             // Weapon-authentic bot-vs-bot / AI-vs-AI damage so firefights produce brisk realistic kills!
                             match shooter_wk {
@@ -11950,5 +12045,141 @@ mod tier2_opence_parity_tests {
             }
             assert!(heard_impact, "Full-speed wall slam must trigger metallic WarthogImpact audio");
         }
+    }
+
+    #[test]
+    fn grenade_throw_cancels_shooting_and_needler_melee_plays_full_48f() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].grenades = 2;
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 120 };
+        w.bipeds[0].active_weapon = 0;
+
+        // Fire 1 round first
+        w.tick_controls(ControlValues { fire: true, ..Default::default() }, &[]);
+        let ammo_after_shot1 = w.bipeds[0].weapons[0].mag_ammo;
+        assert_eq!(ammo_after_shot1, 59, "AR should fire 1 round on first tick");
+
+        // Now throw a grenade WHILE continuing to hold Fire -> shooting MUST immediately cancel!
+        w.tick_controls(ControlValues { fire: true, throw_grenade: true, ..Default::default() }, &[]);
+        assert_eq!(w.bipeds[0].grenades, 1, "Grenade must be thrown");
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, ammo_after_shot1, "Throwing grenade while firing MUST cancel shooting immediately!");
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ThrowGrenade);
+
+        // Hold fire for next 12 ticks while throw animation is active -> still must NOT shoot!
+        for _ in 0..12 {
+            w.tick_controls(ControlValues { fire: true, ..Default::default() }, &[]);
+        }
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, ammo_after_shot1, "Must not shoot during active grenade throw animation!");
+
+        // After throw lock finishes, holding fire resumes shooting cleanly
+        for _ in 0..10 {
+            w.tick_controls(ControlValues { fire: true, ..Default::default() }, &[]);
+        }
+        assert!(w.bipeds[0].weapons[0].mag_ammo < ammo_after_shot1, "Firing must resume after grenade throw finishes");
+
+        // Needler melee clip duration must match retail 48f (not cut short at 34f!)
+        assert_eq!(
+            fp_weapon::FpWeaponController::clip_duration(WeaponKind::Needler, fp_weapon::FpAnimState::Melee),
+            48,
+            "Needler melee must play all 48 retail frames"
+        );
+    }
+
+    #[test]
+    fn b30_normal_beach_combat_marines_and_player_survive() {
+        extern crate std;
+        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/b30";
+        let (Ok(bsp_bytes), Ok(scr_bytes), Ok(pr_bytes), Ok(sh_bytes)) = (
+            std::fs::read(std::format!("{}/bsp0.hpak", base)),
+            std::fs::read(std::format!("{}/scripts.hpak", base)),
+            std::fs::read(std::format!("{}/props.hpak", base)),
+            std::fs::read(std::format!("{}/shared.hpak", base)),
+        ) else {
+            return;
+        };
+        let sa_bytes = std::fs::read(std::format!("{}/script_audio.hpak", base)).unwrap_or_default();
+        let bhdr = pack_format::parse_header(&bsp_bytes).expect("b30 bsp hdr");
+        let (chdr, cells, ctris) = pack_format::pack_collision(&bsp_bytes, bhdr).expect("b30 col");
+        let col = CollisionWorld::from_pack(chdr, cells, ctris);
+        let phdr = pack_format::prop_pack::parse_prop_header(&pr_bytes).expect("b30 prop hdr");
+        let obj_names = pack_format::prop_pack::prop_names(&pr_bytes, phdr);
+        let prop_pls = pack_format::prop_pack::prop_placements(&pr_bytes, phdr);
+        let shdr = pack_format::parse_shared_header(&sh_bytes).expect("b30 shared hdr");
+        let (encs, squads, spawns, fps) = pack_format::shared_encounters(&sh_bytes, shdr).expect("b30 encs");
+        let sa_entries = pack_format::parse_script_audio_header(&sa_bytes).map(|(_, e)| e).unwrap_or(&[]);
+
+        let mut w = World::new(chdr.spawn_pos, chdr.spawn_facing);
+        w.script_vm.mission_id = 3;
+        w.difficulty = pack_format::campaign::Difficulty::Normal;
+        assert!(w.load_script_pack(&scr_bytes));
+
+        let nav_nodes = pack_format::pack_pathfinding(&bsp_bytes, bhdr).map_or(&[][..], |(_, n, _)| n);
+        // Skip intro at t=60 to land immediately on beach, then run 360 ticks (12 seconds) of full live beach combat!
+        for t in 0..420u32 {
+            let skip = t == 60;
+            let _acts = w.step_hs_vm_with_assets(&scr_bytes, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, skip);
+            w.snap_hs_bipeds_and_riders(&col, &scr_bytes, prop_pls);
+            if !w.hs_vm.cinematic_active && !w.hs_vm.camera_control {
+                let mut av = ai::AiViewParams::from_player(&w);
+                av.far_plane_wu = 140.0;
+                let _ = w.step_ai(col, nav_nodes, fps, av, true);
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+        }
+        let alive_marines = w.bipeds.iter().skip(1).filter(|b| b.active && b.health > 0.0 && b.team == ai::TEAM_HUMAN).count();
+        let total_marines = w.bipeds.iter().skip(1).filter(|b| b.active && b.team == ai::TEAM_HUMAN).count();
+        std::println!(
+            "[b30 beach combat] player hp={:.1} sh={:.1} | alive_marines={}/{}",
+            w.player().health, w.player().shield, alive_marines, total_marines
+        );
+        assert!(w.player().health > 0.0, "Player must not instantly die on Normal b30 beach!");
+        assert!(alive_marines >= 4, "At least 4 beach Marines should survive 12s of Normal beach landing, got {}/{}", alive_marines, total_marines);
+
+        // Also test watching the full Echo 419 insertion cutscene without skipping (t=0..1350):
+        // verify neither player nor beach Marines instantly die on Pelican drop!
+        let mut w2 = World::new(chdr.spawn_pos, chdr.spawn_facing);
+        w2.script_vm.mission_id = 3;
+        w2.difficulty = pack_format::campaign::Difficulty::Normal;
+        assert!(w2.load_script_pack(&scr_bytes));
+        let mut prev_seat = false;
+        for _t in 0..1350u32 {
+            let _acts = w2.step_hs_vm_with_assets(&scr_bytes, encs, squads, spawns, fps, obj_names, prop_pls, sa_entries, 16, false);
+            w2.snap_hs_bipeds_and_riders(&col, &scr_bytes, prop_pls);
+            if w2.hs_vm.player_in_cryotube && w2.hs_vm.cryotube_name_idx >= 0 {
+                if let Some(o) = w2.hs_vm.get_obj_override(w2.hs_vm.cryotube_name_idx as u16) {
+                    if o.has_pos {
+                        let pi = w2.player_index;
+                        w2.bipeds[pi].pos = [o.pos[0], o.pos[1], o.pos[2] + 0.44];
+                        w2.bipeds[pi].vel = [0.0; 3];
+                        w2.bipeds[pi].on_ground = true;
+                    }
+                }
+            }
+            let cur_seat = w2.hs_vm.player_in_cryotube;
+            if prev_seat && !cur_seat {
+                let pi = w2.player_index;
+                let p = w2.bipeds[pi].pos;
+                if let Some(hit) = collision::raycast_world([p[0], p[1], p[2] + 4.5], [0.0, 0.0, -1.0], 14.0, col) {
+                    w2.bipeds[pi].pos[2] = (hit.point[2] + 0.08).max(p[2]);
+                    w2.bipeds[pi].vel = [0.0; 3];
+                    w2.bipeds[pi].on_ground = true;
+                }
+            }
+            prev_seat = cur_seat;
+            if !w2.hs_vm.cinematic_active && !w2.hs_vm.camera_control {
+                let mut av = ai::AiViewParams::from_player(&w2);
+                av.far_plane_wu = 140.0;
+                let _ = w2.step_ai(col, nav_nodes, fps, av, true);
+                w2.tick_controls_world(ControlValues::default(), col);
+            }
+        }
+        let alive_m2 = w2.bipeds.iter().skip(1).filter(|b| b.active && b.health > 0.0 && b.team == ai::TEAM_HUMAN).count();
+        let total_m2 = w2.bipeds.iter().skip(1).filter(|b| b.active && b.team == ai::TEAM_HUMAN).count();
+        std::println!(
+            "[b30 full cutscene->beach] player hp={:.1} sh={:.1} pos=({:.1},{:.1},{:.1}) | alive_marines={}/{}",
+            w2.player().health, w2.player().shield, w2.player().pos[0], w2.player().pos[1], w2.player().pos[2], alive_m2, total_m2
+        );
+        assert!(w2.player().health > 0.0, "Player must not die after full b30 Pelican landing!");
+        assert!(alive_m2 >= 4, "Beach Marines must not die after full b30 Pelican landing ({}/{})", alive_m2, total_m2);
     }
 }
