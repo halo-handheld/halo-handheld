@@ -278,7 +278,7 @@ fn q_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 
 #[inline]
 fn q_from_x_angle(rad: f32) -> [f32; 4] {
-    let (s, c) = halo_sim::sim_sin_cos(rad * 0.5);
+    let (s, c) = psp_math::sin_cos_approx(rad * 0.5);
     [s, 0.0, 0.0, c]
 }
 
@@ -810,7 +810,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
         0.0
     };
     let (js, jc) = if jitter_mag > 0.0 {
-        halo_sim::sim_sin_cos((world.tick_count as f32) * 2.9)
+        psp_math::sin_cos_approx((world.tick_count as f32) * 2.9)
     } else {
         (0.0, 0.0)
     };
@@ -961,9 +961,9 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
             };
             if heat_t > 0.02 || charge_t > 0.02 {
                 let pulse = if p.plasma_overheated {
-                    0.76 + 0.24 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.45).0
+                    0.76 + 0.24 * psp_math::sin_cos_approx((world.tick_count as f32) * 1.45).0
                 } else if charge_t > 0.80 {
-                    0.82 + 0.18 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.65).0
+                    0.82 + 0.18 * psp_math::sin_cos_approx((world.tick_count as f32) * 1.65).0
                 } else {
                     1.0
                 };
@@ -1070,14 +1070,14 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 let is_peak = p.fire_anim_ticks > flash_thresh;
                 let (base_r, col0): (f32, u32) = if plasma_charging && p.fire_anim_ticks < flash_thresh {
                     // Glowing Halo CE neon-green Plasma Pistol overcharge ball growing at muzzle!
-                    let pulse = 0.88 + 0.16 * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.9).0;
+                    let pulse = 0.88 + 0.16 * psp_math::sin_cos_approx((world.tick_count as f32) * 0.9).0;
                     let r = (0.018 + 0.056 * p.plasma_charge) * pulse;
                     let a = ((110.0 + 140.0 * p.plasma_charge) as u32).min(250);
                     (r, (a << 24) | 0x0048_FF64)
                 } else if plasma_heating && p.fire_anim_ticks < flash_thresh {
                     // Intensifying Halo CE Plasma Rifle vent/muzzle glow: cyan -> amber -> blazing red on overheat!
                     let pulse = if p.plasma_overheated {
-                        0.75 + 0.25 * halo_sim::sim_sin_cos((world.tick_count as f32) * 1.4).0
+                        0.75 + 0.25 * psp_math::sin_cos_approx((world.tick_count as f32) * 1.4).0
                     } else {
                         1.0
                     };
@@ -1112,7 +1112,7 @@ pub unsafe fn draw_fp_weapon_rig(world: &World, tex_changes: &mut u32) -> Option
                 };
                 let mut wi = 0usize;
                 for &(rad, ang, col) in layers {
-                    let (s_a, c_a) = halo_sim::sim_sin_cos(ang);
+                    let (s_a, c_a) = psp_math::sin_cos_approx(ang);
                     let rx = c_a * rad;
                     let ry = s_a * rad;
                     let ux = -s_a * rad;

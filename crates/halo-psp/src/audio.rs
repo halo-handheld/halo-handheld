@@ -18,8 +18,8 @@ use halo_sim::audio::{
     MAX_VOICES,
 };
 use pack_format::adpcm::{
-    decode_mix_mono_block_q15, decode_mono_block, decode_stereo_block, XBOX_ADPCM_BLOCK_SAMPLES, XBOX_ADPCM_MONO_BLOCK_BYTES,
-    XBOX_ADPCM_STEREO_BLOCK_BYTES,
+    decode_mix_mono_block_q15, decode_mix_stereo_block_q15, decode_mono_block, decode_stereo_block,
+    XBOX_ADPCM_BLOCK_SAMPLES, XBOX_ADPCM_MONO_BLOCK_BYTES, XBOX_ADPCM_STEREO_BLOCK_BYTES,
 };
 use pack_format::{
     parse_script_audio_header, parse_sound_bank, parse_stream_header, PackSoundEntry,
@@ -1492,57 +1492,69 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
     0
 }
 
+/// Pop one encoded ADPCM block from a streaming ring buffer (no decode yet) for fused decode+mix.
+#[inline]
+unsafe fn pop_stream_block(v: &mut MixerVoice, out_buf: &mut [u8]) -> bool {
+    let slot = (v.stream_slot as usize).min(1);
+    let mut got = false;
+    let mut finished_eof = false;
+    let mut total_underruns = 0u32;
+
+    spin_lock();
+    {
+        let st = &mut (*AUDIO.get()).streams[slot];
+        if !st.active || st.stream_gen != v.stream_gen {
+            finished_eof = true;
+        } else {
+            got = st.ring.pop_exact(out_buf);
+        }
+        if !got && !finished_eof {
+            if st.eof {
+                st.ring.underruns = st.ring.underruns.saturating_sub(1);
+                st.active = false;
+                if slot == 0 {
+                    st.current_hash = 0;
+                    CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
+                }
+                finished_eof = true;
+            } else {
+                total_underruns = (*AUDIO.get()).streams[0].ring.underruns
+                    + (*AUDIO.get()).streams[1].ring.underruns;
+            }
+        }
+    }
+    spin_unlock();
+
+    if got {
+        return true;
+    }
+    if finished_eof {
+        v.active = false;
+    } else {
+        UNDERRUNS_ATOM.store(total_underruns, Ordering::Relaxed);
+    }
+    false
+}
+
 #[inline]
 unsafe fn refill_voice_block(v: &mut MixerVoice, bank_ptr: *const u8) -> bool {
     if v.is_stream {
-        let slot = (v.stream_slot as usize).min(1);
-        let mut blk72 = [0u8; XBOX_ADPCM_STEREO_BLOCK_BYTES];
-        let mut blk36 = [0u8; XBOX_ADPCM_MONO_BLOCK_BYTES];
-        let mut got = false;
-        let mut finished_eof = false;
-        let mut total_underruns = 0u32;
-
-        spin_lock();
-        {
-            let st = &mut (*AUDIO.get()).streams[slot];
-            if !st.active || st.stream_gen != v.stream_gen {
-                finished_eof = true;
-            } else if v.channels == 2 {
-                got = st.ring.pop_exact(&mut blk72);
-            } else {
-                got = st.ring.pop_exact(&mut blk36);
-            }
-            if !got && !finished_eof {
-                if st.eof {
-                    st.ring.underruns = st.ring.underruns.saturating_sub(1);
-                    st.active = false;
-                    if slot == 0 {
-                        st.current_hash = 0;
-                        CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
-                    }
-                    finished_eof = true;
-                } else {
-                    total_underruns = (*AUDIO.get()).streams[0].ring.underruns
-                        + (*AUDIO.get()).streams[1].ring.underruns;
-                }
-            }
-        }
-        spin_unlock();
-
-        if got {
-            if v.channels == 2 {
+        if v.channels == 2 {
+            let mut blk72 = [0u8; XBOX_ADPCM_STEREO_BLOCK_BYTES];
+            if pop_stream_block(v, &mut blk72) {
                 decode_stereo_block(&blk72, &mut v.pcm_l, &mut v.pcm_r);
-            } else {
-                decode_mono_block(&blk36, &mut v.pcm_l);
+                v.pcm_pos = 0;
+                v.pcm_len = XBOX_ADPCM_BLOCK_SAMPLES as u8;
+                return true;
             }
-            v.pcm_pos = 0;
-            v.pcm_len = XBOX_ADPCM_BLOCK_SAMPLES as u8;
-            return true;
-        }
-        if finished_eof {
-            v.active = false;
         } else {
-            UNDERRUNS_ATOM.store(total_underruns, Ordering::Relaxed);
+            let mut blk36 = [0u8; XBOX_ADPCM_MONO_BLOCK_BYTES];
+            if pop_stream_block(v, &mut blk36) {
+                decode_mono_block(&blk36, &mut v.pcm_l);
+                v.pcm_pos = 0;
+                v.pcm_len = XBOX_ADPCM_BLOCK_SAMPLES as u8;
+                return true;
+            }
         }
         return false;
     }
@@ -1784,22 +1796,57 @@ extern "C" fn audio_mixer_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     let rq = v.right_q15;
                     let mut i = 0usize;
                     while i < MIX_SAMPLES_22K {
-                        // Fused full-block fast path for resident mono voices (zero pcm_l round-trip!)
-                        if !v.is_stream && !is_stereo && v.pcm_pos >= v.pcm_len && (MIX_SAMPLES_22K - i) >= XBOX_ADPCM_BLOCK_SAMPLES {
-                            if v.cursor_byte + XBOX_ADPCM_MONO_BLOCK_BYTES > v.data_end {
-                                if v.is_looping && v.data_off + XBOX_ADPCM_MONO_BLOCK_BYTES <= v.data_end {
-                                    v.cursor_byte = v.data_off;
+                        // Fused full-block fast path for BOTH resident bank AND streaming mono/stereo voices!
+                        if v.pcm_pos >= v.pcm_len && (MIX_SAMPLES_22K - i) >= XBOX_ADPCM_BLOCK_SAMPLES {
+                            if v.is_stream {
+                                if is_stereo {
+                                    let mut blk72 = [0u8; XBOX_ADPCM_STEREO_BLOCK_BYTES];
+                                    if !pop_stream_block(v, &mut blk72) {
+                                        if !v.active { finished_mask |= 1u32 << vi; }
+                                        break;
+                                    }
+                                    decode_mix_stereo_block_q15(&blk72, &mut mix_acc[i * 2..], lq, rq);
                                 } else {
-                                    v.active = false;
-                                    finished_mask |= 1u32 << vi;
-                                    break;
+                                    let mut blk36 = [0u8; XBOX_ADPCM_MONO_BLOCK_BYTES];
+                                    if !pop_stream_block(v, &mut blk36) {
+                                        if !v.active { finished_mask |= 1u32 << vi; }
+                                        break;
+                                    }
+                                    decode_mix_mono_block_q15(&blk36, &mut mix_acc[i * 2..], lq, rq);
                                 }
+                                i += XBOX_ADPCM_BLOCK_SAMPLES;
+                                continue;
+                            } else if !is_stereo {
+                                if v.cursor_byte + XBOX_ADPCM_MONO_BLOCK_BYTES > v.data_end {
+                                    if v.is_looping && v.data_off + XBOX_ADPCM_MONO_BLOCK_BYTES <= v.data_end {
+                                        v.cursor_byte = v.data_off;
+                                    } else {
+                                        v.active = false;
+                                        finished_mask |= 1u32 << vi;
+                                        break;
+                                    }
+                                }
+                                let blk = &*(src_bank.add(v.cursor_byte) as *const [u8; XBOX_ADPCM_MONO_BLOCK_BYTES]);
+                                v.cursor_byte += XBOX_ADPCM_MONO_BLOCK_BYTES;
+                                decode_mix_mono_block_q15(blk, &mut mix_acc[i * 2..], lq, rq);
+                                i += XBOX_ADPCM_BLOCK_SAMPLES;
+                                continue;
+                            } else {
+                                if v.cursor_byte + XBOX_ADPCM_STEREO_BLOCK_BYTES > v.data_end {
+                                    if v.is_looping && v.data_off + XBOX_ADPCM_STEREO_BLOCK_BYTES <= v.data_end {
+                                        v.cursor_byte = v.data_off;
+                                    } else {
+                                        v.active = false;
+                                        finished_mask |= 1u32 << vi;
+                                        break;
+                                    }
+                                }
+                                let blk = &*(src_bank.add(v.cursor_byte) as *const [u8; XBOX_ADPCM_STEREO_BLOCK_BYTES]);
+                                v.cursor_byte += XBOX_ADPCM_STEREO_BLOCK_BYTES;
+                                decode_mix_stereo_block_q15(blk, &mut mix_acc[i * 2..], lq, rq);
+                                i += XBOX_ADPCM_BLOCK_SAMPLES;
+                                continue;
                             }
-                            let blk = &*(src_bank.add(v.cursor_byte) as *const [u8; XBOX_ADPCM_MONO_BLOCK_BYTES]);
-                            v.cursor_byte += XBOX_ADPCM_MONO_BLOCK_BYTES;
-                            decode_mix_mono_block_q15(blk, &mut mix_acc[i * 2..], lq, rq);
-                            i += XBOX_ADPCM_BLOCK_SAMPLES;
-                            continue;
                         }
                         if v.pcm_pos >= v.pcm_len {
                             if !refill_voice_block(v, src_bank) {

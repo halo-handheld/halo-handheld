@@ -910,13 +910,16 @@ fn apply_spread_cone(dir: [f32; 3], max_rad: f32, u_rad: f32, u_ang: f32) -> [f3
     [sx / slen, sy / slen, sz / slen]
 }
 
+#[inline]
 pub fn sim_sin_cos(mut x: f32) -> (f32, f32) {
     const PI: f32 = core::f32::consts::PI;
     const TWO_PI: f32 = core::f32::consts::TAU;
-    while x > PI {
+    const INV_TWO_PI: f32 = 1.0 / TWO_PI;
+    let k = (x * INV_TWO_PI + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    x -= (k as f32) * TWO_PI;
+    if x > PI {
         x -= TWO_PI;
-    }
-    while x < -PI {
+    } else if x < -PI {
         x += TWO_PI;
     }
     let b = 4.0 / PI;

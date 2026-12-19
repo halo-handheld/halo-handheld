@@ -2,7 +2,8 @@
 //! real Xbox FP weapon models, projectile models, 20 animated Covenant enemies, blob shadows, and particles.
 use core::ffi::c_void;
 use core::ptr;
-use halo_sim::{sim_sin_cos, Biped, ProjectileKind, WeaponKind, World};
+use halo_sim::{Biped, ProjectileKind, WeaponKind, World};
+use psp_math::sin_cos_approx as sim_sin_cos;
 use pack_format::{
     anim_clip_poses, model_anims, model_lod1_parts, model_nodes, model_part_vertices,
     model_parts, parse_shared_header, shared_models, shared_textures, ModelId, PackModel,
@@ -291,9 +292,9 @@ unsafe fn ensure_shield_plasma_textures() {
         for x in 0..64usize {
             let fx = (x as f32) / 64.0;
             let swz_idx = ((by_row + (x >> 3)) << 6) | ry | (x & 7);
-            let (s1, _) = halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 1.0) + 1.3 * halo_sim::sim_sin_cos(TAU * (fy * 3.0 - fx * 1.0)).0);
-            let (s2, _) = halo_sim::sim_sin_cos(TAU * (fx * 1.0 - fy * 3.0) + 1.2 * halo_sim::sim_sin_cos(TAU * (fx * 2.0 + fy * 2.0)).0);
-            let (s3, _) = halo_sim::sim_sin_cos(TAU * (fx * 3.0 + fy * 2.0) + 0.9 * halo_sim::sim_sin_cos(TAU * (fx * 4.0 - fy * 2.0)).0);
+            let (s1, _) = psp_math::sin_cos_approx(TAU * (fx * 2.0 + fy * 1.0) + 1.3 * psp_math::sin_cos_approx(TAU * (fy * 3.0 - fx * 1.0)).0);
+            let (s2, _) = psp_math::sin_cos_approx(TAU * (fx * 1.0 - fy * 3.0) + 1.2 * psp_math::sin_cos_approx(TAU * (fx * 2.0 + fy * 2.0)).0);
+            let (s3, _) = psp_math::sin_cos_approx(TAU * (fx * 3.0 + fy * 2.0) + 0.9 * psp_math::sin_cos_approx(TAU * (fx * 4.0 - fy * 2.0)).0);
             let r1 = (1.0 - s1.abs()).max(0.0);
             let r2 = (1.0 - s2.abs()).max(0.0);
             let r3 = (1.0 - s3.abs()).max(0.0);
@@ -391,13 +392,13 @@ pub unsafe fn held_weapons() -> &'static [HeldWeaponDraw] {
 
 #[inline]
 fn q_from_axis_z(angle: f32) -> [f32; 4] {
-    let (s, c) = halo_sim::sim_sin_cos(angle * 0.5);
+    let (s, c) = psp_math::sin_cos_approx(angle * 0.5);
     [0.0, 0.0, s, c]
 }
 
 #[inline]
 fn q_from_axis_y(angle: f32) -> [f32; 4] {
-    let (s, c) = halo_sim::sim_sin_cos(angle * 0.5);
+    let (s, c) = psp_math::sin_cos_approx(angle * 0.5);
     [0.0, s, 0.0, c]
 }
 
@@ -1814,7 +1815,7 @@ impl SharedAssets {
                     1.0f32
                 };
                 if b.health <= 0.0 && b.death_flying && !b.on_ground {
-                    let (fs, fc) = halo_sim::sim_sin_cos(b.anim_phase * 7.5);
+                    let (fs, fc) = psp_math::sin_cos_approx(b.anim_phase * 7.5);
                     mw = mw.mul(&Mat4::from_rotation_y(-0.58 - 0.16 * fs))
                         .mul(&Mat4::from_rotation_x(0.18 * fc));
                 } else if flinch != 0.0 {
@@ -1836,7 +1837,7 @@ impl SharedAssets {
                         force_shield_pass = true;
                         shield_fx = 2;
                     } else if b.is_shield_recharging() {
-                        let (sw, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
+                        let (sw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
                         let p01 = 0.5 + 0.5 * sw;
                         let (r, g, bl) = if key_mid == 3 {
                             ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
@@ -2069,8 +2070,8 @@ impl SharedAssets {
                         let p_rot = if ncnt == 19 { q_mul(bip_rot, q_from_axis_y(-bpitch * 0.72)) } else { bip_rot };
                         ([bpos[0] + rp[0], bpos[1] + rp[1], draw_z + rp[2] * crouch_z], p_rot)
                     };
-                    let (sy_a, cy_a) = halo_sim::sim_sin_cos(draw_yaw);
-                    let (sp_a, cp_a) = halo_sim::sim_sin_cos(bpitch);
+                    let (sy_a, cy_a) = psp_math::sin_cos_approx(draw_yaw);
+                    let (sp_a, cp_a) = psp_math::sin_cos_approx(bpitch);
                     let aim_dir = [cy_a * cp_a, sy_a * cp_a, sp_a];
                     let w_scale = if key_mid == 3 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
                     HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
@@ -2538,7 +2539,7 @@ impl SharedAssets {
                 };
 
                 let t_p = (world.tick_count as f32) * 0.85;
-                let pulse_wave = halo_sim::sim_sin_cos(t_p).0;
+                let pulse_wave = psp_math::sin_cos_approx(t_p).0;
                 for (pi, p) in world.projectiles.iter().enumerate() {
                     if !p.active { continue; }
                     let ppos = overrides
@@ -2637,7 +2638,7 @@ impl SharedAssets {
                 sys::sceGumLoadIdentity();
 
                 let t_anim = (world.tick_count as f32) * 0.033;
-                let pulse = 0.86 + 0.14 * halo_sim::sim_sin_cos(t_anim * 4.2).0;
+                let pulse = 0.86 + 0.14 * psp_math::sin_cos_approx(t_anim * 4.2).0;
                 let a1 = ((218.0 * pulse) as u32).min(245);
                 let a2 = ((165.0 * pulse) as u32).min(210);
                 let col_outer = (a1 << 24) | 0x0034_FF48; // Rich Halo CE emerald green (ABGR)
@@ -2648,7 +2649,7 @@ impl SharedAssets {
                 for ti in 0..tp_cnt {
                     let tp = world.teleporters[ti];
                     if !tp.active { continue; }
-                    let (sy, cy) = halo_sim::sim_sin_cos(tp.from_yaw);
+                    let (sy, cy) = psp_math::sin_cos_approx(tp.from_yaw);
                     // Fit snugly inside the inner stone teleporter arch opening (zero overhang!)
                     let sx = -sy * 0.33;
                     let sy_v = cy * 0.33;
@@ -2870,7 +2871,7 @@ impl SharedAssets {
                     const LOBES: [f32; 6] = [1.0, 0.78, 1.12, 0.84, 1.06, 0.82];
                     const COS60: f32 = 0.5;
                     const SIN60: f32 = 0.866_025_4;
-                    let (mut s0, mut c0) = halo_sim::sim_sin_cos(d.angle);
+                    let (mut s0, mut c0) = psp_math::sin_cos_approx(d.angle);
                     for k in 0..6usize {
                         let c1 = c0 * COS60 - s0 * SIN60;
                         let s1 = s0 * COS60 + c0 * SIN60;

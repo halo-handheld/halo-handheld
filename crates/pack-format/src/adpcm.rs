@@ -241,20 +241,127 @@ pub fn decode_mix_mono_block_q15(
     let mut idx = (block[2] as i32).clamp(0, 88);
     unsafe {
         let mut dst = acc.as_mut_ptr();
-        *dst += (pred * left_q15) >> 15;
-        *dst.add(1) += (pred * right_q15) >> 15;
-        dst = dst.add(2);
-        let mut i = 4usize;
-        while i < 36 {
-            let b = *block.get_unchecked(i);
-            let s0 = step_decode(&mut pred, &mut idx, b & 0x0F) as i32;
-            *dst += (s0 * left_q15) >> 15;
-            *dst.add(1) += (s0 * right_q15) >> 15;
-            let s1 = step_decode(&mut pred, &mut idx, (b >> 4) & 0x0F) as i32;
-            *dst.add(2) += (s1 * left_q15) >> 15;
-            *dst.add(3) += (s1 * right_q15) >> 15;
-            dst = dst.add(4);
-            i += 1;
+        if left_q15 == right_q15 {
+            // Centered voice fast-path: single multiply per sample (halves integer MUL traffic!).
+            let p0 = (pred * left_q15) >> 15;
+            *dst += p0;
+            *dst.add(1) += p0;
+            dst = dst.add(2);
+            let mut i = 4usize;
+            while i < 36 {
+                let b = *block.get_unchecked(i);
+                let m0 = ((step_decode(&mut pred, &mut idx, b & 0x0F) as i32) * left_q15) >> 15;
+                *dst += m0;
+                *dst.add(1) += m0;
+                let m1 = ((step_decode(&mut pred, &mut idx, (b >> 4) & 0x0F) as i32) * left_q15) >> 15;
+                *dst.add(2) += m1;
+                *dst.add(3) += m1;
+                dst = dst.add(4);
+                i += 1;
+            }
+        } else {
+            *dst += (pred * left_q15) >> 15;
+            *dst.add(1) += (pred * right_q15) >> 15;
+            dst = dst.add(2);
+            let mut i = 4usize;
+            while i < 36 {
+                let b = *block.get_unchecked(i);
+                let s0 = step_decode(&mut pred, &mut idx, b & 0x0F) as i32;
+                *dst += (s0 * left_q15) >> 15;
+                *dst.add(1) += (s0 * right_q15) >> 15;
+                let s1 = step_decode(&mut pred, &mut idx, (b >> 4) & 0x0F) as i32;
+                *dst.add(2) += (s1 * left_q15) >> 15;
+                *dst.add(3) += (s1 * right_q15) >> 15;
+                dst = dst.add(4);
+                i += 1;
+            }
         }
+    }
+}
+
+/// Fused bit-exact stereo Xbox IMA ADPCM decode + Q15 stereo accumulation into `acc` (`[L0, R0, L1, R1, ...]`).
+/// Eliminates the `pcm_l`/`pcm_r` intermediate buffer round-trip on streaming music (`music.hstr`).
+#[inline]
+pub fn decode_mix_stereo_block_q15(
+    block: &[u8; XBOX_ADPCM_STEREO_BLOCK_BYTES],
+    acc: &mut [i32],
+    left_q15: i32,
+    right_q15: i32,
+) {
+    debug_assert!(acc.len() >= XBOX_ADPCM_BLOCK_SAMPLES * 2);
+    let mut lp = i16::from_le_bytes([block[0], block[1]]) as i32;
+    let mut li = (block[2] as i32).clamp(0, 88);
+    let mut rp = i16::from_le_bytes([block[4], block[5]]) as i32;
+    let mut ri = (block[6] as i32).clamp(0, 88);
+    unsafe {
+        let mut dst = acc.as_mut_ptr();
+        *dst += (lp * left_q15) >> 15;
+        *dst.add(1) += (rp * right_q15) >> 15;
+        dst = dst.add(2);
+        let mut chunk = 0usize;
+        while chunk < 8 {
+            let base = 8 + chunk * 8;
+            let mut j = 0usize;
+            while j < 4 {
+                let bl = *block.get_unchecked(base + j);
+                let br = *block.get_unchecked(base + 4 + j);
+                let l0 = step_decode(&mut lp, &mut li, bl & 0x0F) as i32;
+                let r0 = step_decode(&mut rp, &mut ri, br & 0x0F) as i32;
+                *dst += (l0 * left_q15) >> 15;
+                *dst.add(1) += (r0 * right_q15) >> 15;
+                let l1 = step_decode(&mut lp, &mut li, (bl >> 4) & 0x0F) as i32;
+                let r1 = step_decode(&mut rp, &mut ri, (br >> 4) & 0x0F) as i32;
+                *dst.add(2) += (l1 * left_q15) >> 15;
+                *dst.add(3) += (r1 * right_q15) >> 15;
+                dst = dst.add(4);
+                j += 1;
+            }
+            chunk += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod fused_tests {
+    use super::*;
+
+    #[test]
+    fn fused_mono_and_stereo_mix_match_unfused_bit_exact() {
+        let mut sl = [0i16; XBOX_ADPCM_BLOCK_SAMPLES];
+        let mut sr = [0i16; XBOX_ADPCM_BLOCK_SAMPLES];
+        for i in 0..XBOX_ADPCM_BLOCK_SAMPLES {
+            sl[i] = ((i as i32 * 417) - 12000) as i16;
+            sr[i] = (15000 - (i as i32 * 389)) as i16;
+        }
+        let mut blk_m = [0u8; XBOX_ADPCM_MONO_BLOCK_BYTES];
+        let mut idx_m = 0;
+        encode_mono_block(&sl, &mut idx_m, &mut blk_m);
+        let mut dec_m = [0i16; XBOX_ADPCM_BLOCK_SAMPLES];
+        decode_mono_block(&blk_m, &mut dec_m);
+
+        for (lq, rq) in [(24000, 24000), (28000, 11000)] {
+            let mut ref_acc = [0i32; XBOX_ADPCM_BLOCK_SAMPLES * 2];
+            for i in 0..XBOX_ADPCM_BLOCK_SAMPLES {
+                ref_acc[i * 2] += (dec_m[i] as i32 * lq) >> 15;
+                ref_acc[i * 2 + 1] += (dec_m[i] as i32 * rq) >> 15;
+            }
+            let mut fused_acc = [0i32; XBOX_ADPCM_BLOCK_SAMPLES * 2];
+            decode_mix_mono_block_q15(&blk_m, &mut fused_acc, lq, rq);
+            assert_eq!(fused_acc, ref_acc);
+        }
+
+        let mut blk_s = [0u8; XBOX_ADPCM_STEREO_BLOCK_BYTES];
+        let (mut il, mut ir) = (0, 0);
+        encode_stereo_block(&sl, &sr, &mut il, &mut ir, &mut blk_s);
+        let (mut dl, mut dr) = ([0i16; XBOX_ADPCM_BLOCK_SAMPLES], [0i16; XBOX_ADPCM_BLOCK_SAMPLES]);
+        decode_stereo_block(&blk_s, &mut dl, &mut dr);
+        let mut ref_acc = [0i32; XBOX_ADPCM_BLOCK_SAMPLES * 2];
+        for i in 0..XBOX_ADPCM_BLOCK_SAMPLES {
+            ref_acc[i * 2] += (dl[i] as i32 * 26000) >> 15;
+            ref_acc[i * 2 + 1] += (dr[i] as i32 * 22000) >> 15;
+        }
+        let mut fused_acc = [0i32; XBOX_ADPCM_BLOCK_SAMPLES * 2];
+        decode_mix_stereo_block_q15(&blk_s, &mut fused_acc, 26000, 22000);
+        assert_eq!(fused_acc, ref_acc);
     }
 }

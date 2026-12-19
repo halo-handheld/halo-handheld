@@ -204,7 +204,7 @@ fn blend_mat4_ortho(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
     for col in 0..3 {
         let lsq = c[col][0] * c[col][0] + c[col][1] * c[col][1] + c[col][2] * c[col][2];
         if lsq > 1e-5 {
-            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            let inv = psp_math::rsqrtf_approx(lsq);
             c[col][0] *= inv;
             c[col][1] *= inv;
             c[col][2] *= inv;
@@ -775,7 +775,7 @@ unsafe fn prebuild_prop_cull_cache(bytes: &[u8]) {
         }
         if !not_auto && pl.name_index < 0 && pl_idx < MAX_STATIC_PROP_CULL && s_cnt < MAX_STATIC_PROP_CULL {
             let Some(md) = models.get(pl.model_index as usize) else { continue };
-            let (sy, cy) = halo_sim::sim_sin_cos(pl.rot[0]);
+            let (sy, cy) = psp_math::sin_cos_approx(pl.rot[0]);
             let wc = [
                 pl.pos[0] + cy * md.center[0] - sy * md.center[1],
                 pl.pos[1] + sy * md.center[0] + cy * md.center[1],
@@ -1333,7 +1333,7 @@ fn sample_pose(model: &PackPropModel, inst: &DrawInst, fr0: &Pose, fr1: &Pose, f
         ];
         let lsq = dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3];
         if lsq > 1e-6 {
-            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            let inv = psp_math::rsqrtf_approx(lsq);
             dq[0] *= inv; dq[1] *= inv; dq[2] *= inv; dq[3] *= inv;
         } else {
             dq = [0.0, 0.0, 0.0, 1.0];
@@ -1417,7 +1417,7 @@ fn eval_biped_hierarchy(
         ];
         let lsq = iq[0] * iq[0] + iq[1] * iq[1] + iq[2] * iq[2] + iq[3] * iq[3];
         if lsq > 1e-6 {
-            let inv = 1.0 / psp_math::sqrtf_approx(lsq);
+            let inv = psp_math::rsqrtf_approx(lsq);
             iq[0] *= inv; iq[1] *= inv; iq[2] *= inv; iq[3] *= inv;
         } else {
             iq = [0.0, 0.0, 0.0, 1.0];
@@ -1444,7 +1444,7 @@ fn eval_biped_hierarchy(
     let in_cin = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
 
     let walk_cadence = phase * 3.6;
-    let (s_bob, _) = halo_sim::sim_sin_cos(walk_cadence * 2.0);
+    let (s_bob, _) = psp_math::sin_cos_approx(walk_cadence * 2.0);
     if is_walking {
         root_delta.z = s_bob.abs() * 0.010;
     } else if inst.seated && !use_real_sit {
@@ -1453,15 +1453,15 @@ fn eval_biped_hierarchy(
     // Keep live cutscene actors & speaking/walking props breathing smoothly; outside cutscenes,
     // static background biped props (like a30 dead_marine_1/2/3 & pilot_intro) hold their exact cooked pose!
     if in_cin || is_talking || is_walking || inst.seated {
-        let (st, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.0 } else { 1.1 });
-        let (sh1, _) = halo_sim::sim_sin_cos(phase * if is_talking { 2.8 } else { 0.9 });
-        let (sh2, _) = halo_sim::sim_sin_cos(phase * 1.2 + 0.8);
+        let (st, _) = psp_math::sin_cos_approx(phase * if is_talking { 2.0 } else { 1.1 });
+        let (sh1, _) = psp_math::sin_cos_approx(phase * if is_talking { 2.8 } else { 0.9 });
+        let (sh2, _) = psp_math::sin_cos_approx(phase * 1.2 + 0.8);
         e[1] = [0.0, st * if is_talking { 0.03 } else { 0.012 }, st * 0.02];
         e[2] = [0.0, sh1 * if is_talking { 0.06 } else { 0.02 }, sh2 * 0.08];
     }
 
     if is_walking {
-        let (sw, cw) = halo_sim::sim_sin_cos(walk_cadence);
+        let (sw, cw) = psp_math::sin_cos_approx(walk_cadence);
         // Grounded, natural Halo CE walk stride with subtle torso counter-twist
         e[0] = [0.0, 0.0, sw * 0.035];
         e[1] = [0.0, 0.025, -sw * 0.045];
@@ -1474,7 +1474,7 @@ fn eval_biped_hierarchy(
         e[9] = [0.0, sw * 0.28, 0.0];
         e[10] = [0.0, (0.08 + (-cw).max(0.0) * 0.28), 0.0];
     } else if inst.seated {
-        let (stype, _) = halo_sim::sim_sin_cos(phase * 4.5);
+        let (stype, _) = psp_math::sin_cos_approx(phase * 4.5);
         if use_real_sit {
             // Subtle console/wheel motion layered on top of real Bungie `.antr` seated pose
             e[4] = [0.0, -stype * 0.06, 0.0];
@@ -1490,7 +1490,7 @@ fn eval_biped_hierarchy(
             e[10] = [0.0, 1.20, 0.0];
         }
     } else if is_talking {
-        let (sg, _) = halo_sim::sim_sin_cos(phase * 2.8);
+        let (sg, _) = psp_math::sin_cos_approx(phase * 2.8);
         e[3] = [0.0, -0.08 + sg * 0.08, 0.0];
         e[4] = [0.0, -0.14 + sg * 0.10, 0.0];
         e[5] = [0.0, -0.10 - sg * 0.09, 0.0];
@@ -1799,7 +1799,7 @@ pub unsafe fn draw_world_props(
 
     let world_bound = |pos: [f32; 3], rot: [f32; 3], midx: u16, fallback_r: f32| -> ([f32; 3], f32) {
         if let Some(md) = models.get(midx as usize) {
-            let (sy, cy) = halo_sim::sim_sin_cos(rot[0]);
+            let (sy, cy) = psp_math::sin_cos_approx(rot[0]);
             let wc = [
                 pos[0] + cy * md.center[0] - sy * md.center[1],
                 pos[1] + sy * md.center[0] + cy * md.center[1],
@@ -1899,13 +1899,13 @@ pub unsafe fn draw_world_props(
                 || (in_cinematic && is_hero_mdl && (if is_outdoor { d2 <= 42.0 * 42.0 } else { d2 <= 18.0 * 18.0 }));
             let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
             let lod0_r = if in_cinematic {
-                32.0
+                34.0
             } else if has_bb {
-                24.0
+                28.0
             } else if (md.flags & PROP_MODEL_BIPED) != 0 {
-                22.0
+                26.0
             } else {
-                27.0
+                32.0
             };
             let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
                 1.0e6f32
@@ -2046,7 +2046,7 @@ pub unsafe fn draw_world_props(
                     }
                 }
                 if let Some(pp) = ppos {
-                    let (sy, cy) = halo_sim::sim_sin_cos(pyaw);
+                    let (sy, cy) = psp_math::sin_cos_approx(pyaw);
                     let ao = o.attach_offset;
                     pos = [
                         pp[0] + cy * ao[0] - sy * ao[1],
@@ -2154,13 +2154,13 @@ pub unsafe fn draw_world_props(
         // before the 20 wu near-field gate -> provably 0 oscillations AND 0 near-field LOD downgrades!)
         let has_bb = (md.flags & pack_format::prop_pack::PROP_MODEL_BILLBOARD_LAST) != 0 && md.lod_count >= 2;
         let lod0_r = if in_cinematic {
-            32.0
+            34.0
         } else if has_bb {
-            24.0
+            28.0
         } else if (md.flags & PROP_MODEL_BIPED) != 0 {
-            22.0
+            26.0
         } else {
-            27.0
+            32.0
         };
         let screen_px = if force_lod0 || d2 <= lod0_r * lod0_r {
             1.0e6f32
@@ -2308,7 +2308,7 @@ pub unsafe fn draw_world_props(
         };
         let lod_level = crate::persist::select_prop_lod(pk_tid as usize, pk_px, &md.lods, md.lod_count);
         let is_overshield = !pk.is_weapon && pk.subtype == pack_format::prop_pack::EQIP_SUB_OVERSHIELD;
-        let bob = if is_overshield { 0.03 * halo_sim::sim_sin_cos(spin * 1.4).0 } else { 0.0 };
+        let bob = if is_overshield { 0.03 * psp_math::sin_cos_approx(spin * 1.4).0 } else { 0.0 };
         let pk_yaw = if is_overshield { pk.yaw + spin * 0.9 } else { pk.yaw };
         push_inst(DrawInst {
             model_idx: pk.model_index,
@@ -3189,8 +3189,8 @@ pub unsafe fn draw_world_props(
             if dst.is_null() {
                 continue;
             }
-            let (sy, cy) = halo_sim::sim_sin_cos(inst.rot[0]);
-            let (sp, cp) = halo_sim::sim_sin_cos(inst.rot[1]);
+            let (sy, cy) = psp_math::sin_cos_approx(inst.rot[0]);
+            let (sp, cp) = psp_math::sin_cos_approx(inst.rot[1]);
             // Exhaust vector trailing behind the diving Bumblebee (`rot[1] > 0` = nose-down -> trail goes backward & upward!)
             let bx = -(cy * cp);
             let by = -(sy * cp);
@@ -3222,7 +3222,7 @@ pub unsafe fn draw_world_props(
                     let cc = (alpha << 24) | (b << 16) | (g << 8) | 0xFF;
                     (phase, d, -0.75 + phase * 0.9, r, cc, 0x0008_34FF)
                 };
-                let (sw_s, sw_c) = halo_sim::sim_sin_cos(tick_f * 0.20 + (pi as f32) * 1.7);
+                let (sw_s, sw_c) = psp_math::sin_cos_approx(tick_f * 0.20 + (pi as f32) * 1.7);
                 let turb = (0.25 + t_frac * 1.1) * if is_smoke { 1.35 } else { 0.50 };
                 let cx = inst.pos[0] + bx * dist_along + cam_r[0] * (sw_c * turb) + cam_u[0] * (sw_s * turb);
                 let cy_p = inst.pos[1] + by * dist_along + cam_r[1] * (sw_c * turb) + cam_u[1] * (sw_s * turb);
@@ -3631,7 +3631,7 @@ pub unsafe fn draw_held_weapons(
                 let fl = flame_len * intensity;
                 // Spin flash rays per shot/tick for natural Halo CE automatic gunfire flicker
                 let spin = ((tick_count.wrapping_mul(3) + (hi as u32) * 5) as f32) * 0.785;
-                let (ss, cc) = halo_sim::sim_sin_cos(spin);
+                let (ss, cc) = psp_math::sin_cos_approx(spin);
                 let ax1 = [
                     cam_right[0] * cc + cam_up[0] * ss,
                     cam_right[1] * cc + cam_up[1] * ss,
