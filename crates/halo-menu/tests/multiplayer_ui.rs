@@ -18,7 +18,8 @@ fn tap(menu: &mut MenuState, button: u32) {
 
 fn home(mask: u16) -> MenuState {
     let mut m = MenuState::new(MenuScreen::MainMenu, mask, false);
-    for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
+    while m.cursor != 2 { tap(&mut m, DOWN); }
+    tap(&mut m, CROSS);
     assert_eq!(m.screen, MenuScreen::MultiplayerHome);
     assert!(m.is_frontend());
     m

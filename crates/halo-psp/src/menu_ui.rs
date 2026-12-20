@@ -155,11 +155,13 @@ pub unsafe fn draw_menu(
             draw_selection_bar(26, sy - 2, 284, sy + 17);
 
             let items = [
-                "CAMPAIGN",
-                "MISSION SELECT",
+                if menu.campaign_locked { "CAMPAIGN (LOCKED)" } else { "CAMPAIGN" },
+                if menu.campaign_locked { "MISSION SELECT (LOCKED)" } else { "MISSION SELECT" },
                 "MULTIPLAYER",
                 "CONTROLS & SETTINGS",
-                if menu.has_checkpoint {
+                if menu.campaign_locked {
+                    "LOAD CHECKPOINT (LOCKED)"
+                } else if menu.has_checkpoint {
                     "LOAD CHECKPOINT"
                 } else {
                     "LOAD CHECKPOINT (NONE)"
@@ -168,7 +170,10 @@ pub unsafe fn draw_menu(
             ];
             for (i, label) in items.iter().enumerate() {
                 let y = 113 + (i as i16) * 20;
-                let col = if i == menu.cursor {
+                let locked_row = menu.campaign_locked && matches!(i, 0 | 1 | 4);
+                let col = if locked_row {
+                    COL_HALO_MUTED
+                } else if i == menu.cursor {
                     COL_HALO_SEL_TEXT
                 } else {
                     COL_HALO_TEXT

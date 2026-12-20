@@ -12,6 +12,8 @@ fn navigate(menu: &mut MenuState, config: &mut ControlsConfig, button: u32) {
 fn select(row: usize) -> (MenuState, ControlsConfig) {
     // a10, a30, b30 installed. The missing a50 must not renumber b30.
     let mut menu = MenuState::new(MenuScreen::MainMenu, (3 << 10) | 0b1011, false);
+    menu.campaign_locked = false;
+    menu.cursor = 0;
     let mut config = ControlsConfig::default_config();
     navigate(&mut menu, &mut config, btn::DOWN);
     navigate(&mut menu, &mut config, btn::CROSS);
@@ -76,6 +78,8 @@ fn difficulty_launch_cancel_and_back_preserve_active_mission() {
 fn difficulty_launch_mp_only_install_has_back_but_no_campaign() {
     for mask in [0, 3 << 10] {
         let mut menu = MenuState::new(MenuScreen::MainMenu, mask, false);
+        menu.campaign_locked = false;
+        menu.cursor = 0;
         let mut config = ControlsConfig::default_config();
         assert_eq!(menu.installed_count(), 0);
         assert_eq!(menu.mission_id_at_row(0), None);

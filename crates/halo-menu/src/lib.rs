@@ -19,6 +19,10 @@ use pack_format::campaign::{
     MP_COLOR_COUNT, PROFILE_NAME_PRESETS,
 };
 
+/// Lock single-player Campaign UI on `main` for the multiplayer beta test.
+/// Campaign development continues unlocked on the `campaign-dev` branch.
+pub const CAMPAIGN_LOCKED: bool = true;
+
 /// Preset Quick Chat callouts under `Start → Quick Chat` (Phase 6).
 pub const QUICK_CHAT_MESSAGES: [&str; 6] = [
     "NEED BACKUP",
@@ -158,6 +162,7 @@ pub struct MenuState {
     text_request: Option<TextField>,
     pub profile_dirty: bool,
     pub has_checkpoint: bool,
+    pub campaign_locked: bool,
     pub awaiting_remap: Option<Action>,
     pub last_sfx: MenuSfx,
     pub status_buf: [u8; 48],
@@ -179,7 +184,11 @@ impl MenuState {
             screen: start_screen,
             return_screen: MenuScreen::MainMenu,
             difficulty_return_screen: MenuScreen::MainMenu,
-            cursor: 0,
+            cursor: if matches!(start_screen, MenuScreen::MainMenu) && CAMPAIGN_LOCKED {
+                2
+            } else {
+                0
+            },
             installed_missions_mask,
             active_mission_id: 0,
             pending_mission_id: 0,
@@ -190,6 +199,7 @@ impl MenuState {
             text_request: None,
             profile_dirty: false,
             has_checkpoint,
+            campaign_locked: CAMPAIGN_LOCKED,
             awaiting_remap: None,
             last_sfx: MenuSfx::None,
             status_buf: [0; 48],
@@ -437,6 +447,11 @@ impl MenuState {
                 if confirm {
                     match self.cursor {
                         0 => {
+                            if self.campaign_locked {
+                                self.set_status("CAMPAIGN LOCKED IN MP BETA");
+                                self.last_sfx = MenuSfx::Error;
+                                return MenuAction::Stay;
+                            }
                             if self.installed_missions_mask & 1 == 0 {
                                 self.launch_error("A10 PACK NOT INSTALLED");
                                 return MenuAction::Stay;
@@ -448,6 +463,11 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         1 => {
+                            if self.campaign_locked {
+                                self.set_status("CAMPAIGN LOCKED IN MP BETA");
+                                self.last_sfx = MenuSfx::Error;
+                                return MenuAction::Stay;
+                            }
                             self.return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::MissionSelect;
                             self.cursor = 0;
@@ -466,6 +486,11 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         4 => {
+                            if self.campaign_locked {
+                                self.set_status("CAMPAIGN LOCKED IN MP BETA");
+                                self.last_sfx = MenuSfx::Error;
+                                return MenuAction::Stay;
+                            }
                             if self.has_checkpoint {
                                 self.screen = MenuScreen::None;
                                 self.last_sfx = MenuSfx::Forward;
@@ -966,9 +991,30 @@ mod phase9_menu_tests {
     }
 
     #[test]
+    fn main_menu_locks_campaign_rows_for_mp_beta() {
+        let mut cfg = ControlsConfig::default_config();
+        let mut m = MenuState::new(MenuScreen::MainMenu, 0b11, true);
+        assert!(m.campaign_locked);
+        assert_eq!(m.cursor, 2, "MainMenu should default to MULTIPLAYER when campaign is locked");
+
+        for locked_row in [0usize, 1, 4] {
+            m.cursor = locked_row;
+            assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+            assert_eq!(m.screen, MenuScreen::MainMenu);
+            assert_eq!(m.status_str(), "CAMPAIGN LOCKED IN MP BETA");
+        }
+        // Row 2 -> MULTIPLAYER still works
+        m.cursor = 2;
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::MultiplayerHome);
+    }
+
+    #[test]
     fn step_9_1_and_10a_all_screens_difficulty_select_and_start_pauses_or_skips() {
         let mut cfg = ControlsConfig::default_config();
         let mut m = MenuState::new(MenuScreen::MainMenu, 0b11, false); // a10 & a30 installed
+        m.campaign_locked = false;
+        m.cursor = 0;
         assert!(m.is_frontend());
 
         // Open Mission Select -> pick Halo (a30) -> Difficulty Select -> pick Heroic!
