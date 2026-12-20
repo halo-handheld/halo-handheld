@@ -723,6 +723,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
 fn live_pair() {
     let port: u16 = std::env::var("HALO_PAIR_PORT").unwrap().parse().unwrap();
     serve(ServerConfig {
+        advertiser: None,
         bind: format!("127.0.0.1:{port}"),
         packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         rules: Rules::DUEL,

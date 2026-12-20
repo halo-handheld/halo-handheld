@@ -4,6 +4,9 @@
 #[cfg(test)]
 mod match_check;
 mod round;
+mod advertise;
+use advertise::Advertiser;
+use halo_net::directory;
 use halo_net::{
     lobby::{
         protocol::{self, Admission},
@@ -70,6 +73,7 @@ struct Launch {
 }
 
 struct Arena {
+    advertiser: Option<Advertiser>,
     socket: UdpSocket,
     clients: [Option<Client>; MAX_PLAYERS],
     max_players: usize,
@@ -368,6 +372,8 @@ impl Arena {
     }
 
     fn receive(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> io::Result<()> {
+        let playing = game.is_some();
+        self.heartbeat(now, playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
         let mut buf = [0; MAX_FRAME + 1];
         for _ in 0..192 {
             let (n, addr) = match self.socket.recv_from(&mut buf) {
@@ -377,6 +383,10 @@ impl Arena {
                 Err(e) => return Err(e),
             };
             if n > MAX_FRAME {
+                continue;
+            }
+            if buf[..n].starts_with(b"HDIR") {
+                self.discovery_reply(addr, &buf[..n], playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
                 continue;
             }
             let Some(msg) = decode_client(&buf[..n]) else {
@@ -402,8 +412,7 @@ impl Arena {
                         host_name: label,
                     };
                     let jip_open = game.as_deref().is_some_and(|g| g.accepts_jip());
-                    let open = ((!self.loading && game.is_none()) || jip_open)
-                        && occupied < self.max_players;
+                    let open = self.has_open_seat(playing, jip_open, occupied);
                     let count = usize::from(open);
                     if self.last_discovery.map_or(true, |(prev, t)| {
                         now.wrapping_sub(t) >= if prev == addr { 30_000 } else { 500 }
@@ -825,6 +834,7 @@ impl Arena {
 }
 
 struct ServerConfig {
+    advertiser: Option<Advertiser>,
     bind: String,
     packs: PathBuf,
     rules: Rules,
@@ -877,7 +887,13 @@ fn parse_version(raw: &str) -> Result<GameVersion, String> {
 }
 
 fn run() -> Result<(), String> {
+    let mut discover = directory::ENABLED
+        && !std::env::var("HALO_DISCOVERY").is_ok_and(|v| directory::disabled(&v));
+    let mut master = None;
+    let mut name = String::from("SLAYER01");
+    let mut region = String::from("LAN");
     let mut cfg = ServerConfig {
+        advertiser: None,
         bind: "127.0.0.1:27400".to_owned(),
         packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         rules: Rules::DUEL,
@@ -888,14 +904,21 @@ fn run() -> Result<(), String> {
     };
     let mut args = std::env::args().skip(1);
     while let Some(k) = args.next() {
+        if k == "--no-discovery" {
+            discover = false;
+            continue;
+        }
         if k == "--bot-backfill" {
             cfg.bot_backfill = true;
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, or --require-version ALPHA:1.0.0",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
+            "--master" => master = Some(v),
+            "--name" => name = v,
+            "--region" => region = v,
             "--bind" => cfg.bind = v,
             "--packs" => cfg.packs = v.into(),
             "--map" => {
@@ -933,11 +956,15 @@ fn run() -> Result<(), String> {
     if !cfg.rules.valid() {
         return Err("Score limit must be 15, 25 or 50".into());
     }
+    if discover {
+        cfg.advertiser = Some(Advertiser::new(&name, &region, master.as_deref())?);
+    }
     serve(cfg)
 }
 
 fn serve(cfg: ServerConfig) -> Result<(), String> {
     let ServerConfig {
+        advertiser,
         bind,
         packs,
         rules,
@@ -987,6 +1014,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let socket = UdpSocket::bind(&bind).map_err(|e| format!("Bind {bind} {e}"))?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut arena = Arena {
+        advertiser,
         socket,
         clients: core::array::from_fn(|_| None),
         max_players,
@@ -1228,6 +1256,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         Arena {
+            advertiser: None,
             socket,
             manifest: Manifest {
                 maps: Maps::new(123, 0, 0),
@@ -1254,6 +1283,41 @@ mod tests {
             max_players,
             last_discovery: None,
         }
+    }
+
+    #[test]
+    fn directory_toggle_registration_and_live_status() {
+        use directory::{decode, encode, Message::*, MAX_PACKET};
+        let mut arena = arena_with_max(4);
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        let mut tx = [0; MAX_PACKET];
+        let mut rx = [0; MAX_PACKET];
+        arena.discovery_reply(addr, encode(&mut tx, 5, Ping), false, false);
+        arena.heartbeat(0, false, false);
+        assert!(listener.recv(&mut rx).is_err());
+        arena.advertiser = Some(Advertiser::new("arena", "us-east", Some(&addr.to_string())).unwrap());
+        arena.heartbeat(0, false, false);
+        let (n, source) = listener.recv_from(&mut rx).unwrap();
+        assert_eq!(source, arena.socket.local_addr().unwrap());
+        let Some((0, Register(info))) = decode(&rx[..n]) else {panic!()};
+        assert_eq!(info.title(), "ARENA");
+        assert!(info.open && !info.playing);
+        arena.heartbeat(14999, false, false);
+        assert!(listener.recv(&mut rx).is_err());
+        arena.discovery_reply(addr, encode(&mut tx, 51, Challenge), false, false);
+        let n = listener.recv(&mut rx).unwrap();
+        assert_eq!(decode(&rx[..n]), Some((51, Ack)));
+        for jip in [true, false] {
+            arena.discovery_reply(addr, encode(&mut tx, 6, Ping), true, jip);
+            let n = listener.recv(&mut rx).unwrap();
+            let Some((6, Pong(info))) = decode(&rx[..n]) else {panic!()};
+            assert_eq!(info.open, jip);
+            assert!(info.playing);
+        }
+        arena.heartbeat(15000, true, false);
+        assert!(listener.recv(&mut rx).is_ok());
     }
 
     fn arena() -> Arena {
