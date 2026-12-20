@@ -635,6 +635,9 @@ pub unsafe fn draw_menu(
 
         MenuScreen::ControlsMenu => {
             draw_screen_header("CONTROLS & SETTINGS");
+            let mut vbuf = [0u8; 20];
+            let ver = halo_net::lobby::GAME_VERSION.format_str(&mut vbuf);
+            draw_text_small(452 - measure_text(ver, false), 19, COL_HALO_GOLD, ver);
             draw_halo_panel(18, 44, 462, 240);
 
             // Scrollable window of 10 rows using crisp Bungie `small_ui`
