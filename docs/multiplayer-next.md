@@ -5,6 +5,25 @@
 
 ---
 
+## Multiplayer goals and release plan
+
+**Goal.** Players on PSP and PPSSPP can find a server, play a bot-free 1v1 or a six-player match, review the results, vote on the next map and keep playing together without reconnecting. Preserve the feel of Halo CE combat and aim for a stable 30 FPS on physical PSP hardware.
+
+**Current checkpoint.** Dedicated Slayer, Team Slayer and server discovery are working. Live readiness and Red/Blue counts passed a two-client PPSSPP test. Team switching and balancing are next.
+
+1. **Phase 3A — Lobbies and rematches.** Add team switching and balancing for 1v1, 2v2 and 3v3. Then add a post-game carnage report, keep players and teams together across map changes, introduce voting with automatic rotation, and warn idle players before freeing their seats. Test repeated rematches on PSP and PPSSPP.
+2. **Phase 3B — Directory domain and DNS.** Before the first public build, configure a stable directory hostname. Test a hosting move without replacing the EBOOT, cached fallback during DNS outages, manual IP entry and the discovery off switch.
+3. **Phase 3C — Combat and vehicles.** Check hit registration, pickups, grenades and spawn safety under real network delays. Synchronize Warthogs and Ghosts on Blood Gulch, including passengers, damage and late joins.
+4. **Phase 4 — Public release.** Add server protections, monitoring and moderation. Require a clean 72-hour test with physical PSPs on separate networks before public distribution.
+5. **Phase 5 — Three new modes.** Start with Capture the Flag on Blood Gulch, then King of the Hill and Oddball. Evaluate additional maps separately.
+6. **Phase 6 — Profiles and communication.** Expand existing callsigns and armor colors with emblem selection and previews. Put preset Quick Chat messages under Start → Quick Chat so gameplay controls stay unchanged.
+
+**Later.** Password-protected servers, lowest-ping Quick Join, custom games, friends lists and recent players.
+
+**Outside this plan.** Warm-up mode and cross-platform development for other handhelds.
+
+**Working approach.** Keep each checkpoint small enough to test, document and commit independently. Record what passed in PPSSPP and what still needs physical PSP testing.
+
 ## 1. What Is Already Shipped on `main`
 
 - **Dual Native Networking (Zero `atpro.prx` / Full 64 MB RAM):**
