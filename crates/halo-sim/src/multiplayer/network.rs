@@ -731,11 +731,88 @@ impl NetworkDuel<'_> {
         w.last_shot_hit = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
         w.mp_notice_ticks = w.mp_notice_ticks.saturating_sub(1);
+        w.mp_you_killed_ticks = w.mp_you_killed_ticks.saturating_sub(1);
+        w.mp_killed_by_ticks = w.mp_killed_by_ticks.saturating_sub(1);
+        for e in &mut w.mp_kill_feed {
+            if e.active {
+                if e.ttl_ticks > 1 {
+                    e.ttl_ticks -= 1;
+                } else {
+                    *e = crate::KillFeedEntry::EMPTY;
+                }
+            }
+        }
+        for m in &mut w.mp_medals {
+            if m.kind != 0 {
+                if m.ttl_ticks > 1 {
+                    m.ttl_ticks -= 1;
+                } else {
+                    *m = crate::MpMedalEvent::EMPTY;
+                }
+            }
+        }
+    }
+
+    fn emit_snapshot_kill_feed(
+        w: &mut World,
+        local_seat: usize,
+        count: usize,
+        prev_active: [bool; MAX_PLAYERS],
+        mut prev_kills: [u16; MAX_PLAYERS],
+        prev_deaths: [u16; MAX_PLAYERS],
+    ) {
+        if w.tick_count == 0 {
+            return;
+        }
+        for v in 0..count {
+            if !prev_active[v] || w.bipeds[v].deaths <= prev_deaths[v] {
+                continue;
+            }
+            let killer = (0..count).find(|&k| {
+                k != v && prev_active[k] && w.bipeds[k].kills > prev_kills[k]
+            });
+            let (is_suicide, k_idx) = match killer {
+                Some(k) => {
+                    prev_kills[k] = prev_kills[k].saturating_add(1);
+                    (false, k)
+                }
+                None => (true, v),
+            };
+            w.push_kill_feed(crate::KillFeedEntry {
+                active: true,
+                killer_name_id: k_idx as u8,
+                victim_name_id: v as u8,
+                killer_is_player: !is_suicide && k_idx == local_seat,
+                victim_is_player: v == local_seat,
+                killer_color: w.bipeds[k_idx].armor_color,
+                victim_color: w.bipeds[v].armor_color,
+                is_suicide,
+                ttl_ticks: 180,
+            });
+            if !is_suicide {
+                if k_idx == local_seat {
+                    w.mp_you_killed_name_id = v as u8;
+                    w.mp_you_killed_ticks = 95;
+                }
+                if v == local_seat {
+                    w.mp_killed_by_name_id = k_idx as u8;
+                    w.mp_killed_by_ticks = 105;
+                }
+            }
+        }
     }
 
     fn restore(&mut self, tick: u32, players: [Player; 2]) {
         let w = &mut *self.duel.world;
         let old_notice = self.duel.humans[w.player_index].pickup.notice;
+        let mut prev_active = [false; MAX_PLAYERS];
+        let mut prev_kills = [0u16; MAX_PLAYERS];
+        let mut prev_deaths = [0u16; MAX_PLAYERS];
+        for i in 0..2 {
+            prev_active[i] = w.bipeds[i].active;
+            prev_kills[i] = w.bipeds[i].kills;
+            prev_deaths[i] = w.bipeds[i].deaths;
+        }
         let mut incoming = false;
         for (i, p) in players.into_iter().enumerate() {
             let previous = self.duel.humans[i].shots;
@@ -808,6 +885,7 @@ impl NetworkDuel<'_> {
             b.melee_cooldown = p.melee_cooldown;
             b.anim_clip = p.anim_clip;
             b.anim_phase = p.anim_phase;
+            b.name_id = i as u8;
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
                 shots: p.shots, assisted: p.assisted, pickup: p.pickup };
@@ -855,7 +933,9 @@ impl NetworkDuel<'_> {
             }
         }
         if incoming { incoming_hit_from(w, 1 - w.player_index); }
-        let local = players[w.player_index];
+        let local_seat = w.player_index;
+        Self::emit_snapshot_kill_feed(w, local_seat, 2, prev_active, prev_kills, prev_deaths);
+        let local = players[local_seat];
         items::show(w, local.pickup, old_notice);
         w.mp_deaths = local.deaths;
         w.mp_kills = local.kills;
@@ -879,6 +959,14 @@ impl NetworkDuel<'_> {
         let w = &mut *self.duel.world;
         w.player_index = local_seat;
         let old_notice = self.duel.humans[local_seat].pickup.notice;
+        let mut prev_active = [false; MAX_PLAYERS];
+        let mut prev_kills = [0u16; MAX_PLAYERS];
+        let mut prev_deaths = [0u16; MAX_PLAYERS];
+        for i in 0..player_count {
+            prev_active[i] = w.bipeds[i].active;
+            prev_kills[i] = w.bipeds[i].kills;
+            prev_deaths[i] = w.bipeds[i].deaths;
+        }
         let mut incoming_attacker: Option<usize> = None;
         let local_prev_hp = w.bipeds[local_seat].health;
         let local_prev_sh = w.bipeds[local_seat].shield;
@@ -1039,6 +1127,7 @@ impl NetworkDuel<'_> {
                 incoming_hit_from(w, attacker);
             }
         }
+        Self::emit_snapshot_kill_feed(w, local_seat, player_count, prev_active, prev_kills, prev_deaths);
         if w.mp_config.mode == MpMode::TeamSlayer {
             let mut scores = [0u16; 2];
             for i in 0..player_count {

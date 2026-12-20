@@ -1177,22 +1177,14 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
     };
     use pack_format::campaign::MP_BOT_NAMES;
 
-    let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+    let is_net_mp = world.mp_config.team1_bots == 0
         && world.mp_config.team2_bots == 0
-        && world.bipeds[0].is_player
-        && world.bipeds[1].is_player;
+        && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
     let name_for = |nid: u8, is_player: bool| -> &'static str {
-        if is_ad_hoc_duel {
-            let local_is_host = world.player_index == 0;
-            if is_player {
-                if local_is_host { "Host" } else { "Guest" }
-            } else if local_is_host {
-                "Guest"
-            } else {
-                "Host"
-            }
+        if is_net_mp {
+            mp_seat_name(nid as usize, true, world.player_index, nid)
         } else if is_player {
-            "Master Chief"
+            mp_seat_name(world.player_index, false, world.player_index, nid)
         } else {
             MP_BOT_NAMES[(nid as usize) % MP_BOT_NAMES.len()]
         }
@@ -1200,12 +1192,20 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
 
     // 1. Personal kill / death banner ("You killed <Victim>" / "You were killed by <Killer>")
     if world.mp_you_killed_ticks > 0 {
-        let vname = MP_BOT_NAMES[(world.mp_you_killed_name_id as usize) % MP_BOT_NAMES.len()];
+        let vname = if is_net_mp {
+            mp_seat_name(world.mp_you_killed_name_id as usize, true, world.player_index, world.mp_you_killed_name_id)
+        } else {
+            MP_BOT_NAMES[(world.mp_you_killed_name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let mut kb = StackBuf::<48>::new();
         let _ = write!(&mut kb, "You killed {}", vname);
         draw_text_hud_compact(14, 72, 0xFF90_F4FF, kb.as_str());
     } else if world.mp_killed_by_ticks > 0 {
-        let kname = MP_BOT_NAMES[(world.mp_killed_by_name_id as usize) % MP_BOT_NAMES.len()];
+        let kname = if is_net_mp {
+            mp_seat_name(world.mp_killed_by_name_id as usize, true, world.player_index, world.mp_killed_by_name_id)
+        } else {
+            MP_BOT_NAMES[(world.mp_killed_by_name_id as usize) % MP_BOT_NAMES.len()]
+        };
         let mut kb = StackBuf::<48>::new();
         let _ = write!(&mut kb, "You were killed by {}", kname);
         draw_text_hud_compact(14, 72, 0xFF78_94FF, kb.as_str());
@@ -1494,11 +1494,10 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         };
         let mut pbuf = StackBuf::<8>::new();
         let _ = write!(&mut pbuf, "{}{}", rk, suf);
-        let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+        let is_net_mp = world.mp_config.team1_bots == 0
             && world.mp_config.team2_bots == 0
-            && world.bipeds[0].is_player
-            && world.bipeds[1].is_player;
-        let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
+            && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
+        let pname = mp_seat_name(bi, is_net_mp, world.player_index, b.name_id);
         let mut sbuf = StackBuf::<8>::new();
         let _ = write!(&mut sbuf, "{}", b.kills);
 

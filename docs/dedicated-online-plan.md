@@ -1,6 +1,6 @@
 # Dedicated Online Server & 3v3 Plan (PSP Infrastructure Mode)
 
-> **Implemented on main** — [Dedicated 1v1 LAN server and direct IP setup](dedicated-server.md). The larger roadmap below includes future work.
+> **Implemented on main** — [Dedicated 2–6 player arena server](dedicated-server.md). For the active next phases & Global Server Discovery (`halo-directory`) roadmap, see [multiplayer-next.md](multiplayer-next.md).
 
 **Halo Handheld PSP · Dedicated Server, In-Game IP Browser & 24/7 Budget Hosting Roadmap**
 
