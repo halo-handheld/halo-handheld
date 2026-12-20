@@ -80,6 +80,70 @@ impl History {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStats {
+    pub frames: u32,
+    pub snaps: u32,
+    pub snap_gap_max_ms: u32,
+    pub frame_dt_max_ms: u32,
+    pub lead_min: u8,
+    pub lead_max: u8,
+    pub lead_last: u8,
+    pub lead_bumps: u32,
+    pub ack_lag_max: u32,
+    pub gap_fills: u32,
+    pub ping_last_ms: u16,
+    pub ping_max_ms: u16,
+    pub pred_shots: u32,
+    pub pred_grenades: u32,
+    pub pred_melees: u32,
+    pub pred_swaps: u32,
+}
+
+#[derive(Default)]
+struct PredActions {
+    fire_cd: u8,
+    unacked_shots: u16,
+    grenade_cd: u8,
+    unacked_grenade: u8,
+    melee_cd: u8,
+    unacked_melee: u8,
+    unacked_reload: u8,
+    unacked_gswitch: u8,
+    unacked_swap: Option<(u8, u8)>, // (target_slot, ttl_ticks)
+    last_step_ms: Option<u32>,
+}
+
+impl PredActions {
+    fn tick_down(&mut self) {
+        self.fire_cd = self.fire_cd.saturating_sub(1);
+        self.grenade_cd = self.grenade_cd.saturating_sub(1);
+        self.unacked_grenade = self.unacked_grenade.saturating_sub(1);
+        self.melee_cd = self.melee_cd.saturating_sub(1);
+        self.unacked_melee = self.unacked_melee.saturating_sub(1);
+        self.unacked_reload = self.unacked_reload.saturating_sub(1);
+        self.unacked_gswitch = self.unacked_gswitch.saturating_sub(1);
+        if let Some((slot, ttl)) = self.unacked_swap {
+            if ttl <= 1 {
+                self.unacked_swap = None;
+            } else {
+                self.unacked_swap = Some((slot, ttl - 1));
+            }
+        }
+    }
+    fn reset_actions(&mut self) {
+        self.fire_cd = 0;
+        self.unacked_shots = 0;
+        self.grenade_cd = 0;
+        self.unacked_grenade = 0;
+        self.melee_cd = 0;
+        self.unacked_melee = 0;
+        self.unacked_reload = 0;
+        self.unacked_gswitch = 0;
+        self.unacked_swap = None;
+    }
+}
+
 pub struct NetworkDuel<'a> {
     duel: Duel<'a>,
     ticket: LoadTicket,
@@ -113,6 +177,7 @@ pub struct NetworkDuel<'a> {
     arena_active_mask: u8,
     arena_team_mask: u8,
     pending_pong: Option<u32>,
+    pong_defer: u8,
     last_arena_event_seq: u8,
     lead_check: u32,
     lead_floor: u32,
@@ -123,6 +188,8 @@ pub struct NetworkDuel<'a> {
     flights: projectiles::History,
     last_effect: Option<u16>,
     particle_frames: u8,
+    pred: PredActions,
+    stats: NetStats,
 }
 
 impl<'a> PreparedDuel<'a> {
@@ -150,10 +217,13 @@ impl<'a> PreparedDuel<'a> {
             arena_active_mask,
             arena_team_mask,
             pending_pong: None,
+            pong_defer: 0,
             last_arena_event_seq: 0,
             lead_check: 0,
             lead_floor: LEAD, clean_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
+            pred: PredActions::default(),
+            stats: NetStats { lead_min: u8::MAX, ..NetStats::default() },
             result: None, arena_result: None, result_acked: false, last_result_tx: None,
         }
     }
@@ -365,6 +435,7 @@ impl Driver for NetworkDuel<'_> {
                 }
                 if !first {
                     let dt_ms = now.wrapping_sub(self.contact.unwrap());
+                    self.stats.snap_gap_max_ms = self.stats.snap_gap_max_ms.max(dt_ms);
                     let prev_tick = self.world().tick_count;
                     for s in 0..pcount {
                         if s == lseat || (active_mask & (1 << s)) == 0 {
@@ -400,6 +471,13 @@ impl Driver for NetworkDuel<'_> {
                 self.duel.bot_mask = bot_mask;
                 self.duel.world.mp_pings = pings;
                 self.duel.world.mp_bot_mask = bot_mask;
+                self.stats.snaps = self.stats.snaps.saturating_add(1);
+                if let Some(&my_ping) = pings.get(lseat) {
+                    if my_ping < u16::MAX {
+                        self.stats.ping_last_ms = my_ping;
+                        self.stats.ping_max_ms = self.stats.ping_max_ms.max(my_ping);
+                    }
+                }
                 if event.seq != 0 && event.seq != self.last_arena_event_seq {
                     self.last_arena_event_seq = event.seq;
                     if !jip_first && event.kind != halo_net::play::ARENA_EVENT_NONE {
@@ -442,6 +520,15 @@ impl Driver for NetworkDuel<'_> {
             return self.start_round(now);
         }
         if self.ticket.seat == Seat::Guest {
+            self.stats.frames = self.stats.frames.saturating_add(1);
+            if let Some(prev_ms) = self.pred.last_step_ms {
+                let dt = now.wrapping_sub(prev_ms);
+                if dt < 10_000 {
+                    self.stats.frame_dt_max_ms = self.stats.frame_dt_max_ms.max(dt);
+                }
+            }
+            self.pred.last_step_ms = Some(now);
+            self.pred.tick_down();
             // Advance the local view and head-anchored hover nametags at 30 Hz between 15 Hz snapshots.
             let glass = self.duel.world.broken_glass;
             let glass_len = self.duel.world.broken_glass_count as usize;
@@ -452,8 +539,12 @@ impl Driver for NetworkDuel<'_> {
                 w.step_local_viewmodel();
                 local
             } else {
+                self.pred.reset_actions();
                 Movement::default()
             };
+            if self.arena_mode && self.dedicated {
+                self.predict_local_actions(local);
+            }
             // A faster device must not outrun the host's receive window. If
             // full, repeat the last bundle unchanged until a snapshot arrives.
             self.pending = Movement {
@@ -472,10 +563,24 @@ impl Driver for NetworkDuel<'_> {
                 self.history.put(self.next_input, core::mem::take(&mut self.pending));
                 self.next_input = self.next_input.wrapping_add(1);
             }
-            // Reply to 1 Hz live server RTT ping immediately; this tick's input is already
-            // stored in `self.history` and piggybacks inside the very next 3-sample Input bundle.
-            if let Some(ping_token) = self.pending_pong.take() {
-                return Ok(Some(Packet { start: self.start, tick: ping_token, body: Body::PingEcho }));
+            // Reply to 1 Hz live server RTT ping promptly, but defer up to 3 ticks if the
+            // player just pressed a combat action so shots/grenades/D-pad never stall 33 ms.
+            let has_action = local.fire
+                || local.throw_grenade
+                || local.melee
+                || local.change_weapon
+                || local.change_grenade
+                || local.jump
+                || local.reload
+                || local.use_action;
+            if self.pending_pong.is_some() {
+                if !has_action || self.pong_defer >= 3 {
+                    self.pong_defer = 0;
+                    let ping_token = self.pending_pong.take().unwrap();
+                    return Ok(Some(Packet { start: self.start, tick: ping_token, body: Body::PingEcho }));
+                } else {
+                    self.pong_defer += 1;
+                }
             }
             let tick = self.next_input.wrapping_sub(1);
             let mut samples = [Movement::default(); 3];
@@ -530,11 +635,137 @@ impl NetworkDuel<'_> {
 
     pub fn last_accepted(&self) -> Option<u32> { self.last_accepted }
 
+    pub fn net_stats(&self) -> NetStats {
+        let mut s = self.stats;
+        if s.lead_min == u8::MAX { s.lead_min = 0; }
+        s
+    }
+
+    /// Immediate zero-latency local visual/audio feedback for dedicated arena combat actions
+    /// (fire, grenade throw, melee, weapon swap, reload, grenade switch).
+    /// Authoritative damage, ammo, cooldowns, and spawns remain 100% server-controlled;
+    /// incoming snapshots deduplicate against these pending predictions.
+    fn predict_local_actions(&mut self, local: Movement) {
+        let lseat = self.local_seat();
+        let w = &mut *self.duel.world;
+        if lseat >= w.bipeds.len() || w.bipeds[lseat].health <= 0. || w.fp_weapon.unarmed {
+            return;
+        }
+        let b = w.bipeds[lseat];
+        let active_slot = self
+            .pred
+            .unacked_swap
+            .map_or((b.active_weapon as usize).min(1), |(slot, _)| (slot as usize).min(1));
+        let cur_slot = b.weapons[active_slot];
+        let cur_kind = cur_slot.kind;
+
+        // 1. Weapon swap (D-Right tap)
+        if local.change_weapon {
+            let next_slot = 1 - active_slot;
+            let next_kind = b.weapons[next_slot].kind;
+            if next_kind != cur_kind {
+                w.fp_weapon.on_weapon_swap(cur_kind, next_kind);
+                self.pred.unacked_swap = Some((next_slot as u8, 22));
+                self.pred.fire_cd = 10; // match swap raise gate
+                self.stats.pred_swaps = self.stats.pred_swaps.saturating_add(1);
+            }
+        }
+
+        // 2. Switch grenade type (L + D-Right)
+        if local.change_grenade && b.grenades > 0 && b.plasma_grenades > 0 && self.pred.unacked_gswitch == 0 {
+            w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+            self.pred.unacked_gswitch = 20;
+        }
+
+        // 3. Melee (D-Left)
+        if local.melee && b.melee_cooldown == 0 && self.pred.melee_cd == 0 {
+            w.fp_weapon.on_melee(cur_kind);
+            self.pred.melee_cd = 20;
+            self.pred.unacked_melee = 22;
+            self.stats.pred_melees = self.stats.pred_melees.saturating_add(1);
+        }
+
+        // 4. Throw grenade (L tap)
+        if local.throw_grenade && b.grenade_cd == 0 && self.pred.grenade_cd == 0 {
+            let use_plasma = b.selected_grenade == 1 && b.plasma_grenades > 0;
+            let has_gren = if use_plasma { b.plasma_grenades > 0 } else { b.grenades > 0 };
+            if has_gren {
+                w.fp_weapon.on_throw_grenade(cur_kind);
+                w.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                self.pred.grenade_cd = 18;
+                self.pred.unacked_grenade = 22;
+                self.stats.pred_grenades = self.stats.pred_grenades.saturating_add(1);
+            }
+        }
+
+        // 5. Reload (L hold)
+        if local.reload
+            && b.reload_timer == 0
+            && self.pred.unacked_reload == 0
+            && !matches!(cur_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol)
+        {
+            let spec = b.current_weapon_spec();
+            if cur_slot.mag_ammo < spec.mag_size && cur_slot.reserve_ammo > 0 {
+                w.fp_weapon.on_reload(cur_kind, cur_slot.mag_ammo == 0);
+                w.play_reload_sound(lseat, cur_kind);
+                self.pred.unacked_reload = 22;
+            }
+        }
+
+        // 6. Primary fire (R)
+        let busy_throw = b.throw_anim_ticks > 0 || self.pred.grenade_cd > 3;
+        let busy_reload = b.reload_timer > 0 || self.pred.unacked_reload > 0;
+        let busy_melee = self.pred.melee_cd > 8;
+        if local.fire
+            && !busy_throw
+            && !busy_reload
+            && !busy_melee
+            && self.pred.fire_cd == 0
+            && (b.fire_cooldown <= 1 || self.pred.unacked_shots > 0)
+        {
+            let eff_mag = cur_slot.mag_ammo.saturating_sub(self.pred.unacked_shots);
+            if eff_mag > 0 {
+                let spec = b.current_weapon_spec();
+                let cd = spec.fire_cooldown_ticks.max(2);
+                self.pred.fire_cd = cd;
+                self.pred.unacked_shots = self.pred.unacked_shots.saturating_add(1);
+                self.stats.pred_shots = self.stats.pred_shots.saturating_add(1);
+                w.fp_weapon.on_fire(cur_kind);
+                w.play_fire_sound(lseat, cur_kind, false);
+                if matches!(cur_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
+                    let (sy, cy) = crate::sim_sin_cos(b.yaw);
+                    let (sp, cp) = crate::sim_sin_cos(b.pitch);
+                    let sdir = [cy * cp, sy * cp, sp];
+                    let eye = [
+                        b.pos[0],
+                        b.pos[1],
+                        b.pos[2] + if b.crouching { crate::PLAYER_EYE_CROUCH } else { crate::PLAYER_EYE_STAND },
+                    ];
+                    let bpos = [
+                        eye[0] + sdir[0] * 0.42 + sy * 0.08,
+                        eye[1] + sdir[1] * 0.42 - cy * 0.08,
+                        eye[2] + sdir[2] * 0.42 - 0.06,
+                    ];
+                    let bvel = [sdir[0] * 36.0, sdir[1] * 36.0, sdir[2] * 36.0];
+                    let bkind = if cur_kind == crate::WeaponKind::PlasmaPistol { 1 } else { 0 };
+                    w.spawn_visual_bolt(bkind, bpos, bvel, 12);
+                }
+            }
+        }
+    }
+
     pub fn result(&self) -> Option<RoundResult> { self.result }
     pub fn arena_result(&self) -> Option<ArenaRoundResult> { self.arena_result }
 
     fn update_guest_lead(&mut self, first: bool, tick: u32, accepted: Option<u32>, now: u32) {
         self.last_accepted = accepted;
+        if let Some(a) = accepted {
+            let lag = tick.wrapping_sub(a);
+            if lag < 1000 {
+                self.stats.ack_lag_max = self.stats.ack_lag_max.max(lag);
+            }
+        }
+        let prev_lead = self.lead;
         if first {
             self.lead = self.timing.lead();
             self.lead_floor = LEAD;
@@ -577,6 +808,13 @@ impl NetworkDuel<'_> {
                 self.clean_snaps = 0;
             }
         }
+        if !first && self.lead > prev_lead {
+            self.stats.lead_bumps = self.stats.lead_bumps.saturating_add(1);
+        }
+        let l8 = self.lead.min(255) as u8;
+        self.stats.lead_min = self.stats.lead_min.min(l8);
+        self.stats.lead_max = self.stats.lead_max.max(l8);
+        self.stats.lead_last = l8;
         #[cfg(feature = "duel-trace")]
         if !first && self.next_input.wrapping_sub(tick) <= self.lead + SLACK {
             let local_pos = self.presentation_seat(self.local_seat(), now).position;
@@ -586,6 +824,19 @@ impl NetworkDuel<'_> {
         let _ = now;
         let target = tick.wrapping_add(self.lead);
         if first || newer(target, self.next_input) {
+            // Backfill short PSP frame-dip gaps (1..=6 ticks) with continuous held movement
+            // (never repeating edge actions) so the 3-sample redundant Input bundle stays contiguous!
+            if self.dedicated && !first {
+                let gap = target.wrapping_sub(self.next_input);
+                if (1..=6).contains(&gap) {
+                    for g in 0..gap {
+                        let fill_tick = self.next_input.wrapping_add(g);
+                        let fill_mv = self.history.held_or_idle(fill_tick);
+                        self.history.put(fill_tick, fill_mv);
+                        self.stats.gap_fills = self.stats.gap_fills.saturating_add(1);
+                    }
+                }
+            }
             self.next_input = target;
             self.excess_snaps = 0;
             self.shed_one = false;
@@ -1020,24 +1271,73 @@ impl NetworkDuel<'_> {
             let current = selected.kind;
             let reloading = p.reload_timer > 0 && (old != current || p.reload_timer > b.reload_timer);
             let shot_kind = crate::weapon_kind_from_sub(p.shots.last_kind);
+            let shot_delta = if !respawned {
+                p.shots.fired.wrapping_sub(previous.fired)
+            } else {
+                0
+            };
+            let mut emit_fire_fx = fired;
+            let mut emit_grenade_fx = threw_grenade;
+            let mut emit_gswitch_fx = switched_grenade;
+            let mut emit_reload_fx = reloading;
             if i == local_seat {
                 w.aim_assist_active = p.assisted && p.health > 0.;
                 w.last_shot_hit |= hit;
                 if respawned || p.health <= 0. {
                     self.pending = Movement::default();
+                    self.pred.reset_actions();
                     if respawned {
                         w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
                         w.last_damage_ticks = 0;
                     }
                 } else {
-                    if current != old { w.fp_weapon.on_weapon_swap(old, current); }
-                    if fired && current == shot_kind { w.fp_weapon.on_fire(current); }
+                    if current != old {
+                        if self.pred.unacked_swap.is_some_and(|(slot, _)| slot == p.inventory.active) {
+                            self.pred.unacked_swap = None;
+                        } else {
+                            w.fp_weapon.on_weapon_swap(old, current);
+                        }
+                    }
+                    if shot_delta > 0 {
+                        if self.pred.unacked_shots > 0 {
+                            let consumed = shot_delta.min(self.pred.unacked_shots);
+                            self.pred.unacked_shots -= consumed;
+                            if consumed == shot_delta {
+                                emit_fire_fx = false;
+                            }
+                        }
+                        if emit_fire_fx && current == shot_kind {
+                            w.fp_weapon.on_fire(current);
+                        }
+                    }
                     if reloading {
-                        w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        if self.pred.unacked_reload > 0 {
+                            self.pred.unacked_reload = 0;
+                            emit_reload_fx = false;
+                        } else {
+                            w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        }
                         w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
                     }
-                    if threw_grenade { w.fp_weapon.on_throw_grenade(current); }
-                    if melee { w.fp_weapon.on_melee(current); }
+                    if threw_grenade {
+                        if self.pred.unacked_grenade > 0 {
+                            self.pred.unacked_grenade = 0;
+                            emit_grenade_fx = false;
+                        } else {
+                            w.fp_weapon.on_throw_grenade(current);
+                        }
+                    }
+                    if switched_grenade && self.pred.unacked_gswitch > 0 {
+                        self.pred.unacked_gswitch = 0;
+                        emit_gswitch_fx = false;
+                    }
+                    if melee {
+                        if self.pred.unacked_melee > 0 {
+                            self.pred.unacked_melee = 0;
+                        } else {
+                            w.fp_weapon.on_melee(current);
+                        }
+                    }
                 }
                 b.grenades = p.pickup.grenades;
                 b.plasma_grenades = p.pickup.plasma;
@@ -1083,7 +1383,7 @@ impl NetworkDuel<'_> {
                 assisted: p.assisted,
                 pickup: p.pickup,
             };
-            if fired {
+            if emit_fire_fx {
                 w.play_fire_sound(i, shot_kind, false);
                 if matches!(shot_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
                     let (sy, cy) = crate::sim_sin_cos(p.yaw);
@@ -1104,17 +1404,17 @@ impl NetworkDuel<'_> {
                     w.spawn_visual_bolt(bkind, bpos, bvel, 12);
                 }
             }
-            if threw_grenade {
+            if emit_grenade_fx {
                 if i == local_seat {
                     w.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
                 } else {
                     w.audio_queue.push_3d(pack_format::SoundId::FragThrow, p.position, 0.88);
                 }
             }
-            if switched_grenade && i == local_seat {
+            if emit_gswitch_fx && i == local_seat {
                 w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
             }
-            if reloading { w.play_reload_sound(i, current); }
+            if emit_reload_fx { w.play_reload_sound(i, current); }
             let shield_hit = p.shield < shield
                 && (shield <= w.bipeds[i].max_shield || p.hit_flash_ticks > 0 || p.shield_delay > 0);
             if !respawned && (shield_hit || p.health < hp) {

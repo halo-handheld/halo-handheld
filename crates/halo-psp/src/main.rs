@@ -1710,6 +1710,9 @@ unsafe fn psp_main_inner() {
                     draw_fb_parity = !draw_fb_parity;
                     ge_in_flight = false;
                 }
+                if let mp_session::DuelSession::Playing { duel, .. } = &duel_session {
+                    inet::trace_mp_net(duel.net_stats(), "leave");
+                }
                 duel_session = mp_session::DuelSession::Idle;
                 last_duel_phase = None;
                 prop_renderer::release_owned_prop_slab();
@@ -1785,6 +1788,9 @@ unsafe fn psp_main_inner() {
                         draw_fb_parity = !draw_fb_parity;
                         ge_in_flight = false;
                     }
+                    if let mp_session::DuelSession::Playing { duel, .. } = &duel_session {
+                        inet::trace_mp_net(duel.net_stats(), "disconnect");
+                    }
                     duel_session = mp_session::DuelSession::Idle;
                     last_duel_phase = None;
                     prop_renderer::release_owned_prop_slab();
@@ -1796,6 +1802,9 @@ unsafe fn psp_main_inner() {
                         sys::sceGuSwapBuffers();
                         draw_fb_parity = !draw_fb_parity;
                         ge_in_flight = false;
+                    }
+                    if let mp_session::DuelSession::Playing { duel, .. } = &duel_session {
+                        inet::trace_mp_net(duel.net_stats(), "complete");
                     }
                     duel_session = mp_session::DuelSession::Idle;
                     last_duel_phase = None;

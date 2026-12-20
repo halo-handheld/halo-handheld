@@ -16,12 +16,20 @@ struct Inputs {
     queue: [Option<(u32, Movement)>; 16],
     accepted: Option<u32>,
     applied: u32,
+    late: u32,
+    future: u32,
     held: Movement,
 }
 
 impl Inputs {
     fn push(&mut self, current: u32, tick: u32, m: Movement) -> bool {
-        if tick.wrapping_sub(current) >= 16 {
+        let delta = tick.wrapping_sub(current);
+        if delta >= 16 {
+            if current.wrapping_sub(tick) <= 64 {
+                self.late = self.late.saturating_add(1);
+            } else {
+                self.future = self.future.saturating_add(1);
+            }
             return false;
         }
         let slot = &mut self.queue[tick as usize % 16];
@@ -156,9 +164,16 @@ impl<'a> Round<'a> {
         self.team_mask
     }
 
-    #[cfg(test)]
     pub fn pings(&self) -> [u16; MAX_PLAYERS] {
         self.pings
+    }
+
+    pub fn late_counts(&self) -> [u32; MAX_PLAYERS] {
+        core::array::from_fn(|i| self.inputs[i].late)
+    }
+
+    pub fn future_counts(&self) -> [u32; MAX_PLAYERS] {
+        core::array::from_fn(|i| self.inputs[i].future)
     }
 
     pub fn human_mask(&self) -> u8 {

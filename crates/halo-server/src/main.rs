@@ -1150,15 +1150,25 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     }
                 }
                 if let Some(t) = sample_tick {
-                    if is_snap && t % 30 == 0 {
+                    if is_snap && t % 60 == 0 {
                         let fired = g.fired_counts();
                         let applied = g.inputs_applied();
+                        let late = g.late_counts();
+                        let future = g.future_counts();
+                        let pings = g.pings();
                         let n = g.player_count();
                         let fstr: Vec<String> = fired[..n].iter().map(|v| v.to_string()).collect();
+                        let pstr: Vec<String> = pings[..n]
+                            .iter()
+                            .map(|&p| if p == u16::MAX { "-".into() } else { format!("{p}ms") })
+                            .collect();
                         println!(
-                            "Playing tick={t} fired={} inputs={:?}",
+                            "Playing tick={t} pings=[{}] fired={} applied={:?} late={:?} future={:?}",
+                            pstr.join(","),
                             fstr.join(","),
-                            &applied[..n]
+                            &applied[..n],
+                            &late[..n],
+                            &future[..n],
                         );
                     }
                 }

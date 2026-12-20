@@ -20,7 +20,7 @@ pub use rewind::{ShotHistory, MAX_REWIND};
 pub(crate) use rewind::{BulletTargets, Targets};
 mod items;
 mod projectiles;
-pub use network::{NetworkDuel, PlayPhase};
+pub use network::{NetStats, NetworkDuel, PlayPhase};
 
 impl From<ControlValues> for Movement {
     fn from(cv: ControlValues) -> Self {

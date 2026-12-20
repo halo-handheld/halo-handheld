@@ -53,6 +53,9 @@ struct Session {
     stack: InetStack,
     since: u32,
     socket: Option<i32>,
+    traced_sends: u8,
+    traced_recvs: u8,
+    traced_recv_err: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -79,6 +82,16 @@ impl Session {
             }
             let sock = InetStack::datagram()?;
             self.socket = Some(sock);
+            let any = sys::sockaddr {
+                sa_len: 16,
+                sa_family: AF_INET as u8,
+                sa_data: [0; 14],
+            };
+            let bind_rc = unsafe { sys::sceNetInetBind(sock, &any, 16) };
+            trace_inet_rc("browser bind", bind_rc);
+            if bind_rc < 0 {
+                trace_inet_rc("browser bind_errno", unsafe { sys::sceNetInetGetErrno() });
+            }
             if b.scan.lan {
                 let yes = 1i32;
                 let rc = unsafe {
@@ -93,7 +106,15 @@ impl Session {
                 trace_inet_rc("broadcast", rc);
             }
             b.notice = None;
-            trace_inet(false, "browser opened");
+            {
+                let mut line = halo_prof::StackBuf::<128>::new();
+                let _ = write!(
+                    line,
+                    "browser opened master={:?} saved={:?} lan={}",
+                    b.scan.master, b.scan.saved, b.scan.lan
+                );
+                trace_inet(false, line.as_str());
+            }
             sock
         };
         let mut rx = [0; MAX_PACKET + 1];
@@ -115,17 +136,30 @@ impl Session {
                 )
             };
             if n < 0 {
+                let err = unsafe { sys::sceNetInetGetErrno() };
+                if !policy::would_block(err) && !self.traced_recv_err {
+                    self.traced_recv_err = true;
+                    trace_inet_rc("browser recv_errno", err);
+                }
                 break;
-            }
-            if len < 8 || addr.sa_family != AF_INET as u8 || n as usize > MAX_PACKET {
-                continue;
             }
             let d = addr.sa_data;
             let src = Addr::new(
                 Ipv4Addr::new(d[2], d[3], d[4], d[5]),
                 u16::from_be_bytes([d[0], d[1]]),
             );
-            b.scan.receive(now, src, &rx[..n as usize]);
+            let valid_hdr = len >= 8 && addr.sa_family == AF_INET as u8 && (n as usize) <= MAX_PACKET;
+            let ok = valid_hdr && b.scan.receive(now, src, &rx[..n as usize]);
+            if self.traced_recvs < 8 {
+                self.traced_recvs += 1;
+                let mut line = halo_prof::StackBuf::<128>::new();
+                let _ = write!(
+                    line,
+                    "browser recv n={n} alen={len} fam={} src={src} ok={ok}",
+                    addr.sa_family
+                );
+                trace_inet(false, line.as_str());
+            }
         }
         b.scan.tick(now, |dest, bytes| {
             let mut addr = sys::sockaddr {
@@ -135,7 +169,7 @@ impl Session {
             };
             addr.sa_data[..2].copy_from_slice(&dest.port().to_be_bytes());
             addr.sa_data[2..6].copy_from_slice(&dest.ip().octets());
-            unsafe {
+            let rc = unsafe {
                 abi::sceNetInetSendto(
                     sock,
                     bytes.as_ptr().cast(),
@@ -143,7 +177,22 @@ impl Session {
                     MSG_DONTWAIT,
                     &addr,
                     16,
+                )
+            };
+            if self.traced_sends < 8 {
+                self.traced_sends += 1;
+                let err = if rc < 0 {
+                    unsafe { sys::sceNetInetGetErrno() }
+                } else {
+                    0
+                };
+                let mut line = halo_prof::StackBuf::<128>::new();
+                let _ = write!(
+                    line,
+                    "browser sendto {dest} len={} rc={rc} errno={err}",
+                    bytes.len()
                 );
+                trace_inet(false, line.as_str());
             }
         });
         b.sync();
@@ -188,6 +237,9 @@ impl Driver {
                         stack: InetStack::open(&cfg, make_client_id(now))?,
                         since: now,
                         socket: None,
+                        traced_sends: 0,
+                        traced_recvs: 0,
+                        traced_recv_err: false,
                     });
                 }
             }

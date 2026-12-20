@@ -151,6 +151,33 @@ fn trace_inet_rc(stage: &str, rc: i32) {
     trace_inet(false, buf.as_str());
 }
 
+/// Append one zero-mid-match-IO summary line of multiplayer network & prediction stats on match exit.
+pub fn trace_mp_net(stats: halo_sim::multiplayer::NetStats, reason: &str) {
+    use core::fmt::Write;
+    let mut buf = halo_prof::StackBuf::<224>::new();
+    let _ = write!(
+        buf,
+        "mp_net reason={reason} frames={} snaps={} snap_gap_max={}ms dt_max={}ms lead={}..{}(last={}) bumps={} ack_lag_max={} gap_fills={} ping={}/{}ms pred=s{}/g{}/m{}/w{}",
+        stats.frames,
+        stats.snaps,
+        stats.snap_gap_max_ms,
+        stats.frame_dt_max_ms,
+        stats.lead_min,
+        stats.lead_max,
+        stats.lead_last,
+        stats.lead_bumps,
+        stats.ack_lag_max,
+        stats.gap_fills,
+        stats.ping_last_ms,
+        stats.ping_max_ms,
+        stats.pred_shots,
+        stats.pred_grenades,
+        stats.pred_melees,
+        stats.pred_swaps,
+    );
+    trace_inet(false, buf.as_str());
+}
+
 /// Read `ms0:/PSP/GAME/HALO/relay.txt` if present and valid.
 pub fn load_relay_config() -> Option<RelayConfig> {
     read_config(RELAY_CFG_PATH)
