@@ -459,3 +459,47 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     let wire = ack.encode(guest, &mut buf).unwrap();
     assert_eq!(Packet::decode(host, wire), Some(ack));
 }
+
+#[test]
+fn arena_snapshot_accepts_jip_reused_seat_with_deaths_below_kills() {
+    use halo_net::play::{
+        pickups::Pickups, projectiles::ArenaProjectiles, RemotePlayer, MAX_PLAYERS,
+    };
+    let (host, guest) = (ticket(Seat::Host), ticket(Seat::Guest));
+    let mut buf = [0u8; MAX_BYTES];
+    let base_players = players();
+    // Simulate Seat 0 having 3 kills from a player who left and was replaced by a JIP player (0 deaths).
+    let mut local = base_players[0];
+    local.kills = 3;
+    local.deaths = 0;
+    let mut remotes = [None; MAX_PLAYERS];
+    let mut jip = base_players[1];
+    jip.kills = 0;
+    jip.deaths = 0;
+    remotes[1] = Some(RemotePlayer::from_player(jip));
+    let snap = Packet {
+        start: 0x1234_5678,
+        tick: 2580,
+        body: Body::ArenaSnapshot {
+            accepted: Some(2502),
+            local_seat: 0,
+            player_count: 2,
+            active_mask: 0b11,
+            team_mask: 0,
+            bot_mask: 0,
+            pings: [63, 72, u16::MAX, u16::MAX, u16::MAX, u16::MAX],
+            event: halo_net::play::ArenaEvent {
+                seq: 2,
+                kind: halo_net::play::ARENA_EVENT_JOINED,
+                seat: 1,
+            },
+            local,
+            remotes,
+            pickups: Pickups::default(),
+            projectiles: ArenaProjectiles::default(),
+            effects: halo_net::play::effects::Effects::default(),
+        },
+    };
+    let wire = snap.encode(host, &mut buf).unwrap();
+    assert!(Packet::decode(guest, wire).is_some(), "JIP reused seat must decode even when total_deaths < total_kills");
+}

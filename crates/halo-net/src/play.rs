@@ -936,29 +936,18 @@ impl Packet {
                     return None;
                 }
                 let mut remotes = [None; MAX_PLAYERS];
-                let mut kills = [0u16; MAX_PLAYERS];
-                let mut deaths = [0u16; MAX_PLAYERS];
-                kills[local_seat as usize] = local.kills;
-                deaths[local_seat as usize] = local.deaths;
                 for seat in 0..player_count as usize {
                     if seat == local_seat as usize {
                         continue;
                     }
                     let active = (active_mask & (1 << seat)) != 0;
                     let r = RemotePlayer::read(&data[offset..offset + REMOTE_PLAYER_BYTES], active)?;
-                    kills[seat] = r.kills;
-                    deaths[seat] = r.deaths;
                     remotes[seat] = Some(r);
                     offset += REMOTE_PLAYER_BYTES;
                 }
                 let (pickups, rest) = Pickups::read_prefix(&data[offset..])?;
                 let (projectiles, rest) = ArenaProjectiles::read_prefix(rest)?;
                 let effects = Effects::read(rest)?;
-                let total_kills: u32 = kills[..player_count as usize].iter().map(|&v| v as u32).sum();
-                let total_deaths: u32 = deaths[..player_count as usize].iter().map(|&v| v as u32).sum();
-                if total_deaths < total_kills {
-                    return None;
-                }
                 Body::ArenaSnapshot {
                     accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
                     pings, event, local, remotes, pickups, projectiles, effects,

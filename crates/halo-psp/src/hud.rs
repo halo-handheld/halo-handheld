@@ -27,6 +27,7 @@ use pack_format::campaign::{MP_COLOR_COUNT, MP_COLOR_NAMES, PlayerProfile};
 use pack_format::hud_pack::HudSpriteId;
 
 static mut LOCAL_PROFILE: PlayerProfile = PlayerProfile::DEFAULT;
+static mut LOCAL_EMBLEM: u8 = 0;
 static mut ARENA_PROFILES: [PlayerProfile; 6] = [
     PlayerProfile::DEFAULT,
     PlayerProfile::GUEST_DEFAULT,
@@ -36,6 +37,13 @@ static mut ARENA_PROFILES: [PlayerProfile; 6] = [
     PlayerProfile::DEFAULT,
 ];
 static mut ARENA_PLAYER_COUNT: usize = 2;
+
+/// Update the local player's Spartan emblem ID for lobby/scoreboard badges.
+pub fn set_mp_local_emblem(emblem: u8) {
+    unsafe {
+        *core::ptr::addr_of_mut!(LOCAL_EMBLEM) = emblem % 8;
+    }
+}
 
 /// Update active player profile names/colors displayed in HUD nametags, scoreboards, and countdowns (1v1 Ad Hoc).
 pub fn set_mp_profiles(local: PlayerProfile, duel: Option<[PlayerProfile; 2]>) {
@@ -1582,7 +1590,13 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         };
         draw_rect(40, y0, 440, y0 + row_height - 1, bg);
         let cidx = (world.bipeds[bi].armor_color as usize) % MP_COLOR_COUNT;
-        draw_rect(44, y0 + 2, 52, y0 + row_height - 2, MP_COLOR_ABGR[cidx]);
+        let emb = if bi == world.player_index {
+            unsafe { *core::ptr::addr_of!(LOCAL_EMBLEM) }
+        } else {
+            0
+        };
+        let half = ((row_height / 2) - 2).clamp(3, 5);
+        crate::menu_ui::draw_profile_emblem(49, y0 + row_height / 2, half, emb, MP_COLOR_ABGR[cidx]);
     }
 
     sys::sceGuDisable(GuState::Blend);
@@ -1635,7 +1649,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
         let tname = MP_COLOR_NAMES[cidx];
-        draw_text_hud_compact(56, y, tcol, pname);
+        draw_text_hud_compact(59, y, tcol, pname);
         draw_text_hud_compact(x_color, y, MP_COLOR_ABGR[cidx], tname);
         let mut kb = StackBuf::<8>::new();
         let _ = write!(kb, "{}", b.kills);

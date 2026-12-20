@@ -25,7 +25,7 @@ impl Inputs {
     fn push(&mut self, current: u32, tick: u32, m: Movement) -> bool {
         let delta = tick.wrapping_sub(current);
         if delta >= 16 {
-            if current.wrapping_sub(tick) <= 64 {
+            if current.wrapping_sub(tick) < 0x8000_0000 {
                 self.late = self.late.saturating_add(1);
             } else {
                 self.future = self.future.saturating_add(1);

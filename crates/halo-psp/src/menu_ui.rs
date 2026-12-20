@@ -776,8 +776,8 @@ pub unsafe fn draw_menu(
 }
 
 /// Draw a scalable geometric Spartan emblem centered at `(cx, cy)` with half-size `h`.
-/// Shared between the `SPARTAN ID` profile card (`h=16`) and multiplayer lobby rows (`h=5`).
-unsafe fn draw_profile_emblem(cx: i16, cy: i16, h: i16, emblem_id: u8, armor_abgr: u32) {
+/// Shared between the `SPARTAN ID` profile card (`h=16`), lobby rows (`h=5`), and scoreboard rows (`h=3..5`).
+pub(crate) unsafe fn draw_profile_emblem(cx: i16, cy: i16, h: i16, emblem_id: u8, armor_abgr: u32) {
     let s = (h / 3).max(1);
     let inner = (h * 5 / 8).max(1);
     // Subtle dark backing badge for crisp legibility on lobby rows

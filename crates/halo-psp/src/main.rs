@@ -1439,6 +1439,7 @@ unsafe fn psp_main_inner() {
     menu.set_profile(loaded_profile);
     menu.emblem = loaded_emblem;
     hud::set_mp_profiles(loaded_profile, None);
+    hud::set_mp_local_emblem(loaded_emblem);
     // Exclusive to the main thread for this game lifetime. Keep card scratch
     // out of the PSP stack and separate from live mission and rendering data.
     static mut MP_SCRATCH: mp_backend::Scratch = mp_backend::Scratch::new();
@@ -1644,6 +1645,7 @@ unsafe fn psp_main_inner() {
             menu.profile_dirty = false;
             save_profile_bin(menu.profile, menu.emblem);
             hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
+            hud::set_mp_local_emblem(menu.emblem);
         }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
