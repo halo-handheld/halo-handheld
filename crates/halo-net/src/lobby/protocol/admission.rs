@@ -80,6 +80,13 @@ impl<A: Copy + Eq> Admission<A> {
         Ok(self.reply(session, attempt, room.revision(), Message::Carnage(stats)))
     }
 
+    pub fn vote_state_packet(&mut self, room: &Lobby, vote: crate::lobby::MapVoteState) -> Result<Packet, Error> {
+        let p = self.peer.as_ref().ok_or(Error::NotAdmitted)?;
+        if !vote.valid() { return Err(Error::Fields); }
+        let (session, attempt) = (p.session, p.attempt);
+        Ok(self.reply(session, attempt, room.revision(), Message::VoteState(vote)))
+    }
+
     pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
         let p = self.peer?;
         (p.reservation.is_none() && ticket.seat == Seat::Host && ticket.attempt == p.attempt
@@ -240,6 +247,7 @@ impl<A: Copy + Eq> Admission<A> {
             Message::Accept
             | Message::Ready(_)
             | Message::SwitchTeam(_)
+            | Message::CastVote(_)
             | Message::Progress { .. }
             | Message::Leave => {}
             _ => return Err(Error::WrongDirection),
@@ -274,6 +282,9 @@ impl<A: Copy + Eq> Admission<A> {
             }
             Message::SwitchTeam(team) if p.reservation.is_none() && team <= 1 => {
                 room.request_team(team);
+            }
+            Message::CastVote(option) if p.reservation.is_none() && option <= 2 => {
+                room.request_vote(option);
             }
             _ => return Err(Error::NotAdmitted),
         }

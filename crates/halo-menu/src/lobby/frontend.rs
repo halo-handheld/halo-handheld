@@ -45,6 +45,7 @@ impl MenuState {
         self.status_ticks = 0;
         self.last_sfx = match effect {
             Effect::Moved | Effect::DraftChanged | Effect::TeamSwitched => MenuSfx::Cursor,
+            Effect::VoteCast => MenuSfx::Forward,
             Effect::Opened | Effect::Ready(_) | Effect::RulesChanged => MenuSfx::Forward,
             Effect::Back => MenuSfx::Back,
             Effect::Leave => {

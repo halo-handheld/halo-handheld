@@ -73,6 +73,54 @@ struct Launch {
     tickets: [Option<LoadTicket>; MAX_PLAYERS],
 }
 
+#[derive(Clone, Copy)]
+struct ActiveVote {
+    options: [u8; 3],
+    votes: [u8; MAX_PLAYERS],
+    started_ms: u32,
+    duration_ms: u32,
+    last_sent_sec: u8,
+}
+
+impl ActiveVote {
+    fn new(playlist: &[Map], now: u32) -> Option<Self> {
+        if playlist.len() < 2 {
+            return None;
+        }
+        let mut options = [u8::MAX; 3];
+        for (i, &m) in playlist.iter().take(3).enumerate() {
+            options[i] = m as u8;
+        }
+        Some(Self {
+            options,
+            votes: [u8::MAX; MAX_PLAYERS],
+            started_ms: now,
+            duration_ms: 15_000,
+            last_sent_sec: u8::MAX,
+        })
+    }
+
+    fn option_count(&self) -> usize {
+        self.options.iter().take_while(|&&id| id != u8::MAX).count()
+    }
+
+    fn state_for(&self, slot: usize, seconds_left: u8) -> MapVoteState {
+        let mut counts = [0u8; 3];
+        for &v in &self.votes {
+            if (v as usize) < 3 {
+                counts[v as usize] = counts[v as usize].saturating_add(1);
+            }
+        }
+        let my_vote = self.votes.get(slot).copied().unwrap_or(u8::MAX);
+        MapVoteState {
+            options: self.options,
+            counts,
+            my_vote,
+            seconds_left,
+        }
+    }
+}
+
 struct Arena {
     advertiser: Option<Advertiser>,
     socket: UdpSocket,
@@ -97,6 +145,7 @@ struct Arena {
     last_kills: [u16; MAX_PLAYERS],
     carnage_seq: u32,
     last_carnage: Option<CarnageStats>,
+    vote: Option<ActiveVote>,
 }
 
 impl Arena {
@@ -510,6 +559,7 @@ impl Arena {
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
                             let just_joined = !c.joined && c.lobby.has_guest();
                             let req_team = c.lobby.take_team_request();
+                            let req_vote = c.lobby.take_vote_request();
                             if c.lobby.has_guest() {
                                 c.last = now;
                                 c.joined = true;
@@ -573,6 +623,16 @@ impl Arena {
                                 } else if let Some(pkt) = reply {
                                     self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
                                 }
+                            } else if let Some(opt) = req_vote {
+                                if let Some(vote) = self.vote.as_mut() {
+                                    if (opt as usize) < vote.option_count() {
+                                        vote.votes[slot] = opt;
+                                        vote.last_sent_sec = u8::MAX; // force immediate broadcast
+                                    }
+                                }
+                                if let Some(pkt) = reply {
+                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                }
                             } else if let Some(pkt) = reply {
                                 self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
                             }
@@ -597,6 +657,59 @@ impl Arena {
             }
         }
         Ok(())
+    }
+
+    fn tick_vote(&mut self, now: u32, in_game: bool) -> Option<Map> {
+        if in_game || self.loading {
+            self.vote = None;
+            return None;
+        }
+        let vote = self.vote.as_mut()?;
+        let elapsed = now.wrapping_sub(vote.started_ms);
+        let mut active_slots = 0usize;
+        let mut voted_slots = 0usize;
+        for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
+            if entry.as_ref().is_some_and(|c| c.joined && c.lobby.has_guest()) {
+                active_slots += 1;
+                if (vote.votes[slot] as usize) < vote.option_count() {
+                    voted_slots += 1;
+                }
+            }
+        }
+        if active_slots == 0 {
+            self.vote = None;
+            return None;
+        }
+        let done = elapsed >= vote.duration_ms || voted_slots >= active_slots;
+        if done {
+            let final_state = vote.state_for(0, 0);
+            let winner = final_state.winner();
+            for slot in 0..self.max_players {
+                if let Some(c) = self.clients[slot].as_mut() {
+                    let st = vote.state_for(slot, 0);
+                    c.lobby.set_map_vote(None);
+                    if let Ok(pkt) = c.admission.vote_state_packet(&c.lobby, st) {
+                        c.reply(&self.socket, pkt);
+                    }
+                }
+            }
+            self.vote = None;
+            return winner;
+        }
+        let secs = (vote.duration_ms - elapsed).div_ceil(1000).clamp(1, 60) as u8;
+        if secs != vote.last_sent_sec {
+            vote.last_sent_sec = secs;
+            for slot in 0..self.max_players {
+                if let Some(c) = self.clients[slot].as_mut() {
+                    let st = vote.state_for(slot, secs);
+                    c.lobby.set_map_vote(Some(st));
+                    if let Ok(pkt) = c.admission.vote_state_packet(&c.lobby, st) {
+                        c.reply(&self.socket, pkt);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn poll(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> Option<Launch> {
@@ -1166,6 +1279,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         last_kills: [0; MAX_PLAYERS],
         carnage_seq: 0,
         last_carnage: None,
+        vote: None,
         seed: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1196,6 +1310,20 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         arena
             .receive(now, game.as_mut())
             .map_err(|e| e.to_string())?;
+        if let Some(winner) = arena.tick_vote(now, game.is_some()) {
+            if let Some(idx) = loaded.iter().position(|p| p.map == winner) {
+                rotation_idx = idx;
+                if arena.rules.map != winner {
+                    arena.rules.map = winner;
+                    for slot in 0..arena.max_players {
+                        if let Some(c) = arena.clients[slot].as_mut() {
+                            let _ = c.lobby.apply_rules(Seat::Host, arena.rules);
+                        }
+                    }
+                }
+                println!("Map vote winner -> {winner:?}");
+            }
+        }
         let Some(launch) = arena.poll(now, game.as_mut()) else {
             if game.take().is_some() {
                 arena.reset();
@@ -1361,7 +1489,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     &res.deaths[..n],
                     res.tick
                 );
-                // Advance map rotation while keeping connected players and their teams in the lobby!
+                // Advance map rotation & open interactive map vote if multiple maps are loaded.
                 if loaded.len() > 1 {
                     rotation_idx = (rotation_idx + 1) % loaded.len();
                     arena.rules.map = loaded[rotation_idx].map;
@@ -1370,7 +1498,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                             let _ = c.lobby.apply_rules(Seat::Host, arena.rules);
                         }
                     }
-                    println!("Map rotation -> {:?}", arena.rules.map);
+                    arena.vote = ActiveVote::new(&playlist, now);
+                    println!("Map rotation -> {:?} (vote opened for 15s)", arena.rules.map);
                 }
                 arena.countdown_started = None;
                 arena.loading = false;
@@ -1453,6 +1582,7 @@ mod tests {
             last_kills: [0; MAX_PLAYERS],
             carnage_seq: 0,
             last_carnage: None,
+            vote: None,
             clients: core::array::from_fn(|_| None),
             max_players,
             last_discovery: None,
@@ -1861,6 +1991,38 @@ mod tests {
         assert_eq!(roster.team(0), 1);
         assert_eq!(roster.team(1), 0);
         assert_eq!(roster.team(2), 0);
+    }
+
+    #[test]
+    fn map_vote_tallies_tiebreaks_and_locks_winner() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(3);
+        let playlist = [Map::BattleCreek, Map::BloodGulch, Map::HangEmHigh];
+        s.vote = ActiveVote::new(&playlist, 1000);
+        let mut sessions = [0u32; 2];
+        for i in 0..2 {
+            s.join(61 + i as u32, SocketAddr::from(([127, 0, 0, 1], 34000 + i as u16)), 1000, false);
+            let c = s.clients[i].as_mut().unwrap();
+            let offer = submit(c, 1, 1000, 0, Hello(s.manifest));
+            sessions[i] = offer.session;
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = true;
+        }
+        // Cast two votes for BloodGulch (option 1) -> finishes early without waiting 15s!
+        for i in 0..2 {
+            let c = s.clients[i].as_mut().unwrap();
+            submit(c, 3, 1020, sessions[i], CastVote(1));
+            assert_eq!(c.lobby.take_vote_request(), Some(1));
+            s.vote.as_mut().unwrap().votes[i] = 1;
+        }
+        assert_eq!(s.tick_vote(1050, false), Some(Map::BloodGulch));
+        assert!(s.vote.is_none());
+
+        // Tie-break: option 0 vs option 2 -> earliest option (BattleCreek) wins when timer expires.
+        s.vote = ActiveVote::new(&playlist, 2000);
+        s.vote.as_mut().unwrap().votes[0] = 0;
+        s.vote.as_mut().unwrap().votes[1] = 2;
+        assert_eq!(s.tick_vote(17_000, false), Some(Map::BattleCreek));
     }
 
     #[test]

@@ -155,6 +155,58 @@ impl CarnageStats {
     }
 }
 
+/// Compact interactive map voting state (wire-exact, 8 bytes) for `MP-3A.04`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapVoteState {
+    /// `Map` wire IDs (`u8::MAX` for unused slots).
+    pub options: [u8; 3],
+    /// Live vote count for each option.
+    pub counts: [u8; 3],
+    /// Receiver's current vote (`0..=2`), or `u8::MAX` if not yet voted.
+    pub my_vote: u8,
+    /// Seconds remaining until winning map is locked (`0` = voting closed).
+    pub seconds_left: u8,
+}
+
+impl MapVoteState {
+    pub fn option_count(&self) -> usize {
+        self.options.iter().take_while(|&&id| id != u8::MAX).count()
+    }
+
+    pub fn valid(&self) -> bool {
+        let mut ended = false;
+        for i in 0..3 {
+            if self.options[i] == u8::MAX {
+                ended = true;
+                if self.counts[i] != 0 {
+                    return false;
+                }
+            } else if ended || Map::from_id(self.options[i]).is_none() {
+                return false;
+            }
+        }
+        let n = self.option_count();
+        n >= 2
+            && (self.my_vote == u8::MAX || (self.my_vote as usize) < n)
+            && self.seconds_left <= 60
+    }
+
+    /// Winning map (highest vote count; ties break to the earliest option).
+    pub fn winner(&self) -> Option<Map> {
+        let n = self.option_count();
+        if n == 0 {
+            return None;
+        }
+        let mut best = 0usize;
+        for i in 1..n {
+            if self.counts[i] > self.counts[best] {
+                best = i;
+            }
+        }
+        Map::from_id(self.options[best])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
     Host,
@@ -229,6 +281,8 @@ pub struct Lobby {
     carnage: Option<CarnageStats>,
     carnage_seen: u32,
     carnage_pending: bool,
+    map_vote: Option<MapVoteState>,
+    vote_request: Option<u8>,
     team_request: Option<u8>,
     loading: bool,
     barrier: Option<load::Barrier>,
@@ -248,6 +302,8 @@ impl Lobby {
             carnage: None,
             carnage_seen: 0,
             carnage_pending: false,
+            map_vote: None,
+            vote_request: None,
             team_request: None,
             loading: false, barrier: None, failure: None, result: None,
         }
@@ -274,6 +330,16 @@ impl Lobby {
     }
     pub fn take_carnage_pending(&mut self) -> bool {
         core::mem::take(&mut self.carnage_pending)
+    }
+    pub fn map_vote(&self) -> Option<MapVoteState> { self.map_vote }
+    pub fn set_map_vote(&mut self, vote: Option<MapVoteState>) { self.map_vote = vote; }
+    pub fn request_vote(&mut self, option: u8) {
+        if option <= 2 && !self.loading {
+            self.vote_request = Some(option);
+        }
+    }
+    pub fn take_vote_request(&mut self) -> Option<u8> {
+        self.vote_request.take()
     }
     pub fn request_team(&mut self, team: u8) {
         if team <= 1 && !self.loading {

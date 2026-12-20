@@ -17,7 +17,7 @@ pub enum Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Ready, Team, Bots, Rules, Start, Leave,
+    Ready, Team, Vote, Bots, Rules, Start, Leave,
     Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
 }
 
@@ -31,6 +31,7 @@ pub enum Effect {
     RulesChanged,
     Ready(bool),
     TeamSwitched,
+    VoteCast,
     Load(Launch),
     Leave,
     Blocked(Block),
@@ -51,6 +52,8 @@ pub struct Controller {
     network: Option<Manifest>,
     playable: bool,
     team_switch: bool,
+    vote_open: bool,
+    vote_cursor: usize,
 }
 
 impl Controller {
@@ -64,6 +67,8 @@ impl Controller {
             draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
             last_missing_map: None, network: None, playable: false,
             team_switch: false,
+            vote_open: false,
+            vote_cursor: 0,
         }
     }
 
@@ -95,6 +100,7 @@ impl Controller {
     pub fn seat(&self) -> Seat { self.seat }
     pub fn page(&self) -> Page { self.page }
     pub fn can_switch_team(&self) -> bool { self.team_switch }
+    pub fn vote_cursor(&self) -> usize { self.vote_cursor }
     pub fn focused(&self) -> Row {
         let rows = self.rows();
         rows[self.cursor.min(rows.len() - 1)]
@@ -107,10 +113,12 @@ impl Controller {
     pub fn rows(&self) -> &'static [Row] {
         use Row::*;
         match self.page {
-            Page::Room => match (self.seat, self.team_switch) {
-                (Seat::Host, _) => &[Ready, Bots, Rules, Start, Leave],
-                (Seat::Guest, true) => &[Ready, Team, Rules, Leave],
-                (Seat::Guest, false) => &[Ready, Rules, Leave],
+            Page::Room => match (self.seat, self.team_switch, self.vote_open) {
+                (Seat::Host, _, _) => &[Ready, Bots, Rules, Start, Leave],
+                (Seat::Guest, true, true) => &[Ready, Team, Vote, Rules, Leave],
+                (Seat::Guest, true, false) => &[Ready, Team, Rules, Leave],
+                (Seat::Guest, false, true) => &[Ready, Vote, Rules, Leave],
+                (Seat::Guest, false, false) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Carnage => &[Back],
@@ -162,8 +170,16 @@ impl Controller {
         let can_switch = self.seat == Seat::Guest
             && room.rules().mode == MpMode::TeamSlayer
             && room.arena_roster().is_some_and(|ar| !ar.in_progress);
-        if self.team_switch != can_switch {
+        let vote_active = self.seat == Seat::Guest
+            && room.map_vote().is_some_and(|v| v.seconds_left > 0);
+        if self.team_switch != can_switch || self.vote_open != vote_active {
             self.team_switch = can_switch;
+            self.vote_open = vote_active;
+            if let Some(vs) = room.map_vote() {
+                if self.vote_cursor >= vs.option_count() {
+                    self.vote_cursor = 0;
+                }
+            }
             let max = self.rows().len();
             if self.cursor >= max {
                 self.cursor = max.saturating_sub(1);
@@ -246,6 +262,21 @@ impl Controller {
                     let next = 1 - ar.team(ar.local_seat as usize);
                     room.request_team(next);
                     Effect::TeamSwitched
+                } else {
+                    Effect::None
+                }
+            }
+            Row::Vote if self.vote_open => {
+                if let Some(vs) = room.map_vote() {
+                    let n = vs.option_count().max(1);
+                    if !cross {
+                        let left = horizontal == btn::LEFT;
+                        self.vote_cursor = (self.vote_cursor + if left { n - 1 } else { 1 }) % n;
+                        Effect::Moved
+                    } else {
+                        room.request_vote(self.vote_cursor as u8);
+                        Effect::VoteCast
+                    }
                 } else {
                     Effect::None
                 }

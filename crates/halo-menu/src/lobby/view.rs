@@ -340,6 +340,19 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
                     .map_or(0, |ar| ar.team(ar.local_seat as usize));
                 if my_team == 1 { "TEAM   < BLUE >" } else { "TEAM   < RED >" }
             }
+            Row::Vote => {
+                if let Some(vs) = room.map_vote() {
+                    let idx = c.vote_cursor().min(vs.option_count().saturating_sub(1));
+                    match super::Map::from_id(vs.options[idx]) {
+                        Some(super::Map::BattleCreek) => "VOTE < CREEK >",
+                        Some(super::Map::BloodGulch) => "VOTE < GULCH >",
+                        Some(super::Map::HangEmHigh) => "VOTE < HANGEM >",
+                        None => "VOTE MAP",
+                    }
+                } else {
+                    "VOTE MAP"
+                }
+            }
             Row::Bots if c.limits().is_some_and(|m| !m.capabilities.bots) => "BOTS   OFF",
             Row::Bots if r.bots == Bots::Off => "BOTS   < OFF >",
             Row::Bots => "BOTS   < ON >",
@@ -572,6 +585,14 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             room(state, c, menu.network.as_ref(), &mut draw);
             let reason = if menu.network.is_none() {
                 state.can_start(c.seat()).err().map(block_message).unwrap_or("READY")
+            } else if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
+                let mut vbuf = [0u8; 40];
+                let _ = &mut vbuf;
+                if vs.my_vote != u8::MAX {
+                    "VOTE RECORDED - WAITING FOR OTHERS"
+                } else {
+                    "MAP VOTE OPEN - PICK NEXT MAP"
+                }
             } else if let Some(ar) = state.arena_roster() {
                 if ar.countdown_secs > 0 { "ALL READY - STARTING SOON" }
                 else if ar.in_progress { "PRESS READY TO JOIN MATCH" }

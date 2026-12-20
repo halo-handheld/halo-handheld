@@ -14,7 +14,7 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{ArenaRoster, Bots, CarnageStats, GameVersion, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
+use super::{ArenaRoster, Bots, CarnageStats, GameVersion, LoadFailure, LoadStage, MapVoteState, Rules, MAX_ARENA_PLAYERS};
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
@@ -70,6 +70,10 @@ pub enum Message {
     SwitchTeam(u8),
     /// Server-to-guest post-game carnage report (`MP-3A.02`).
     Carnage(CarnageStats),
+    /// Guest cast/change map vote (`0..=2`) for `MP-3A.04`.
+    CastVote(u8),
+    /// Server-to-guest live map vote tallies & countdown (`MP-3A.04`).
+    VoteState(MapVoteState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +228,19 @@ impl Packet {
                 }
                 (13, 31)
             }
+            Message::CastVote(option) => {
+                if option > 2 { return Err(Error::Fields); }
+                data[0] = option;
+                (14, 1)
+            }
+            Message::VoteState(vs) => {
+                if !vs.valid() { return Err(Error::Fields); }
+                data[0..3].copy_from_slice(&vs.options);
+                data[3..6].copy_from_slice(&vs.counts);
+                data[6] = vs.my_vote;
+                data[7] = vs.seconds_left;
+                (15, 8)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -358,7 +375,19 @@ impl Packet {
                 if !stats.valid() { return Err(Error::Fields); }
                 Message::Carnage(stats)
             }
-            (1..=13, _) => return Err(Error::Length),
+            (14, 1) if data[0] <= 2 => Message::CastVote(data[0]),
+            (14, 1) => return Err(Error::Fields),
+            (15, 8) => {
+                let vs = MapVoteState {
+                    options: [data[0], data[1], data[2]],
+                    counts: [data[3], data[4], data[5]],
+                    my_vote: data[6],
+                    seconds_left: data[7],
+                };
+                if !vs.valid() { return Err(Error::Fields); }
+                Message::VoteState(vs)
+            }
+            (1..=15, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

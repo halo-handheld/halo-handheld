@@ -79,6 +79,8 @@ pub struct Round<'a> {
     rewind: [usize; MAX_PLAYERS],
     history: ShotHistory,
     last_input: [u32; MAX_PLAYERS],
+    idle_ticks: [u32; MAX_PLAYERS],
+    afk_warned: [bool; MAX_PLAYERS],
     pub result: Option<ArenaRoundResult>,
     done: [bool; MAX_PLAYERS],
     result_wait: u32,
@@ -137,6 +139,8 @@ impl<'a> Round<'a> {
             rewind: [0; MAX_PLAYERS],
             history: ShotHistory::default(),
             last_input: [0; MAX_PLAYERS],
+            idle_ticks: [0; MAX_PLAYERS],
+            afk_warned: [false; MAX_PLAYERS],
             result: None,
             done: [false; MAX_PLAYERS],
             result_wait: 0,
@@ -561,6 +565,8 @@ impl<'a> Round<'a> {
                 }
             }
             let mut inputs = [Movement::default(); MAX_PLAYERS];
+            const AFK_WARN_TICKS: u32 = 30 * 45;
+            const AFK_KICK_TICKS: u32 = 30 * 60;
             for i in 0..self.player_count {
                 if (self.active_mask & (1 << i)) == 0 {
                     continue;
@@ -570,7 +576,39 @@ impl<'a> Round<'a> {
                         self.duel
                             .sample_bot_movement(i, self.nav, &mut self.bot_nav_cache[i], tick);
                 } else {
-                    inputs[i] = self.inputs[i].take(tick);
+                    let m = self.inputs[i].take(tick);
+                    let active = m.forward != 0
+                        || m.right != 0
+                        || m.yaw != 0
+                        || m.pitch != 0
+                        || m.jump
+                        || m.crouch
+                        || m.melee
+                        || m.change_weapon
+                        || m.fire
+                        || m.reload
+                        || m.use_action
+                        || m.throw_grenade
+                        || m.change_grenade;
+                    if active {
+                        self.idle_ticks[i] = 0;
+                        self.afk_warned[i] = false;
+                    } else {
+                        self.idle_ticks[i] = self.idle_ticks[i].saturating_add(1);
+                        if self.idle_ticks[i] == AFK_WARN_TICKS && !self.afk_warned[i] {
+                            self.afk_warned[i] = true;
+                            println!("Seat {} AFK warning (45s idle — kick in 15s).", i + 1);
+                        } else if self.idle_ticks[i] >= AFK_KICK_TICKS {
+                            println!("Seat {} kicked for AFK (60s idle).", i + 1);
+                            self.idle_ticks[i] = 0;
+                            self.afk_warned[i] = false;
+                            if !self.drop_seat(i) {
+                                return Step::Abort;
+                            }
+                            continue;
+                        }
+                    }
+                    inputs[i] = m;
                 }
             }
             #[cfg(test)]

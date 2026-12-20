@@ -115,6 +115,9 @@ impl<A: Copy + Eq> Guest<A> {
                 if let Some(team) = room.take_team_request() {
                     return Some(self.send(now, Message::SwitchTeam(team)));
                 }
+                if let Some(option) = room.take_vote_request() {
+                    return Some(self.send(now, Message::CastVote(option)));
+                }
                 let desired = room.is_ready(Seat::Guest);
                 if !due && self.sent_ready == desired { return None; }
                 self.sent_ready = desired;
@@ -283,6 +286,13 @@ impl<A: Copy + Eq> Guest<A> {
             Message::Carnage(stats) if self.phase == Phase::Joined => {
                 if !stats.valid() { return Err(Error::Fields); }
                 room.set_carnage(stats);
+                self.last_host_sequence = Some(pkt.sequence);
+                self.last_rx = now;
+                return Ok(None);
+            }
+            Message::VoteState(vs) if self.phase == Phase::Joined => {
+                if !vs.valid() { return Err(Error::Fields); }
+                room.set_map_vote((vs.seconds_left > 0).then_some(vs));
                 self.last_host_sequence = Some(pkt.sequence);
                 self.last_rx = now;
                 return Ok(None);
