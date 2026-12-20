@@ -9,7 +9,7 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 **This repository contains NO Halo: Combat Evolved game assets.**
 
 - **No copyrighted assets are included or distributed.** Retail `.map` files, cooked `.hpak` packs, textures, 3D models, animations, scripts, audio, music, fonts, and game data are strictly excluded from version control and releases.
-- **Bring Your Own Legal Copy:** To build playable game packs (`packs/`) or run a dedicated server, **you must supply your own legally obtained copy of Halo: Combat Evolved** (e.g., original PC / Gearbox retail installation) and convert the assets locally using the included `halo-cook` tool.
+- **Bring Your Own Legal Copy:** To build playable game packs (`packs/`) or run a dedicated server, **you must supply your own legally obtained copy of original Xbox Halo: Combat Evolved** (version 5 `.map` files) and convert the assets locally using the included setup script / `halo-cook` tool.
 - **No Affiliation / Trademark Notice:** This is an independent, non-commercial fan engineering project. It is **not** affiliated with, endorsed by, or sponsored by Microsoft Corporation, Xbox Game Studios, 343 Industries / Halo Studios, or Bungie, Inc. *Halo* and *Halo: Combat Evolved* are registered trademarks of Microsoft Corporation.
 - **Source License:** Engine and tooling source code is licensed under `AGPL-3.0-only` (see `Cargo.toml`).
 
@@ -34,8 +34,14 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 ## Quick Start
 
-### 1. Cook Assets From Your Own Legal Copy
-Place your legally owned Halo CE `.map` files in a local folder outside git, then run `halo-cook` to generate local `packs/` (gitignored).
+> **New here or non-technical?** Read the simple step-by-step **[Beginner Build Guide](docs/HOW_TO_BUILD.md)** and run **`./setup.sh`**! It checks your tools, verifies your legal original Xbox Halo CE `.map` files, converts them for PSP, and builds `EBOOT.PBP` into `dist/HALO/` automatically.
+
+### 1. Easy All-in-One Setup (Recommended)
+```bash
+./setup.sh
+```
+This builds `halo-cook`, converts your own legal original Xbox Halo CE (version 5) `.map` files into `dist/HALO/packs/`, builds `EBOOT.PBP`, and (on macOS) even offers to copy it straight to your PSP.
+See [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) for simple instructions, Windows (WSL2) steps, and troubleshooting.
 
 ### 2. Run Host Tests
 ```bash
@@ -72,6 +78,7 @@ Optional flags:
 ---
 
 ## Documentation
+- [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) — Beginner-friendly step-by-step guide to building `EBOOT.PBP` and map packs from your own legal Xbox Halo CE copy
 - [docs/multiplayer-next.md](docs/multiplayer-next.md) — Current MP status, Global Server Discovery (`halo-directory`) design, and roadmap
 - [docs/public-server-hosting-plan.md](docs/public-server-hosting-plan.md) — Budget VPS deployment & security checklist
 - [docs/dedicated-server.md](docs/dedicated-server.md) — Local LAN & dedicated server guide
