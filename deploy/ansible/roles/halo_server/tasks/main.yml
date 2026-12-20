@@ -1,0 +1,230 @@
+---
+- name: Collect enabled lobbies and required maps
+  ansible.builtin.set_fact:
+    enabled_lobbies: "{{ halo_lobbies | selectattr('enabled', 'equalto', true) | list }}"
+    required_maps: "{{ halo_lobbies | selectattr('enabled', 'equalto', true) | map(attribute='map') | unique | list }}"
+  tags: [always]
+
+- name: Assert at least one lobby is enabled
+  ansible.builtin.assert:
+    that:
+      - enabled_lobbies | length > 0
+    fail_msg: "No lobbies have enabled: true in halo_lobbies."
+  tags: [always]
+
+# ── 1. Pre-flight check local private packs before touching the server ────────
+- name: Verify required local .hpak files exist on control machine
+  ansible.builtin.stat:
+    path: "{{ local_packs_dir }}/{{ item.0 }}/{{ item.1 }}"
+  delegate_to: localhost
+  become: false
+  loop: "{{ required_maps | product(['bsp0.hpak', 'shared.hpak', 'props.hpak']) | list }}"
+  register: local_pack_stats
+  tags: [packs]
+
+- name: Fail fast if any required local map pack is missing
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.size > 0
+    fail_msg: "Missing local map pack: {{ item.invocation.module_args.path }}. Set `local_packs_dir` in group_vars/all.yml."
+  loop: "{{ local_pack_stats.results }}"
+  loop_control:
+    label: "{{ item.item.0 }}/{{ item.item.1 }}"
+  tags: [packs]
+
+# ── 2. Server directories, private packs (checksum copy), and UDP probe tool ──
+- name: Create /opt/halo and per-map pack directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ deploy_user }}"
+    group: "{{ deploy_user }}"
+    mode: "0755"
+  loop: "{{ [halo_dir, halo_packs_dir] + (required_maps | map('regex_replace', '^(.*)$', halo_packs_dir ~ '/\\1') | list) }}"
+  tags: [packs, config]
+
+- name: Upload private MP map packs (checksum-verified, read-only for container UID 10001)
+  ansible.builtin.copy:
+    src: "{{ local_packs_dir }}/{{ item.0 }}/{{ item.1 }}"
+    dest: "{{ halo_packs_dir }}/{{ item.0 }}/{{ item.1 }}"
+    owner: "{{ deploy_user }}"
+    group: "{{ deploy_user }}"
+    mode: "0644"
+  loop: "{{ required_maps | product(['bsp0.hpak', 'shared.hpak', 'props.hpak']) | list }}"
+  loop_control:
+    label: "{{ item.0 }}/{{ item.1 }}"
+  register: pack_copy
+  tags: [packs]
+
+- name: Upload UDP readiness probe script
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../probe_udp.py"
+    dest: "{{ halo_dir }}/probe_udp.py"
+    owner: "{{ deploy_user }}"
+    group: "{{ deploy_user }}"
+    mode: "0755"
+  tags: [config, verify]
+
+# ── 3A. Build Image Remotely (Zero Docker needed on Mac!) ─────────────────────
+- name: Build halo-server Docker image remotely from clean git archive
+  when: build_mode == "remote"
+  tags: [image]
+  block:
+    - name: Create clean source archive from HEAD (zero assets / target / .git)
+      ansible.builtin.command: >
+        git -C {{ playbook_dir }}/../.. archive --format=tar.gz
+        -o /tmp/halo-server-src.tar.gz HEAD
+      delegate_to: localhost
+      become: false
+      run_once: true
+      changed_when: true
+
+    - name: Prepare clean remote build directory
+      ansible.builtin.file:
+        path: "{{ halo_dir }}/src"
+        state: absent
+
+    - name: Create remote build directory
+      ansible.builtin.file:
+        path: "{{ halo_dir }}/src"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+
+    - name: Extract clean source archive on server
+      ansible.builtin.unarchive:
+        src: /tmp/halo-server-src.tar.gz
+        dest: "{{ halo_dir }}/src"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+
+    - name: Build hardened halo-server Docker image on server
+      ansible.builtin.command: >
+        docker build
+        -f {{ halo_dir }}/src/deploy/Dockerfile.server
+        --build-arg CARGO_BUILD_JOBS={{ remote_cargo_build_jobs }}
+        -t {{ halo_server_image }}
+        {{ halo_dir }}/src
+      changed_when: true
+
+    - name: Remove temporary remote source directory and prune dangling layers
+      ansible.builtin.file:
+        path: "{{ halo_dir }}/src"
+        state: absent
+
+    - name: Prune dangling Docker images
+      ansible.builtin.command: docker image prune -f
+      changed_when: false
+
+    - name: Clean up local source archive
+      ansible.builtin.file:
+        path: /tmp/halo-server-src.tar.gz
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+# ── 3B. Build Image Locally on Mac (Docker Buildx -> stream only if changed) ──
+- name: Build halo-server Docker image locally and transfer if changed
+  when: build_mode == "local"
+  tags: [image]
+  block:
+    - name: Build linux/amd64 image locally via docker buildx
+      ansible.builtin.command: >
+        docker buildx build --platform linux/amd64
+        -f {{ playbook_dir }}/../Dockerfile.server
+        --build-arg CARGO_BUILD_JOBS=4
+        -t {{ halo_server_image }}
+        --load {{ playbook_dir }}/../..
+      delegate_to: localhost
+      become: false
+      run_once: true
+      changed_when: true
+
+    - name: Read local image ID
+      ansible.builtin.command: "docker image inspect -f '{{ '{{' }}.Id{{ '}}' }}' {{ halo_server_image }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      register: local_img_id
+      changed_when: false
+
+    - name: Read remote image ID (if present)
+      ansible.builtin.command: "docker image inspect -f '{{ '{{' }}.Id{{ '}}' }}' {{ halo_server_image }}"
+      register: remote_img_id
+      failed_when: false
+      changed_when: false
+
+    - name: Export compressed image tarball locally (only when changed)
+      ansible.builtin.shell: "docker save {{ halo_server_image }} | gzip > /tmp/halo-server-image.tar.gz"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      when: remote_img_id.rc != 0 or (remote_img_id.stdout | trim) != (local_img_id.stdout | trim)
+      changed_when: true
+
+    - name: Copy compressed image tarball to server
+      ansible.builtin.copy:
+        src: /tmp/halo-server-image.tar.gz
+        dest: /tmp/halo-server-image.tar.gz
+        mode: "0600"
+      when: remote_img_id.rc != 0 or (remote_img_id.stdout | trim) != (local_img_id.stdout | trim)
+
+    - name: Load Docker image on server
+      ansible.builtin.shell: "gunzip -c /tmp/halo-server-image.tar.gz | docker load"
+      when: remote_img_id.rc != 0 or (remote_img_id.stdout | trim) != (local_img_id.stdout | trim)
+      changed_when: true
+
+    - name: Clean up image tarballs and prune dangling images
+      ansible.builtin.file:
+        path: /tmp/halo-server-image.tar.gz
+        state: absent
+
+    - name: Clean up local image tarball
+      ansible.builtin.file:
+        path: /tmp/halo-server-image.tar.gz
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Prune dangling Docker images
+      ansible.builtin.command: docker image prune -f
+      changed_when: false
+
+# ── 4. Render Compose & Start Headless Stack ──────────────────────────────────
+- name: Render data-driven /opt/halo/compose.yaml
+  ansible.builtin.template:
+    src: compose.yaml.j2
+    dest: "{{ halo_dir }}/compose.yaml"
+    owner: "{{ deploy_user }}"
+    group: "{{ deploy_user }}"
+    mode: "0644"
+  tags: [config, start]
+
+- name: Start or update halo-server containers via Docker Compose
+  ansible.builtin.command: >
+    docker compose -f {{ halo_dir }}/compose.yaml up -d --remove-orphans
+    {% if pack_copy is defined and pack_copy.changed %}--force-recreate{% endif %}
+  changed_when: true
+  tags: [start]
+
+# ── 5. Live Post-Deploy Health Verification (Real HLRY UDP Probe!) ────────────
+- name: Verify every enabled lobby answers live HLRY UDP discovery probes
+  ansible.builtin.command: "python3 {{ halo_dir }}/probe_udp.py 127.0.0.1 {{ item.port }}"
+  loop: "{{ enabled_lobbies }}"
+  loop_control:
+    label: "{{ item.name }} (udp/{{ item.port }})"
+  register: udp_probes
+  retries: 5
+  delay: 2
+  until: udp_probes.rc == 0
+  changed_when: false
+  tags: [verify, start]
+
+- name: Print live UDP probe results
+  ansible.builtin.debug:
+    msg: "{{ udp_probes.results | map(attribute='stdout') | list }}"
+  tags: [verify, start]

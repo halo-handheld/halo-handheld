@@ -1,6 +1,28 @@
 # Halo Handheld — Ansible + Docker Compose Server Guide
 
-Reusable, hardened provisioning and deployment for **Ubuntu 24.04 LTS** VPS nodes (Linode Nanode 1 GB, DigitalOcean, Hetzner, or baremetal).
+Production-hardened, modular Ansible roles + Docker Compose stack for **Ubuntu 24.04 LTS** (Linode Nanode 1 GB, DigitalOcean, Hetzner, or baremetal).
+
+---
+
+## Layout
+
+```text
+deploy/
+├── Dockerfile.server           # Multi-stage Rust -> minimal debian-slim (UID 10001, zero assets)
+├── compose.yaml                # Local reference compose
+├── probe_udp.py                # Zero-dependency live `HLRY` UDP discovery & RTT probe
+└── ansible/
+    ├── ansible.cfg             # ControlMaster SSH reuse, pipelining, YAML output
+    ├── requirements.yml        # Pinned collections (`ansible.posix`, `community.general`)
+    ├── inventory.example.ini   # Copy to `inventory.ini` (gitignored)
+    ├── group_vars/all.yml      # Data-driven `halo_lobbies` list + security & build settings
+    ├── site.yml                # Day-1: OS hardening, swap, sysctl, SSH, UFW, fail2ban, Docker
+    ├── deploy.yml              # Day-2: Build image, sync private packs, render compose, live UDP check
+    └── roles/
+        ├── base_security/      # Swap, 4 MB UDP sysctl, journald caps, 00-hardening SSH, fail2ban, UFW
+        ├── docker_host/        # Official Docker CE + hardened daemon.json (`live-restore`, `icc: false`)
+        └── halo_server/        # Pack pre-flight + checksum copy, remote/local build, compose.yaml.j2, UDP probe
+```
 
 ---
 
@@ -8,7 +30,8 @@ Reusable, hardened provisioning and deployment for **Ubuntu 24.04 LTS** VPS node
 
 ```bash
 brew install ansible
-ansible-galaxy collection install ansible.posix community.general
+cd ~/Desktop/halo-handheld/deploy/ansible
+ansible-galaxy collection install -r requirements.yml
 ```
 
 ---
@@ -20,97 +43,85 @@ cd ~/Desktop/halo-handheld/deploy/ansible
 cp inventory.example.ini inventory.ini
 ```
 
-Edit `inventory.ini` (gitignored — your IP is never committed):
+Edit `inventory.ini` (gitignored — your VPS IP is never committed):
 ```ini
 [halo_servers]
-halo-us-east ansible_host=<US_EAST_IP> ansible_user=root ansible_ssh_private_key_file=~/.ssh/id_ed25519_halo_linode
+halo-us-east ansible_host=<US_EAST_IP> ansible_user=halo ansible_ssh_private_key_file=~/.ssh/id_ed25519_halo_linode
 ```
 
 Make sure your **Linode Cloud Firewall** allows inbound:
-- `TCP 22` (SSH — from your IP `/32`)
+- `TCP 22` (SSH — narrowed to your Mac's public IP `/32`)
 - `UDP 27400-27402` (Halo lobbies)
 
 ---
 
-## 3. Provision & Harden the Server (First Run)
+## 3. Day-1 Bootstrap & Security Hardening (`site.yml`)
+
+On a brand-new Linode (where only `root` exists initially), pass `-u root` for the very first run:
 
 ```bash
 cd ~/Desktop/halo-handheld/deploy/ansible
-ansible-playbook site.yml
+ansible-playbook site.yml -u root
 ```
 
-This single idempotent command:
-1. Installs `ufw`, `fail2ban`, `unattended-upgrades`, `rsync`, and official Docker Engine + Compose plugin.
-2. Creates a 1 GB swapfile (safety net on a 1 GB Nanode).
-3. Creates a non-root `halo` user with your SSH key.
-4. Disables SSH root login & password authentication.
-5. Enables `fail2ban` + automatic security updates + `ufw` (`22/tcp`, `27400:27402/udp`).
-6. Uploads `compose.yaml` to `/opt/halo/compose.yaml` and syncs your private local MP map packs (`beavercreek`, `bloodgulch`, `hangemhigh`) to `/opt/halo/packs`.
+What `site.yml` does safely and idempotently:
+- Creates a 1 GB swapfile + sets `vm.swappiness=10` and 4 MB UDP socket buffers (`sysctl`).
+- Caps `systemd-journald` to `150M` / `14day` so OS logs never fill the 25 GB SSD.
+- Creates non-root user `halo`, installs your SSH key, **asserts `authorized_keys` is non-empty**, then writes `/etc/ssh/sshd_config.d/00-halo-hardening.conf` (beats Ubuntu's `50-cloud-init.conf` under first-match-wins!) to disable root & password SSH.
+- Enables `fail2ban`, `unattended-upgrades` (no surprise mid-match reboots), and `ufw` (`22/tcp`, `27400:27402/udp`).
+- Installs Docker CE + Compose plugin with hardened `/etc/docker/daemon.json` (`live-restore: true`, `icc: false`, `no-new-privileges: true`, rotating logs).
 
-**Right after the first run succeeds**, edit `inventory.ini` and change `ansible_user=root` → **`ansible_user=halo`** (since root SSH is now disabled!).
+*(Every run after Day-1 uses `ansible_user=halo` from `inventory.ini` — no `-u root` needed!)*
 
 ---
 
-## 4. Build & Push the `halo-server` Docker Image
+## 4. Build, Deploy & Live-Verify (`deploy.yml`)
 
-Building on your Mac with Docker Buildx keeps the 1-vCPU Nanode fast and completely free of Rust build tools:
+Run one command — **no Docker Desktop required on your Mac**:
 
-```bash
-cd ~/Desktop/halo-handheld
-
-# Build linux/amd64 image on your Mac
-docker buildx build --platform linux/amd64 \
-  -f deploy/Dockerfile.server \
-  -t halo-server:alpha-1.0.0 \
-  --load .
-
-# Stream the image directly to your Linode over SSH (~80 MB image)
-docker save halo-server:alpha-1.0.0 | gzip | \
-  ssh -i ~/.ssh/id_ed25519_halo_linode halo@<US_EAST_IP> "gunzip | docker load"
-```
-
----
-
-## 5. Start the Server Headless
-
-Start **Lobby 1** (Battle Creek FFA on UDP `27400`):
 ```bash
 cd ~/Desktop/halo-handheld/deploy/ansible
-ansible-playbook site.yml --tags start
+ansible-playbook deploy.yml
 ```
 
-Or enable **all 3 lobbies** (`27400` Battle Creek FFA, `27401` Blood Gulch 3v3 Team Slayer, `27402` Hang 'Em High FFA):
-```bash
-ansible-playbook site.yml --tags start -e enable_multi_lobby=true
-```
-
-*(You can also run directly on the VPS: `cd /opt/halo && docker compose up -d` or `docker compose --profile multi-lobby up -d`.)*
+What `deploy.yml` does automatically:
+1. **Pre-flight checks** your local `packs/{beavercreek,...}` on your Mac before touching the server.
+2. **Uploads only changed `.hpak` files** (checksum-verified, read-only bind mount `/opt/halo/packs:/packs:ro`).
+3. **Builds `halo-server`** from a clean `git archive HEAD` (~2 MB, zero game assets) on the Linode with `CARGO_BUILD_JOBS=1`, then deletes the temp source dir and prunes dangling layers.
+   *(If you later install Docker/OrbStack on your Mac, pass `-e build_mode=local` for fast local `buildx` cross-builds that skip upload when the image ID hasn't changed!)*
+4. **Renders `/opt/halo/compose.yaml`** from `halo_lobbies` in `group_vars/all.yml`.
+5. **Starts the containers headless** (`restart: unless-stopped`, `read_only: true`, `cap_drop: [ALL]`, `UID 10001`).
+6. **Probes every enabled lobby over real `HLRY` UDP** and prints e.g.:
+   `OK 127.0.0.1:27400 rooms=1 code=SLAYER01 info='0/6 BATTLE CREEK' rtt=0.8ms`
 
 ---
 
-## 6. Tail Live Logs & Monitor
+## 5. Test Externally From Your Mac & Tail Live Logs
+
+Verify the full internet path (Mac → Linode Cloud Firewall → UFW → Docker → `halo-server`) without even picking up a PSP:
 
 ```bash
-# Tail live logs (all lobbies):
+python3 ~/Desktop/halo-handheld/deploy/probe_udp.py <US_EAST_IP> 27400
+```
+
+Tail live server logs anytime:
+```bash
 ssh -i ~/.ssh/id_ed25519_halo_linode halo@<US_EAST_IP> \
   "docker compose -f /opt/halo/compose.yaml logs -f --tail=100"
+```
 
-# Check container status, uptime, and RAM/CPU:
+Check container health, uptime, and RAM/CPU:
+```bash
 ssh -i ~/.ssh/id_ed25519_halo_linode halo@<US_EAST_IP> \
   "docker compose -f /opt/halo/compose.yaml ps && docker stats --no-stream"
 ```
 
-Logs auto-rotate via Docker's `json-file` driver (`max-size: 10m`, `max-file: 5`) so disk space can never fill up.
-
 ---
 
-## 7. Updating Later (New Server Build or Map Packs)
+## 6. Enabling 2 or 3 Lobbies (or Adding a New Region)
 
-1. Rebuild & stream the new image tag (Step 4).
-2. Re-sync packs (if changed) and restart:
-```bash
-cd ~/Desktop/halo-handheld/deploy/ansible
-ansible-playbook site.yml --tags deploy,start
-```
-
-To add a second region (e.g. `us-west` or `eu-west`), just add another line to `inventory.ini` and run `ansible-playbook site.yml`!
+- **Enable Blood Gulch (27401) or Hang 'Em High (27402):** Set `enabled: true` (and optional `bot_backfill: true`) in `group_vars/all.yml`, then run:
+  ```bash
+  ansible-playbook deploy.yml --tags packs,config,start,verify
+  ```
+- **Add a second VPS (`us-west`, `eu-west`):** Add its IP to `inventory.ini`, run `ansible-playbook site.yml -u root --limit halo-us-west`, then `ansible-playbook deploy.yml --limit halo-us-west`.

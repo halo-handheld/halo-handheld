@@ -1,0 +1,54 @@
+# Managed by Ansible (roles/halo_server/templates/compose.yaml.j2) — do not edit manually on the server.
+name: halo-handheld
+
+x-halo-common: &halo-common
+  image: {{ halo_server_image }}
+  restart: unless-stopped
+  init: true
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 64
+  mem_limit: 128m
+  cpus: "0.80"
+  volumes:
+    - {{ halo_packs_dir }}:/packs:ro
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+{% for lobby in halo_lobbies | selectattr('enabled', 'equalto', true) %}
+  {{ lobby.name }}:
+    <<: *halo-common
+    container_name: {{ lobby.name }}
+    ports:
+      - "{{ lobby.port }}:{{ lobby.port }}/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:{{ lobby.port }}"
+      - "--packs"
+      - "/packs"
+      - "--map"
+      - "{{ lobby.map }}"
+      - "--mode"
+      - "{{ lobby.mode }}"
+      - "--max-players"
+      - "{{ lobby.max_players }}"
+      - "--limit"
+      - "{{ lobby.score_limit }}"
+      - "--countdown-secs"
+      - "{{ lobby.countdown_secs }}"
+{% if lobby.bot_backfill | default(false) %}
+      - "--bot-backfill"
+{% endif %}
+{% if lobby.require_version is defined and lobby.require_version %}
+      - "--require-version"
+      - "{{ lobby.require_version }}"
+{% endif %}
+{% endfor %}

@@ -1,0 +1,227 @@
+---
+# ── 1. Baseline OS & Security Packages ────────────────────────────────────────
+- name: Update apt cache and install baseline packages
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - python3
+      - ufw
+      - fail2ban
+      - unattended-upgrades
+      - apt-listchanges
+    state: present
+
+# ── 2. Swapfile (Safety Net for 1 GB Nanodes) ─────────────────────────────────
+- name: Check if swapfile already exists
+  ansible.builtin.stat:
+    path: /swapfile
+  register: swapfile_stat
+
+- name: Create swapfile
+  ansible.builtin.command: "fallocate -l {{ swap_size_mb }}M /swapfile"
+  when: not swapfile_stat.stat.exists
+  changed_when: true
+
+- name: Set swapfile permissions
+  ansible.builtin.file:
+    path: /swapfile
+    mode: "0600"
+
+- name: Format swapfile if new
+  ansible.builtin.command: mkswap /swapfile
+  when: not swapfile_stat.stat.exists
+  changed_when: true
+
+- name: Enable swapfile
+  ansible.builtin.command: swapon /swapfile
+  when: not swapfile_stat.stat.exists
+  changed_when: true
+
+- name: Persist swapfile in /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "/swapfile none swap sw 0 0"
+    state: present
+
+# ── 3. Kernel Network & Game-Server Tuning ────────────────────────────────────
+- name: Apply sysctl hardening and UDP socket buffer tuning
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-halo-server.conf
+    mode: "0644"
+    content: |
+      # Avoid swapping active 30 Hz game simulation memory
+      vm.swappiness = 10
+
+      # 4 MB UDP socket buffers to absorb Wi-Fi jitter bursts without kernel drops
+      net.core.rmem_max = 4194304
+      net.core.wmem_max = 4194304
+      net.core.rmem_default = 262144
+      net.core.wmem_default = 262144
+
+      # Network security baseline
+      net.ipv4.tcp_syncookies = 1
+      net.ipv4.conf.all.rp_filter = 1
+      net.ipv4.conf.default.rp_filter = 1
+      net.ipv4.conf.all.accept_redirects = 0
+      net.ipv4.conf.default.accept_redirects = 0
+      net.ipv4.conf.all.send_redirects = 0
+      net.ipv4.conf.default.send_redirects = 0
+      net.ipv6.conf.all.accept_redirects = 0
+      net.ipv6.conf.default.accept_redirects = 0
+  notify: Apply sysctl settings
+
+# ── 4. Bounded systemd-journald Log Retention ─────────────────────────────────
+- name: Ensure journald drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Cap journald disk usage so system logs never fill the SSD
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/halo.conf
+    mode: "0644"
+    content: |
+      [Journal]
+      SystemMaxUse=150M
+      MaxRetentionSec=14day
+  notify: Restart systemd-journald
+
+# ── 5. Non-Root Deploy User & Verified SSH Key ────────────────────────────────
+- name: Ensure deploy user exists
+  ansible.builtin.user:
+    name: "{{ deploy_user }}"
+    groups: sudo
+    append: true
+    shell: /bin/bash
+    create_home: true
+    state: present
+
+- name: Configure passwordless sudo for deploy user
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/90-{{ deploy_user }}"
+    content: "{{ deploy_user }} ALL=(ALL) NOPASSWD:ALL\n"
+    mode: "0440"
+    validate: "visudo -cf %s"
+
+- name: Authorize operator SSH public key for deploy user
+  ansible.posix.authorized_key:
+    user: "{{ deploy_user }}"
+    key: "{{ lookup('file', operator_pubkey_path) }}"
+    state: present
+
+- name: Verify deploy user authorized_keys exists before locking down SSH
+  ansible.builtin.stat:
+    path: "/home/{{ deploy_user }}/.ssh/authorized_keys"
+  register: deploy_auth_keys
+
+- name: Refuse to disable root SSH if deploy user key is missing
+  ansible.builtin.assert:
+    that:
+      - deploy_auth_keys.stat.exists
+      - deploy_auth_keys.stat.size > 0
+    fail_msg: "Refusing to harden SSH: /home/{{ deploy_user }}/.ssh/authorized_keys is missing or empty."
+
+# ── 6. SSH Hardening (00-* wins over Ubuntu 50-cloud-init.conf!) ──────────────
+- name: Ensure /run/sshd privilege separation directory exists for sshd -t validation
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+
+- name: Apply hardened SSH daemon drop-in (first-match-wins)
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-halo-hardening.conf
+    mode: "0644"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PubkeyAuthentication yes
+      MaxAuthTries 3
+      X11Forwarding no
+      AllowAgentForwarding no
+      ClientAliveInterval 300
+      ClientAliveCountMax 2
+    validate: "sshd -t -f %s"
+  notify: Reload ssh
+
+# ── 7. fail2ban & Automatic Security Upgrades ─────────────────────────────────
+- name: Configure fail2ban jail for SSH
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/sshd-local.conf
+    mode: "0644"
+    content: |
+      [sshd]
+      enabled = true
+      port = {{ ssh_port }}
+      maxretry = 5
+      bantime = 1h
+      findtime = 10m
+  notify: Restart fail2ban
+
+- name: Ensure fail2ban is enabled and running
+  ansible.builtin.service:
+    name: fail2ban
+    enabled: true
+    state: started
+
+- name: Enable automatic security updates without surprise mid-match reboots
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+- name: Disable automatic reboot during unattended-upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/51halo-unattended
+    mode: "0644"
+    content: |
+      Unattended-Upgrade::Automatic-Reboot "false";
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+
+# ── 8. UFW Host Firewall (Layer 2 behind Linode Cloud Firewall) ───────────────
+- name: Set UFW default incoming deny
+  community.general.ufw:
+    direction: incoming
+    default: deny
+
+- name: Set UFW default outgoing allow
+  community.general.ufw:
+    direction: outgoing
+    default: allow
+
+- name: Allow SSH in UFW (restricted CIDRs)
+  community.general.ufw:
+    rule: allow
+    port: "{{ ssh_port | string }}"
+    proto: tcp
+    src: "{{ item }}"
+    comment: "SSH (restricted)"
+  loop: "{{ ssh_allowed_cidrs }}"
+  when: ssh_allowed_cidrs | length > 0
+
+- name: Allow SSH in UFW (source filtering enforced by Cloud Firewall)
+  community.general.ufw:
+    rule: allow
+    port: "{{ ssh_port | string }}"
+    proto: tcp
+    comment: "SSH"
+  when: ssh_allowed_cidrs | length == 0
+
+- name: Allow Halo dedicated server UDP ports in UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ halo_udp_port_range }}"
+    proto: udp
+    comment: "Halo Handheld UDP lobbies"
+
+- name: Enable UFW
+  community.general.ufw:
+    state: enabled

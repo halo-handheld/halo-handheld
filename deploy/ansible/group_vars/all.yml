@@ -1,26 +1,68 @@
+---
 # Central configuration for all Halo Handheld dedicated server nodes.
+# Override any variable per-host in `host_vars/<inventory_hostname>.yml`.
+
+# ── Access & Security ────────────────────────────────────────────────────────
 deploy_user: halo
 operator_pubkey_path: "~/.ssh/id_ed25519_halo_linode.pub"
 ssh_port: 22
 
-# Dedicated server UDP range (covers 1-3 concurrent lobbies: 27400, 27401, 27402)
+# Optional: restrict SSH in UFW to specific CIDRs (e.g. ["203.0.113.5/32"]).
+# Leave empty [] to allow TCP 22 in UFW and enforce source IP filtering in Linode Cloud Firewall.
+ssh_allowed_cidrs: []
+
+# Dedicated server UDP firewall range (covers up to 3 lobbies: 27400-27402)
 halo_udp_port_range: "27400:27402"
 
-# Host directory layout
-halo_dir: /opt/halo
-halo_packs_dir: /opt/halo/packs
-
-# 1 GB swap safety net for 1 GB Nanodes
+# 1 GB swapfile safety net on 1 GB Nanodes (used during apt / remote Docker builds)
 swap_size_mb: 1024
 
-# Docker image tag & multi-lobby profile toggle
+# ── Host Paths & Build Strategy ──────────────────────────────────────────────
+halo_dir: /opt/halo
+halo_packs_dir: /opt/halo/packs
 halo_server_image: "halo-server:alpha-1.0.0"
-enable_multi_lobby: false
 
-# Local path on your Mac to your cooked MP packs (NEVER committed to git).
-# Only used when running with `--tags deploy`.
+# `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
+#           (requires NO Docker on your Mac!).
+# `local`:  builds linux/amd64 on your Mac with `docker buildx` and streams the image only when changed.
+build_mode: remote
+remote_cargo_build_jobs: 1
+
+# Local path on your Mac containing your legally cooked MP packs (NEVER committed to git).
 local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs"
-mp_maps:
-  - beavercreek
-  - bloodgulch
-  - hangemhigh
+
+# ── Data-Driven Lobby Definitions ────────────────────────────────────────────
+# Flip `enabled: true` on any lobby to spin it up (and run `ansible-playbook deploy.yml`).
+halo_lobbies:
+  - name: halo-beavercreek
+    enabled: true
+    port: 27400
+    map: beavercreek
+    mode: ffa
+    max_players: 6
+    score_limit: 15
+    countdown_secs: 5
+    bot_backfill: false
+    require_version: "ALPHA:1.0.0"
+
+  - name: halo-bloodgulch
+    enabled: false
+    port: 27401
+    map: bloodgulch
+    mode: team
+    max_players: 6
+    score_limit: 25
+    countdown_secs: 5
+    bot_backfill: false
+    require_version: "ALPHA:1.0.0"
+
+  - name: halo-hangemhigh
+    enabled: false
+    port: 27402
+    map: hangemhigh
+    mode: ffa
+    max_players: 6
+    score_limit: 15
+    countdown_secs: 5
+    bot_backfill: false
+    require_version: "ALPHA:1.0.0"

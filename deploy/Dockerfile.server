@@ -5,6 +5,9 @@
 # ── Stage 1: Build release binary ────────────────────────────────────────────
 FROM rust:1.85-slim-bookworm AS builder
 
+ARG CARGO_BUILD_JOBS=1
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -22,6 +25,10 @@ RUN cargo build --release --locked -p halo-server \
 # ── Stage 2: Minimal hardened runtime image ──────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
+LABEL org.opencontainers.image.title="halo-server" \
+      org.opencontainers.image.description="Authoritative headless multiplayer server for Halo Handheld PSP (no game assets included)" \
+      org.opencontainers.image.version="alpha-1.0.0"
+
 RUN groupadd --system --gid 10001 halo \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin halo \
     && mkdir -p /packs \
@@ -31,6 +38,7 @@ COPY --from=builder /src/target/release/halo-server /usr/local/bin/halo-server
 
 USER 10001:10001
 WORKDIR /
+STOPSIGNAL SIGTERM
 
 # stdbuf -oL forces line-buffered stdout so `docker compose logs -f` streams every line instantly.
 ENTRYPOINT ["/usr/bin/stdbuf", "-oL", "/usr/local/bin/halo-server"]

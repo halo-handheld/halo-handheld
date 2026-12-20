@@ -1,0 +1,19 @@
+---
+# Day-2 application deployment: builds/loads `halo-server`, syncs private map packs,
+# renders `/opt/halo/compose.yaml`, restarts headless containers, and runs a live UDP probe.
+#
+# Usage:
+#   Default (builds image cleanly on the VPS — zero Docker needed on Mac):
+#     ansible-playbook deploy.yml
+#
+#   Fast local Mac Docker Buildx mode (if Docker/OrbStack is installed on Mac):
+#     ansible-playbook deploy.yml -e build_mode=local
+#
+#   Config/lobby toggle only (skip rebuilding image & re-uploading packs):
+#     ansible-playbook deploy.yml --tags config,start,verify
+
+- name: Build, deploy, and verify Halo Handheld dedicated server lobbies
+  hosts: halo_servers
+  become: true
+  roles:
+    - role: halo_server
