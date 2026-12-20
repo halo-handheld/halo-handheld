@@ -1,0 +1,258 @@
+---
+# Reusable, idempotent Ansible playbook for Halo Handheld Ubuntu 24.04 servers.
+# Usage:
+#   First run (provisions, hardens SSH, installs UFW + fail2ban + Docker):
+#     ansible-playbook site.yml
+#
+#   Deploy / update compose.yaml + map packs (after switching inventory.ini to ansible_user=halo):
+#     ansible-playbook site.yml --tags deploy
+
+- name: Provision and harden Halo Handheld server
+  hosts: halo_servers
+  become: true
+
+  handlers:
+    - name: Reload ssh
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded
+
+    - name: Restart fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: restarted
+
+  tasks:
+    # ── 1. Baseline OS & Security Packages ────────────────────────────────────
+    - name: Update apt cache and install baseline packages
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - rsync
+          - ufw
+          - fail2ban
+          - unattended-upgrades
+          - apt-listchanges
+        state: present
+
+    # ── 2. Swap File (Safety Net for 1 GB Nanode) ─────────────────────────────
+    - name: Check if swapfile already exists
+      ansible.builtin.stat:
+        path: /swapfile
+      register: swapfile_stat
+
+    - name: Create swapfile
+      ansible.builtin.command: "fallocate -l {{ swap_size_mb }}M /swapfile"
+      when: not swapfile_stat.stat.exists
+
+    - name: Set swapfile permissions
+      ansible.builtin.file:
+        path: /swapfile
+        mode: "0600"
+
+    - name: Format swapfile if new
+      ansible.builtin.command: mkswap /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Enable swapfile
+      ansible.builtin.command: swapon /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Persist swapfile in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+
+    # ── 3. Non-Root Deploy User ───────────────────────────────────────────────
+    - name: Ensure deploy user exists
+      ansible.builtin.user:
+        name: "{{ deploy_user }}"
+        groups: sudo
+        append: true
+        shell: /bin/bash
+        create_home: true
+        state: present
+
+    - name: Allow passwordless sudo for deploy user (Ansible management)
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/90-{{ deploy_user }}"
+        content: "{{ deploy_user }} ALL=(ALL) NOPASSWD:ALL\n"
+        mode: "0440"
+        validate: "visudo -cf %s"
+
+    - name: Authorize operator SSH public key for deploy user
+      ansible.posix.authorized_key:
+        user: "{{ deploy_user }}"
+        key: "{{ lookup('file', operator_pubkey_path) }}"
+        state: present
+
+    # ── 4. SSH Hardening ──────────────────────────────────────────────────────
+    - name: Apply hardened SSH daemon config
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/99-halo-hardening.conf
+        mode: "0644"
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          MaxAuthTries 3
+          X11Forwarding no
+          AllowAgentForwarding no
+      validate: "sshd -t -f /etc/ssh/sshd_config"
+      notify: Reload ssh
+
+    # ── 5. fail2ban & Automatic Security Updates ──────────────────────────────
+    - name: Configure fail2ban jail for SSH
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.d/sshd-local.conf
+        mode: "0644"
+        content: |
+          [sshd]
+          enabled = true
+          port = {{ ssh_port }}
+          maxretry = 5
+          bantime = 1h
+          findtime = 10m
+      notify: Restart fail2ban
+
+    - name: Ensure fail2ban is enabled and running
+      ansible.builtin.service:
+        name: fail2ban
+        enabled: true
+        state: started
+
+    - name: Enable unattended security upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+
+    # ── 6. UFW Host Firewall (Layer 2 behind Linode Cloud Firewall) ───────────
+    - name: Set UFW default incoming deny
+      community.general.ufw:
+        direction: incoming
+        default: deny
+
+    - name: Set UFW default outgoing allow
+      community.general.ufw:
+        direction: outgoing
+        default: allow
+
+    - name: Allow SSH in UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ ssh_port | string }}"
+        proto: tcp
+        comment: "SSH"
+
+    - name: Allow Halo dedicated server UDP ports in UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ halo_udp_port_range }}"
+        proto: udp
+        comment: "Halo Handheld UDP lobbies"
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
+
+    # ── 7. Docker Engine & Docker Compose Plugin ──────────────────────────────
+    - name: Ensure apt keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Add Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch={{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        filename: docker
+        state: present
+
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+
+    - name: Enable and start Docker service
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Add deploy user to docker group
+      ansible.builtin.user:
+        name: "{{ deploy_user }}"
+        groups: docker
+        append: true
+
+    # ── 8. Halo Server Directory & Compose Deployment ─────────────────────────
+    - name: Create /opt/halo directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+      loop:
+        - "{{ halo_dir }}"
+        - "{{ halo_packs_dir }}"
+      tags: [deploy]
+
+    - name: Copy Docker Compose file to server
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../compose.yaml"
+        dest: "{{ halo_dir }}/compose.yaml"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0644"
+      tags: [deploy]
+
+    - name: Sync private MP map packs (read-only mount, never in git)
+      ansible.posix.synchronize:
+        src: "{{ local_packs_dir }}/{{ item }}/"
+        dest: "{{ halo_packs_dir }}/{{ item }}/"
+        archive: false
+        recursive: true
+        perms: false
+        group: false
+        owner: false
+        delete: true
+      loop: "{{ mp_maps }}"
+      tags: [deploy, packs]
+
+    - name: Ensure packs are world-readable (for container UID 10001) and not world-writable
+      ansible.builtin.file:
+        path: "{{ halo_packs_dir }}"
+        recurse: true
+        mode: "u=rwX,g=rX,o=rX"
+      tags: [deploy, packs]
+
+    - name: Start halo-server containers via Docker Compose
+      ansible.builtin.command: >
+        docker compose -f {{ halo_dir }}/compose.yaml
+        {% if enable_multi_lobby %}--profile multi-lobby{% endif %}
+        up -d --remove-orphans
+      environment:
+        HALO_SERVER_IMAGE: "{{ halo_server_image }}"
+      changed_when: false
+      tags: [never, start]

@@ -1,0 +1,93 @@
+name: halo-handheld
+
+x-halo-common: &halo-common
+  image: ${HALO_SERVER_IMAGE:-halo-server:alpha-1.0.0}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.server
+  restart: unless-stopped
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 64
+  mem_limit: 128m
+  cpus: "0.80"
+  volumes:
+    - /opt/halo/packs:/packs:ro
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  # Default Lobby 1 (always enabled): Battle Creek 2-6P FFA Slayer
+  halo-beavercreek:
+    <<: *halo-common
+    container_name: halo-beavercreek
+    ports:
+      - "27400:27400/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:27400"
+      - "--packs"
+      - "/packs"
+      - "--map"
+      - "beavercreek"
+      - "--mode"
+      - "ffa"
+      - "--max-players"
+      - "6"
+      - "--limit"
+      - "15"
+      - "--countdown-secs"
+      - "5"
+
+  # Optional Lobby 2 (enable with: docker compose --profile multi-lobby up -d)
+  halo-bloodgulch:
+    <<: *halo-common
+    profiles: ["multi-lobby"]
+    container_name: halo-bloodgulch
+    ports:
+      - "27401:27401/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:27401"
+      - "--packs"
+      - "/packs"
+      - "--map"
+      - "bloodgulch"
+      - "--mode"
+      - "team"
+      - "--max-players"
+      - "6"
+      - "--limit"
+      - "25"
+      - "--countdown-secs"
+      - "5"
+
+  # Optional Lobby 3 (enable with: docker compose --profile multi-lobby up -d)
+  halo-hangemhigh:
+    <<: *halo-common
+    profiles: ["multi-lobby"]
+    container_name: halo-hangemhigh
+    ports:
+      - "27402:27402/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:27402"
+      - "--packs"
+      - "/packs"
+      - "--map"
+      - "hangemhigh"
+      - "--mode"
+      - "ffa"
+      - "--max-players"
+      - "6"
+      - "--limit"
+      - "15"
+      - "--countdown-secs"
+      - "5"

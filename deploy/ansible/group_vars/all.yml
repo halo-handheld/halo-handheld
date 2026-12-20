@@ -1,0 +1,26 @@
+# Central configuration for all Halo Handheld dedicated server nodes.
+deploy_user: halo
+operator_pubkey_path: "~/.ssh/id_ed25519_halo_linode.pub"
+ssh_port: 22
+
+# Dedicated server UDP range (covers 1-3 concurrent lobbies: 27400, 27401, 27402)
+halo_udp_port_range: "27400:27402"
+
+# Host directory layout
+halo_dir: /opt/halo
+halo_packs_dir: /opt/halo/packs
+
+# 1 GB swap safety net for 1 GB Nanodes
+swap_size_mb: 1024
+
+# Docker image tag & multi-lobby profile toggle
+halo_server_image: "halo-server:alpha-1.0.0"
+enable_multi_lobby: false
+
+# Local path on your Mac to your cooked MP packs (NEVER committed to git).
+# Only used when running with `--tags deploy`.
+local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs"
+mp_maps:
+  - beavercreek
+  - bloodgulch
+  - hangemhigh

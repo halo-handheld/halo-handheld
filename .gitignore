@@ -31,3 +31,6 @@ relay.txt
 mp_trace.txt
 profile.bin
 controls.bin
+deploy/ansible/inventory.ini
+deploy/*.tar
+deploy/*.tar.gz
