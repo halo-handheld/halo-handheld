@@ -906,11 +906,21 @@ impl Arena {
     }
 }
 
+struct LoadedPack {
+    map: Map,
+    bsp: Vec<u8>,
+    props: Vec<u8>,
+    nav_offset: usize,
+    nav_len: usize,
+    digest: u32,
+}
+
 struct ServerConfig {
     advertiser: Option<Advertiser>,
     bind: String,
     packs: PathBuf,
     rules: Rules,
+    rotation: Vec<Map>,
     max_players: usize,
     countdown_secs: u8,
     bot_backfill: bool,
@@ -970,6 +980,7 @@ fn run() -> Result<(), String> {
         bind: "127.0.0.1:27400".to_owned(),
         packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         rules: Rules::DUEL,
+        rotation: Vec::new(),
         max_players: MAX_PLAYERS,
         countdown_secs: 5,
         bot_backfill: false,
@@ -999,6 +1010,23 @@ fn run() -> Result<(), String> {
                     .into_iter()
                     .find(|m| mission_by_id(*m as u8).code == v)
                     .ok_or("Unknown map")?
+            }
+            "--rotation" => {
+                cfg.rotation.clear();
+                for part in v.split(',') {
+                    let code = part.trim();
+                    if code.is_empty() { continue; }
+                    let m = Map::ALL
+                        .into_iter()
+                        .find(|m| mission_by_id(*m as u8).code == code)
+                        .ok_or_else(|| format!("Unknown map in --rotation: {code}"))?;
+                    if !cfg.rotation.contains(&m) {
+                        cfg.rotation.push(m);
+                    }
+                }
+                if cfg.rotation.is_empty() {
+                    return Err("--rotation must list at least one valid map".into());
+                }
             }
             "--limit" => cfg.rules.score_limit = v.parse().map_err(|_| "Invalid score")?,
             "--max-players" => {
@@ -1040,34 +1068,65 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         advertiser,
         bind,
         packs,
-        rules,
+        mut rules,
+        rotation,
         max_players,
         countdown_secs,
         bot_backfill,
         required_version,
     } = cfg;
-    let dir = packs.join(mission_by_id(rules.map as u8).code);
-    let read = |name: &str| {
-        std::fs::read(dir.join(name)).map_err(|e| format!("{} {e}", dir.join(name).display()))
+    let playlist: Vec<Map> = if rotation.is_empty() {
+        vec![rules.map]
+    } else {
+        rules.map = rotation[0];
+        rotation
     };
-    let (bsp, shared, props) = (
-        read("bsp0.hpak")?,
-        read("shared.hpak")?,
-        read("props.hpak")?,
-    );
-    let (bsp_base, _) =
-        slayer::split(rules.map as u8, &bsp).map_err(|e| format!("Invalid bsp pack {e:?}"))?;
-    let bsp_hdr = pack_format::validate_bsp(bsp_base).map_err(|e| format!("Invalid bsp {e:?}"))?;
-    let nav: &[pack_format::PackNavNode] = pack_format::pack_pathfinding(bsp_base, bsp_hdr)
-        .map(|(_, n, _)| n)
-        .unwrap_or(&[]);
-    let mut check =
-        slayer::MapCheck::new(rules.map as u8, &bsp, &shared, &props).ok_or("Invalid map")?;
-    let digest = loop {
-        if let Some(d) = check.step() {
-            break d;
-        }
-    };
+    let mut loaded: Vec<LoadedPack> = Vec::with_capacity(playlist.len());
+    let mut nav_pool: Vec<pack_format::PackNavNode> = Vec::new();
+    let mut maps = Maps::from_fn(|_| 0);
+    for &map in &playlist {
+        let dir = packs.join(mission_by_id(map as u8).code);
+        let read = |name: &str| {
+            std::fs::read(dir.join(name)).map_err(|e| format!("{} {e}", dir.join(name).display()))
+        };
+        let (bsp, shared, props) = (
+            read("bsp0.hpak")?,
+            read("shared.hpak")?,
+            read("props.hpak")?,
+        );
+        let (bsp_base, _) =
+            slayer::split(map as u8, &bsp).map_err(|e| format!("Invalid bsp pack {e:?}"))?;
+        let bsp_hdr =
+            pack_format::validate_bsp(bsp_base).map_err(|e| format!("Invalid bsp {e:?}"))?;
+        let nav_slice: &[pack_format::PackNavNode] =
+            pack_format::pack_pathfinding(bsp_base, bsp_hdr)
+                .map(|(_, n, _)| n)
+                .unwrap_or(&[]);
+        let nav_offset = nav_pool.len();
+        nav_pool.extend_from_slice(nav_slice);
+        let nav_len = nav_slice.len();
+        let mut check =
+            slayer::MapCheck::new(map as u8, &bsp, &shared, &props).ok_or("Invalid map")?;
+        let digest = loop {
+            if let Some(d) = check.step() {
+                break d;
+            }
+        };
+        let mut tmp_world = World::new([0.; 3], 0.);
+        let tmp_rules = Rules { map, ..rules };
+        Duel::from_map_arena(&mut tmp_world, tmp_rules, max_players, 0, 0, &bsp, &props)
+            .map_err(|e| format!("Invalid pack {e:?}"))?;
+        maps = Maps::from_fn(|m| if m == map { digest } else { maps[m] });
+        loaded.push(LoadedPack {
+            map,
+            bsp,
+            props,
+            nav_offset,
+            nav_len,
+            digest,
+        });
+    }
+    let mut rotation_idx = 0usize;
     let simulation = if required_version > GAME_VERSION {
         SIMULATION_REVISION + 1
     } else if required_version < GAME_VERSION {
@@ -1078,12 +1137,10 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let manifest = Manifest {
         simulation,
         capabilities: Capabilities::ARENA,
-        maps: Maps::from_fn(|m| if m == rules.map { digest } else { 0 }),
+        maps,
         profile: PlayerProfile::from_bytes(b"OPEN SLOT", 0),
     };
     let mut world = World::new([0.; 3], 0.);
-    Duel::from_map_arena(&mut world, rules, max_players, 0, 0, &bsp, &props)
-        .map_err(|e| format!("Invalid pack {e:?}"))?;
     let socket = UdpSocket::bind(&bind).map_err(|e| format!("Bind {bind} {e}"))?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut arena = Arena {
@@ -1116,13 +1173,15 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     };
     let mut ver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} max_players={max_players} first to {} countdown={}s bot_backfill={} min_ver={} digest={digest:08x}",
+        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} min_ver={} digest={:08x}",
         rules.map,
         rules.mode,
+        playlist,
         rules.score_limit,
         countdown_secs,
         bot_backfill,
         required_version.format_str(&mut ver_buf),
+        loaded[0].digest
     );
     let origin = Instant::now();
     let mut next = origin;
@@ -1147,14 +1206,16 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             continue;
         };
         if game.is_none() {
+            let cur = &loaded[rotation_idx];
+            let nav = &nav_pool[cur.nav_offset..cur.nav_offset + cur.nav_len];
             let mut duel = Duel::from_map_arena(
                 &mut world,
-                rules,
+                arena.rules,
                 launch.count,
                 0,
                 launch.team_mask,
-                &bsp,
-                &props,
+                &cur.bsp,
+                &cur.props,
             )
             .map_err(|e| format!("{e:?}"))?;
             let mut colors = [0u8; MAX_PLAYERS];
@@ -1189,10 +1250,10 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             if crossing {
                 game.as_mut().unwrap().crossing = true;
             } else if first {
-                game.as_mut().unwrap().pads = Some(match_check::Pads::new(&bsp, &props));
+                game.as_mut().unwrap().pads = Some(match_check::Pads::new(&cur.bsp, &cur.props));
                 first = false;
             }
-            println!("Countdown");
+            println!("Countdown ({:?})", cur.map);
         }
         let g = game.as_mut().unwrap();
         let step_out = g.step(now);
@@ -1300,6 +1361,17 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     &res.deaths[..n],
                     res.tick
                 );
+                // Advance map rotation while keeping connected players and their teams in the lobby!
+                if loaded.len() > 1 {
+                    rotation_idx = (rotation_idx + 1) % loaded.len();
+                    arena.rules.map = loaded[rotation_idx].map;
+                    for slot in 0..arena.max_players {
+                        if let Some(c) = arena.clients[slot].as_mut() {
+                            let _ = c.lobby.apply_rules(Seat::Host, arena.rules);
+                        }
+                    }
+                    println!("Map rotation -> {:?}", arena.rules.map);
+                }
                 arena.countdown_started = None;
                 arena.loading = false;
                 arena.loading_slots = [None; MAX_PLAYERS];

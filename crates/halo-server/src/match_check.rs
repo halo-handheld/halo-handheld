@@ -727,6 +727,7 @@ fn live_pair() {
         bind: format!("127.0.0.1:{port}"),
         packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         rules: Rules::DUEL,
+        rotation: Vec::new(),
         max_players: 2,
         countdown_secs: 0,
         bot_backfill: false,

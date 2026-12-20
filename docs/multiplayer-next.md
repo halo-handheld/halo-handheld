@@ -9,7 +9,7 @@
 
 **Goal.** Players on PSP and PPSSPP can find a server, play a bot-free 1v1 or a six-player match, review the results, vote on the next map and keep playing together without reconnecting. Preserve the feel of Halo CE combat and aim for a stable 30 FPS on physical PSP hardware.
 
-**Current checkpoint.** Dedicated Slayer, Team Slayer, server discovery, live lobby readiness, team switching & balancing (`MP-3A.01`), and the Post-Game Carnage Report (`MP-3A.02`) are implemented and unit-tested. Persistent lobbies & map rotation (`MP-3A.03`) are next; physical PSP validation of team switching and PGCR remains pending.
+**Current checkpoint.** Dedicated Slayer, Team Slayer, server discovery, live lobby readiness, team switching & balancing (`MP-3A.01`), Post-Game Carnage Report (`MP-3A.02`), and persistent lobbies with `--rotation` map rotation (`MP-3A.03`) are implemented and unit-tested. Interactive map voting (`MP-3A.04`) and AFK detection (`MP-3A.05`) are next; physical PSP validation remains pending.
 
 1. **Phase 3A — Lobbies and rematches.** Add team switching and balancing for 1v1, 2v2 and 3v3. Then add a post-game carnage report, keep players and teams together across map changes, introduce voting with automatic rotation, and warn idle players before freeing their seats. Test repeated rematches on PSP and PPSSPP.
 2. **Phase 3B — Directory domain and DNS.** Before the first public build, configure a stable directory hostname. Test a hosting move without replacing the EBOOT, cached fallback during DNS outages, manual IP entry and the discovery off switch.
