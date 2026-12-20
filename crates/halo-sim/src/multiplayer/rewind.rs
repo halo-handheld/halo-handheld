@@ -1,6 +1,7 @@
 //! Bounded server history. Only ray tests see old capsules. Never restore
 //! world state, re-run an action, or let a packet specify a target pose.
-use super::{Biped, Duel, DuelError, Frame};
+use super::{Biped, Duel, DuelError, Frame, Movement};
+use halo_net::play::MAX_PLAYERS;
 
 pub const MAX_REWIND: usize = 4; // 133 ms at 30 Hz, below the 150 ms limit
 
@@ -26,7 +27,7 @@ impl Pose {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Targets([Option<Pose>; 2]);
+pub(crate) struct Targets([Option<Pose>; MAX_PLAYERS]);
 
 impl Targets {
     pub(crate) fn pose(&self, i: usize, b: &Biped) -> Pose {
@@ -41,21 +42,39 @@ impl Targets {
     }
 }
 
+/// Per-shooter rewound target poses for sniper bullets flying during `integrate_world`.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BulletTargets([Targets; MAX_PLAYERS]);
+
+impl BulletTargets {
+    pub(crate) fn pose(&self, owner: usize, target: usize, b: &Biped) -> Pose {
+        self.0
+            .get(owner)
+            .map_or_else(|| Pose::current(b), |t| t.pose(target, b))
+    }
+}
+
 #[derive(Default)]
 pub struct ShotHistory {
-    // Newest first, indexed by target. A discontinuity invalidates the entire
+    // Newest first, indexed by target seat. A discontinuity invalidates the entire
     // older track for that seat, even if a player teleports back immediately.
-    tracks: [[Option<Pose>; MAX_REWIND]; 2],
+    tracks: [[Option<Pose>; MAX_REWIND]; MAX_PLAYERS],
     next: Option<u32>,
 }
 
 impl ShotHistory {
-    fn sample(&mut self, duel: &Duel<'_>, ages: [usize; 2]) -> (Targets, Targets) {
+    fn sample_arena(
+        &mut self,
+        duel: &Duel<'_>,
+        ages: [usize; MAX_PLAYERS],
+    ) -> ([Targets; MAX_PLAYERS], BulletTargets) {
         let tick = duel.world().tick_count;
-        let mut rays = Targets::default();
-        let mut bullets = Targets::default();
-        for (i, track) in self.tracks.iter_mut().enumerate() {
-            let b = &duel.world().bipeds[i];
+        let count = duel.player_count.min(MAX_PLAYERS);
+        let mut rays = [Targets::default(); MAX_PLAYERS];
+        let mut bullets = BulletTargets::default();
+        for t in 0..count {
+            let track = &mut self.tracks[t];
+            let b = &duel.world().bipeds[t];
             let now = Pose::current(b);
             if !b.active
                 || b.health <= 0.
@@ -64,12 +83,17 @@ impl ShotHistory {
             {
                 track.fill(None);
             }
-            let age = ages[1 - i].min(MAX_REWIND);
-            if age > 0 {
-                rays.0[i] = track[age - 1];
-                // The sniper travels after this tick's player movement. Its
-                // segment therefore tests the pose one tick later than a ray.
-                bullets.0[i] = if age == 1 { Some(now) } else { track[age - 2] };
+            for shooter in 0..count {
+                if shooter == t {
+                    continue;
+                }
+                let age = ages[shooter].min(MAX_REWIND);
+                if age > 0 {
+                    rays[shooter].0[t] = track[age - 1];
+                    // The sniper travels after this tick's player movement. Its
+                    // segment therefore tests the pose one tick later than a ray.
+                    bullets.0[shooter].0[t] = if age == 1 { Some(now) } else { track[age - 2] };
+                }
             }
             track.rotate_right(1);
             track[0] = (b.active && b.health > 0.).then_some(now);
@@ -80,15 +104,34 @@ impl ShotHistory {
 }
 
 impl Duel<'_> {
-    /// Only the dedicated server supplies a history and per-shooter ages.
+    /// Only the dedicated server supplies a history and per-shooter ages (2-player wrapper).
     pub fn advance_with_history(
         &mut self,
         frame: Frame,
         history: &mut ShotHistory,
         ages: [usize; 2],
     ) -> Result<(), DuelError> {
-        self.check_frame(&frame)?;
-        let (rays, bullets) = history.sample(self, ages);
-        self.advance_checked(frame, rays, bullets)
+        let mut inputs = [Movement::default(); MAX_PLAYERS];
+        inputs[0] = frame.host;
+        inputs[1] = frame.guest;
+        let mut full_ages = [0usize; MAX_PLAYERS];
+        full_ages[0] = ages[0];
+        full_ages[1] = ages[1];
+        self.advance_arena_with_history(frame.tick, &inputs, self.active_mask, history, full_ages)
+    }
+
+    /// Authoritative 2..=6 player dedicated arena tick with per-shooter lag rewind.
+    pub fn advance_arena_with_history(
+        &mut self,
+        tick: u32,
+        inputs: &[Movement; MAX_PLAYERS],
+        active_mask: u8,
+        history: &mut ShotHistory,
+        ages: [usize; MAX_PLAYERS],
+    ) -> Result<(), DuelError> {
+        self.check_tick(tick)?;
+        self.active_mask = active_mask;
+        let (rays, bullets) = history.sample_arena(self, ages);
+        self.advance_arena_checked(inputs, rays, bullets)
     }
 }

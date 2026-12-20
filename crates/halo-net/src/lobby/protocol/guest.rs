@@ -161,7 +161,8 @@ impl<A: Copy + Eq> Guest<A> {
             }
             Message::Load { round, digest, rules } if self.phase == Phase::Joined => {
                 if pkt.revision != self.revision { return Err(Error::StaleRevision); }
-                if rules != room.rules() || !Capabilities::DUEL.supports(rules) {
+                let caps = if room.arena_roster().is_some() { Capabilities::ARENA } else { Capabilities::DUEL };
+                if rules != room.rules() || !caps.supports(rules) {
                     return Err(Error::Rules);
                 }
                 let ticket = LoadTicket {
@@ -207,6 +208,7 @@ impl<A: Copy + Eq> Guest<A> {
                     room.guest_present = true;
                     room.set_profile(Seat::Host, host_profile);
                     room.set_profile(Seat::Guest, guest_profile);
+                    room.set_arena_roster(None);
                     if room.barrier.take().is_some() && room.result.is_none() {
                         room.failure = Some(room.failure.unwrap_or(LoadFailure::Cancelled));
                     } else {
@@ -221,8 +223,48 @@ impl<A: Copy + Eq> Guest<A> {
                     if room.rules() != rules { return Err(Error::Rules); }
                     room.set_profile(Seat::Host, host_profile);
                     room.set_profile(Seat::Guest, guest_profile);
+                    room.set_arena_roster(None);
                     // A snapshot can predate the most recent pad press. Keep
                     // the guest's desired value and resend it until peers agree.
+                    room.ready[Seat::Host as usize] = host_ready;
+                } else {
+                    return Err(Error::StaleRevision);
+                }
+            }
+            Message::Roster { rules, host_ready, guest_ready, roster } => {
+                if !matches!(self.phase, Phase::Accepting(_) | Phase::Joined) {
+                    return Err(Error::NotAdmitted);
+                }
+                if !roster.valid() { return Err(Error::Fields); }
+                self.local.supports(rules).map_err(|_| Error::Rules)?;
+                let local_idx = roster.local_seat as usize;
+                let guest_profile = roster.slots[local_idx];
+                let host_profile = (0..roster.count as usize)
+                    .find(|&i| i != local_idx)
+                    .map_or(pack_format::campaign::PlayerProfile::from_bytes(b"OPEN SLOT", 0), |i| roster.slots[i]);
+                if newer(pkt.revision, self.revision) {
+                    if room.rules != rules { room.result = None; }
+                    room.rules = rules;
+                    room.revision = pkt.revision;
+                    room.guest_present = true;
+                    room.set_profile(Seat::Host, host_profile);
+                    room.set_profile(Seat::Guest, guest_profile);
+                    room.set_arena_roster(Some(roster));
+                    if room.barrier.take().is_some() && room.result.is_none() && roster.last_winner == u8::MAX {
+                        room.failure = Some(room.failure.unwrap_or(LoadFailure::Cancelled));
+                    } else {
+                        room.failure = None;
+                    }
+                    room.loading = false;
+                    room.ready = [host_ready, guest_ready];
+                    self.sent_ready = guest_ready;
+                    self.phase = Phase::Joined;
+                } else if self.phase == Phase::Joined && pkt.revision == self.revision {
+                    if room.loading { return Err(Error::Closed); }
+                    if room.rules() != rules { return Err(Error::Rules); }
+                    room.set_profile(Seat::Host, host_profile);
+                    room.set_profile(Seat::Guest, guest_profile);
+                    room.set_arena_roster(Some(roster));
                     room.ready[Seat::Host as usize] = host_ready;
                 } else {
                     return Err(Error::StaleRevision);

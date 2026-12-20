@@ -241,3 +241,45 @@ fn guest_sequence_wrap_does_not_reapply_previous_readiness() {
     assert_eq!(send(&mut host, &mut room, A, 5, ready), Err(Error::OldSequence));
     assert!(!room.is_ready(Seat::Guest));
 }
+
+#[test]
+fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
+    let mut roster = ArenaRoster::EMPTY;
+    roster.count = 6;
+    roster.max_players = 6;
+    roster.local_seat = 2;
+    roster.ready_mask = 0b10_1101;
+    roster.team_mask = 0b11_1000;
+    roster.last_winner = 1;
+    roster.last_kills = [12, 15, 9, 7, 4, 2];
+    for i in 0..6 {
+        let label = [b'P', b'1' + i as u8];
+        roster.slots[i] = PlayerProfile::from_bytes(&label, i as u8);
+    }
+    let pkt = Packet {
+        session: 7,
+        attempt: 5,
+        sequence: 3,
+        revision: 4,
+        message: Message::Roster {
+            rules: Rules { mode: MpMode::TeamSlayer, score_limit: 25, ..Rules::DUEL },
+            host_ready: true,
+            guest_ready: false,
+            roster,
+        },
+    };
+    let mut buf = [0u8; MAX_PACKET];
+    let wire = pkt.encode(&mut buf).unwrap();
+    let len = wire.len();
+    assert_eq!(len, 24 + 102);
+    assert_eq!(Packet::decode(wire), Ok(pkt));
+    for n in 0..len {
+        assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));
+    }
+    let mut bad = buf;
+    bad[24 + 9] = 0x40; // ready bit out of bounds for count=6
+    assert_eq!(Packet::decode(&bad[..len]), Err(Error::Fields));
+    let mut bad_seat = buf;
+    bad_seat[24 + 8] = 6; // local_seat >= count
+    assert_eq!(Packet::decode(&bad_seat[..len]), Err(Error::Fields));
+}

@@ -1574,14 +1574,26 @@ struct AlignedClut([u32; 256]);
 static mut TEAM_COLOR_CLUTS: [[AlignedClut; MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT] =
     [[AlignedClut([0; 256]); MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT];
 
-/// Render-only interpolated poses for a live Ad Hoc duel replica (never written back into `World`).
+/// Render-only interpolated pose for one remote Spartan (never written back into `World`).
+#[derive(Clone, Copy)]
+pub struct RemoteRenderPose {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub crouching: bool,
+}
+
+/// Render-only interpolated poses for a live Ad Hoc duel or 2..=6 player dedicated arena replica.
 pub struct DuelRenderOverrides {
-    pub remote_idx: usize,
-    pub remote_pos: [f32; 3],
-    pub remote_yaw: f32,
-    pub remote_pitch: f32,
-    pub remote_crouching: bool,
+    pub remotes: [Option<RemoteRenderPose>; 6],
     pub proj_pos: [Option<[f32; 3]>; 28],
+}
+
+impl DuelRenderOverrides {
+    #[inline]
+    pub fn remote(&self, biped_idx: usize) -> Option<RemoteRenderPose> {
+        self.remotes.get(biped_idx).copied().flatten()
+    }
 }
 
 pub struct SharedAssets {
@@ -2753,8 +2765,8 @@ impl SharedAssets {
                 continue;
             }
             let bpos = overrides
-                .filter(|o| o.remote_idx == i)
-                .map_or(b.pos, |o| o.remote_pos);
+                .and_then(|o| o.remote(i))
+                .map_or(b.pos, |r| r.pos);
             let edx = bpos[0] - cam_pos[0];
             let edy = bpos[1] - cam_pos[1];
             let edz = bpos[2] - cam_pos[2];
@@ -3013,9 +3025,9 @@ impl SharedAssets {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
                 let b = &world.bipeds[i];
                 let (bpos, byaw, bpitch, bcrouch) = overrides
-                    .filter(|o| o.remote_idx == i)
-                    .map_or((b.pos, b.yaw, b.pitch, b.crouching), |o| {
-                        (o.remote_pos, o.remote_yaw, o.remote_pitch, o.remote_crouching)
+                    .and_then(|o| o.remote(i))
+                    .map_or((b.pos, b.yaw, b.pitch, b.crouching), |r| {
+                        (r.pos, r.yaw, r.pitch, r.crouching)
                     });
                 let flinch = if b.flinch_ticks > 0 && key_mid == 11 {
                     -0.32 * ((b.flinch_ticks.min(18) as f32) / 18.0)

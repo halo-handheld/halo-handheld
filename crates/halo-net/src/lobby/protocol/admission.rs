@@ -75,7 +75,8 @@ impl<A: Copy + Eq> Admission<A> {
         self.expire_contact(room, now);
         room.can_start(Seat::Host)?;
         let rules = room.rules();
-        if !Capabilities::DUEL.supports(rules) { return Err(Block::InvalidRules); }
+        let caps = if room.arena_roster().is_some() { Capabilities::ARENA } else { Capabilities::DUEL };
+        if !caps.supports(rules) { return Err(Block::InvalidRules); }
         self.check_rules(rules).map_err(|_| Block::MapUnavailable)?;
         let peer = self.peer.as_mut().filter(|p| p.reservation.is_none()).ok_or(Block::MissingGuest)?;
         room.install_load(LoadTicket {
@@ -134,6 +135,13 @@ impl<A: Copy + Eq> Admission<A> {
             Message::Offer(room.rules())
         } else if let Some(load) = room.load_message() {
             load
+        } else if let Some(roster) = room.arena_roster() {
+            Message::Roster {
+                rules: room.rules(),
+                host_ready: room.is_ready(Seat::Host),
+                guest_ready: room.is_ready(Seat::Guest),
+                roster,
+            }
         } else {
             Message::State {
                 rules: room.rules(),

@@ -2692,7 +2692,7 @@ impl World {
             if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
         }
 
-        self.integrate_world(col, Some(cv), [false; 2], None, multiplayer::Targets::default());
+        self.integrate_world(col, Some(cv), [false; halo_net::play::MAX_PLAYERS], None, multiplayer::BulletTargets::default());
     }
 
     fn player_sound(&mut self, pi: usize, id: pack_format::SoundId, volume: f32) {
@@ -3522,14 +3522,24 @@ impl World {
 
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
-    fn integrate_world(&mut self, col: CollisionWorld<'_>, offline: Option<ControlValues>,
-                       duel_fire: [bool; 2], mut effects: Option<&mut Effects>, bullets: multiplayer::Targets) -> [u16; 2] {
-        // Both duel owners are human. Only feedback uses the local camera.
+    fn integrate_world(
+        &mut self,
+        col: CollisionWorld<'_>,
+        offline: Option<ControlValues>,
+        duel_fire: [bool; halo_net::play::MAX_PLAYERS],
+        mut effects: Option<&mut Effects>,
+        bullets: multiplayer::BulletTargets,
+    ) -> [u16; halo_net::play::MAX_PLAYERS] {
+        // All arena owners are human. Only feedback uses the local camera.
         // Report delayed contacts separately from the tick that launched them.
         let duel = offline.is_none();
-        let mut contacts = [0u16; 2];
+        let mut contacts = [0u16; halo_net::play::MAX_PLAYERS];
         let mut contact = |owner: usize, target: usize| {
-            if duel && owner < 2 && target < 2 && owner != target {
+            if duel
+                && owner < halo_net::play::MAX_PLAYERS
+                && target < halo_net::play::MAX_PLAYERS
+                && owner != target
+            {
                 contacts[owner] += 1;
             }
         };
@@ -4065,7 +4075,7 @@ impl World {
                     if bi == owner_idx || !tb.active || tb.health <= 0.0 {
                         continue;
                     }
-                    let pose = bullets.pose(bi, tb);
+                    let pose = bullets.pose(owner_idx, bi, tb);
                     if pose.pos[0] < sb_x_lo || pose.pos[0] > sb_x_hi || pose.pos[1] < sb_y_lo || pose.pos[1] > sb_y_hi {
                         continue;
                     }
@@ -5494,7 +5504,7 @@ impl World {
     /// detects any live MP teammate or enemy directly under the player's crosshair (on foot or in a vehicle),
     /// respects full BSP/prop/vehicle cover occlusion, snaps in crisply, holds briefly when glancing away,
     /// and fades smoothly to 0.0 once the player looks away.
-    fn step_reticle_hover_name(&mut self, col: CollisionWorld<'_>) {
+    pub(crate) fn step_reticle_hover_name(&mut self, col: CollisionWorld<'_>) {
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         if !is_mp {
             self.reticle_hover_hold_ticks = 0;

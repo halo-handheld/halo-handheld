@@ -120,6 +120,60 @@ fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
 
+fn format_count<'a>(buf: &'a mut [u8; 16], cur: u8, max: u8) -> &'a str {
+    let mut n = 0usize;
+    if cur < 10 { buf[n] = b'0' + cur; n += 1; }
+    buf[n] = b'/'; n += 1;
+    if max < 10 { buf[n] = b'0' + max; n += 1; }
+    for &b in b" PLAYERS" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("PLAYERS")
+}
+
+fn format_team_name<'a>(buf: &'a mut [u8; 20], name: &'a str, team: u8) -> &'a str {
+    let mut n = 0usize;
+    let tag: &[u8] = if team == 0 { b"[R] " } else { b"[B] " };
+    for &b in tag {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    for &b in name.as_bytes() {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or(name)
+}
+
+fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a str {
+    let mut n = 0usize;
+    for &b in name.as_bytes() {
+        if n < 12 { buf[n] = b; n += 1; }
+    }
+    for &b in b" WON (" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    let mut tmp = [0u8; 5];
+    let mut k = 0usize;
+    let mut v = kills;
+    if v == 0 {
+        tmp[0] = b'0';
+        k = 1;
+    } else {
+        while v > 0 && k < tmp.len() {
+            tmp[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            k += 1;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        if n < buf.len() { buf[n] = tmp[k]; n += 1; }
+    }
+    for &b in b")" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("WINNER")
+}
+
 fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let dedicated = net.is_some_and(|d| d.dedicated);
@@ -130,46 +184,97 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
     draw(Text(339, 51, Ink::Header, target(r)));
 
     draw(Panel(20, 78, 290, 200));
-    if let Some(net) = net {
-        draw(Text(30, 85, Ink::Header, "ROOM"));
-        draw(Text(100, 85, Gold, net.code.text()));
-    } else {
-        draw(Text(30, 85, Ink::Header, "PLAYERS"));
-    }
-    let host_prof = room.profile(Seat::Host);
-    let mut hbuf = [0u8; 24];
-    let host_label = format_host_label(&mut hbuf, host_prof.as_str());
-    draw(Text(30, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
-    draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
-
-    if room.has_guest() {
-        let guest_prof = room.profile(Seat::Guest);
-        draw(Text(30, 126, Label, guest_prof.as_str()));
-        let guest_status = if room.is_ready(Seat::Guest) {
-            "READY"
-        } else if c.seat() == Seat::Guest {
-            "YOU"
+    if let Some(ar) = room.arena_roster() {
+        let mut cbuf = [0u8; 16];
+        if let Some(net) = net {
+            draw(Text(30, 83, Ink::Header, net.code.text()));
         } else {
-            "WAITING"
-        };
-        draw(Text(224, 126, Gold, guest_status));
+            draw(Text(30, 83, Ink::Header, "ARENA"));
+        }
+        draw(Text(188, 83, Gold, format_count(&mut cbuf, ar.count, ar.max_players)));
+        let slots_shown = (ar.max_players as usize).clamp(2, 6);
+        for row in 0..slots_shown {
+            let y = 98 + (row as i16) * 13;
+            if row < ar.count as usize {
+                let prof = ar.slots[row];
+                let mut tbuf = [0u8; 20];
+                let name = if r.mode == MpMode::TeamSlayer {
+                    format_team_name(&mut tbuf, prof.as_str(), ar.team(row))
+                } else {
+                    prof.as_str()
+                };
+                let is_me = row == ar.local_seat as usize;
+                draw(Text(30, y, if is_me { Selected } else { Label }, name));
+                let (st, ink) = if ar.is_ready(row) {
+                    ("READY", Selected)
+                } else if is_me {
+                    ("YOU", Gold)
+                } else {
+                    ("WAITING", Muted)
+                };
+                draw(Text(224, y, ink, st));
+            } else {
+                draw(Text(30, y, Muted, "OPEN SLOT"));
+                draw(Text(224, y, Muted, "--"));
+            }
+        }
+        if ar.last_winner != u8::MAX {
+            let mut sbuf = [0u8; 32];
+            let line = if r.mode == MpMode::TeamSlayer {
+                let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
+                format_score(&mut sbuf, w, ar.last_kills[0], ar.last_kills[1])
+            } else {
+                let wi = (ar.last_winner as usize).min(5);
+                format_arena_winner(&mut sbuf, ar.slots[wi].as_str(), ar.last_kills[wi])
+            };
+            draw(Text(30, 181, Gold, line));
+        } else if ar.count >= 2 {
+            draw(Text(30, 181, Selected, "ALL READY TO START"));
+        } else {
+            draw(Text(30, 181, Muted, "WAITING FOR 2+ PLAYERS"));
+        }
     } else {
-        draw(Text(30, 126, Muted, "PLAYER 2"));
-        draw(Text(224, 126, Gold, "OPEN"));
-    }
+        if let Some(net) = net {
+            draw(Text(30, 85, Ink::Header, "ROOM"));
+            draw(Text(100, 85, Gold, net.code.text()));
+        } else {
+            draw(Text(30, 85, Ink::Header, "PLAYERS"));
+        }
+        let host_prof = room.profile(Seat::Host);
+        let mut hbuf = [0u8; 24];
+        let host_label = format_host_label(&mut hbuf, host_prof.as_str());
+        draw(Text(30, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
+        draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
 
-    draw(Text(30, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
-    if let Some(res) = room.last_result() {
-        let mut wbuf = [0u8; 20];
-        let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
-        let mut buf = [0u8; 32];
-        // Dedicated clients see themselves in the guest slot. Always put
-        // the named winner's score first on both devices.
-        let i = res.winner as usize;
-        let line = format_score(&mut buf, winner, res.kills[i], res.kills[1 - i]);
-        draw(Text(30, 173, Gold, line));
-    } else {
-        draw(Text(30, 173, Selected, roster(r)));
+        if room.has_guest() {
+            let guest_prof = room.profile(Seat::Guest);
+            draw(Text(30, 126, Label, guest_prof.as_str()));
+            let guest_status = if room.is_ready(Seat::Guest) {
+                "READY"
+            } else if c.seat() == Seat::Guest {
+                "YOU"
+            } else {
+                "WAITING"
+            };
+            draw(Text(224, 126, Gold, guest_status));
+        } else {
+            draw(Text(30, 126, Muted, "PLAYER 2"));
+            draw(Text(224, 126, Gold, "OPEN"));
+        }
+
+        draw(Text(30, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
+        if let Some(res) = room.last_result() {
+            let mut wbuf = [0u8; 20];
+            let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
+            let mut buf = [0u8; 32];
+            // Dedicated clients see themselves in the guest slot. Always put
+            // the named winner's score first on both devices.
+            let i = res.winner as usize;
+            let line = format_score(&mut buf, winner, res.kills[i], res.kills[1 - i]);
+            draw(Text(30, 173, Gold, line));
+        } else {
+            draw(Text(30, 173, Selected, roster(r)));
+        }
     }
 
     let playable = net.is_some_and(|n| n.playable);

@@ -926,7 +926,7 @@ fn mp08d_projectile_full_dual_burst_matches_a_single_seat_on_every_tick() {
     for tick in 0..110 {
         single.advance(Frame { tick, host: fire, ..Frame::default() }).unwrap();
         both.advance(Frame { tick, host: fire, guest: fire }).unwrap();
-        for actor in both.humans {
+        for actor in &both.humans[..both.player_count] {
             assert_eq!(actor.shots.fired, single.humans[0].shots.fired, "tick {tick}");
         }
         let active = projectiles::snapshot(both.world).unwrap().0.iter().flatten().count();

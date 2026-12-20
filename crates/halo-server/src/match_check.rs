@@ -160,29 +160,33 @@ fn dedicated_full_round() {
 }
 
 fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option<u32>) {
-    let duel = Duel::from_map(world, Rules::DUEL, Seat::Host, bsp, props).unwrap();
-    let tickets = [1, 2].map(|session| LoadTicket {
-        session,
-        attempt: 1,
-        revision: 1,
-        round: 1,
-        digest: 1,
-        rules: Rules::DUEL,
-        seat: Seat::Host,
-    });
-    let mut round = Round::new(duel, tickets, SEED);
+    let duel = Duel::from_map_arena(world, Rules::DUEL, 2, 0, 0, bsp, props).unwrap();
+    let mut tickets = [None; MAX_PLAYERS];
+    for i in 0..2 {
+        tickets[i] = Some(LoadTicket {
+            session: (i + 1) as u32,
+            attempt: 1,
+            revision: 1,
+            round: 1,
+            digest: 1,
+            rules: Rules::DUEL,
+            seat: Seat::Host,
+        });
+    }
+    let mut round = Round::new(duel, 2, 0, tickets, SEED);
     round.pads = Some(Pads::new(bsp, props));
     let mut buf = [0; play::MAX_BYTES];
-    let mut starts = [0; 2];
+    let mut start = 0u32;
     for _ in 0..play::COUNTDOWN_TICKS {
         if let Step::Send(beacons) = round.step() {
-            for (i, pkt) in beacons.into_iter().enumerate() {
-                starts[i] = pkt.start;
+            for i in 0..2 {
+                let pkt = beacons[i].unwrap();
+                start = pkt.start;
                 let ack = play::Packet {
                     body: play::Body::Ack,
                     ..pkt
                 };
-                round.receive(i, ack.encode(tickets[i], &mut buf).unwrap());
+                round.receive(i, ack.encode(tickets[i].unwrap(), &mut buf).unwrap());
             }
         }
     }
@@ -190,51 +194,59 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
     for tick in 0..5400 {
         for i in 0..2 {
             let pkt = play::Packet {
-                start: starts[i],
+                start,
                 tick,
                 body: play::Body::Input {
                     count: 1,
                     samples: [Movement::default(); 3],
                 },
             };
-            round.receive(i, pkt.encode(tickets[i], &mut buf).unwrap());
+            round.receive(i, pkt.encode(tickets[i].unwrap(), &mut buf).unwrap());
         }
         assert!(!matches!(round.step(), Step::Abort));
-        if round.results.is_some() {
+        if round.result.is_some() {
             break;
         }
     }
-    let results = round
-        .results
+    let res = round
+        .result
         .expect("test players must reach the score limit within 5400 ticks");
-    assert_eq!(results[1].kills, [15, 1]);
-    assert_eq!(results[0].kills, [1, 15]);
-    assert_eq!(results[0].deaths, [15, 1]);
-    assert_eq!(results[1].deaths, [1, 15]);
+    assert_eq!(&res.kills[..2], &[15, 1]);
+    assert_eq!(&res.deaths[..2], &[1, 15]);
+    assert_eq!(res.winner, 0);
     assert_eq!(round.pads.as_ref().unwrap().respawns, [1, 14]);
-    let ack = |i: usize| play::Packet {
-        start: starts[i],
-        tick: results[i].tick,
-        body: play::Body::ResultAck {
-            kills: results[i].kills,
-            deaths: results[i].deaths,
+    let ack = play::Packet {
+        start,
+        tick: res.tick,
+        body: play::Body::ArenaResultAck {
+            player_count: res.player_count,
+            winner: res.winner,
+            kills: res.kills,
+            deaths: res.deaths,
         },
     };
-    round.receive(0, ack(0).encode(tickets[0], &mut buf).unwrap());
+    round.receive(0, ack.encode(tickets[0].unwrap(), &mut buf).unwrap());
     let wrong = play::Packet {
-        tick: results[1].tick - 1,
-        ..ack(1)
+        tick: res.tick - 1,
+        ..ack
     };
-    round.receive(1, wrong.encode(tickets[1], &mut buf).unwrap());
+    round.receive(1, wrong.encode(tickets[1].unwrap(), &mut buf).unwrap());
+    let mut reversed_kills = res.kills;
+    reversed_kills.swap(0, 1);
     let reversed = play::Packet {
-        body: ack(0).body,
-        ..ack(1)
+        body: play::Body::ArenaResultAck {
+            player_count: res.player_count,
+            winner: 1,
+            kills: reversed_kills,
+            deaths: res.deaths,
+        },
+        ..ack
     };
-    round.receive(1, reversed.encode(tickets[1], &mut buf).unwrap());
+    round.receive(1, reversed.encode(tickets[1].unwrap(), &mut buf).unwrap());
     let finish = second_reply.map_or(150, |tick| 90.max(tick + 1));
     for n in 1..=finish {
         if second_reply == Some(n - 1) {
-            round.receive(1, ack(1).encode(tickets[1], &mut buf).unwrap());
+            round.receive(1, ack.encode(tickets[1].unwrap(), &mut buf).unwrap());
         }
         if n == finish {
             if second_reply.is_some() {
@@ -255,20 +267,215 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
                 for i in 0..2 {
                     let guest = LoadTicket {
                         seat: Seat::Guest,
-                        ..tickets[i]
+                        ..tickets[i].unwrap()
                     };
-                    let data = pkts[i].encode(tickets[i], &mut buf).unwrap();
+                    let data = pkts[i].unwrap().encode(tickets[i].unwrap(), &mut buf).unwrap();
                     let pkt = play::Packet::decode(guest, data).unwrap();
-                    assert_eq!(pkt.tick, results[i].tick);
-                    let play::Body::Snapshot { players, .. } = pkt.body else {
+                    assert_eq!(pkt.tick, res.tick);
+                    let play::Body::ArenaSnapshot {
+                        local_seat,
+                        local,
+                        remotes,
+                        ..
+                    } = pkt.body
+                    else {
                         panic!()
                     };
-                    assert_eq!(players.map(|p| p.kills), results[i].kills);
-                    assert_eq!(players.map(|p| p.deaths), results[i].deaths);
+                    assert_eq!(local_seat as usize, i);
+                    assert_eq!(local.kills, res.kills[i]);
+                    assert_eq!(local.deaths, res.deaths[i]);
+                    let other = remotes[1 - i].unwrap();
+                    assert_eq!(other.kills, res.kills[1 - i]);
+                    assert_eq!(other.deaths, res.deaths[1 - i]);
                 }
             }
             _ => panic!("must wait for the correct second acknowledgment"),
         }
+    }
+}
+
+#[test]
+fn dedicated_3p_and_6p_arena_with_midmatch_disconnect_continues_cleanly() {
+    let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+        return;
+    };
+    let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
+    let shared = std::fs::read(format!("{packs}/beavercreek/shared.hpak")).unwrap();
+    let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
+    let mut check = slayer::MapCheck::new(Map::BattleCreek as u8, &bsp, &shared, &props).unwrap();
+    let digest = loop {
+        if let Some(d) = check.step() {
+            break d;
+        }
+    };
+
+    for count in [3usize, 6usize] {
+        let mut world = World::new([0.; 3], 0.);
+        let mut tickets = [None; MAX_PLAYERS];
+        let mut buf = [0u8; play::MAX_BYTES];
+        let mut start = 0u32;
+
+        // Spin up real DuelLoad -> NetworkDuel clients for every seat to verify full wire & loader parity!
+        let mut client_worlds: Vec<World> = (0..count).map(|_| World::new([0.; 3], 0.)).collect();
+        let mut client_duels: Vec<halo_sim::multiplayer::NetworkDuel<'_>> = Vec::new();
+        let load_steps: usize = [&bsp[..], &shared[..], &props[..]]
+            .iter()
+            .map(|f| f.len().div_ceil(slayer::MapCheck::CHUNK))
+            .sum();
+        for (i, w) in client_worlds.iter_mut().enumerate() {
+            let mut room = Lobby::new();
+            let mut roster = ArenaRoster::EMPTY;
+            roster.count = count as u8;
+            roster.local_seat = i as u8;
+            room.set_arena_roster(Some(roster));
+            let mut adm = Admission::new(
+                Manifest {
+                    simulation: SIMULATION_REVISION,
+                    maps: Maps::new(digest, 0, 0),
+                    capabilities: Capabilities::ARENA,
+                    profile: PlayerProfile::DEFAULT,
+                },
+                (100 + i) as u32,
+            );
+            // Drive Guest load ticket cleanly via real Lobby + Guest state machine!
+            let mut guest_room = Lobby::new();
+            let mut guest = protocol::Guest::new(
+                0u32,
+                Manifest {
+                    simulation: SIMULATION_REVISION,
+                    maps: Maps::new(digest, 0, 0),
+                    capabilities: Capabilities::ARENA,
+                    profile: PlayerProfile::from_bytes(format!("P{}", i + 1).as_bytes(), i as u8),
+                },
+                1,
+                0,
+            )
+            .unwrap()
+            .with_loader();
+            let mut pbuf = [0u8; protocol::MAX_PACKET];
+            let hello = guest.poll(&mut guest_room, 0).unwrap();
+            let offer = adm
+                .receive(&mut room, 1, 0, hello.encode(&mut pbuf).unwrap())
+                .unwrap()
+                .unwrap();
+            guest
+                .receive(&mut guest_room, 0, 1, offer.encode(&mut pbuf).unwrap())
+                .unwrap();
+            let acc = guest.accept(1).unwrap();
+            let state = adm
+                .receive(&mut room, 1, 2, acc.encode(&mut pbuf).unwrap())
+                .unwrap()
+                .unwrap();
+            guest
+                .receive(&mut guest_room, 0, 2, state.encode(&mut pbuf).unwrap())
+                .unwrap();
+            guest_room
+                .set_ready(Seat::Guest, guest_room.revision(), true)
+                .unwrap();
+            let rdy = guest.poll(&mut guest_room, 3).unwrap();
+            let _ = adm
+                .receive(&mut room, 1, 3, rdy.encode(&mut pbuf).unwrap())
+                .unwrap();
+            room.set_ready(Seat::Host, room.revision(), true).unwrap();
+            adm.begin_load(&mut room, 4).unwrap();
+            let load_pkt = adm.snapshot(&room).unwrap();
+            guest
+                .receive(&mut guest_room, 0, 4, load_pkt.encode(&mut pbuf).unwrap())
+                .unwrap();
+            let guest_ticket = guest_room.take_load().unwrap();
+            let host_ticket = room.load_status().unwrap().ticket;
+            tickets[i] = Some(host_ticket);
+            let mut loader =
+                halo_sim::multiplayer::DuelLoad::new(guest_ticket, &bsp, &shared, &props);
+            for _ in 1..load_steps {
+                assert!(loader.step(&mut guest_room, w, 5).unwrap().is_none());
+            }
+            let prepared = loader.step(&mut guest_room, w, 5).unwrap().unwrap();
+            let mut net = prepared.into_network();
+            net.enable_dedicated_starts();
+            client_duels.push(net);
+        }
+        let duel = Duel::from_map_arena(&mut world, Rules::DUEL, count, 0, 0, &bsp, &props).unwrap();
+        let mut round = Round::new(duel, count, 0, tickets, 77 + count as u32);
+
+        // Countdown handshake for all N clients
+        let mut now_ms = 0u32;
+        for _ in 0..play::COUNTDOWN_TICKS {
+            now_ms += 33;
+            if let Step::Send(beacons) = round.step() {
+                for i in 0..count {
+                    let pkt = beacons[i].unwrap();
+                    start = pkt.start;
+                    let wire = pkt.encode(tickets[i].unwrap(), &mut buf).unwrap();
+                    let guest_t = LoadTicket { seat: Seat::Guest, ..tickets[i].unwrap() };
+                    let decoded = play::Packet::decode(guest_t, wire).unwrap();
+                    use halo_net::play::Driver;
+                    client_duels[i].receive(now_ms, decoded);
+                    if let Ok(Some(ack)) = client_duels[i].step(now_ms, Movement::default()) {
+                        let ack_wire = ack.encode(guest_t, &mut buf).unwrap();
+                        if let Some(pong) = round.receive(i, ack_wire) {
+                            let pw = pong.encode(tickets[i].unwrap(), &mut buf).unwrap();
+                            let dp = play::Packet::decode(guest_t, pw).unwrap();
+                            client_duels[i].receive(now_ms + 10, dp);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify distinct spawns across all N clients and smooth 60-tick run
+        assert!(matches!(round.step(), Step::Send(_)));
+        for tick in 0..60u32 {
+            now_ms += 33;
+            if tick == 30 {
+                // Mid-match disconnect of the last seat: >= 2 remain so match MUST continue!
+                assert!(round.drop_seat(count - 1));
+                assert_eq!(round.active_count(), count - 1);
+            }
+            for i in 0..count {
+                if (round.active_mask() & (1 << i)) == 0 {
+                    continue;
+                }
+                let guest_t = LoadTicket { seat: Seat::Guest, ..tickets[i].unwrap() };
+                use halo_net::play::Driver;
+                let mv = Movement {
+                    forward: if i % 2 == 0 { 64 } else { -64 },
+                    fire: tick % 10 == 0,
+                    ..Movement::default()
+                };
+                if let Ok(Some(inp)) = client_duels[i].step(now_ms, mv) {
+                    let wire = inp.encode(guest_t, &mut buf).unwrap();
+                    round.receive(i, wire);
+                }
+            }
+            match round.step() {
+                Step::Abort => panic!("round with {count} players aborted unexpectedly at tick {tick}"),
+                Step::Send(snaps) => {
+                    for i in 0..count {
+                        if (round.active_mask() & (1 << i)) == 0 {
+                            assert!(snaps[i].is_none());
+                            continue;
+                        }
+                        let pkt = snaps[i].unwrap();
+                        let wire = pkt.encode(tickets[i].unwrap(), &mut buf).unwrap();
+                        assert!(wire.len() <= play::MAX_BYTES);
+                        let guest_t = LoadTicket { seat: Seat::Guest, ..tickets[i].unwrap() };
+                        let decoded = play::Packet::decode(guest_t, wire).unwrap();
+                        use halo_net::play::Driver;
+                        client_duels[i].receive(now_ms, decoded);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Verify remaining clients see active_mask updated & disconnected seat inactive!
+        assert_eq!(client_duels[0].player_count(), count);
+        assert_eq!(client_duels[0].local_seat(), 0);
+        assert_eq!(client_duels[1].local_seat(), 1);
+        assert!(!client_duels[0].world().bipeds[count - 1].active);
+        assert!(client_duels[0].world().bipeds[0].active);
+        assert!(client_duels[0].world().bipeds[1].active);
+        assert_ne!(start, 0);
     }
 }
 
@@ -280,6 +487,7 @@ fn live_pair() {
         format!("127.0.0.1:{port}"),
         PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         Rules::DUEL,
+        2,
     )
     .unwrap();
 }

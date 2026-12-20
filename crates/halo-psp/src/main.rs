@@ -1742,7 +1742,9 @@ unsafe fn psp_main_inner() {
                         });
                         if !still_valid {
                             let msg = menu.lobby().and_then(|r| {
-                                if r.last_result().is_some() {
+                                if r.last_result().is_some()
+                                    || r.arena_roster().is_some_and(|a| a.last_winner != u8::MAX)
+                                {
                                     Some("ROUND COMPLETE")
                                 } else {
                                     r.load_failure().map(halo_menu::lobby::network::load_failure_message)
@@ -1967,7 +1969,12 @@ unsafe fn psp_main_inner() {
                     let old = core::mem::replace(&mut duel_session, mp_session::DuelSession::Idle);
                     if let mp_session::DuelSession::WaitingConfirm { mut duel, ticket } = old {
                         if menu.server.active { duel.enable_dedicated_starts(); }
-                        hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
+                        if let Some(ar) = menu.lobby().and_then(|r| r.arena_roster()) {
+                            duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
+                            hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
+                        } else {
+                            hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
+                        }
                         duel_session = mp_session::DuelSession::Playing {
                             duel,
                             ticket,
@@ -4035,12 +4042,12 @@ unsafe fn psp_main_inner() {
                 }
                 let bpos = duel_overrides
                     .as_ref()
-                    .filter(|o| o.remote_idx == bi)
-                    .map_or(b.pos, |o| o.remote_pos);
+                    .and_then(|o| o.remote(bi))
+                    .map_or(b.pos, |r| r.pos);
                 let byaw = duel_overrides
                     .as_ref()
-                    .filter(|o| o.remote_idx == bi)
-                    .map_or(b.yaw, |o| o.remote_yaw);
+                    .and_then(|o| o.remote(bi))
+                    .map_or(b.yaw, |r| r.yaw);
                 let (sy, cy) = halo_sim::sim_sin_cos(byaw);
                 let wkind = if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) {
                     b.weapons[(b.active_weapon as usize).min(1)].kind as u8
@@ -4367,8 +4374,8 @@ unsafe fn psp_main_inner() {
                 if hb.active {
                     let hpos = duel_overrides
                         .as_ref()
-                        .filter(|o| o.remote_idx == hi)
-                        .map_or(hb.pos, |o| o.remote_pos);
+                        .and_then(|o| o.remote(hi))
+                        .map_or(hb.pos, |r| r.pos);
                     let (_, z_max, _, _, _, _) = hb.hit_capsule();
                     Some([hpos[0], hpos[1], hpos[2] + z_max + 0.16])
                 } else {
@@ -4390,7 +4397,13 @@ unsafe fn psp_main_inner() {
         };
         if !menu.is_open() {
             if let mp_session::DuelSession::Playing { duel, ticket, .. } = &duel_session {
-                hud::draw_duel_overlay(duel.phase(), duel.connection_slow(now_ms), ticket.seat);
+                hud::draw_duel_overlay(
+                    duel.phase(),
+                    duel.connection_slow(now_ms),
+                    ticket.seat,
+                    duel.is_arena(),
+                    duel.local_seat(),
+                );
             }
         }
         if !menu.is_open() && select_hold_ticks >= halo_sim::controls::HOLD_TICKS as u16 && world.mp_winner < 0 {

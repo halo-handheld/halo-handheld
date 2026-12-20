@@ -10,8 +10,62 @@ pub use content::{Capabilities, Manifest, Map, Maps};
 
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
-/// Shared by all platforms. Revision 12 carries per-sample look sensitivity in Movement.
-pub const SIMULATION_REVISION: u32 = 12;
+/// Shared by all platforms. Revision 13 adds 2..=6 player dedicated arena roster and snapshots.
+pub const SIMULATION_REVISION: u32 = 13;
+
+/// Maximum simultaneous human players supported by a dedicated arena server.
+pub const MAX_ARENA_PLAYERS: usize = 6;
+
+/// Complete dedicated-server lobby roster for 1..=6 connected players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaRoster {
+    pub count: u8,
+    pub max_players: u8,
+    pub local_seat: u8,
+    pub ready_mask: u8,
+    pub team_mask: u8,
+    pub slots: [PlayerProfile; MAX_ARENA_PLAYERS],
+    /// `u8::MAX` when no previous round result exists; otherwise FFA winning seat (`0..count`)
+    /// or Team Slayer winning team (`0` = Red, `1` = Blue).
+    pub last_winner: u8,
+    /// Per-seat kills (FFA) or `[red_kills, blue_kills, ...]` (Team Slayer) from the last round.
+    pub last_kills: [u16; MAX_ARENA_PLAYERS],
+}
+
+impl ArenaRoster {
+    pub const EMPTY: Self = Self {
+        count: 1,
+        max_players: MAX_ARENA_PLAYERS as u8,
+        local_seat: 0,
+        ready_mask: 0,
+        team_mask: 0,
+        slots: [PlayerProfile::DEFAULT; MAX_ARENA_PLAYERS],
+        last_winner: u8::MAX,
+        last_kills: [0; MAX_ARENA_PLAYERS],
+    };
+
+    pub fn valid(&self) -> bool {
+        (1..=MAX_ARENA_PLAYERS as u8).contains(&self.count)
+            && (2..=MAX_ARENA_PLAYERS as u8).contains(&self.max_players)
+            && self.count <= self.max_players
+            && self.local_seat < self.count
+            && (self.ready_mask >> self.count) == 0
+            && (self.team_mask >> self.count) == 0
+            && (self.last_winner == u8::MAX || self.last_winner < MAX_ARENA_PLAYERS as u8)
+    }
+
+    pub fn is_ready(&self, seat: usize) -> bool {
+        seat < self.count as usize && (self.ready_mask & (1 << seat)) != 0
+    }
+
+    pub fn team(&self, seat: usize) -> u8 {
+        if seat < self.count as usize && (self.team_mask & (1 << seat)) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
@@ -83,6 +137,7 @@ pub struct Lobby {
     guest_present: bool,
     ready: [bool; 2],
     profiles: [PlayerProfile; 2],
+    arena_roster: Option<ArenaRoster>,
     loading: bool,
     barrier: Option<load::Barrier>,
     failure: Option<LoadFailure>,
@@ -97,6 +152,7 @@ impl Lobby {
             guest_present: false,
             ready: [false; 2],
             profiles: [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT],
+            arena_roster: None,
             loading: false, barrier: None, failure: None, result: None,
         }
     }
@@ -108,6 +164,10 @@ impl Lobby {
     pub fn is_ready(&self, seat: Seat) -> bool { self.ready[seat as usize] }
     pub fn profile(&self, seat: Seat) -> PlayerProfile { self.profiles[seat as usize] }
     pub fn profiles(&self) -> [PlayerProfile; 2] { self.profiles }
+    pub fn arena_roster(&self) -> Option<ArenaRoster> { self.arena_roster }
+    pub fn set_arena_roster(&mut self, roster: Option<ArenaRoster>) {
+        self.arena_roster = roster;
+    }
     pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
         // A replacement in a persistent arena must never inherit the
         // previous occupant's win when the lobby redraws.
@@ -136,6 +196,14 @@ impl Lobby {
         self.result = Some(result);
     }
 
+    /// Server-side reopen after a dedicated 2..=6 player arena round completes.
+    pub fn finish_arena_round(&mut self, ticket: LoadTicket) {
+        if !self.load_status().is_some_and(|s| s.confirmed && s.ticket == ticket) {
+            return;
+        }
+        if ticket.seat == Seat::Host { self.invalidate(); }
+    }
+
     /// Call on an actual membership change. An occupied seat must be vacated
     /// before admitting a different peer, even if both use the same nickname.
     pub fn set_guest_present(&mut self, present: bool) {
@@ -144,6 +212,7 @@ impl Lobby {
             self.guest_present = present;
             if !present {
                 self.profiles[Seat::Guest as usize] = PlayerProfile::GUEST_DEFAULT;
+                self.arena_roster = None;
             }
             self.invalidate();
             if interrupted { self.failure = Some(LoadFailure::PeerLeft); }

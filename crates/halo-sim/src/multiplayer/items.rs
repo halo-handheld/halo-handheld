@@ -136,7 +136,7 @@ impl Items {
         state
     }
 
-    pub(super) fn accepts(&self, w: &World, state: &Pickups, players: &[Player; 2]) -> bool {
+    pub(super) fn accepts(&self, w: &World, state: &Pickups, players: &[Player]) -> bool {
         if self.len != state.count as usize || !state.valid() { return false; }
         for (i, rec) in self.records[..self.len].iter().enumerate() {
             match state.map[i] {
@@ -210,7 +210,7 @@ impl Items {
         }
     }
 
-    fn exchange(&mut self, w: &mut World, i: usize, id: usize, other_prompt: Option<u8>) {
+    fn exchange(&mut self, w: &mut World, i: usize, id: usize, protected_prompts: &[Option<u8>]) {
         let item = w.pickups[id];
         let b = &mut w.bipeds[i];
         let old = b.weapons[b.active_weapon as usize];
@@ -236,29 +236,46 @@ impl Items {
             id
         } else {
             // Bounded pool. Prefer vacant slots, then rotate replacements.
-            // Protect the other seat’s prompt for the duration of this tick.
-            let candidates = || (0..DROPS).map(|j| MAP_ITEMS + (self.recycle + j) % DROPS)
-                .filter(|&j| Some(j as u8) != other_prompt);
-            let dest = candidates().find(|&j| !w.pickups[j].active)
-                .unwrap_or_else(|| candidates().next().unwrap());
+            // Protect other seats' prompts for the duration of this tick.
+            let is_protected = |j: usize| {
+                protected_prompts
+                    .iter()
+                    .enumerate()
+                    .any(|(seat, p)| seat != i && *p == Some(j as u8))
+            };
+            let candidates = || (0..DROPS)
+                .map(|j| MAP_ITEMS + (self.recycle + j) % DROPS)
+                .filter(|&j| !is_protected(j));
+            let dest = candidates()
+                .find(|&j| !w.pickups[j].active)
+                .or_else(|| candidates().next())
+                .unwrap_or(MAP_ITEMS + self.recycle % DROPS);
             self.recycle = (dest + 1) % DROPS;
             dest
         };
         w.pickups[dest] = dropped;
     }
 
-    pub(super) fn step(&mut self, w: &mut World, humans: &mut [Human; 2],
-                       actions: [bool; 2], col: CollisionWorld<'_>) {
-        let before = humans[w.player_index].pickup.notice;
-        for h in humans.iter_mut() {
+    pub(super) fn step(
+        &mut self,
+        w: &mut World,
+        humans: &mut [Human],
+        actions: &[bool],
+        col: CollisionWorld<'_>,
+    ) {
+        use halo_net::play::MAX_PLAYERS;
+        let n = humans.len().min(MAX_PLAYERS);
+        let local_idx = w.player_index.min(n.saturating_sub(1));
+        let before = humans[local_idx].pickup.notice;
+        for h in humans[..n].iter_mut() {
             h.pickup.prompt = None;
             h.pickup.ticks = h.pickup.ticks.saturating_sub(1);
             if h.pickup.ticks == 0 { h.pickup.kind = 0; h.pickup.subtype = 0; }
         }
-        // Resolve both requests against one set of placements. A player can
-        // never collect the item just dropped by the other player this tick.
-        let mut distances = [[f32::INFINITY; SLOTS]; 2];
-        let mut nearest = [f32::INFINITY; 2];
+        // Resolve all requests against one set of placements. A player can
+        // never collect the item just dropped by another player this tick.
+        let mut distances = [[f32::INFINITY; SLOTS]; MAX_PLAYERS];
+        let mut nearest = [f32::INFINITY; MAX_PLAYERS];
         for id in self.ids() {
             let pk = &mut w.pickups[id];
             if id < self.len {
@@ -271,7 +288,7 @@ impl Items {
                 }
             }
             if !pk.active { continue; }
-            for i in 0..2 {
+            for i in 0..n {
                 let b = &w.bipeds[i];
                 if b.health <= 0. || !b.active { continue; }
                 let dx = pk.pos[0]-b.pos[0];
@@ -286,23 +303,40 @@ impl Items {
                 }
             }
         }
-        let requests = [0, 1].map(|i| if actions[i] { humans[i].pickup.prompt } else { None });
+        let mut requests = [None; MAX_PLAYERS];
+        let mut prompts_snap = [None; MAX_PLAYERS];
+        for i in 0..n {
+            prompts_snap[i] = humans[i].pickup.prompt;
+            if actions[i] {
+                requests[i] = humans[i].pickup.prompt;
+            }
+        }
         // Explicit swaps take precedence over automatic supply transfers.
-        // Nearest eligible seat wins. Equal distances alternate with the tick.
-        let tick = w.tick_count;
-        let order = |id: usize| {
-            let (a, b) = (distances[0][id], distances[1][id]);
-            if b < a || (a == b && tick & 1 == 1) { [1, 0] } else { [0, 1] }
-        };
-        let mut swaps = [false; 2];
+        // Nearest eligible seat wins. Equal distances rotate with the tick.
+        let tick = w.tick_count as usize;
+        let mut swaps = [false; MAX_PLAYERS];
         for id in self.ids() {
             if !w.pickups[id].active { continue; }
-            let seats = order(id);
-            if let Some(i) = seats.into_iter().find(|&i| requests[i] == Some(id as u8)) {
+            let mut order = [0usize; MAX_PLAYERS];
+            for k in 0..n {
+                order[k] = (tick + k) % n;
+            }
+            // Insertion sort seats by ascending distance to this pickup (preserving tick tie-break).
+            for a in 1..n {
+                let key = order[a];
+                let kd = distances[key][id];
+                let mut j = a;
+                while j > 0 && kd < distances[order[j - 1]][id] {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = key;
+            }
+            if let Some(&i) = order[..n].iter().find(|&&i| requests[i] == Some(id as u8)) {
                 swaps[i] = true;
                 continue;
             }
-            for i in seats {
+            for &i in &order[..n] {
                 if distances[i][id] > 0.95*0.95 { continue; }
                 if let Some((kind, sub, ticks)) = props::take_supply(&w.gameplay, &mut w.bipeds[i], &mut w.pickups[id]) {
                     if !w.pickups[id].active { self.retire(w, id); }
@@ -311,25 +345,29 @@ impl Items {
                 }
             }
         }
-        for i in 0..2 {
+        let mut any_swap = false;
+        for i in 0..n {
             if !swaps[i] { continue; }
+            any_swap = true;
             let id = requests[i].unwrap() as usize;
             let sub = w.pickups[id].subtype;
-            self.exchange(w, i, id, humans[1-i].pickup.prompt);
+            self.exchange(w, i, id, &prompts_snap[..n]);
             notice(&mut humans[i], 5, sub, 65);
         }
-        if swaps[0] || swaps[1] { w.ground_pickups(col); }
-        for (i, h) in humans.iter_mut().enumerate() {
+        if any_swap { w.ground_pickups(col); }
+        for (i, h) in humans[..n].iter_mut().enumerate() {
             let b = &w.bipeds[i];
-            if b.health <= 0. { h.pickup = PickupView { notice: h.pickup.notice, ..PickupView::default() }; }
+            if b.health <= 0. || !b.active {
+                h.pickup = PickupView { notice: h.pickup.notice, ..PickupView::default() };
+            }
             if let Some(id) = h.pickup.prompt {
-                if !w.pickups[id as usize].active || swaps[i]
-                    || (swaps[1-i] && requests[1-i] == Some(id)) {
+                let stolen = (0..n).any(|j| j != i && swaps[j] && requests[j] == Some(id));
+                if !w.pickups[id as usize].active || swaps[i] || stolen {
                     h.pickup.prompt = None;
                 }
             }
         }
-        show(w, humans[w.player_index].pickup, before);
+        show(w, humans[local_idx].pickup, before);
     }
 }
 

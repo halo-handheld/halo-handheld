@@ -14,13 +14,13 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{Bots, LoadFailure, LoadStage, Rules};
+use super::{ArenaRoster, Bots, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
 pub const VERSION: u8 = 1;
 const HEADER: usize = 24;
-pub const MAX_PACKET: usize = HEADER + 32;
+pub const MAX_PACKET: usize = HEADER + 104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -55,6 +55,12 @@ pub enum Message {
     Reject(Refusal),
     Load { round: u32, digest: u32, rules: Rules },
     Progress { round: u32, digest: u32, stage: LoadStage },
+    Roster {
+        rules: Rules,
+        host_ready: bool,
+        guest_ready: bool,
+        roster: ArenaRoster,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +168,26 @@ impl Packet {
                 };
                 (9, 9)
             }
+            Message::Roster { rules, host_ready, guest_ready, roster } => {
+                if !roster.valid() { return Err(Error::Fields); }
+                data[..5].copy_from_slice(&write_rules(rules)?);
+                data[5] = host_ready as u8 | ((guest_ready as u8) << 1);
+                data[6] = roster.count;
+                data[7] = roster.max_players;
+                data[8] = roster.local_seat;
+                data[9] = roster.ready_mask;
+                data[10] = roster.team_mask;
+                data[11] = roster.last_winner;
+                for (i, prof) in roster.slots.iter().enumerate() {
+                    let off = 12 + i * 13;
+                    data[off..off + 13].copy_from_slice(&prof.to_wire());
+                }
+                for (i, &k) in roster.last_kills.iter().enumerate() {
+                    let off = 90 + i * 2;
+                    data[off..off + 2].copy_from_slice(&k.to_le_bytes());
+                }
+                (10, 102)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -238,7 +264,37 @@ impl Packet {
                     _ => return Err(Error::Fields),
                 },
             },
-            (1..=9, _) => return Err(Error::Length),
+            (10, 102) => {
+                if data[5] & !3 != 0 { return Err(Error::Fields); }
+                let mut slots = [PlayerProfile::DEFAULT; MAX_ARENA_PLAYERS];
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    let off = 12 + i * 13;
+                    *slot = PlayerProfile::from_wire(&data[off..off + 13]).ok_or(Error::Fields)?;
+                }
+                let mut last_kills = [0u16; MAX_ARENA_PLAYERS];
+                for (i, k) in last_kills.iter_mut().enumerate() {
+                    let off = 90 + i * 2;
+                    *k = u16::from_le_bytes([data[off], data[off + 1]]);
+                }
+                let roster = ArenaRoster {
+                    count: data[6],
+                    max_players: data[7],
+                    local_seat: data[8],
+                    ready_mask: data[9],
+                    team_mask: data[10],
+                    slots,
+                    last_winner: data[11],
+                    last_kills,
+                };
+                if !roster.valid() { return Err(Error::Fields); }
+                Message::Roster {
+                    rules: read_rules(data)?,
+                    host_ready: data[5] & 1 != 0,
+                    guest_ready: data[5] & 2 != 0,
+                    roster,
+                }
+            }
+            (1..=10, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

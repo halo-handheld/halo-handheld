@@ -291,6 +291,9 @@ impl<B: Backend> Network<B> {
             Step::Prepare => {
                 let mut manifest = self.backend.prepare()?;
                 manifest.profile = menu.profile;
+                if view.dedicated {
+                    manifest.capabilities = halo_net::lobby::Capabilities::ARENA;
+                }
                 if manifest.available() == 0 { return Err("NO COMPATIBLE MAPS"); }
                 if manifest.simulation == 0 { return Err("INCOMPATIBLE BUILD"); }
                 view.page = Page::Opening;

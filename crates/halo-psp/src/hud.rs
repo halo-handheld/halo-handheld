@@ -27,23 +27,44 @@ use pack_format::campaign::{MP_COLOR_COUNT, MP_COLOR_NAMES, PlayerProfile};
 use pack_format::hud_pack::HudSpriteId;
 
 static mut LOCAL_PROFILE: PlayerProfile = PlayerProfile::DEFAULT;
-static mut DUEL_PROFILES: [PlayerProfile; 2] = [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT];
+static mut ARENA_PROFILES: [PlayerProfile; 6] = [
+    PlayerProfile::DEFAULT,
+    PlayerProfile::GUEST_DEFAULT,
+    PlayerProfile::DEFAULT,
+    PlayerProfile::DEFAULT,
+    PlayerProfile::DEFAULT,
+    PlayerProfile::DEFAULT,
+];
+static mut ARENA_PLAYER_COUNT: usize = 2;
 
-/// Update active player profile names/colors displayed in HUD nametags, scoreboards, and countdowns.
+/// Update active player profile names/colors displayed in HUD nametags, scoreboards, and countdowns (1v1 Ad Hoc).
 pub fn set_mp_profiles(local: PlayerProfile, duel: Option<[PlayerProfile; 2]>) {
     unsafe {
         *core::ptr::addr_of_mut!(LOCAL_PROFILE) = local;
         if let Some(dp) = duel {
-            *core::ptr::addr_of_mut!(DUEL_PROFILES) = dp;
+            let arr = &mut *core::ptr::addr_of_mut!(ARENA_PROFILES);
+            arr[0] = dp[0];
+            arr[1] = dp[1];
+            *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = 2;
         }
     }
 }
 
-fn mp_seat_name(bi: usize, is_ad_hoc_duel: bool, player_index: usize, name_id: u8) -> &'static str {
+/// Update active 2..=6 player profiles for a dedicated arena session.
+pub fn set_mp_arena_profiles(local: PlayerProfile, count: usize, profiles: [PlayerProfile; 6]) {
+    unsafe {
+        *core::ptr::addr_of_mut!(LOCAL_PROFILE) = local;
+        *core::ptr::addr_of_mut!(ARENA_PROFILES) = profiles;
+        *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = count.clamp(2, 6);
+    }
+}
+
+fn mp_seat_name(bi: usize, is_net_mp: bool, player_index: usize, name_id: u8) -> &'static str {
     use pack_format::campaign::MP_BOT_NAMES;
     unsafe {
-        if is_ad_hoc_duel && bi < 2 {
-            (*core::ptr::addr_of!(DUEL_PROFILES))[bi].as_str()
+        let count = *core::ptr::addr_of!(ARENA_PLAYER_COUNT);
+        if is_net_mp && bi < count {
+            (*core::ptr::addr_of!(ARENA_PROFILES))[bi].as_str()
         } else if bi == player_index {
             (*core::ptr::addr_of!(LOCAL_PROFILE)).as_str()
         } else {
@@ -749,13 +770,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 let sy = 136.0 - (y / (z * hty)) * 136.0;
                 if sx >= -30.0 && sx <= 510.0 && sy >= 18.0 && sy <= 254.0 {
                     use pack_format::campaign::MP_BOT_NAMES;
-                    let is_ad_hoc_duel = world.mp_config.team1_bots == 0
+                    let is_net_mp = world.mp_config.team1_bots == 0
                         && world.mp_config.team2_bots == 0
-                        && world.bipeds[0].is_player
-                        && world.bipeds[1].is_player;
-                    let hover_name = if is_ad_hoc_duel {
-                        let remote_idx = 1usize.saturating_sub(world.player_index);
-                        mp_seat_name(remote_idx, true, world.player_index, world.reticle_hover_name_id)
+                        && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
+                    let hi = world.reticle_hover_biped_idx as usize;
+                    let hover_name = if is_net_mp && hi < 6 {
+                        mp_seat_name(hi, true, world.player_index, world.reticle_hover_name_id)
                     } else {
                         MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
                     };
@@ -1479,8 +1499,18 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     // Collect & sort active MP combatants by kills descending, then deaths ascending
     let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
+    let is_net_mp = world.mp_config.team1_bots == 0
+        && world.mp_config.team2_bots == 0
+        && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
+    let net_count = unsafe { *core::ptr::addr_of!(ARENA_PLAYER_COUNT) };
     for i in 0..halo_sim::MAX_BIPEDS {
-        if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0) && rcnt < rows.len() {
+        let include_left_human = is_net_mp
+            && i < net_count
+            && world.bipeds[i].is_player
+            && (world.bipeds[i].kills > 0 || world.bipeds[i].deaths > 0);
+        if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0 || include_left_human)
+            && rcnt < rows.len()
+        {
             rows[rcnt] = i;
             rcnt += 1;
         }
@@ -1526,10 +1556,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     sys::sceGuEnable(GuState::CullFace);
 
     let cfg = world.mp_config;
-    let is_ad_hoc_duel = cfg.team1_bots == 0
-        && cfg.team2_bots == 0
-        && world.bipeds[0].is_player
-        && world.bipeds[1].is_player;
+    let is_ad_hoc_duel = is_net_mp;
     let mut hdr = StackBuf::<64>::new();
     if cfg.mode == MpMode::TeamSlayer {
         let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
@@ -1544,8 +1571,10 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let widx = world.mp_winner as usize;
         let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
         let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
-    } else if is_ad_hoc_duel {
+    } else if is_ad_hoc_duel && rcnt <= 2 {
         let _ = write!(hdr, "1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
+    } else if is_ad_hoc_duel {
+        let _ = write!(hdr, "ARENA SLAYER   SCORE LIMIT: {}", cfg.score_limit);
     } else {
         let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
     }
@@ -1597,6 +1626,8 @@ pub unsafe fn draw_duel_overlay(
     phase: halo_sim::multiplayer::PlayPhase,
     slow: bool,
     seat: halo_net::lobby::Seat,
+    is_arena: bool,
+    local_seat: usize,
 ) {
     use halo_sim::multiplayer::PlayPhase;
     match phase {
@@ -1623,16 +1654,16 @@ pub unsafe fn draw_duel_overlay(
                     let _ = write!(msg, "STARTING MATCH...");
                 }
                 _ => {
-                    let _ = write!(msg, "SYNCING WITH PEER...");
+                    let _ = write!(msg, "{}", if is_arena { "SYNCING WITH SERVER..." } else { "SYNCING WITH PEER..." });
                 }
             }
             let mw = measure_text(msg.as_str(), false);
             draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
-            let seat_idx = seat as usize;
-            let p_prof = unsafe { DUEL_PROFILES[seat_idx.min(1)] };
+            let seat_idx = if is_arena { local_seat.min(5) } else { (seat as usize).min(1) };
+            let p_prof = unsafe { (*core::ptr::addr_of!(ARENA_PROFILES))[seat_idx] };
             let col_name = MP_COLOR_NAMES[(p_prof.ffa_color as usize) % MP_COLOR_COUNT];
             let mut role = StackBuf::<48>::new();
-            if seat == halo_net::lobby::Seat::Host {
+            if !is_arena && seat == halo_net::lobby::Seat::Host {
                 let _ = write!(role, "{} (HOST)  -  {}", p_prof.as_str(), col_name);
             } else {
                 let _ = write!(role, "{}  -  {}", p_prof.as_str(), col_name);

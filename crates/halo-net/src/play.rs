@@ -1,21 +1,35 @@
 //! Duel channel. Each round has one host-selected start tick.
 //! Input and snapshot ticks double as sequence numbers. Addresses and clocks
 //! never cross this boundary. Integers and finite binary32 values are LE.
-use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat};
+use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat, MAX_ARENA_PLAYERS};
+use pack_format::campaign::MpMode;
 
 const MAGIC: &[u8; 4] = b"HPGM";
 const VERSION: u8 = 1;
 const HEADER: usize = 32;
+pub const MAX_PLAYERS: usize = MAX_ARENA_PLAYERS;
 pub mod effects;
 use effects::Effects;
 pub mod pickups;
 pub mod projectiles;
-use projectiles::Projectiles;
+use projectiles::{ArenaProjectiles, Projectiles};
 use pickups::{PickupView, Pickups};
 const PLAYER: usize = 89;
+pub const REMOTE_PLAYER_BYTES: usize = 48;
 const BASE: usize = 5 + 2 * PLAYER;
+const ARENA_HEADER: usize = 8;
 pub const MAX_BYTES: usize = 1200;
 const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES + 15 <= MAX_BYTES);
+const _: () = assert!(
+    HEADER
+        + ARENA_HEADER
+        + PLAYER
+        + (MAX_PLAYERS - 1) * REMOTE_PLAYER_BYTES
+        + pickups::MAX_BYTES
+        + projectiles::ARENA_MAX_BYTES
+        + 16
+        <= MAX_BYTES
+);
 const _: () = assert!(MAX_BYTES <= crate::transport::RECEIVE_CAP);
 pub const COUNTDOWN_TICKS: u32 = 90;
 pub const BEACON_INTERVAL: u32 = 6;
@@ -164,6 +178,322 @@ pub struct Player {
     pub throw_anim_ticks: u8,
 }
 
+/// Compact 48-byte snapshot for a remote player in a 2..=6 player dedicated arena match.
+/// Position stays exact `f32` for crisp hit-capsule/interpolation alignment while orientation,
+/// velocity, health, shield, and timers are packed cleanly with strict wire validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RemotePlayer {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub shield: f32,
+    pub grounded: bool,
+    pub ladder: bool,
+    pub crouching: bool,
+    pub respawn: Option<u16>,
+    pub deaths: u16,
+    pub kills: u16,
+    pub death_ticks: u16,
+    pub melee_cooldown: u8,
+    pub anim_clip: u8,
+    pub anim_phase: f32,
+    pub active_weapon_slot: u8,
+    pub active_weapon_kind: u8,
+    pub shots: Shots,
+    pub reload_timer: u8,
+    pub fire_anim_ticks: u8,
+    pub hit_flash_ticks: u8,
+    pub shield_depleted_ticks: u8,
+    pub throw_anim_ticks: u8,
+}
+
+impl RemotePlayer {
+    pub fn from_player(p: Player) -> Self {
+        let slot = (p.inventory.active as usize).min(1);
+        Self {
+            position: p.position,
+            velocity: p.velocity,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            health: p.health,
+            shield: p.shield,
+            grounded: p.grounded,
+            ladder: p.ladder,
+            crouching: p.crouching,
+            respawn: p.respawn,
+            deaths: p.deaths,
+            kills: p.kills,
+            death_ticks: p.death_ticks,
+            melee_cooldown: p.melee_cooldown,
+            anim_clip: p.anim_clip,
+            anim_phase: p.anim_phase,
+            active_weapon_slot: slot as u8,
+            active_weapon_kind: p.inventory.slots[slot].kind,
+            shots: p.shots,
+            reload_timer: p.reload_timer,
+            fire_anim_ticks: p.fire_anim_ticks,
+            hit_flash_ticks: p.hit_flash_ticks,
+            shield_depleted_ticks: p.shield_depleted_ticks,
+            throw_anim_ticks: p.throw_anim_ticks,
+        }
+    }
+
+    pub fn to_player(self) -> Player {
+        let mut inv = Inventory::default();
+        inv.active = self.active_weapon_slot & 1;
+        inv.slots[0].kind = pack_format::prop_pack::WEAP_SUB_AR;
+        inv.slots[1].kind = pack_format::prop_pack::WEAP_SUB_PISTOL;
+        inv.slots[inv.active as usize].kind = self.active_weapon_kind;
+        Player {
+            position: self.position,
+            velocity: self.velocity,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            health: self.health,
+            shield: self.shield,
+            grounded: self.grounded,
+            ladder: self.ladder,
+            crouching: self.crouching,
+            respawn: self.respawn,
+            deaths: self.deaths,
+            kills: self.kills,
+            death_ticks: self.death_ticks,
+            melee_cooldown: self.melee_cooldown,
+            anim_clip: self.anim_clip,
+            anim_phase: self.anim_phase,
+            inventory: inv,
+            shots: self.shots,
+            reload_timer: self.reload_timer,
+            fire_anim_ticks: self.fire_anim_ticks,
+            hit_flash_ticks: self.hit_flash_ticks,
+            shield_depleted_ticks: self.shield_depleted_ticks,
+            throw_anim_ticks: self.throw_anim_ticks,
+            ..Player::default()
+        }
+    }
+
+    fn wrap_pi(angle: f32) -> f32 {
+        use core::f32::consts::{PI, TAU};
+        let mut a = angle % TAU;
+        if a > PI {
+            a -= TAU;
+        } else if a < -PI {
+            a += TAU;
+        }
+        a
+    }
+
+    fn write(self, dst: &mut [u8]) {
+        use core::f32::consts::PI;
+        for (out, v) in dst[..12].chunks_exact_mut(4).zip(self.position) {
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+        for (out, v) in dst[12..18].chunks_exact_mut(2).zip(self.velocity) {
+            let q = (v * 64.0).clamp(-32767.0, 32767.0) as i16;
+            out.copy_from_slice(&q.to_le_bytes());
+        }
+        let yaw_q = (Self::wrap_pi(self.yaw) * (32767.0 / PI)).clamp(-32767.0, 32767.0) as i16;
+        let pitch_q = (self.pitch * 16384.0).clamp(-22610.0, 22610.0) as i16;
+        let health_q = if self.health <= 0.0 {
+            0u16
+        } else {
+            ((self.health * 32.0).clamp(1.0, 32768.0)) as u16
+        };
+        let shield_q = if self.shield <= 0.0 {
+            0u16
+        } else {
+            ((self.shield * 32.0).clamp(1.0, 32768.0)) as u16
+        };
+        dst[18..20].copy_from_slice(&yaw_q.to_le_bytes());
+        dst[20..22].copy_from_slice(&pitch_q.to_le_bytes());
+        dst[22..24].copy_from_slice(&health_q.to_le_bytes());
+        dst[24..26].copy_from_slice(&shield_q.to_le_bytes());
+        dst[26] = self.grounded as u8
+            | ((self.ladder as u8) << 1)
+            | ((self.crouching as u8) << 2)
+            | ((self.active_weapon_slot & 1) << 3);
+        dst[27] = self.active_weapon_kind;
+        dst[28..30].copy_from_slice(&self.kills.to_le_bytes());
+        dst[30..32].copy_from_slice(&self.deaths.to_le_bytes());
+        dst[32] = self.respawn.map_or(u8::MAX, |r| r.min(90) as u8);
+        dst[33..35].copy_from_slice(&self.death_ticks.to_le_bytes());
+        dst[35] = self.anim_clip;
+        let phase_q = (self.anim_phase * 32.0).clamp(0.0, 32000.0) as u16;
+        dst[36..38].copy_from_slice(&phase_q.to_le_bytes());
+        dst[38..40].copy_from_slice(&self.shots.fired.to_le_bytes());
+        dst[40..42].copy_from_slice(&self.shots.hits.to_le_bytes());
+        dst[42] = self.shots.last_kind;
+        dst[43] = self.fire_anim_ticks;
+        dst[44] = self.hit_flash_ticks;
+        dst[45] = self.shield_depleted_ticks;
+        let packed: u16 = (self.melee_cooldown as u16 & 31)
+            | (((self.throw_anim_ticks as u16) & 15) << 5)
+            | (((self.reload_timer as u16) & 127) << 9);
+        dst[46..48].copy_from_slice(&packed.to_le_bytes());
+    }
+
+    fn read(src: &[u8], active: bool) -> Option<Self> {
+        use core::f32::consts::PI;
+        if src.len() < REMOTE_PLAYER_BYTES {
+            return None;
+        }
+        let float = |i| f32::from_bits(word(src, i));
+        let u16_at = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
+        let i16_at = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
+        if src[26] & !15 != 0 {
+            return None;
+        }
+        let respawn = match src[32] {
+            u8::MAX => None,
+            v @ 0..=90 => Some(v as u16),
+            _ => return None,
+        };
+        let packed = u16_at(46);
+        let p = Self {
+            position: [float(0), float(4), float(8)],
+            velocity: [
+                i16_at(12) as f32 / 64.0,
+                i16_at(14) as f32 / 64.0,
+                i16_at(16) as f32 / 64.0,
+            ],
+            yaw: (i16_at(18) as f32) * (PI / 32767.0),
+            pitch: (i16_at(20) as f32) / 16384.0,
+            health: (u16_at(22) as f32) / 32.0,
+            shield: (u16_at(24) as f32) / 32.0,
+            grounded: src[26] & 1 != 0,
+            ladder: src[26] & 2 != 0,
+            crouching: src[26] & 4 != 0,
+            active_weapon_slot: (src[26] >> 3) & 1,
+            active_weapon_kind: src[27],
+            kills: u16_at(28),
+            deaths: u16_at(30),
+            respawn,
+            death_ticks: u16_at(33),
+            anim_clip: src[35],
+            anim_phase: (u16_at(36) as f32) / 32.0,
+            shots: Shots {
+                fired: u16_at(38),
+                hits: u16_at(40),
+                last_kind: src[42],
+            },
+            fire_anim_ticks: src[43],
+            hit_flash_ticks: src[44],
+            shield_depleted_ticks: src[45],
+            melee_cooldown: (packed & 31) as u8,
+            throw_anim_ticks: ((packed >> 5) & 15) as u8,
+            reload_timer: ((packed >> 9) & 127) as u8,
+        };
+        let life_ok = if active {
+            (p.health == 0.0) == p.respawn.is_some()
+        } else {
+            p.health == 0.0 && p.respawn.is_none()
+        };
+        if !valid_kind(p.active_weapon_kind)
+            || !valid_kind(p.shots.last_kind)
+            || p.melee_cooldown > 20
+            || p.throw_anim_ticks > 15
+            || p.reload_timer > 125
+            || p.fire_anim_ticks > 12
+            || p.hit_flash_ticks > 22
+            || p.shield_depleted_ticks > 52
+            || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD
+            || !(0.0..=1000.0).contains(&p.anim_phase)
+            || !p.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.0)
+            || !(-1.38..=1.38).contains(&p.pitch)
+            || !(0.0..=1024.0).contains(&p.health)
+            || !(0.0..=1024.0).contains(&p.shield)
+            || !life_ok
+        {
+            return None;
+        }
+        Some(p)
+    }
+}
+
+/// Immutable totals from the winning dedicated arena snapshot (2..=6 players).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaRoundResult {
+    pub round: u32,
+    pub tick: u32,
+    pub player_count: u8,
+    /// FFA: winning seat `0..player_count`; Team Slayer: winning team (`0` = Red, `1` = Blue).
+    pub winner: u8,
+    pub kills: [u16; MAX_PLAYERS],
+    pub deaths: [u16; MAX_PLAYERS],
+}
+
+impl ArenaRoundResult {
+    pub fn from_totals(
+        ticket: LoadTicket,
+        tick: u32,
+        player_count: u8,
+        team_mask: u8,
+        kills: [u16; MAX_PLAYERS],
+        deaths: [u16; MAX_PLAYERS],
+    ) -> Option<Self> {
+        if !(2..=MAX_PLAYERS as u8).contains(&player_count) {
+            return None;
+        }
+        let n = player_count as usize;
+        if kills[n..].iter().any(|&v| v != 0) || deaths[n..].iter().any(|&v| v != 0) {
+            return None;
+        }
+        let total_kills: u32 = kills[..n].iter().map(|&v| v as u32).sum();
+        let total_deaths: u32 = deaths[..n].iter().map(|&v| v as u32).sum();
+        if total_deaths < total_kills {
+            return None;
+        }
+        let limit = ticket.rules.score_limit;
+        let winner = if ticket.rules.mode == MpMode::TeamSlayer {
+            let mut red = 0u32;
+            let mut blue = 0u32;
+            for i in 0..n {
+                if (team_mask & (1 << i)) != 0 {
+                    blue += kills[i] as u32;
+                } else {
+                    red += kills[i] as u32;
+                }
+            }
+            if red >= limit as u32 && red > blue {
+                0
+            } else if blue >= limit as u32 && blue > red {
+                1
+            } else {
+                return None;
+            }
+        } else {
+            let mut best_seat = None;
+            let mut best_kills = 0u16;
+            let mut tie = false;
+            for (i, &k) in kills[..n].iter().enumerate() {
+                if k >= limit {
+                    if best_seat.is_none() || k > best_kills {
+                        best_seat = Some(i as u8);
+                        best_kills = k;
+                        tie = false;
+                    } else if k == best_kills {
+                        tie = true;
+                    }
+                }
+            }
+            if tie {
+                return None;
+            }
+            best_seat?
+        };
+        Some(Self {
+            round: ticket.round,
+            tick,
+            player_count,
+            winner,
+            kills,
+            deaths,
+        })
+    }
+}
+
 /// Immutable totals from the winning snapshot. These values never represent
 /// increments. Winner is derived from the agreed score limit, never a vote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +532,35 @@ pub enum Body {
         projectiles: Projectiles, effects: Effects,
     },
     ResultAck { kills: [u16; 2], deaths: [u16; 2] },
+    /// Dedicated 2..=6 player arena countdown beacon with full validated Slayer start rows.
+    ArenaCountdown {
+        local_seat: u8,
+        player_count: u8,
+        active_mask: u8,
+        team_mask: u8,
+        starts: [u8; MAX_PLAYERS],
+    },
+    /// Dedicated 2..=6 player arena snapshot: bit-exact `Player` for `local_seat`
+    /// plus compact `RemotePlayer` entries for every other seat `0..player_count`.
+    ArenaSnapshot {
+        accepted: Option<u32>,
+        local_seat: u8,
+        player_count: u8,
+        active_mask: u8,
+        team_mask: u8,
+        local: Player,
+        remotes: [Option<RemotePlayer>; MAX_PLAYERS],
+        pickups: Pickups,
+        projectiles: ArenaProjectiles,
+        effects: Effects,
+    },
+    /// Dedicated 2..=6 player final scoreboard echo from client to server.
+    ArenaResultAck {
+        player_count: u8,
+        winner: u8,
+        kills: [u16; MAX_PLAYERS],
+        deaths: [u16; MAX_PLAYERS],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,6 +696,70 @@ impl Packet {
                 let offset = offset + projectiles.write(&mut data[offset..])?;
                 (4, offset + effects.write(&mut data[offset..]))
             }
+            Body::ArenaCountdown { local_seat, player_count, active_mask, team_mask, starts } => {
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
+                    return None;
+                }
+                if (active_mask >> player_count) != 0 || (team_mask >> player_count) != 0 {
+                    return None;
+                }
+                if starts[..player_count as usize].iter().any(|&s| s as usize >= pack_format::slayer::MAX_STARTS) {
+                    return None;
+                }
+                data[0] = local_seat;
+                data[1] = player_count;
+                data[2] = active_mask;
+                data[3] = team_mask;
+                data[4..4 + MAX_PLAYERS].copy_from_slice(&starts);
+                (7, 4 + MAX_PLAYERS)
+            }
+            Body::ArenaSnapshot {
+                accepted, local_seat, player_count, active_mask, team_mask,
+                local, remotes, pickups, projectiles, effects,
+            } => {
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
+                    return None;
+                }
+                if (active_mask >> player_count) != 0 || (team_mask >> player_count) != 0 {
+                    return None;
+                }
+                data[0] = (accepted.is_some() as u8)
+                    | ((local_seat & 7) << 1)
+                    | ((player_count & 7) << 4);
+                data[1] = active_mask;
+                data[2] = team_mask;
+                data[3] = 0;
+                data[4..8].copy_from_slice(&accepted.unwrap_or(0).to_le_bytes());
+                local.write(&mut data[ARENA_HEADER..ARENA_HEADER + PLAYER]);
+                let mut offset = ARENA_HEADER + PLAYER;
+                for seat in 0..player_count as usize {
+                    if seat == local_seat as usize {
+                        continue;
+                    }
+                    let remote = remotes[seat]?;
+                    remote.write(&mut data[offset..offset + REMOTE_PLAYER_BYTES]);
+                    offset += REMOTE_PLAYER_BYTES;
+                }
+                offset += pickups.write(&mut data[offset..])?;
+                offset += projectiles.write(&mut data[offset..])?;
+                (8, offset + effects.write(&mut data[offset..]))
+            }
+            Body::ArenaResultAck { player_count, winner, kills, deaths } => {
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count) || winner >= MAX_PLAYERS as u8 {
+                    return None;
+                }
+                data[0] = player_count;
+                data[1] = winner;
+                for (i, &k) in kills.iter().enumerate() {
+                    let off = 2 + i * 2;
+                    data[off..off + 2].copy_from_slice(&k.to_le_bytes());
+                }
+                for (i, &d) in deaths.iter().enumerate() {
+                    let off = 2 + MAX_PLAYERS * 2 + i * 2;
+                    data[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                }
+                (9, 2 + MAX_PLAYERS * 4)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -406,6 +829,101 @@ impl Packet {
                 let deaths = [read(4), read(6)];
                 RoundResult::from_totals(ticket, tick, kills, deaths)?;
                 Body::ResultAck { kills, deaths }
+            }
+            (Seat::Guest, 7, 10) if tick < COUNTDOWN_TICKS => {
+                let local_seat = data[0];
+                let player_count = data[1];
+                let active_mask = data[2];
+                let team_mask = data[3];
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count)
+                    || local_seat >= player_count
+                    || (active_mask >> player_count) != 0
+                    || (team_mask >> player_count) != 0
+                {
+                    return None;
+                }
+                let mut starts = [0u8; MAX_PLAYERS];
+                starts.copy_from_slice(&data[4..10]);
+                if starts[..player_count as usize].iter().any(|&s| s as usize >= pack_format::slayer::MAX_STARTS) {
+                    return None;
+                }
+                Body::ArenaCountdown { local_seat, player_count, active_mask, team_mask, starts }
+            }
+            (Seat::Guest, 8, n) if n >= ARENA_HEADER + PLAYER + REMOTE_PLAYER_BYTES + 12 => {
+                if data[0] & 0x80 != 0 || data[3] != 0 {
+                    return None;
+                }
+                let has_acc = data[0] & 1;
+                let local_seat = (data[0] >> 1) & 7;
+                let player_count = (data[0] >> 4) & 7;
+                let active_mask = data[1];
+                let team_mask = data[2];
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count)
+                    || local_seat >= player_count
+                    || (active_mask >> player_count) != 0
+                    || (team_mask >> player_count) != 0
+                {
+                    return None;
+                }
+                let accepted = match (has_acc, word(data, 4)) {
+                    (0, 0) => None,
+                    (1, t) if newer(tick, t) => Some(t),
+                    _ => return None,
+                };
+                let local = Player::read(&data[ARENA_HEADER..ARENA_HEADER + PLAYER])?;
+                let mut offset = ARENA_HEADER + PLAYER;
+                let remotes_bytes = (player_count as usize - 1) * REMOTE_PLAYER_BYTES;
+                if offset + remotes_bytes + 12 > n {
+                    return None;
+                }
+                let mut remotes = [None; MAX_PLAYERS];
+                let mut kills = [0u16; MAX_PLAYERS];
+                let mut deaths = [0u16; MAX_PLAYERS];
+                kills[local_seat as usize] = local.kills;
+                deaths[local_seat as usize] = local.deaths;
+                for seat in 0..player_count as usize {
+                    if seat == local_seat as usize {
+                        continue;
+                    }
+                    let active = (active_mask & (1 << seat)) != 0;
+                    let r = RemotePlayer::read(&data[offset..offset + REMOTE_PLAYER_BYTES], active)?;
+                    kills[seat] = r.kills;
+                    deaths[seat] = r.deaths;
+                    remotes[seat] = Some(r);
+                    offset += REMOTE_PLAYER_BYTES;
+                }
+                let (pickups, rest) = Pickups::read_prefix(&data[offset..])?;
+                let (projectiles, rest) = ArenaProjectiles::read_prefix(rest)?;
+                let effects = Effects::read(rest)?;
+                let total_kills: u32 = kills[..player_count as usize].iter().map(|&v| v as u32).sum();
+                let total_deaths: u32 = deaths[..player_count as usize].iter().map(|&v| v as u32).sum();
+                if total_deaths < total_kills {
+                    return None;
+                }
+                Body::ArenaSnapshot {
+                    accepted, local_seat, player_count, active_mask, team_mask,
+                    local, remotes, pickups, projectiles, effects,
+                }
+            }
+            (Seat::Host, 9, 26) => {
+                let player_count = data[0];
+                let winner = data[1];
+                if !(2..=MAX_PLAYERS as u8).contains(&player_count) || winner >= MAX_PLAYERS as u8 {
+                    return None;
+                }
+                let mut kills = [0u16; MAX_PLAYERS];
+                let mut deaths = [0u16; MAX_PLAYERS];
+                for i in 0..MAX_PLAYERS {
+                    let ko = 2 + i * 2;
+                    let doff = 2 + MAX_PLAYERS * 2 + i * 2;
+                    kills[i] = u16::from_le_bytes([data[ko], data[ko + 1]]);
+                    deaths[i] = u16::from_le_bytes([data[doff], data[doff + 1]]);
+                }
+                let n = player_count as usize;
+                if kills[n..].iter().any(|&v| v != 0) || deaths[n..].iter().any(|&v| v != 0) {
+                    return None;
+                }
+                Body::ArenaResultAck { player_count, winner, kills, deaths }
             }
             _ => return None,
         };

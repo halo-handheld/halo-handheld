@@ -6,7 +6,7 @@
 //! handle and releases the exclusive `&mut World` borrow before any subsequent
 //! map load touches the fixed slabs.
 
-use crate::models::DuelRenderOverrides;
+use crate::models::{DuelRenderOverrides, RemoteRenderPose};
 use core::ffi::c_void;
 use halo_net::lobby::{LoadFailure, LoadTicket, Lobby, Seat};
 use halo_sim::controls::{BindingTable, ControlsConfig};
@@ -257,13 +257,14 @@ impl DuelSession {
         m
     }
 
-    /// Build render-only presentation poses on the guest replica without mutating `World`.
+    /// Build render-only presentation poses on the guest/dedicated replica without mutating `World`.
     pub fn render_view(duel: &NetworkDuel<'_>, seat: Seat, now_ms: u32) -> (Biped, Option<DuelRenderOverrides>) {
         let mut local_player = *duel.world().player();
         if seat == Seat::Host || duel.phase() != PlayPhase::Playing {
             return (local_player, None);
         }
-        let lp = duel.presentation(Seat::Guest, now_ms);
+        let local_seat = duel.local_seat();
+        let lp = duel.presentation_seat(local_seat, now_ms);
         if lp.respawn.is_none() {
             local_player.pos = lp.position;
             local_player.vel = lp.velocity;
@@ -273,21 +274,28 @@ impl DuelSession {
             local_player.on_ladder = lp.ladder;
             local_player.crouching = lp.crouching;
         }
-        let hp = duel.presentation(Seat::Host, now_ms);
+        let mut remotes = [None; 6];
+        let count = duel.player_count().min(6);
+        let mask = duel.active_mask();
+        for s in 0..count {
+            if s == local_seat || (mask & (1 << s)) == 0 {
+                continue;
+            }
+            let rp = duel.presentation_seat(s, now_ms);
+            remotes[s] = Some(RemoteRenderPose {
+                pos: rp.position,
+                yaw: rp.yaw,
+                pitch: rp.pitch,
+                crouching: rp.crouching,
+            });
+        }
         let mut proj_pos = [None; 28];
         for (i, slot) in proj_pos.iter_mut().enumerate() {
             if let Some(p) = duel.presentation_projectile(i, now_ms) {
                 *slot = Some(p.pos);
             }
         }
-        let overrides = DuelRenderOverrides {
-            remote_idx: 0,
-            remote_pos: hp.position,
-            remote_yaw: hp.yaw,
-            remote_pitch: hp.pitch,
-            remote_crouching: hp.crouching,
-            proj_pos,
-        };
+        let overrides = DuelRenderOverrides { remotes, proj_pos };
         (local_player, Some(overrides))
     }
 }

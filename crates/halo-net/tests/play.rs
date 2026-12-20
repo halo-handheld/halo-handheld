@@ -326,3 +326,117 @@ fn mp08d_effect_history_is_bounded_and_repeated_events_survive_sequence_wrap() {
     log.record(Kind::Blast, [f32::NAN; 3], [0.; 3]);
     assert_eq!(log.unseen(&mut cursor).count(), 0);
 }
+
+#[test]
+fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
+    use halo_net::play::{
+        effects::Kind as FxKind,
+        pickups::{Availability, Drop, Pickups, DROPS, MAP_ITEMS},
+        projectiles::{ArenaFlight, ArenaProjectiles, Kind as ProjKind, ARENA_SLOTS},
+        ArenaRoundResult, RemotePlayer, MAX_PLAYERS,
+    };
+    let (host, guest) = (ticket(Seat::Host), ticket(Seat::Guest));
+    let mut buf = [0u8; MAX_BYTES];
+
+    // 1. ArenaCountdown with 6 players & team mask
+    let cd = Packet {
+        start: 0x1234_5678,
+        tick: 12,
+        body: Body::ArenaCountdown {
+            local_seat: 3,
+            player_count: 6,
+            active_mask: 0b11_1111,
+            team_mask: 0b11_1000,
+            starts: [0, 3, 7, 11, 14, 19],
+        },
+    };
+    let wire = cd.encode(host, &mut buf).unwrap();
+    assert_eq!(Packet::decode(guest, wire), Some(cd));
+
+    // 2. Worst-case 6-player ArenaSnapshot: 1 exact Player + 5 RemotePlayers +
+    //    32 non-ready map pickups + 8 dynamic drops + 20 rockets + effects <= 1200 B!
+    let base_players = players();
+    let mut local = base_players[0];
+    local.kills = 4;
+    local.deaths = 2;
+    let mut remotes = [None; MAX_PLAYERS];
+    for s in 0..MAX_PLAYERS {
+        if s == 2 { continue; }
+        let mut p = base_players[1];
+        p.position = [s as f32 * 4.5, -12.25, 1.5];
+        p.velocity = [0.25, -0.5, 0.125];
+        p.yaw = -1.2 + s as f32 * 0.4;
+        p.pitch = 0.25;
+        p.kills = s as u16;
+        p.deaths = (s + 1) as u16;
+        remotes[s] = Some(RemotePlayer::from_player(p));
+    }
+    let mut pickups = Pickups { count: MAP_ITEMS as u8, ..Pickups::default() };
+    for i in 0..MAP_ITEMS {
+        pickups.map[i] = Availability::Waiting(300);
+    }
+    for i in 0..DROPS {
+        pickups.drops[i] = Some(Drop {
+            position: [i as f32, 1.0, 0.5],
+            yaw: 0.5,
+            item: local.inventory.slots[0],
+        });
+    }
+    let mut projectiles = ArenaProjectiles::default();
+    for i in 0..ARENA_SLOTS {
+        projectiles.0[i] = Some(ArenaFlight {
+            kind: ProjKind::Rocket,
+            owner_seat: (i % MAX_PLAYERS) as u8,
+            remaining: 200,
+            position: [i as f32, 2.0, 3.0],
+            velocity: [5.0, -3.0, 0.0],
+        });
+    }
+    let mut effects = halo_net::play::effects::Effects::default();
+    effects.record(FxKind::Blast, [1.0, 2.0, 3.0], [0.0; 3]);
+    let snap = Packet {
+        start: 0x1234_5678,
+        tick: 100,
+        body: Body::ArenaSnapshot {
+            accepted: Some(98),
+            local_seat: 2,
+            player_count: 6,
+            active_mask: 0b11_1111,
+            team_mask: 0b11_1000,
+            local,
+            remotes,
+            pickups,
+            projectiles,
+            effects,
+        },
+    };
+    let wire = snap.encode(host, &mut buf).unwrap();
+    assert!(wire.len() <= MAX_BYTES, "worst-case 6p snapshot exceeded 1200 B: {}", wire.len());
+    let decoded = Packet::decode(guest, wire).expect("valid 6p arena snapshot must decode");
+    let Body::ArenaSnapshot { local_seat, player_count, remotes: dec_remotes, projectiles: dec_proj, .. } = decoded.body else {
+        panic!("expected ArenaSnapshot");
+    };
+    assert_eq!((local_seat, player_count), (2, 6));
+    assert!(dec_remotes[2].is_none());
+    for s in 0..6 {
+        if s != 2 {
+            let r = dec_remotes[s].unwrap();
+            assert_eq!(r.position, remotes[s].unwrap().position);
+            assert_eq!(r.kills, s as u16);
+        }
+    }
+    assert_eq!(dec_proj.0[19].unwrap().owner_seat, (19 % MAX_PLAYERS) as u8);
+
+    // 3. ArenaResultAck round-trip
+    let kills = [15, 9, 7, 5, 3, 1];
+    let deaths = [4, 7, 8, 9, 6, 6];
+    let res = ArenaRoundResult::from_totals(host, 2000, 6, 0, kills, deaths).unwrap();
+    assert_eq!(res.winner, 0);
+    let ack = Packet {
+        start: 0x1234_5678,
+        tick: 2000,
+        body: Body::ArenaResultAck { player_count: 6, winner: res.winner, kills, deaths },
+    };
+    let wire = ack.encode(guest, &mut buf).unwrap();
+    assert_eq!(Packet::decode(host, wire), Some(ack));
+}

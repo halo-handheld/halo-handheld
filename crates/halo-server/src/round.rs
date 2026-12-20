@@ -1,10 +1,13 @@
-//! Both devices are replicas. Each sees itself at guest index 1, including
-//! scores, weapon ownership and result acknowledgments. Only the server steps.
+//! Dedicated authoritative arena round for 2..=6 players.
+//! Every client is a replica receiving a bit-exact `Player` for its own seat
+//! plus compact `RemotePlayer` snapshots for all other active seats.
 use halo_net::{
-    lobby::{LoadTicket, Seat},
-    play::{Body, Movement, Packet, RoundResult, BEACON_INTERVAL, COUNTDOWN_TICKS},
+    lobby::LoadTicket,
+    play::{
+        ArenaRoundResult, Body, Movement, Packet, BEACON_INTERVAL, COUNTDOWN_TICKS, MAX_PLAYERS,
+    },
 };
-use halo_sim::multiplayer::{Duel, Frame, ShotHistory, MAX_REWIND};
+use halo_sim::multiplayer::{Duel, ShotHistory, MAX_REWIND};
 
 #[derive(Default)]
 struct Inputs {
@@ -40,73 +43,64 @@ impl Inputs {
     }
 }
 
-fn view(mut body: Body, seat: usize, accepted: Option<u32>) -> Body {
-    if let Body::Snapshot {
-        players,
-        projectiles,
-        accepted: a,
-        ..
-    } = &mut body
-    {
-        *a = accepted;
-        if seat == 0 {
-            players.swap(0, 1);
-            for p in projectiles.0.iter_mut().flatten() {
-                p.owner = if p.owner == Seat::Host {
-                    Seat::Guest
-                } else {
-                    Seat::Host
-                };
-            }
-        }
-    }
-    body
-}
-
 pub struct Round<'a> {
     duel: Duel<'a>,
-    pub tickets: [LoadTicket; 2],
-    inputs: [Inputs; 2],
-    start: [u32; 2],
+    player_count: usize,
+    active_mask: u8,
+    team_mask: u8,
+    pub tickets: [Option<LoadTicket>; MAX_PLAYERS],
+    inputs: [Inputs; MAX_PLAYERS],
+    start: u32,
+    starts: [u8; MAX_PLAYERS],
     elapsed: u32,
-    echoed: [u16; 2],
-    fast_echoes: [u32; 2],
-    rewind: [usize; 2],
+    echoed: [u16; MAX_PLAYERS],
+    fast_echoes: [u32; MAX_PLAYERS],
+    rewind: [usize; MAX_PLAYERS],
     history: ShotHistory,
-    last_input: [u32; 2],
-    pub results: Option<[RoundResult; 2]>,
-    done: [bool; 2],
+    last_input: [u32; MAX_PLAYERS],
+    pub result: Option<ArenaRoundResult>,
+    done: [bool; MAX_PLAYERS],
     result_wait: u32,
     #[cfg(test)]
     pub crossing: bool,
     #[cfg(test)]
     pub pads: Option<crate::match_check::Pads<'a>>,
 }
+
 pub enum Step {
     Wait,
-    Send([Packet; 2]),
+    Send([Option<Packet>; MAX_PLAYERS]),
     Complete,
     Abort,
 }
 
 impl<'a> Round<'a> {
-    pub fn new(mut duel: Duel<'a>, tickets: [LoadTicket; 2], nonce: u32) -> Self {
-        let rows = duel.dedicated_starts(nonce);
-        let start =
-            [0, 1].map(|i| halo_net::play::dedicated_start(nonce, [rows[1 - i], rows[i]]).unwrap());
+    pub fn new(
+        mut duel: Duel<'a>,
+        player_count: usize,
+        team_mask: u8,
+        tickets: [Option<LoadTicket>; MAX_PLAYERS],
+        nonce: u32,
+    ) -> Self {
+        let starts = duel.dedicated_arena_starts(nonce);
+        let active_mask = ((1u16 << player_count) - 1) as u8;
         Self {
             duel,
+            player_count,
+            active_mask,
+            team_mask,
             tickets,
             inputs: Default::default(),
-            start,
+            start: nonce.max(1),
+            starts,
             elapsed: 0,
-            echoed: [0; 2],
-            fast_echoes: [0; 2],
-            rewind: [0; 2],
+            echoed: [0; MAX_PLAYERS],
+            fast_echoes: [0; MAX_PLAYERS],
+            rewind: [0; MAX_PLAYERS],
             history: ShotHistory::default(),
-            last_input: [0; 2],
-            results: None,
-            done: [false; 2],
+            last_input: [0; MAX_PLAYERS],
+            result: None,
+            done: [false; MAX_PLAYERS],
             result_wait: 0,
             #[cfg(test)]
             crossing: false,
@@ -115,9 +109,37 @@ impl<'a> Round<'a> {
         }
     }
 
+    pub fn player_count(&self) -> usize {
+        self.player_count
+    }
+
+    #[cfg(test)]
+    pub fn active_mask(&self) -> u8 {
+        self.active_mask
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_mask.count_ones() as usize
+    }
+
+    /// Vacate a disconnected seat during an active match. Returns `true` if >= 2
+    /// players remain and the match should continue; `false` if it must abort.
+    pub fn drop_seat(&mut self, seat: usize) -> bool {
+        if seat < self.player_count && (self.active_mask & (1 << seat)) != 0 {
+            self.active_mask &= !(1 << seat);
+            self.done[seat] = true;
+            self.duel.deactivate_seat(seat);
+        }
+        self.active_count() >= 2
+    }
+
     pub fn receive(&mut self, i: usize, bytes: &[u8]) -> Option<Packet> {
-        let pkt = Packet::decode(self.tickets[i], bytes)?;
-        if pkt.start != self.start[i] {
+        if i >= self.player_count || (self.active_mask & (1 << i)) == 0 {
+            return None;
+        }
+        let ticket = self.tickets[i]?;
+        let pkt = Packet::decode(ticket, bytes)?;
+        if pkt.start != self.start {
             return None;
         }
         let tick = self.duel.world().tick_count;
@@ -141,7 +163,7 @@ impl<'a> Round<'a> {
                 }
             }
             Body::Input { count, samples }
-                if self.elapsed > COUNTDOWN_TICKS && self.results.is_none() =>
+                if self.elapsed > COUNTDOWN_TICKS && self.result.is_none() =>
             {
                 for (j, m) in samples.into_iter().take(count as usize).enumerate() {
                     if self.inputs[i].push(tick, pkt.tick.wrapping_sub(j as u32), m) {
@@ -149,18 +171,26 @@ impl<'a> Round<'a> {
                     }
                 }
             }
-            Body::ResultAck { kills, deaths } if pkt.tick == tick => {
-                if self
-                    .results
-                    .is_some_and(|r| r[i].kills == kills && r[i].deaths == deaths)
+            Body::ArenaResultAck {
+                player_count,
+                winner,
+                kills,
+                deaths,
+            } if pkt.tick == tick => {
+                if self.result.is_some_and(|r| {
+                    r.player_count == player_count
+                        && r.winner == winner
+                        && r.kills == kills
+                        && r.deaths == deaths
+                }) && !self.done[i]
                 {
-                    if !self.done[i] {
-                        println!(
-                            "Result ack seat={} tick={tick} kills={kills:?} deaths={deaths:?}",
-                            i + 1
-                        );
-                        self.done[i] = true;
-                    }
+                    println!(
+                        "Result ack seat={} tick={tick} kills={:?} deaths={:?}",
+                        i + 1,
+                        &kills[..self.player_count],
+                        &deaths[..self.player_count],
+                    );
+                    self.done[i] = true;
                 }
             }
             _ => {}
@@ -169,8 +199,18 @@ impl<'a> Round<'a> {
     }
 
     /// Excludes held movement and neutral frames substituted after a gap.
-    pub fn inputs_applied(&self) -> [u32; 2] {
-        [self.inputs[0].applied, self.inputs[1].applied]
+    pub fn inputs_applied(&self) -> [u32; MAX_PLAYERS] {
+        core::array::from_fn(|i| self.inputs[i].applied)
+    }
+
+    pub fn fired_counts(&self) -> [u16; MAX_PLAYERS] {
+        let mut out = [0u16; MAX_PLAYERS];
+        for i in 0..self.player_count {
+            if let Some(Body::ArenaSnapshot { local, .. }) = self.duel.arena_snapshot_body(i, None) {
+                out[i] = local.shots.fired;
+            }
+        }
+        out
     }
 
     pub fn step(&mut self) -> Step {
@@ -180,22 +220,41 @@ impl<'a> Round<'a> {
             if tick % BEACON_INTERVAL != 0 {
                 return Step::Wait;
             }
-            return Step::Send([0, 1].map(|i| Packet {
-                start: self.start[i],
-                tick,
-                body: Body::Countdown,
-            }));
+            let mut out = [None; MAX_PLAYERS];
+            for i in 0..self.player_count {
+                if (self.active_mask & (1 << i)) == 0 {
+                    continue;
+                }
+                out[i] = Some(Packet {
+                    start: self.start,
+                    tick,
+                    body: Body::ArenaCountdown {
+                        local_seat: i as u8,
+                        player_count: self.player_count as u8,
+                        active_mask: self.active_mask,
+                        team_mask: self.team_mask,
+                        starts: self.starts,
+                    },
+                });
+            }
+            return Step::Send(out);
         }
         // A timing sample from earlier in the countdown cannot arm the match.
         const FINAL_SECOND: u32 = (COUNTDOWN_TICKS - 30) / BEACON_INTERVAL;
-        if self.echoed.iter().any(|acks| acks >> FINAL_SECOND == 0) {
-            return Step::Abort;
+        for i in 0..self.player_count {
+            if (self.active_mask & (1 << i)) != 0 && (self.echoed[i] >> FINAL_SECOND) == 0 {
+                if !self.drop_seat(i) {
+                    return Step::Abort;
+                }
+            }
         }
-        if self.results.is_some() {
-            // Leave a readable final board on both clients. Never step the
+        if self.result.is_some() {
+            // Leave a readable final board on all clients. Never step the
             // simulation or repeat the winning action during the hold.
             self.result_wait += 1;
-            if self.done == [true; 2] {
+            let all_done = (0..self.player_count)
+                .all(|i| (self.active_mask & (1 << i)) == 0 || self.done[i]);
+            if all_done {
                 return if self.result_wait >= 90 {
                     Step::Complete
                 } else {
@@ -212,37 +271,56 @@ impl<'a> Round<'a> {
             // Two presentation ticks plus the median observed return trip,
             // capped at four ticks. Only one-tick returns fit below the cap.
             // Never use a client-selected input tick as a rewind timestamp.
-            self.rewind = [0, 1].map(|i| {
-                if self.fast_echoes[i] * 2 > self.echoed[i].count_ones() {
+            for i in 0..self.player_count {
+                if (self.active_mask & (1 << i)) == 0 {
+                    self.rewind[i] = 0;
+                    continue;
+                }
+                self.rewind[i] = if self.fast_echoes[i] * 2 > self.echoed[i].count_ones() {
                     3
                 } else {
                     MAX_REWIND
-                }
-            });
-            println!("Dedicated rewind ticks={:?}", self.rewind);
+                };
+            }
+            println!(
+                "Dedicated rewind ticks={:?}",
+                &self.rewind[..self.player_count]
+            );
             self.elapsed += 1;
         } else {
             let tick = self.duel.world().tick_count;
-            if self.last_input.iter().any(|t| tick.wrapping_sub(*t) >= 150) {
-                return Step::Abort;
+            for i in 0..self.player_count {
+                if (self.active_mask & (1 << i)) != 0
+                    && tick.wrapping_sub(self.last_input[i]) >= 150
+                {
+                    println!("Seat {} timed out mid-match.", i + 1);
+                    if !self.drop_seat(i) {
+                        return Step::Abort;
+                    }
+                }
             }
-            let frame = Frame {
-                tick,
-                host: self.inputs[0].take(tick),
-                guest: self.inputs[1].take(tick),
-            };
+            let mut inputs = [Movement::default(); MAX_PLAYERS];
+            for i in 0..self.player_count {
+                if (self.active_mask & (1 << i)) != 0 {
+                    inputs[i] = self.inputs[i].take(tick);
+                }
+            }
             #[cfg(test)]
-            let frame = self
-                .pads
-                .as_mut()
-                .map_or(frame, |p| p.sample(self.duel.world(), tick));
+            if let Some(p) = self.pads.as_mut() {
+                let f = p.sample(self.duel.world(), tick);
+                inputs[0] = f.host;
+                inputs[1] = f.guest;
+            }
             let ages = self.rewind;
-            // Test controllers observe live positions on the server.
             #[cfg(test)]
-            let ages = if self.pads.is_some() { [0; 2] } else { ages };
+            let ages = if self.pads.is_some() {
+                [0; MAX_PLAYERS]
+            } else {
+                ages
+            };
             if self
                 .duel
-                .advance_with_history(frame, &mut self.history, ages)
+                .advance_arena_with_history(tick, &inputs, self.active_mask, &mut self.history, ages)
                 .is_err()
             {
                 return Step::Abort;
@@ -252,49 +330,75 @@ impl<'a> Round<'a> {
         let b = &self.duel.world().bipeds;
         #[cfg(test)]
         if self.crossing {
-            if let Some(Body::Snapshot { players, .. }) = self.duel.snapshot_body(None) {
-                let [x, y, z] = players[1].position;
-                let shots = players[0].shots;
-                println!(
-                    "Cross {tick} {x} {y} {z} {} {} {}",
-                    shots.fired, shots.hits, players[1].deaths
-                );
+            if let Some(Body::ArenaSnapshot { local, remotes, .. }) =
+                self.duel.arena_snapshot_body(0, None)
+            {
+                if let Some(target) = remotes[1] {
+                    let [x, y, z] = target.position;
+                    let shots = local.shots;
+                    println!(
+                        "Cross {tick} {x} {y} {z} {} {} {}",
+                        shots.fired, shots.hits, target.deaths
+                    );
+                }
             }
         }
-        let totals = |i: usize| {
-            RoundResult::from_totals(
-                self.tickets[i],
-                tick,
-                [b[1 - i].kills, b[i].kills],
-                [b[1 - i].deaths, b[i].deaths],
-            )
-        };
         #[cfg(test)]
-        if self.results.is_none() {
+        if self.result.is_none() {
             if let Some(p) = &mut self.pads {
                 p.observe(self.duel.world());
             }
         }
-        if let (Some(a), Some(b)) = (totals(0), totals(1)) {
-            self.results = Some([a, b])
+        if self.result.is_none() {
+            let mut kills = [0u16; MAX_PLAYERS];
+            let mut deaths = [0u16; MAX_PLAYERS];
+            for i in 0..self.player_count {
+                kills[i] = b[i].kills;
+                deaths[i] = b[i].deaths;
+            }
+            if let Some(ref_ticket) = self.tickets[..self.player_count]
+                .iter()
+                .copied()
+                .flatten()
+                .next()
+            {
+                if let Some(res) = ArenaRoundResult::from_totals(
+                    ref_ticket,
+                    tick,
+                    self.player_count as u8,
+                    self.team_mask,
+                    kills,
+                    deaths,
+                ) {
+                    self.result = Some(res);
+                }
+            }
         }
-        if self.results.is_none() && tick % 2 != 0 {
+        if self.result.is_none() && tick % 2 != 0 {
             return Step::Wait;
         }
-        let Some(body) = self.duel.snapshot_body(None) else {
-            return Step::Abort;
-        };
-        Step::Send([0, 1].map(|i| Packet {
-            start: self.start[i],
-            tick,
-            body: view(body, i, self.inputs[i].accepted),
-        }))
+        let mut out = [None; MAX_PLAYERS];
+        for i in 0..self.player_count {
+            if (self.active_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let Some(body) = self.duel.arena_snapshot_body(i, self.inputs[i].accepted) else {
+                return Step::Abort;
+            };
+            out[i] = Some(Packet {
+                start: self.start,
+                tick,
+                body,
+            });
+        }
+        Step::Send(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use halo_net::lobby::Seat;
     #[test]
     fn dedicated_timing_echo_is_once_per_seat_and_early_probes_cannot_arm_play() {
         use halo_net::lobby::Rules;
@@ -304,25 +408,28 @@ mod tests {
         let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
         let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
         let rules = Rules::DUEL;
-        let tickets = [1, 2].map(|session| LoadTicket {
-            session,
-            attempt: 1,
-            revision: 1,
-            round: 1,
-            digest: 1,
-            rules,
-            seat: Seat::Host,
-        });
+        let mut tickets = [None; MAX_PLAYERS];
+        for i in 0..2 {
+            tickets[i] = Some(LoadTicket {
+                session: (i + 1) as u32,
+                attempt: 1,
+                revision: 1,
+                round: 1,
+                digest: 1,
+                rules,
+                seat: Seat::Host,
+            });
+        }
         let mut world = halo_sim::World::new([0.; 3], 0.);
         for both_ready in [false, true] {
-            let duel = Duel::from_map(&mut world, rules, Seat::Host, &bsp, &props).unwrap();
-            let mut round = Round::new(duel, tickets, 123);
+            let duel = Duel::from_map_arena(&mut world, rules, 2, 0, 0, &bsp, &props).unwrap();
+            let mut round = Round::new(duel, 2, 0, tickets, 123);
             let mut buf = [0; halo_net::play::MAX_BYTES];
             let mut delayed: Option<Packet> = None;
             for tick in 0..COUNTDOWN_TICKS {
                 let step = round.step();
                 if let Some(ack) = delayed.take() {
-                    let bytes = ack.encode(tickets[1], &mut buf).unwrap();
+                    let bytes = ack.encode(tickets[1].unwrap(), &mut buf).unwrap();
                     assert_eq!(
                         round.receive(1, bytes),
                         Some(Packet {
@@ -335,7 +442,8 @@ mod tests {
                 let Step::Send(beacons) = step else {
                     continue;
                 };
-                for (i, beacon) in beacons.into_iter().enumerate() {
+                for i in 0..2 {
+                    let Some(beacon) = beacons[i] else { continue };
                     if !both_ready && i == 1 && tick >= COUNTDOWN_TICKS - 30 {
                         continue;
                     }
@@ -348,9 +456,9 @@ mod tests {
                         ..ack
                     };
                     assert!(round
-                        .receive(i, future.encode(tickets[i], &mut buf).unwrap())
+                        .receive(i, future.encode(tickets[i].unwrap(), &mut buf).unwrap())
                         .is_none());
-                    let bytes = ack.encode(tickets[i], &mut buf).unwrap();
+                    let bytes = ack.encode(tickets[i].unwrap(), &mut buf).unwrap();
                     assert!(round.receive(1 - i, bytes).is_none());
                     // The second seat has one fast sample and a slower median.
                     if i == 1 && tick > 0 {
@@ -369,7 +477,7 @@ mod tests {
             }
             if both_ready {
                 assert!(matches!(round.step(), Step::Send(_)));
-                assert_eq!(round.rewind, [3, MAX_REWIND]);
+                assert_eq!(&round.rewind[..2], &[3, MAX_REWIND]);
             } else {
                 assert!(matches!(round.step(), Step::Abort));
             }

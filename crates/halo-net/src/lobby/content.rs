@@ -71,6 +71,7 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub const DUEL: Self = Self { team_slayer: false, bots: false };
+    pub const ARENA: Self = Self { team_slayer: true, bots: false };
     pub const ALL: Self = Self { team_slayer: true, bots: true };
 
     pub fn supports(self, rules: Rules) -> bool {

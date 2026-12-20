@@ -4,7 +4,10 @@ mod motion;
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
-use halo_net::play::{Body, Driver, Inventory, InventorySlot, Packet, Player, RoundResult, BEACONS, BEACON_INTERVAL, COUNTDOWN_TICKS};
+use halo_net::play::{
+    ArenaRoundResult, Body, Driver, Inventory, InventorySlot, Packet, Player, RemotePlayer,
+    RoundResult, BEACONS, BEACON_INTERVAL, COUNTDOWN_TICKS, MAX_PLAYERS,
+};
 
 const HZ: u32 = crate::TICK_HZ as u32;
 const START_MS: u32 = COUNTDOWN_TICKS * 1000 / HZ;
@@ -100,9 +103,15 @@ pub struct NetworkDuel<'a> {
     pending: Movement,
     guest_frame_open: bool,
     result: Option<RoundResult>,
+    arena_result: Option<ArenaRoundResult>,
     result_acked: bool,
     last_result_tx: Option<u32>,
-    motion: motion::Motion,
+    motions: [motion::Motion; MAX_PLAYERS],
+    arena_mode: bool,
+    arena_local_seat: usize,
+    arena_player_count: usize,
+    arena_active_mask: u8,
+    arena_team_mask: u8,
     lead_check: u32,
     lead_floor: u32,
     clean_snaps: u16,
@@ -118,6 +127,11 @@ impl<'a> PreparedDuel<'a> {
     /// Continue servicing the lobby with Link::tick_game. A pending local
     /// loader can finish before the peer is ready, leaving the driver idle.
     pub fn into_network(self) -> NetworkDuel<'a> {
+        let arena_mode = self.duel.arena_mode;
+        let arena_local_seat = self.duel.world().player_index;
+        let arena_player_count = self.duel.player_count;
+        let arena_active_mask = self.duel.active_mask;
+        let arena_team_mask = self.duel.team_mask;
         NetworkDuel {
             duel: self.duel, ticket: self.ticket, phase: PlayPhase::Waiting, dedicated: false,
             timing: Timing::default(), lead: LEAD,
@@ -126,10 +140,17 @@ impl<'a> PreparedDuel<'a> {
             history: History::default(), last_accepted: None, held: Movement::default(),
             #[cfg(feature = "duel-trace")]
             corrected: None,
-            next_input: 0, pending: Movement::default(), guest_frame_open: false, motion: Default::default(), lead_check: 0,
+            next_input: 0, pending: Movement::default(), guest_frame_open: false,
+            motions: core::array::from_fn(|_| motion::Motion::default()),
+            arena_mode,
+            arena_local_seat,
+            arena_player_count,
+            arena_active_mask,
+            arena_team_mask,
+            lead_check: 0,
             lead_floor: LEAD, clean_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
-            result: None, result_acked: false, last_result_tx: None,
+            result: None, arena_result: None, result_acked: false, last_result_tx: None,
         }
     }
 }
@@ -160,6 +181,35 @@ impl Driver for NetworkDuel<'_> {
                 if tick >= COUNTDOWN_TICKS || self.countdown.is_some_and(|t| t >= tick) { return; }
                 if self.dedicated && self.phase == PlayPhase::Waiting
                     && !self.duel.apply_starts(halo_net::play::dedicated_rows(start)) { return; }
+                self.start = start;
+                self.countdown = Some(tick);
+                self.pending_ack = true;
+                self.contact = Some(now);
+                self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - tick };
+            }
+            (Seat::Guest, PlayPhase::Waiting | PlayPhase::Countdown { .. }, Body::ArenaCountdown {
+                local_seat, player_count, active_mask, team_mask, starts,
+            }) => {
+                if tick >= COUNTDOWN_TICKS || self.countdown.is_some_and(|t| t >= tick) { return; }
+                if self.phase == PlayPhase::Waiting {
+                    let colors = self.duel.armor_colors;
+                    if !self.duel.configure_arena(
+                        local_seat as usize,
+                        player_count as usize,
+                        active_mask,
+                        team_mask,
+                        starts,
+                        colors,
+                    ) {
+                        return;
+                    }
+                    self.dedicated = true;
+                    self.arena_mode = true;
+                    self.arena_local_seat = local_seat as usize;
+                    self.arena_player_count = player_count as usize;
+                    self.arena_active_mask = active_mask;
+                    self.arena_team_mask = team_mask;
+                }
                 self.start = start;
                 self.countdown = Some(tick);
                 self.pending_ack = true;
@@ -202,7 +252,7 @@ impl Driver for NetworkDuel<'_> {
                 }
                 if !first {
                     let previous = (self.world().tick_count, self.duel.player_state(Seat::Host));
-                    self.motion.push(previous, tick, &players[0], now.wrapping_sub(self.contact.unwrap()), self.dedicated);
+                    self.motions[0].push(previous, tick, &players[0], now.wrapping_sub(self.contact.unwrap()), self.dedicated);
                 }
                 self.begin_guest_frame();
                 if first && tick == 0 {
@@ -225,80 +275,85 @@ impl Driver for NetworkDuel<'_> {
                 self.contact = Some(now);
                 self.phase = PlayPhase::Playing;
                 self.freeze_if_won(now);
+                self.update_guest_lead(first, tick, accepted, now);
+            }
+            (Seat::Guest, phase, Body::ArenaSnapshot {
+                accepted, local_seat, player_count, active_mask, team_mask,
+                local, remotes, pickups, projectiles, effects,
+            }) => {
+                let first = matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged;
+                if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
+                    return;
+                }
+                let lseat = local_seat as usize;
+                let pcount = player_count as usize;
+                if !self.arena_mode || lseat != self.arena_local_seat || pcount != self.arena_player_count {
+                    return;
+                }
+                if !local.valid_equipment() || !(1..=self.duel.starts.len).contains(&(local.next_start as usize)) {
+                    return;
+                }
+                if local.kills < self.world().bipeds[lseat].kills
+                    || local.deaths < self.world().bipeds[lseat].deaths
+                {
+                    return;
+                }
+                for s in 0..pcount {
+                    if s == lseat { continue; }
+                    let Some(r) = remotes[s] else { return };
+                    let b = &self.world().bipeds[s];
+                    if r.kills < b.kills || r.deaths < b.deaths {
+                        return;
+                    }
+                }
+                if !projectiles.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
+                    return;
+                }
+                if !first {
+                    let dt_ms = now.wrapping_sub(self.contact.unwrap());
+                    let prev_tick = self.world().tick_count;
+                    for s in 0..pcount {
+                        if s == lseat || (active_mask & (1 << s)) == 0 {
+                            continue;
+                        }
+                        if let Some(r) = remotes[s] {
+                            let prev = (prev_tick, self.duel.player_state_seat(s));
+                            let rp = r.to_player();
+                            self.motions[s].push(prev, tick, &rp, dt_ms, true);
+                        }
+                    }
+                }
+                self.begin_guest_frame();
+                if first && tick == 0 {
+                    self.duel.humans[lseat].shots = local.shots;
+                    for s in 0..pcount {
+                        if s != lseat {
+                            if let Some(r) = remotes[s] {
+                                self.duel.humans[s].shots = r.shots;
+                            }
+                        }
+                    }
+                }
+                if !first {
+                    let gap = tick.wrapping_sub(self.world().tick_count);
+                    self.duel.world.catch_up_particles(gap.saturating_sub(self.particle_frames as u32));
+                }
+                self.particle_frames = 0;
+                self.arena_active_mask = active_mask;
+                self.arena_team_mask = team_mask;
+                self.duel.active_mask = active_mask;
+                self.duel.team_mask = team_mask;
+                self.duel.items.restore(self.duel.world, &pickups);
+                self.flights.restore_arena(self.duel.world, tick, &projectiles);
+                self.restore_arena(tick, lseat, pcount, active_mask, team_mask, local, remotes);
+                for event in effects.unseen(&mut self.last_effect) {
+                    self.duel.world.replay_impact(event);
+                }
+                self.contact = Some(now);
+                self.phase = PlayPhase::Playing;
+                self.freeze_if_arena_won(now);
                 self.last_accepted = accepted;
-                if first {
-                    self.lead = self.timing.lead();
-                    self.lead_floor = LEAD;
-                    self.clean_snaps = 0;
-                    self.last_decay_tick = None;
-                    self.excess_snaps = 0;
-                    self.shed_one = false;
-                    self.lead_check = tick;
-                } else if self.dedicated {
-                    // If a recent downward lead probe caused even a mild slip, step back
-                    // immediately and raise the floor so lead never oscillates on steady high RTT.
-                    if self.last_decay_tick.is_some_and(|dt| tick.wrapping_sub(dt) <= 24)
-                        && accepted.is_none_or(|a| tick.wrapping_sub(a) >= 2)
-                    {
-                        self.lead = (self.lead + 1).min(MAX_LEAD);
-                        self.lead_floor = self.lead;
-                        self.last_decay_tick = None;
-                        self.clean_snaps = 0;
-                        self.lead_check = tick;
-                    } else if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
-                        // A sudden RTT increase can make every sample arrive late.
-                        // Give each change time to take effect before trying again.
-                        self.clean_snaps = 0;
-                        self.last_decay_tick = None;
-                        if tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
-                            self.lead = (self.lead + 3).min(MAX_LEAD);
-                            self.lead_check = tick;
-                        }
-                    } else if accepted.is_some_and(|a| tick.wrapping_sub(a) <= 1) {
-                        // On-time server acceptance: gradually decay excess lead after a stall
-                        // so moving-target shots stay close to the 133 ms server rewind ceiling.
-                        self.clean_snaps = self.clean_snaps.saturating_add(1);
-                        if self.clean_snaps >= 180 && self.lead_floor > LEAD {
-                            self.lead_floor -= 1;
-                        }
-                        if self.lead > self.lead_floor
-                            && self.clean_snaps >= 15
-                            && tick.wrapping_sub(self.lead_check) >= 24
-                        {
-                            self.lead -= 1;
-                            self.clean_snaps = 0;
-                            self.lead_check = tick;
-                            self.last_decay_tick = Some(tick);
-                        }
-                    } else {
-                        self.clean_snaps = 0;
-                    }
-                }
-                // Compare against the previous render at exactly its prediction
-                // tick, before scheduling new movement. Skip overtaken cursors.
-                #[cfg(feature = "duel-trace")]
-                if !first && self.next_input.wrapping_sub(tick) <= self.lead + SLACK {
-                    self.corrected = Some((self.next_input, self.presentation(Seat::Guest, now).position));
-                }
-                let target = tick.wrapping_add(self.lead);
-                if first || newer(target, self.next_input) {
-                    self.next_input = target;
-                    self.excess_snaps = 0;
-                    self.shed_one = false;
-                } else if self.dedicated {
-                    // Shed sustained excess send-cursor cushion (e.g. after lead decays or clock skew)
-                    // only after 3 consecutive snapshots above target, avoiding jitter false triggers.
-                    if self.next_input != target && newer(self.next_input, target) {
-                        self.excess_snaps = self.excess_snaps.saturating_add(1);
-                        if self.excess_snaps >= 3 {
-                            self.excess_snaps = 0;
-                            self.shed_one = true;
-                        }
-                    } else {
-                        self.excess_snaps = 0;
-                        self.shed_one = false;
-                    }
-                }
+                self.update_guest_lead(first, tick, accepted, now);
             }
             _ => {}
         }
@@ -322,8 +377,12 @@ impl Driver for NetworkDuel<'_> {
             return self.start_round(now);
         }
         if self.ticket.seat == Seat::Guest {
-            // Advance the local view at 30 Hz between 15 Hz snapshots.
+            // Advance the local view and head-anchored hover nametags at 30 Hz between 15 Hz snapshots.
+            let glass = self.duel.world.broken_glass;
+            let glass_len = self.duel.world.broken_glass_count as usize;
+            let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
             let w = &mut *self.duel.world;
+            w.step_reticle_hover_name(col);
             let local = if w.bipeds[w.player_index].health > 0. {
                 w.step_local_viewmodel();
                 local
@@ -378,18 +437,101 @@ impl Driver for NetworkDuel<'_> {
 
 impl NetworkDuel<'_> {
     pub fn enable_dedicated_starts(&mut self) { self.dedicated = true; }
+    pub fn set_arena_armor_colors(&mut self, colors: [u8; MAX_PLAYERS]) {
+        self.duel.set_arena_armor_colors(colors);
+    }
+    pub fn is_arena(&self) -> bool { self.arena_mode }
+    pub fn local_seat(&self) -> usize {
+        if self.arena_mode { self.arena_local_seat } else { slot(self.ticket.seat) }
+    }
+    pub fn player_count(&self) -> usize {
+        if self.arena_mode { self.arena_player_count } else { 2 }
+    }
+    pub fn active_mask(&self) -> u8 { self.duel.active_mask }
 
     pub fn phase(&self) -> PlayPhase { self.phase }
     pub fn world(&self) -> &World { self.duel.world() }
     #[cfg(feature = "duel-trace")]
     pub fn trace_view(&self) -> (u32, Option<(u32, [f32; 3])>, u16, u16) {
-        let shots = self.duel.humans[slot(Seat::Guest)].shots;
+        let seat = self.local_seat();
+        let shots = self.duel.humans[seat].shots;
         (self.next_input, self.corrected, shots.fired, shots.hits)
     }
 
     pub fn last_accepted(&self) -> Option<u32> { self.last_accepted }
 
     pub fn result(&self) -> Option<RoundResult> { self.result }
+    pub fn arena_result(&self) -> Option<ArenaRoundResult> { self.arena_result }
+
+    fn update_guest_lead(&mut self, first: bool, tick: u32, accepted: Option<u32>, now: u32) {
+        self.last_accepted = accepted;
+        if first {
+            self.lead = self.timing.lead();
+            self.lead_floor = LEAD;
+            self.clean_snaps = 0;
+            self.last_decay_tick = None;
+            self.excess_snaps = 0;
+            self.shed_one = false;
+            self.lead_check = tick;
+        } else if self.dedicated {
+            if self.last_decay_tick.is_some_and(|dt| tick.wrapping_sub(dt) <= 24)
+                && accepted.is_none_or(|a| tick.wrapping_sub(a) >= 2)
+            {
+                self.lead = (self.lead + 1).min(MAX_LEAD);
+                self.lead_floor = self.lead;
+                self.last_decay_tick = None;
+                self.clean_snaps = 0;
+                self.lead_check = tick;
+            } else if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
+                self.clean_snaps = 0;
+                self.last_decay_tick = None;
+                if tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
+                    self.lead = (self.lead + 3).min(MAX_LEAD);
+                    self.lead_check = tick;
+                }
+            } else if accepted.is_some_and(|a| tick.wrapping_sub(a) <= 1) {
+                self.clean_snaps = self.clean_snaps.saturating_add(1);
+                if self.clean_snaps >= 180 && self.lead_floor > LEAD {
+                    self.lead_floor -= 1;
+                }
+                if self.lead > self.lead_floor
+                    && self.clean_snaps >= 15
+                    && tick.wrapping_sub(self.lead_check) >= 24
+                {
+                    self.lead -= 1;
+                    self.clean_snaps = 0;
+                    self.lead_check = tick;
+                    self.last_decay_tick = Some(tick);
+                }
+            } else {
+                self.clean_snaps = 0;
+            }
+        }
+        #[cfg(feature = "duel-trace")]
+        if !first && self.next_input.wrapping_sub(tick) <= self.lead + SLACK {
+            let local_pos = self.presentation_seat(self.local_seat(), now).position;
+            self.corrected = Some((self.next_input, local_pos));
+        }
+        #[cfg(not(feature = "duel-trace"))]
+        let _ = now;
+        let target = tick.wrapping_add(self.lead);
+        if first || newer(target, self.next_input) {
+            self.next_input = target;
+            self.excess_snaps = 0;
+            self.shed_one = false;
+        } else if self.dedicated {
+            if self.next_input != target && newer(self.next_input, target) {
+                self.excess_snaps = self.excess_snaps.saturating_add(1);
+                if self.excess_snaps >= 3 {
+                    self.excess_snaps = 0;
+                    self.shed_one = true;
+                }
+            } else {
+                self.excess_snaps = 0;
+                self.shed_one = false;
+            }
+        }
+    }
 
     fn freeze_if_won(&mut self, now: u32) -> bool {
         let scores = SEATS.map(|s| self.duel.player(s).kills);
@@ -403,7 +545,48 @@ impl NetworkDuel<'_> {
         true
     }
 
+    fn freeze_if_arena_won(&mut self, now: u32) -> bool {
+        let n = self.arena_player_count;
+        let mut kills = [0u16; MAX_PLAYERS];
+        let mut deaths = [0u16; MAX_PLAYERS];
+        for i in 0..n {
+            kills[i] = self.duel.world.bipeds[i].kills;
+            deaths[i] = self.duel.world.bipeds[i].deaths;
+        }
+        let Some(res) = ArenaRoundResult::from_totals(
+            self.ticket,
+            self.world().tick_count,
+            n as u8,
+            self.arena_team_mask,
+            kills,
+            deaths,
+        ) else {
+            return false;
+        };
+        self.duel.world.mp_winner = res.winner as i8;
+        self.arena_result = Some(res);
+        self.phase = PlayPhase::Results;
+        self.contact = Some(now);
+        true
+    }
+
     fn retry_result(&mut self, now: u32) -> Result<Option<Packet>, LoadFailure> {
+        if let Some(ar) = self.arena_result {
+            if self.result_acked || self.last_result_tx.is_some_and(|t| now.wrapping_sub(t) < 200) {
+                return Ok(None);
+            }
+            self.last_result_tx = Some(now);
+            return Ok(Some(Packet {
+                start: self.start,
+                tick: ar.tick,
+                body: Body::ArenaResultAck {
+                    player_count: ar.player_count,
+                    winner: ar.winner,
+                    kills: ar.kills,
+                    deaths: ar.deaths,
+                },
+            }));
+        }
         let Some(r) = self.result else { return Ok(None) };
         if self.result_acked || self.last_result_tx.is_some_and(|t| now.wrapping_sub(t) < 200) {
             return Ok(None);
@@ -600,8 +783,199 @@ impl NetworkDuel<'_> {
                 w.emit_damage_audio(i, shield, hp);
             }
         }
-        if incoming { incoming_hit(w); }
+        if incoming { incoming_hit_from(w, 1 - w.player_index); }
         let local = players[w.player_index];
+        items::show(w, local.pickup, old_notice);
+        w.mp_deaths = local.deaths;
+        w.mp_kills = local.kills;
+        w.respawn_timer = local.respawn.unwrap_or(0);
+        w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
+        w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
+        w.tick_count = tick;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_arena(
+        &mut self,
+        tick: u32,
+        local_seat: usize,
+        player_count: usize,
+        active_mask: u8,
+        team_mask: u8,
+        local: Player,
+        remotes: [Option<RemotePlayer>; MAX_PLAYERS],
+    ) {
+        let w = &mut *self.duel.world;
+        w.player_index = local_seat;
+        let old_notice = self.duel.humans[local_seat].pickup.notice;
+        let mut incoming_attacker: Option<usize> = None;
+        let local_prev_hp = w.bipeds[local_seat].health;
+        let local_prev_sh = w.bipeds[local_seat].shield;
+        for i in 0..player_count {
+            let active = (active_mask & (1 << i)) != 0;
+            let p = if i == local_seat {
+                local
+            } else {
+                remotes[i].map_or_else(Player::default, RemotePlayer::to_player)
+            };
+            let previous = self.duel.humans[i].shots;
+            let b = &mut w.bipeds[i];
+            if !active {
+                b.active = false;
+                b.health = 0.0;
+                b.shield = 0.0;
+                b.kills = p.kills;
+                b.deaths = p.deaths;
+                self.duel.humans[i].respawn = None;
+                continue;
+            }
+            b.active = true;
+            let (hp, shield) = (b.health, b.shield);
+            let old = b.weapons[b.active_weapon as usize].kind;
+            let respawned = p.health > 0. && (hp <= 0. || b.deaths != p.deaths);
+            let fired = !respawned && p.shots.fired != previous.fired;
+            let hit = !respawned && p.shots.hits != previous.hits;
+            let melee = p.melee_cooldown > b.melee_cooldown;
+            let threw_grenade = if i == local_seat {
+                !respawned && p.grenade_cd > b.grenade_cd
+            } else {
+                !respawned && p.throw_anim_ticks > b.throw_anim_ticks
+            };
+            let switched_grenade = i == local_seat
+                && !respawned
+                && p.selected_grenade != b.selected_grenade
+                && p.pickup.grenades == b.grenades
+                && p.pickup.plasma == b.plasma_grenades;
+            b.active_weapon = p.inventory.active;
+            if i == local_seat {
+                b.weapons = p.inventory.slots.map(|item| crate::WeaponSlot {
+                    kind: crate::weapon_kind_from_sub(item.kind),
+                    mag_ammo: item.magazine,
+                    reserve_ammo: item.reserve,
+                });
+            } else {
+                let slot_i = (b.active_weapon as usize).min(1);
+                b.weapons[slot_i].kind = crate::weapon_kind_from_sub(p.inventory.slots[slot_i].kind);
+            }
+            let selected = b.weapons[(b.active_weapon as usize).min(1)];
+            let current = selected.kind;
+            let reloading = p.reload_timer > 0 && (old != current || p.reload_timer > b.reload_timer);
+            let shot_kind = crate::weapon_kind_from_sub(p.shots.last_kind);
+            if i == local_seat {
+                w.aim_assist_active = p.assisted && p.health > 0.;
+                w.last_shot_hit |= hit;
+                if respawned || p.health <= 0. {
+                    self.pending = Movement::default();
+                    if respawned {
+                        w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
+                        w.last_damage_ticks = 0;
+                    }
+                } else {
+                    if current != old { w.fp_weapon.on_weapon_swap(old, current); }
+                    if fired && current == shot_kind { w.fp_weapon.on_fire(current); }
+                    if reloading {
+                        w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
+                    }
+                    if threw_grenade { w.fp_weapon.on_throw_grenade(current); }
+                    if melee { w.fp_weapon.on_melee(current); }
+                }
+                b.grenades = p.pickup.grenades;
+                b.plasma_grenades = p.pickup.plasma;
+                b.selected_grenade = p.selected_grenade;
+                b.grenade_cd = p.grenade_cd;
+                b.overshield_charge_ticks = p.pickup.charge;
+                b.fire_cooldown = p.fire_cooldown;
+                b.shield_delay_ticks = p.shield_delay;
+            } else if hit {
+                incoming_attacker = Some(i);
+            }
+            b.throw_anim_ticks = p.throw_anim_ticks;
+            b.reload_timer = p.reload_timer;
+            b.fire_anim_ticks = p.fire_anim_ticks;
+            b.hit_flash_ticks = p.hit_flash_ticks;
+            b.shield_depleted_ticks = p.shield_depleted_ticks;
+            b.pos = p.position;
+            b.vel = p.velocity;
+            b.yaw = p.yaw;
+            b.pitch = p.pitch;
+            b.health = p.health;
+            b.shield = p.shield;
+            b.on_ground = p.grounded;
+            b.on_ladder = p.ladder;
+            b.crouching = p.crouching;
+            b.deaths = p.deaths;
+            b.kills = p.kills;
+            b.death_ticks = p.death_ticks;
+            b.melee_cooldown = p.melee_cooldown;
+            b.anim_clip = p.anim_clip;
+            b.anim_phase = p.anim_phase;
+            b.name_id = i as u8;
+            let mode = w.mp_config.mode;
+            b.team = seat_team(mode, i, team_mask);
+            b.armor_color = seat_armor_color(mode, i, team_mask, &self.duel.armor_colors);
+            self.duel.humans[i] = Human {
+                coyote: p.coyote,
+                jump_buffer: p.jump_buffer,
+                respawn: p.respawn,
+                deaths: p.deaths,
+                next_start: if i == local_seat { p.next_start as usize } else { self.duel.humans[i].next_start },
+                shots: p.shots,
+                assisted: p.assisted,
+                pickup: p.pickup,
+            };
+            if fired {
+                w.play_fire_sound(i, shot_kind, false);
+                if matches!(shot_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
+                    let (sy, cy) = crate::sim_sin_cos(p.yaw);
+                    let (sp, cp) = crate::sim_sin_cos(p.pitch);
+                    let sdir = [cy * cp, sy * cp, sp];
+                    let eye = [
+                        p.position[0],
+                        p.position[1],
+                        p.position[2] + if p.crouching { crate::PLAYER_EYE_CROUCH } else { crate::PLAYER_EYE_STAND },
+                    ];
+                    let bpos = [
+                        eye[0] + sdir[0] * 0.42 + sy * 0.08,
+                        eye[1] + sdir[1] * 0.42 - cy * 0.08,
+                        eye[2] + sdir[2] * 0.42 - 0.06,
+                    ];
+                    let bvel = [sdir[0] * 36.0, sdir[1] * 36.0, sdir[2] * 36.0];
+                    let bkind = if shot_kind == crate::WeaponKind::PlasmaPistol { 1 } else { 0 };
+                    w.spawn_visual_bolt(bkind, bpos, bvel, 12);
+                }
+            }
+            if threw_grenade {
+                if i == local_seat {
+                    w.audio_queue.push_2d(pack_format::SoundId::FragThrow, 0.88);
+                } else {
+                    w.audio_queue.push_3d(pack_format::SoundId::FragThrow, p.position, 0.88);
+                }
+            }
+            if switched_grenade && i == local_seat {
+                w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+            }
+            if reloading { w.play_reload_sound(i, current); }
+            let shield_hit = p.shield < shield
+                && (shield <= w.bipeds[i].max_shield || p.hit_flash_ticks > 0 || p.shield_delay > 0);
+            if !respawned && (shield_hit || p.health < hp) {
+                w.emit_damage_audio(i, shield, hp);
+            }
+        }
+        // Only point directional indicator when the local player actually took damage.
+        if (local.health < local_prev_hp || local.shield < local_prev_sh) && local.respawn.is_none() {
+            if let Some(attacker) = incoming_attacker {
+                incoming_hit_from(w, attacker);
+            }
+        }
+        if w.mp_config.mode == MpMode::TeamSlayer {
+            let mut scores = [0u16; 2];
+            for i in 0..player_count {
+                let ts = ((team_mask >> i) & 1) as usize;
+                scores[ts] = scores[ts].saturating_add(w.bipeds[i].kills);
+            }
+            w.mp_scores = scores;
+        }
         items::show(w, local.pickup, old_notice);
         w.mp_deaths = local.deaths;
         w.mp_kills = local.kills;
@@ -630,21 +1004,28 @@ impl NetworkDuel<'_> {
         Some(p)
     }
 
-    /// Rendering only. Predict the guest on a copy, so reconciliation cannot
-    /// repeat a world event, change the acknowledged tick or advance a timer.
-    pub fn presentation(&self, seat: Seat, now: u32) -> Player {
-        let mut p = self.duel.player_state(seat);
+    /// Rendering only. Predict the local seat on a copy, and smoothly interpolate
+    /// every remote seat (`0..player_count`, `seat != local_seat`).
+    pub fn presentation_seat(&self, seat_idx: usize, now: u32) -> Player {
+        let mut p = self.duel.player_state_seat(seat_idx);
         if self.ticket.seat == Seat::Host || self.phase != PlayPhase::Playing || p.respawn.is_some() {
             return p;
         }
-        if seat == Seat::Host {
-            self.motion.render(self.world().tick_count, &mut p, now.wrapping_sub(self.contact.unwrap()), self.dedicated);
+        if seat_idx != self.local_seat() {
+            if let Some(contact) = self.contact {
+                self.motions[seat_idx].render(
+                    self.world().tick_count,
+                    &mut p,
+                    now.wrapping_sub(contact),
+                    self.dedicated,
+                );
+            }
             return p;
         }
         let base = self.world().tick_count;
         let pending = self.next_input.wrapping_sub(base);
         if pending > self.lead + SLACK { return p; }
-        let mut b = *self.duel.player(seat);
+        let mut b = *self.duel.player_seat(seat_idx);
         let w = self.world();
         let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);
         for n in 0..pending {
@@ -671,10 +1052,15 @@ impl NetworkDuel<'_> {
         Player { position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
             grounded: b.on_ground, ladder: b.on_ladder, crouching: b.crouching, ..p }
     }
+
+    /// 2-player presentation wrapper (used by native 1v1 Ad Hoc and existing tests).
+    pub fn presentation(&self, seat: Seat, now: u32) -> Player {
+        self.presentation_seat(slot(seat), now)
+    }
 }
 
 impl Duel<'_> {
-    /// Shared wire representation for local hosts and headless servers.
+    /// Shared wire representation for local hosts and headless 1v1 servers.
     pub fn snapshot_body(&self, accepted: Option<u32>) -> Option<Body> {
         Some(Body::Snapshot {
             accepted, players: SEATS.map(|s| self.player_state(s)),
@@ -683,9 +1069,40 @@ impl Duel<'_> {
         })
     }
 
+    /// Dedicated 2..=6 player arena snapshot tailored to `local_seat`.
+    pub fn arena_snapshot_body(&self, local_seat: usize, accepted: Option<u32>) -> Option<Body> {
+        if local_seat >= self.player_count {
+            return None;
+        }
+        let local = self.player_state_seat(local_seat);
+        let mut remotes = [None; MAX_PLAYERS];
+        for s in 0..self.player_count {
+            if s == local_seat {
+                continue;
+            }
+            remotes[s] = Some(RemotePlayer::from_player(self.player_state_seat(s)));
+        }
+        Some(Body::ArenaSnapshot {
+            accepted,
+            local_seat: local_seat as u8,
+            player_count: self.player_count as u8,
+            active_mask: self.active_mask,
+            team_mask: self.team_mask,
+            local,
+            remotes,
+            pickups: self.items.snapshot(self.world()),
+            projectiles: projectiles::snapshot_arena(self.world(), self.player_count)?,
+            effects: self.effects,
+        })
+    }
+
     fn player_state(&self, seat: Seat) -> Player {
-        let b = self.player(seat);
-        let h = self.humans[slot(seat)];
+        self.player_state_seat(slot(seat))
+    }
+
+    fn player_state_seat(&self, seat_idx: usize) -> Player {
+        let b = self.player_seat(seat_idx);
+        let h = self.humans[seat_idx];
         Player {
             position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
             health: b.health, shield: b.shield, grounded: b.on_ground,

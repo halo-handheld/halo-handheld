@@ -1,34 +1,42 @@
-//! Translate the shared simulation pool to the two-player protocol.
-//! Only the host runs collision, lifetime, scoring and damage.
+//! Translate the shared simulation pool to the 1v1 and 2..=6 player protocols.
+//! Only the host/server runs collision, lifetime, scoring and damage.
 use super::*;
 use crate::{Projectile, ProjectileKind, WeaponKind};
-use halo_net::play::projectiles::{Flight, Kind, Projectiles, SLOTS};
+use halo_net::play::projectiles::{
+    ArenaFlight, ArenaProjectiles, Flight, Kind, Projectiles, ARENA_SLOTS, SLOTS,
+};
+use halo_net::play::MAX_PLAYERS;
 
 // One temporary launch per seat can overlap an object's final sweep.
 const POOL: usize = SLOTS + SEATS.len();
+const ARENA_POOL: usize = ARENA_SLOTS + MAX_PLAYERS;
 const _: () = assert!(POOL <= crate::MAX_PROJECTILES);
+const _: () = assert!(ARENA_POOL <= crate::MAX_PROJECTILES);
 
-pub(super) fn has_capacity(w: &World, kind: WeaponKind) -> bool {
+pub(super) fn has_capacity_for(w: &World, kind: WeaponKind, arena: bool) -> bool {
+    let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
     // The shared allocator uses the first vacant slot. Apply backpressure
     // before spending inventory, leaving the offline pool unrestricted.
     if !matches!(kind, WeaponKind::Needler | WeaponKind::RocketLauncher | WeaponKind::SniperRifle)
-        || w.projectiles[..SLOTS].iter().any(|p| !p.active) {
+        || w.projectiles[..slots].iter().any(|p| !p.active) {
         return true;
     }
     // Zero-timer objects still get their last collision check this tick.
     // Count any launch already borrowing space during this same frame.
-    w.projectiles[..POOL].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < SLOTS
+    w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < slots
 }
 
-pub(super) fn has_grenade_capacity(w: &World) -> bool {
-    if w.projectiles[..SLOTS].iter().any(|p| !p.active) {
+pub(super) fn has_grenade_capacity_for(w: &World, arena: bool) -> bool {
+    let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
+    if w.projectiles[..slots].iter().any(|p| !p.active) {
         return true;
     }
-    w.projectiles[..POOL].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < SLOTS
+    w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < slots
 }
 
-pub(super) fn finish_tick(w: &mut World) {
-    let (stable, temporary) = w.projectiles[..POOL].split_at_mut(SLOTS);
+pub(super) fn finish_tick_for(w: &mut World, arena: bool) {
+    let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
+    let (stable, temporary) = w.projectiles[..pool].split_at_mut(slots);
     for launch in temporary.iter_mut().filter(|p| p.active) {
         // Only move new launches, before they acquire a visible network ID.
         if let Some(slot) = stable.iter_mut().find(|p| !p.active) {
@@ -52,6 +60,30 @@ pub(super) fn snapshot(w: &World) -> Option<Projectiles> {
                 _ => return None,
             },
             owner: *SEATS.get(p.owner_biped as usize)?,
+            position: p.pos,
+            velocity: p.vel,
+            remaining: p.fuse_ticks,
+        });
+    }
+    out.valid().then_some(out)
+}
+
+pub(super) fn snapshot_arena(w: &World, player_count: usize) -> Option<ArenaProjectiles> {
+    let mut out = ArenaProjectiles::default();
+    for (i, p) in w.projectiles.iter().enumerate().filter(|(_, p)| p.active) {
+        if (p.owner_biped as usize) >= player_count {
+            return None;
+        }
+        *out.0.get_mut(i)? = Some(ArenaFlight {
+            kind: match p.kind {
+                ProjectileKind::Needle => Kind::Needle,
+                ProjectileKind::Rocket => Kind::Rocket,
+                ProjectileKind::SniperBullet => Kind::Sniper,
+                ProjectileKind::FragGrenade => Kind::FragGrenade,
+                ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
+                _ => return None,
+            },
+            owner_seat: p.owner_biped as u8,
             position: p.pos,
             velocity: p.vel,
             remaining: p.fuse_ticks,
@@ -88,6 +120,39 @@ impl History {
                     && (0..3).all(|k| (p.pos[k] - f.position[k]).abs() < 2.5));
             if adjacent && p.active && p.kind == kind && p.owner_biped == owner && same_flight {
                 *old = Some(p.pos);
+            }
+            *p = Projectile {
+                active: true, kind, owner_biped: owner, pos: f.position, vel: f.velocity,
+                fuse_ticks: f.remaining, ..Projectile::EMPTY
+            };
+        }
+    }
+
+    pub(super) fn restore_arena(&mut self, w: &mut World, tick: u32, flights: &ArenaProjectiles) {
+        let adjacent = tick.wrapping_sub(w.tick_count) == 2;
+        for i in 0..SLOTS {
+            self.0[i] = None;
+            let Some(f) = flights.0.get(i).copied().flatten() else {
+                if w.projectiles[i].active {
+                    w.projectiles[i] = Projectile::EMPTY;
+                }
+                continue;
+            };
+            let p = &mut w.projectiles[i];
+            let kind = match f.kind {
+                Kind::Needle => ProjectileKind::Needle,
+                Kind::Rocket => ProjectileKind::Rocket,
+                Kind::Sniper => ProjectileKind::SniperBullet,
+                Kind::FragGrenade => ProjectileKind::FragGrenade,
+                Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
+            };
+            let owner = f.owner_seat as u16;
+            let same_flight = p.fuse_ticks.checked_sub(2) == Some(f.remaining)
+                || (matches!(kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
+                    && f.remaining <= p.fuse_ticks
+                    && (0..3).all(|k| (p.pos[k] - f.position[k]).abs() < 2.5));
+            if adjacent && p.active && p.kind == kind && p.owner_biped == owner && same_flight {
+                self.0[i] = Some(p.pos);
             }
             *p = Projectile {
                 active: true, kind, owner_biped: owner, pos: f.position, vel: f.velocity,

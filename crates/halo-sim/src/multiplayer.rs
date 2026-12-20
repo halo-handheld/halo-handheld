@@ -3,7 +3,8 @@
 //! The local seat selects the camera and HUD. Simulation order is always fixed.
 use super::{Biped, CollisionWorld, ControlValues, World, collision, PLAYER_HEIGHT_STAND};
 use halo_net::lobby::{Capabilities, LoadedMap, LoadFailure, LoadTicket, Lobby, Rules, Seat};
-use pack_format::{campaign::{MpMatchConfig, SlayerStart}, slayer};
+use halo_net::play::MAX_PLAYERS;
+use pack_format::{campaign::{MpMatchConfig, MpMode, SlayerStart}, slayer};
 
 const SEATS: [Seat; 2] = [Seat::Host, Seat::Guest];
 const RESPAWN_TICKS: u16 = 90;
@@ -16,7 +17,7 @@ pub use halo_net::play::Movement;
 mod network;
 mod rewind;
 pub use rewind::{ShotHistory, MAX_REWIND};
-pub(crate) use rewind::Targets;
+pub(crate) use rewind::{BulletTargets, Targets};
 mod items;
 mod projectiles;
 pub use network::{NetworkDuel, PlayPhase};
@@ -85,23 +86,43 @@ struct Human {
     pickup: halo_net::play::pickups::PickupView,
 }
 
-// The only other human is the source of a confirmed ranged hit in a duel.
-fn incoming_hit(w: &mut World) {
+// Point directional damage indicator toward the confirmed attacker in a 2..=6 player match.
+fn incoming_hit_from(w: &mut World, attacker: usize) {
     let local = w.player_index;
+    if attacker == local || attacker >= crate::MAX_BIPEDS {
+        return;
+    }
     let a = w.bipeds[local].pos;
-    let b = w.bipeds[1 - local].pos;
+    let b = w.bipeds[attacker].pos;
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let length = crate::sqrtf_approx(dx * dx + dy * dy).max(0.0001);
     w.last_damage_dir = [dx / length, dy / length];
     w.last_damage_ticks = 24;
 }
 
-fn spawn(seat: Seat, start: SlayerStart) -> Biped {
+fn seat_team(mode: MpMode, seat_idx: usize, team_mask: u8) -> u8 {
+    if mode == MpMode::TeamSlayer {
+        (team_mask >> seat_idx) & 1
+    } else {
+        seat_idx as u8
+    }
+}
+
+fn seat_armor_color(mode: MpMode, seat_idx: usize, team_mask: u8, armor_colors: &[u8; MAX_PLAYERS]) -> u8 {
+    if mode == MpMode::TeamSlayer {
+        // Team 0 = Red (1), Team 1 = Blue (2) matching Halo CE Team Slayer colors
+        if ((team_mask >> seat_idx) & 1) == 0 { 1 } else { 2 }
+    } else {
+        armor_colors[seat_idx]
+    }
+}
+
+fn spawn_seat(seat_idx: usize, team: u8, armor_color: u8, start: SlayerStart) -> Biped {
     let mut b = Biped::human(start.position, start.facing);
     b.on_ground = true;
-    // game_engine.c assigns each FFA participant their own team index.
-    b.team = slot(seat) as u8;
-    b.armor_color = b.team;
+    b.team = team;
+    b.armor_color = armor_color;
+    b.name_id = seat_idx as u8;
     b
 }
 
@@ -143,20 +164,56 @@ impl Starts {
     }
 
     // players.c find_best_starting_location_index and game_engine.c
-    // game_engine_get_distance_rating_for_spawn for a single FFA enemy.
+    // game_engine_get_distance_rating_for_spawn for 0..=5 living opponents.
+    // Bit-exact match with single-opponent rating when `others.len() <= 1`.
+    fn rated_multi(&self, seed: &mut u32, others: &[[f32; 3]], used_mask: u32) -> Option<usize> {
+        let mut best = None;
+        let mut high = -1.0f32;
+        for (i, start) in self.entries[..self.len].iter().enumerate() {
+            let mut rating = 1.0f32;
+            if !others.is_empty() {
+                let [a, b, c] = start.position;
+                let mut min_d = f32::INFINITY;
+                for &[x, y, z] in others {
+                    let (dx, dy, dz) = (x - a, y - b, z - c);
+                    let d = crate::sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                rating = ((min_d - 2.) / 3.).clamp(0., 1.);
+            }
+            let roll = crate::blam_real_seed_random(seed);
+            if i < 32 && (used_mask & (1u32 << i)) != 0 {
+                continue;
+            }
+            // Compare squared scores to avoid a second square root per row.
+            let score = rating * rating * roll;
+            if score > high && (score > 0.0 || best.is_none()) {
+                high = score;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
     fn rated(&self, seed: &mut u32, other: Option<[f32; 3]>) -> Option<usize> {
+        let arr = other.map(|p| [p]);
+        let slice: &[[f32; 3]] = match &arr {
+            Some(a) => a,
+            None => &[],
+        };
         let mut best = None;
         let mut high = 0.0;
         for (i, start) in self.entries[..self.len].iter().enumerate() {
             let mut rating = 1.;
-            if let Some([x,y,z]) = other {
-                let [a,b,c] = start.position;
-                let (dx,dy,dz) = (x-a,y-b,z-c);
-                let d = crate::sqrtf_approx(dx*dx + dy*dy + dz*dz);
+            if let Some(&[x, y, z]) = slice.first() {
+                let [a, b, c] = start.position;
+                let (dx, dy, dz) = (x - a, y - b, z - c);
+                let d = crate::sqrtf_approx(dx * dx + dy * dy + dz * dz);
                 rating = ((d - 2.) / 3.).clamp(0., 1.);
             }
             let roll = crate::blam_real_seed_random(seed);
-            // Compare squared scores to avoid a second square root per row.
             let score = rating * rating * roll;
             if score > high { high = score; best = Some(i); }
         }
@@ -237,16 +294,42 @@ impl<'a> DuelLoad<'a> {
             room.finish_load(ticket, Err(LoadFailure::Content), now);
             return Err(LoadFailure::Content);
         }
-        let mut duel = checked.map_err(DuelError::InvalidStarts)
-            .and_then(|(base, table)| Duel::from_parts(world, ticket.rules, ticket.seat, base, table, self.props))
+        let roster = room.arena_roster();
+        let arena_mode = roster.is_some();
+        let (pcount, local_seat, tmask) = match roster {
+            Some(r) => {
+                let pc = (r.count as usize).clamp(2, MAX_PLAYERS);
+                (pc, (r.local_seat as usize).min(pc - 1), r.team_mask)
+            }
+            None => (2, slot(ticket.seat), 0),
+        };
+        let mut duel = checked
+            .map_err(DuelError::InvalidStarts)
+            .and_then(|(base, table)| {
+                Duel::from_parts_inner(
+                    world,
+                    ticket.rules,
+                    pcount,
+                    local_seat,
+                    tmask,
+                    arena_mode,
+                    base,
+                    table,
+                    self.props,
+                )
+            })
             .map_err(|_| {
                 room.finish_load(ticket, Err(LoadFailure::Content), now);
                 LoadFailure::Content
             })?;
-        duel.set_armor_colors([
-            room.profile(Seat::Host).ffa_color,
-            room.profile(Seat::Guest).ffa_color,
-        ]);
+        if let Some(r) = roster {
+            duel.set_arena_armor_colors(core::array::from_fn(|i| r.slots[i].ffa_color));
+        } else {
+            duel.set_armor_colors([
+                room.profile(Seat::Host).ffa_color,
+                room.profile(Seat::Guest).ffa_color,
+            ]);
+        }
         room.finish_load(ticket, Ok(actual), now);
         Ok(Some(PreparedDuel { duel, ticket }))
     }
@@ -268,9 +351,13 @@ impl<'a> DuelLoad<'a> {
 pub struct Duel<'a> {
     world: &'a mut World,
     col: CollisionWorld<'a>,
-    humans: [Human; 2],
-    footsteps: [u8; 2],
-    armor_colors: [u8; 2],
+    player_count: usize,
+    active_mask: u8,
+    team_mask: u8,
+    arena_mode: bool,
+    humans: [Human; MAX_PLAYERS],
+    footsteps: [u8; MAX_PLAYERS],
+    armor_colors: [u8; MAX_PLAYERS],
     server_seed: Option<u32>,
     starts: Starts,
     items: items::Items,
@@ -284,7 +371,7 @@ impl<'a> Duel<'a> {
         world: &'a mut World, rules: Rules, local: Seat,
         locations: &[SlayerStart], col: CollisionWorld<'a>,
     ) -> Result<Self, DuelError> {
-        Self::start_rows(world, rules, local, locations.iter().copied(), col)
+        Self::start_rows_inner(world, rules, 2, slot(local), 0, false, locations.iter().copied(), col)
     }
 
     /// Validate the same bytes used for collision before publishing either
@@ -300,110 +387,353 @@ impl<'a> Duel<'a> {
         world: &'a mut World, rules: Rules, local: Seat, pack: &'a [u8], props: &'a [u8],
     ) -> Result<Self, DuelError> {
         let (base, table) = slayer::split(rules.map as u8, pack).map_err(DuelError::InvalidStarts)?;
-        Self::from_parts(world, rules, local, base, table, props)
+        Self::from_parts_inner(world, rules, 2, slot(local), 0, false, base, table, props)
     }
 
+    /// Construct a 2..=6 player dedicated arena world supporting FFA and Team Slayer.
+    pub fn from_map_arena(
+        world: &'a mut World,
+        rules: Rules,
+        player_count: usize,
+        local_seat: usize,
+        team_mask: u8,
+        pack: &'a [u8],
+        props: &'a [u8],
+    ) -> Result<Self, DuelError> {
+        let (base, table) = slayer::split(rules.map as u8, pack).map_err(DuelError::InvalidStarts)?;
+        Self::from_parts_inner(world, rules, player_count, local_seat, team_mask, true, base, table, props)
+    }
+
+    #[cfg(test)]
     fn from_parts(
         world: &'a mut World, rules: Rules, local: Seat, base: &'a [u8], table: slayer::Table<'_>,
+        props: &'a [u8],
+    ) -> Result<Self, DuelError> {
+        Self::from_parts_inner(world, rules, 2, slot(local), 0, false, base, table, props)
+    }
+
+    fn from_parts_inner(
+        world: &'a mut World,
+        rules: Rules,
+        player_count: usize,
+        local_seat: usize,
+        team_mask: u8,
+        arena_mode: bool,
+        base: &'a [u8],
+        table: slayer::Table<'_>,
         props: &'a [u8],
     ) -> Result<Self, DuelError> {
         let header = pack_format::validate_bsp(base).map_err(|_| DuelError::InvalidBsp)?;
         let (ch, cells, tris) = pack_format::pack_collision(base, header).ok_or(DuelError::InvalidBsp)?;
         let col = CollisionWorld::from_pack(ch, cells, tris).with_props(props, 1);
-        Self::start_rows(world, rules, local, table.iter(), col)
+        Self::start_rows_inner(world, rules, player_count, local_seat, team_mask, arena_mode, table.iter(), col)
     }
 
-    fn start_rows(
-        world: &'a mut World, rules: Rules, local: Seat,
-        locations: impl ExactSizeIterator<Item = SlayerStart>, col: CollisionWorld<'a>,
+    fn start_rows_inner(
+        world: &'a mut World,
+        rules: Rules,
+        player_count: usize,
+        local_seat: usize,
+        team_mask: u8,
+        arena_mode: bool,
+        locations: impl ExactSizeIterator<Item = SlayerStart>,
+        col: CollisionWorld<'a>,
     ) -> Result<Self, DuelError> {
-        if !rules.valid() || !Capabilities::DUEL.supports(rules) {
+        let caps = if arena_mode { Capabilities::ARENA } else { Capabilities::DUEL };
+        if !rules.valid() || !caps.supports(rules)
+            || !(2..=MAX_PLAYERS).contains(&player_count)
+            || local_seat >= player_count
+        {
             return Err(DuelError::UnsupportedRules);
         }
         let starts = Starts::load(locations, col)?;
+        if starts.len < player_count {
+            return Err(DuelError::NoSpawnPair);
+        }
         let items = items::Items::read(col.prop_bytes, rules.map as u8)?;
-        let (i, j) = (0..starts.len).find_map(|i| {
+        let (i0, i1) = (0..starts.len).find_map(|i| {
             starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
         }).ok_or(DuelError::NoSpawnPair)?;
-        let indices = [i, j];
-        let initial = starts.entries[indices[slot(local)]];
+        let mut indices = [0usize; MAX_PLAYERS];
+        indices[0] = i0;
+        indices[1] = i1;
+        let mut used_mask: u32 = (1u32 << i0) | (1u32 << i1);
+        for s in 2..player_count {
+            // Pick an unused start maximizing minimum distance to already-placed spawns.
+            let mut best = None;
+            let mut best_min_d2 = -1.0f32;
+            for cand in 0..starts.len {
+                if cand < 32 && (used_mask & (1u32 << cand)) != 0 {
+                    continue;
+                }
+                let p = starts.entries[cand].position;
+                let mut min_d2 = f32::INFINITY;
+                for &prev in &indices[..s] {
+                    let q = starts.entries[prev].position;
+                    let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < min_d2 { min_d2 = d2; }
+                }
+                if min_d2 > best_min_d2 {
+                    best_min_d2 = min_d2;
+                    best = Some(cand);
+                }
+            }
+            let picked = best.ok_or(DuelError::NoSpawnPair)?;
+            indices[s] = picked;
+            if picked < 32 { used_mask |= 1u32 << picked; }
+        }
+        let initial = starts.entries[indices[local_seat]];
         world.reset_in_place(initial.position, initial.facing);
         world.script_vm.mission_id = rules.map as u8;
-        world.player_index = slot(local);
+        world.player_index = local_seat;
+        let default_colors: [u8; MAX_PLAYERS] = [0, 1, 2, 3, 4, 5];
         world.mp_config = MpMatchConfig {
             mode: rules.mode, score_limit: rules.score_limit,
-            team1_bots: 0, team2_bots: 0, player_team: slot(local) as u8,
+            team1_bots: 0, team2_bots: 0,
+            player_team: seat_team(rules.mode, local_seat, team_mask),
+            team1_color: if rules.mode == MpMode::TeamSlayer { 1 } else { default_colors[0] },
+            team2_color: if rules.mode == MpMode::TeamSlayer { 2 } else { default_colors[1] },
             ..MpMatchConfig::DEFAULT
         };
-        let humans = SEATS.map(|seat| {
-            let index = indices[slot(seat)];
-            world.bipeds[slot(seat)] = spawn(seat, starts.entries[index]);
-            Human { next_start: index + 1, ..Human::default() }
-        });
+        let mut humans = [Human::default(); MAX_PLAYERS];
+        for s in 0..player_count {
+            let index = indices[s];
+            let team = seat_team(rules.mode, s, team_mask);
+            let color = seat_armor_color(rules.mode, s, team_mask, &default_colors);
+            world.bipeds[s] = spawn_seat(s, team, color, starts.entries[index]);
+            humans[s] = Human { next_start: index + 1, ..Human::default() };
+        }
+        for s in player_count..MAX_PLAYERS {
+            world.bipeds[s] = Biped::EMPTY;
+        }
         items.install(world, col);
+        let active_mask = ((1u16 << player_count) - 1) as u8;
         Ok(Self {
-            world, col, humans, starts, items,
-            footsteps: [0; 2], server_seed: None, armor_colors: [0, 1], effects: Default::default(),
+            world, col, player_count, active_mask, team_mask, arena_mode,
+            humans, starts, items,
+            footsteps: [0; MAX_PLAYERS], server_seed: None,
+            armor_colors: default_colors, effects: Default::default(),
         })
     }
 
     // Keep the exact cooked row order on both devices. The authority picks
     // indices only once and sends them with the countdown in each view's order.
     pub fn dedicated_starts(&mut self, mut seed: u32) -> [usize; 2] {
-        let initial = self.humans.map(|h| h.next_start - 1);
+        let initial = [self.humans[0].next_start - 1, self.humans[1].next_start - 1];
         if self.world.tick_count != 0 { return initial; }
         let pair = self.starts.rated(&mut seed, None).and_then(|a| {
             let b = self.starts.rated(&mut seed, Some(self.starts.entries[a].position))?;
-            Some([a,b])
+            Some([a, b])
         }).unwrap_or(initial);
         self.server_seed = Some(seed);
         self.apply_starts(pair);
         pair
     }
 
+    /// Pick `player_count` well-separated Slayer starts on a dedicated arena server.
+    /// For `player_count == 2`, matches `dedicated_starts(seed)` bit-for-bit.
+    pub fn dedicated_arena_starts(&mut self, mut seed: u32) -> [u8; MAX_PLAYERS] {
+        let mut out = [0u8; MAX_PLAYERS];
+        for i in 0..self.player_count {
+            out[i] = self.humans[i].next_start.saturating_sub(1) as u8;
+        }
+        if self.world.tick_count != 0 {
+            return out;
+        }
+        if self.player_count == 2 {
+            let pair = self.dedicated_starts(seed);
+            out[0] = pair[0] as u8;
+            out[1] = pair[1] as u8;
+            return out;
+        }
+        let mut positions = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut used_mask = 0u32;
+        let mut picked = [0usize; MAX_PLAYERS];
+        let mut ok = true;
+        for i in 0..self.player_count {
+            let Some(idx) = self.starts.rated_multi(&mut seed, &positions[..i], used_mask) else {
+                ok = false;
+                break;
+            };
+            picked[i] = idx;
+            positions[i] = self.starts.entries[idx].position;
+            if idx < 32 { used_mask |= 1u32 << idx; }
+        }
+        self.server_seed = Some(seed);
+        if ok {
+            for i in 0..self.player_count {
+                out[i] = picked[i] as u8;
+            }
+            self.apply_arena_starts(out);
+        }
+        out
+    }
+
     fn apply_starts(&mut self, indices: [usize; 2]) -> bool {
         if self.world.tick_count != 0 || indices[0] == indices[1]
             || indices.iter().any(|&i| i >= self.starts.len) { return false; }
+        let mode = self.world.mp_config.mode;
         for seat in SEATS {
             let i = slot(seat);
             let index = indices[i];
-            let mut b = spawn(seat, self.starts.entries[index]);
-            b.armor_color = self.armor_colors[i];
-            self.world.bipeds[i] = b;
+            let team = seat_team(mode, i, self.team_mask);
+            let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+            self.world.bipeds[i] = spawn_seat(i, team, color, self.starts.entries[index]);
             self.humans[i].next_start = index + 1;
         }
         true
     }
 
-    pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
-        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
-        self.armor_colors = [colors[0] % cap, colors[1] % cap];
-        self.world.bipeds[0].armor_color = self.armor_colors[0];
-        self.world.bipeds[1].armor_color = self.armor_colors[1];
-        self.world.mp_config.team1_color = self.armor_colors[0];
-        self.world.mp_config.team2_color = self.armor_colors[1];
+    fn apply_arena_starts(&mut self, starts: [u8; MAX_PLAYERS]) -> bool {
+        if self.world.tick_count != 0 {
+            return false;
+        }
+        for i in 0..self.player_count {
+            let idx = starts[i] as usize;
+            if idx >= self.starts.len {
+                return false;
+            }
+            for j in 0..i {
+                if starts[j] == starts[i] {
+                    return false;
+                }
+            }
+        }
+        let mode = self.world.mp_config.mode;
+        for i in 0..self.player_count {
+            let idx = starts[i] as usize;
+            let team = seat_team(mode, i, self.team_mask);
+            let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+            let mut b = spawn_seat(i, team, color, self.starts.entries[idx]);
+            if (self.active_mask & (1 << i)) == 0 {
+                b.active = false;
+                b.health = 0.0;
+            }
+            self.world.bipeds[i] = b;
+            self.humans[i].next_start = idx + 1;
+        }
+        for i in self.player_count..MAX_PLAYERS {
+            self.world.bipeds[i] = Biped::EMPTY;
+        }
+        true
     }
 
+    /// Reconfigure a dedicated client replica upon receiving `Body::ArenaCountdown`.
+    pub fn configure_arena(
+        &mut self,
+        local_seat: usize,
+        player_count: usize,
+        active_mask: u8,
+        team_mask: u8,
+        starts: [u8; MAX_PLAYERS],
+        armor_colors: [u8; MAX_PLAYERS],
+    ) -> bool {
+        if self.world.tick_count != 0
+            || !(2..=MAX_PLAYERS).contains(&player_count)
+            || local_seat >= player_count
+        {
+            return false;
+        }
+        self.arena_mode = true;
+        self.player_count = player_count;
+        self.active_mask = active_mask;
+        self.team_mask = team_mask;
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        for i in 0..MAX_PLAYERS {
+            self.armor_colors[i] = armor_colors[i] % cap;
+        }
+        self.world.player_index = local_seat;
+        let mode = self.world.mp_config.mode;
+        self.world.mp_config.player_team = seat_team(mode, local_seat, team_mask);
+        if mode == MpMode::TeamSlayer {
+            self.world.mp_config.team1_color = 1;
+            self.world.mp_config.team2_color = 2;
+        } else {
+            self.world.mp_config.team1_color = self.armor_colors[0];
+            self.world.mp_config.team2_color = self.armor_colors[1];
+        }
+        self.apply_arena_starts(starts)
+    }
+
+    /// Cleanly vacate a seat that disconnected mid-match while >= 2 players remain.
+    pub fn deactivate_seat(&mut self, seat: usize) {
+        if seat >= self.player_count {
+            return;
+        }
+        self.active_mask &= !(1 << seat);
+        let b = &mut self.world.bipeds[seat];
+        b.active = false;
+        b.health = 0.0;
+        b.shield = 0.0;
+        b.vel = [0.0; 3];
+        self.humans[seat].respawn = None;
+        self.humans[seat].pickup.prompt = None;
+    }
+
+    pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        self.armor_colors[0] = colors[0] % cap;
+        self.armor_colors[1] = colors[1] % cap;
+        if self.world.mp_config.mode != MpMode::TeamSlayer {
+            self.world.bipeds[0].armor_color = self.armor_colors[0];
+            self.world.bipeds[1].armor_color = self.armor_colors[1];
+            self.world.mp_config.team1_color = self.armor_colors[0];
+            self.world.mp_config.team2_color = self.armor_colors[1];
+        }
+    }
+
+    pub fn set_arena_armor_colors(&mut self, colors: [u8; MAX_PLAYERS]) {
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        let mode = self.world.mp_config.mode;
+        for i in 0..MAX_PLAYERS {
+            self.armor_colors[i] = colors[i] % cap;
+            if i < self.player_count {
+                self.world.bipeds[i].armor_color =
+                    seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+            }
+        }
+        if mode != MpMode::TeamSlayer {
+            self.world.mp_config.team1_color = self.armor_colors[0];
+            self.world.mp_config.team2_color = self.armor_colors[1];
+        }
+    }
+
+    pub fn player_count(&self) -> usize { self.player_count }
+    pub fn active_mask(&self) -> u8 { self.active_mask }
+    pub fn team_mask(&self) -> u8 { self.team_mask }
     pub fn world(&self) -> &World { self.world }
     pub fn player(&self, seat: Seat) -> &Biped { &self.world.bipeds[slot(seat)] }
+    pub fn player_seat(&self, seat_idx: usize) -> &Biped { &self.world.bipeds[seat_idx] }
     pub fn respawn_ticks(&self, seat: Seat) -> Option<u16> { self.humans[slot(seat)].respawn }
 
     /// Consume exactly one complete pair. A stale or future frame has no effects.
     pub fn advance(&mut self, frame: Frame) -> Result<(), DuelError> {
-        self.check_frame(&frame)?;
-        self.advance_checked(frame, Targets::default(), Targets::default())
+        self.check_tick(frame.tick)?;
+        let mut inputs = [Movement::default(); MAX_PLAYERS];
+        inputs[0] = frame.host;
+        inputs[1] = frame.guest;
+        self.advance_arena_checked(&inputs, [Targets::default(); MAX_PLAYERS], BulletTargets::default())
     }
 
-    fn check_frame(&self, frame: &Frame) -> Result<(), DuelError> {
+    fn check_tick(&self, tick: u32) -> Result<(), DuelError> {
         let w = self.world();
-        if frame.tick != w.tick_count {
+        if tick != w.tick_count {
             return Err(DuelError::UnexpectedTick { expected: w.tick_count });
         }
         if w.mp_winner >= 0 { return Err(DuelError::RoundOver); }
         Ok(())
     }
 
-    fn advance_checked(&mut self, frame: Frame, rays: Targets, bullets: Targets) -> Result<(), DuelError> {
+    fn advance_arena_checked(
+        &mut self,
+        inputs: &[Movement; MAX_PLAYERS],
+        rays: [Targets; MAX_PLAYERS],
+        bullets: BulletTargets,
+    ) -> Result<(), DuelError> {
+        let n = self.player_count;
+        let arena = self.arena_mode;
+        let active_mask = self.active_mask;
         let w = &mut *self.world;
         self.effects.advance();
         w.audio_queue.clear_tick();
@@ -411,27 +741,39 @@ impl<'a> Duel<'a> {
         w.last_shot_hit = false;
         w.aim_assist_active = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
-        let mut facing = [(0., 0.); 2];
-        for (seat, input) in [(Seat::Host, frame.host), (Seat::Guest, frame.guest)] {
-            self.humans[slot(seat)].assisted = false;
-            let b = &mut w.bipeds[slot(seat)];
-            if b.health <= 0.0 { continue; }
-            let h = &mut self.humans[slot(seat)];
+        let mut facing = [(0.0f32, 0.0f32); MAX_PLAYERS];
+        let mut fire_flags = [false; MAX_PLAYERS];
+        let mut use_flags = [false; MAX_PLAYERS];
+        for i in 0..n {
+            self.humans[i].assisted = false;
+            if (active_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let input = inputs[i];
+            fire_flags[i] = input.fire;
+            use_flags[i] = input.use_action;
+            let b = &mut w.bipeds[i];
+            if !b.active || b.health <= 0.0 { continue; }
+            let h = &mut self.humans[i];
             let cv = ControlValues::from(input);
             b.apply_look(cv, false);
             if cv.change_weapon {
                 let (old, new) = b.change_slot();
-                if slot(seat) == w.player_index { w.fp_weapon.on_weapon_swap(old, new); }
+                if i == w.player_index { w.fp_weapon.on_weapon_swap(old, new); }
             }
-            facing[slot(seat)] = b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
+            facing[i] = b.apply_movement(cv, &w.gameplay, true, &mut h.coyote, &mut h.jump_buffer);
         }
-        // Resolve action edges only on the authoritative tick. Both players
+        // Resolve action edges only on the authoritative tick. All active players
         // have updated their facing before any contacts are evaluated.
         let glass = w.broken_glass;
         let col = self.col.with_broken_glass(&glass[..w.broken_glass_count as usize]);
-        for (i, input) in [frame.host, frame.guest].into_iter().enumerate() {
+        for i in 0..n {
+            if (active_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let input = inputs[i];
             let b = &mut w.bipeds[i];
-            let moving = b.health > 0. && b.on_ground && b.vel[0]*b.vel[0] + b.vel[1]*b.vel[1] > 0.35;
+            let moving = b.active && b.health > 0. && b.on_ground && b.vel[0]*b.vel[0] + b.vel[1]*b.vel[1] > 0.35;
             let timer = &mut self.footsteps[i];
             if !moving { *timer = 4; }
             else if *timer == 0 {
@@ -441,17 +783,17 @@ impl<'a> Duel<'a> {
             // Keep counting down through death, including the losing frame.
             b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
             b.throw_anim_ticks = b.throw_anim_ticks.saturating_sub(1);
-            if b.health <= 0. || w.mp_winner >= 0 {
+            if !b.active || b.health <= 0. || w.mp_winner >= 0 {
                 b.grenade_cd = b.grenade_cd.saturating_sub(1);
                 continue;
             }
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
             let mut controls = ControlValues::from(input);
-            if controls.fire && !projectiles::has_capacity(w, kind) { controls.fire = false; }
+            if controls.fire && !projectiles::has_capacity_for(w, kind, arena) { controls.fire = false; }
             let targets = match kind {
                 crate::WeaponKind::Needler | crate::WeaponKind::RocketLauncher => Targets::default(),
-                _ => rays,
+                _ => rays[i],
             };
             let action = w.player_ranged(i, controls, col, facing[i], Some(&mut self.effects), targets);
             let h = &mut self.humans[i];
@@ -462,10 +804,10 @@ impl<'a> Duel<'a> {
             }
             if action.hit {
                 h.shots.hits = h.shots.hits.wrapping_add(1);
-                if i != w.player_index { incoming_hit(w); }
+                if i != w.player_index { incoming_hit_from(w, i); }
             }
             if w.mp_winner < 0 {
-                let can_throw = projectiles::has_grenade_capacity(w);
+                let can_throw = projectiles::has_grenade_capacity_for(w, arena);
                 w.player_grenade(i, controls, eye, col, can_throw);
             }
             if input.melee && w.mp_winner < 0 {
@@ -474,30 +816,45 @@ impl<'a> Duel<'a> {
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
             }
         }
-        let contacts = w.integrate_world(col, None, [frame.host.fire, frame.guest.fire], Some(&mut self.effects), bullets);
-        projectiles::finish_tick(w);
-        for (i, count) in contacts.into_iter().enumerate() {
+        let contacts = w.integrate_world(col, None, fire_flags, Some(&mut self.effects), bullets);
+        projectiles::finish_tick_for(w, arena);
+        for i in 0..n {
+            let count = contacts[i];
             let shots = &mut self.humans[i].shots;
             shots.hits = shots.hits.wrapping_add(count);
             if i == w.player_index && count != 0 { w.last_shot_hit = true; }
         }
         if w.mp_winner < 0 {
-            self.items.step(w, &mut self.humans, [frame.host.use_action, frame.guest.use_action], col);
+            self.items.step(w, &mut self.humans[..n], &use_flags[..n], col);
         } else {
-            for h in &mut self.humans { h.pickup.prompt = None; }
+            for h in &mut self.humans[..n] { h.pickup.prompt = None; }
             w.pickup_hud.prompt_active = false;
         }
-        for seat in SEATS { self.update_life(seat); }
+        for i in 0..n { self.update_life_seat(i); }
         Ok(())
     }
 
-    fn update_life(&mut self, seat: Seat) {
-        let i = slot(seat);
+    fn update_life_seat(&mut self, i: usize) {
+        if (self.active_mask & (1 << i)) == 0 {
+            return;
+        }
+        let n = self.player_count;
         let w = &mut *self.world;
         let h = &mut self.humans[i];
         if w.bipeds[i].health > 0.0 { return; }
-        let other = &w.bipeds[1 - i];
-        let occupied = (other.health > 0.0).then_some(other.pos);
+        let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut enemy_cnt = 0usize;
+        for j in 0..n {
+            if j == i || (self.active_mask & (1 << j)) == 0 {
+                continue;
+            }
+            let ob = &w.bipeds[j];
+            if ob.active && ob.health > 0.0 {
+                enemies[enemy_cnt] = ob.pos;
+                enemy_cnt += 1;
+            }
+        }
+        let occupied = (enemy_cnt > 0).then_some(enemies[0]);
         let b = &mut w.bipeds[i];
         let local = i == w.player_index;
         if h.respawn.is_none() {
@@ -521,12 +878,20 @@ impl<'a> Duel<'a> {
         }
         if remaining != 0 { return; }
         let chosen = if let Some(seed) = self.server_seed.as_mut() {
-            self.starts.rated(seed, occupied).map(|i| (i, self.starts.entries[i]))
-        } else { self.starts.pick(h.next_start, occupied) };
+            if n == 2 {
+                self.starts.rated(seed, occupied).map(|idx| (idx, self.starts.entries[idx]))
+            } else {
+                self.starts.rated_multi(seed, &enemies[..enemy_cnt], 0).map(|idx| (idx, self.starts.entries[idx]))
+            }
+        } else {
+            self.starts.pick(h.next_start, occupied)
+        };
         let Some((index, start)) = chosen else { return };
         let kills = b.kills;
-        *b = spawn(seat, start);
-        b.armor_color = self.armor_colors[i];
+        let mode = w.mp_config.mode;
+        let team = seat_team(mode, i, self.team_mask);
+        let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+        *b = spawn_seat(i, team, color, start);
         b.kills = kills;
         b.deaths = h.deaths;
         h.next_start = index + 1;
