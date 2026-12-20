@@ -25,22 +25,24 @@ impl TextField {
         match self {
             Self::PlayerName => menu.profile.as_str(),
             Self::ServerPort => decimal(cfg.port, buf),
-            Self::ServerIp => {
-                let mut n = 0;
-                for octet in cfg.ip {
-                    if n != 0 {
-                        buf[n] = b'.';
-                        n += 1;
-                    }
-                    let mut digits = [0; 3];
-                    let part = decimal(octet.into(), &mut digits).as_bytes();
-                    buf[n..n + part.len()].copy_from_slice(part);
-                    n += part.len();
-                }
-                core::str::from_utf8(&buf[..n]).unwrap_or("")
-            }
+            Self::ServerIp => ipv4(cfg.ip, buf),
         }
     }
+}
+
+pub(crate) fn ipv4(ip: [u8; 4], buf: &mut [u8; 15]) -> &str {
+    let mut n = 0;
+    for octet in ip {
+        if n != 0 {
+            buf[n] = b'.';
+            n += 1;
+        }
+        let mut digits = [0; 3];
+        let part = decimal(octet.into(), &mut digits).as_bytes();
+        buf[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 pub(crate) fn decimal(mut n: u16, buf: &mut [u8]) -> &str {

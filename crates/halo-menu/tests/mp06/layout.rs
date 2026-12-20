@@ -10,6 +10,16 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
         let (x, y, large, label) = match item {
             Draw::Header(label) => (0, 16, true, label),
             Draw::Text(x, y, _, label) => (x, y, false, label),
+            Draw::Column(x, y, width, _, label) => {
+                let label = halo_menu::lobby::view::fit_column(label, width, |s| {
+                    if let Some(bytes) = pack {
+                        let desc = &parse_ui_header(bytes).unwrap().fonts[1];
+                        let glyphs = ui_font_glyphs(bytes, desc).unwrap();
+                        s.bytes().map(|c| glyphs[(c - UI_FONT_FIRST_CHAR) as usize].advance as i16).sum()
+                    } else { 8 * s.len() as i16 }
+                });
+                (x, y, false, label)
+            }
             Draw::MapThumb(x, y, r, b, _) => {
                 assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
                 assert!(panels.iter().any(|&(l, t, pr, pb)| x >= l && y >= t && r <= pr && b <= pb),

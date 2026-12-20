@@ -1433,6 +1433,8 @@ unsafe fn psp_main_inner() {
         menu.server.endpoint = endpoint;
     }
     menu.server.legacy_relay = inet::load_relay_config().is_some();
+    inet::browser::configure(&mut menu.server.browser);
+    let mut browser = inet::browser::Driver::default();
     let loaded_profile = load_profile_bin();
     menu.set_profile(loaded_profile);
     hud::set_mp_profiles(loaded_profile, None);
@@ -1807,6 +1809,7 @@ unsafe fn psp_main_inner() {
             // On 32 MB systems the OSK needs the same reserved utility space
             // as network setup. Drain the GE before releasing the section slots.
             if menu.screen == MenuScreen::AdHocLobby
+                || (menu.server.browser.open && !boot_mem.full_40mb && !boot_mem.is_net_compact())
                 || (menu.text_request().is_some() && !boot_mem.full_40mb && !boot_mem.is_net_compact())
             {
                 if ge_in_flight {
@@ -1822,6 +1825,9 @@ unsafe fn psp_main_inner() {
                     streamer.set_slots(a_ptr, a_len, b_ptr, b_len);
                 }
             }
+            if !menu.server.browser.open || boot_mem.full_40mb || boot_mem.is_net_compact() {
+                browser.frame(&mut menu, now_ms);
+            }
             if previous_screen == MenuScreen::AdHocLobby
                 || menu.screen == MenuScreen::AdHocLobby
                 || !duel_session.is_idle()
@@ -1833,6 +1839,7 @@ unsafe fn psp_main_inner() {
                 }
             }
             if menu.screen != MenuScreen::AdHocLobby
+                && !menu.server.browser.open
                 && menu.text_request().is_none()
                 && duel_session.is_idle()
                 && !multiplayer.has_live_link()

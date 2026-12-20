@@ -1,4 +1,4 @@
-//! The pinned rust-psp net.rs lacks i5/i7 annotations for these three
+//! The pinned rust-psp net.rs lacks i5/i7 annotations for these
 //! imports, and rust-psp's own `i5`/`i7` trampolines store `$ra` at `8($sp)`
 //! inside the MIPS o32 16-byte callee argument home area (safe under PPSSPP HLE,
 //! but real PSP firmware or `atpro.prx` C hooks can spill `$a2` to `8($sp)` and
@@ -55,6 +55,8 @@ unsafe extern "C" {
     static __sceNetAdhocPdpRecv_stub: u8;
     static __sceNetAdhocPdpSend_stub: u8;
     static __sceNetInetSetsockopt_stub: u8;
+    static __sceNetInetSendto_stub: u8;
+    static __sceNetInetRecvfrom_stub: u8;
     fn halo_net_i5(a: u32, b: u32, c: u32, d: u32, e: u32, stub: *const u8) -> i32;
     fn halo_net_i7(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, stub: *const u8) -> i32;
 }
@@ -122,4 +124,18 @@ pub unsafe fn sceNetAdhocPdpSend(id: i32, mac: *mut u8, port: u16, data: *mut c_
             &raw const __sceNetAdhocPdpSend_stub,
         )
     }
+}
+
+// The six-argument inet imports need the same dual ABI as PDP. The seventh
+// argument is unused by both functions, so reuse the existing i7 trampoline.
+pub unsafe fn sceNetInetSendto(sock: i32, data: *const c_void, len: usize, flags: i32,
+                               to: *const psp::sys::sockaddr, size: u32) -> i32 {
+    unsafe { halo_net_i7(sock as u32, data as u32, len as u32, flags as u32, to as u32,
+                          size, 0, &raw const __sceNetInetSendto_stub) }
+}
+
+pub unsafe fn sceNetInetRecvfrom(sock: i32, data: *mut c_void, len: usize, flags: i32,
+                                 from: *mut psp::sys::sockaddr, size: *mut u32) -> i32 {
+    unsafe { halo_net_i7(sock as u32, data as u32, len as u32, flags as u32, from as u32,
+                          size as u32, 0, &raw const __sceNetInetRecvfrom_stub) }
 }

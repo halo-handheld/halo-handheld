@@ -272,3 +272,45 @@ fn dedicated_server_edit_address_wifi_and_return() {
     assert_eq!((menu.screen,menu.cursor),(MenuScreen::MultiplayerHome,4));
     check_layout(&menu,ui.as_deref());
 }
+
+#[test]
+fn directory_toggle_filters_and_maximum_label_layout() {
+    use halo_net::directory::{self as wire, Info, Message::Pong, MAX_PACKET};
+    use halo_net::lobby::{Map, GAME_VERSION, SIMULATION_REVISION};
+    let mut menu = home(BOTH);
+    for key in [UP, UP, CROSS] { tap(&mut menu, key); }
+    assert_eq!(menu.server.browser.enabled, wire::ENABLED);
+    menu.server.browser.enabled = false;
+    tap(&mut menu, TRIANGLE);
+    assert!(!menu.server.browser.open && !menu.server.browser.refresh);
+    assert!(!has(&menu, "[TRIANGLE] BROWSE"));
+    assert!(has(&menu, "SAVE AND FIND MATCH"));
+    menu.server.browser.enabled = true;
+    tap(&mut menu, TRIANGLE);
+    assert!(menu.server.browser.open && has(&menu, "SERVER BROWSER"));
+    let b = &mut menu.server.browser;
+    let mut id = 0;
+    b.scan.tick(30, |_, data| id = wire::decode(data).unwrap().0);
+    let mut buf = [0; MAX_PACKET];
+    for i in 0..7 {
+        let info = Info {
+            name: *b"WWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
+            players: 5, capacity: 6, team: true, playing: true, open: true,
+            minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
+        };
+        let addr = format!("192.168.100.200:{}",65535-i).parse().unwrap();
+        assert!(b.scan.receive(1031, addr, wire::encode(&mut buf, id, Pong(info))));
+    }
+    b.sync();
+    let ui = std::env::var_os("HALO_TEST_PACKS")
+        .map(|p| std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).unwrap());
+    for key in [UP, R, TRIANGLE, TRIANGLE] {
+        tap(&mut menu, key);
+        check_layout(&menu, None);
+        if let Some(bytes) = &ui { check_layout(&menu, Some(bytes)); }
+        assert!(has(&menu, "192.168.100.200:65529"));
+    }
+    tap(&mut menu, SELECT);
+    assert!(!menu.server.browser.open);
+    assert!(has(&menu, "SAVE AND FIND MATCH"));
+}

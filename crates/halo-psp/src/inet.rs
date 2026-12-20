@@ -5,6 +5,7 @@
 //! non-blocking on the 30 Hz main loop so `[O] CANCEL` and `HOME` always respond.
 
 mod policy;
+pub mod browser;
 use policy::Association;
 use crate::adhoc::{abi, group_name, Error};
 use core::ffi::c_void;
@@ -167,9 +168,12 @@ pub fn save_server(cfg: RelayConfig) -> bool {
     let mut data = halo_prof::StackBuf::<48>::new();
     let [a,b,c,d] = cfg.ip;
     let _ = write!(data, "{a}.{b}.{c}.{d}:{}\n{}\n", cfg.port, cfg.ap_index);
-    let bytes = data.as_str().as_bytes();
+    write_file(SERVER_PATH, data.as_str().as_bytes())
+}
+
+fn write_file(path: &'static [u8], bytes: &[u8]) -> bool {
     unsafe {
-        let fd = sys::sceIoOpen(SERVER_PATH.as_ptr(),
+        let fd = sys::sceIoOpen(path.as_ptr(),
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC, 0o777);
         if fd.0 < 0 { return false; }
         let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len());
@@ -178,18 +182,21 @@ pub fn save_server(cfg: RelayConfig) -> bool {
 }
 
 fn read_config(path: &'static [u8]) -> Option<RelayConfig> {
+    parse_relay_config(read_file(path, &mut [0; 256])?)
+}
+
+fn read_file<'a>(path: &'static [u8], raw: &'a mut [u8; 256]) -> Option<&'a [u8]> {
     unsafe {
         let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 < 0 {
             return None;
         }
-        let mut raw = [0u8; 256];
         let n = sys::sceIoRead(fd, raw.as_mut_ptr().cast(), raw.len() as u32);
         let _ = sys::sceIoClose(fd);
         if n <= 0 {
             return None;
         }
-        parse_relay_config(&raw[..(n as usize).min(raw.len())])
+        Some(&raw[..(n as usize).min(raw.len())])
     }
 }
 
@@ -450,7 +457,43 @@ impl InetStack {
         rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY
     }
 
-    fn open_socket(&mut self, cfg: &RelayConfig) -> Result<i32, Error> {
+    // Shared by room discovery and the server browser. Never wait on the UI thread.
+    fn poll_ap(&mut self, cfg: &RelayConfig, since: &mut u32, now: u32) -> Result<bool, Error> {
+        let mut st = ApctlState::Disconnected;
+        let rc = unsafe { sys::sceNetApctlGetState(&mut st) };
+        if rc < 0 {
+            trace_inet_rc("apctl_get_state", rc);
+            return Err(Error::ControlFailed);
+        }
+        let expired = now.wrapping_sub(*since) >= AP_CONNECT_TIMEOUT_MS;
+        if self.switching {
+            if matches!(st, ApctlState::Disconnected) {
+                self.switching = false;
+                let rc = unsafe { connect_profile(self.ap_idx) };
+                trace_inet_rc("switch_connect", rc);
+                if rc < 0 { return Err(Error::Sdk("wifi profile", rc)); }
+                *since = now;
+            } else if expired {
+                return Err(Error::Timeout);
+            }
+            return Ok(false);
+        }
+        if matches!(st, ApctlState::GotIp) {
+            trace_local_ip();
+            return Ok(true);
+        }
+        let disconnected = matches!(st, ApctlState::Disconnected);
+        if !disconnected { self.ap_seen_active = true; }
+        if (expired || (disconnected && self.ap_seen_active)) && self.try_next_ap(cfg, st) {
+            *since = now;
+        } else if expired {
+            trace_inet(false, "inet apctl timeout");
+            return Err(Error::Timeout);
+        }
+        Ok(false)
+    }
+
+    fn datagram() -> Result<i32, Error> {
         unsafe {
             let sock = sys::sceNetInetSocket(AF_INET, SOCK_DGRAM, 0);
             if sock < 0 {
@@ -468,6 +511,13 @@ impl InetStack {
                 4,
             );
             trace_inet_rc("SO_NONBLOCK", nb_rc);
+            Ok(sock)
+        }
+    }
+
+    fn open_socket(&mut self, cfg: &RelayConfig) -> Result<i32, Error> {
+        let sock = Self::datagram()?;
+        unsafe {
             let mut sa = sys::sockaddr {
                 sa_len: 16,
                 sa_family: AF_INET as u8,
@@ -756,57 +806,13 @@ impl OnlineRadio {
         self.last_now_ms = now_ms;
         check_wlan()?;
         if !self.ap_ready {
-            let mut st = ApctlState::Disconnected;
-            let rc = unsafe { sys::sceNetApctlGetState(&mut st) };
-            if rc < 0 {
-                trace_inet_rc("apctl_get_state", rc);
-                return Err(Error::ControlFailed);
-            }
             let stack = self.stack.as_mut().ok_or(Error::Closed)?;
-            if stack.switching {
-                if matches!(st, ApctlState::Disconnected) {
-                    stack.switching = false;
-                    let rc = unsafe { connect_profile(stack.ap_idx) };
-                    trace_inet_rc("switch_connect", rc);
-                    if rc < 0 { return Err(Error::Sdk("wifi profile", rc)); }
-                    self.since_ms = now_ms;
-                } else if now_ms.wrapping_sub(self.since_ms) >= AP_CONNECT_TIMEOUT_MS {
-                    return Err(Error::Timeout);
-                }
-                return Ok(self.stage);
-            }
-            if matches!(st, ApctlState::GotIp) {
-                trace_local_ip();
-                let cfg = self.cfg;
-                stack.open_socket(&cfg)?;
+            if stack.poll_ap(&self.cfg, &mut self.since_ms, now_ms)? {
+                stack.open_socket(&self.cfg)?;
                 self.ap_ready = true;
                 self.since_ms = now_ms;
                 self.last_rx_ms = now_ms;
                 self.send_control(now_ms)?;
-            } else {
-                let cfg = self.cfg;
-                if let Some(stack) = self.stack.as_mut() {
-                    if !matches!(st, ApctlState::Disconnected) {
-                        stack.ap_seen_active = true;
-                    } else if stack.ap_seen_active {
-                        // Previous AP profile gave up -> try the next saved profile if auto.
-                        if stack.try_next_ap(&cfg, st) {
-                            self.since_ms = now_ms;
-                            return Ok(self.stage);
-                        }
-                    }
-                }
-                if now_ms.wrapping_sub(self.since_ms) >= AP_CONNECT_TIMEOUT_MS {
-                    let cfg = self.cfg;
-                    if let Some(stack) = self.stack.as_mut() {
-                        if stack.try_next_ap(&cfg, st) {
-                            self.since_ms = now_ms;
-                            return Ok(self.stage);
-                        }
-                    }
-                    trace_inet(false, "inet apctl timeout");
-                    return Err(Error::Timeout);
-                }
             }
             return Ok(self.stage);
         }

@@ -8,7 +8,7 @@ use halo_net::discovery::ScanProgress;
 use pack_format::campaign::MpMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ink { Label, Selected, Header, Muted, Gold }
+pub enum Ink { Label, Selected, Header, Muted, Gold, Good, Slow }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Draw<'a> {
@@ -16,7 +16,16 @@ pub enum Draw<'a> {
     Panel(i16, i16, i16, i16),
     Focus(i16, i16, i16, i16),
     Text(i16, i16, Ink, &'a str),
+    Column(i16, i16, i16, Ink, &'a str),
     MapThumb(i16, i16, i16, i16, u8),
+}
+
+/// Fit a remote label using the active font's actual advances.
+pub fn fit_column(mut text: &str, width: i16, measure: impl Fn(&str) -> i16) -> &str {
+    while !text.is_empty() && measure(text) > width {
+        text = &text[..text.char_indices().next_back().unwrap().0];
+    }
+    text
 }
 
 use Draw::*;

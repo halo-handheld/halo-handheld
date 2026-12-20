@@ -275,13 +275,18 @@ pub unsafe fn draw_menu(
                 Draw::Panel(x, y, right, bottom) => draw_halo_panel(x, y, right, bottom),
                 Draw::Focus(x, y, right, bottom) => draw_selection_bar(x, y, right, bottom),
                 Draw::MapThumb(x, y, right, bottom, mid) => draw_map_thumb(x, y, right, bottom, mid),
-                Draw::Text(x, y, ink, text) => {
+                Draw::Text(x, y, ink, text) | Draw::Column(x, y, _, ink, text) => {
+                    let text = if let Draw::Column(_, _, w, _, _) = item {
+                        halo_menu::lobby::view::fit_column(text, w, |s| measure_text(s, false))
+                    } else { text };
                     let color = match ink {
                         Ink::Label => COL_HALO_TEXT,
                         Ink::Selected => COL_HALO_SEL_TEXT,
                         Ink::Header => COL_HALO_HEADER,
                         Ink::Muted => COL_HALO_MUTED,
                         Ink::Gold => COL_HALO_GOLD,
+                        Ink::Good => 0xFF91_FF8E,
+                        Ink::Slow => 0xFF86_89FF,
                     };
                     draw_text_small(x, y, color, text);
                 }

@@ -5,12 +5,14 @@ use halo_net::relay::{RelayConfig, DEFAULT_PORT};
 use halo_sim::controls::btn;
 
 pub struct Server {
+    pub browser: super::browser::Browser,
     pub endpoint: RelayConfig,
     pub active: bool,
     pub legacy_relay: bool,
 }
 impl Server {
     pub(crate) const DEFAULT: Self = Self {
+        browser: super::browser::Browser::NEW,
         endpoint: RelayConfig {
             ip: [192, 168, 1, 100],
             port: DEFAULT_PORT,
@@ -25,6 +27,10 @@ impl Server {
 
 impl MenuState {
     pub(crate) fn server_input(&mut self, pressed: u32) {
+        if self.server.browser.enabled {
+            if self.server.browser.open { return self.browser_input(pressed); }
+            if pressed & btn::TRIANGLE != 0 { return self.open_browser(); }
+        }
         if pressed & btn::CIRCLE != 0 {
             self.screen = MenuScreen::MultiplayerHome;
             self.cursor = 4;
@@ -74,6 +80,9 @@ impl MenuState {
 pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     use Draw::*;
     use Ink::{Gold, Label, Muted, Selected};
+    if menu.server.browser.enabled && menu.server.browser.open {
+        return super::browser::draw(menu, draw);
+    }
     let cfg = &menu.server.endpoint;
     draw(Header("DEDICATED SERVER"));
     draw(Panel(30, 48, 450, 151));
@@ -103,6 +112,9 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         if menu.cursor == 0 { Gold } else { Label },
         "SAVE AND FIND MATCH",
     ));
+    if menu.server.browser.enabled {
+        draw(Text(249, 171, Ink::Header, "[TRIANGLE] BROWSE"));
+    }
     let hint = match menu.cursor {
         0 => "SLAYER   /   TEAM SLAYER   /   2-6 PLAYERS",
         1 => "[X] EDIT SERVER IP",
