@@ -413,6 +413,8 @@ def dedicated_pair(args, repo, sticks, emulator):
     address = f'{ip}:{args.port}'
     with path.open('w') as out:
         command = ['target/release/halo-server', '--bind', address, '--map', args.map]
+        if args.action == 'server-check':
+            command += ['--countdown-secs', '0']
         env = os.environ.copy()
         if args.action in ('finish-check', 'crossing-check'):
             command = [args.test_server, '--ignored', '--exact', 'match_check::live_pair', '--nocapture']

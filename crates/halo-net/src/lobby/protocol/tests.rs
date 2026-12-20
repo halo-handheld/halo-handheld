@@ -252,6 +252,8 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     roster.team_mask = 0b11_1000;
     roster.last_winner = 1;
     roster.last_kills = [12, 15, 9, 7, 4, 2];
+    roster.countdown_secs = 5;
+    roster.in_progress = true;
     for i in 0..6 {
         let label = [b'P', b'1' + i as u8];
         roster.slots[i] = PlayerProfile::from_bytes(&label, i as u8);
@@ -271,7 +273,7 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut buf = [0u8; MAX_PACKET];
     let wire = pkt.encode(&mut buf).unwrap();
     let len = wire.len();
-    assert_eq!(len, 24 + 102);
+    assert_eq!(len, 24 + 103);
     assert_eq!(Packet::decode(wire), Ok(pkt));
     for n in 0..len {
         assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));
@@ -282,4 +284,30 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut bad_seat = buf;
     bad_seat[24 + 8] = 6; // local_seat >= count
     assert_eq!(Packet::decode(&bad_seat[..len]), Err(Error::Fields));
+}
+
+#[test]
+fn versioned_rejection_and_game_version_ordering_and_formatting() {
+    use crate::lobby::{GameVersion, ReleasePhase, GAME_VERSION};
+    let mut fbuf = [0u8; 20];
+    assert_eq!(GAME_VERSION.format_str(&mut fbuf), "ALPHA 1.0.0");
+    let next = GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 0, patch: 1 };
+    let beta = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 0, patch: 0 };
+    let rel = GameVersion { phase: ReleasePhase::Release, major: 1, minor: 2, patch: 3 };
+    assert!(GAME_VERSION < next && next < beta && beta < rel);
+    assert_eq!(beta.format_str(&mut fbuf), "BETA 1.0.0");
+    assert_eq!(rel.format_str(&mut fbuf), "1.2.3");
+
+    let mut host = Admission::new(BUILD, 99).with_required_version(next);
+    let mut room = Lobby::new();
+    let older = Manifest { simulation: BUILD.simulation - 1, ..BUILD };
+    let p = Packet { message: Message::Hello(older), ..hello() };
+    let reply = send(&mut host, &mut room, B, 0, p).unwrap().unwrap();
+    assert_eq!(
+        reply.message,
+        Message::RejectVersion { required: next, revision: BUILD.simulation }
+    );
+    let mut buf = [0u8; MAX_PACKET];
+    let wire = reply.encode(&mut buf).unwrap();
+    assert_eq!(Packet::decode(wire), Ok(reply));
 }

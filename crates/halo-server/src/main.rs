@@ -77,10 +77,17 @@ struct Arena {
     manifest: Manifest,
     rules: Rules,
     seed: u32,
+    countdown_ms: u32,
+    countdown_started: Option<u32>,
+    bot_backfill: bool,
+    required_version: GameVersion,
     loading: bool,
     loading_slots: [Option<usize>; MAX_PLAYERS],
     loading_count: usize,
     round_seats: [Option<usize>; MAX_PLAYERS],
+    seat_profiles: [PlayerProfile; MAX_PLAYERS],
+    roster_resends: [u8; MAX_PLAYERS],
+    last_roster_resend_ms: u32,
     last_winner: u8,
     last_kills: [u16; MAX_PLAYERS],
 }
@@ -94,34 +101,57 @@ impl Arena {
         if slot >= self.max_players || self.clients[slot].take().is_none() {
             return;
         }
-        self.last_winner = u8::MAX;
-        self.last_kills = [0; MAX_PLAYERS];
+        self.countdown_started = None;
+        self.roster_resends[slot] = 0;
         if let Some(g) = game {
             if let Some(r) = self.round_seats.iter().position(|&s| s == Some(slot)) {
                 self.round_seats[r] = None;
                 let keep_going = g.drop_seat(r);
                 if keep_going {
-                    println!(
-                        "Left seat {} mid-match. {} players remain — match continues.",
-                        r + 1,
-                        g.active_count()
-                    );
+                    if self.bot_backfill {
+                        println!(
+                            "Left seat {} mid-match (replaced by bot). {} humans / {} active remain — match continues.",
+                            r + 1,
+                            g.human_count(),
+                            g.active_count(),
+                        );
+                    } else {
+                        println!(
+                            "Left seat {} mid-match. {} players remain — match continues.",
+                            r + 1,
+                            g.active_count()
+                        );
+                    }
                     return;
                 }
+                self.last_winner = u8::MAX;
+                self.last_kills = [0; MAX_PLAYERS];
+                println!(
+                    "Left seat {}. Not enough players remain — stopping round.",
+                    r + 1
+                );
+                self.reset();
+            } else {
+                println!(
+                    "Waiting join-in-progress client left (slot {}). Active match continues.",
+                    slot + 1
+                );
             }
-            println!("Left seat {}. Fewer than 2 players remain — stopping round.", slot + 1);
-            self.reset();
         } else {
+            self.last_winner = u8::MAX;
+            self.last_kills = [0; MAX_PLAYERS];
             println!("Left seat {}. Arena remains online.", slot + 1);
             self.reset();
         }
     }
 
     fn reset(&mut self) {
+        self.countdown_started = None;
         self.loading = false;
         self.loading_slots = [None; MAX_PLAYERS];
         self.loading_count = 0;
         self.round_seats = [None; MAX_PLAYERS];
+        self.roster_resends = [0; MAX_PLAYERS];
         for c in self.clients[..self.max_players].iter_mut().flatten() {
             c.lobby.cancel_load(c.lobby.revision());
             for seat in [Seat::Host, Seat::Guest] {
@@ -130,7 +160,11 @@ impl Arena {
         }
     }
 
-    fn build_roster_for(&self, target_slot: usize) -> (ArenaRoster, PlayerProfile, bool) {
+    fn build_roster_for(
+        &self,
+        target_slot: usize,
+        countdown_secs: u8,
+    ) -> (ArenaRoster, PlayerProfile, bool) {
         let mut roster = ArenaRoster {
             count: 0,
             max_players: self.max_players as u8,
@@ -140,6 +174,8 @@ impl Arena {
             slots: [PlayerProfile::DEFAULT; MAX_PLAYERS],
             last_winner: self.last_winner,
             last_kills: self.last_kills,
+            countdown_secs,
+            in_progress: false,
         };
         let mut first_other = None;
         let mut others_ready = true;
@@ -172,12 +208,99 @@ impl Arena {
         (roster, first_other.unwrap_or(self.manifest.profile), other_ready)
     }
 
-    fn join(&mut self, id: u32, addr: SocketAddr, now: u32, in_game: bool) {
+    fn build_jip_roster_for(
+        &self,
+        target_slot: usize,
+        g: &Round<'_>,
+    ) -> (ArenaRoster, PlayerProfile) {
+        let mut count = g.player_count().min(self.max_players);
+        let mut slots = self.seat_profiles;
+        let mut ready_mask = g.human_mask();
+        let team_mask = g.team_mask();
+        let my_prof = self.clients[target_slot]
+            .as_ref()
+            .map_or(PlayerProfile::DEFAULT, |c| c.lobby.profile(Seat::Guest));
+        let my_ready = self.clients[target_slot]
+            .as_ref()
+            .is_some_and(|c| c.lobby.is_ready(Seat::Guest));
+        // Preview the seat this join-in-progress client will claim (bot -> vacated -> next fresh seat).
+        let local_idx = (0..count)
+            .find(|&s| (g.bot_mask() & (1 << s)) != 0)
+            .or_else(|| (0..count).find(|&s| (g.human_mask() & (1 << s)) == 0))
+            .unwrap_or_else(|| {
+                if count < self.max_players {
+                    let idx = count;
+                    count += 1;
+                    idx
+                } else {
+                    count.saturating_sub(1)
+                }
+            });
+        slots[local_idx] = my_prof;
+        if my_ready {
+            ready_mask |= 1 << local_idx;
+        } else {
+            ready_mask &= !(1 << local_idx);
+        }
+        let mask = ((1u16 << count) - 1) as u8;
+        let roster = ArenaRoster {
+            count: count as u8,
+            max_players: self.max_players as u8,
+            local_seat: local_idx as u8,
+            ready_mask: ready_mask & mask,
+            team_mask: team_mask & mask,
+            slots,
+            last_winner: u8::MAX,
+            last_kills: [0; MAX_PLAYERS],
+            countdown_secs: 0,
+            in_progress: true,
+        };
+        let host_prof = (0..count)
+            .find(|&i| i != local_idx)
+            .map_or(self.manifest.profile, |i| slots[i]);
+        (roster, host_prof)
+    }
+
+    fn build_live_roster_for(&self, round_seat: usize, g: &Round<'_>) -> ArenaRoster {
+        let count = g.player_count().min(self.max_players).max(1);
+        let mask = ((1u16 << count) - 1) as u8;
+        ArenaRoster {
+            count: count as u8,
+            max_players: self.max_players as u8,
+            local_seat: (round_seat.min(count - 1)) as u8,
+            ready_mask: g.human_mask() & mask,
+            team_mask: g.team_mask() & mask,
+            slots: self.seat_profiles,
+            last_winner: u8::MAX,
+            last_kills: [0; MAX_PLAYERS],
+            countdown_secs: 0,
+            in_progress: true,
+        }
+    }
+
+    fn broadcast_live_roster(&mut self, g: &Round<'_>, now: u32) {
+        self.last_roster_resend_ms = now;
+        for r in 0..g.player_count() {
+            let Some(slot) = self.round_seats[r] else {
+                continue;
+            };
+            let roster = self.build_live_roster_for(r, g);
+            if let Some(c) = self.clients[slot].as_mut() {
+                c.lobby.set_arena_roster(Some(roster));
+                if let Ok(pkt) = c.admission.live_roster_packet(&c.lobby) {
+                    c.reply(&self.socket, pkt);
+                }
+                self.roster_resends[slot] = 2;
+            }
+        }
+    }
+
+    fn join(&mut self, id: u32, addr: SocketAddr, now: u32, locked: bool) {
         let existing = self.clients[..self.max_players]
             .iter()
             .position(|c| c.as_ref().is_some_and(|c| c.id == id && c.addr == addr));
         if existing.is_none() {
-            if in_game || self.loading {
+            if locked || self.loading {
                 return send(
                     &self.socket,
                     addr,
@@ -211,13 +334,17 @@ impl Arena {
                 );
             };
             self.seed = self.seed.wrapping_add(1).max(1);
+            if self.countdown_started.take().is_some() {
+                println!("Lobby countdown cancelled — new player joined.");
+            }
             let mut lobby = Lobby::new();
             lobby.apply_rules(Seat::Host, self.rules).unwrap();
             self.clients[i] = Some(Client {
                 id,
                 addr,
                 lobby,
-                admission: Admission::new(self.manifest, self.seed),
+                admission: Admission::new(self.manifest, self.seed)
+                    .with_required_version(self.required_version),
                 last: now,
                 joined: false,
             });
@@ -274,14 +401,17 @@ impl Arena {
                         host_id: ID,
                         host_name: label,
                     };
-                    let open = !self.loading && game.is_none() && occupied < self.max_players;
+                    let jip_open = game.as_deref().is_some_and(|g| g.accepts_jip());
+                    let open = ((!self.loading && game.is_none()) || jip_open)
+                        && occupied < self.max_players;
                     let count = usize::from(open);
                     if self.last_discovery.map_or(true, |(prev, t)| {
                         now.wrapping_sub(t) >= if prev == addr { 30_000 } else { 500 }
                     }) {
                         println!(
-                            "Room list request from {addr}, rooms={count} ({occupied}/{})",
-                            self.max_players
+                            "Room list request from {addr}, rooms={count} ({occupied}/{}{})",
+                            self.max_players,
+                            if jip_open { " JIP" } else { "" }
                         );
                         self.last_discovery = Some((addr, now));
                     }
@@ -289,7 +419,13 @@ impl Arena {
                 }
                 ClientMsg::JoinRoom {
                     client_id, code, ..
-                } if code == ROOM => self.join(client_id, addr, now, game.is_some()),
+                } if code == ROOM => {
+                    let locked = match game.as_deref() {
+                        Some(g) => !g.accepts_jip(),
+                        None => self.loading,
+                    };
+                    self.join(client_id, addr, now, locked);
+                }
                 ClientMsg::Data {
                     src_id,
                     dst_id: ID,
@@ -311,7 +447,7 @@ impl Arena {
                                         .load_status()
                                         .is_some_and(|s| s.confirmed && s.ticket == t)
                                     {
-                                        if let Some(reply) = g.receive(r, payload) {
+                                        if let Some(reply) = g.receive(r, payload, now) {
                                             let mut buf = [0; play::MAX_BYTES];
                                             if let Some(data) = reply.encode(t, &mut buf) {
                                                 c.data(&self.socket, data);
@@ -329,15 +465,31 @@ impl Arena {
                                 c.last = now;
                                 c.joined = true;
                             }
-                            // On Accept or Ready, ensure the client gets an up-to-date ArenaRoster.
-                            if just_joined && !self.loading && game.is_none() {
-                                let (roster, other_prof, other_ready) = self.build_roster_for(slot);
-                                let c = self.clients[slot].as_mut().unwrap();
-                                c.lobby.set_arena_roster(Some(roster));
-                                c.lobby.set_profile(Seat::Host, other_prof);
-                                let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), other_ready);
-                                if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
-                                    c.reply(&self.socket, pkt);
+                            if just_joined {
+                                if let Some(g) = game.as_deref() {
+                                    let (roster, host_prof) = self.build_jip_roster_for(slot, g);
+                                    let c = self.clients[slot].as_mut().unwrap();
+                                    c.lobby.set_arena_roster(Some(roster));
+                                    c.lobby.set_profile(Seat::Host, host_prof);
+                                    let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), true);
+                                    if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                                        c.reply(&self.socket, pkt);
+                                    }
+                                } else if !self.loading {
+                                    self.countdown_started = None;
+                                    let (roster, other_prof, other_ready) =
+                                        self.build_roster_for(slot, 0);
+                                    let c = self.clients[slot].as_mut().unwrap();
+                                    c.lobby.set_arena_roster(Some(roster));
+                                    c.lobby.set_profile(Seat::Host, other_prof);
+                                    let _ = c
+                                        .lobby
+                                        .set_ready(Seat::Host, c.lobby.revision(), other_ready);
+                                    if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                                        c.reply(&self.socket, pkt);
+                                    }
+                                } else if let Some(pkt) = reply {
+                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
                                 }
                             } else if let Some(pkt) = reply {
                                 self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
@@ -367,9 +519,62 @@ impl Arena {
 
     fn poll(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> Option<Launch> {
         let in_game = game.is_some();
+
+        // Pre-compute 5-second lobby countdown state before broadcasting rosters so every
+        // client receives the live `STARTING IN 5..1` tick (or instant cancellation) immediately.
+        let mut countdown_secs = 0u8;
+        let mut launch_now = false;
+        if !in_game && !self.loading {
+            let mut ready_count = 0usize;
+            let mut all_ready = true;
+            for entry in &self.clients[..self.max_players] {
+                let Some(c) = entry else { continue };
+                if !c.joined
+                    || !c.lobby.has_guest()
+                    || !c.lobby.is_ready(Seat::Guest)
+                    || c.lobby.loading()
+                {
+                    all_ready = false;
+                    break;
+                }
+                ready_count += 1;
+            }
+            if ready_count >= 2 && all_ready {
+                if self.countdown_ms == 0 {
+                    launch_now = true;
+                } else {
+                    let started = match self.countdown_started {
+                        Some(t) => t,
+                        None => {
+                            self.countdown_started = Some(now);
+                            println!(
+                                "All {} players ready — starting in {}s...",
+                                ready_count,
+                                self.countdown_ms.div_ceil(1000)
+                            );
+                            now
+                        }
+                    };
+                    let elapsed = now.wrapping_sub(started);
+                    if elapsed >= self.countdown_ms {
+                        launch_now = true;
+                        self.countdown_started = None;
+                    } else {
+                        let rem_ms = self.countdown_ms - elapsed;
+                        countdown_secs = rem_ms.div_ceil(1000).clamp(1, 10) as u8;
+                    }
+                }
+            } else if self.countdown_started.take().is_some() {
+                println!("Lobby countdown cancelled.");
+            }
+        }
+
         for i in 0..self.max_players {
-            if !self.loading && !in_game && self.clients[i].as_ref().is_some_and(|c| c.lobby.has_guest()) {
-                let (roster, other_prof, other_ready) = self.build_roster_for(i);
+            if !self.loading
+                && !in_game
+                && self.clients[i].as_ref().is_some_and(|c| c.lobby.has_guest())
+            {
+                let (roster, other_prof, other_ready) = self.build_roster_for(i, countdown_secs);
                 let c = self.clients[i].as_mut().unwrap();
                 let changed = c.lobby.arena_roster() != Some(roster)
                     || c.lobby.profile(Seat::Host) != other_prof
@@ -380,6 +585,28 @@ impl Arena {
                 if changed {
                     if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
                         c.reply(&self.socket, pkt);
+                    }
+                }
+            } else if let Some(g) = game.as_deref() {
+                let is_active_player = self.round_seats.contains(&Some(i));
+                if !is_active_player
+                    && self.clients[i]
+                        .as_ref()
+                        .is_some_and(|c| c.lobby.has_guest() && !c.lobby.loading())
+                {
+                    let (roster, host_prof) = self.build_jip_roster_for(i, g);
+                    let c = self.clients[i].as_mut().unwrap();
+                    let host_ready = g.accepts_jip();
+                    let changed = c.lobby.arena_roster() != Some(roster)
+                        || c.lobby.profile(Seat::Host) != host_prof
+                        || c.lobby.is_ready(Seat::Host) != host_ready;
+                    c.lobby.set_arena_roster(Some(roster));
+                    c.lobby.set_profile(Seat::Host, host_prof);
+                    let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), host_ready);
+                    if changed {
+                        if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                            c.reply(&self.socket, pkt);
+                        }
                     }
                 }
             }
@@ -397,19 +624,105 @@ impl Arena {
             }
         }
 
-        if let Some(g) = game.as_deref() {
-            if g.active_count() < 2 {
+        if let Some(g) = game.as_deref_mut() {
+            // Advance any Join-in-Progress clients independently without pausing the live round.
+            let mut jip_joined = false;
+            for slot in 0..self.max_players {
+                if self.round_seats.contains(&Some(slot)) {
+                    continue;
+                }
+                let Some(c) = self.clients[slot].as_mut() else {
+                    continue;
+                };
+                if !c.joined || !c.lobby.has_guest() {
+                    continue;
+                }
+                if !c.lobby.loading() {
+                    if c.lobby.is_ready(Seat::Guest) && g.accepts_jip() {
+                        let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), true);
+                        if c.admission.begin_load(&mut c.lobby, now).is_ok() {
+                            if let Ok(Some((_, pkt))) = c.admission.poll(&mut c.lobby, now) {
+                                c.reply(&self.socket, pkt);
+                            }
+                            println!(
+                                "JIP loading {:?} for '{}' (slot {})",
+                                self.rules.map,
+                                c.lobby.profile(Seat::Guest).as_str(),
+                                slot + 1
+                            );
+                        }
+                    }
+                } else if let Some(st) = c.lobby.load_status() {
+                    if !g.accepts_jip() {
+                        c.lobby.cancel_load(c.lobby.revision());
+                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
+                        if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                            c.reply(&self.socket, pkt);
+                        }
+                    } else if st.confirmed {
+                        let prof = c.lobby.profile(Seat::Guest);
+                        if let Some(r) = g.join_in_progress(st.ticket, prof.ffa_color, now) {
+                            self.round_seats[r] = Some(slot);
+                            self.seat_profiles[r] = prof;
+                            jip_joined = true;
+                            println!(
+                                "JIP '{}' entered seat {}/{} mid-match!",
+                                prof.as_str(),
+                                r + 1,
+                                self.max_players
+                            );
+                        } else {
+                            c.lobby.cancel_load(c.lobby.revision());
+                        }
+                    } else if st.peer_loaded && !st.local_loaded {
+                        if let Some(t) = c.lobby.take_load() {
+                            let content = LoadedMap {
+                                map: self.rules.map,
+                                digest: self.manifest.maps[self.rules.map],
+                            };
+                            c.lobby.finish_load(t, Ok(content), now);
+                            if let Ok(Some((_, pkt))) = c.admission.poll(&mut c.lobby, now) {
+                                c.reply(&self.socket, pkt);
+                            }
+                        }
+                    }
+                }
+            }
+            if jip_joined {
+                self.broadcast_live_roster(g, now);
+            } else if now.wrapping_sub(self.last_roster_resend_ms) >= 200
+                && self.roster_resends[..self.max_players].iter().any(|&n| n > 0)
+            {
+                self.last_roster_resend_ms = now;
+                for r in 0..g.player_count() {
+                    let Some(slot) = self.round_seats[r] else {
+                        continue;
+                    };
+                    if self.roster_resends[slot] > 0 {
+                        self.roster_resends[slot] -= 1;
+                        let roster = self.build_live_roster_for(r, g);
+                        if let Some(c) = self.clients[slot].as_mut() {
+                            c.lobby.set_arena_roster(Some(roster));
+                            if let Ok(pkt) = c.admission.live_roster_packet(&c.lobby) {
+                                c.reply(&self.socket, pkt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !g.can_continue() {
                 return None;
             }
             return Some(Launch {
                 count: g.player_count(),
-                team_mask: 0,
+                team_mask: g.team_mask(),
                 slots: self.round_seats,
                 tickets: g.tickets,
             });
         }
 
-        if !self.loading {
+        if !self.loading && launch_now {
             let mut active = [None; MAX_PLAYERS];
             let mut count = 0usize;
             let mut all_ready = true;
@@ -470,17 +783,26 @@ impl Arena {
         if statuses[..count].iter().all(|s| s.is_some_and(|st| st.confirmed)) {
             let mut tickets = [None; MAX_PLAYERS];
             let mut team_mask = 0u8;
+            self.seat_profiles = [PlayerProfile::DEFAULT; MAX_PLAYERS];
             for r in 0..count {
                 tickets[r] = Some(statuses[r].unwrap().ticket);
+                if let Some(slot) = self.loading_slots[r] {
+                    if let Some(c) = self.clients[slot].as_ref() {
+                        self.seat_profiles[r] = c.lobby.profile(Seat::Guest);
+                    }
+                }
                 if self.rules.mode == MpMode::TeamSlayer && (r & 1) == 1 {
                     team_mask |= 1 << r;
                 }
             }
             self.round_seats = self.loading_slots;
+            self.loading = false;
+            self.loading_slots = [None; MAX_PLAYERS];
+            self.loading_count = 0;
             return Some(Launch {
                 count,
                 team_mask,
-                slots: self.loading_slots,
+                slots: self.round_seats,
                 tickets,
             });
         }
@@ -502,49 +824,128 @@ impl Arena {
     }
 }
 
+struct ServerConfig {
+    bind: String,
+    packs: PathBuf,
+    rules: Rules,
+    max_players: usize,
+    countdown_secs: u8,
+    bot_backfill: bool,
+    required_version: GameVersion,
+}
+
+fn parse_version(raw: &str) -> Result<GameVersion, String> {
+    let trimmed = raw.trim();
+    let (phase_str, nums) = if let Some((p, n)) = trimmed.split_once(':') {
+        (p.trim(), n.trim())
+    } else if let Some((p, n)) = trimmed.split_once(' ') {
+        (p.trim(), n.trim())
+    } else {
+        ("RELEASE", trimmed)
+    };
+    let phase = match phase_str.to_ascii_uppercase().as_str() {
+        "ALPHA" => ReleasePhase::Alpha,
+        "BETA" => ReleasePhase::Beta,
+        "RELEASE" => ReleasePhase::Release,
+        _ => return Err(format!("Unknown release phase '{phase_str}' (use ALPHA, BETA, or RELEASE)")),
+    };
+    let mut parts = nums.split('.');
+    let major: u8 = parts
+        .next()
+        .ok_or("Version must be PHASE:MAJOR.MINOR.PATCH")?
+        .parse()
+        .map_err(|_| "Invalid major version")?;
+    let minor: u8 = parts
+        .next()
+        .ok_or("Version must be PHASE:MAJOR.MINOR.PATCH")?
+        .parse()
+        .map_err(|_| "Invalid minor version")?;
+    let patch: u8 = parts
+        .next()
+        .ok_or("Version must be PHASE:MAJOR.MINOR.PATCH")?
+        .parse()
+        .map_err(|_| "Invalid patch version")?;
+    if parts.next().is_some() {
+        return Err("Version must be PHASE:MAJOR.MINOR.PATCH".into());
+    }
+    Ok(GameVersion {
+        phase,
+        major,
+        minor,
+        patch,
+    })
+}
+
 fn run() -> Result<(), String> {
-    let mut bind = "127.0.0.1:27400".to_owned();
-    let mut packs = PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs");
-    let mut rules = Rules::DUEL;
-    let mut max_players: usize = MAX_PLAYERS;
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:27400".to_owned(),
+        packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
+        rules: Rules::DUEL,
+        max_players: MAX_PLAYERS,
+        countdown_secs: 5,
+        bot_backfill: false,
+        required_version: MIN_COMPAT_VERSION,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(k) = args.next() {
+        if k == "--bot-backfill" {
+            cfg.bot_backfill = true;
+            continue;
+        }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6 or --mode ffa|team",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, or --require-version ALPHA:1.0.0",
         )?;
         match k.as_str() {
-            "--bind" => bind = v,
-            "--packs" => packs = v.into(),
+            "--bind" => cfg.bind = v,
+            "--packs" => cfg.packs = v.into(),
             "--map" => {
-                rules.map = Map::ALL
+                cfg.rules.map = Map::ALL
                     .into_iter()
                     .find(|m| mission_by_id(*m as u8).code == v)
                     .ok_or("Unknown map")?
             }
-            "--limit" => rules.score_limit = v.parse().map_err(|_| "Invalid score")?,
+            "--limit" => cfg.rules.score_limit = v.parse().map_err(|_| "Invalid score")?,
             "--max-players" => {
-                max_players = v.parse().map_err(|_| "Invalid max-players")?;
-                if !(2..=MAX_PLAYERS).contains(&max_players) {
+                cfg.max_players = v.parse().map_err(|_| "Invalid max-players")?;
+                if !(2..=MAX_PLAYERS).contains(&cfg.max_players) {
                     return Err(format!("--max-players must be between 2 and {MAX_PLAYERS}"));
                 }
             }
             "--mode" => {
-                rules.mode = match v.as_str() {
+                cfg.rules.mode = match v.as_str() {
                     "ffa" | "slayer" => MpMode::SlayerFfa,
                     "team" | "teamslayer" => MpMode::TeamSlayer,
                     _ => return Err("Mode must be ffa or team".into()),
                 };
             }
+            "--countdown-secs" => {
+                cfg.countdown_secs = v.parse().map_err(|_| "Invalid countdown-secs")?;
+                if cfg.countdown_secs > 10 {
+                    return Err("--countdown-secs must be between 0 and 10".into());
+                }
+            }
+            "--require-version" => {
+                cfg.required_version = parse_version(&v)?;
+            }
             _ => return Err(format!("Unknown option {k}")),
         }
     }
-    if !rules.valid() {
+    if !cfg.rules.valid() {
         return Err("Score limit must be 15, 25 or 50".into());
     }
-    serve(bind, packs, rules, max_players)
+    serve(cfg)
 }
 
-fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Result<(), String> {
+fn serve(cfg: ServerConfig) -> Result<(), String> {
+    let ServerConfig {
+        bind,
+        packs,
+        rules,
+        max_players,
+        countdown_secs,
+        bot_backfill,
+        required_version,
+    } = cfg;
     let dir = packs.join(mission_by_id(rules.map as u8).code);
     let read = |name: &str| {
         std::fs::read(dir.join(name)).map_err(|e| format!("{} {e}", dir.join(name).display()))
@@ -554,6 +955,12 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
         read("shared.hpak")?,
         read("props.hpak")?,
     );
+    let (bsp_base, _) =
+        slayer::split(rules.map as u8, &bsp).map_err(|e| format!("Invalid bsp pack {e:?}"))?;
+    let bsp_hdr = pack_format::validate_bsp(bsp_base).map_err(|e| format!("Invalid bsp {e:?}"))?;
+    let nav: &[pack_format::PackNavNode] = pack_format::pack_pathfinding(bsp_base, bsp_hdr)
+        .map(|(_, n, _)| n)
+        .unwrap_or(&[]);
     let mut check =
         slayer::MapCheck::new(rules.map as u8, &bsp, &shared, &props).ok_or("Invalid map")?;
     let digest = loop {
@@ -561,8 +968,15 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
             break d;
         }
     };
+    let simulation = if required_version > GAME_VERSION {
+        SIMULATION_REVISION + 1
+    } else if required_version < GAME_VERSION {
+        SIMULATION_REVISION.saturating_sub(1).max(1)
+    } else {
+        SIMULATION_REVISION
+    };
     let manifest = Manifest {
-        simulation: SIMULATION_REVISION,
+        simulation,
         capabilities: Capabilities::ARENA,
         maps: Maps::from_fn(|m| if m == rules.map { digest } else { 0 }),
         profile: PlayerProfile::from_bytes(b"OPEN SLOT", 0),
@@ -579,10 +993,17 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
         last_discovery: None,
         manifest,
         rules,
+        countdown_ms: (countdown_secs as u32) * 1000,
+        countdown_started: None,
+        bot_backfill,
+        required_version,
         loading: false,
         loading_slots: [None; MAX_PLAYERS],
         loading_count: 0,
         round_seats: [None; MAX_PLAYERS],
+        seat_profiles: [PlayerProfile::DEFAULT; MAX_PLAYERS],
+        roster_resends: [0; MAX_PLAYERS],
+        last_roster_resend_ms: 0,
         last_winner: u8::MAX,
         last_kills: [0; MAX_PLAYERS],
         seed: std::time::SystemTime::now()
@@ -590,9 +1011,15 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
             .unwrap_or_default()
             .subsec_nanos(),
     };
+    let mut ver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} max_players={max_players} first to {} digest={digest:08x}",
-        rules.map, rules.mode, rules.score_limit
+        "Listening {bind} {:?} {:?} max_players={max_players} first to {} countdown={}s bot_backfill={} min_ver={} digest={digest:08x}",
+        rules.map,
+        rules.mode,
+        rules.score_limit,
+        countdown_secs,
+        bot_backfill,
+        required_version.format_str(&mut ver_buf),
     );
     let origin = Instant::now();
     let mut next = origin;
@@ -647,8 +1074,11 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
             };
             game = Some(Round::new(
                 duel,
+                nav,
+                max_players,
                 launch.count,
                 launch.team_mask,
+                bot_backfill,
                 launch.tickets,
                 nonce,
             ));
@@ -662,7 +1092,18 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
             println!("Countdown");
         }
         let g = game.as_mut().unwrap();
-        match g.step() {
+        let step_out = g.step(now);
+        // Reconcile any seat that timed out silently inside Round::step so its client slot reopens for JIP.
+        let hmask = g.human_mask();
+        for r in 0..g.player_count() {
+            if (hmask & (1 << r)) == 0 {
+                if let Some(slot) = arena.round_seats[r].take() {
+                    arena.clients[slot] = None;
+                    arena.roster_resends[slot] = 0;
+                }
+            }
+        }
+        match step_out {
             Step::Send(packets) => {
                 let mut sample_tick = None;
                 let mut is_snap = false;
@@ -697,11 +1138,12 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
             Step::Complete => {
                 let res = g.result.unwrap();
                 let n = g.player_count();
+                let tmask = g.team_mask();
                 arena.last_winner = res.winner;
                 if rules.mode == MpMode::TeamSlayer {
                     let mut teams = [0u16; MAX_PLAYERS];
                     for r in 0..n {
-                        let t = ((launch.team_mask >> r) & 1) as usize;
+                        let t = ((tmask >> r) & 1) as usize;
                         teams[t] = teams[t].saturating_add(res.kills[r]);
                     }
                     arena.last_kills = teams;
@@ -715,16 +1157,27 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
                         }
                     }
                 }
+                // Cancel any pending JIP client load so they cleanly return to the lobby for next round.
+                for slot in 0..arena.max_players {
+                    if !arena.round_seats.contains(&Some(slot)) {
+                        if let Some(c) = arena.clients[slot].as_mut() {
+                            c.lobby.cancel_load(c.lobby.revision());
+                            let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
+                        }
+                    }
+                }
                 println!(
                     "Final score {:?} deaths={:?} tick={}",
                     &res.kills[..n],
                     &res.deaths[..n],
                     res.tick
                 );
+                arena.countdown_started = None;
                 arena.loading = false;
                 arena.loading_slots = [None; MAX_PLAYERS];
                 arena.loading_count = 0;
                 arena.round_seats = [None; MAX_PLAYERS];
+                arena.roster_resends = [0; MAX_PLAYERS];
                 game = None;
             }
             Step::Abort => {
@@ -733,6 +1186,20 @@ fn serve(bind: String, packs: PathBuf, rules: Rules, max_players: usize) -> Resu
                 game = None
             }
             Step::Wait => {}
+        }
+        // Issue lightweight 1 Hz RTT ping probes during live gameplay.
+        if let Some(g) = game.as_mut() {
+            let ping_pkts = g.poll_pings(now);
+            for r in 0..g.player_count() {
+                let Some(pkt) = ping_pkts[r] else { continue };
+                let Some(slot) = arena.round_seats[r] else { continue };
+                let Some(c) = arena.clients[slot].as_ref() else { continue };
+                let Some(t) = g.tickets[r] else { continue };
+                let mut buf = [0; play::MAX_BYTES];
+                if let Some(bytes) = pkt.encode(t, &mut buf) {
+                    c.data(&arena.socket, bytes);
+                }
+            }
         }
         next += interval;
         if next + interval * 3 < Instant::now() {
@@ -770,10 +1237,17 @@ mod tests {
             },
             rules: Rules::DUEL,
             seed: 1,
+            countdown_ms: 0,
+            countdown_started: None,
+            bot_backfill: false,
+            required_version: MIN_COMPAT_VERSION,
             loading: false,
             loading_slots: [None; MAX_PLAYERS],
             loading_count: 0,
             round_seats: [None; MAX_PLAYERS],
+            seat_profiles: [PlayerProfile::DEFAULT; MAX_PLAYERS],
+            roster_resends: [0; MAX_PLAYERS],
+            last_roster_resend_ms: 0,
             last_winner: u8::MAX,
             last_kills: [0; MAX_PLAYERS],
             clients: core::array::from_fn(|_| None),
@@ -983,5 +1457,128 @@ mod tests {
         let result = play::RoundResult::from_totals(t1, 800, [0, 15], [15, 0]).unwrap();
         c.lobby.finish_round(t1, result);
         assert_eq!(c.lobby.last_result(), None);
+    }
+
+    #[test]
+    fn lobby_five_second_countdown_cancels_on_join_and_unready() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        s.countdown_ms = 5000;
+        let mut sessions = [0u32; 3];
+        for i in 0..2 {
+            s.join(
+                21 + i as u32,
+                SocketAddr::from(([127, 0, 0, 1], 32000 + i as u16)),
+                0,
+                false,
+            );
+            let c = s.clients[i].as_mut().unwrap();
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(format!("P{}", i + 1).as_bytes(), i as u8);
+            let offer = submit(c, 1, 0, 0, Hello(m));
+            sessions[i] = offer.session;
+            submit(c, 2, 1, offer.session, Accept);
+            c.joined = true;
+            submit(c, 3, 2, offer.session, Ready(true));
+        }
+        // Starts 5s countdown at t=100, does NOT load yet.
+        assert!(s.poll(100, None).is_none());
+        assert!(!s.loading);
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            5
+        );
+        // Counts down 4, 3, 2...
+        assert!(s.poll(1200, None).is_none());
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            4
+        );
+        assert!(s.poll(3100, None).is_none());
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            2
+        );
+        assert!(!s.loading);
+
+        // Player 3 joins during countdown -> cancels immediately!
+        s.join(23, SocketAddr::from(([127, 0, 0, 1], 32002)), 3200, false);
+        assert!(s.countdown_started.is_none());
+        assert!(s.poll(3300, None).is_none());
+        assert!(!s.loading);
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            0
+        );
+
+        // Player 3 accepts and presses Ready -> fresh 5s countdown starts for all 3!
+        let c2 = s.clients[2].as_mut().unwrap();
+        let mut m2 = s.manifest;
+        m2.profile = PlayerProfile::from_bytes(b"P3", 2);
+        let offer = submit(c2, 1, 3400, 0, Hello(m2));
+        sessions[2] = offer.session;
+        submit(c2, 2, 3410, offer.session, Accept);
+        c2.joined = true;
+        submit(c2, 3, 3420, offer.session, Ready(true));
+
+        assert!(s.poll(3500, None).is_none());
+        assert!(!s.loading);
+        assert_eq!(
+            s.clients[2].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            5
+        );
+
+        // Player 2 unreadies -> cancels countdown again!
+        submit(s.clients[0].as_mut().unwrap(), 4, 4600, sessions[0], Ready(true));
+        submit(s.clients[1].as_mut().unwrap(), 4, 4600, sessions[1], Ready(false));
+        assert!(s.poll(4700, None).is_none());
+        assert!(!s.loading);
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            0
+        );
+
+        // Player 2 readies again -> after 5000ms elapses (with normal lobby heartbeats), all 3 load!
+        submit(s.clients[1].as_mut().unwrap(), 5, 4800, sessions[1], Ready(true));
+        assert!(s.poll(5000, None).is_none());
+        assert!(!s.loading);
+        // Normal guest Ready refresh heartbeat keeps contact alive during the 5s countdown.
+        for i in 0..3 {
+            submit(s.clients[i].as_mut().unwrap(), 6 + i as u32, 7500, sessions[i], Ready(true));
+        }
+        assert!(s.poll(9999, None).is_none());
+        assert!(!s.loading);
+        assert!(s.poll(10000, None).is_none());
+        assert!(s.loading);
+        assert_eq!(s.loading_count, 3);
+    }
+
+    #[test]
+    fn version_rejection_advertises_required_version_and_parse_version_works() {
+        let v = parse_version("ALPHA:1.0.1").unwrap();
+        assert_eq!(
+            v,
+            GameVersion {
+                phase: ReleasePhase::Alpha,
+                major: 1,
+                minor: 0,
+                patch: 1
+            }
+        );
+        let mut s = arena_with_max(2);
+        s.required_version = v;
+        s.manifest.simulation = SIMULATION_REVISION + 1;
+        s.join(90, SocketAddr::from(([127, 0, 0, 1], 33000)), 0, false);
+        let c = s.clients[0].as_mut().unwrap();
+        let mut old = s.manifest;
+        old.simulation = SIMULATION_REVISION;
+        let reply = submit(c, 1, 10, 0, protocol::Message::Hello(old));
+        assert_eq!(
+            reply.message,
+            protocol::Message::RejectVersion {
+                required: v,
+                revision: SIMULATION_REVISION + 1,
+            }
+        );
     }
 }

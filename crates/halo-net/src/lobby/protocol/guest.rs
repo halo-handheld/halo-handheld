@@ -4,7 +4,7 @@
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             CONTACT_TIMEOUT_MS, REFRESH_MS};
-use crate::lobby::{Capabilities, LoadFailure, LoadStage, LoadTicket, Lobby, Seat};
+use crate::lobby::{Capabilities, GameVersion, LoadFailure, LoadStage, LoadTicket, Lobby, Seat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -13,6 +13,7 @@ pub enum Phase {
     Accepting(Rules),
     Joined,
     Rejected(Refusal),
+    VersionMismatch { required: GameVersion, revision: u32 },
     Cancelled,
     TimedOut,
 }
@@ -140,6 +141,9 @@ impl<A: Copy + Eq> Guest<A> {
             Message::Reject(reason) if self.phase == Phase::Joining => {
                 self.phase = Phase::Rejected(reason);
             }
+            Message::RejectVersion { required, revision } if self.phase == Phase::Joining => {
+                self.phase = Phase::VersionMismatch { required, revision };
+            }
             Message::Offer(rules) if self.phase != Phase::Joined => {
                 self.local.supports(rules).map_err(|_| Error::Rules)?;
                 let repeated = self.session != 0 && self.revision == pkt.revision;
@@ -260,12 +264,15 @@ impl<A: Copy + Eq> Guest<A> {
                     self.sent_ready = guest_ready;
                     self.phase = Phase::Joined;
                 } else if self.phase == Phase::Joined && pkt.revision == self.revision {
-                    if room.loading { return Err(Error::Closed); }
+                    let confirmed_in_game = room.load_status().is_some_and(|s| s.confirmed);
+                    if room.loading && !confirmed_in_game { return Err(Error::Closed); }
                     if room.rules() != rules { return Err(Error::Rules); }
                     room.set_profile(Seat::Host, host_profile);
                     room.set_profile(Seat::Guest, guest_profile);
                     room.set_arena_roster(Some(roster));
-                    room.ready[Seat::Host as usize] = host_ready;
+                    if !confirmed_in_game {
+                        room.ready[Seat::Host as usize] = host_ready;
+                    }
                 } else {
                     return Err(Error::StaleRevision);
                 }

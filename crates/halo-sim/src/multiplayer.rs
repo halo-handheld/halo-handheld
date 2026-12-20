@@ -354,6 +354,7 @@ pub struct Duel<'a> {
     player_count: usize,
     active_mask: u8,
     team_mask: u8,
+    bot_mask: u8,
     arena_mode: bool,
     humans: [Human; MAX_PLAYERS],
     footsteps: [u8; MAX_PLAYERS],
@@ -510,7 +511,7 @@ impl<'a> Duel<'a> {
         items.install(world, col);
         let active_mask = ((1u16 << player_count) - 1) as u8;
         Ok(Self {
-            world, col, player_count, active_mask, team_mask, arena_mode,
+            world, col, player_count, active_mask, team_mask, bot_mask: 0, arena_mode,
             humans, starts, items,
             footsteps: [0; MAX_PLAYERS], server_seed: None,
             armor_colors: default_colors, effects: Default::default(),
@@ -662,6 +663,7 @@ impl<'a> Duel<'a> {
             return;
         }
         self.active_mask &= !(1 << seat);
+        self.bot_mask &= !(1 << seat);
         let b = &mut self.world.bipeds[seat];
         b.active = false;
         b.health = 0.0;
@@ -670,6 +672,160 @@ impl<'a> Duel<'a> {
         self.humans[seat].respawn = None;
         self.humans[seat].pickup.prompt = None;
     }
+
+    /// Mark or clear a seat as AI bot-controlled (used by `--bot-backfill`).
+    pub fn set_seat_bot(&mut self, seat: usize, is_bot: bool) {
+        if seat >= MAX_PLAYERS {
+            return;
+        }
+        if is_bot {
+            self.bot_mask |= 1 << seat;
+            self.active_mask |= 1 << seat;
+        } else {
+            self.bot_mask &= !(1 << seat);
+        }
+        self.world.mp_bot_mask = self.bot_mask;
+    }
+
+    /// Spawn a Join-in-Progress human cleanly into `seat` (either an open slot or taking over a bot).
+    pub fn spawn_jip_seat(&mut self, seat: usize, team: u8, armor_color: u8) -> bool {
+        if seat >= MAX_PLAYERS || self.starts.len == 0 {
+            return false;
+        }
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        self.player_count = self.player_count.max(seat + 1);
+        self.active_mask |= 1 << seat;
+        self.bot_mask &= !(1 << seat);
+        if team != 0 {
+            self.team_mask |= 1 << seat;
+        } else {
+            self.team_mask &= !(1 << seat);
+        }
+        self.armor_colors[seat] = armor_color % cap;
+        let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut enemy_cnt = 0usize;
+        for j in 0..self.player_count {
+            if j == seat || (self.active_mask & (1 << j)) == 0 {
+                continue;
+            }
+            let ob = &self.world.bipeds[j];
+            if ob.active && ob.health > 0.0 {
+                enemies[enemy_cnt] = ob.pos;
+                enemy_cnt += 1;
+            }
+        }
+        let idx = if let Some(seed) = self.server_seed.as_mut() {
+            self.starts.rated_multi(seed, &enemies[..enemy_cnt], 0).unwrap_or(0)
+        } else {
+            self.starts
+                .pick(seat % self.starts.len, (enemy_cnt > 0).then_some(enemies[0]))
+                .map_or(0, |(i, _)| i)
+        };
+        let mode = self.world.mp_config.mode;
+        let seat_tm = seat_team(mode, seat, self.team_mask);
+        let color = seat_armor_color(mode, seat, self.team_mask, &self.armor_colors);
+        self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.starts.entries[idx]);
+        self.humans[seat] = Human {
+            next_start: idx + 1,
+            ..Human::default()
+        };
+        self.footsteps[seat] = 0;
+        self.world.mp_bot_mask = self.bot_mask;
+        true
+    }
+
+    /// Generate fair Normal-difficulty Spartan AI controls for a `--bot-backfill` seat.
+    pub fn sample_bot_movement(
+        &self,
+        seat: usize,
+        nav: &[pack_format::PackNavNode],
+        cache: &mut i16,
+        tick: u32,
+    ) -> Movement {
+        if seat >= self.player_count || (self.active_mask & (1 << seat)) == 0 {
+            return Movement::default();
+        }
+        let me = &self.world.bipeds[seat];
+        if !me.active || me.health <= 0.0 {
+            *cache = -1;
+            return Movement::default();
+        }
+        let glass = self.world.broken_glass;
+        let col = self
+            .col
+            .with_broken_glass(&glass[..self.world.broken_glass_count as usize]);
+        let mode = self.world.mp_config.mode;
+        let mut best_target: Option<(usize, f32, bool)> = None;
+        for j in 0..self.player_count {
+            if j == seat || (self.active_mask & (1 << j)) == 0 {
+                continue;
+            }
+            let them = &self.world.bipeds[j];
+            if !them.active || them.health <= 0.0 {
+                continue;
+            }
+            if mode == MpMode::TeamSlayer && them.team == me.team {
+                continue;
+            }
+            let dx = them.pos[0] - me.pos[0];
+            let dy = them.pos[1] - me.pos[1];
+            let dz = them.pos[2] - me.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let vis = collision::check_wall_segment(me.eye_pos(), them.eye_pos(), col).is_none();
+            let better = match best_target {
+                None => true,
+                Some((_, bd2, bvis)) => (vis && !bvis) || (vis == bvis && d2 < bd2),
+            };
+            if better {
+                best_target = Some((j, d2, vis));
+            }
+        }
+        let Some((ti, _, visible)) = best_target else {
+            return Movement::default();
+        };
+        let them = &self.world.bipeds[ti];
+        let goal = if visible {
+            them.pos
+        } else if !nav.is_empty() {
+            crate::ai::compute_nav_waypoint_with_doors_col(me.pos, them.pos, nav, &[], cache, col)
+        } else {
+            them.pos
+        };
+        let dx = goal[0] - me.pos[0];
+        let dy = goal[1] - me.pos[1];
+        let dist = crate::sqrtf_approx(dx * dx + dy * dy).max(0.01);
+        let mut angle = crate::lib_atan2(dy, dx) - me.yaw;
+        while angle > core::f32::consts::PI {
+            angle -= core::f32::consts::TAU;
+        }
+        while angle < -core::f32::consts::PI {
+            angle += core::f32::consts::TAU;
+        }
+        let desired_pitch = crate::lib_atan2(goal[2] - me.pos[2] - 0.12, dist) - me.pitch;
+        let strafe: i8 = if visible && dist < 8.0 {
+            if ((tick / 35 + seat as u32) & 1) == 0 { 80 } else { -80 }
+        } else {
+            0
+        };
+        let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
+        let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
+        // Fair Normal-level burst firing (not aimbot laser!)
+        let fire_burst = (tick + seat as u32 * 7) % 24 < 14;
+        Movement {
+            yaw: (angle * 850.0).clamp(-96.0, 96.0) as i8,
+            pitch: (desired_pitch * 900.0).clamp(-80.0, 80.0) as i8,
+            forward: if visible && dist < 2.2 { 0 } else if angle.abs() > 1.1 { 32 } else { 112 },
+            right: strafe,
+            jump: (!visible || (them.pos[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
+            fire: visible && fire_burst && angle.abs() < 0.18 && dist < 16.0,
+            melee: visible && dist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0,
+            change_weapon: out_of_ammo && tick % 20 == 0,
+            reload: cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,
+            ..Movement::default()
+        }
+    }
+
+    pub fn bot_mask(&self) -> u8 { self.bot_mask }
 
     pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
         let cap = pack_format::campaign::MP_COLOR_COUNT as u8;

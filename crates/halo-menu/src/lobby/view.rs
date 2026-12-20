@@ -143,6 +143,25 @@ fn format_team_name<'a>(buf: &'a mut [u8; 20], name: &'a str, team: u8) -> &'a s
     core::str::from_utf8(&buf[..n]).unwrap_or(name)
 }
 
+fn format_countdown<'a>(buf: &'a mut [u8; 24], secs: u8) -> &'a str {
+    let mut n = 0usize;
+    for &b in b"STARTING IN " {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    if secs >= 10 && n + 1 < buf.len() {
+        buf[n] = b'0' + (secs / 10);
+        buf[n + 1] = b'0' + (secs % 10);
+        n += 2;
+    } else if n < buf.len() {
+        buf[n] = b'0' + secs;
+        n += 1;
+    }
+    for &b in b"..." {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("STARTING...")
+}
+
 fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a str {
     let mut n = 0usize;
     for &b in name.as_bytes() {
@@ -218,7 +237,12 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
                 draw(Text(224, y, Muted, "--"));
             }
         }
-        if ar.last_winner != u8::MAX {
+        if ar.countdown_secs > 0 {
+            let mut cdbuf = [0u8; 24];
+            draw(Text(30, 181, Gold, format_countdown(&mut cdbuf, ar.countdown_secs)));
+        } else if ar.in_progress {
+            draw(Text(30, 181, Selected, "MATCH IN PROGRESS - PRESS READY"));
+        } else if ar.last_winner != u8::MAX {
             let mut sbuf = [0u8; 32];
             let line = if r.mode == MpMode::TeamSlayer {
                 let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
@@ -346,9 +370,15 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
     draw(Text(210, 51, Ink::Header, mode(r)));
     draw(Text(339, 51, Gold, target(r)));
     draw(Panel(28, 79, 452, 203));
+    let jip = room.arena_roster().is_some_and(|ar| ar.in_progress);
+    let arena = room.arena_roster().is_some();
     let (headline, detail) = match room.load_status() {
         Some(_) if room.load_failure().is_some() => ("CANCELLING MATCH", "RETURNING TO LOBBY"),
+        Some(st) if st.confirmed && jip => ("JOINING LIVE MATCH", "SPAWNING INTO ARENA"),
+        Some(st) if st.confirmed && arena => ("ALL PLAYERS READY", "STARTING MATCH"),
         Some(st) if st.confirmed => ("BOTH PLAYERS READY", "STARTING MATCH"),
+        Some(st) if st.local_loaded && jip => ("MAP LOADED", "ENTERING LIVE MATCH"),
+        Some(st) if st.local_loaded && arena => ("MAP LOADED", "WAITING FOR PLAYERS"),
         Some(st) if st.local_loaded => ("MAP LOADED", "WAITING FOR OTHER PLAYER"),
         _ => ("LOADING MAP FILES", "VERIFYING SHARED MAP DATA"),
     };
@@ -430,6 +460,12 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             room(state, c, menu.network.as_ref(), &mut draw);
             let reason = if menu.network.is_none() {
                 state.can_start(c.seat()).err().map(block_message).unwrap_or("READY")
+            } else if let Some(ar) = state.arena_roster() {
+                if ar.countdown_secs > 0 { "ALL READY - STARTING SOON" }
+                else if ar.in_progress { "PRESS READY TO JOIN MATCH" }
+                else if state.can_start(Seat::Host).is_ok() { "ALL PLAYERS READY" }
+                else if state.is_ready(c.seat()) { "WAITING FOR PLAYERS" }
+                else { "CONFIRM WHEN READY" }
             } else if !state.has_guest() { "WAITING FOR GUEST" }
             else if state.can_start(Seat::Host).is_ok() { "BOTH PLAYERS READY" }
             else if state.is_ready(c.seat()) { "WAITING FOR OTHER PLAYER" }

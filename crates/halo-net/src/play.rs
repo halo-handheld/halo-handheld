@@ -17,7 +17,7 @@ use pickups::{PickupView, Pickups};
 const PLAYER: usize = 89;
 pub const REMOTE_PLAYER_BYTES: usize = 48;
 const BASE: usize = 5 + 2 * PLAYER;
-const ARENA_HEADER: usize = 8;
+const ARENA_HEADER: usize = 24;
 pub const MAX_BYTES: usize = 1200;
 const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES + 15 <= MAX_BYTES);
 const _: () = assert!(
@@ -31,6 +31,26 @@ const _: () = assert!(
         <= MAX_BYTES
 );
 const _: () = assert!(MAX_BYTES <= crate::transport::RECEIVE_CAP);
+
+/// Compact live HUD event broadcast in `Body::ArenaSnapshot`.
+pub const ARENA_EVENT_NONE: u8 = 0;
+pub const ARENA_EVENT_LEFT: u8 = 1;
+pub const ARENA_EVENT_JOINED: u8 = 2;
+pub const ARENA_EVENT_LEFT_BOT: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaEvent {
+    pub seq: u8,
+    pub kind: u8,
+    pub seat: u8,
+}
+
+impl ArenaEvent {
+    pub fn valid(self) -> bool {
+        self.kind <= ARENA_EVENT_LEFT_BOT
+            && (self.kind == ARENA_EVENT_NONE || (self.seat as usize) < MAX_PLAYERS)
+    }
+}
 pub const COUNTDOWN_TICKS: u32 = 90;
 pub const BEACON_INTERVAL: u32 = 6;
 pub const BEACONS: usize = (COUNTDOWN_TICKS / BEACON_INTERVAL) as usize;
@@ -548,6 +568,9 @@ pub enum Body {
         player_count: u8,
         active_mask: u8,
         team_mask: u8,
+        bot_mask: u8,
+        pings: [u16; MAX_PLAYERS],
+        event: ArenaEvent,
         local: Player,
         remotes: [Option<RemotePlayer>; MAX_PLAYERS],
         pickups: Pickups,
@@ -561,6 +584,11 @@ pub enum Body {
         kills: [u16; MAX_PLAYERS],
         deaths: [u16; MAX_PLAYERS],
     },
+    /// 1 Hz live RTT probe from server to client (`tick` carries opaque server timestamp).
+    /// Client replies with `Body::PingEcho` carrying the exact same `tick`.
+    Ping,
+    /// Client reply to `Body::Ping` carrying the echoed server timestamp in `tick`.
+    PingEcho,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -714,13 +742,17 @@ impl Packet {
                 (7, 4 + MAX_PLAYERS)
             }
             Body::ArenaSnapshot {
-                accepted, local_seat, player_count, active_mask, team_mask,
-                local, remotes, pickups, projectiles, effects,
+                accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
+                pings, event, local, remotes, pickups, projectiles, effects,
             } => {
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
                     return None;
                 }
-                if (active_mask >> player_count) != 0 || (team_mask >> player_count) != 0 {
+                if (active_mask >> player_count) != 0
+                    || (team_mask >> player_count) != 0
+                    || (bot_mask >> player_count) != 0
+                    || !event.valid()
+                {
                     return None;
                 }
                 data[0] = (accepted.is_some() as u8)
@@ -728,8 +760,16 @@ impl Packet {
                     | ((player_count & 7) << 4);
                 data[1] = active_mask;
                 data[2] = team_mask;
-                data[3] = 0;
+                data[3] = bot_mask;
                 data[4..8].copy_from_slice(&accepted.unwrap_or(0).to_le_bytes());
+                for (i, &ms) in pings.iter().enumerate() {
+                    let off = 8 + i * 2;
+                    data[off..off + 2].copy_from_slice(&ms.to_le_bytes());
+                }
+                data[20] = event.seq;
+                data[21] = event.kind;
+                data[22] = event.seat;
+                data[23] = 0;
                 local.write(&mut data[ARENA_HEADER..ARENA_HEADER + PLAYER]);
                 let mut offset = ARENA_HEADER + PLAYER;
                 for seat in 0..player_count as usize {
@@ -760,6 +800,8 @@ impl Packet {
                 }
                 (9, 2 + MAX_PLAYERS * 4)
             }
+            Body::Ping => (10, 0),
+            Body::PingEcho => (11, 0),
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -784,6 +826,8 @@ impl Packet {
         let body = match (ticket.seat, bytes[5], data.len()) {
             (Seat::Guest, 1, 0) if tick < COUNTDOWN_TICKS => Body::Countdown,
             (Seat::Guest, 6, 0) if tick < COUNTDOWN_TICKS && tick % BEACON_INTERVAL == 0 => Body::Pong,
+            (Seat::Guest, 10, 0) => Body::Ping,
+            (Seat::Host, 11, 0) => Body::PingEcho,
             (Seat::Host, 2, 0) if tick < COUNTDOWN_TICKS => Body::Ack,
             (Seat::Host, 3, 6 | 12 | 18) => {
                 let mut samples = [Movement::default(); 3];
@@ -850,7 +894,7 @@ impl Packet {
                 Body::ArenaCountdown { local_seat, player_count, active_mask, team_mask, starts }
             }
             (Seat::Guest, 8, n) if n >= ARENA_HEADER + PLAYER + REMOTE_PLAYER_BYTES + 12 => {
-                if data[0] & 0x80 != 0 || data[3] != 0 {
+                if data[0] & 0x80 != 0 || data[23] != 0 {
                     return None;
                 }
                 let has_acc = data[0] & 1;
@@ -858,10 +902,12 @@ impl Packet {
                 let player_count = (data[0] >> 4) & 7;
                 let active_mask = data[1];
                 let team_mask = data[2];
+                let bot_mask = data[3];
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count)
                     || local_seat >= player_count
                     || (active_mask >> player_count) != 0
                     || (team_mask >> player_count) != 0
+                    || (bot_mask >> player_count) != 0
                 {
                     return None;
                 }
@@ -870,6 +916,19 @@ impl Packet {
                     (1, t) if newer(tick, t) => Some(t),
                     _ => return None,
                 };
+                let mut pings = [u16::MAX; MAX_PLAYERS];
+                for i in 0..MAX_PLAYERS {
+                    let off = 8 + i * 2;
+                    pings[i] = u16::from_le_bytes([data[off], data[off + 1]]);
+                }
+                let event = ArenaEvent {
+                    seq: data[20],
+                    kind: data[21],
+                    seat: data[22],
+                };
+                if !event.valid() {
+                    return None;
+                }
                 let local = Player::read(&data[ARENA_HEADER..ARENA_HEADER + PLAYER])?;
                 let mut offset = ARENA_HEADER + PLAYER;
                 let remotes_bytes = (player_count as usize - 1) * REMOTE_PLAYER_BYTES;
@@ -901,8 +960,8 @@ impl Packet {
                     return None;
                 }
                 Body::ArenaSnapshot {
-                    accepted, local_seat, player_count, active_mask, team_mask,
-                    local, remotes, pickups, projectiles, effects,
+                    accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
+                    pings, event, local, remotes, pickups, projectiles, effects,
                 }
             }
             (Seat::Host, 9, 26) => {

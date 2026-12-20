@@ -4,6 +4,119 @@ use pack_format::campaign::{
     BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, HANG_EM_HIGH_MISSION_ID, MpMode, PlayerProfile,
 };
 
+/// Public release phase for version stamping and ordered update checks.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReleasePhase {
+    Alpha = 0,
+    Beta = 1,
+    Release = 2,
+}
+
+impl ReleasePhase {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Alpha),
+            1 => Some(Self::Beta),
+            2 => Some(Self::Release),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alpha => "ALPHA",
+            Self::Beta => "BETA",
+            Self::Release => "RELEASE",
+        }
+    }
+}
+
+/// Ordered 4-byte wire game version (`phase`, `major`, `minor`, `patch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GameVersion {
+    pub phase: ReleasePhase,
+    pub major: u8,
+    pub minor: u8,
+    pub patch: u8,
+}
+
+/// Current stamped game version. Frozen at `ALPHA 1.0.0` until public release cutoff.
+pub const GAME_VERSION: GameVersion = GameVersion {
+    phase: ReleasePhase::Alpha,
+    major: 1,
+    minor: 0,
+    patch: 0,
+};
+
+/// Minimum game version compatible with the current `SIMULATION_REVISION`.
+/// Patch releases that keep `SIMULATION_REVISION` unchanged remain wire-compatible;
+/// breaking net/sim updates bump both `SIMULATION_REVISION` and `MIN_COMPAT_VERSION`.
+pub const MIN_COMPAT_VERSION: GameVersion = GAME_VERSION;
+
+impl GameVersion {
+    pub const fn to_wire(self) -> [u8; 4] {
+        [self.phase as u8, self.major, self.minor, self.patch]
+    }
+
+    pub const fn from_wire(bytes: [u8; 4]) -> Option<Self> {
+        let Some(phase) = ReleasePhase::from_u8(bytes[0]) else {
+            return None;
+        };
+        Some(Self {
+            phase,
+            major: bytes[1],
+            minor: bytes[2],
+            patch: bytes[3],
+        })
+    }
+
+    /// Format into an ASCII buffer, e.g. `"ALPHA 1.0.0"`, `"BETA 1.2.3"`, or `"1.0.0"`.
+    pub fn format_str<'a>(self, buf: &'a mut [u8; 20]) -> &'a str {
+        let mut n = 0usize;
+        let push = |dst: &mut [u8; 20], idx: &mut usize, s: &[u8]| {
+            for &b in s {
+                if *idx < dst.len() {
+                    dst[*idx] = b;
+                    *idx += 1;
+                }
+            }
+        };
+        let push_u8 = |dst: &mut [u8; 20], idx: &mut usize, mut v: u8| {
+            let mut tmp = [0u8; 3];
+            let mut k = 0usize;
+            if v == 0 {
+                tmp[0] = b'0';
+                k = 1;
+            } else {
+                while v > 0 && k < 3 {
+                    tmp[k] = b'0' + (v % 10);
+                    v /= 10;
+                    k += 1;
+                }
+            }
+            while k > 0 {
+                k -= 1;
+                if *idx < dst.len() {
+                    dst[*idx] = tmp[k];
+                    *idx += 1;
+                }
+            }
+        };
+        match self.phase {
+            ReleasePhase::Alpha => push(buf, &mut n, b"ALPHA "),
+            ReleasePhase::Beta => push(buf, &mut n, b"BETA "),
+            ReleasePhase::Release => {}
+        }
+        push_u8(buf, &mut n, self.major);
+        push(buf, &mut n, b".");
+        push_u8(buf, &mut n, self.minor);
+        push(buf, &mut n, b".");
+        push_u8(buf, &mut n, self.patch);
+        core::str::from_utf8(&buf[..n]).unwrap_or("ALPHA 1.0.0")
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Map {

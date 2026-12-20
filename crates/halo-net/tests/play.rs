@@ -403,6 +403,13 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             player_count: 6,
             active_mask: 0b11_1111,
             team_mask: 0b11_1000,
+            bot_mask: 0b10_0000,
+            pings: [24, 65, 112, 240, 1000, u16::MAX],
+            event: halo_net::play::ArenaEvent {
+                seq: 3,
+                kind: halo_net::play::ARENA_EVENT_LEFT_BOT,
+                seat: 5,
+            },
             local,
             remotes,
             pickups,
@@ -413,10 +420,22 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     let wire = snap.encode(host, &mut buf).unwrap();
     assert!(wire.len() <= MAX_BYTES, "worst-case 6p snapshot exceeded 1200 B: {}", wire.len());
     let decoded = Packet::decode(guest, wire).expect("valid 6p arena snapshot must decode");
-    let Body::ArenaSnapshot { local_seat, player_count, remotes: dec_remotes, projectiles: dec_proj, .. } = decoded.body else {
+    let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, .. } = decoded.body else {
         panic!("expected ArenaSnapshot");
     };
-    assert_eq!((local_seat, player_count), (2, 6));
+    assert_eq!((local_seat, player_count, bot_mask), (2, 6, 0b10_0000));
+    assert_eq!(pings, [24, 65, 112, 240, 1000, u16::MAX]);
+    assert_eq!(event.kind, halo_net::play::ARENA_EVENT_LEFT_BOT);
+
+    // Ping / PingEcho live RTT round-trip (directionally isolated!)
+    let ping = Packet { start: 0x1234_5678, tick: 42_500, body: Body::Ping };
+    let pwire = ping.encode(host, &mut buf).unwrap();
+    assert_eq!(Packet::decode(guest, pwire), Some(ping));
+    assert_eq!(Packet::decode(host, pwire), None);
+    let echo = Packet { start: 0x1234_5678, tick: 42_500, body: Body::PingEcho };
+    let qwire = echo.encode(guest, &mut buf).unwrap();
+    assert_eq!(Packet::decode(host, qwire), Some(echo));
+    assert_eq!(Packet::decode(guest, qwire), None);
     assert!(dec_remotes[2].is_none());
     for s in 0..6 {
         if s != 2 {

@@ -6,7 +6,7 @@ use halo_net::{
     discovery::{Discovery, Label, Listing, Stage},
     lobby::{
         protocol::{Admission, Guest, Phase, Refusal, REFRESH_MS},
-        LoadFailure,
+        GameVersion, LoadFailure, GAME_VERSION, MIN_COMPAT_VERSION,
     },
     play::{Driver, Movement},
     transport::{Link, Peer, Transport},
@@ -126,6 +126,17 @@ enum Step<T: Discovery> {
 
 type Browser<T> = List<Key<<T as Discovery>::Room, <T as Transport>::Address>>;
 
+enum AdvanceErr {
+    Static(&'static str),
+    Version(GameVersion),
+}
+
+impl From<&'static str> for AdvanceErr {
+    fn from(s: &'static str) -> Self {
+        Self::Static(s)
+    }
+}
+
 pub struct Network<B: Backend> {
     backend: B,
     step: Step<B::Adapter>,
@@ -133,6 +144,7 @@ pub struct Network<B: Backend> {
     refreshed: u32,
     playable: bool,
     reported_failure: Option<LoadFailure>,
+    last_countdown_secs: u8,
 }
 
 impl<B: Backend> Network<B> {
@@ -141,7 +153,7 @@ impl<B: Backend> Network<B> {
         menu.network = Some(Display::new(Seat::Host, false));
         Self {
             backend, step: Step::Idle, list: List::empty(), refreshed: 0,
-            playable: false, reported_failure: None,
+            playable: false, reported_failure: None, last_countdown_secs: 0,
         }
     }
 
@@ -180,9 +192,10 @@ impl<B: Backend> Network<B> {
         let res = link.tick_game(room, now, game, input).map_err(B::explain);
         let peer_err = match link.peer() {
             Peer::Guest(guest) => match guest.phase() {
-                Phase::Rejected(reason) => Some(refusal(reason)),
-                Phase::TimedOut => Some("HOST TIMED OUT"),
-                Phase::Cancelled => Some("LOBBY CLOSED"),
+                Phase::Rejected(reason) => Some(AdvanceErr::Static(refusal(reason))),
+                Phase::VersionMismatch { required, .. } => Some(AdvanceErr::Version(required)),
+                Phase::TimedOut => Some(AdvanceErr::Static("HOST TIMED OUT")),
+                Phase::Cancelled => Some(AdvanceErr::Static("LOBBY CLOSED")),
                 _ => None,
             },
             Peer::Host(_) => None,
@@ -193,7 +206,11 @@ impl<B: Backend> Network<B> {
                 true
             }
             Ok(()) => {
-                self.exit(menu, side, peer_err);
+                match peer_err {
+                    Some(AdvanceErr::Version(req)) => self.exit_version(menu, side, req),
+                    Some(AdvanceErr::Static(msg)) => self.exit(menu, side, Some(msg)),
+                    None => self.exit(menu, side, None),
+                }
                 false
             }
             Err(message) => {
@@ -251,7 +268,8 @@ impl<B: Backend> Network<B> {
                 view.pressed = 0;
                 menu.network = Some(view);
             }
-            Err(message) => self.exit(menu, view.side, Some(message)),
+            Err(AdvanceErr::Static(message)) => self.exit(menu, view.side, Some(message)),
+            Err(AdvanceErr::Version(required)) => self.exit_version(menu, view.side, required),
         }
     }
 
@@ -262,11 +280,20 @@ impl<B: Backend> Network<B> {
         menu.room = None;
         self.list = List::empty();
         self.reported_failure = None;
+        self.last_countdown_secs = 0;
+    }
+
+    fn exit_version(&mut self, menu: &mut MenuState, side: Seat, required: GameVersion) {
+        let mut buf = [0u8; 48];
+        let msg = format_version_mismatch(&mut buf, required);
+        self.exit(menu, side, Some(msg));
+        menu.status_ticks = 240;
     }
 
     fn exit(&mut self, menu: &mut MenuState, side: Seat, error: Option<&str>) {
         self.list = List::empty();
         self.reported_failure = None;
+        self.last_countdown_secs = 0;
         menu.leave_lobby();
         if menu.server.active {
             menu.screen = MenuScreen::DedicatedServer;
@@ -283,7 +310,7 @@ impl<B: Backend> Network<B> {
     }
 
     fn advance(&mut self, step: Step<B::Adapter>, menu: &mut MenuState, view: &mut Display,
-               input: InputTick, now: u32) -> Result<Step<B::Adapter>, &'static str> {
+               input: InputTick, now: u32) -> Result<Step<B::Adapter>, AdvanceErr> {
         let confirm = view.pressed & btn::CROSS != 0;
         let host = view.side == Seat::Host;
         match step {
@@ -294,8 +321,8 @@ impl<B: Backend> Network<B> {
                 if view.dedicated {
                     manifest.capabilities = halo_net::lobby::Capabilities::ARENA;
                 }
-                if manifest.available() == 0 { return Err("NO COMPATIBLE MAPS"); }
-                if manifest.simulation == 0 { return Err("INCOMPATIBLE BUILD"); }
+                if manifest.available() == 0 { return Err("NO COMPATIBLE MAPS".into()); }
+                if manifest.simulation == 0 { return Err("INCOMPATIBLE BUILD".into()); }
                 view.page = Page::Opening;
                 Ok(Step::Open(manifest))
             }
@@ -360,7 +387,9 @@ impl<B: Backend> Network<B> {
                     }
                     Stage::Connected if host => {
                         let seed = self.backend.seed().max(1);
-                        let peer = Peer::Host(Admission::new(content, seed));
+                        let peer = Peer::Host(
+                            Admission::new(content, seed).with_required_version(MIN_COMPAT_VERSION),
+                        );
                         let link = Link::new(adapter, peer).map_err(B::explain)?;
                         let mut room = Lobby::new();
                         room.set_profile(Seat::Host, content.profile);
@@ -443,6 +472,7 @@ impl<B: Backend> Network<B> {
                 let mut status_err: Option<&'static str> = None;
                 let mut status_info: Option<&'static str> = None;
                 let mut joined_now = false;
+                let mut countdown_beep = false;
                 {
                     let (room, controller) = menu.room.as_mut().ok_or("LOBBY CLOSED")?;
                     if view.start_requested {
@@ -458,13 +488,20 @@ impl<B: Backend> Network<B> {
                     link.tick(room, now, accept).map_err(B::explain)?;
                     if room.loading() {
                         self.reported_failure = None;
+                        self.last_countdown_secs = 0;
                     } else if let Some(failure) = room.load_failure() {
                         if self.reported_failure != Some(failure) {
                             self.reported_failure = Some(failure);
                             status_err = Some(load_failure_message(failure));
                         }
+                        self.last_countdown_secs = 0;
                     } else {
                         self.reported_failure = None;
+                        let cur_cd = room.arena_roster().map_or(0, |ar| ar.countdown_secs);
+                        if cur_cd > 0 && cur_cd != self.last_countdown_secs {
+                            countdown_beep = true;
+                        }
+                        self.last_countdown_secs = cur_cd;
                     }
                     match link.peer() {
                         Peer::Host(host) => {
@@ -495,14 +532,19 @@ impl<B: Backend> Network<B> {
                                 joined_now = true;
                             }
                             Phase::Joined => {}
-                            Phase::Rejected(reason) => return Err(refusal(reason)),
-                            Phase::TimedOut => return Err("HOST TIMED OUT"),
-                            Phase::Cancelled => return Err("LOBBY CLOSED"),
+                            Phase::Rejected(reason) => return Err(refusal(reason).into()),
+                            Phase::VersionMismatch { required, .. } => {
+                                return Err(AdvanceErr::Version(required));
+                            }
+                            Phase::TimedOut => return Err("HOST TIMED OUT".into()),
+                            Phase::Cancelled => return Err("LOBBY CLOSED".into()),
                         },
                     }
                 }
                 if joined_now {
                     menu.last_sfx = MenuSfx::Forward;
+                } else if countdown_beep {
+                    menu.last_sfx = MenuSfx::Cursor;
                 }
                 if let Some(msg) = status_info {
                     menu.set_status(msg);
@@ -537,6 +579,31 @@ fn refusal(reason: Refusal) -> &'static str {
     }
 }
 
+pub fn format_version_mismatch<'a>(buf: &'a mut [u8; 48], required: GameVersion) -> &'a str {
+    let mut vbuf = [0u8; 20];
+    let ver = required.format_str(&mut vbuf);
+    let mut n = 0usize;
+    let push = |dst: &mut [u8; 48], idx: &mut usize, s: &[u8]| {
+        for &b in s {
+            if *idx < dst.len() {
+                dst[*idx] = b;
+                *idx += 1;
+            }
+        }
+    };
+    if GAME_VERSION < required {
+        push(buf, &mut n, b"OUT OF DATE - UPDATE TO ");
+        push(buf, &mut n, ver.as_bytes());
+    } else if GAME_VERSION > required {
+        push(buf, &mut n, b"SERVER OUT OF DATE (");
+        push(buf, &mut n, ver.as_bytes());
+        push(buf, &mut n, b")");
+    } else {
+        push(buf, &mut n, b"GAME VERSIONS DIFFER");
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("GAME VERSIONS DIFFER")
+}
+
 impl MenuState {
     /// Milestones for the opt-in device launch trace. No addresses or player names.
     pub fn network_progress(&self) -> &'static str {
@@ -555,5 +622,23 @@ impl MenuState {
             },
             _ => "WAIT",
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use halo_net::lobby::ReleasePhase;
+
+    #[test]
+    fn version_mismatch_formats_exact_required_version() {
+        let mut buf = [0u8; 48];
+        let newer = GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 0, patch: 1 };
+        assert_eq!(format_version_mismatch(&mut buf, newer), "OUT OF DATE - UPDATE TO ALPHA 1.0.1");
+        let beta = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 0, patch: 0 };
+        assert_eq!(format_version_mismatch(&mut buf, beta), "OUT OF DATE - UPDATE TO BETA 1.0.0");
+        let rel = GameVersion { phase: ReleasePhase::Release, major: 1, minor: 0, patch: 0 };
+        assert_eq!(format_version_mismatch(&mut buf, rel), "OUT OF DATE - UPDATE TO 1.0.0");
+        assert_eq!(format_version_mismatch(&mut buf, GAME_VERSION), "GAME VERSIONS DIFFER");
     }
 }

@@ -3,7 +3,7 @@
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             REFRESH_MS};
-use crate::lobby::{Block, Capabilities, Lobby, LoadTicket, Seat};
+use crate::lobby::{Block, Capabilities, GameVersion, Lobby, LoadTicket, Seat};
 
 pub const RESERVATION_MS: u32 = 5_000;
 
@@ -30,6 +30,7 @@ struct Peer<A> {
 /// The caller supplies a fresh seed on each host creation and monotonic ms.
 pub struct Admission<A> {
     local: Manifest,
+    required_version: Option<GameVersion>,
     peer: Option<Peer<A>>,
     // A Hello carries no session ID. Remember recent exits so an old retry
     // cannot reserve the empty seat before the next real attempt.
@@ -42,9 +43,34 @@ pub struct Admission<A> {
 impl<A: Copy + Eq> Admission<A> {
     pub fn new(local: Manifest, seed: u32) -> Self {
         Self {
-            local, peer: None, retired: [None; 4],
+            local, required_version: None, peer: None, retired: [None; 4],
             next_session: seed.max(1), next_round: 1, sequence: 0,
         }
+    }
+
+    /// Enable versioned rejection (`Message::RejectVersion`) advertising the minimum
+    /// compatible `GameVersion` whenever a peer fails protocol compatibility.
+    pub fn with_required_version(mut self, version: GameVersion) -> Self {
+        self.required_version = Some(version);
+        self
+    }
+
+    /// Build a live mid-match `Message::Roster` update for a confirmed client (e.g. JIP name sync).
+    pub fn live_roster_packet(&mut self, room: &Lobby) -> Result<Packet, Error> {
+        let p = self.peer.as_ref().ok_or(Error::NotAdmitted)?;
+        let roster = room.arena_roster().ok_or(Error::Fields)?;
+        let (session, attempt) = (p.session, p.attempt);
+        Ok(self.reply(
+            session,
+            attempt,
+            room.revision(),
+            Message::Roster {
+                rules: room.rules(),
+                host_ready: room.is_ready(Seat::Host),
+                guest_ready: room.is_ready(Seat::Guest),
+                roster,
+            },
+        ))
     }
 
     pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
@@ -181,7 +207,19 @@ impl<A: Copy + Eq> Admission<A> {
             });
             return self.snapshot(room);
         };
-        Ok(self.reply(0, pkt.attempt, 0, Message::Reject(refusal)))
+        let message = if refusal == Refusal::Simulation {
+            if let Some(required) = self.required_version {
+                Message::RejectVersion {
+                    required,
+                    revision: self.local.simulation,
+                }
+            } else {
+                Message::Reject(refusal)
+            }
+        } else {
+            Message::Reject(refusal)
+        };
+        Ok(self.reply(0, pkt.attempt, 0, message))
     }
 
     /// Decode before touching the room. Reply only to the supplied source.

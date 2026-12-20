@@ -176,7 +176,10 @@ pub unsafe fn draw_menu(
                 draw_text_large(36, y, col, label);
             }
 
-            // Subtle bottom-right status / footer bar over space
+            // Subtle bottom-right version stamp + status / footer bar over space
+            let mut vbuf = [0u8; 20];
+            let ver = halo_net::lobby::GAME_VERSION.format_str(&mut vbuf);
+            draw_text_small(466 - measure_text(ver, false), 236, COL_HALO_GOLD, ver);
             let st = menu.status_str();
             if !st.is_empty() {
                 draw_text_small(26, 250, COL_HALO_GOLD, st);

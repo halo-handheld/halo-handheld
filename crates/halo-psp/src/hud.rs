@@ -1252,6 +1252,36 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
         }
     }
 
+    // 2b. Live Multiplayer Join / Leave Event Notice ("<NAME> LEFT THE GAME", "<NAME> JOINED THE GAME")
+    if world.mp_notice_ticks > 0 && world.mp_notice_kind != 0 {
+        let seat = (world.mp_notice_seat as usize).min(5);
+        let who = mp_seat_name(seat, true, world.player_index, world.mp_notice_seat);
+        let mut nbuf = StackBuf::<48>::new();
+        let rgb: u32 = match world.mp_notice_kind {
+            halo_net::play::ARENA_EVENT_JOINED => {
+                let _ = write!(&mut nbuf, "{} JOINED THE GAME", who);
+                0x0088_FF88 // crisp Halo green-cyan (ABGR)
+            }
+            halo_net::play::ARENA_EVENT_LEFT_BOT => {
+                let _ = write!(&mut nbuf, "{} LEFT - BOT JOINED", who);
+                0x0058_D8FF // warm Halo gold-amber (ABGR)
+            }
+            halo_net::play::ARENA_EVENT_LEFT => {
+                let _ = write!(&mut nbuf, "{} LEFT THE GAME", who);
+                0x0058_C8FF // crisp Halo amber (ABGR)
+            }
+            _ => 0,
+        };
+        if rgb != 0 {
+            let alpha = if world.mp_notice_ticks < 20 {
+                ((world.mp_notice_ticks as u32 * 240) / 20).min(240)
+            } else {
+                240
+            };
+            draw_text_hud_compact(14, 121, (alpha << 24) | rgb, nbuf.as_str());
+        }
+    }
+
     // 3. Scrolling Halo CE Kill Feed ("<Victim> was killed by <Killer>") above motion tracker
     let mut fy = 136i16;
     for e in &world.mp_kill_feed {
@@ -1579,11 +1609,19 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
     }
     draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
+    let (x_color, x_kills, x_deaths, x_diff) = if is_net_mp {
+        (178i16, 246i16, 290i16, 344i16)
+    } else {
+        (218i16, 314i16, 364i16, 414i16)
+    };
     draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
-    draw_text_hud_compact(218, 53, HALO_CYAN_BRIGHT, if cfg.mode == MpMode::TeamSlayer { "TEAM" } else { "COLOR" });
-    draw_text_hud_compact(314, 53, HALO_CYAN_BRIGHT, "KILLS");
-    draw_text_hud_compact(364, 53, HALO_CYAN_BRIGHT, "DEATHS");
-    draw_text_hud_compact(414, 53, HALO_CYAN_BRIGHT, "+/-");
+    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if cfg.mode == MpMode::TeamSlayer { "TEAM" } else { "COLOR" });
+    draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
+    draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
+    draw_text_hud_compact(x_diff, 53, HALO_CYAN_BRIGHT, "+/-");
+    if is_net_mp {
+        draw_text_hud_compact(392, 53, HALO_CYAN_BRIGHT, "PING");
+    }
 
     for r in 0..rcnt {
         let bi = rows[r];
@@ -1593,19 +1631,42 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
         let tname = MP_COLOR_NAMES[cidx];
-        draw_text_hud_compact(58, y, tcol, pname);
-        draw_text_hud_compact(218, y, MP_COLOR_ABGR[cidx], tname);
+        draw_text_hud_compact(56, y, tcol, pname);
+        draw_text_hud_compact(x_color, y, MP_COLOR_ABGR[cidx], tname);
         let mut kb = StackBuf::<8>::new();
         let _ = write!(kb, "{}", b.kills);
-        draw_text_hud_compact(322, y, tcol, kb.as_str());
+        draw_text_hud_compact(x_kills + 8, y, tcol, kb.as_str());
         let mut db = StackBuf::<8>::new();
         let _ = write!(db, "{}", b.deaths);
-        draw_text_hud_compact(376, y, tcol, db.as_str());
+        draw_text_hud_compact(x_deaths + 12, y, tcol, db.as_str());
         let diff = (b.kills as i32) - (b.deaths as i32);
         let mut sb = StackBuf::<8>::new();
         let _ = write!(sb, "{:+}", diff);
         let scol = if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol };
-        draw_text_hud_compact(414, y, scol, sb.as_str());
+        draw_text_hud_compact(x_diff, y, scol, sb.as_str());
+        if is_net_mp {
+            let is_bot = bi < 6 && (world.mp_bot_mask & (1 << bi)) != 0;
+            let ping = if bi < 6 { world.mp_pings[bi] } else { u16::MAX };
+            if is_bot {
+                draw_text_hud_compact(392, y, HALO_CYAN_BRIGHT, "BOT");
+            } else if !b.active && world.mp_bot_respawn[bi] == 0 {
+                draw_text_hud_compact(392, y, 0xC0B0_B4BC, "LEFT");
+            } else if ping != u16::MAX {
+                let mut pgb = StackBuf::<10>::new();
+                let _ = write!(pgb, "{}ms", ping);
+                // Color-coded latency (ABGR): Green <= 80ms, Yellow 81..=160ms, Red > 160ms
+                let pcol = if ping <= 80 {
+                    0xFF58_FF58
+                } else if ping <= 160 {
+                    0xFF38_E4FF
+                } else {
+                    0xFF44_44FF
+                };
+                draw_text_hud_compact(392, y, pcol, pgb.as_str());
+            } else {
+                draw_text_hud_compact(392, y, 0xC0CC_B890, "--");
+            }
+        }
     }
     if world.mp_winner >= 0 {
         if is_ad_hoc_duel {

@@ -6,12 +6,15 @@ pub mod protocol;
 mod content;
 mod load;
 pub use load::{LoadedMap, LoadFailure, LoadStage, LoadStatus, LoadTicket, LOAD_TIMEOUT_MS};
-pub use content::{Capabilities, Manifest, Map, Maps};
+pub use content::{
+    Capabilities, GameVersion, Manifest, Map, Maps, ReleasePhase, GAME_VERSION, MIN_COMPAT_VERSION,
+};
 
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
-/// Shared by all platforms. Revision 13 adds 2..=6 player dedicated arena roster and snapshots.
-pub const SIMULATION_REVISION: u32 = 13;
+/// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
+/// live per-player ping, and versioned compatibility rejection.
+pub const SIMULATION_REVISION: u32 = 14;
 
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;
@@ -30,6 +33,10 @@ pub struct ArenaRoster {
     pub last_winner: u8,
     /// Per-seat kills (FFA) or `[red_kills, blue_kills, ...]` (Team Slayer) from the last round.
     pub last_kills: [u16; MAX_ARENA_PLAYERS],
+    /// Pre-load lobby countdown remaining in seconds (`0` = idle, `1..=10` = counting down).
+    pub countdown_secs: u8,
+    /// `true` when the arena match is already live and accepting Join-in-Progress.
+    pub in_progress: bool,
 }
 
 impl ArenaRoster {
@@ -42,6 +49,8 @@ impl ArenaRoster {
         slots: [PlayerProfile::DEFAULT; MAX_ARENA_PLAYERS],
         last_winner: u8::MAX,
         last_kills: [0; MAX_ARENA_PLAYERS],
+        countdown_secs: 0,
+        in_progress: false,
     };
 
     pub fn valid(&self) -> bool {
@@ -52,6 +61,7 @@ impl ArenaRoster {
             && (self.ready_mask >> self.count) == 0
             && (self.team_mask >> self.count) == 0
             && (self.last_winner == u8::MAX || self.last_winner < MAX_ARENA_PLAYERS as u8)
+            && self.countdown_secs <= 10
     }
 
     pub fn is_ready(&self, seat: usize) -> bool {

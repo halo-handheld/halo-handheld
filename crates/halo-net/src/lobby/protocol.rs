@@ -14,7 +14,7 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{ArenaRoster, Bots, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
+use super::{ArenaRoster, Bots, GameVersion, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
@@ -60,6 +60,11 @@ pub enum Message {
         host_ready: bool,
         guest_ready: bool,
         roster: ArenaRoster,
+    },
+    /// Future-proof versioned rejection emitted when protocol compatibility differs.
+    RejectVersion {
+        required: GameVersion,
+        revision: u32,
     },
 }
 
@@ -107,7 +112,7 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
 
 impl Packet {
     fn validate(&self) -> Result<(), Error> {
-        let initial = matches!(self.message, Message::Hello(_) | Message::Reject(_));
+        let initial = matches!(self.message, Message::Hello(_) | Message::Reject(_) | Message::RejectVersion { .. });
         if self.attempt == 0 || initial != (self.session == 0) || (initial && self.revision != 0) {
             return Err(Error::Fields);
         }
@@ -186,7 +191,13 @@ impl Packet {
                     let off = 90 + i * 2;
                     data[off..off + 2].copy_from_slice(&k.to_le_bytes());
                 }
-                (10, 102)
+                data[102] = (roster.countdown_secs & 0x7F) | ((roster.in_progress as u8) << 7);
+                (10, 103)
+            }
+            Message::RejectVersion { required, revision } => {
+                data[..4].copy_from_slice(&required.to_wire());
+                data[4..8].copy_from_slice(&revision.to_le_bytes());
+                (11, 8)
             }
         };
         out[..4].copy_from_slice(MAGIC);
@@ -264,7 +275,7 @@ impl Packet {
                     _ => return Err(Error::Fields),
                 },
             },
-            (10, 102) => {
+            (10, 103) => {
                 if data[5] & !3 != 0 { return Err(Error::Fields); }
                 let mut slots = [PlayerProfile::DEFAULT; MAX_ARENA_PLAYERS];
                 for (i, slot) in slots.iter_mut().enumerate() {
@@ -285,6 +296,8 @@ impl Packet {
                     slots,
                     last_winner: data[11],
                     last_kills,
+                    countdown_secs: data[102] & 0x7F,
+                    in_progress: (data[102] & 0x80) != 0,
                 };
                 if !roster.valid() { return Err(Error::Fields); }
                 Message::Roster {
@@ -294,7 +307,13 @@ impl Packet {
                     roster,
                 }
             }
-            (1..=10, _) => return Err(Error::Length),
+            (11, 8) => {
+                let required = GameVersion::from_wire([data[0], data[1], data[2], data[3]])
+                    .ok_or(Error::Fields)?;
+                let revision = word(28);
+                Message::RejectVersion { required, revision }
+            }
+            (1..=11, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

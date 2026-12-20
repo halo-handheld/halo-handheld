@@ -1107,6 +1107,11 @@ pub struct World {
     pub mp_config: pack_format::campaign::MpMatchConfig,
     pub mp_scores: [u16; 2],
     pub mp_winner: i8,
+    pub mp_pings: [u16; halo_net::play::MAX_PLAYERS],
+    pub mp_bot_mask: u8,
+    pub mp_notice_kind: u8,
+    pub mp_notice_seat: u8,
+    pub mp_notice_ticks: u16,
     pub mp_kills: u16,
     pub mp_deaths: u16,
     pub mp_bot_respawn: [u16; MAX_BIPEDS],
@@ -1228,6 +1233,11 @@ impl World {
         w.mp_config = pack_format::campaign::MpMatchConfig::DEFAULT;
         w.mp_scores = [0; 2];
         w.mp_winner = -1;
+        w.mp_pings = [u16::MAX; halo_net::play::MAX_PLAYERS];
+        w.mp_bot_mask = 0;
+        w.mp_notice_kind = 0;
+        w.mp_notice_seat = 0;
+        w.mp_notice_ticks = 0;
         w.reticle_hover_biped_idx = u8::MAX;
         w.mp_round_end_ticks = 0;
         w.mp_round_number = 1;
@@ -1313,6 +1323,11 @@ impl World {
             mp_config: pack_format::campaign::MpMatchConfig::DEFAULT,
             mp_scores: [0; 2],
             mp_winner: -1,
+            mp_pings: [u16::MAX; halo_net::play::MAX_PLAYERS],
+            mp_bot_mask: 0,
+            mp_notice_kind: 0,
+            mp_notice_seat: 0,
+            mp_notice_ticks: 0,
             mp_kills: 0,
             mp_deaths: 0,
             mp_bot_respawn: [0; MAX_BIPEDS],
@@ -1659,6 +1674,9 @@ impl World {
         }
         if self.mp_you_killed_ticks > 0 {
             self.mp_you_killed_ticks -= 1;
+        }
+        if self.mp_notice_ticks > 0 {
+            self.mp_notice_ticks -= 1;
         }
         if self.mp_killed_by_ticks > 0 {
             self.mp_killed_by_ticks -= 1;

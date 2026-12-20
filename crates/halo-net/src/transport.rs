@@ -87,7 +87,10 @@ impl<T: Transport> Link<T> {
             self.leave(room, now);
             self.transport = None;
         } else if let Peer::Guest(guest) = &self.peer {
-            if matches!(guest.phase(), Phase::Rejected(_) | Phase::TimedOut) {
+            if matches!(
+                guest.phase(),
+                Phase::Rejected(_) | Phase::VersionMismatch { .. } | Phase::TimedOut
+            ) {
                 self.transport = None;
             }
         }
