@@ -88,6 +88,7 @@ impl Backend for Platform<'_> {
             Error::Sdk("scan" | "results" | "peers", _) => "NETWORK SEARCH FAILED",
             Error::Sdk("create", _) => "CANNOT CREATE ROOM",
             Error::Sdk("join", _) => "CANNOT JOIN ROOM",
+            Error::Sdk("room list expired", _) => "SERVER STOPPED RESPONDING",
             Error::Sdk("wifi profile", _) => "CHECK WI-FI PROFILE",
             Error::Sdk("UDP socket", _) => "CANNOT OPEN UDP SOCKET",
             Error::Sdk("UDP connect", _) => "UDP CONNECT FAILED",

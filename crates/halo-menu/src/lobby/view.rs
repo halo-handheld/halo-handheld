@@ -3,7 +3,8 @@
 use super::input::{Controller, Page, Row};
 use super::network::{Display, Page as NetPage};
 use super::{Block, Bots, Lobby, Rules, Seat};
-use crate::{MenuScreen, MenuState};
+use crate::{MenuScreen, MenuState, TextField};
+use halo_net::discovery::ScanProgress;
 use pack_format::campaign::MpMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,7 +449,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         return home(menu, &mut draw);
     }
     if let Some(display) = &menu.network {
-        if display.page != NetPage::Room { return browser(display, &mut draw); }
+        if display.page != NetPage::Room { return browser(menu, display, &mut draw); }
     }
     let Some((state, c)) = &menu.room else { return };
     if state.loading() {
@@ -487,12 +488,20 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     draw(Text(23, 247, Muted, buttons));
 }
 
-fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
+fn draw_endpoint(menu: &MenuState, y: i16, draw: &mut impl FnMut(Draw<'_>)) {
+    let mut buf = [0; 15];
+    draw(Text(46, y, Muted, "IP"));
+    draw(Text(76, y, Gold, TextField::ServerIp.value(menu, &mut buf)));
+    draw(Text(294, y, Muted, "PORT"));
+    draw(Text(350, y, Gold, TextField::ServerPort.value(menu, &mut buf)));
+}
+
+fn browser(menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
     use NetPage::*;
     let rooms = net.page == Rooms;
     let browsing = matches!(net.page, Rooms | Peers);
     let title = match net.page {
-        Rooms | Scanning => "FIND A ROOM",
+        Rooms | Scanning(_) => "FIND A ROOM",
         Peers => "CHOOSE HOST",
         Offer(_) | Accepting => "REVIEW MATCH",
         _ if net.side == Seat::Host => "HOST AD HOC",
@@ -503,7 +512,8 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
     let sub = match net.page {
         Preparing => "CHECKING MAP FILES",
         Opening => "STARTING NETWORK",
-        Scanning => "SCANNING FOR ROOMS",
+        Scanning(ScanProgress::Reconnecting | ScanProgress::Retrying) => "CONNECTION RETRY   1 / 1",
+        Scanning(_) => "SCANNING FOR ROOMS",
         Rooms if net.dedicated => "AVAILABLE MATCHES",
         Rooms => "AD HOC ROOMS",
         Peers => "PLAYERS IN ROOM",
@@ -523,6 +533,14 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         draw(Text(44, 140, Label, roster(rules)));
         draw(Focus(36, 168, 444, 191));
         draw(Text(47, 170, Selected, "ACCEPT MATCH"));
+    } else if let (true, Some((label, detail)), None) = (rooms && net.dedicated, net.rows[0], net.rows[1]) {
+        // Direct connections have one arena. Retain the list for multi-room adapters.
+        draw(Text(46, 89, Ink::Header, "ROOM"));
+        draw(Text(248, 89, Ink::Header, "PLAYERS / MAP"));
+        draw(Focus(36, 111, 444, 135));
+        draw(Text(46, 115, Selected, label.text()));
+        draw(Text(248, 115, Gold, detail.text()));
+        draw_endpoint(menu, 165, draw);
     } else if browsing && net.rows[0].is_some() {
         for (i, row) in net.rows.iter().enumerate() {
             let Some((label, detail)) = row else { break };
@@ -539,32 +557,43 @@ fn browser(net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             Rooms if net.dedicated => "NO OPEN SLOTS",
             Rooms => "NO ROOMS FOUND",
             Peers => "WAITING FOR A HOST",
-            Scanning if net.dedicated => "CONTACTING SERVER",
-            Scanning => "LOOKING FOR NEARBY PLAYERS",
+            Scanning(ScanProgress::JoiningNetwork) => "CONNECTING TO WI-FI",
+            Scanning(ScanProgress::Reconnecting) => "RECONNECTING TO WI-FI",
+            Scanning(ScanProgress::Retrying) => "CONTACTING SERVER AGAIN",
+            Scanning(_) if net.dedicated => "CONTACTING SERVER",
+            Scanning(_) => "LOOKING FOR NEARBY PLAYERS",
             Contact | Accepting => "WAITING FOR HOST REPLY",
             _ => "PLEASE WAIT",
         };
         draw(Text(46, 106, Label, message));
+        if net.dedicated && matches!(net.page, Scanning(_) | Rooms | Connecting) {
+            draw_endpoint(menu, 132, draw);
+        }
         draw(Focus(36, 164, 444, 188));
-        draw(Text(46, 167, Selected, if rooms { "SCAN AGAIN" } else { "[O] CANCEL" }));
+        draw(Text(46, 167, Selected, if rooms { "SCAN AGAIN" } else { "CANCEL" }));
     }
     draw(Panel(28, 207, 452, 237));
     let hint = match net.page {
         Rooms if net.more => "UP / DOWN TO BROWSE MORE ROOMS",
+        Rooms if net.dedicated && net.rows[0].is_none() => "WAIT FOR AN OPEN SLOT OR RESCAN",
         Rooms if net.dedicated => "SELECT A MATCH TO JOIN",
+        Scanning(ScanProgress::Reconnecting | ScanProgress::Retrying) => "NO REPLY ON PREVIOUS CONNECTION",
         Rooms => "MATCH THE HOST'S ROOM CODE",
         Peers if net.focus.is_none() && net.rows[0].is_some() => "LIST CHANGED - SELECT A PLAYER",
         Peers if net.more => "UP / DOWN TO BROWSE MORE PLAYERS",
         Peers => "SELECT THE PLAYER HOSTING",
         Offer(_) => "CONFIRM THE HOST'S RULES",
-        _ if net.dedicated => "DEDICATED   /   SLAYER",
+        Scanning(_) if net.dedicated => "CHECKING FOR OPEN SLOTS",
+        _ if net.dedicated => "WAITING FOR MATCH DETAILS",
         _ => "LOCAL AD HOC   /   LOBBY ONLY",
     };
     if net.page == Peers && net.focus.is_none() && net.rows[0].is_some() {
         draw(Focus(35, 211, 445, 233));
     }
     draw(Text(43, 213, Gold, hint));
-    let keys = if net.page == Peers && net.focus.is_none() { "[UP/DOWN] CHOOSE    [O] CANCEL" }
+    let keys = if rooms && net.dedicated && net.rows[0].is_some() {
+        "[X] JOIN    [SQUARE] REFRESH    [O] CANCEL"
+    } else if net.page == Peers && net.focus.is_none() { "[UP/DOWN] CHOOSE    [O] CANCEL" }
         else if browsing { "[X] SELECT    [SQUARE] RESCAN    [O] CANCEL" }
         else if matches!(net.page, Offer(_)) { "[X] ACCEPT    [O] CANCEL" }
         else { "[O] CANCEL" };

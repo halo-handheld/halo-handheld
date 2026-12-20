@@ -103,7 +103,7 @@ NAME               REGION   MAP            PLR    PING
 ## 4. Phased Implementation Roadmap
 
 ### Phase 1 · Cloud VPS Pilot & Wi-Fi Reconnect Resilience
-- [ ] **Warm Wi-Fi stale-link recovery** in `crates/halo-psp/src/inet.rs`: if discovery times out after `warm reuse`, automatically disconnect (`sceNetApctlDisconnect`) and re-associate once before reporting `CONNECTION TIMED OUT`.
+- [x] **Warm Wi-Fi stale-link recovery** reconnects once on the same profile if a reused link fails during discovery. [Repeatable PPSSPP check](dedicated-server.md#check-discovery-recovery) covers recovery and stale room expiry. Physical PSP verification remains open.
 - [ ] **Linux x86-64 release build & packaging** of `halo-server` + `systemd` unit + UFW firewall (UDP `27400` only) on a \$5/month `us-east` VPS (see [public-server-hosting-plan.md](public-server-hosting-plan.md)).
 - [ ] **Real-hardware cross-network soak:** Test PSP #1 on Guest 2.4 GHz Wi-Fi + PSP #2 on phone hotspot + PPSSPP on Mac in live 3-player matches (verify 30 FPS, hit-reg, pings, JIP, rematch, and reboot recovery).
 

@@ -7,7 +7,7 @@
 
 use crate::adhoc::{self, Endpoint, Error, Room as AdHocRoom};
 use crate::inet::{self, OnlineRadio, OnlineRoom};
-use halo_net::discovery::{Discovery, Label, Listing, Stage};
+use halo_net::discovery::{Discovery, Label, Listing, ScanProgress, Stage};
 use halo_net::transport::{Received, Transport, RECEIVE_CAP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,13 @@ impl Discovery for DeviceRadio {
         match self {
             Self::AdHoc(r) => <adhoc::Radio as Discovery>::poll(r, now),
             Self::Online(r) => <OnlineRadio as Discovery>::poll(r, now),
+        }
+    }
+
+    fn scan_progress(&self) -> ScanProgress {
+        match self {
+            Self::AdHoc(r) => r.scan_progress(),
+            Self::Online(r) => r.scan_progress(),
         }
     }
 

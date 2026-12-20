@@ -4,6 +4,11 @@ use crate::transport::Transport;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage { Scanning, Rooms, Connecting, Connected }
 
+/// Optional progress within Stage::Scanning. A reconnect never implies
+/// that the adapter has joined a room or reserved a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProgress { JoiningNetwork, Searching, Reconnecting, Retrying }
+
 /// Small portable text for list rows. A label is never an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Label([u8; 16]);
@@ -40,6 +45,7 @@ pub trait Discovery: Transport + Sized {
     fn host(seed: u32, now: u32) -> Result<(Self, Label), Self::Error>;
     fn scan(now: u32) -> Result<Self, Self::Error>;
     fn poll(&mut self, now: u32) -> Result<Stage, Self::Error>;
+    fn scan_progress(&self) -> ScanProgress { ScanProgress::Searching }
     fn rooms(&self, emit: impl FnMut(Listing<Self::Room>));
     fn join(&mut self, key: Self::Room, now: u32) -> Result<(), Self::Error>;
     fn peers(&self, emit: impl FnMut(Listing<Self::Address>)) -> Result<(), Self::Error>;

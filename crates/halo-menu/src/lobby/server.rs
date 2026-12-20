@@ -104,7 +104,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         "SAVE AND FIND MATCH",
     ));
     let hint = match menu.cursor {
-        0 => "SLAYER   /   1V1   /   NO BOTS",
+        0 => "SLAYER   /   TEAM SLAYER   /   2-6 PLAYERS",
         1 => "[X] EDIT SERVER IP",
         2 => "[X] EDIT PORT",
         _ => "LEFT / RIGHT   AUTO OR PROFILE 1 TO 10",

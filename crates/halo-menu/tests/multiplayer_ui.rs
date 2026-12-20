@@ -232,6 +232,7 @@ fn dedicated_server_edit_address_wifi_and_return() {
     for key in [UP,UP,CROSS] { tap(&mut menu,key); }
     assert_eq!(menu.screen,MenuScreen::DedicatedServer);
     assert!(menu.is_frontend());
+    assert!(has(&menu, "SLAYER   /   TEAM SLAYER   /   2-6 PLAYERS"));
     check_layout(&menu,ui.as_deref());
     menu.server.endpoint.ip=[0;4];
     tap(&mut menu,CROSS);

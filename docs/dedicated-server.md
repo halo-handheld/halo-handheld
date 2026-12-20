@@ -1,6 +1,6 @@
 # Dedicated Slayer on a local network
 
-The Mac runs one 1v1 arena named **SLAYER01**. Both players join as clients. The server owns the simulation, weapons, collision, pickups, damage, respawns and score. Each round starts when both people are ready. If someone quits, the round ends, the remaining player returns to the room, and another person can join. There are no bots or player hosts.
+The Mac runs **SLAYER01** for two to six players. The server controls movement, weapons, pickups, damage, respawns and scoring. By default it runs free-for-all Slayer for up to six people. Run the standalone server with `--max-players 2` for a two-player limit or `--mode team --max-players 6` for Team Slayer. Bots can replace departing players only when the host enables `--bot-backfill`.
 
 ## Try two PPSSPP windows on the Mac
 
@@ -12,7 +12,7 @@ python3 tools/dev.py pair dedicated
 ```
 
 1. In each window, open **Multiplayer → Dedicated Server**. The launcher fills in the loopback address and port.
-2. Press **X** for **Save and Find Match**, then **X** on **SLAYER01**. Choose **Ready** in both windows. Loading and the three-second countdown start automatically.
+2. Press **X** for **Save and Find Match**, then **X** on **SLAYER01**. Choose **Ready** in both windows. Once everyone is ready, the lobby counts down for five seconds by default. Both clients then load the map before the in-game countdown.
 3. Click a window to control that player. The supplied Mac keyboard mapping uses **S** for X, **D** for Circle, **C** for Down, **Space** for Up and **P** for Start. **Player Profile** changes the callsign and armor color.
 4. Use **Start → Quit** on one device to test leaving. Reconnect from the address screen. Close both windows to stop the launcher and its server.
 
@@ -43,9 +43,13 @@ python3 tools/dev.py server --bind "$(ipconfig getifaddr en0):27400" --map beave
 
 - Choose `beavercreek`, `bloodgulch` or `hangemhigh` and a limit of 15, 25 or 50. The standalone binary is `target/release/halo-server`. Its default bind address is loopback. Use `--packs` with the directory containing the map folders if launching elsewhere.
 - A full arena shows **No Open Slots**. Rescan with Square after a seat opens. If a map differs, rebuild both clients and the server from the same packs. For connection timeouts check the LAN address, shared Wi-Fi, profile, UDP port and whether the network isolates clients.
-- Keep this prototype on a trusted LAN. It has no player authentication, encryption or public matchmaking service. Internet deployment, six-player teams, vehicles and a persistent favorites list are separate milestones.
+- Keep this prototype on a trusted LAN. It has no player authentication, encryption or public matchmaking service. Public hosting requires additional configuration. See the [deployment guide](../deploy/ansible/README.md).
 
 ### If the PSP cannot find SLAYER01
+
+The browser shows the target IP and port. A reused Wi-Fi connection gets **one automatic reconnect** if discovery times out after ten seconds or the route fails after short retries. It reconnects to the same saved profile and searches again. Press **Circle** to cancel. A refused port, an initial connection without a saved link, or a disconnect during a match does not trigger this reconnect.
+
+After discovery, a server that stops answering room-list requests for ten seconds is removed. An empty reply keeps the browser open and shows **No Open Slots**. Press **Square** to refresh or wait for the next automatic update.
 
 1. Check that **Server IP** matches the Mac’s current LAN address. If the PSP has several saved Wi-Fi connections, choose the slot for the same network as the Mac. Changing to another explicit slot reconnects Wi-Fi.
 2. After a failed attempt, exit the game and check `PSP/GAME/HALO/mp_trace.txt` on the Memory Stick before trying again. The next connection replaces the log. Look for the target address, `local_ip`, profile number and any `send_errno` or `receive_errno` entry.
@@ -59,6 +63,17 @@ python3 tools/dev.py pair server-check --map beavercreek --port 27409
 ```
 
 This local test uses the Python websocket-client package. It drives two private PPSSPP instances, starts a match, fires both weapons, opens the scoreboard, leaves, rejoins and starts another round. The server log must show both players firing in the first match, one quit, two rounds reaching tick 90 and no cancellation. As a regression check, each seat must supply input on at least 75% of simulation ticks in each round. Inspect `target/ppsspp-pair/server.log` and the `server_*.png` captures under each profile. The launcher restores the previous private server addresses at exit.
+
+### Check discovery recovery
+
+After preparing the private copies, use an unused local port.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair recovery-check --port 27418
+```
+
+This starts a single PPSSPP client on a separate test Memory Stick. It withholds room lists during a rescan, waits for the client to reconnect, restores replies and then withholds them again. Check the screenshots in `target/ppsspp-pair/recovery/` and the log in `PSP/GAME/HALO/mp_trace.txt` beneath that folder. This exercises the emulator’s network stack. A real PSP still needs a test on the affected Wi-Fi.
 
 ### Check the PSP keyboard
 
@@ -131,7 +146,7 @@ Inspect `server_results.png`, `server_postgame.png` and `server_rematch_fire.png
 
 ## Match model
 
-The UDP framing is shared with the relay. The server terminates two independent admission and load sessions. Each sees its own player in slot 1. The server maps the other seat, scores and projectile owners into that view. It waits for both clients to load the selected map before acknowledging either. Each client's input is limited to its own seat and round. Simulation runs at 30 Hz, snapshots normally at 15 Hz with a 1,200-byte gameplay payload limit.
+The server uses the same UDP framing as the relay and tracks each player's admission, map load and input separately. The initial group loads together. When a match accepts late joins, a new client can load without pausing existing players. Simulation runs at 30 Hz, with snapshots normally sent at 15 Hz and a 1,200-byte gameplay payload limit.
 
 Dedicated starts use the cooked Slayer table and collision checks. The distance rating follows the one-opponent free-for-all calculation in `game_engine_get_distance_rating_for_spawn`. Selection uses the random weighting in `find_best_starting_location_index`. The server sends each view's two start indices in the countdown so both cameras agree with tick zero. Nearby vehicle exclusion and exact retail random sequence parity remain unverified.
 

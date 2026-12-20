@@ -9,8 +9,9 @@ from time import monotonic
 
 
 @contextmanager
-def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_result_ack=False):
-    if not runner_burst and play_delays is None and not any(delays) and not loss and not lose_result_ack:
+def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_result_ack=False,
+           pause_list=None):
+    if not runner_burst and play_delays is None and not any(delays) and not loss and not lose_result_ack and pause_list is None:
         yield [address] * len(delays)
         return
     host, port = address.split(':')
@@ -47,6 +48,11 @@ def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_
                 if target is None:
                     continue
                 total[downstream] += 1
+                # Simulate a silent server without changing PSP Wi-Fi state.
+                if (pause_list is not None and pause_list.is_set() and downstream
+                        and payload.startswith(b'HLRY\x01\x82')):
+                    dropped[downstream] += 1
+                    continue
                 # The first HPGM snapshot at/after tick 60 changes the rest of
                 # the run, including the rematch. Preserve FIFO on a delay drop.
                 if (play_delays is not None and downstream and not switched[role]

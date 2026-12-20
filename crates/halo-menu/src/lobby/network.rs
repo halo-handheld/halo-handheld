@@ -3,7 +3,7 @@
 use super::{input::Controller, Lobby, Manifest, Map, Rules, Seat};
 use crate::{MenuScreen, MenuSfx, MenuState};
 use halo_net::{
-    discovery::{Discovery, Label, Listing, Stage},
+    discovery::{Discovery, Label, Listing, ScanProgress, Stage},
     lobby::{
         protocol::{Admission, Guest, Phase, Refusal, REFRESH_MS},
         GameVersion, LoadFailure, GAME_VERSION, MIN_COMPAT_VERSION,
@@ -28,7 +28,7 @@ pub trait Backend {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
-    Preparing, Opening, Scanning, Rooms, Connecting, Peers,
+    Preparing, Opening, Scanning(ScanProgress), Rooms, Connecting, Peers,
     Contact, Offer(Rules), Accepting, Room,
 }
 
@@ -334,9 +334,10 @@ impl<B: Backend> Network<B> {
                     view.page = Page::Connecting;
                     adapter
                 } else {
-                    view.page = Page::Scanning;
-                    if view.dedicated { self.backend.dedicated(menu.server.endpoint, now)? }
-                    else { B::Adapter::scan(now).map_err(B::explain)? }
+                    let adapter = if view.dedicated { self.backend.dedicated(menu.server.endpoint, now)? }
+                        else { B::Adapter::scan(now).map_err(B::explain)? };
+                    view.page = Page::Scanning(adapter.scan_progress());
+                    adapter
                 };
                 Ok(Step::Browse(adapter, content))
             }
@@ -348,11 +349,12 @@ impl<B: Backend> Network<B> {
                 {
                     self.list = List::empty();
                     view.code = Label::EMPTY;
-                    view.page = Page::Scanning;
+                    view.page = Page::Opening;
                     return Ok(Step::Open(content));
                 }
                 match adapter.poll(now).map_err(B::explain)? {
-                    Stage::Scanning | Stage::Connecting => {}
+                    Stage::Scanning => view.page = Page::Scanning(adapter.scan_progress()),
+                    Stage::Connecting => {}
                     Stage::Rooms => {
                         let new = view.page != Page::Rooms;
                         if new || now.wrapping_sub(self.refreshed) >= REFRESH_MS {
@@ -629,6 +631,35 @@ impl MenuState {
 mod version_tests {
     use super::*;
     use halo_net::lobby::ReleasePhase;
+
+    #[test]
+    fn dedicated_browser_keeps_endpoint_visible_through_recovery() {
+        use crate::lobby::view::{draw_frontend, Draw};
+        let mut m = MenuState::new(MenuScreen::DedicatedServer, 0, false);
+        m.server.endpoint.ip = [192, 168, 100, 254];
+        m.server.endpoint.port = 65535;
+        m.begin_network(false);
+        for (progress, message) in [
+            (ScanProgress::JoiningNetwork, "CONNECTING TO WI-FI"),
+            (ScanProgress::Searching, "CONTACTING SERVER"),
+            (ScanProgress::Reconnecting, "RECONNECTING TO WI-FI"),
+            (ScanProgress::Retrying, "CONTACTING SERVER AGAIN"),
+        ] {
+            m.network.as_mut().unwrap().page = Page::Scanning(progress);
+            let mut found = [false; 4];
+            draw_frontend(&m, |item| {
+                if let Draw::Text(_, _, _, text) = item {
+                    for (i, target) in [message, "192.168.100.254", "65535", "[O] CANCEL"].iter().enumerate() {
+                        found[i] |= text == *target;
+                    }
+                }
+            });
+            assert_eq!(found, [true; 4], "{progress:?}");
+        }
+        let view = m.network.as_mut().unwrap();
+        assert!(view.capture(btn::CIRCLE));
+        assert!(view.cancel);
+    }
 
     #[test]
     fn version_mismatch_formats_exact_required_version() {

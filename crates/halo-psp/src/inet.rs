@@ -5,9 +5,10 @@
 //! non-blocking on the 30 Hz main loop so `[O] CANCEL` and `HOME` always respond.
 
 mod policy;
+use policy::Association;
 use crate::adhoc::{abi, group_name, Error};
 use core::ffi::c_void;
-use halo_net::discovery::{Discovery, Label, Listing, Stage};
+use halo_net::discovery::{Discovery, Label, Listing, ScanProgress, Stage};
 use halo_net::relay::{
     decode_server, encode_client, parse_relay_config, ClientMsg, PeerEntry, RelayConfig,
     RoomEntry, ServerMsg, MAX_FRAME, MAX_PEERS, MAX_ROOMS,
@@ -291,6 +292,7 @@ enum Role {
 
 struct InetStack {
     ap_idx: i32,
+    association: Association,
     ap_seen_active: bool,
     switching: bool,
     ap_retries_left: u8,
@@ -314,6 +316,7 @@ impl InetStack {
         check_wlan()?;
         let mut s = Self {
             ap_idx: 0,
+            association: Association::Fresh,
             ap_seen_active: false,
             switching: false,
             ap_retries_left: 2,
@@ -368,6 +371,11 @@ impl InetStack {
                 WARM_PROFILE = 0;
                 s.switching = true;
             } else if matches!(st, ApctlState::GotIp) {
+                // Auto may have reached a later saved profile on the previous scan.
+                // Re-associate with that slot if discovery stalls.
+                let active = WARM_PROFILE;
+                if (1..=10).contains(&active) { s.ap_idx = active; }
+                s.association = Association::Reused;
                 trace_inet(false, "inet apctl already GotIp (warm reuse)");
             } else if !matches!(st, ApctlState::Disconnected) {
                 // Cancel any wedged mid-connect state from a prior cancel/timeout so Sony's
@@ -388,7 +396,31 @@ impl InetStack {
         Ok(s)
     }
 
+    fn restart_discovery(&mut self) -> Result<(), Error> {
+        // A scanner has no seat to leave. Discard its old local address and
+        // wait for Disconnected in poll_inner before calling connect_profile.
+        if let Some(socket) = self.sock.take() {
+            unsafe { sys::sceNetInetClose(socket); }
+        }
+        unsafe {
+            rx_ring_clear();
+            let mut state = ApctlState::Disconnected;
+            if sys::sceNetApctlGetState(&mut state) < 0 { return Err(Error::ControlFailed); }
+            if !matches!(state, ApctlState::Disconnected) {
+                let rc = sys::sceNetApctlDisconnect();
+                trace_inet_rc("recovery_disconnect", rc);
+                if rc < 0 { return Err(Error::ControlFailed); }
+            }
+            WARM_PROFILE = 0;
+        }
+        self.ap_seen_active = false;
+        self.switching = true;
+        trace_inet_rc("recovery_profile", self.ap_idx);
+        Ok(())
+    }
+
     fn try_next_ap(&mut self, cfg: &RelayConfig, st: ApctlState) -> bool {
+        if self.association == Association::Retrying { return false; }
         let next_idx = if cfg.ap_index != 0 || cfg.ap_ssid_len != 0 {
             if self.ap_retries_left == 0 {
                 return false;
@@ -672,6 +704,9 @@ impl OnlineRadio {
             }
             ServerMsg::RoomList { count, rooms } => {
                 if self.role == Role::Scanner {
+                    // Only a valid room-list reply renews the browser, including
+                    // a zero-room reply from a full server.
+                    self.since_ms = now_ms;
                     self.rooms = rooms;
                     self.room_count = count.min(MAX_ROOMS);
                     if self.stage == Stage::Scanning {
@@ -791,12 +826,15 @@ impl OnlineRadio {
                     self.send_control(now_ms)?;
                 }
                 if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
-                    trace_inet(false, "inet scan timeout (relay unreachable)");
+                    trace_inet(false, "inet discovery timeout");
                     return Err(Error::Timeout);
                 }
             }
             Stage::Rooms => {
-                // Live auto-refresh room list while browsing so newly hosted rooms appear automatically!
+                if now_ms.wrapping_sub(self.since_ms) >= SERVER_CONNECT_TIMEOUT_MS {
+                    trace_inet(false, "inet room list expired");
+                    return Err(Error::Sdk("room list expired", 0));
+                }
                 if now_ms.wrapping_sub(self.last_tx_ms) >= ROOMS_REFRESH_MS {
                     self.send_control(now_ms)?;
                 }
@@ -915,7 +953,7 @@ impl Discovery for OnlineRadio {
             return Ok(self.stage);
         }
         self.retry_pending = false;
-        let res = self.poll_inner(now);
+        let mut res = self.poll_inner(now);
         if let Err(Error::Sdk("UDP send" | "UDP receive", errno)) = res {
             if self.stage == Stage::Scanning && self.ap_ready
                 && policy::retry_discovery(errno, now.wrapping_sub(self.since_ms), self.probe_retries)
@@ -926,12 +964,33 @@ impl Discovery for OnlineRadio {
                 return Ok(self.stage);
             }
         }
-        if res.is_err() {
+        if let Err(error) = res {
+            if let Some(stack) = &mut self.stack {
+                if stack.association.recover(self.stage, self.ap_ready, error) {
+                    trace_inet(false, "inet retry stale Wi-Fi");
+                    match stack.restart_discovery() {
+                        Ok(()) => {
+                            self.ap_ready = false;
+                            self.since_ms = now;
+                            self.probe_retries = 0;
+                            self.tx_ok_count = 0;
+                            return Ok(Stage::Scanning);
+                        }
+                        Err(err) => res = Err(err),
+                    }
+                }
+            }
             self.room_count = 0;
             self.peer_count = 0;
             self.stack = None;
         }
         res
+    }
+
+    fn scan_progress(&self) -> ScanProgress {
+        self.stack.as_ref().map_or(ScanProgress::Searching, |stack| {
+            stack.association.progress(self.ap_ready)
+        })
     }
 
     fn rooms(&self, mut emit: impl FnMut(Listing<OnlineRoom>)) {

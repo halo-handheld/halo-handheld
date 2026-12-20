@@ -60,6 +60,19 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
             path = stick / 'PSP/GAME/LINKCHECK'
             path.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pbp, path)
+    if args.action == 'recovery-check':
+        from threading import Event
+        check_temp()
+        args.pause_list = Event()
+        stick = root / 'recovery'
+        game = stick / 'PSP/GAME/HALO'
+        game.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(games[0] / 'EBOOT.PBP', game)
+        for code in ('ui', args.map):
+            shutil.copytree(games[0] / 'packs' / code, game / 'packs' / code, dirs_exist_ok=True)
+        (game / 'mp_trace.txt').unlink(missing_ok=True)
+        dedicated_pair(args, repo, [stick], emulator)
+        return
     if args.action == 'keyboard-check':
         check_temp()
         stick = root / 'keyboard'
@@ -404,7 +417,7 @@ def verify_dedicated(path, check_recovery):
 
 
 def dedicated_pair(args, repo, sticks, emulator):
-    path = sticks[0].parent / 'server.log'
+    path = (sticks[0] if args.action == 'recovery-check' else sticks[0].parent) / 'server.log'
     files = [stick / 'PSP/GAME/HALO/server.txt' for stick in sticks]
     if any(not f.with_name('EBOOT.PBP').exists() for f in files):
         raise SystemExit('Run python3 tools/dev.py pair prepare first.')
@@ -433,7 +446,8 @@ def dedicated_pair(args, repo, sticks, emulator):
             from pair_wan import routes
             with routes(address, args.rtt_ms[:len(files)], args.loss_pct,
                         play_delays=args.play_rtt_ms, runner_burst=args.runner_burst,
-                        lose_result_ack=args.action == 'finish-check') as endpoints:
+                        lose_result_ack=args.action == 'finish-check',
+                        pause_list=getattr(args, 'pause_list', None)) as endpoints:
                 for f, endpoint in zip(files, endpoints):
                     f.write_text(endpoint + '\n0\n', encoding='ascii')
                 launch(args, sticks, emulator, dedicated=True)
@@ -556,6 +570,46 @@ def check(args, sticks, sockets, prefix=''):
 
     time.sleep(3)
     snap('boot')
+    if args.action == 'recovery-check':
+        trace = sticks[0] / 'PSP/GAME/HALO/mp_trace.txt'
+
+        def wait_for(marker, count=1, timeout=18):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if trace.exists() and trace.read_text().count(marker) >= count:
+                    time.sleep(.3)
+                    return
+                time.sleep(.1)
+            snap('unexpected')
+            raise SystemExit(f'Missing {marker}. See {trace}')
+
+        tap(0, 'down', 'down', 'cross', 'up', 'up', 'cross')
+        time.sleep(1)  # Wait out PPSSPP’s debugger notification.
+        snap('endpoint')
+        tap(0, 'cross')
+        wait_for('inet room list ok')
+        snap('initial')
+        # Square creates a new scan on the warm link and resets the trace.
+        args.pause_list.set()
+        tap(0, 'square')
+        wait_for('warm reuse')
+        snap('searching')
+        wait_for('recovery_profile')
+        wait_for('switch_connect')
+        wait_for('inet connect rc=0x00000000', count=2)
+        snap('retry')
+        args.pause_list.clear()
+        wait_for('inet room list ok')
+        snap('recovered')
+        # A server that disappears after discovery cannot stay selectable.
+        args.pause_list.set()
+        wait_for('inet room list expired')
+        snap('expired')
+        log = trace.read_text()
+        if log.count('inet retry stale Wi-Fi') != 1 or log.count('inet room list ok') != 1:
+            raise SystemExit(f'Expected one reconnect and one recovered room list. See {trace}')
+        print('[pair] Recovered once, then expired the unresponsive room list.')
+        return
     if args.action == 'keyboard-check':
         def edit(name, *keys):
             tap(0, 'cross')
