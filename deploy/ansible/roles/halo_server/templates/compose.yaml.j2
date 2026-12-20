@@ -1,7 +1,7 @@
 # Managed by Ansible (roles/halo_server/templates/compose.yaml.j2) — do not edit manually on the server.
 name: halo-handheld
 
-x-halo-common: &halo-common
+x-halo-hardened: &halo-hardened
   image: {{ halo_server_image }}
   restart: unless-stopped
   init: true
@@ -11,27 +11,66 @@ x-halo-common: &halo-common
     - ALL
   security_opt:
     - no-new-privileges:true
-  pids_limit: 64
-  mem_limit: 128m
-  cpus: "0.80"
-  volumes:
-    - {{ halo_packs_dir }}:/packs:ro
   logging:
     driver: json-file
     options:
       max-size: "10m"
       max-file: "5"
 
+x-halo-common: &halo-common
+  <<: *halo-hardened
+  pids_limit: 64
+  mem_limit: 128m
+  cpus: "0.80"
+  volumes:
+    - {{ halo_packs_dir }}:/packs:ro
+
 services:
+{% if halo_directory_enabled | default(false) %}
+  halo-directory:
+    <<: *halo-hardened
+    container_name: halo-directory
+    # Host networking preserves exact public IPv4 source endpoints (e.g. {{ halo_public_ip }}:27400)
+    # when co-located lobbies register with halo-directory.
+    network_mode: host
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: "0.25"
+    entrypoint:
+      - "/usr/bin/stdbuf"
+      - "-oL"
+      - "/usr/local/bin/halo-directory"
+    command:
+      - "--bind"
+      - "{{ halo_public_ip }}:{{ halo_directory_port }}"
+
+{% endif %}
 {% for lobby in halo_lobbies | selectattr('enabled', 'equalto', true) %}
   {{ lobby.name }}:
     <<: *halo-common
     container_name: {{ lobby.name }}
+{% if halo_directory_enabled | default(false) %}
+    network_mode: host
+    depends_on:
+      - halo-directory
+{% else %}
     ports:
       - "{{ lobby.port }}:{{ lobby.port }}/udp"
+{% endif %}
     command:
       - "--bind"
+{% if halo_directory_enabled | default(false) %}
+      - "{{ halo_public_ip }}:{{ lobby.port }}"
+      - "--master"
+      - "{{ halo_public_ip }}:{{ halo_directory_port }}"
+      - "--name"
+      - "{{ lobby.title | default(lobby.name[:16]) }}"
+      - "--region"
+      - "{{ lobby.region | default(halo_region | default('us-east')) }}"
+{% else %}
       - "0.0.0.0:{{ lobby.port }}"
+      - "--no-discovery"
+{% endif %}
       - "--packs"
       - "/packs"
       - "--map"

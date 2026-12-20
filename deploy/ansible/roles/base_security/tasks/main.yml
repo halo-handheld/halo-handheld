@@ -224,6 +224,14 @@
     proto: udp
     comment: "Halo Handheld UDP lobbies"
 
+- name: Allow Halo UDP discovery directory port in UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ halo_directory_port | string }}"
+    proto: udp
+    comment: "Halo Handheld UDP directory (HDIR)"
+  when: halo_directory_enabled | default(false)
+
 - name: Enable UFW
   community.general.ufw:
     state: enabled

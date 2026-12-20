@@ -238,9 +238,9 @@
   changed_when: true
   tags: [start]
 
-# ── 5. Live Post-Deploy Health Verification (Real HLRY UDP Probe!) ────────────
+# ── 5. Live Post-Deploy Health Verification (Real HLRY + HDIR UDP Probes!) ────
 - name: Verify every enabled lobby answers live HLRY UDP discovery probes
-  ansible.builtin.command: "python3 {{ halo_dir }}/probe_udp.py 127.0.0.1 {{ item.port }}"
+  ansible.builtin.command: "python3 {{ halo_dir }}/probe_udp.py {{ halo_public_ip if (halo_directory_enabled | default(false)) else '127.0.0.1' }} {{ item.port }}"
   loop: "{{ enabled_lobbies }}"
   loop_control:
     label: "{{ item.name }} (udp/{{ item.port }})"
@@ -251,7 +251,25 @@
   changed_when: false
   tags: [verify, start]
 
-- name: Print live UDP probe results
+- name: Print live HLRY lobby probe results
   ansible.builtin.debug:
     msg: "{{ udp_probes.results | map(attribute='stdout') | list }}"
+  tags: [verify, start]
+
+- name: Verify halo-directory lists every enabled lobby under its public IP:port
+  ansible.builtin.command: >-
+    python3 {{ halo_dir }}/probe_udp.py --directory {{ halo_public_ip }} {{ halo_directory_port }}
+    {% for lobby in enabled_lobbies %} --expect {{ halo_public_ip }}:{{ lobby.port }}{% endfor %}
+  when: halo_directory_enabled | default(false)
+  register: dir_probe
+  retries: 10
+  delay: 2
+  until: dir_probe.rc == 0
+  changed_when: false
+  tags: [verify, start]
+
+- name: Print live HDIR directory probe result
+  ansible.builtin.debug:
+    msg: "{{ dir_probe.stdout }}"
+  when: halo_directory_enabled | default(false)
   tags: [verify, start]

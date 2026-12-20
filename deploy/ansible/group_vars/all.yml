@@ -14,6 +14,12 @@ ssh_allowed_cidrs: []
 # Dedicated server UDP firewall range (covers up to 3 lobbies: 27400-27402)
 halo_udp_port_range: "27400:27402"
 
+# UDP Server Discovery Directory (HDIR v1 on udp/27450)
+halo_directory_enabled: true
+halo_directory_port: 27450
+halo_public_ip: "{{ ansible_host }}"
+halo_region: "us-east"
+
 # 1 GB swapfile safety net on 1 GB Nanodes (used during apt / remote Docker builds)
 swap_size_mb: 1024
 
@@ -33,8 +39,11 @@ local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs
 
 # ── Data-Driven Lobby Definitions ────────────────────────────────────────────
 # Flip `enabled: true` on any lobby to spin it up (and run `ansible-playbook deploy.yml`).
+# `title` must be 1-16 printable ASCII chars (shown in the PSP Server Browser).
 halo_lobbies:
   - name: halo-beavercreek
+    title: "US-EAST SLAYER"
+    region: "us-east"
     enabled: true
     port: 27400
     map: beavercreek
@@ -46,6 +55,8 @@ halo_lobbies:
     require_version: "ALPHA:1.0.0"
 
   - name: halo-bloodgulch
+    title: "US-EAST GULCH"
+    region: "us-east"
     enabled: false
     port: 27401
     map: bloodgulch
@@ -57,6 +68,8 @@ halo_lobbies:
     require_version: "ALPHA:1.0.0"
 
   - name: halo-hangemhigh
+    title: "US-EAST HANGEM"
+    region: "us-east"
     enabled: false
     port: 27402
     map: hangemhigh

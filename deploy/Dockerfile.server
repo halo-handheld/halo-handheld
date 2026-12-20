@@ -19,14 +19,14 @@ COPY tools/perf-report ./tools/perf-report
 # so Cargo does not clone rust-psp's multi-GB libunwind/rustc/gcc submodules.
 RUN sed -i '/"crates\/halo-psp"/d; /^psp = /d' Cargo.toml \
     && sed -i '/^psp\.workspace = true$/d' crates/psp-math/Cargo.toml \
-    && cargo build --release -p halo-server \
-    && strip /src/target/release/halo-server
+    && cargo build --release -p halo-server --bins \
+    && strip /src/target/release/halo-server /src/target/release/halo-directory
 
 # ── Stage 2: Minimal hardened runtime image ──────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="halo-server" \
-      org.opencontainers.image.description="Authoritative headless multiplayer server for Halo Handheld PSP (no game assets included)" \
+      org.opencontainers.image.description="Authoritative headless multiplayer server & UDP directory for Halo Handheld PSP (no game assets included)" \
       org.opencontainers.image.version="alpha-1.0.0"
 
 RUN groupadd --system --gid 10001 halo \
@@ -35,6 +35,7 @@ RUN groupadd --system --gid 10001 halo \
     && chown halo:halo /packs
 
 COPY --from=builder /src/target/release/halo-server /usr/local/bin/halo-server
+COPY --from=builder /src/target/release/halo-directory /usr/local/bin/halo-directory
 
 USER 10001:10001
 WORKDIR /
