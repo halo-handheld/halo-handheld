@@ -4743,7 +4743,6 @@ unsafe fn psp_main_inner() {
             last_vcount = now_vcount;
             next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
 
-            #[cfg(feature = "profiler")]
             let harness_stride: u32 = if input_file_len > 4500 { 10 } else if input_file_len > 900 { 6 } else { 3 };
             if record_video && !vid_readback_ptr.is_null() && (
                 (harness_mode && (frame_idx as usize) < input_file_len.min(7200) && (frame_idx % harness_stride) == 0)
