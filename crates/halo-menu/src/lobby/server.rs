@@ -14,7 +14,7 @@ impl Server {
     pub(crate) const DEFAULT: Self = Self {
         browser: super::browser::Browser::NEW,
         endpoint: RelayConfig {
-            ip: [192, 168, 1, 100],
+            ip: [173, 255, 236, 101],
             port: DEFAULT_PORT,
             ap_index: 0,
             ap_ssid: [0; 32],

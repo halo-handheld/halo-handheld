@@ -231,6 +231,10 @@ fn dedicated_server_edit_address_wifi_and_return() {
         std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).ok());
     for key in [UP,UP,CROSS] { tap(&mut menu,key); }
     assert_eq!(menu.screen,MenuScreen::DedicatedServer);
+    if menu.server.browser.enabled {
+        assert!(menu.server.browser.open && has(&menu, "SERVER BROWSER"));
+        tap(&mut menu, SELECT);
+    }
     assert!(menu.is_frontend());
     assert!(has(&menu, "SLAYER   /   TEAM SLAYER   /   2-6 PLAYERS"));
     check_layout(&menu,ui.as_deref());
@@ -278,15 +282,17 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     use halo_net::directory::{self as wire, Info, Message::Pong, MAX_PACKET};
     use halo_net::lobby::{Map, GAME_VERSION, SIMULATION_REVISION};
     let mut menu = home(BOTH);
-    for key in [UP, UP, CROSS] { tap(&mut menu, key); }
     assert_eq!(menu.server.browser.enabled, wire::ENABLED);
     menu.server.browser.enabled = false;
+    for key in [UP, UP, CROSS] { tap(&mut menu, key); }
     tap(&mut menu, TRIANGLE);
     assert!(!menu.server.browser.open && !menu.server.browser.refresh);
     assert!(!has(&menu, "[TRIANGLE] BROWSE"));
     assert!(has(&menu, "SAVE AND FIND MATCH"));
     menu.server.browser.enabled = true;
-    tap(&mut menu, TRIANGLE);
+    tap(&mut menu, CIRCLE);
+    assert_eq!((menu.screen, menu.cursor), (MenuScreen::MultiplayerHome, 4));
+    tap(&mut menu, CROSS);
     assert!(menu.server.browser.open && has(&menu, "SERVER BROWSER"));
     let b = &mut menu.server.browser;
     let mut id = 0;

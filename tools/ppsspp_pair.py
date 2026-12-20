@@ -641,10 +641,13 @@ def check(args, sticks, sockets, prefix=''):
             if trace.exists() and 'browser opened' in trace.read_text():
                 raise SystemExit('Discovery unexpectedly started when disabled.')
         else:
-            snap('address')
-            tap(0, 'triangle')
             time.sleep(3)
             snap('browser')
+            tap(0, 'select')
+            time.sleep(.5)
+            snap('address')
+            tap(0, 'triangle')
+            time.sleep(1)
             tap(0, 'rtrigger', 'triangle')
             time.sleep(.5)
             snap('favorites')

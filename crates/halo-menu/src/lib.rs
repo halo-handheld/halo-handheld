@@ -491,7 +491,11 @@ impl MenuState {
                 if confirm && self.cursor == 4 && !back {
                     self.screen = MenuScreen::DedicatedServer;
                     self.cursor = 0;
-                    self.last_sfx = MenuSfx::Forward;
+                    if self.server.browser.enabled {
+                        self.open_browser();
+                    } else {
+                        self.last_sfx = MenuSfx::Forward;
+                    }
                 } else if back || (confirm && self.cursor == 5) {
                     self.screen = MenuScreen::MainMenu;
                     self.cursor = 2;

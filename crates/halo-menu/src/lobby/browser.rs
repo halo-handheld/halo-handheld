@@ -85,7 +85,13 @@ impl MenuState {
         }
         let b = &mut self.server.browser;
         self.last_sfx = MenuSfx::Cursor;
-        if pressed & (btn::CIRCLE | btn::SELECT) != 0 {
+        if pressed & btn::CIRCLE != 0 {
+            b.open = false;
+            self.screen = crate::MenuScreen::MultiplayerHome;
+            self.cursor = 4;
+            self.status_ticks = 0;
+            self.last_sfx = MenuSfx::Back;
+        } else if pressed & btn::SELECT != 0 {
             b.open = false;
             self.last_sfx = MenuSfx::Back;
         } else if pressed & btn::SQUARE != 0 {
@@ -138,7 +144,7 @@ impl MenuState {
             self.last_sfx = MenuSfx::None;
         }
     }
-    pub(super) fn open_browser(&mut self) {
+    pub(crate) fn open_browser(&mut self) {
         self.status_ticks = 0;
         self.server.browser.filter = 0;
         self.server.browser.start();
