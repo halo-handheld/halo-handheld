@@ -354,8 +354,13 @@ def cmd_server(args):
     check_temp()
     run(["cargo", "build", "--release", "-p", "halo-server"])
     if not args.build_only:
-        run(["target/release/halo-server", "--bind", args.bind, "--map", args.map,
-             "--limit", str(args.limit), "--packs", args.packs])
+        cmd = ["target/release/halo-server", "--bind", args.bind, "--map", args.map,
+               "--limit", str(args.limit), "--packs", args.packs, "--name", args.name, "--region", args.region]
+        if args.master:
+            cmd += ["--master", args.master]
+        if args.no_discovery:
+            cmd += ["--no-discovery"]
+        run(cmd)
 
 def cmd_pair(args):
     sys.dont_write_bytecode = True
@@ -379,7 +384,7 @@ def cmd_pair(args):
                                cwd=REPO, env=cargo_env(), stdout=subprocess.PIPE, check=True)
         args.test_server, = [m["executable"] for m in map(json.loads, build.stdout.splitlines())
                              if m.get("executable") and m["target"]["name"] == "halo-server"]
-    if args.action in ("server-check", "recovery-check", "dedicated", "server-lan"):
+    if args.action in ("server-check", "recovery-check", "directory-check", "dedicated", "server-lan"):
         cmd_server(argparse.Namespace(build_only=True))
     from ppsspp_pair import pair
     pair(args, REPO, HALO_DIR, PPSSPP, check_temp, cmd_build, cmd_cook, cmd_probe)
@@ -402,9 +407,13 @@ def main():
     server.add_argument("--limit", type=int, default=15, choices=[15, 25, 50])
     server.add_argument("--packs", default="target/ppsspp-pair/host/PSP/GAME/HALO/packs")
     server.add_argument("--build-only", action="store_true")
+    server.add_argument("--name", default="SLAYER01")
+    server.add_argument("--region", default="lan")
+    server.add_argument("--master", help="Announce to the specified directory HOST:PORT")
+    server.add_argument("--no-discovery", action="store_true", help="Direct IP only")
     server.set_defaults(fn=cmd_server)
     pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair, LAN Ad Hoc, or dedicated UDP relay)")
-    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "keyboard-check", "recovery-check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
+    pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "keyboard-check", "recovery-check", "directory-check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
     pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh"])
     pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")

@@ -16,6 +16,68 @@ python3 tools/dev.py pair dedicated
 3. Click a window to control that player. The supplied Mac keyboard mapping uses **S** for X, **D** for Circle, **C** for Down, **Space** for Up and **P** for Start. **Player Profile** changes the callsign and armor color.
 4. Use **Start → Quit** on one device to test leaving. Reconnect from the address screen. Close both windows to stop the launcher and its server.
 
+## Server browser
+
+Discovery is enabled by default. Open **Multiplayer → Dedicated Server** and press **Triangle**. The game starts scanning only while this page is open. Without a directory address it looks for LAN servers on UDP 27400 and checks the last saved address and up to six favorites. Direct IP and Ad Hoc still work independently.
+
+| Button | Action |
+| --- | --- |
+| Up / Down | Select a server. The footer shows its IP and port. |
+| X | Open the selected server. Confirm **SLAYER01** to enter the lobby. This saves the selected address in `server.txt`. |
+| Triangle | Cycle through all servers, favorites and regions in the list. |
+| R | Add or remove a favorite in `favorites.txt`. |
+| Square | Start a fresh search. The list also refreshes every six seconds. |
+| Select or Circle | Return to Direct IP and Wi-Fi settings. |
+
+Each server reports its own status. A missing reply, full or locked match, missing map, newer required version or incompatible simulation blocks selection. Pings include the time until the next PSP polling frame and are approximate. The usual lobby checks still verify the actual game content.
+
+### Run a directory
+
+Build the two host programs from the repository root. Use the private map packs from `pair prepare`, or pass `--packs PATH` to the game server. In one terminal run
+
+```sh
+python3 tools/dev.py server --build-only
+./target/release/halo-directory --bind 127.0.0.1:27450
+```
+
+In a second terminal run
+
+```sh
+./target/release/halo-server --bind 127.0.0.1:27401 \
+  --master 127.0.0.1:27450 --name "EAST COAST" --region us-east \
+  --map beavercreek
+```
+
+For a client on the same computer, put `127.0.0.1:27450` on one line in `PSP/GAME/HALO/master.txt` on its Memory Stick and restart the game. For a physical PSP on Wi-Fi, substitute the host computer's LAN IPv4 address for **all** instances of `127.0.0.1`, including both binds, the server's `--master` argument and the PSP file. Both UDP ports must be reachable from the PSP. When both processes run on one machine, registering over loopback advertises loopback to everyone.
+
+No public directory is preconfigured. The server accepts a hostname or IPv4 address for `--master`. The PSP currently reads a numeric IPv4 address and port. The directory lists the observed source IP and port after a challenge, with up to 16 live entries. It checks reachability from the directory, which can differ from reachability on a player's network. Each server refreshes every 15 seconds and expires after 45 seconds without verification. Use a distinct UDP port per server. Supported regions are `lan`, `us-east`, `us-west`, `us-cent`, `eu-west`, `eu-east`, `ap-east` and `sa-east`. Names accept 1–16 printable ASCII characters.
+
+### Turn discovery off
+
+- **One build switch for all targets**. Set `HALO_DISCOVERY=0` when building both programs and the game. The resulting PSP build hides the shortcut and skips directory, broadcast and favorite probes. The game server skips registration and discovery replies. The directory exits before binding a socket.
+- **Existing PSP or PPSSPP build**. Put `off` in `PSP/GAME/HALO/discovery.txt` and restart. Remove the file to restore defaults. The optional value `unicast` suppresses only broadcasts.
+- **Existing host binaries**. Launch with `--no-discovery` or set `HALO_DISCOVERY=0` in the host process environment. Restart any running processes to change the setting. This keeps direct-IP games available. A PSP setting cannot change a remote server.
+
+```sh
+export HALO_DISCOVERY=0
+python3 tools/dev.py server --build-only
+python3 tools/dev.py pair build
+unset HALO_DISCOVERY
+```
+
+To re-enable a build with discovery compiled out, repeat the two build commands with the variable unset. The private PSP build is in `target/ppsspp-pair/host/PSP/GAME/HALO/EBOOT.PBP`.
+
+### Repeat the browser check
+
+After `pair prepare`, use a default-enabled build.
+
+```sh
+python3 tools/dev.py pair build
+python3 tools/dev.py pair directory-check
+```
+
+This uses a separate PPSSPP Memory Stick under `target/ppsspp-pair/directory`, temporary loopback ports, one directory, three advertised game servers and one direct-only server. It exercises favorites, filters, an incompatible listing, refresh, selection and an off-switch restart with a direct connection. The screenshots and service log stay in that test directory. Physical Wi-Fi broadcast discovery and public hosting need separate tests.
+
 ## Invite someone on the same Wi-Fi
 
 For one PPSSPP player and another device, run the following command. The launcher prints the Mac's address and opens one client. Keep the Mac client open while hosting this way.

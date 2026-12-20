@@ -32,11 +32,9 @@ From real PSP `mp_trace.txt` testing on iPhone Personal Hotspot (`198.51.100.4` 
 
 ## 3. Global Server Discovery Architecture (`halo-directory`)
 
-### Why Plain UDP (Not HTTPS / REST API)?
-Real PSP hardware ships with 2005 SSLv3 / TLS 1.0 (`sceSsl`), which modern HTTPS servers reject. Our PSP client already has proven, zero-allocation non-blocking UDP (`sceNetApctl` + `sceNetInet` `SOCK_DGRAM` in `crates/halo-psp/src/inet.rs`). A compact binary UDP directory protocol:
-- Fetches up to 16 live servers in **one `< 1,000 B` UDP packet**
-- Requires **zero TLS stack, zero extra PSP modules, and zero heap allocations**
-- Lets the PSP **directly ping every listed server** before you join, just like Halo CE PC
+### Current implementation
+
+[Run the browser locally or disable discovery](dedicated-server.md#server-browser). Discovery is enabled by default. No public directory is hardcoded. The portable UDP client uses bounded storage. A single list packet holds 16 servers in 574 bytes. Query and probe requests are padded so a response fits within the size of the request.
 
 ### Three-Tier Discovery Flow
 
@@ -54,7 +52,7 @@ Real PSP hardware ships with 2005 SSLv3 / TLS 1.0 (`sceSsl`), which modern HTTPS
 ```
 
 ### Server Self-Registration (Cloud VPS, Baremetal, or Cloud VPN)
-Servers self-register with zero manual configuration on the master directory:
+Use `--master` to register a game server. Replace the example hostname with your own directory address.
 
 ```bash
 ./target/release/halo-server \
@@ -66,33 +64,27 @@ Servers self-register with zero manual configuration on the master directory:
   --master master.yourdomain.com:27450
 ```
 
-- **Auto-IP Detection:** `halo-directory` reads the server's public IP from the incoming UDP packet source address.
-- **Cloud VPN / WireGuard Baremetal Hosting:** Pass `--advertise-ip <vpn-public-ip>` (or send the heartbeat over the WireGuard exit tunnel) so home baremetal servers advertise their VPN exit IP cleanly.
-- **15s Heartbeat / 45s TTL:** Each ~64-byte heartbeat carries `name` (16 B), `region` (`US-EAST`, `US-WEST`, `US-CENT`, `EU-WEST`, `EU-EAST`, `AP-EAST`, `SA-EAST`, `LAN`), `port`, `map`, `mode`, `players`, `max_players`, `in_progress`, `accepts_jip`, `min_version`, and `simulation_revision`. Dead servers vanish automatically after 45 seconds.
-- **Reachability Challenge (Anti-Spoofing & Firewall Proof):** Before listing a new server, `halo-directory` sends a random 64-bit `nonce` challenge back to `(ip, port)` and requires `ChallengeAck(nonce)`. This verifies port forwarding actually works and blocks spoofed listings / UDP amplification.
-- **Alpha Access Control:** Optional `--master-key <secret>` lets you restrict listings to your own official servers during Alpha, then open community hosting later with an `[OFFICIAL]` badge.
-
-### DNS Resolution (Never Re-Flash PSPs When IPs Change)
-- Bake a domain name (e.g., `master.halohandheld.org:27450`) into the client, with optional `ms0:/PSP/GAME/HALO/master.txt` override for local testing.
-- Resolve once when opening the Server Browser via non-blocking UDP DNS A-record lookup (`sceNetResolver` or ~45-line `no_std` RFC-1035 query over our existing `sceNetInet` UDP socket to `1.1.1.1:53` / `8.8.8.8:53`).
-- Migrating VPS providers or moving baremetal boxes becomes a 1-line DNS `A` record change.
+- The directory records the source IPv4 address and port. A new 64-bit challenge must be answered from that endpoint for each registration. The directory never accepts a client-supplied address override.
+- Heartbeats run every 15 seconds and verified listings expire after 45 seconds. A direct probe updates availability, map, mode, players, version and simulation revision before selection. The server uses the same opening rules as the room list.
+- The PSP reads an IPv4 endpoint from `master.txt`. A server can resolve its configured directory hostname at startup. Public hosting, client DNS and listing access controls remain future work.
 
 ### 480×272 PSP Server Browser UI
 
 ```text
-SERVER BROWSER                                      REGION: ALL
-NAME               REGION   MAP            PLR    PING
-> NYC SLAYER #1    US-EAST  BATTLE CREEK   2/6    28ms   (green)
-  WEST BIG TEAM    US-WEST  BLOOD GULCH    4/6*   74ms   (green, * = live JIP)
-  EU CLASSIC       EU-WEST  HANG EM HIGH   0/6   118ms   (yellow)
-  HOME LAPTOP      LAN      BATTLE CREEK   1/6     4ms   (green)
+SERVER BROWSER
+SERVER             REGION   MAP            PLR   PING MS
+> EAST COAST       US-EAST  BATTLE CREEK   0/6        25
+  PACIFIC TEAM     US-WEST  BLOOD GULCH    0/6        25
+  EURO CLASSIC     EU-WEST  HANG EM HIGH   0/6    UPDATE
 
-[X] JOIN   [SQUARE] REFRESH   [TRIANGLE] REGION   [SELECT] DIRECT IP   [O] BACK
+ALL             SLAYER          [X] JOIN LOBBY
+[TRIANGLE] FILTER    [R] FAVORITE    [SQUARE] REFRESH
+[SELECT] DIRECT IP   [O] BACK           127.0.0.1:27401
 ```
 
-- **Pre-join Live Ping:** PSP sends one 8-byte `ProbePing` directly to each listed server and color-codes the RTT (`<= 80` green, `81–160` yellow, `> 160` red).
-- **Version Awareness:** Servers requiring a newer version than the PSP's `ALPHA 1.0.0` show dimmed `UPDATE` in the ping column.
-- **Direct IP Fallback:** `[SELECT] DIRECT IP` jumps straight to the existing IP/Port/Wi-Fi Profile editor for private matches.
+- The PSP sends a 43-byte UDP probe to each listed server. Round-trip time is green up to 80 ms, yellow up to 160 ms and red above that.
+- A newer required version or an incompatible simulation revision shows `UPDATE` and prevents selection.
+- Select returns to the existing IP, port and Wi-Fi profile editor.
 
 ### Budget Hosting Cost
 - **`halo-directory` costs \$0 extra:** It uses ~10 KB RAM and <0.1% CPU — run it as a second `systemd` service right alongside your first `halo-server` on the same **\$4–\$5/month VPS** (Akamai Nanode 1 GB Newark, Hetzner, DigitalOcean, or Oracle Always Free). One 1-vCPU / 1 GB VM can host `halo-directory` plus 3–4 concurrent 6-player `halo-server` rooms.
@@ -108,11 +100,12 @@ NAME               REGION   MAP            PLR    PING
 - [ ] **Real-hardware cross-network soak:** Test PSP #1 on Guest 2.4 GHz Wi-Fi + PSP #2 on phone hotspot + PPSSPP on Mac in live 3-player matches (verify 30 FPS, hit-reg, pings, JIP, rematch, and reboot recovery).
 
 ### Phase 2 · Global Server Discovery (`halo-directory` + Server Browser)
-- [ ] **Wire protocol (`crates/halo-net/src/directory.rs`):** Fixed-size `no_std` `HDIR` packets (`Register`, `Challenge`, `ChallengeAck`, `Query`, `ServerList`, `ProbePing`, `ProbePong`).
-- [ ] **Master server binary (`crates/halo-directory`):** In-memory registry with 45s TTL expiration, reachability challenge, optional `--master-key`, and region filtering.
-- [ ] **`halo-server` registration & LAN reply:** Add `--master`, `--name`, `--region`, `--advertise-ip`, `ProbePing` handler, and LAN broadcast discovery reply.
-- [ ] **PSP DNS & Server Browser UI (`crates/halo-psp/src/inet.rs`, `crates/halo-menu`):** Non-blocking UDP DNS lookup + parallel `halo-directory` + LAN broadcast + direct per-server ping + 480×272 Server Browser screen with `[TRIANGLE]` region filter, `[SQUARE]` refresh, and `[SELECT]` Direct IP fallback.
-- [ ] **Verification:** Local multi-region test (1 `halo-directory` + 3 `halo-server` instances in `us-east`/`us-west`/`eu-west` + PPSSPP screenshots) followed by live VPS deployment.
+- [x] Shared `HDIR` protocol and portable scan state in `crates/halo-net`.
+- [x] `halo-directory` binary in the `halo-server` package with bounded listings, endpoint challenges and expiry.
+- [x] Game server registration, direct probes, LAN replies, names and regions. Build and runtime switches preserve Direct IP.
+- [x] PSP browser with live ping, version and map checks, favorites, region filter and Direct IP fallback.
+- [x] Local PPSSPP check with three regions and a fourth direct-only server. Run `python3 tools/dev.py pair directory-check`.
+- [ ] Test real PSP LAN broadcast and cross-network play. Choose a public directory, add client DNS and decide on registration controls before public rollout.
 
 ### Phase 3 · Online Arena Gameplay Completeness
 - [x] **Real player callsigns in MP kill feed & personal kill/death banners** (fixed in `crates/halo-psp/src/hud.rs` & `crates/halo-sim/src/multiplayer/network.rs` — replaces hardcoded `Master Chief` / `Host` / `Guest` / bot names with actual Player Profile callsigns across Local Practice, Ad Hoc, and Dedicated Arena).

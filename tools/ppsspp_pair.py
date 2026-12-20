@@ -60,6 +60,10 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
             path = stick / 'PSP/GAME/LINKCHECK'
             path.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pbp, path)
+    if args.action == 'directory-check':
+        check_temp()
+        directory_check(args, repo, games[0], root / 'directory', emulator)
+        return
     if args.action == 'recovery-check':
         from threading import Event
         check_temp()
@@ -416,6 +420,61 @@ def verify_dedicated(path, check_recovery):
             raise SystemExit(f'Both players must fire in round one. See {path}')
 
 
+def directory_check(args, repo, source, stick, emulator):
+    """Isolated master + 3 listings + 1 direct-only server. No LAN broadcast."""
+    from contextlib import ExitStack
+    game = stick / 'PSP/GAME/HALO'
+    game.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source / 'EBOOT.PBP', game)
+    maps = ['beavercreek', 'bloodgulch', 'hangemhigh']
+    for code in ['ui', *maps]:
+        shutil.copytree(source / 'packs' / code, game / 'packs' / code, dirs_exist_ok=True)
+    for file in ('relay.txt', 'server.txt', 'favorites.txt', 'mp_trace.txt'):
+        (game / file).unlink(missing_ok=True)
+    with ExitStack() as stack:
+        reservations = [stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(5)]
+        for sock in reservations:
+            sock.bind(('127.0.0.1', 0))
+        master, *servers = sorted(sock.getsockname()[1] for sock in reservations)
+    address = f'127.0.0.1:{master}'
+    (game / 'master.txt').write_text(address)
+    (game / 'discovery.txt').write_text('unicast')
+    processes = []
+    with (stick / 'services.log').open('w') as out:
+        def start(binary, *options):
+            processes.append(subprocess.Popen(['target/release/' + binary, *options], cwd=repo,
+                                              stdout=out, stderr=subprocess.STDOUT))
+        try:
+            start('halo-directory', '--bind', address)
+            time.sleep(.3)
+            for i, (name, region, extra) in enumerate([
+                ('East Coast', 'us-east', []),
+                ('Pacific Team', 'us-west', ['--mode', 'team']),
+                ('Euro Classic', 'eu-west', ['--require-version', 'ALPHA:1.0.1']),
+                ('Direct Only', 'lan', ['--no-discovery']),
+            ]):
+                start('halo-server', '--bind', f'127.0.0.1:{servers[i]}', '--master', address,
+                      '--name', name, '--region', region, '--map', maps[i % 3], *extra)
+            time.sleep(.9)
+            log = (stick / 'services.log').read_text()
+            if any(p.poll() is not None for p in processes) or log.count('Listed ') != 3 or 'Listed DIRECT ONLY' in log:
+                raise SystemExit('Expected three registered game servers.\n' + log)
+            args.directory_off = False
+            args.first_address = f'127.0.0.1:{servers[0]}'
+            launch(args, [stick], emulator, dedicated=True)
+            (game / 'discovery.txt').write_text('off')
+            (game / 'server.txt').write_text(f'127.0.0.1:{servers[3]}')
+            (game / 'mp_trace.txt').unlink(missing_ok=True)
+            args.directory_off = True
+            launch(args, [stick], emulator, dedicated=True)
+            print('[directory] Three regions, favorites, listing selection, off switch and direct IP passed.')
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait()
+
+
 def dedicated_pair(args, repo, sticks, emulator):
     path = (sticks[0] if args.action == 'recovery-check' else sticks[0].parent) / 'server.log'
     files = [stick / 'PSP/GAME/HALO/server.txt' for stick in sticks]
@@ -570,6 +629,46 @@ def check(args, sticks, sockets, prefix=''):
 
     time.sleep(3)
     snap('boot')
+    if args.action == 'directory-check':
+        game = sticks[0] / 'PSP/GAME/HALO'
+        trace = game / 'mp_trace.txt'
+        tap(0, 'down', 'down', 'cross', 'up', 'up', 'cross')
+        time.sleep(1)
+        if args.directory_off:
+            tap(0, 'triangle')
+            time.sleep(1)
+            snap('disabled')
+            if trace.exists() and 'browser opened' in trace.read_text():
+                raise SystemExit('Discovery unexpectedly started when disabled.')
+        else:
+            snap('address')
+            tap(0, 'triangle')
+            time.sleep(3)
+            snap('browser')
+            tap(0, 'rtrigger', 'triangle')
+            time.sleep(.5)
+            snap('favorites')
+            favorites = game / 'favorites.txt'
+            if not favorites.exists() or favorites.read_text().strip() != args.first_address:
+                raise SystemExit(f'Favorite did not match first listing. See {trace}')
+            tap(0, 'triangle', 'triangle')
+            snap('region')
+            tap(0, 'triangle', 'cross')
+            snap('incompatible')
+            tap(0, 'triangle', 'square')
+            time.sleep(2)
+        tap(0, 'cross')
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if trace.exists() and 'inet room list ok' in trace.read_text():
+                time.sleep(.5)
+                snap('direct' if args.directory_off else 'rooms')
+                if not args.directory_off and (game / 'server.txt').read_text().splitlines()[0] != args.first_address:
+                    raise SystemExit('Wrong game address selected')
+                return
+            time.sleep(.15)
+        snap('unexpected')
+        raise SystemExit(f'No room list received. See {trace}')
     if args.action == 'recovery-check':
         trace = sticks[0] / 'PSP/GAME/HALO/mp_trace.txt'
 

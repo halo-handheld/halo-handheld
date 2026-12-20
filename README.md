@@ -59,6 +59,10 @@ cargo build --release -p halo-server
   --limit 15 \
   --countdown-secs 5
 ```
+**Server discovery is on by default.** Press **Triangle** in **Multiplayer → Dedicated Server** to browse. Add `--master HOST:27450 --name "EAST COAST" --region us-east` to register with your directory. No public host is bundled. See the [browser setup, test and rollback guide](docs/dedicated-server.md#server-browser).
+
+Set `HALO_DISCOVERY=0` when building the game and host binaries to turn the feature off everywhere. For an existing build, put `off` in `PSP/GAME/HALO/discovery.txt` and start each server with `--no-discovery`. Direct IP remains available.
+
 Optional flags:
 - `--bot-backfill` — replace mid-match leavers with an AI bot (default: Halo 2/3 classic leave policy).
 - `--mode team` — 3v3 Team Slayer (default: `ffa`).
