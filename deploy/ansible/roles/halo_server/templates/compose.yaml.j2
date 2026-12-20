@@ -75,6 +75,10 @@ services:
       - "/packs"
       - "--map"
       - "{{ lobby.map }}"
+{% if lobby.rotation is defined and lobby.rotation %}
+      - "--rotation"
+      - "{{ lobby.rotation }}"
+{% endif %}
       - "--mode"
       - "{{ lobby.mode }}"
       - "--max-players"

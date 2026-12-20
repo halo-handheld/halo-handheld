@@ -2,7 +2,13 @@
 - name: Collect enabled lobbies and required maps
   ansible.builtin.set_fact:
     enabled_lobbies: "{{ halo_lobbies | selectattr('enabled', 'equalto', true) | list }}"
-    required_maps: "{{ halo_lobbies | selectattr('enabled', 'equalto', true) | map(attribute='map') | unique | list }}"
+    required_maps: >-
+      {{
+        (
+          (halo_lobbies | selectattr('enabled', 'equalto', true) | map(attribute='map') | list)
+          + (halo_lobbies | selectattr('enabled', 'equalto', true) | selectattr('rotation', 'defined') | map(attribute='rotation') | join(',') | split(',') | map('trim') | reject('equalto', '') | list)
+        ) | unique | list
+      }}
   tags: [always]
 
 - name: Assert at least one lobby is enabled
