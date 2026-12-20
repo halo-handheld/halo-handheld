@@ -703,7 +703,7 @@ pub unsafe fn draw_menu(
                 let mut line = StackBuf::<56>::new();
                 match r {
                     0 => {
-                        let _ = write!(line, "PRESET: < {} >", match controls.preset { halo_sim::controls::ControlPreset::StickAims => "STICK AIMS", halo_sim::controls::ControlPreset::StickMoves => "STICK MOVES", halo_sim::controls::ControlPreset::Southpaw => "SOUTHPAW" });
+                        let _ = write!(line, "PRESET: < {} >", match controls.preset { halo_sim::controls::ControlPreset::StickAims => "STICK AIMS", halo_sim::controls::ControlPreset::StickMoves => "STICK MOVES (FACE LOOK)", halo_sim::controls::ControlPreset::Southpaw => "SOUTHPAW" });
                     }
                     1 => {
                         let _ = write!(line, "AIM ASSIST: < {} >", match controls.aim_assist { halo_sim::controls::AimAssistMode::Off => "OFF", halo_sim::controls::AimAssistMode::Original => "ORIGINAL", halo_sim::controls::AimAssistMode::Psp => "PSP" });
@@ -733,10 +733,21 @@ pub unsafe fn draw_menu(
                         let act = REMAPPABLE_ACTIONS[r - 5];
                         let bmask = controls.table.bindings[act as usize].primary;
                         let trig_pfx = controls.table.action_trigger_prefix(act);
-                        if menu.awaiting_remap == Some(act) {
-                            let _ = write!(line, "{}: [ PRESS ANY BUTTON ]", action_name(act));
+                        let label = if controls.table.stick_moves {
+                            match act {
+                                halo_sim::controls::Action::MoveForward => "LOOK UP",
+                                halo_sim::controls::Action::MoveBack => "LOOK DOWN",
+                                halo_sim::controls::Action::MoveLeft => "TURN LEFT",
+                                halo_sim::controls::Action::MoveRight => "TURN RIGHT",
+                                _ => action_name(act),
+                            }
                         } else {
-                            let _ = write!(line, "{}: [ {}{} ]", action_name(act), trig_pfx, button_name(bmask));
+                            action_name(act)
+                        };
+                        if menu.awaiting_remap == Some(act) {
+                            let _ = write!(line, "{}: [ PRESS ANY BUTTON ]", label);
+                        } else {
+                            let _ = write!(line, "{}: [ {}{} ]", label, trig_pfx, button_name(bmask));
                         }
                     }
                     15 => {

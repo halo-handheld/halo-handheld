@@ -967,4 +967,33 @@ mod phase9_controls_tests {
         let t3 = tog_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
         assert!(t1.crouch && t2.crouch && !t3.crouch, "toggle crouch must latch then untoggle");
     }
+
+    #[test]
+    fn stick_moves_outrigger_maps_stick_to_walk_and_face_buttons_to_look() {
+        let mut tbl = BindingTable::from_preset(ControlPreset::StickMoves);
+        // Analog stick forward-right with no face buttons: walk only, zero camera turn.
+        let move_only = tbl.update(InputTick { buttons: 0, lx: 255, ly: 0, _pad: [0; 2] });
+        assert!(move_only.move_forward > 0.9 && move_only.move_right > 0.9);
+        assert_eq!(move_only.look_yaw, 0.0);
+        assert_eq!(move_only.look_pitch, 0.0);
+
+        // Face buttons with centered stick: camera look only, zero movement.
+        let look_up_right = tbl.update(InputTick {
+            buttons: btn::TRIANGLE | btn::CIRCLE,
+            lx: 128,
+            ly: 128,
+            _pad: [0; 2],
+        });
+        assert_eq!(look_up_right.move_forward, 0.0);
+        assert_eq!(look_up_right.move_right, 0.0);
+        assert!(look_up_right.look_pitch > 0.0 && look_up_right.look_yaw < 0.0);
+
+        let look_down_left = tbl.update(InputTick {
+            buttons: btn::CROSS | btn::SQUARE,
+            lx: 128,
+            ly: 128,
+            _pad: [0; 2],
+        });
+        assert!(look_down_left.look_pitch < 0.0 && look_down_left.look_yaw > 0.0);
+    }
 }
