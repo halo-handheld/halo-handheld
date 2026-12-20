@@ -45,6 +45,13 @@ python3 tools/dev.py server --bind "$(ipconfig getifaddr en0):27400" --map beave
 - A full arena shows **No Open Slots**. Rescan with Square after a seat opens. If a map differs, rebuild both clients and the server from the same packs. For connection timeouts check the LAN address, shared Wi-Fi, profile, UDP port and whether the network isolates clients.
 - Keep this prototype on a trusted LAN. It has no player authentication, encryption or public matchmaking service. Internet deployment, six-player teams, vehicles and a persistent favorites list are separate milestones.
 
+### If the PSP cannot find SLAYER01
+
+1. Check that **Server IP** matches the Mac’s current LAN address. If the PSP has several saved Wi-Fi connections, choose the slot for the same network as the Mac. Changing to another explicit slot reconnects Wi-Fi.
+2. After a failed attempt, exit the game and check `PSP/GAME/HALO/mp_trace.txt` on the Memory Stick before trying again. The next connection replaces the log. Look for the target address, `local_ip`, profile number and any `send_errno` or `receive_errno` entry.
+3. Compare with the server’s `target/ppsspp-pair/server.log`. A room list request from the PSP's IP proves that a request reached the server. The server limits repeated log lines. Only `inet room list ok` on the PSP confirms that a reply made it back.
+4. If the lobby appears but the map is rejected, compare `bsp0.hpak`, `shared.hpak` and `props.hpak` for that map on the PSP and both private PPSSPP copies. The server uses the private host packs. A map mismatch cannot explain an error before discovery.
+
 ## Repeatable checks
 
 ```sh

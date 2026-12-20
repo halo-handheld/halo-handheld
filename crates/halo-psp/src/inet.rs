@@ -4,6 +4,7 @@
 //! plugin required, keeping full 64 MB user RAM on PSP-2000/3000/Go). Completely
 //! non-blocking on the 30 Hz main loop so `[O] CANCEL` and `HOME` always respond.
 
+mod policy;
 use crate::adhoc::{abi, group_name, Error};
 use core::ffi::c_void;
 use halo_net::discovery::{Discovery, Label, Listing, Stage};
@@ -42,6 +43,33 @@ static mut WARM_INET_MOD: bool = false;
 static mut WARM_NET: bool = false;
 static mut WARM_INET: bool = false;
 static mut WARM_APCTL: bool = false;
+// Track the profile we actually requested, including auto-selection fallbacks.
+static mut WARM_PROFILE: i32 = 0;
+
+unsafe fn connect_profile(index: i32) -> i32 {
+    let rc = sys::sceNetApctlConnect(index);
+    if rc >= 0 {
+        WARM_PROFILE = index;
+    }
+    rc
+}
+
+fn trace_local_ip() {
+    let mut info = sys::SceNetApctlInfo { ip: [0; 16] };
+    let rc = unsafe { sys::sceNetApctlGetInfo(sys::ApctlInfo::Ip, &mut info) };
+    if rc < 0 {
+        trace_inet_rc("local_ip", rc);
+        return;
+    }
+    let ip = unsafe { info.ip };
+    let n = ip.iter().position(|&b| b == 0).unwrap_or(ip.len());
+    if let Ok(addr) = core::str::from_utf8(&ip[..n]) {
+        use core::fmt::Write;
+        let mut line = halo_prof::StackBuf::<64>::new();
+        let _ = write!(line, "inet local_ip={addr} profile={}", unsafe { WARM_PROFILE });
+        trace_inet(false, line.as_str());
+    }
+}
 
 // Static RX staging ring for data frames received during `poll()`/`maintain()` so
 // `OnlineRadio` stays small on the PSP stack while never dropping a game packet.
@@ -264,6 +292,7 @@ enum Role {
 struct InetStack {
     ap_idx: i32,
     ap_seen_active: bool,
+    switching: bool,
     ap_retries_left: u8,
     sock: Option<i32>,
     client_id: u32,
@@ -286,6 +315,7 @@ impl InetStack {
         let mut s = Self {
             ap_idx: 0,
             ap_seen_active: false,
+            switching: false,
             ap_retries_left: 2,
             sock: None,
             client_id,
@@ -325,18 +355,29 @@ impl InetStack {
             let ap_idx = pick_ap_index(cfg, 0);
             s.ap_idx = ap_idx;
             let mut st = ApctlState::Disconnected;
-            let _ = sys::sceNetApctlGetState(&mut st);
-            if matches!(st, ApctlState::GotIp) {
+            if sys::sceNetApctlGetState(&mut st) < 0 {
+                return Err(Error::ControlFailed);
+            }
+            let explicit = cfg.ap_index != 0 || cfg.ap_ssid_len != 0;
+            if !matches!(st, ApctlState::Disconnected)
+                && policy::switch_profile(WARM_PROFILE, ap_idx, explicit)
+            {
+                let rc = sys::sceNetApctlDisconnect();
+                trace_inet_rc("switch_disconnect", rc);
+                if rc < 0 { return Err(Error::ControlFailed); }
+                WARM_PROFILE = 0;
+                s.switching = true;
+            } else if matches!(st, ApctlState::GotIp) {
                 trace_inet(false, "inet apctl already GotIp (warm reuse)");
             } else if !matches!(st, ApctlState::Disconnected) {
                 trace_inet(false, "inet apctl already connecting");
                 s.ap_seen_active = true;
             } else {
                 trace_inet_rc("ap_idx", ap_idx);
-                let rc = sys::sceNetApctlConnect(ap_idx);
+                let rc = connect_profile(ap_idx);
                 trace_inet_rc("sceNetApctlConnect", rc);
                 if rc < 0 && rc != SCE_APCTL_ALREADY_CONNECTED && rc != SCE_APCTL_BUSY {
-                    return Err(Error::Sdk("create", rc));
+                    return Err(Error::Sdk("wifi profile", rc));
                 }
             }
         }
@@ -351,7 +392,7 @@ impl InetStack {
             self.ap_retries_left -= 1;
             self.ap_seen_active = false;
             trace_inet_rc("ap_retry_idx", self.ap_idx);
-            let rc = unsafe { sys::sceNetApctlConnect(self.ap_idx) };
+            let rc = unsafe { connect_profile(self.ap_idx) };
             trace_inet_rc("ap_retry_rc", rc);
             return rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY;
         }
@@ -362,7 +403,7 @@ impl InetStack {
         self.ap_idx = next;
         self.ap_seen_active = false;
         trace_inet_rc("ap_fallback_idx", next);
-        let rc = unsafe { sys::sceNetApctlConnect(next) };
+        let rc = unsafe { connect_profile(next) };
         trace_inet_rc("ap_fallback_rc", rc);
         rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY
     }
@@ -370,10 +411,12 @@ impl InetStack {
     fn open_socket(&mut self, cfg: &RelayConfig) -> Result<i32, Error> {
         unsafe {
             let sock = sys::sceNetInetSocket(AF_INET, SOCK_DGRAM, 0);
-            trace_inet_rc("socket", sock);
             if sock < 0 {
-                return Err(Error::Sdk("PDP", sock));
+                let errno = sys::sceNetInetGetErrno();
+                trace_inet_rc("socket_errno", errno);
+                return Err(Error::Sdk("UDP socket", errno));
             }
+            trace_inet_rc("socket", sock);
             let nonblock: i32 = 1;
             let nb_rc = abi::sceNetInetSetsockopt(
                 sock,
@@ -393,11 +436,13 @@ impl InetStack {
             sa.sa_data[1] = port_be[1];
             sa.sa_data[2..6].copy_from_slice(&cfg.ip);
             let rc = sys::sceNetInetConnect(sock, &sa, 16);
-            trace_inet_rc("connect", rc);
             if rc < 0 {
+                let errno = sys::sceNetInetGetErrno();
+                trace_inet_rc("connect_errno", errno);
                 let _ = sys::sceNetInetClose(sock);
-                return Err(Error::Sdk("PDP", rc));
+                return Err(Error::Sdk("UDP connect", errno));
             }
+            trace_inet_rc("connect", rc);
             self.sock = Some(sock);
             Ok(sock)
         }
@@ -410,10 +455,11 @@ impl InetStack {
         let n = unsafe { sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT) };
         if n < 0 {
             let err = unsafe { sys::sceNetInetGetErrno() };
-            if err == 11 || err == 35 || err == 0 {
+            if policy::would_block(err) {
                 return Ok(()); // WouldBlock -> report as packet loss
             }
-            return Err(Error::Sdk("PDP send", err));
+            trace_inet_rc("send_errno", err);
+            return Err(Error::Sdk("UDP send", err));
         }
         Ok(())
     }
@@ -425,10 +471,11 @@ impl InetStack {
         let n = unsafe { sys::sceNetInetRecv(sock, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT) };
         if n < 0 {
             let err = unsafe { sys::sceNetInetGetErrno() };
-            if err == 11 || err == 35 || err == 0 {
+            if policy::would_block(err) {
                 return Ok(None);
             }
-            return Err(Error::Sdk("PDP receive", err));
+            trace_inet_rc("receive_errno", err);
+            return Err(Error::Sdk("UDP receive", err));
         }
         if n == 0 {
             return Ok(None);
@@ -474,6 +521,8 @@ pub struct OnlineRadio {
     last_tx_ms: u32,
     last_rx_ms: u32,
     ap_ready: bool,
+    probe_retries: u8,
+    retry_pending: bool,
     rooms: [RoomEntry; MAX_ROOMS],
     room_count: usize,
     peers: [PeerEntry; MAX_PEERS],
@@ -500,6 +549,8 @@ impl OnlineRadio {
             last_tx_ms: now_ms.wrapping_sub(HEARTBEAT_MS),
             last_rx_ms: now_ms,
             ap_ready: false,
+            probe_retries: 0,
+            retry_pending: false,
             rooms: [RoomEntry::default(); MAX_ROOMS],
             room_count: 0,
             peers: [PeerEntry::default(); MAX_PEERS],
@@ -526,6 +577,8 @@ impl OnlineRadio {
             last_tx_ms: now_ms.wrapping_sub(CONNECT_RETRY_MS),
             last_rx_ms: now_ms,
             ap_ready: false,
+            probe_retries: 0,
+            retry_pending: false,
             rooms: [RoomEntry::default(); MAX_ROOMS],
             room_count: 0,
             peers: [PeerEntry::default(); MAX_PEERS],
@@ -637,10 +690,22 @@ impl OnlineRadio {
                 trace_inet_rc("apctl_get_state", rc);
                 return Err(Error::ControlFailed);
             }
+            let stack = self.stack.as_mut().ok_or(Error::Closed)?;
+            if stack.switching {
+                if matches!(st, ApctlState::Disconnected) {
+                    stack.switching = false;
+                    let rc = unsafe { connect_profile(stack.ap_idx) };
+                    trace_inet_rc("switch_connect", rc);
+                    if rc < 0 { return Err(Error::Sdk("wifi profile", rc)); }
+                    self.since_ms = now_ms;
+                } else if now_ms.wrapping_sub(self.since_ms) >= AP_CONNECT_TIMEOUT_MS {
+                    return Err(Error::Timeout);
+                }
+                return Ok(self.stage);
+            }
             if matches!(st, ApctlState::GotIp) {
-                trace_inet(false, "inet apctl GotIp!");
+                trace_local_ip();
                 let cfg = self.cfg;
-                let stack = self.stack.as_mut().ok_or(Error::Closed)?;
                 stack.open_socket(&cfg)?;
                 self.ap_ready = true;
                 self.since_ms = now_ms;
@@ -807,7 +872,23 @@ impl Discovery for OnlineRadio {
     }
 
     fn poll(&mut self, now: u32) -> Result<Stage, Error> {
+        if self.retry_pending
+            && now.wrapping_sub(self.last_tx_ms) < CONNECT_RETRY_MS
+        {
+            return Ok(self.stage);
+        }
+        self.retry_pending = false;
         let res = self.poll_inner(now);
+        if let Err(Error::Sdk("UDP send" | "UDP receive", errno)) = res {
+            if self.stage == Stage::Scanning && self.ap_ready
+                && policy::retry_discovery(errno, now.wrapping_sub(self.since_ms), self.probe_retries)
+            {
+                self.probe_retries += 1;
+                self.retry_pending = true;
+                self.last_tx_ms = now;
+                return Ok(self.stage);
+            }
+        }
         if res.is_err() {
             self.room_count = 0;
             self.peer_count = 0;

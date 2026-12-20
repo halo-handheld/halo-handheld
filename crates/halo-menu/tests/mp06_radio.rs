@@ -7,6 +7,20 @@ mod adhoc;
 mod mp_content;
 #[path = "../../halo-psp/src/mp_backend.rs"]
 mod mp_backend;
+#[path = "../../halo-psp/src/inet/policy.rs"]
+mod inet_policy;
+
+#[test]
+fn inet_errors_point_to_the_failing_operation() {
+    use halo_menu::lobby::network::Backend;
+    use mp_backend::Platform;
+    assert_eq!(Platform::explain(Error::Sdk("UDP receive", 111)), "PORT REFUSED - CHECK SERVER");
+    assert_eq!(Platform::explain(Error::Sdk("UDP send", 118)), "NO ROUTE - CHECK WI-FI");
+    assert!(Platform::explain(Error::Sdk("UDP send", 22)).starts_with("UDP SEND"));
+    assert!(Platform::explain(Error::Sdk("UDP receive", 22)).starts_with("UDP RECEIVE"));
+    assert_eq!(Platform::explain(Error::Sdk("PDP send", 22)), "LOBBY CONNECTION FAILED");
+}
+
 #[path = "mp06/card.rs"]
 mod card;
 use card::build_mission_path;

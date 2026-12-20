@@ -63,6 +63,7 @@ impl Client {
 struct Arena {
     socket: UdpSocket,
     clients: [Option<Client>; 2],
+    last_discovery: Option<(SocketAddr, u32)>,
     manifest: Manifest,
     rules: Rules,
     seed: u32,
@@ -175,6 +176,13 @@ impl Arena {
                         host_name: label,
                     };
                     let count = usize::from(self.clients.iter().any(Option::is_none));
+                    // Trace discovery before admission, without logging each refresh.
+                    if self.last_discovery.map_or(true, |(prev, t)| {
+                        now.wrapping_sub(t) >= if prev == addr { 30_000 } else { 500 }
+                    }) {
+                        println!("Room list request from {addr}, rooms={count}");
+                        self.last_discovery = Some((addr, now));
+                    }
                     send(&self.socket, addr, ServerMsg::RoomList { count, rooms });
                 }
                 ClientMsg::JoinRoom {
@@ -370,6 +378,7 @@ fn serve(bind: String, packs: PathBuf, rules: Rules) -> Result<(), String> {
     let mut arena = Arena {
         socket,
         clients: [None, None],
+        last_discovery: None,
         manifest,
         rules,
         loading: false,
@@ -520,6 +529,7 @@ mod tests {
             seed: 1,
             loading: false,
             clients: [None, None],
+            last_discovery: None,
         }
     }
 

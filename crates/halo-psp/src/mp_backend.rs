@@ -88,6 +88,13 @@ impl Backend for Platform<'_> {
             Error::Sdk("scan" | "results" | "peers", _) => "NETWORK SEARCH FAILED",
             Error::Sdk("create", _) => "CANNOT CREATE ROOM",
             Error::Sdk("join", _) => "CANNOT JOIN ROOM",
+            Error::Sdk("wifi profile", _) => "CHECK WI-FI PROFILE",
+            Error::Sdk("UDP socket", _) => "CANNOT OPEN UDP SOCKET",
+            Error::Sdk("UDP connect", _) => "UDP CONNECT FAILED",
+            Error::Sdk("UDP send" | "UDP receive", 111) => "PORT REFUSED - CHECK SERVER",
+            Error::Sdk("UDP send" | "UDP receive", 114 | 115 | 118) => "NO ROUTE - CHECK WI-FI",
+            Error::Sdk("UDP send", _) => "UDP SEND FAILED - SEE MP_TRACE.TXT",
+            Error::Sdk("UDP receive", _) => "UDP RECEIVE FAILED - SEE MP_TRACE.TXT",
             Error::Sdk("PDP" | "PDP receive" | "PDP send" | "PDP delete", _) => "LOBBY CONNECTION FAILED",
             Error::Sdk(_, _) => "NETWORK SETUP FAILED",
         }
