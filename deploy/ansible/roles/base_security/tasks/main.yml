@@ -11,6 +11,7 @@
       - python3
       - ufw
       - fail2ban
+      - python3-systemd
       - unattended-upgrades
       - apt-listchanges
     state: present
@@ -158,6 +159,7 @@
     content: |
       [sshd]
       enabled = true
+      backend = systemd
       port = {{ ssh_port }}
       maxretry = 5
       bantime = 1h

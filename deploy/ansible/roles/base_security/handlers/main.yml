@@ -1,8 +1,7 @@
 ---
 - name: Reload ssh
-  ansible.builtin.service:
-    name: ssh
-    state: reloaded
+  ansible.builtin.shell: "systemctl is-active --quiet ssh && systemctl reload ssh || true"
+  changed_when: false
 
 - name: Restart fail2ban
   ansible.builtin.service:

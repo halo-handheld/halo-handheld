@@ -66,9 +66,35 @@
     mode: "0755"
   tags: [config, verify]
 
-# ── 3A. Build Image Remotely (Zero Docker needed on Mac!) ─────────────────────
-- name: Build halo-server Docker image remotely from clean git archive
+# ── 3A. Build Image Remotely (Zero Docker needed on Mac; skips if git HEAD matches!) ──
+- name: Check git HEAD commit and remote image label for idempotent remote build
   when: build_mode == "remote"
+  tags: [image]
+  block:
+    - name: Read local git HEAD short SHA
+      ansible.builtin.command: "git -C {{ playbook_dir }}/../.. rev-parse --short=12 HEAD"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      register: local_git_rev
+      changed_when: false
+
+    - name: Read halo.git_rev label from existing remote Docker image
+      ansible.builtin.command: >
+        docker image inspect -f '{{ '{{' }} index .Config.Labels "halo.git_rev" {{ '}}' }}' {{ halo_server_image }}
+      register: remote_git_rev
+      failed_when: false
+      changed_when: false
+
+    - name: Decide whether remote Docker image rebuild is needed
+      ansible.builtin.set_fact:
+        need_remote_build: >-
+          {{ (force_rebuild | default(false) | bool)
+             or remote_git_rev.rc != 0
+             or (remote_git_rev.stdout | trim) != (local_git_rev.stdout | trim) }}
+
+- name: Build halo-server Docker image remotely from clean git archive
+  when: build_mode == "remote" and (need_remote_build | default(true))
   tags: [image]
   block:
     - name: Create clean source archive from HEAD (zero assets / target / .git)
@@ -105,18 +131,19 @@
         docker build
         -f {{ halo_dir }}/src/deploy/Dockerfile.server
         --build-arg CARGO_BUILD_JOBS={{ remote_cargo_build_jobs }}
+        --label halo.git_rev={{ local_git_rev.stdout | trim }}
         -t {{ halo_server_image }}
         {{ halo_dir }}/src
       changed_when: true
 
-    - name: Remove temporary remote source directory and prune dangling layers
+    - name: Prune dangling images and cap BuildKit cache so 25 GB SSD stays clean
+      ansible.builtin.shell: "docker image prune -f && docker builder prune -f --keep-storage=2gb"
+      changed_when: false
+  always:
+    - name: Remove temporary remote source directory
       ansible.builtin.file:
         path: "{{ halo_dir }}/src"
         state: absent
-
-    - name: Prune dangling Docker images
-      ansible.builtin.command: docker image prune -f
-      changed_when: false
 
     - name: Clean up local source archive
       ansible.builtin.file:
