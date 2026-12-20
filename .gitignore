@@ -34,5 +34,6 @@ mp_trace.txt
 profile.bin
 controls.bin
 deploy/ansible/inventory.ini
+deploy/ansible/secrets.yml
 deploy/*.tar
 deploy/*.tar.gz

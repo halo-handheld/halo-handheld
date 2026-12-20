@@ -28,6 +28,27 @@ pub fn valid(addr: SocketAddrV4) -> bool {
     addr.port() != 0 && matches!(addr.ip().octets()[0], 1..=223)
 }
 
+/// Keyed 64-bit challenge response MAC for authenticated `halo-directory` registration.
+/// Uses a two-pass SplitMix64 + FNV-style keyed sponge (no external deps, `#![no_std]` safe).
+pub fn sign_challenge(token: u64, secret: &[u8]) -> u64 {
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mut state = mix(token ^ 0x9e37_79b9_7f4a_7c15 ^ (secret.len() as u64));
+    for &b in secret {
+        state = mix(state ^ (b as u64).wrapping_mul(0x0100_0000_01b3));
+    }
+    state = mix(state ^ token.rotate_left(29));
+    for &b in secret.iter().rev() {
+        state = mix(state ^ (b as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+    }
+    mix(state ^ 0xd6e8_feb8_6659_fd93)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Info {
     pub name: [u8; 16],

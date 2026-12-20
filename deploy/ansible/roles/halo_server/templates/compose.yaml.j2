@@ -40,6 +40,10 @@ services:
       - "/usr/bin/stdbuf"
       - "-oL"
       - "/usr/local/bin/halo-directory"
+{% if halo_directory_secret is defined and halo_directory_secret %}
+    environment:
+      HALO_DIRECTORY_SECRET: "{{ halo_directory_secret }}"
+{% endif %}
     command:
       - "--bind"
       - "{{ halo_public_ip }}:{{ halo_directory_port }}"
@@ -53,6 +57,10 @@ services:
     network_mode: host
     depends_on:
       - halo-directory
+{% if halo_directory_secret is defined and halo_directory_secret %}
+    environment:
+      HALO_DIRECTORY_SECRET: "{{ halo_directory_secret }}"
+{% endif %}
 {% else %}
     ports:
       - "{{ lobby.port }}:{{ lobby.port }}/udp"

@@ -2,8 +2,8 @@
 """Zero-dependency UDP health probe for `halo-server` (`HLRY` v1) and `halo-directory` (`HDIR` v1).
 
 Usage:
-  python3 deploy/probe_udp.py <US_EAST_IP> 27400
-  python3 deploy/probe_udp.py --directory <US_EAST_IP> 27450 [--expect <US_EAST_IP>:27400]
+  python3 deploy/probe_udp.py YOUR_SERVER_IP 27400
+  python3 deploy/probe_udp.py --directory YOUR_SERVER_IP 27450 [--expect YOUR_SERVER_IP:27400]
 """
 import argparse
 import socket

@@ -7,11 +7,21 @@ pub(super) struct Advertiser {
     pub name: [u8; 16],
     pub region: u8,
     pub master: Option<SocketAddr>,
+    pub secret: Option<Vec<u8>>,
     last_sent: Option<u32>,
 }
 
 impl Advertiser {
     pub fn new(name: &str, region: &str, master: Option<&str>) -> Result<Self, String> {
+        Self::new_with_secret(name, region, master, None)
+    }
+
+    pub fn new_with_secret(
+        name: &str,
+        region: &str,
+        master: Option<&str>,
+        secret: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
         let name = name.trim();
         if name.is_empty() || name.len() > 16 || !name.bytes().all(|c| (32..=126).contains(&c)) {
             return Err("Name must be 1-16 printable ASCII characters".into());
@@ -36,6 +46,7 @@ impl Advertiser {
             name: label,
             region,
             master,
+            secret: secret.filter(|s| !s.is_empty()),
             last_sent: None,
         })
     }
@@ -80,12 +91,18 @@ impl Arena {
         let Some((id, packet)) = wire::decode(bytes) else {
             return;
         };
-        let reply = match packet {
-            Challenge if Some(from) == ad.master => Ack,
-            Ping => Pong(self.server_info(ad, playing, jip)),
+        let (reply_id, reply) = match packet {
+            Challenge if Some(from) == ad.master => {
+                let ack_id = match ad.secret.as_deref() {
+                    Some(sec) => wire::sign_challenge(id, sec),
+                    None => id,
+                };
+                (ack_id, Ack)
+            }
+            Ping => (id, Pong(self.server_info(ad, playing, jip))),
             _ => return,
         };
         let mut buf = [0; MAX_PACKET];
-        let _ = self.socket.send_to(wire::encode(&mut buf, id, reply), from);
+        let _ = self.socket.send_to(wire::encode(&mut buf, reply_id, reply), from);
     }
 }

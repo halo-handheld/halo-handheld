@@ -46,7 +46,7 @@ cp inventory.example.ini inventory.ini
 Edit `inventory.ini` (gitignored — your VPS IP is never committed):
 ```ini
 [halo_servers]
-halo-us-east ansible_host=<US_EAST_IP> ansible_user=halo ansible_ssh_private_key_file=~/.ssh/id_ed25519_halo_linode
+halo-us-east ansible_host=YOUR_SERVER_IP ansible_user=halo ansible_ssh_private_key_file=~/.ssh/id_ed25519_halo_linode
 ```
 
 Make sure your **Linode Cloud Firewall** allows inbound:
@@ -101,18 +101,18 @@ What `deploy.yml` does automatically:
 Verify the full internet path (Mac → Linode Cloud Firewall → UFW → Docker → `halo-server`) without even picking up a PSP:
 
 ```bash
-python3 ~/Desktop/halo-handheld/deploy/probe_udp.py <US_EAST_IP> 27400
+python3 ~/Desktop/halo-handheld/deploy/probe_udp.py YOUR_SERVER_IP 27400
 ```
 
 Tail live server logs anytime:
 ```bash
-ssh -i ~/.ssh/id_ed25519_halo_linode halo@<US_EAST_IP> \
+ssh -i ~/.ssh/id_ed25519_halo_linode halo@YOUR_SERVER_IP \
   "docker compose -f /opt/halo/compose.yaml logs -f --tail=100"
 ```
 
 Check container health, uptime, and RAM/CPU:
 ```bash
-ssh -i ~/.ssh/id_ed25519_halo_linode halo@<US_EAST_IP> \
+ssh -i ~/.ssh/id_ed25519_halo_linode halo@YOUR_SERVER_IP \
   "docker compose -f /opt/halo/compose.yaml ps && docker stats --no-stream"
 ```
 

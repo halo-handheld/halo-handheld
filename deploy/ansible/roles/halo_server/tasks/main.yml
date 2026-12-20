@@ -1,4 +1,19 @@
 ---
+- name: Check for optional local secrets.yml (gitignored)
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/secrets.yml"
+  delegate_to: localhost
+  become: false
+  register: local_secrets_file
+  tags: [always]
+
+- name: Load optional local secrets.yml
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/secrets.yml"
+  when: local_secrets_file.stat.exists
+  no_log: true
+  tags: [always]
+
 - name: Collect enabled lobbies and required maps
   ansible.builtin.set_fact:
     enabled_lobbies: "{{ halo_lobbies | selectattr('enabled', 'equalto', true) | list }}"
@@ -234,7 +249,8 @@
     dest: "{{ halo_dir }}/compose.yaml"
     owner: "{{ deploy_user }}"
     group: "{{ deploy_user }}"
-    mode: "0644"
+    mode: "0600"
+  no_log: true
   tags: [config, start]
 
 - name: Start or update halo-server containers via Docker Compose

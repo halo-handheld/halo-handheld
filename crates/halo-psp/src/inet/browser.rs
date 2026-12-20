@@ -11,7 +11,6 @@ use halo_net::directory::{self as wire, MAX_PACKET};
 const SWITCH: &[u8] = b"ms0:/PSP/GAME/HALO/discovery.txt\0";
 const MASTER: &[u8] = b"ms0:/PSP/GAME/HALO/master.txt\0";
 const FAVORITES: &[u8] = b"ms0:/PSP/GAME/HALO/favorites.txt\0";
-const DEFAULT_MASTER: Addr = Addr::new(Ipv4Addr::new(173, 255, 236, 101), 27450);
 const SO_BROADCAST: i32 = 0x20;
 
 fn text<'a>(path: &'static [u8], buf: &'a mut [u8; 256]) -> Option<&'a str> {
@@ -34,9 +33,7 @@ pub fn configure(b: &mut Browser) {
         return;
     }
     b.scan.lan = !setting.eq_ignore_ascii_case("unicast");
-    b.scan.master = text(MASTER, &mut buf)
-        .and_then(configured)
-        .or(Some(DEFAULT_MASTER));
+    b.scan.master = text(MASTER, &mut buf).and_then(configured);
     if let Some(list) = text(FAVORITES, &mut buf) {
         for (slot, addr) in b
             .scan

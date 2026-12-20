@@ -22,13 +22,17 @@ use pack_format::{
 };
 use round::{Round, Step};
 use std::{
+    collections::BTreeMap,
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     path::PathBuf,
     time::{Duration, Instant},
 };
 const ID: u32 = 0x53525652;
 const ROOM: [u8; 8] = *b"SLAYER01";
+const CONTROL_RATE_WINDOW_MS: u32 = 1_000;
+const CONTROL_RATE_MAX_PPS: u16 = 30;
+const CONTROL_RATE_MAX_IPS: usize = 1024;
 
 struct Client {
     id: u32,
@@ -146,9 +150,34 @@ struct Arena {
     carnage_seq: u32,
     last_carnage: Option<CarnageStats>,
     vote: Option<ActiveVote>,
+    control_rates: BTreeMap<IpAddr, (u32, u16)>,
 }
 
 impl Arena {
+    fn allow_control_ip(&mut self, now: u32, ip: IpAddr) -> bool {
+        if let Some((start, count)) = self.control_rates.get_mut(&ip) {
+            if now.wrapping_sub(*start) >= CONTROL_RATE_WINDOW_MS {
+                *start = now;
+                *count = 1;
+                return true;
+            }
+            if *count >= CONTROL_RATE_MAX_PPS {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if self.control_rates.len() >= CONTROL_RATE_MAX_IPS {
+            self.control_rates
+                .retain(|_, (start, _)| now.wrapping_sub(*start) < CONTROL_RATE_WINDOW_MS);
+            if self.control_rates.len() >= CONTROL_RATE_MAX_IPS {
+                return false;
+            }
+        }
+        self.control_rates.insert(ip, (now, 1));
+        true
+    }
+
     fn occupied_count(&self) -> usize {
         self.clients[..self.max_players].iter().flatten().count()
     }
@@ -474,7 +503,9 @@ impl Arena {
                 continue;
             }
             if buf[..n].starts_with(b"HDIR") {
-                self.discovery_reply(addr, &buf[..n], playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
+                if self.allow_control_ip(now, addr.ip()) {
+                    self.discovery_reply(addr, &buf[..n], playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
+                }
                 continue;
             }
             let Some(msg) = decode_client(&buf[..n]) else {
@@ -482,6 +513,9 @@ impl Arena {
             };
             match msg {
                 ClientMsg::ListRooms { .. } => {
+                    if !self.allow_control_ip(now, addr.ip()) {
+                        continue;
+                    }
                     let mut rooms = [RoomEntry::default(); MAX_ROOMS];
                     let occupied = self.occupied_count();
                     let map_str = match self.rules.map {
@@ -517,6 +551,9 @@ impl Arena {
                 ClientMsg::JoinRoom {
                     client_id, code, ..
                 } if code == ROOM => {
+                    if !self.allow_control_ip(now, addr.ip()) {
+                        continue;
+                    }
                     let locked = match game.as_deref() {
                         Some(g) => !g.accepts_jip(),
                         None => self.loading,
@@ -1086,6 +1123,10 @@ fn run() -> Result<(), String> {
     let mut discover = directory::ENABLED
         && !std::env::var("HALO_DISCOVERY").is_ok_and(|v| directory::disabled(&v));
     let mut master = None;
+    let mut master_secret = std::env::var("HALO_DIRECTORY_SECRET")
+        .ok()
+        .map(|s| s.trim().as_bytes().to_vec())
+        .filter(|s| !s.is_empty());
     let mut name = String::from("SLAYER01");
     let mut region = String::from("LAN");
     let mut cfg = ServerConfig {
@@ -1114,6 +1155,9 @@ fn run() -> Result<(), String> {
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
+            "--master-secret" => {
+                master_secret = (!v.trim().is_empty()).then(|| v.trim().as_bytes().to_vec());
+            }
             "--name" => name = v,
             "--region" => region = v,
             "--bind" => cfg.bind = v,
@@ -1171,7 +1215,12 @@ fn run() -> Result<(), String> {
         return Err("Score limit must be 15, 25 or 50".into());
     }
     if discover {
-        cfg.advertiser = Some(Advertiser::new(&name, &region, master.as_deref())?);
+        cfg.advertiser = Some(Advertiser::new_with_secret(
+            &name,
+            &region,
+            master.as_deref(),
+            master_secret,
+        )?);
     }
     serve(cfg)
 }
@@ -1280,6 +1329,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         carnage_seq: 0,
         last_carnage: None,
         vote: None,
+        control_rates: BTreeMap::new(),
         seed: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1583,6 +1633,7 @@ mod tests {
             carnage_seq: 0,
             last_carnage: None,
             vote: None,
+            control_rates: BTreeMap::new(),
             clients: core::array::from_fn(|_| None),
             max_players,
             last_discovery: None,
