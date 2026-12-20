@@ -85,9 +85,11 @@ static ENGINE_ACTIVE_SID: AtomicU32 = AtomicU32::new(0);
 static ENGINE_PITCH_Q8: AtomicU32 = AtomicU32::new(256);
 static ENGINE_GAIN_L: AtomicU32 = AtomicU32::new(0);
 static ENGINE_GAIN_R: AtomicU32 = AtomicU32::new(0);
+const UI_BANK_CAP: usize = 64 * 1024;
+const UI_SFX_COUNT: usize = 6;
 #[repr(align(16))]
-struct UiBankBuf([u8; 24 * 1024]);
-static mut UI_BANK_BUF: UiBankBuf = UiBankBuf([0; 24 * 1024]);
+struct UiBankBuf([u8; UI_BANK_CAP]);
+static mut UI_BANK_BUF: UiBankBuf = UiBankBuf([0; UI_BANK_CAP]);
 static mut UI_BANK_LEN: usize = 0;
 
 const MAX_SCRIPT_AUDIO_ENTRIES: usize = 256;
@@ -100,11 +102,11 @@ static mut SCRIPT_AUDIO_ENTRIES: [ScriptAudioEntry; MAX_SCRIPT_AUDIO_ENTRIES] = 
     duration_ticks: 60,
 }; MAX_SCRIPT_AUDIO_ENTRIES];
 static mut SCRIPT_AUDIO_COUNT: usize = 0;
-static mut UI_ENTRIES: [PackSoundEntry; 4] = [PackSoundEntry {
+static mut UI_ENTRIES: [PackSoundEntry; UI_SFX_COUNT] = [PackSoundEntry {
     sound_id: 0, class: 3, channels: 1, sample_rate: 22050, flags: 0,
     min_dist: 0.0, max_dist: 0.0, data_offset: 0, data_bytes: 0, duration_ms: 0,
-}; 4];
-static mut UI_PRESENT: [bool; 4] = [false; 4];
+}; UI_SFX_COUNT];
+static mut UI_PRESENT: [bool; UI_SFX_COUNT] = [false; UI_SFX_COUNT];
 static UI_THEME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -848,7 +850,7 @@ pub fn init_ui_audio() -> bool {
         }
         let fsize = sys::sceIoLseek(fd, 0, IoWhence::End);
         sys::sceIoLseek(fd, 0, IoWhence::Set);
-        if fsize <= 0 || (fsize as usize) > 24 * 1024 {
+        if fsize <= 0 || (fsize as usize) > UI_BANK_CAP {
             sys::sceIoClose(fd);
             return false;
         }
@@ -865,7 +867,7 @@ pub fn init_ui_audio() -> bool {
         };
         for e in entries {
             let sid = e.sound_id as usize;
-            if sid < 4 && (e.flags & SOUND_FLAG_STREAM) == 0 {
+            if sid < UI_SFX_COUNT && (e.flags & SOUND_FLAG_STREAM) == 0 {
                 UI_ENTRIES[sid] = *e;
                 UI_PRESENT[sid] = true;
             }
@@ -875,14 +877,22 @@ pub fn init_ui_audio() -> bool {
     }
 }
 
-/// Play one of the 4 Bungie `ui.map` UI SFX (`0=cursor, 1=forward, 2=back, 3=flag_failure`).
+/// Play one of the Bungie UI SFX:
+/// `0=cursor, 1=forward, 2=back, 3=flag_failure, 4=countdown_timer, 5=countdown_timer_end`.
 pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
-    let idx = sfx_id as usize;
-    if idx >= 4 {
+    let mut idx = sfx_id as usize;
+    if idx >= UI_SFX_COUNT {
         return;
     }
     unsafe {
-        if UI_BANK_LEN == 0 || !UI_PRESENT[idx] {
+        if UI_BANK_LEN == 0 {
+            return;
+        }
+        // Gracefully fall back to cursor tick if countdown SFX haven't been re-cooked yet.
+        if !UI_PRESENT[idx] && idx >= 4 && UI_PRESENT[0] {
+            idx = 0;
+        }
+        if !UI_PRESENT[idx] {
             return;
         }
         let entry = UI_ENTRIES[idx];

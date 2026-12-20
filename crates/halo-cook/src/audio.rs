@@ -425,22 +425,31 @@ pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
     })
 }
 
-/// Cook `packs/ui/sounds.hbnk` (4 Bungie UI SFX) + `packs/ui/music.hstr`
+/// Cook `packs/ui/sounds.hbnk` (4 Bungie UI SFX from `ui.map`, plus optional iconic MP
+/// countdown beeps from a sibling MP `.map`) + `packs/ui/music.hstr`
 /// (chained Gregorian Chant `monks1b_title` + iconic Halo Theme `halo_orig_title`) from `ui.map`.
 pub fn cook_ui_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
+    cook_ui_audio_with_mp(map, None)
+}
+
+pub fn cook_ui_audio_with_mp(map: &HaloMap, mp_map: Option<&HaloMap>) -> Result<CookedAudioMission, String> {
     let mut entries: Vec<PackSoundEntry> = Vec::new();
     let mut resident_payload: Vec<u8> = Vec::new();
     let mut streams: Vec<CookedStreamFile> = Vec::new();
     let mut music_snr_db = 99.0f32;
 
-    let ui_sfx: [(u16, &str); 4] = [
-        (0, "sound\\sfx\\ui\\cursor"),
-        (1, "sound\\sfx\\ui\\forward"),
-        (2, "sound\\sfx\\ui\\back"),
-        (3, "sound\\sfx\\ui\\flag_failure"),
+    let mut ui_sfx: Vec<(u16, &HaloMap, &str)> = vec![
+        (0, map, "sound\\sfx\\ui\\cursor"),
+        (1, map, "sound\\sfx\\ui\\forward"),
+        (2, map, "sound\\sfx\\ui\\back"),
+        (3, map, "sound\\sfx\\ui\\flag_failure"),
     ];
-    for (sid, query) in ui_sfx {
-        let Some(snd) = extract_sound_by_name(map, query, false) else {
+    if let Some(mp) = mp_map {
+        ui_sfx.push((4, mp, "sound\\sfx\\ui\\countdown_timer"));
+        ui_sfx.push((5, mp, "sound\\sfx\\ui\\countdown_timer_end"));
+    }
+    for (sid, src_map, query) in ui_sfx {
+        let Some(snd) = extract_sound_by_name(src_map, query, false) else {
             continue;
         };
         let want_st = snd.channels == 2;

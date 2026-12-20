@@ -491,6 +491,7 @@ impl<B: Backend> Network<B> {
                 let mut status_info: Option<&'static str> = None;
                 let mut joined_now = false;
                 let mut countdown_beep = false;
+                let mut countdown_go = false;
                 {
                     let (room, controller) = menu.room.as_mut().ok_or("LOBBY CLOSED")?;
                     if view.start_requested {
@@ -505,6 +506,9 @@ impl<B: Backend> Network<B> {
                     let accept = auto_accept || (confirm && matches!(view.page, Page::Offer(_)));
                     link.tick(room, now, accept).map_err(B::explain)?;
                     if room.loading() {
+                        if self.last_countdown_secs > 0 {
+                            countdown_go = true;
+                        }
                         self.reported_failure = None;
                         self.last_countdown_secs = 0;
                     } else if let Some(failure) = room.load_failure() {
@@ -561,8 +565,10 @@ impl<B: Backend> Network<B> {
                 }
                 if joined_now {
                     menu.last_sfx = MenuSfx::Forward;
+                } else if countdown_go {
+                    menu.last_sfx = MenuSfx::CountdownGo;
                 } else if countdown_beep {
-                    menu.last_sfx = MenuSfx::Cursor;
+                    menu.last_sfx = MenuSfx::Countdown;
                 }
                 if let Some(msg) = status_info {
                     menu.set_status(msg);

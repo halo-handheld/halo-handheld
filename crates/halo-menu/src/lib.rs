@@ -54,6 +54,8 @@ pub enum MenuSfx {
     Forward,
     Back,
     Error,
+    Countdown,
+    CountdownGo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

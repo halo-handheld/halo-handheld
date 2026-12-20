@@ -1447,6 +1447,7 @@ unsafe fn psp_main_inner() {
     let mut multiplayer = halo_menu::lobby::network::Network::attach(&mut menu, platform).with_play(&mut menu);
     let mut duel_session = mp_session::DuelSession::Idle;
     let mut last_duel_phase: Option<halo_sim::multiplayer::PlayPhase> = None;
+    let mut last_duel_cd_sec: u32 = 0;
     let mut last_arena_roster: Option<halo_net::lobby::ArenaRoster> = None;
     menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
@@ -1742,6 +1743,24 @@ unsafe fn psp_main_inner() {
                     link_alive = multiplayer.tick_game(&mut menu, now_ms, duel, mv);
                     if link_alive {
                         let ph = duel.phase();
+                        match ph {
+                            halo_sim::multiplayer::PlayPhase::Countdown { remaining } => {
+                                let sec = (remaining + 29) / 30;
+                                if sec > 0 && sec != last_duel_cd_sec {
+                                    last_duel_cd_sec = sec;
+                                    audio::play_ui_sfx(4, frame_idx);
+                                }
+                            }
+                            halo_sim::multiplayer::PlayPhase::Playing => {
+                                if last_duel_cd_sec > 0 {
+                                    last_duel_cd_sec = 0;
+                                    audio::play_ui_sfx(5, frame_idx);
+                                }
+                            }
+                            _ => {
+                                last_duel_cd_sec = 0;
+                            }
+                        }
                         if TRACE_ENABLED && last_duel_phase != Some(ph) {
                             last_duel_phase = Some(ph);
                             match ph {
@@ -2036,6 +2055,8 @@ unsafe fn psp_main_inner() {
             MenuSfx::Forward => audio::play_ui_sfx(1, frame_idx),
             MenuSfx::Back => audio::play_ui_sfx(2, frame_idx),
             MenuSfx::Error => audio::play_ui_sfx(3, frame_idx),
+            MenuSfx::Countdown => audio::play_ui_sfx(4, frame_idx),
+            MenuSfx::CountdownGo => audio::play_ui_sfx(5, frame_idx),
             MenuSfx::None => {}
         }
         audio::set_title_music_active(menu.is_frontend() && queued_launch.is_none() && !duel_session.is_playing(), frame_idx);
