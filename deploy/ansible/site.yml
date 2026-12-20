@@ -2,7 +2,7 @@
 # Full host bootstrap & security hardening (Ubuntu 24.04 LTS).
 #
 # First run on a brand-new Linode (while root SSH is still enabled):
-#   ansible-playbook site.yml -u root
+#   ansible-playbook site.yml -e ansible_user=root
 #
 # Re-run anytime to verify or update OS hardening & Docker config:
 #   ansible-playbook site.yml

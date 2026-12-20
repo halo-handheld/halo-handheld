@@ -27,7 +27,7 @@
     that:
       - item.stat.exists
       - item.stat.size > 0
-    fail_msg: "Missing local map pack: {{ item.invocation.module_args.path }}. Set `local_packs_dir` in group_vars/all.yml."
+    fail_msg: "Missing local map pack: {{ local_packs_dir }}/{{ item.item.0 }}/{{ item.item.1 }}. Set `local_packs_dir` in group_vars/all.yml."
   loop: "{{ local_pack_stats.results }}"
   loop_control:
     label: "{{ item.item.0 }}/{{ item.item.1 }}"

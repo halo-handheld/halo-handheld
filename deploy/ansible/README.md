@@ -57,11 +57,11 @@ Make sure your **Linode Cloud Firewall** allows inbound:
 
 ## 3. Day-1 Bootstrap & Security Hardening (`site.yml`)
 
-On a brand-new Linode (where only `root` exists initially), pass `-u root` for the very first run:
+On a brand-new Linode (where only `root` exists initially), pass `-e ansible_user=root` for the very first run:
 
 ```bash
 cd ~/Desktop/halo-handheld/deploy/ansible
-ansible-playbook site.yml -u root
+ansible-playbook site.yml -e ansible_user=root
 ```
 
 What `site.yml` does safely and idempotently:

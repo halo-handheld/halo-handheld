@@ -8,10 +8,6 @@ FROM rust:1.85-slim-bookworm AS builder
 ARG CARGO_BUILD_JOBS=1
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /src
 
 # Copy workspace manifests & sources (assets/target/packs excluded by .dockerignore)
@@ -19,7 +15,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY tools/perf-report ./tools/perf-report
 
-RUN cargo build --release --locked -p halo-server \
+# Strip PSP-only crate & target_os="psp" git dependency inside this Linux builder
+# so Cargo does not clone rust-psp's multi-GB libunwind/rustc/gcc submodules.
+RUN sed -i '/"crates\/halo-psp"/d; /^psp = /d' Cargo.toml \
+    && sed -i '/^psp\.workspace = true$/d' crates/psp-math/Cargo.toml \
+    && cargo build --release -p halo-server \
     && strip /src/target/release/halo-server
 
 # ── Stage 2: Minimal hardened runtime image ──────────────────────────────────
