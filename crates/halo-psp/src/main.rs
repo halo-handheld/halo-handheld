@@ -834,7 +834,7 @@ fn save_controls_bin(cfg: &ControlsConfig) {
     }
 }
 
-fn load_profile_bin() -> pack_format::campaign::PlayerProfile {
+fn load_profile_bin() -> (pack_format::campaign::PlayerProfile, u8) {
     use pack_format::campaign::{PlayerProfile, PROFILE_FILE_SIZE};
     let mut raw = [0u8; PROFILE_FILE_SIZE];
     unsafe {
@@ -847,8 +847,8 @@ fn load_profile_bin() -> pack_format::campaign::PlayerProfile {
             let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
             sys::sceIoClose(fd);
             if n as usize == raw.len() {
-                if let Some(p) = PlayerProfile::decode_file(&raw) {
-                    return p;
+                if let Some((p, emb)) = PlayerProfile::decode_file_with_emblem(&raw) {
+                    return (p, emb);
                 }
             }
         }
@@ -860,14 +860,14 @@ fn load_profile_bin() -> pack_format::campaign::PlayerProfile {
             nick.len() as i32,
         ) == 0
         {
-            return PlayerProfile::from_bytes(&nick, 0);
+            return (PlayerProfile::from_bytes(&nick, 0), 0);
         }
     }
-    PlayerProfile::DEFAULT
+    (PlayerProfile::DEFAULT, 0)
 }
 
-fn save_profile_bin(profile: pack_format::campaign::PlayerProfile) {
-    let raw = profile.encode_file();
+fn save_profile_bin(profile: pack_format::campaign::PlayerProfile, emblem: u8) {
+    let raw = profile.encode_file_with_emblem(emblem);
     unsafe {
         let fd = sys::sceIoOpen(
             b"ms0:/PSP/GAME/HALO/profile.bin\0".as_ptr(),
@@ -1435,8 +1435,9 @@ unsafe fn psp_main_inner() {
     menu.server.legacy_relay = inet::load_relay_config().is_some();
     inet::browser::configure(&mut menu.server.browser);
     let mut browser = inet::browser::Driver::default();
-    let loaded_profile = load_profile_bin();
+    let (loaded_profile, loaded_emblem) = load_profile_bin();
     menu.set_profile(loaded_profile);
+    menu.emblem = loaded_emblem;
     hud::set_mp_profiles(loaded_profile, None);
     // Exclusive to the main thread for this game lifetime. Keep card scratch
     // out of the PSP stack and separate from live mission and rendering data.
@@ -1641,7 +1642,7 @@ unsafe fn psp_main_inner() {
         };
         if menu.profile_dirty {
             menu.profile_dirty = false;
-            save_profile_bin(menu.profile);
+            save_profile_bin(menu.profile, menu.emblem);
             hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
         }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
@@ -1668,6 +1669,12 @@ unsafe fn psp_main_inner() {
                 } else if duel_session.is_idle() {
                     apply_controls_to_world(&mut *world_ptr, &controls_cfg);
                 }
+            }
+            MenuAction::QuickChat(idx) => {
+                let w_mut = &mut *world_ptr;
+                w_mut.mp_notice_kind = 10 + (idx.min(5));
+                w_mut.mp_notice_seat = w_mut.player_index as u8;
+                w_mut.mp_notice_ticks = 120;
             }
             MenuAction::SaveCheckpoint => {
                 if duel_session.is_idle() && !chk_buf_ptr.is_null() {

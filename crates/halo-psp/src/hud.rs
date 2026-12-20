@@ -1270,6 +1270,11 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
                 let _ = write!(&mut nbuf, "{} LEFT THE GAME", who);
                 0x0058_C8FF // crisp Halo amber (ABGR)
             }
+            k @ 10..=15 => {
+                let msg = halo_menu::QUICK_CHAT_MESSAGES[(k - 10) as usize];
+                let _ = write!(&mut nbuf, "{}: {}", who, msg);
+                0x00FF_EE40 // crisp Halo cyan-white (ABGR)
+            }
             _ => 0,
         };
         if rgb != 0 {

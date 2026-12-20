@@ -294,46 +294,54 @@ pub unsafe fn draw_menu(
         }
         MenuScreen::PlayerProfile => {
             use pack_format::campaign::{
-                MpMode, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES,
+                PROFILE_EMBLEM_NAMES, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES,
             };
             draw_screen_header("PLAYER PROFILE");
 
             let cidx = (menu.profile.ffa_color as usize) % MP_COLOR_COUNT;
+            let eidx = (menu.emblem as usize) % PROFILE_EMBLEM_NAMES.len();
             let armor_abgr = MP_COLOR_ABGR[cidx];
 
-            // Left panel: Callsign editor + Default FFA Armor Color + Save & Back
+            // Left panel: Callsign editor + Default FFA Armor Color + Emblem + Save & Back
             draw_halo_panel(16, 46, 290, 232);
-            let row_boxes: [(i16, i16); 3] = [(58, 104), (112, 156), (170, 196)];
-            let (by0, by1) = row_boxes[menu.cursor.min(2)];
+            let row_boxes: [(i16, i16); 4] = [(54, 96), (102, 138), (144, 180), (186, 212)];
+            let (by0, by1) = row_boxes[menu.cursor.min(3)];
             draw_selection_bar(22, by0, 284, by1);
 
             // Row 0: Callsign / Player Name
-            draw_text_small(30, 62, COL_HALO_HEADER, "PLAYER NAME");
+            draw_text_small(30, 58, COL_HALO_HEADER, "PLAYER NAME");
             let name = menu.profile.as_str();
             let name_col = if menu.cursor == 0 { COL_HALO_GOLD } else { COL_HALO_TEXT };
             if measure_text(name, true) <= 250 {
-                draw_text_large(30, 79, name_col, name);
+                draw_text_large(30, 74, name_col, name);
             } else {
-                draw_text_small(30, 81, name_col, name);
+                draw_text_small(30, 76, name_col, name);
             }
 
             // Row 1: Default FFA Armor Color
             let col_lbl = if menu.cursor == 1 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_small(30, 116, COL_HALO_HEADER, "DEFAULT FFA COLOR");
+            draw_text_small(30, 105, COL_HALO_HEADER, "DEFAULT FFA COLOR");
             begin_2d();
-            draw_rect(30, 134, 52, 148, 0xFFFF_FFFF);
-            draw_rect(32, 136, 50, 146, armor_abgr);
+            draw_rect(30, 121, 52, 133, 0xFFFF_FFFF);
+            draw_rect(32, 123, 50, 131, armor_abgr);
             end_2d();
             let mut cbuf = StackBuf::<24>::new();
             let _ = write!(cbuf, "< {} >", MP_COLOR_NAMES[cidx]);
-            draw_text_small(60, 135, if menu.cursor == 1 { COL_HALO_GOLD } else { col_lbl }, cbuf.as_str());
+            draw_text_small(60, 121, if menu.cursor == 1 { COL_HALO_GOLD } else { col_lbl }, cbuf.as_str());
 
-            // Row 2: Save & Back
-            let back_col = if menu.cursor == 2 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_large(30, 174, back_col, "SAVE & BACK");
+            // Row 2: Emblem
+            let emb_lbl = if menu.cursor == 2 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_small(30, 147, COL_HALO_HEADER, "EMBLEM");
+            let mut ebuf = StackBuf::<24>::new();
+            let _ = write!(ebuf, "< {} >", PROFILE_EMBLEM_NAMES[eidx]);
+            draw_text_small(30, 163, if menu.cursor == 2 { COL_HALO_GOLD } else { emb_lbl }, ebuf.as_str());
+
+            // Row 3: Save & Back
+            let back_col = if menu.cursor == 3 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_large(30, 190, back_col, "SAVE & BACK");
 
             if !menu.status_str().is_empty() {
-                draw_text_small(30, 210, COL_HALO_GOLD, menu.status_str());
+                draw_text_small(30, 216, COL_HALO_GOLD, menu.status_str());
             }
 
             // Right panel: Spartan Profile Badge Preview
@@ -345,23 +353,64 @@ pub unsafe fn draw_menu(
             // Bold Spartan armor color stripe
             draw_rect(320, 82, 444, 138, armor_abgr & 0x00FF_FFFF | 0x5800_0000);
             draw_rect(320, 82, 330, 138, armor_abgr);
-            end_2d();
-            if crate::hud_assets::begin_hud_atlas() {
-                crate::hud::draw_mp_gametype_badge(362, 92, MpMode::SlayerFfa, menu.profile.ffa_color);
-                crate::hud_assets::end_hud_atlas();
+            // Crisp geometric emblem preview centered inside the badge card
+            let (ex, ey) = (386i16, 110i16);
+            match eidx {
+                0 => { // RING
+                    draw_rect(ex - 16, ey - 16, ex + 16, ey + 16, 0xFFFF_FFFF);
+                    draw_rect(ex - 10, ey - 10, ex + 10, ey + 10, 0xD820_1006);
+                }
+                1 => { // VISOR
+                    draw_rect(ex - 18, ey - 10, ex + 18, ey + 10, 0xFF40_C8FF);
+                    draw_rect(ex - 14, ey - 6, ex + 14, ey + 2, 0xFFFF_FFFF);
+                }
+                2 => { // SHIELD
+                    draw_rect(ex - 14, ey - 16, ex + 14, ey + 6, 0xFFFF_FFFF);
+                    draw_rect(ex - 8, ey + 6, ex + 8, ey + 16, 0xFFFF_FFFF);
+                    draw_rect(ex - 8, ey - 10, ex + 8, ey + 4, armor_abgr);
+                }
+                3 => { // STAR
+                    draw_rect(ex - 4, ey - 18, ex + 4, ey + 18, 0xFF40_EEFF);
+                    draw_rect(ex - 18, ey - 4, ex + 18, ey + 4, 0xFF40_EEFF);
+                    draw_rect(ex - 10, ey - 10, ex + 10, ey + 10, 0xFFFF_FFFF);
+                }
+                4 => { // CROSS
+                    draw_rect(ex - 5, ey - 16, ex + 5, ey + 16, 0xFFFF_FFFF);
+                    draw_rect(ex - 16, ey - 5, ex + 16, ey + 5, 0xFFFF_FFFF);
+                }
+                5 => { // CHEVRON
+                    draw_rect(ex - 16, ey - 8, ex + 16, ey - 2, 0xFFFF_FFFF);
+                    draw_rect(ex - 10, ey - 2, ex + 10, ey + 4, 0xFFFF_FFFF);
+                    draw_rect(ex - 4, ey + 4, ex + 4, ey + 10, 0xFFFF_FFFF);
+                }
+                6 => { // SKULL
+                    draw_rect(ex - 12, ey - 14, ex + 12, ey + 6, 0xFFFF_FFFF);
+                    draw_rect(ex - 8, ey + 6, ex + 8, ey + 14, 0xFFFF_FFFF);
+                    draw_rect(ex - 7, ey - 6, ex - 2, ey, 0xD820_1006);
+                    draw_rect(ex + 2, ey - 6, ex + 7, ey, 0xD820_1006);
+                }
+                _ => { // TARGET
+                    draw_rect(ex - 16, ey - 16, ex + 16, ey + 16, 0xFFFF_FFFF);
+                    draw_rect(ex - 12, ey - 12, ex + 12, ey + 12, 0xD820_1006);
+                    draw_rect(ex - 5, ey - 5, ex + 5, ey + 5, 0xFF40_EEFF);
+                }
             }
+            end_2d();
             let pw = measure_text(name, true);
             if pw <= 150 {
                 draw_text_large(382 - pw / 2, 154, COL_HALO_SEL_TEXT, name);
             } else {
                 draw_text_small(382 - measure_text(name, false) / 2, 154, COL_HALO_SEL_TEXT, name);
             }
-            let mut abuf = StackBuf::<24>::new();
+            let mut abuf = StackBuf::<28>::new();
             let _ = write!(abuf, "ARMOR: {}", MP_COLOR_NAMES[cidx]);
-            draw_text_small(312, 182, armor_abgr, abuf.as_str());
-            draw_text_small(308, 202, COL_HALO_MUTED, "USED IN FFA & AD HOC");
+            draw_text_small(310, 182, armor_abgr, abuf.as_str());
+            let mut emb_info = StackBuf::<28>::new();
+            let _ = write!(emb_info, "EMBLEM: {}", PROFILE_EMBLEM_NAMES[eidx]);
+            draw_text_small(310, 198, COL_HALO_HEADER, emb_info.as_str());
+            draw_text_small(310, 214, COL_HALO_MUTED, "SAVED TO PROFILE.BIN");
 
-            let footer = "[X] EDIT / SELECT   [L/R] COLOR   [TRI] PRESET   [O] BACK";
+            let footer = "[X] EDIT / SELECT   [L/R] CHANGE   [TRI] PRESET   [O] BACK";
             draw_text_small(18, 250, COL_HALO_MUTED, footer);
         }
         MenuScreen::MultiplayerSelect => {
@@ -503,6 +552,21 @@ pub unsafe fn draw_menu(
             draw_text_small(30, 250, COL_HALO_MUTED, "[LEFT/RIGHT] ADJUST   [X] SELECT   [O] BACK");
         }
         MenuScreen::Scoreboard => {}
+        MenuScreen::QuickChat => {
+            draw_screen_header("QUICK CHAT");
+            draw_halo_panel(106, 48, 374, 232);
+            let sy = 62 + (menu.cursor as i16) * 23;
+            draw_selection_bar(114, sy - 2, 366, sy + 17);
+            for (i, msg) in halo_menu::QUICK_CHAT_MESSAGES.iter().enumerate() {
+                let y = 62 + (i as i16) * 23;
+                let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_large(126, y, col, msg);
+            }
+            let back_y = 62 + (halo_menu::QUICK_CHAT_MESSAGES.len() as i16) * 23;
+            let back_col = if menu.cursor == halo_menu::QUICK_CHAT_MESSAGES.len() { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+            draw_text_large(126, back_y, back_col, "BACK");
+            draw_text_small(108, 250, COL_HALO_MUTED, "[X] SEND MESSAGE   [O] BACK");
+        }
         MenuScreen::DifficultySelect => {
             let pm = mission_by_id(menu.pending_mission_id);
             draw_screen_header("CHOOSE DIFFICULTY");
@@ -555,7 +619,7 @@ pub unsafe fn draw_menu(
             let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(menu.active_mission_id);
             draw_screen_header(if is_mp { "MATCH PAUSED" } else { "PAUSED" });
 
-            let panel_bottom = if is_mp { 206 } else { 238 };
+            let panel_bottom = if is_mp { 228 } else { 238 };
             draw_halo_panel(86, 46, 394, panel_bottom);
             let m = mission_by_id(menu.active_mission_id);
             let mut mline = StackBuf::<48>::new();
@@ -600,6 +664,7 @@ pub unsafe fn draw_menu(
                 let mp_items = [
                     "RESUME MATCH",
                     "SCOREBOARD",
+                    "QUICK CHAT",
                     "CONTROLS & SETTINGS",
                     dbg_label,
                     "QUIT TO MAIN MENU",

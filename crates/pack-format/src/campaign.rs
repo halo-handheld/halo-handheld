@@ -500,6 +500,18 @@ pub const PROFILE_NAME_PRESETS: [&str; 8] = [
     "CABOOSE",
 ];
 
+/// Preset Spartan emblem names for Phase 6 profile customization.
+pub const PROFILE_EMBLEM_NAMES: [&str; 8] = [
+    "RING",
+    "VISOR",
+    "SHIELD",
+    "STAR",
+    "CROSS",
+    "CHEVRON",
+    "SKULL",
+    "TARGET",
+];
+
 /// Valid characters in a saved player name (`A-Z`, `0-9`, `-`, `_`, space).
 pub const PROFILE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ";
 
@@ -607,14 +619,20 @@ impl PlayerProfile {
         Some(Self { name, name_len: len as u8, ffa_color: color })
     }
 
-    /// Encode to a 24-byte checksummed `PROFILE.BIN` file.
+    /// Encode to a 24-byte checksummed `PROFILE.BIN` file (backward-compatible with reserved bytes).
     pub fn encode_file(self) -> [u8; PROFILE_FILE_SIZE] {
+        self.encode_file_with_emblem(0)
+    }
+
+    /// Encode profile + optional emblem ID (`0..8`) into the reserved byte 18 of `PROFILE.BIN`.
+    pub fn encode_file_with_emblem(self, emblem: u8) -> [u8; PROFILE_FILE_SIZE] {
         let mut out = [0u8; PROFILE_FILE_SIZE];
         out[0..4].copy_from_slice(&PROFILE_FILE_MAGIC);
         out[4] = PROFILE_FILE_VERSION;
         let wire = self.to_wire();
         out[5..18].copy_from_slice(&wire);
-        // bytes 18..20 reserved (0)
+        out[18] = emblem % (PROFILE_EMBLEM_NAMES.len() as u8);
+        // byte 19 reserved (0)
         let crc = fnv1a_32(&out[0..20]);
         out[20..24].copy_from_slice(&crc.to_le_bytes());
         out
@@ -622,6 +640,12 @@ impl PlayerProfile {
 
     /// Decode and validate a 24-byte `PROFILE.BIN` file.
     pub fn decode_file(bytes: &[u8]) -> Option<Self> {
+        Self::decode_file_with_emblem(bytes).map(|(p, _)| p)
+    }
+
+    /// Decode a 24-byte `PROFILE.BIN` file, returning `(profile, emblem)`.
+    /// Existing files saved before emblems have reserved byte `18 == 0`.
+    pub fn decode_file_with_emblem(bytes: &[u8]) -> Option<(Self, u8)> {
         if bytes.len() < PROFILE_FILE_SIZE {
             return None;
         }
@@ -632,7 +656,9 @@ impl PlayerProfile {
         if fnv1a_32(&bytes[0..20]) != expected {
             return None;
         }
-        Self::from_wire(&bytes[5..18])
+        let profile = Self::from_wire(&bytes[5..18])?;
+        let emblem = bytes[18] % (PROFILE_EMBLEM_NAMES.len() as u8);
+        Some((profile, emblem))
     }
 }
 

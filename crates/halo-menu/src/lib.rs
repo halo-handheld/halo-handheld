@@ -19,6 +19,16 @@ use pack_format::campaign::{
     MP_COLOR_COUNT, PROFILE_NAME_PRESETS,
 };
 
+/// Preset Quick Chat callouts under `Start → Quick Chat` (Phase 6).
+pub const QUICK_CHAT_MESSAGES: [&str; 6] = [
+    "NEED BACKUP",
+    "FOLLOW ME",
+    "DEFEND HERE",
+    "ENEMY SPOTTED",
+    "GOOD GAME",
+    "THANKS",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuScreen {
     None,
@@ -34,6 +44,7 @@ pub enum MenuScreen {
     PauseMenu,
     ControlsMenu,
     Scoreboard,
+    QuickChat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +65,7 @@ pub enum MenuAction {
     SaveCheckpoint,
     LoadCheckpoint,
     SaveControls,
+    QuickChat(u8),
     ExitGame,
 }
 
@@ -140,6 +152,7 @@ pub struct MenuState {
     pub selected_difficulty: Difficulty,
     pub mp_config: MpMatchConfig,
     pub profile: PlayerProfile,
+    pub emblem: u8,
     text_request: Option<TextField>,
     pub profile_dirty: bool,
     pub has_checkpoint: bool,
@@ -171,6 +184,7 @@ impl MenuState {
             selected_difficulty: Difficulty::Normal,
             mp_config: MpMatchConfig::DEFAULT,
             profile: PlayerProfile::DEFAULT,
+            emblem: 0,
             text_request: None,
             profile_dirty: false,
             has_checkpoint,
@@ -217,7 +231,7 @@ impl MenuState {
             MenuScreen::MissionSelect | MenuScreen::ControlsMenu => {
                 self.return_screen != MenuScreen::PauseMenu
             }
-            MenuScreen::None | MenuScreen::PauseMenu | MenuScreen::Scoreboard => false,
+            MenuScreen::None | MenuScreen::PauseMenu | MenuScreen::Scoreboard | MenuScreen::QuickChat => false,
         }
     }
 
@@ -289,20 +303,21 @@ impl MenuState {
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
             MenuScreen::DedicatedServer => 3,
-            MenuScreen::PlayerProfile => 3,
+            MenuScreen::PlayerProfile => 4,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 4,                      // Blood Gulch, Battle Creek, Hang 'Em High, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
                 if MpMatchConfig::is_mp_mission(self.active_mission_id) {
-                    5
+                    6
                 } else {
                     7
                 }
             }
             MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
             MenuScreen::Scoreboard => 1,
+            MenuScreen::QuickChat => QUICK_CHAT_MESSAGES.len() + 1,
         }
     }
 
@@ -525,7 +540,7 @@ impl MenuState {
                 }
             }
             MenuScreen::PlayerProfile => {
-                if back || (confirm && self.cursor == 2) {
+                if back || (confirm && self.cursor == 3) {
                     self.screen = MenuScreen::MultiplayerHome;
                     self.cursor = 3;
                     self.last_sfx = MenuSfx::Back;
@@ -559,6 +574,14 @@ impl MenuState {
                             }
                             self.profile_dirty = true;
                             self.set_status("FFA COLOR UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        2 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            let cnt = pack_format::campaign::PROFILE_EMBLEM_NAMES.len() as i32;
+                            self.emblem = ((self.emblem as i32) + step).rem_euclid(cnt) as u8;
+                            self.profile_dirty = true;
+                            self.set_status("EMBLEM UPDATED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         _ => {}
@@ -667,6 +690,26 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Back;
                 }
             }
+            MenuScreen::QuickChat => {
+                if back || (pressed & btn::START) != 0 {
+                    self.screen = MenuScreen::PauseMenu;
+                    self.cursor = 2;
+                    self.last_sfx = MenuSfx::Back;
+                } else if confirm {
+                    if self.cursor < QUICK_CHAT_MESSAGES.len() {
+                        let idx = self.cursor as u8;
+                        self.set_status(QUICK_CHAT_MESSAGES[self.cursor]);
+                        self.screen = MenuScreen::None;
+                        self.cursor = 0;
+                        self.last_sfx = MenuSfx::Forward;
+                        return MenuAction::QuickChat(idx);
+                    } else {
+                        self.screen = MenuScreen::PauseMenu;
+                        self.cursor = 2;
+                        self.last_sfx = MenuSfx::Back;
+                    }
+                }
+            }
             MenuScreen::DifficultySelect => {
                 if back {
                     self.screen = self.difficulty_return_screen;
@@ -707,12 +750,17 @@ impl MenuState {
                                 self.last_sfx = MenuSfx::Forward;
                             }
                             2 => {
+                                self.screen = MenuScreen::QuickChat;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Forward;
+                            }
+                            3 => {
                                 self.return_screen = MenuScreen::PauseMenu;
                                 self.screen = MenuScreen::ControlsMenu;
                                 self.cursor = 0;
                                 self.last_sfx = MenuSfx::Forward;
                             }
-                            3 => {
+                            4 => {
                                 controls.debug_overlay = !controls.debug_overlay;
                                 self.set_status(if controls.debug_overlay {
                                     "DEBUG METRICS + LOG: YES"
@@ -728,7 +776,7 @@ impl MenuState {
                                 self.last_sfx = MenuSfx::Back;
                             }
                         }
-                    } else if self.cursor == 3 && (left || right) {
+                    } else if self.cursor == 4 && (left || right) {
                         controls.debug_overlay = !controls.debug_overlay;
                         self.set_status(if controls.debug_overlay {
                             "DEBUG METRICS + LOG: YES"
@@ -1001,7 +1049,7 @@ mod phase9_menu_tests {
 
         assert_eq!(tap(&mut m, &mut cfg, btn::START, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::PauseMenu);
-        assert_eq!(m.row_count(), 5, "MP PauseMenu must have only 5 rows (no checkpoints / no change mission)");
+        assert_eq!(m.row_count(), 6, "MP PauseMenu must have 6 rows (with Quick Chat, no checkpoints / no change mission)");
 
         // Row 1 -> Scoreboard
         tap(&mut m, &mut cfg, btn::DOWN, false);
@@ -1010,22 +1058,31 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::CIRCLE, false);
         assert_eq!(m.screen, MenuScreen::PauseMenu);
 
-        // Row 2 -> Controls & Settings (NEVER Revert Checkpoint)
+        // Row 2 -> Quick Chat
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::QuickChat);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::QuickChat(0));
+        assert_eq!(m.screen, MenuScreen::None);
+        assert_eq!(m.status_str(), "NEED BACKUP");
+
+        // Re-open PauseMenu -> Row 3 -> Controls & Settings (NEVER Revert Checkpoint)
+        tap(&mut m, &mut cfg, btn::START, false);
+        for _ in 0..3 { tap(&mut m, &mut cfg, btn::DOWN, false); }
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::ControlsMenu);
         assert_eq!(tap(&mut m, &mut cfg, btn::CIRCLE, false), MenuAction::SaveControls);
         assert_eq!(m.screen, MenuScreen::PauseMenu);
 
-        // Row 3 -> Debug Metrics toggle (NEVER MissionSelect)
-        for _ in 0..3 { tap(&mut m, &mut cfg, btn::DOWN, false); }
+        // Row 4 -> Debug Metrics toggle (NEVER MissionSelect)
+        for _ in 0..4 { tap(&mut m, &mut cfg, btn::DOWN, false); }
         let before = cfg.debug_overlay;
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::SaveControls);
         assert_eq!(cfg.debug_overlay, !before);
         assert_eq!(m.screen, MenuScreen::PauseMenu);
 
-        // Row 4 -> Quit to Main Menu
+        // Row 5 -> Quit to Main Menu
         tap(&mut m, &mut cfg, btn::DOWN, false);
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::MainMenu);
