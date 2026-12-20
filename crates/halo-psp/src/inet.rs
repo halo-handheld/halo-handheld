@@ -370,8 +370,12 @@ impl InetStack {
             } else if matches!(st, ApctlState::GotIp) {
                 trace_inet(false, "inet apctl already GotIp (warm reuse)");
             } else if !matches!(st, ApctlState::Disconnected) {
-                trace_inet(false, "inet apctl already connecting");
-                s.ap_seen_active = true;
+                // Cancel any wedged mid-connect state from a prior cancel/timeout so Sony's
+                // Apctl never returns 0x80410A80 (NOT_DISCONNECTED) on the next connect!
+                let rc = sys::sceNetApctlDisconnect();
+                trace_inet_rc("stale_disconnect", rc);
+                WARM_PROFILE = 0;
+                s.switching = true;
             } else {
                 trace_inet_rc("ap_idx", ap_idx);
                 let rc = connect_profile(ap_idx);
@@ -384,27 +388,33 @@ impl InetStack {
         Ok(s)
     }
 
-    fn try_next_ap(&mut self, cfg: &RelayConfig) -> bool {
-        if cfg.ap_index != 0 || cfg.ap_ssid_len != 0 {
+    fn try_next_ap(&mut self, cfg: &RelayConfig, st: ApctlState) -> bool {
+        let next_idx = if cfg.ap_index != 0 || cfg.ap_ssid_len != 0 {
             if self.ap_retries_left == 0 {
                 return false;
             }
             self.ap_retries_left -= 1;
-            self.ap_seen_active = false;
-            trace_inet_rc("ap_retry_idx", self.ap_idx);
-            let rc = unsafe { connect_profile(self.ap_idx) };
-            trace_inet_rc("ap_retry_rc", rc);
-            return rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY;
-        }
-        let next = pick_ap_index(cfg, self.ap_idx);
-        if next == 0 {
-            return false;
-        }
-        self.ap_idx = next;
+            self.ap_idx
+        } else {
+            let next = pick_ap_index(cfg, self.ap_idx);
+            if next == 0 {
+                return false;
+            }
+            self.ap_idx = next;
+            next
+        };
         self.ap_seen_active = false;
-        trace_inet_rc("ap_fallback_idx", next);
-        let rc = unsafe { connect_profile(next) };
-        trace_inet_rc("ap_fallback_rc", rc);
+        if !matches!(st, ApctlState::Disconnected) {
+            // Must disconnect a still-connecting Apctl before reconnecting, or Sony returns 0x80410A80.
+            let drc = unsafe { sys::sceNetApctlDisconnect() };
+            trace_inet_rc("ap_retry_disconnect", drc);
+            unsafe { WARM_PROFILE = 0; }
+            self.switching = true;
+            return drc >= 0;
+        }
+        trace_inet_rc("ap_next_idx", next_idx);
+        let rc = unsafe { connect_profile(next_idx) };
+        trace_inet_rc("ap_next_rc", rc);
         rc >= 0 || rc == SCE_APCTL_ALREADY_CONNECTED || rc == SCE_APCTL_BUSY
     }
 
@@ -495,6 +505,17 @@ impl Drop for InetStack {
                     let _ = sys::sceNetInetSend(sock, frame.as_ptr().cast(), frame.len(), MSG_DONTWAIT);
                 }
                 let _ = sys::sceNetInetClose(sock);
+            }
+            // Keep GotIp warm, but cancel any wedged mid-connect state so future attempts start clean!
+            if WARM_APCTL {
+                let mut st = ApctlState::Disconnected;
+                if sys::sceNetApctlGetState(&mut st) >= 0
+                    && !matches!(st, ApctlState::GotIp | ApctlState::Disconnected)
+                {
+                    let drc = sys::sceNetApctlDisconnect();
+                    trace_inet_rc("drop_cancel_apctl", drc);
+                    WARM_PROFILE = 0;
+                }
             }
             rx_ring_clear();
         }
@@ -734,7 +755,7 @@ impl OnlineRadio {
                         stack.ap_seen_active = true;
                     } else if stack.ap_seen_active {
                         // Previous AP profile gave up -> try the next saved profile if auto.
-                        if stack.try_next_ap(&cfg) {
+                        if stack.try_next_ap(&cfg, st) {
                             self.since_ms = now_ms;
                             return Ok(self.stage);
                         }
@@ -743,7 +764,7 @@ impl OnlineRadio {
                 if now_ms.wrapping_sub(self.since_ms) >= AP_CONNECT_TIMEOUT_MS {
                     let cfg = self.cfg;
                     if let Some(stack) = self.stack.as_mut() {
-                        if stack.try_next_ap(&cfg) {
+                        if stack.try_next_ap(&cfg, st) {
                             self.since_ms = now_ms;
                             return Ok(self.stage);
                         }
