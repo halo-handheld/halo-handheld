@@ -339,3 +339,5 @@ Now that native Infrastructure Wi-Fi UDP (`halo-relay` + `sceNetApctl`/`sceNetIn
 - [Public internet play and 24/7 hosting](public-server-hosting-plan.md) with a $5/month pilot
 
 lives in **[docs/dedicated-online-plan.md](dedicated-online-plan.md)**.
+
+Before distributing the first public multiplayer build, complete [Phase 3B directory domain and DNS](multiplayer-next.md#phase-3b-directory-domain-and-dns). Verify that a PSP can find and join a game after the directory changes IP without updating the EBOOT or editing `master.txt`.

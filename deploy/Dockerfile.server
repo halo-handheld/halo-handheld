@@ -3,7 +3,7 @@
 # ZERO Halo game assets are baked into this image; mount user-supplied packs at /packs:ro.
 
 # ── Stage 1: Build release binary ────────────────────────────────────────────
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 
 ARG CARGO_BUILD_JOBS=1
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}

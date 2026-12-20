@@ -105,7 +105,7 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [x] Game server registration, direct probes, LAN replies, names and regions. Build and runtime switches preserve Direct IP.
 - [x] PSP browser with live ping, version and map checks, favorites, region filter and Direct IP fallback.
 - [x] Local PPSSPP check with three regions and a fourth direct-only server. Run `python3 tools/dev.py pair directory-check`.
-- [ ] Test real PSP LAN broadcast and cross-network play. Choose a public directory, add client DNS and decide on registration controls before public rollout.
+- [ ] Test real PSP LAN broadcast and cross-network play. Decide on registration controls before public rollout. Track the directory domain and client DNS in [Phase 3B](#phase-3b-directory-domain-and-dns).
 
 ### Phase 3 · Online Arena Gameplay Completeness
 - [x] **Real player callsigns in MP kill feed & personal kill/death banners** (fixed in `crates/halo-psp/src/hud.rs` & `crates/halo-sim/src/multiplayer/network.rs` — replaces hardcoded `Master Chief` / `Host` / `Guest` / bot names with actual Player Profile callsigns across Local Practice, Ad Hoc, and Dedicated Arena).
@@ -113,10 +113,20 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [ ] **Map Rotation & Team Switching:** Add `--rotate beavercreek,bloodgulch,hangemhigh` (auto-cycling or post-match lobby vote) and a `SWITCH TEAM` lobby button in Team Slayer.
 - [ ] **AFK Auto-Kick:** Release seats after ~90s of zero input so idle players don't hold public slots.
 
+### Phase 3B Directory domain and DNS
+
+**Required before the first public multiplayer build.** Private tests can continue with numeric IPv4 addresses. Players should be able to find the directory after a hosting move without installing another EBOOT or editing a file.
+
+- [ ] **3B.1 · Choose the domain.** Register a domain or use one already owned. Point a stable hostname such as `master.example.com` at the directory’s public IPv4 address with a DNS A record. Document the owner, renewal and rollback steps. The example is a placeholder.
+- [ ] **3B.2 · Add portable resolution.** Keep hostname, port, timeout and retry logic in `halo-net`. Provide a non-blocking PSP resolver adapter that can be replaced on Vita and 3DS. Keep navigation and cancellation responsive while DNS is slow.
+- [ ] **3B.3 · Configure discovery.** Ship the chosen hostname and UDP port `27450` as the default. Let `master.txt` override it with a hostname or numeric IPv4 and port. Preserve Direct IP and LAN discovery during DNS outages. With discovery disabled, hide the browser and send no discovery DNS queries or probes.
+- [ ] **3B.4 · Handle outages and moves.** Respect DNS TTLs. Cache the last verified directory address per hostname and port for a bounded fallback period. Retry DNS after expiry and after a failed connection. Have long-running game servers re-resolve `--master` so heartbeats follow a directory move.
+- [ ] **3B.5 · Prove migration and rollback.** On a physical PSP and PPSSPP on separate networks, start with no `master.txt`, discover a laptop-hosted game, confirm a live ping and join. Move the DNS record to a second directory, wait for the TTL to expire and repeat with the same clients and running game server. Switch back and verify recovery. Test a cold DNS failure, cached fallback, expired cache, manual override and discovery off. Record results before Phase 4 sign-off.
+
 ### Phase 4 · Public Launch Security & Ops Hardening
 - [ ] **UDP DoS & Spoofing Hardening:** Stateless return-address cookie before seat reservation, per-IP packet/join rate limits, and bounded reply amplification caps in `halo-server` & `halo-directory`.
 - [ ] **Operator Metrics & Controls:** Periodic logging of tick p99, active occupancy, and outbound GB/day (bandwidth cap alerting), plus admin commands (kick, map switch, maintenance lock).
-- [ ] **Public Release Cutoff:** After a clean 72-hour soak test across real PSPs on separate networks, cut the first public release and unlock future version increments past `ALPHA 1.0.0`.
+- [ ] **Public Release Cutoff:** Complete [Phase 3B](#phase-3b-directory-domain-and-dns) and a clean 72-hour soak test across real PSPs on separate networks before cutting the first public release. Then unlock future version increments past `ALPHA 1.0.0`.
 
 ### Phase 5 · Post-Launch Modes & Maps
 - [ ] **Objective Modes:** 3v3 **Capture the Flag** (Blood Gulch) and **King of the Hill / Oddball**.

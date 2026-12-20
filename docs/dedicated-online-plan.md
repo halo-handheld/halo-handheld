@@ -89,6 +89,8 @@ For **3v3 (`MAX_PLAYERS = 6`)**, `HPGM v2` packs each player into **~48 bytes** 
 
 ## 4. Public multiplayer and 24/7 hosting
 
+Complete [Phase 3B directory domain and DNS](multiplayer-next.md#phase-3b-directory-domain-and-dns) before the first public multiplayer build. The release test covers automatic discovery, a directory IP change, DNS failure and rollback.
+
 Use the [Phase 4 hosting plan](public-server-hosting-plan.md) for provider pricing, traffic calculations, the private trial, public access checks and rollback. Start with one $5/month Akamai Nanode and benchmark a single arena before increasing capacity. Keep the current server restricted to trusted players.
 
 ---

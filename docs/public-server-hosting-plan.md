@@ -69,7 +69,8 @@ The current build is for trusted networks. Keep the allowlist until the followin
 - [ ] Validate return addresses before assigning a seat. Add short-lived session credentials, replay protection, bounded replies, per-source and global packet limits, admission timeouts and clear rejection reasons. Test shared household IPs with two players. Use maintained security libraries for session authentication.
 - [ ] Keep movement, damage, scoring and item ownership server-controlled. Test malformed traffic, duplicate inputs, stale sessions and reconnects in a controlled test environment. Add operator controls to remove disruptive players, restrict new joins and return to invite-only mode.
 - [ ] Add a protocol-aware health check, alerts for restart loops, excessive packet drops and missed tick deadlines, plus a visible client version and map mismatch message. Validate reboot and rollback before announcing the address.
-- [ ] Open only UDP 27400 to players. Keep SSH and monitoring restricted. Publish the address, required build, available map, player limit and maintenance contact. Add a DNS name once the PSP can resolve it. A public server list can follow.
+- [ ] Complete [Phase 3B directory domain and DNS](multiplayer-next.md#phase-3b-directory-domain-and-dns) before distributing the first public multiplayer build. Verify that a change of directory IP works without a client update.
+- [ ] Allow UDP 27450 on the directory host and the chosen game port (default UDP 27400) on each game host. Keep SSH and monitoring restricted. Publish the directory hostname, required build, available map, player limit and maintenance contact.
 
 ### 4D · Expand after six-player gameplay is ready
 
