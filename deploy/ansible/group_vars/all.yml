@@ -57,7 +57,7 @@ halo_lobbies:
   - name: halo-bloodgulch
     title: "US-EAST GULCH"
     region: "us-east"
-    enabled: false
+    enabled: true
     port: 27401
     map: bloodgulch
     mode: team

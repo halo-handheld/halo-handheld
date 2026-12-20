@@ -282,21 +282,4 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         "[TRIANGLE] FILTER    [R] FAVORITE    [SQUARE] REFRESH",
     ));
     draw(Text(24, 245, HeaderInk, "[SELECT] DIRECT IP   [O] BACK"));
-    if let Some(addr) = b.focus {
-        let mut ip = [0; 15];
-        let mut endpoint = [0; 21];
-        let host = crate::text::ipv4(addr.ip().octets(), &mut ip).as_bytes();
-        let port = decimal(addr.port(), &mut buf).as_bytes();
-        let n = host.len();
-        let end = n + 1 + port.len();
-        endpoint[..n].copy_from_slice(host);
-        endpoint[n] = b':';
-        endpoint[n + 1..end].copy_from_slice(port);
-        draw(Text(
-            274,
-            245,
-            Label,
-            core::str::from_utf8(&endpoint[..end]).unwrap_or(""),
-        ));
-    }
 }

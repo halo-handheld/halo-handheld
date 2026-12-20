@@ -3,7 +3,7 @@
 use super::input::{Controller, Page, Row};
 use super::network::{Display, Page as NetPage};
 use super::{ArenaRoster, Block, Bots, Lobby, Rules, Seat};
-use crate::{MenuScreen, MenuState, TextField};
+use crate::{MenuScreen, MenuState};
 use halo_net::discovery::ScanProgress;
 use pack_format::campaign::MpMode;
 
@@ -527,15 +527,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     draw(Text(23, 247, Muted, buttons));
 }
 
-fn draw_endpoint(menu: &MenuState, y: i16, draw: &mut impl FnMut(Draw<'_>)) {
-    let mut buf = [0; 15];
-    draw(Text(46, y, Muted, "IP"));
-    draw(Text(76, y, Gold, TextField::ServerIp.value(menu, &mut buf)));
-    draw(Text(294, y, Muted, "PORT"));
-    draw(Text(350, y, Gold, TextField::ServerPort.value(menu, &mut buf)));
-}
-
-fn browser(menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
+fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
     use NetPage::*;
     let rooms = net.page == Rooms;
     let browsing = matches!(net.page, Rooms | Peers);
@@ -579,7 +571,6 @@ fn browser(menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         draw(Focus(36, 111, 444, 135));
         draw(Text(46, 115, Selected, label.text()));
         draw(Text(248, 115, Gold, detail.text()));
-        draw_endpoint(menu, 165, draw);
     } else if browsing && net.rows[0].is_some() {
         for (i, row) in net.rows.iter().enumerate() {
             let Some((label, detail)) = row else { break };
@@ -605,9 +596,6 @@ fn browser(menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             _ => "PLEASE WAIT",
         };
         draw(Text(46, 106, Label, message));
-        if net.dedicated && matches!(net.page, Scanning(_) | Rooms | Connecting) {
-            draw_endpoint(menu, 132, draw);
-        }
         draw(Focus(36, 164, 444, 188));
         draw(Text(46, 167, Selected, if rooms { "SCAN AGAIN" } else { "CANCEL" }));
     }

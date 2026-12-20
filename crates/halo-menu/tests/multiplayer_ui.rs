@@ -317,7 +317,8 @@ fn directory_toggle_filters_and_maximum_label_layout() {
         tap(&mut menu, key);
         check_layout(&menu, None);
         if let Some(bytes) = &ui { check_layout(&menu, Some(bytes)); }
-        assert!(has(&menu, "192.168.100.200:65529"));
+        assert!(!has(&menu, "192.168.100.200"));
+        assert!(!has(&menu, "65529"));
     }
     tap(&mut menu, SELECT);
     assert!(!menu.server.browser.open);

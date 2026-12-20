@@ -636,7 +636,7 @@ mod version_tests {
     use halo_net::lobby::ReleasePhase;
 
     #[test]
-    fn dedicated_browser_keeps_endpoint_visible_through_recovery() {
+    fn dedicated_browser_hides_endpoint_through_recovery() {
         use crate::lobby::view::{draw_frontend, Draw};
         let mut m = MenuState::new(MenuScreen::DedicatedServer, 0, false);
         m.server.endpoint.ip = [192, 168, 100, 254];
@@ -657,7 +657,7 @@ mod version_tests {
                     }
                 }
             });
-            assert_eq!(found, [true; 4], "{progress:?}");
+            assert_eq!(found, [true, false, false, true], "{progress:?}");
         }
         let view = m.network.as_mut().unwrap();
         assert!(view.capture(btn::CIRCLE));
