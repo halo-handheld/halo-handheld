@@ -523,6 +523,7 @@ pub struct OnlineRadio {
     ap_ready: bool,
     probe_retries: u8,
     retry_pending: bool,
+    tx_ok_count: u32,
     rooms: [RoomEntry; MAX_ROOMS],
     room_count: usize,
     peers: [PeerEntry; MAX_PEERS],
@@ -551,6 +552,7 @@ impl OnlineRadio {
             ap_ready: false,
             probe_retries: 0,
             retry_pending: false,
+            tx_ok_count: 0,
             rooms: [RoomEntry::default(); MAX_ROOMS],
             room_count: 0,
             peers: [PeerEntry::default(); MAX_PEERS],
@@ -579,6 +581,7 @@ impl OnlineRadio {
             ap_ready: false,
             probe_retries: 0,
             retry_pending: false,
+            tx_ok_count: 0,
             rooms: [RoomEntry::default(); MAX_ROOMS],
             room_count: 0,
             peers: [PeerEntry::default(); MAX_PEERS],
@@ -603,7 +606,20 @@ impl OnlineRadio {
             },
         };
         if let Some(frame) = encode_client(&msg, &mut buf) {
-            stack.send_raw(frame)?;
+            if let Err(err) = stack.send_raw(frame) {
+                use core::fmt::Write;
+                let mut line = halo_prof::StackBuf::<80>::new();
+                let _ = write!(
+                    line,
+                    "inet tx_fail sent={} ms={} retries={}",
+                    self.tx_ok_count,
+                    now_ms.wrapping_sub(self.since_ms),
+                    self.probe_retries
+                );
+                trace_inet(false, line.as_str());
+                return Err(err);
+            }
+            self.tx_ok_count = self.tx_ok_count.saturating_add(1);
             self.last_tx_ms = now_ms;
         }
         Ok(())

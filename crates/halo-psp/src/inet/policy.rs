@@ -10,9 +10,10 @@ pub fn would_block(errno: i32) -> bool {
 }
 
 pub fn retry_discovery(errno: i32, elapsed: u32, retries: u8) -> bool {
-    // A connected UDP socket can surface an earlier ICMP error on the next
-    // receive. Allow a few fresh probes while Wi-Fi and the route settle.
-    elapsed < 3000 && retries < 4 && matches!(errno, 4 | 105 | 111 | 114 | 115 | 116 | 118)
+    // A connected UDP socket can surface an earlier ICMP or ARP settle error
+    // (`EHOSTDOWN` = 117 on PSP BSD `arpresolve()`) on the next send/receive.
+    // Allow a few fresh probes while Wi-Fi and ARP settle.
+    elapsed < 3000 && retries < 4 && matches!(errno, 4 | 105 | 111 | 114 | 115 | 116 | 117 | 118)
 }
 
 #[cfg(test)]
@@ -32,7 +33,7 @@ mod tests {
         for code in [0, 11, 35, 0x8001000bu32 as i32] {
             assert!(would_block(code));
         }
-        for code in [4, 105, 111, 114, 115, 116, 118] {
+        for code in [4, 105, 111, 114, 115, 116, 117, 118] {
             assert!(!would_block(code));
             assert!(retry_discovery(code, 100, 0));
             assert!(!retry_discovery(code, 100, 4));
