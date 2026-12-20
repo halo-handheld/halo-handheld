@@ -73,6 +73,13 @@ impl<A: Copy + Eq> Admission<A> {
         ))
     }
 
+    pub fn carnage_packet(&mut self, room: &Lobby, stats: crate::lobby::CarnageStats) -> Result<Packet, Error> {
+        let p = self.peer.as_ref().ok_or(Error::NotAdmitted)?;
+        if !stats.valid() { return Err(Error::Fields); }
+        let (session, attempt) = (p.session, p.attempt);
+        Ok(self.reply(session, attempt, room.revision(), Message::Carnage(stats)))
+    }
+
     pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
         let p = self.peer?;
         (p.reservation.is_none() && ticket.seat == Seat::Host && ticket.attempt == p.attempt

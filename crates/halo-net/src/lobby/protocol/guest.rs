@@ -280,6 +280,13 @@ impl<A: Copy + Eq> Guest<A> {
                     return Err(Error::StaleRevision);
                 }
             }
+            Message::Carnage(stats) if self.phase == Phase::Joined => {
+                if !stats.valid() { return Err(Error::Fields); }
+                room.set_carnage(stats);
+                self.last_host_sequence = Some(pkt.sequence);
+                self.last_rx = now;
+                return Ok(None);
+            }
             _ => return Err(Error::WrongDirection),
         }
         self.revision = pkt.revision;

@@ -428,6 +428,85 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
     draw(Text(30, 247, Muted, "[O] CANCEL"));
 }
 
+fn carnage(room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
+    let r = room.rules();
+    let Some(st) = room.carnage() else { return };
+    let team_mode = r.mode == MpMode::TeamSlayer;
+    draw(Header("POST-GAME CARNAGE REPORT"));
+    draw(Panel(20, 44, 460, 72));
+    let mut bbuf = [0u8; 32];
+    let roster_opt = room.arena_roster();
+    let banner = if team_mode {
+        let (red, blue) = st.team_scores();
+        let prefix = if st.winner == 0 { "RED WINS" } else { "BLUE WINS" };
+        format_score(&mut bbuf, prefix, red, blue)
+    } else {
+        let wi = (st.winner as usize).min(5);
+        let name = roster_opt
+            .as_ref()
+            .map_or("PLAYER", |ar| ar.slots[wi].as_str());
+        format_arena_winner(&mut bbuf, name, st.kills[wi])
+    };
+    draw(Text(32, 51, Gold, banner));
+    draw(Text(320, 51, Ink::Header, map_name(r)));
+
+    draw(Panel(20, 78, 460, 212));
+    draw(Text(30, 84, Ink::Header, "#"));
+    draw(Text(54, 84, Ink::Header, "PLAYER"));
+    draw(Text(214, 84, Ink::Header, if team_mode { "TEAM" } else { "MODE" }));
+    draw(Text(294, 84, Ink::Header, "K"));
+    draw(Text(346, 84, Ink::Header, "D"));
+    draw(Text(402, 84, Ink::Header, "+/-"));
+
+    let order = st.sorted_seats();
+    let n = (st.count as usize).min(6);
+    let my_seat = roster_opt.as_ref().map(|ar| ar.local_seat as usize);
+    let mut nbuf = [0u8; 15];
+    for (rank, &seat) in order[..n].iter().enumerate() {
+        let y = 104 + (rank as i16) * 17;
+        let is_me = my_seat == Some(seat);
+        if is_me {
+            draw(Focus(26, y - 2, 454, y + 14));
+        }
+        let rk = [b'1' + rank as u8];
+        draw(Text(30, y, if is_me { Gold } else { Muted }, core::str::from_utf8(&rk).unwrap_or("")));
+        let pname = roster_opt
+            .as_ref()
+            .map_or("PLAYER", |ar| ar.slots[seat].as_str());
+        draw(Text(54, y, if is_me { Selected } else { Label }, pname));
+        let tlabel = if team_mode {
+            if st.team(seat) == 1 { "BLUE" } else { "RED" }
+        } else {
+            "FFA"
+        };
+        draw(Text(214, y, Muted, tlabel));
+        draw(Text(294, y, Label, crate::text::decimal(st.kills[seat], &mut nbuf)));
+        draw(Text(346, y, Label, crate::text::decimal(st.deaths[seat], &mut nbuf)));
+        let diff = st.kills[seat] as i32 - st.deaths[seat] as i32;
+        let mut dbuf = [0u8; 8];
+        let dtxt = {
+            let mut idx = 0usize;
+            if diff > 0 { dbuf[idx] = b'+'; idx += 1; }
+            else if diff < 0 { dbuf[idx] = b'-'; idx += 1; }
+            let mut v = diff.unsigned_abs();
+            let mut tmp = [0u8; 6];
+            let mut k = 0usize;
+            if v == 0 { tmp[0] = b'0'; k = 1; }
+            else {
+                while v > 0 && k < tmp.len() { tmp[k] = b'0' + (v % 10) as u8; v /= 10; k += 1; }
+            }
+            while k > 0 { k -= 1; dbuf[idx] = tmp[k]; idx += 1; }
+            core::str::from_utf8(&dbuf[..idx]).unwrap_or("0")
+        };
+        let dcol = if diff > 0 { Ink::Good } else if diff < 0 { Ink::Slow } else { Muted };
+        draw(Text(402, y, dcol, dtxt));
+    }
+
+    draw(Panel(20, 218, 460, 240));
+    draw(Text(30, 223, Gold, "FINAL STANDINGS"));
+    draw(Text(23, 247, Muted, "[X] / [O] CONTINUE TO LOBBY"));
+}
+
 fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Header("MATCH RULES"));
     draw(Panel(20, 44, 308, 200));
@@ -488,6 +567,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     }
     let (hint, buttons) = match c.page() {
         Page::ConfirmLeave => return confirm_leave(c, &mut draw),
+        Page::Carnage => return carnage(state, &mut draw),
         Page::Room => {
             room(state, c, menu.network.as_ref(), &mut draw);
             let reason = if menu.network.is_none() {
@@ -691,5 +771,49 @@ mod arena_tests {
         room.set_arena_roster(Some(ar));
         assert!(has(&menu, "TEAM   < BLUE >"));
         assert!(!has(&menu, "BALANCE TEAMS TO START"));
+    }
+
+    #[test]
+    fn carnage_report_sorts_standings_and_dismisses_to_lobby() {
+        use crate::lobby::CarnageStats;
+        use pack_format::InputTick;
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.page = NetPage::Room;
+        disp.dedicated = true;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: 1, ..ArenaRoster::EMPTY }));
+        let stats = CarnageStats {
+            round_seq: 1,
+            count: 2,
+            winner: 1,
+            team_mask: 0,
+            kills: [8, 15, 0, 0, 0, 0],
+            deaths: [15, 8, 0, 0, 0, 0],
+        };
+        room.set_carnage(stats);
+        assert_eq!(&stats.sorted_seats()[..2], &[1, 0]);
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+
+        // First tick opens the PGCR automatically.
+        menu.update_lobby(InputTick::default());
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Carnage);
+        let mut saw_title = false;
+        let mut saw_plus = false;
+        draw_frontend(&menu, |cmd| {
+            match cmd {
+                Draw::Header(s) if s.contains("POST-GAME CARNAGE REPORT") => saw_title = true,
+                Draw::Text(_, _, _, s) if s == "+7" => saw_plus = true,
+                _ => {}
+            }
+        });
+        assert!(saw_title && saw_plus);
+
+        // Press CROSS to dismiss back to lobby room.
+        menu.update_lobby(InputTick { buttons: halo_sim::controls::btn::CROSS, ..InputTick::default() });
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
     }
 }

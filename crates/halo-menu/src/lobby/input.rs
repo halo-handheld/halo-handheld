@@ -12,6 +12,7 @@ pub enum Page {
     Room,
     Rules,
     ConfirmLeave,
+    Carnage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,7 @@ impl Controller {
                 (Seat::Guest, false) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
+            Page::Carnage => &[Back],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
                 (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Apply, Back],
                 (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Apply, Back],
@@ -137,6 +139,7 @@ impl Controller {
             }
             Page::Rules => self.room_page(Row::Rules),
             Page::ConfirmLeave => self.room_page(Row::Ready),
+            Page::Carnage => self.room_page(Row::Ready),
         }
         Effect::Back
     }
@@ -165,6 +168,18 @@ impl Controller {
             if self.cursor >= max {
                 self.cursor = max.saturating_sub(1);
             }
+        }
+        if room.take_carnage_pending() && !room.loading() {
+            self.page = Page::Carnage;
+            self.cursor = 0;
+        }
+        if self.page == Page::Carnage {
+            let press = self.pad.pressed(input.buttons, input.lx, input.ly, true);
+            if press & (btn::CROSS | btn::CIRCLE | btn::START) != 0 {
+                self.room_page(Row::Ready);
+                return Effect::Back;
+            }
+            return Effect::None;
         }
         let held = self.pad.prev_buttons;
         let press = self.pad.pressed(input.buttons, input.lx, input.ly, true);

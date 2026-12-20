@@ -89,6 +89,72 @@ impl ArenaRoster {
     }
 }
 
+/// Compact post-game carnage report stats (wire-exact, 31 bytes) for `MP-3A.02`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarnageStats {
+    pub round_seq: u32,
+    pub count: u8,
+    pub winner: u8,
+    pub team_mask: u8,
+    pub kills: [u16; MAX_ARENA_PLAYERS],
+    pub deaths: [u16; MAX_ARENA_PLAYERS],
+}
+
+impl CarnageStats {
+    pub fn valid(&self) -> bool {
+        self.round_seq != 0
+            && (2..=MAX_ARENA_PLAYERS as u8).contains(&self.count)
+            && (self.team_mask >> self.count) == 0
+            && self.winner < MAX_ARENA_PLAYERS as u8
+            && self.kills[self.count as usize..].iter().all(|&v| v == 0)
+            && self.deaths[self.count as usize..].iter().all(|&v| v == 0)
+    }
+
+    pub fn team(&self, seat: usize) -> u8 {
+        if seat < self.count as usize && (self.team_mask & (1 << seat)) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn team_scores(&self) -> (u16, u16) {
+        let mut red = 0u16;
+        let mut blue = 0u16;
+        for i in 0..self.count as usize {
+            if (self.team_mask & (1 << i)) != 0 {
+                blue = blue.saturating_add(self.kills[i]);
+            } else {
+                red = red.saturating_add(self.kills[i]);
+            }
+        }
+        (red, blue)
+    }
+
+    /// Returns seat indices `0..count` sorted by kills desc, then deaths asc.
+    pub fn sorted_seats(&self) -> [usize; MAX_ARENA_PLAYERS] {
+        let n = (self.count as usize).min(MAX_ARENA_PLAYERS);
+        let mut order = [0, 1, 2, 3, 4, 5];
+        for i in 1..n {
+            let key = order[i];
+            let (kk, kd) = (self.kills[key], self.deaths[key]);
+            let mut j = i;
+            while j > 0 {
+                let prev = order[j - 1];
+                let (pk, pd) = (self.kills[prev], self.deaths[prev]);
+                if pk < kk || (pk == kk && pd > kd) {
+                    order[j] = prev;
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            order[j] = key;
+        }
+        order
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seat {
     Host,
@@ -160,6 +226,9 @@ pub struct Lobby {
     ready: [bool; 2],
     profiles: [PlayerProfile; 2],
     arena_roster: Option<ArenaRoster>,
+    carnage: Option<CarnageStats>,
+    carnage_seen: u32,
+    carnage_pending: bool,
     team_request: Option<u8>,
     loading: bool,
     barrier: Option<load::Barrier>,
@@ -176,6 +245,9 @@ impl Lobby {
             ready: [false; 2],
             profiles: [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT],
             arena_roster: None,
+            carnage: None,
+            carnage_seen: 0,
+            carnage_pending: false,
             team_request: None,
             loading: false, barrier: None, failure: None, result: None,
         }
@@ -191,6 +263,17 @@ impl Lobby {
     pub fn arena_roster(&self) -> Option<ArenaRoster> { self.arena_roster }
     pub fn set_arena_roster(&mut self, roster: Option<ArenaRoster>) {
         self.arena_roster = roster;
+    }
+    pub fn carnage(&self) -> Option<CarnageStats> { self.carnage }
+    pub fn set_carnage(&mut self, stats: CarnageStats) {
+        if stats.round_seq != self.carnage_seen {
+            self.carnage_seen = stats.round_seq;
+            self.carnage_pending = true;
+        }
+        self.carnage = Some(stats);
+    }
+    pub fn take_carnage_pending(&mut self) -> bool {
+        core::mem::take(&mut self.carnage_pending)
     }
     pub fn request_team(&mut self, team: u8) {
         if team <= 1 && !self.loading {

@@ -14,7 +14,7 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{ArenaRoster, Bots, GameVersion, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
+use super::{ArenaRoster, Bots, CarnageStats, GameVersion, LoadFailure, LoadStage, Rules, MAX_ARENA_PLAYERS};
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
@@ -68,6 +68,8 @@ pub enum Message {
     },
     /// Guest request to switch team in a Team Slayer lobby (`0` = Red, `1` = Blue).
     SwitchTeam(u8),
+    /// Server-to-guest post-game carnage report (`MP-3A.02`).
+    Carnage(CarnageStats),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +208,22 @@ impl Packet {
                 data[0] = team;
                 (12, 1)
             }
+            Message::Carnage(stats) => {
+                if !stats.valid() { return Err(Error::Fields); }
+                data[..4].copy_from_slice(&stats.round_seq.to_le_bytes());
+                data[4] = stats.count;
+                data[5] = stats.winner;
+                data[6] = stats.team_mask;
+                for (i, &k) in stats.kills.iter().enumerate() {
+                    let off = 7 + i * 2;
+                    data[off..off + 2].copy_from_slice(&k.to_le_bytes());
+                }
+                for (i, &d) in stats.deaths.iter().enumerate() {
+                    let off = 19 + i * 2;
+                    data[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                }
+                (13, 31)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -322,7 +340,25 @@ impl Packet {
             }
             (12, 1) if data[0] <= 1 => Message::SwitchTeam(data[0]),
             (12, 1) => return Err(Error::Fields),
-            (1..=12, _) => return Err(Error::Length),
+            (13, 31) => {
+                let mut kills = [0u16; MAX_ARENA_PLAYERS];
+                let mut deaths = [0u16; MAX_ARENA_PLAYERS];
+                for i in 0..MAX_ARENA_PLAYERS {
+                    kills[i] = u16::from_le_bytes([data[7 + i * 2], data[8 + i * 2]]);
+                    deaths[i] = u16::from_le_bytes([data[19 + i * 2], data[20 + i * 2]]);
+                }
+                let stats = CarnageStats {
+                    round_seq: word(24),
+                    count: data[4],
+                    winner: data[5],
+                    team_mask: data[6],
+                    kills,
+                    deaths,
+                };
+                if !stats.valid() { return Err(Error::Fields); }
+                Message::Carnage(stats)
+            }
+            (1..=13, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

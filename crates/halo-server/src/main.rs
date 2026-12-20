@@ -95,6 +95,8 @@ struct Arena {
     last_roster_resend_ms: u32,
     last_winner: u8,
     last_kills: [u16; MAX_PLAYERS],
+    carnage_seq: u32,
+    last_carnage: Option<CarnageStats>,
 }
 
 impl Arena {
@@ -1105,6 +1107,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         last_roster_resend_ms: 0,
         last_winner: u8::MAX,
         last_kills: [0; MAX_PLAYERS],
+        carnage_seq: 0,
+        last_carnage: None,
         seed: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1249,6 +1253,16 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                 let n = g.player_count();
                 let tmask = g.team_mask();
                 arena.last_winner = res.winner;
+                arena.carnage_seq = arena.carnage_seq.wrapping_add(1).max(1);
+                let stats = CarnageStats {
+                    round_seq: arena.carnage_seq,
+                    count: n as u8,
+                    winner: res.winner,
+                    team_mask: tmask,
+                    kills: res.kills,
+                    deaths: res.deaths,
+                };
+                arena.last_carnage = stats.valid().then_some(stats);
                 if rules.mode == MpMode::TeamSlayer {
                     let mut teams = [0u16; MAX_PLAYERS];
                     for r in 0..n {
@@ -1263,6 +1277,11 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     if let (Some(slot), Some(t)) = (arena.round_seats[r], g.tickets[r]) {
                         if let Some(c) = arena.clients[slot].as_mut() {
                             c.lobby.finish_arena_round(t);
+                            if let Some(st) = arena.last_carnage {
+                                if let Ok(pkt) = c.admission.carnage_packet(&c.lobby, st) {
+                                    c.reply(&arena.socket, pkt);
+                                }
+                            }
                         }
                     }
                 }
@@ -1360,6 +1379,8 @@ mod tests {
             last_roster_resend_ms: 0,
             last_winner: u8::MAX,
             last_kills: [0; MAX_PLAYERS],
+            carnage_seq: 0,
+            last_carnage: None,
             clients: core::array::from_fn(|_| None),
             max_players,
             last_discovery: None,
