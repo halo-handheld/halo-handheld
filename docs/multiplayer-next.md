@@ -109,19 +109,29 @@ ALL             SLAYER          [X] JOIN LOBBY
 
 ### Phase 3 · Online Arena Gameplay Completeness
 - [x] **Real player callsigns in MP kill feed & personal kill/death banners** (fixed in `crates/halo-psp/src/hud.rs` & `crates/halo-sim/src/multiplayer/network.rs` — replaces hardcoded `Master Chief` / `Host` / `Guest` / bot names with actual Player Profile callsigns across Local Practice, Ad Hoc, and Dedicated Arena).
-- [ ] **Synced Vehicles on Blood Gulch:** Add compact Warthog + Ghost state (~32 B/vehicle for up to 4 vehicles) inside `ArenaSnapshot` while staying under the `1,200 B` UDP ceiling.
-- [ ] **Map Rotation & Team Switching:** Add `--rotate beavercreek,bloodgulch,hangemhigh` (auto-cycling or post-match lobby vote) and a `SWITCH TEAM` lobby button in Team Slayer.
-- [ ] **AFK Auto-Kick:** Release seats after ~90s of zero input so idle players don't hold public slots.
+### Phase 3A · Lobbies and rematches
+
+- [ ] **MP-3A.01 · Team switching.** Add Switch Team to the Team Slayer lobby. Show the resulting teams before ready-up, prevent overfilled teams, and test 1v1, 2v2 and 3v3. Keep a two-person match playable without bots.
+- [ ] **MP-3A.02 · Post-game report.** Show the winner, team totals, kills and deaths. Add assists and accuracy once the server can supply reliable counts. Check that each player sees the same final scores.
+- [ ] **MP-3A.03 · Keep the group together through map changes.** Extend the existing return-to-lobby flow. Keep connected players, callsigns and team choices when the next map loads. Reset scores and readiness. Verify a full round on Battle Creek followed by Blood Gulch without returning to the browser. If a map is missing, keep the group in the lobby and offer a compatible map.
+- [ ] **MP-3A.04 · Map voting.** Offer installed maps with thumbnails and a replay choice. Use the server rotation when nobody votes or a vote ties. Test a player leaving mid-vote.
+- [ ] **MP-3A.05 · Idle seats.** Warn idle players before releasing a seat after roughly 90 seconds of inactivity. Exclude loading and post-game screens.
+- [ ] **MP-3A.06 · PSP playtest.** Run the full report, vote, load and rematch sequence on PSP and PPSSPP. Check memory use and frame pacing across repeated map changes.
 
 ### Phase 3B Directory domain and DNS
 
 **Required before the first public multiplayer build.** Private tests can continue with numeric IPv4 addresses. Players should be able to find the directory after a hosting move without installing another EBOOT or editing a file.
 
 - [ ] **3B.1 · Choose the domain.** Register a domain or use one already owned. Point a stable hostname such as `master.example.com` at the directory’s public IPv4 address with a DNS A record. Document the owner, renewal and rollback steps. The example is a placeholder.
-- [ ] **3B.2 · Add portable resolution.** Keep hostname, port, timeout and retry logic in `halo-net`. Provide a non-blocking PSP resolver adapter that can be replaced on Vita and 3DS. Keep navigation and cancellation responsive while DNS is slow.
+- [ ] **3B.2 · Add portable resolution.** Keep hostname, port, timeout and retry logic in `halo-net`. Implement non-blocking resolution on PSP and test it in PPSSPP. Keep navigation and cancellation responsive while DNS is slow.
 - [ ] **3B.3 · Configure discovery.** Ship the chosen hostname and UDP port `27450` as the default. Let `master.txt` override it with a hostname or numeric IPv4 and port. Preserve Direct IP and LAN discovery during DNS outages. With discovery disabled, hide the browser and send no discovery DNS queries or probes.
 - [ ] **3B.4 · Handle outages and moves.** Respect DNS TTLs. Cache the last verified directory address per hostname and port for a bounded fallback period. Retry DNS after expiry and after a failed connection. Have long-running game servers re-resolve `--master` so heartbeats follow a directory move.
 - [ ] **3B.5 · Prove migration and rollback.** On a physical PSP and PPSSPP on separate networks, start with no `master.txt`, discover a laptop-hosted game, confirm a live ping and join. Move the DNS record to a second directory, wait for the TTL to expire and repeat with the same clients and running game server. Switch back and verify recovery. Test a cold DNS failure, cached fallback, expired cache, manual override and discovery off. Record results before Phase 4 sign-off.
+
+### Phase 3C · Combat and vehicles
+
+- [ ] Check hit registration, weapon pickups, grenade timing, respawns and spawn safety under latency and packet loss.
+- [ ] Synchronize Warthogs and Ghosts on Blood Gulch. Test seat changes, passengers, damage and late joins while keeping snapshots within 1,200 bytes.
 
 ### Phase 4 · Public Launch Security & Ops Hardening
 - [ ] **UDP DoS & Spoofing Hardening:** Stateless return-address cookie before seat reservation, per-IP packet/join rate limits, and bounded reply amplification caps in `halo-server` & `halo-directory`.
@@ -129,5 +139,19 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [ ] **Public Release Cutoff:** Complete [Phase 3B](#phase-3b-directory-domain-and-dns) and a clean 72-hour soak test across real PSPs on separate networks before cutting the first public release. Then unlock future version increments past `ALPHA 1.0.0`.
 
 ### Phase 5 · Post-Launch Modes & Maps
-- [ ] **Objective Modes:** 3v3 **Capture the Flag** (Blood Gulch) and **King of the Hill / Oddball**.
-- [ ] **Additional Halo CE MP Maps:** Sidewinder, Chill Out, Wizard, Damnation.
+Limit the next expansion to three objective modes, each with a separate playtest.
+
+1. **Capture the Flag** on Blood Gulch. Verify flag pickup, drops, returns and team scoring.
+2. **King of the Hill.** Verify uncontested scoring, contested time and hill changes.
+3. **Oddball.** Verify carrier time, drops, recovery and late joins.
+
+- [ ] **Additional maps.** Evaluate Sidewinder, Chill Out, Wizard and Damnation separately from the mode work.
+
+### Phase 6 · Profiles and communication
+
+- [ ] **Expand Player Profile.** Preserve existing callsigns and FFA colors. Add an emblem picker and preview, show the emblem in the lobby and post-game report, and keep team colors readable. Test existing saves and older clients.
+- [ ] **Quick Chat proposal.** Open Start → Quick Chat. Use the D-pad within that menu to highlight a preset, X to send and resume, and Circle to cancel. Keep gameplay bindings intact. Send tactical messages to teammates and offer social messages in FFA. Test accidental inputs on return to play, message cooldowns and the 480×272 layout. Online play continues while the menu is open.
+
+### Deferred · No release date
+
+Password-protected servers, lowest-ping Quick Join, custom games and saved presets, friends lists and recent players remain outside the current release plan.
