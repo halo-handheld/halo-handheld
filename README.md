@@ -38,29 +38,85 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 ---
 
-## Quick Start
+## System Requirements
 
-> **New here or non-technical?** Read the simple step-by-step **[Beginner Build Guide](docs/HOW_TO_BUILD.md)** and run **`./setup.sh`**! It checks your tools, verifies your legal original Xbox Halo CE `.map` files, converts them for PSP, and builds `EBOOT.PBP` into `dist/HALO/` automatically.
+### Hardware / Emulator
+- **PSP Model:** **PSP-2000, PSP-3000, or PSP Go** (**64 MB RAM required** — original PSP-1000 has 32 MB RAM and is not supported).
+- **Or Emulator:** **PPSSPP** with **Settings → System → PSP Model** set to **PSP-2000/3000**.
+- **Game Files:** Your own legally obtained **original Xbox *Halo: Combat Evolved* (version 5)** `.map` files.
 
-### 1. Easy All-in-One Setup (Recommended)
+### Online Multiplayer Requirements (Real PSP)
+- **Custom Firmware:** **ARK-4** — https://github.com/PSP-Archive/ARK-4
+- **WPA2 Patch Enabled:** Required to connect to modern routers. Recent ARK-4 builds include the WPA2 patch built in (enable **WPA2** in **ARK-4 CFW Settings**, or add `always, wpa2, on` to `SETTINGS.TXT` — see https://github.com/PSP-Archive/ARK-4).
+- **Proven Wi-Fi / Router Connectivity:** Your PSP must connect to a **2.4 GHz** Wi-Fi network (802.11b/g compatible, WPA2-PSK AES) and pass **XMB → Settings → Network Settings → Infrastructure Mode → Test Connection** before launching the game. *(Original PSP hardware cannot see 5 GHz Wi-Fi.)*
+
+---
+
+## Quick Start (Build Your Own `EBOOT.PBP`)
+
+> **Non-technical or first time?** Follow the full plain-English **[Beginner Build Guide](docs/HOW_TO_BUILD.md)**! Every tester builds their own `EBOOT.PBP` and map packs locally from their own legal copy of Xbox *Halo: Combat Evolved*.
+
+### Step 1: Install Build Tools (Choose Your OS)
+
+#### macOS
 ```bash
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# Close and reopen Terminal, then run:
+cargo install cargo-psp
+```
+Install **PSPDEV** from https://pspdev.github.io/installation.html and make sure `pspdev/bin` is on your `PATH`.
+
+#### Linux (Ubuntu / Debian)
+```bash
+sudo apt update && sudo apt install -y build-essential git python3 pkg-config curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# Close and reopen Terminal, then run:
+cargo install cargo-psp
+```
+Install **PSPDEV** from https://pspdev.github.io/installation.html and add `export PATH="$PSPDEV/bin:$PATH"` to your `~/.bashrc`.
+
+#### Windows 10 / 11 (via WSL2 Ubuntu)
+1. Open **PowerShell as Administrator** and run:
+   ```powershell
+   wsl --install
+   ```
+2. Restart your PC, open the **Ubuntu** app from the Start menu, and follow the **Linux (Ubuntu / Debian)** commands above.
+
+### Step 2: Convert Your Maps & Generate `EBOOT.PBP`
+```bash
+git clone https://github.com/halo-handheld/halo-handheld.git
+cd halo-handheld
 ./setup.sh
 ```
-This builds `halo-cook`, converts your own legal original Xbox Halo CE (version 5) `.map` files into `dist/HALO/packs/`, builds `EBOOT.PBP`, and (on macOS) even offers to copy it straight to your PSP.
-See [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) for simple instructions, Windows (WSL2) steps, and troubleshooting.
+The script will ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and compile `EBOOT.PBP` into **`dist/HALO/`**.
+*(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, and `hangemhigh.map`.)*
 
-### 2. Run Host Tests
-```bash
-cargo test --workspace --exclude halo-psp
-```
+### Step 3: Copy & Paste the Game onto Your PSP
+1. Connect your PSP via USB (**XMB → Settings → USB Connection**).
+2. Open your PSP's Memory Stick and go to **`PSP/GAME/`**.
+3. Copy and paste the entire **`dist/HALO`** folder into **`PSP/GAME/`** so it looks like this:
+   ```text
+   PSP/
+     GAME/
+       HALO/
+         EBOOT.PBP
+         master.txt      <-- optional: put your server browser HOST:27450 here
+         packs/
+           ui/
+           beavercreek/
+           bloodgulch/
+           hangemhigh/
+   ```
+4. Safely eject your PSP, then launch **Game → Memory Stick → Halo Handheld**.
 
-### 3. Build PSP Client (`EBOOT.PBP`)
-Requires `pspdev` / `rust-psp` (`cargo-psp`):
-```bash
-./tools/build-eboot.sh
-```
+*(On **PPSSPP**, copy the `HALO` folder to `~/.config/ppsspp/PSP/GAME/HALO` on macOS/Linux or `Documents\PPSSPP\PSP\GAME\HALO` on Windows.)*
 
-### 4. Build & Run Dedicated Server (`halo-server`) — *Optional, Not Needed to Play*
+### Developer Commands
+- **Run Host Tests:** `cargo test --workspace --exclude halo-psp`
+- **Build `EBOOT.PBP` only:** `./tools/build-eboot.sh`
+
+### Optional: Build & Run Your Own Dedicated Server (`halo-server`) — *Not Needed to Play*
 > **Players do NOT need this step!** You only need this if you want to **host your own online multiplayer server** (e.g., on a PC or cloud VPS). To play the game or join existing servers, stop after Step 1 (`./setup.sh`).
 
 ```bash

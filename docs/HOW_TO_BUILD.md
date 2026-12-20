@@ -19,16 +19,18 @@ No coding experience is needed. Just copy and paste the commands one step at a t
 
 ---
 
-## What you need first
+## System Requirements
 
-- A legal copy of **original Xbox *Halo: Combat Evolved*** (specifically **Xbox version 5** `.map` files — the PC version will **not** work).
-- A **computer** running:
-  - **macOS**, or
-  - **Linux** (Ubuntu recommended), or
-  - **Windows 10/11** using **WSL2 (Ubuntu)** (free from the Microsoft Store).
-- About **2 GB of free disk space** and **15–20 minutes** (mostly waiting for tools to install the first time).
-- To play: either a **PSP-2000, PSP-3000, or PSP Go** with custom firmware (and **64 MB RAM / High Memory** mode), or the free **PPSSPP** emulator on your computer/phone.
-  - *Note: Original PSP-1000 only has 32 MB RAM and is not supported.*
+### Hardware & Files
+- **PSP Model:** **PSP-2000, PSP-3000, or PSP Go** (**64 MB RAM required** — original PSP-1000 only has 32 MB RAM and is not supported).
+- **Or Emulator:** Free **PPSSPP** emulator with **Settings → System → PSP Model** set to **PSP-2000/3000**.
+- **Game Data:** A legal copy of **original Xbox *Halo: Combat Evolved*** (**Xbox version 5** `.map` files — the PC version will **not** work).
+- **Computer:** **macOS**, **Linux**, or **Windows 10/11** (using free **WSL2 Ubuntu**), with ~2 GB free disk space and ~15–20 minutes for first-time tool setup.
+
+### Online Multiplayer Requirements (Real PSP)
+- **Custom Firmware:** **ARK-4** — https://github.com/PSP-Archive/ARK-4
+- **WPA2 Patch Enabled:** Built directly into recent ARK-4 builds — turn **WPA2** ON in **ARK-4 CFW Settings** (or add `always, wpa2, on` to `SETTINGS.TXT` — see https://github.com/PSP-Archive/ARK-4).
+- **Proven 2.4 GHz Wi-Fi / Router Connectivity:** Your PSP must already connect to a **2.4 GHz** Wi-Fi network (802.11b/g compatible, WPA2-PSK AES) and pass **XMB → Settings → Network Settings → Infrastructure Mode → Test Connection**. *(PSP hardware cannot see 5 GHz Wi-Fi.)*
 
 ---
 
@@ -101,10 +103,9 @@ export PATH="$PSPDEV/bin:$PATH"
 
 Download/clone this repository:
 ```bash
-git clone <REPO_URL>
+git clone https://github.com/halo-handheld/halo-handheld.git
 cd halo-handheld
 ```
-*(Replace `<REPO_URL>` with the link to this GitHub repository.)*
 
 Now run the easy setup script:
 ```bash
