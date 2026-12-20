@@ -30,6 +30,13 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                 thumbs.push((x, y, r, b));
                 return;
             }
+            Draw::Emblem(cx, cy, _, _) => {
+                let (x, y, r, b) = (cx - 5, cy - 5, cx + 5, cy + 5);
+                assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
+                assert!(panels.iter().any(|&(l, t, pr, pb)| x >= l && y >= t && r <= pr && b <= pb),
+                        "emblem outside panel: {x}..{r}, {y}..{b}");
+                return;
+            }
             Draw::Panel(x, y, r, b) | Draw::Focus(x, y, r, b) => {
                 assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
                 if matches!(item, Draw::Focus(..)) {

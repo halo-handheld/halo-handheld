@@ -275,6 +275,13 @@ pub unsafe fn draw_menu(
                 Draw::Panel(x, y, right, bottom) => draw_halo_panel(x, y, right, bottom),
                 Draw::Focus(x, y, right, bottom) => draw_selection_bar(x, y, right, bottom),
                 Draw::MapThumb(x, y, right, bottom, mid) => draw_map_thumb(x, y, right, bottom, mid),
+                Draw::Emblem(cx, cy, emblem_id, color_idx) => {
+                    use pack_format::campaign::{MP_COLOR_ABGR, MP_COLOR_COUNT};
+                    let armor = MP_COLOR_ABGR[(color_idx as usize) % MP_COLOR_COUNT];
+                    begin_2d();
+                    draw_profile_emblem(cx, cy, 5, emblem_id, armor);
+                    end_2d();
+                }
                 Draw::Text(x, y, ink, text) | Draw::Column(x, y, _, ink, text) => {
                     let text = if let Draw::Column(_, _, w, _, _) = item {
                         halo_menu::lobby::view::fit_column(text, w, |s| measure_text(s, false))
@@ -354,47 +361,7 @@ pub unsafe fn draw_menu(
             draw_rect(320, 82, 444, 138, armor_abgr & 0x00FF_FFFF | 0x5800_0000);
             draw_rect(320, 82, 330, 138, armor_abgr);
             // Crisp geometric emblem preview centered inside the badge card
-            let (ex, ey) = (386i16, 110i16);
-            match eidx {
-                0 => { // RING
-                    draw_rect(ex - 16, ey - 16, ex + 16, ey + 16, 0xFFFF_FFFF);
-                    draw_rect(ex - 10, ey - 10, ex + 10, ey + 10, 0xD820_1006);
-                }
-                1 => { // VISOR
-                    draw_rect(ex - 18, ey - 10, ex + 18, ey + 10, 0xFF40_C8FF);
-                    draw_rect(ex - 14, ey - 6, ex + 14, ey + 2, 0xFFFF_FFFF);
-                }
-                2 => { // SHIELD
-                    draw_rect(ex - 14, ey - 16, ex + 14, ey + 6, 0xFFFF_FFFF);
-                    draw_rect(ex - 8, ey + 6, ex + 8, ey + 16, 0xFFFF_FFFF);
-                    draw_rect(ex - 8, ey - 10, ex + 8, ey + 4, armor_abgr);
-                }
-                3 => { // STAR
-                    draw_rect(ex - 4, ey - 18, ex + 4, ey + 18, 0xFF40_EEFF);
-                    draw_rect(ex - 18, ey - 4, ex + 18, ey + 4, 0xFF40_EEFF);
-                    draw_rect(ex - 10, ey - 10, ex + 10, ey + 10, 0xFFFF_FFFF);
-                }
-                4 => { // CROSS
-                    draw_rect(ex - 5, ey - 16, ex + 5, ey + 16, 0xFFFF_FFFF);
-                    draw_rect(ex - 16, ey - 5, ex + 16, ey + 5, 0xFFFF_FFFF);
-                }
-                5 => { // CHEVRON
-                    draw_rect(ex - 16, ey - 8, ex + 16, ey - 2, 0xFFFF_FFFF);
-                    draw_rect(ex - 10, ey - 2, ex + 10, ey + 4, 0xFFFF_FFFF);
-                    draw_rect(ex - 4, ey + 4, ex + 4, ey + 10, 0xFFFF_FFFF);
-                }
-                6 => { // SKULL
-                    draw_rect(ex - 12, ey - 14, ex + 12, ey + 6, 0xFFFF_FFFF);
-                    draw_rect(ex - 8, ey + 6, ex + 8, ey + 14, 0xFFFF_FFFF);
-                    draw_rect(ex - 7, ey - 6, ex - 2, ey, 0xD820_1006);
-                    draw_rect(ex + 2, ey - 6, ex + 7, ey, 0xD820_1006);
-                }
-                _ => { // TARGET
-                    draw_rect(ex - 16, ey - 16, ex + 16, ey + 16, 0xFFFF_FFFF);
-                    draw_rect(ex - 12, ey - 12, ex + 12, ey + 12, 0xD820_1006);
-                    draw_rect(ex - 5, ey - 5, ex + 5, ey + 5, 0xFF40_EEFF);
-                }
-            }
+            draw_profile_emblem(386, 110, 16, eidx as u8, armor_abgr);
             end_2d();
             let pw = measure_text(name, true);
             if pw <= 150 {
@@ -805,5 +772,57 @@ pub unsafe fn draw_menu(
         }
 
         MenuScreen::None => {}
+    }
+}
+
+/// Draw a scalable geometric Spartan emblem centered at `(cx, cy)` with half-size `h`.
+/// Shared between the `SPARTAN ID` profile card (`h=16`) and multiplayer lobby rows (`h=5`).
+unsafe fn draw_profile_emblem(cx: i16, cy: i16, h: i16, emblem_id: u8, armor_abgr: u32) {
+    let s = (h / 3).max(1);
+    let inner = (h * 5 / 8).max(1);
+    // Subtle dark backing badge for crisp legibility on lobby rows
+    if h <= 6 {
+        draw_rect(cx - h - 1, cy - h - 1, cx + h + 1, cy + h + 1, armor_abgr);
+        draw_rect(cx - h, cy - h, cx + h, cy + h, 0xD820_1006);
+    }
+    match emblem_id % 8 {
+        0 => { // RING
+            draw_rect(cx - h, cy - h, cx + h, cy + h, 0xFFFF_FFFF);
+            draw_rect(cx - inner, cy - inner, cx + inner, cy + inner, 0xD820_1006);
+        }
+        1 => { // VISOR
+            draw_rect(cx - h, cy - inner, cx + h, cy + inner, 0xFF40_C8FF);
+            draw_rect(cx - inner, cy - s, cx + inner, cy + 1, 0xFFFF_FFFF);
+        }
+        2 => { // SHIELD
+            draw_rect(cx - inner, cy - h, cx + inner, cy + s, 0xFFFF_FFFF);
+            draw_rect(cx - s, cy + s, cx + s, cy + h, 0xFFFF_FFFF);
+            draw_rect(cx - s, cy - inner, cx + s, cy + 1, armor_abgr);
+        }
+        3 => { // STAR
+            draw_rect(cx - s, cy - h, cx + s, cy + h, 0xFF40_EEFF);
+            draw_rect(cx - h, cy - s, cx + h, cy + s, 0xFF40_EEFF);
+            draw_rect(cx - inner / 2, cy - inner / 2, cx + inner / 2, cy + inner / 2, 0xFFFF_FFFF);
+        }
+        4 => { // CROSS
+            draw_rect(cx - s, cy - h, cx + s, cy + h, 0xFFFF_FFFF);
+            draw_rect(cx - h, cy - s, cx + h, cy + s, 0xFFFF_FFFF);
+        }
+        5 => { // CHEVRON
+            draw_rect(cx - h, cy - inner, cx + h, cy - inner + s, 0xFFFF_FFFF);
+            draw_rect(cx - inner, cy - inner + s, cx + inner, cy + s, 0xFFFF_FFFF);
+            draw_rect(cx - s, cy + s, cx + s, cy + h, 0xFFFF_FFFF);
+        }
+        6 => { // SKULL
+            draw_rect(cx - inner, cy - h, cx + inner, cy + s, 0xFFFF_FFFF);
+            draw_rect(cx - s, cy + s, cx + s, cy + inner, 0xFFFF_FFFF);
+            draw_rect(cx - s - 1, cy - s, cx - 1, cy, 0xD820_1006);
+            draw_rect(cx + 1, cy - s, cx + s + 1, cy, 0xD820_1006);
+        }
+        _ => { // TARGET
+            draw_rect(cx - h, cy - h, cx + h, cy + h, 0xFFFF_FFFF);
+            draw_rect(cx - inner, cy - inner, cx + inner, cy + inner, 0xD820_1006);
+            draw_rect(cx - s, cy - s, cx + s, cy + s, 0xFF40_EEFF);
+        }
     }
 }

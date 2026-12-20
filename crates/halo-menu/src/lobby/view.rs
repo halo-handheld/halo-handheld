@@ -18,6 +18,8 @@ pub enum Draw<'a> {
     Text(i16, i16, Ink, &'a str),
     Column(i16, i16, i16, Ink, &'a str),
     MapThumb(i16, i16, i16, i16, u8),
+    /// `(cx, cy, emblem_id, armor_color)` Spartan emblem badge drawn in lobby rows.
+    Emblem(i16, i16, u8, u8),
 }
 
 /// Fit a remote label using the active font's actual advances.
@@ -218,7 +220,7 @@ fn ready_line(ar: &ArenaRoster, mode: MpMode) -> [u8; 25] {
     line
 }
 
-fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
+fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let dedicated = net.is_some_and(|d| d.dedicated);
     draw(Header(if dedicated { "SERVER LOBBY" } else { "AD HOC LOBBY" }));
@@ -248,7 +250,9 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
                     prof.as_str()
                 };
                 let is_me = row == ar.local_seat as usize;
-                draw(Text(30, y, if is_me { Selected } else { Label }, name));
+                let emb = if is_me { local_emblem } else { 0 };
+                draw(Emblem(34, y + 5, emb, prof.ffa_color));
+                draw(Text(45, y, if is_me { Selected } else { Label }, name));
                 let (st, ink) = if ar.is_ready(row) {
                     ("READY", Selected)
                 } else if is_me {
@@ -293,12 +297,16 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         let host_prof = room.profile(Seat::Host);
         let mut hbuf = [0u8; 24];
         let host_label = format_host_label(&mut hbuf, host_prof.as_str());
-        draw(Text(30, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
+        let host_emb = if c.seat() == Seat::Host { local_emblem } else { 0 };
+        draw(Emblem(34, 111, host_emb, host_prof.ffa_color));
+        draw(Text(45, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
         draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
 
         if room.has_guest() {
             let guest_prof = room.profile(Seat::Guest);
-            draw(Text(30, 126, Label, guest_prof.as_str()));
+            let guest_emb = if c.seat() == Seat::Guest { local_emblem } else { 0 };
+            draw(Emblem(34, 131, guest_emb, guest_prof.ffa_color));
+            draw(Text(45, 126, Label, guest_prof.as_str()));
             let guest_status = if room.is_ready(Seat::Guest) {
                 "READY"
             } else if c.seat() == Seat::Guest {
@@ -582,7 +590,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         Page::ConfirmLeave => return confirm_leave(c, &mut draw),
         Page::Carnage => return carnage(state, &mut draw),
         Page::Room => {
-            room(state, c, menu.network.as_ref(), &mut draw);
+            room(state, c, menu.network.as_ref(), menu.emblem, &mut draw);
             let reason = if menu.network.is_none() {
                 state.can_start(c.seat()).err().map(block_message).unwrap_or("READY")
             } else if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
