@@ -57,11 +57,6 @@ impl MenuState {
             self.cursor = (self.cursor + rows - 1) % rows;
         } else if pressed & btn::DOWN != 0 {
             self.cursor = (self.cursor + 1) % rows;
-        } else if self.cursor == 3 && pressed & (btn::LEFT | btn::RIGHT | btn::CROSS) != 0 {
-            let delta = if pressed & btn::LEFT != 0 { -1 } else { 1 };
-            let cfg = &mut self.server.endpoint;
-            cfg.ap_index = (cfg.ap_index + delta).rem_euclid(11);
-            cfg.ap_ssid_len = 0;
         } else if pressed & btn::CROSS != 0 {
             self.request_text(if self.cursor == 1 {
                 TextField::ServerIp
@@ -83,43 +78,40 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     if menu.server.browser.enabled && menu.server.browser.open {
         return super::browser::draw(menu, draw);
     }
-    let cfg = &menu.server.endpoint;
-    draw(Header("DEDICATED SERVER"));
-    draw(Panel(30, 48, 450, 151));
+    draw(Header("DIRECT IP CONNECT"));
+    draw(Panel(30, 56, 450, 140));
     let mut buf = [0; 15];
-    for (index, label) in [(1, "SERVER IP"), (2, "PORT"), (3, "WI-FI PROFILE")] {
-        let y = 58 + (index as i16 - 1) * 32;
+    for (index, label) in [(1, "SERVER IP"), (2, "PORT")] {
+        let y = 70 + (index as i16 - 1) * 34;
         let active = menu.cursor == index;
         if active {
             draw(Focus(38, y - 4, 442, y + 20));
         }
-        let value = match index {
-            1 => TextField::ServerIp.value(menu, &mut buf),
-            2 => TextField::ServerPort.value(menu, &mut buf),
-            _ if cfg.ap_index == 0 => "AUTO",
-            _ => crate::text::decimal(cfg.ap_index as u16, &mut buf),
+        let value = if index == 1 {
+            TextField::ServerIp.value(menu, &mut buf)
+        } else {
+            TextField::ServerPort.value(menu, &mut buf)
         };
         draw(Text(46, y, if active { Selected } else { Label }, label));
         draw(Text(238, y, if active { Gold } else { Label }, value));
     }
-    draw(Panel(30, 158, 450, 202));
+    draw(Panel(30, 152, 450, 196));
     if menu.cursor == 0 {
-        draw(Focus(38, 167, 442, 192));
+        draw(Focus(38, 161, 442, 186));
     }
     draw(Text(
         46,
-        171,
+        165,
         if menu.cursor == 0 { Gold } else { Label },
         "SAVE AND FIND MATCH",
     ));
     if menu.server.browser.enabled {
-        draw(Text(249, 171, Ink::Header, "[TRIANGLE] BROWSE"));
+        draw(Text(249, 165, Ink::Header, "[TRIANGLE] BROWSE"));
     }
     let hint = match menu.cursor {
         0 => "SLAYER   /   TEAM SLAYER   /   2-6 PLAYERS",
         1 => "[X] EDIT SERVER IP",
-        2 => "[X] EDIT PORT",
-        _ => "LEFT / RIGHT   AUTO OR PROFILE 1 TO 10",
+        _ => "[X] EDIT PORT",
     };
     draw(Panel(30, 207, 450, 261));
     if menu.status_str().is_empty() {

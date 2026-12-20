@@ -75,6 +75,18 @@ impl ArenaRoster {
             0
         }
     }
+
+    pub fn team_counts(&self) -> (usize, usize) {
+        let blue = self.team_mask.count_ones() as usize;
+        let red = (self.count as usize).saturating_sub(blue);
+        (red, blue)
+    }
+
+    /// True when both teams have at least 1 player and team sizes differ by at most 1.
+    pub fn teams_balanced(&self) -> bool {
+        let (red, blue) = self.team_counts();
+        red >= 1 && blue >= 1 && red.abs_diff(blue) <= 1
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +160,7 @@ pub struct Lobby {
     ready: [bool; 2],
     profiles: [PlayerProfile; 2],
     arena_roster: Option<ArenaRoster>,
+    team_request: Option<u8>,
     loading: bool,
     barrier: Option<load::Barrier>,
     failure: Option<LoadFailure>,
@@ -163,6 +176,7 @@ impl Lobby {
             ready: [false; 2],
             profiles: [PlayerProfile::DEFAULT, PlayerProfile::GUEST_DEFAULT],
             arena_roster: None,
+            team_request: None,
             loading: false, barrier: None, failure: None, result: None,
         }
     }
@@ -178,6 +192,14 @@ impl Lobby {
     pub fn set_arena_roster(&mut self, roster: Option<ArenaRoster>) {
         self.arena_roster = roster;
     }
+    pub fn request_team(&mut self, team: u8) {
+        if team <= 1 && !self.loading {
+            self.team_request = Some(team);
+        }
+    }
+    pub fn take_team_request(&mut self) -> Option<u8> {
+        self.team_request.take()
+    }
     pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
         // A replacement in a persistent arena must never inherit the
         // previous occupant's win when the lobby redraws.
@@ -188,6 +210,7 @@ impl Lobby {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.ready = [false; 2];
+        self.team_request = None;
         self.loading = false;
         self.barrier = None;
         self.failure = None;

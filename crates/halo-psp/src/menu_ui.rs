@@ -703,13 +703,20 @@ pub unsafe fn draw_menu(
                         }
                     }
                     15 => {
+                        if menu.server.endpoint.ap_index == 0 {
+                            let _ = write!(line, "WI-FI PROFILE: < AUTO >");
+                        } else {
+                            let _ = write!(line, "WI-FI PROFILE: < PROFILE {} >", menu.server.endpoint.ap_index);
+                        }
+                    }
+                    16 => {
                         let _ = write!(
                             line,
                             "DEBUG METRICS & LOG: < {} >",
                             if controls.debug_overlay { "YES" } else { "NO" }
                         );
                     }
-                    16 => {
+                    17 => {
                         let _ = write!(line, "RESET TO PRESET");
                     }
                     _ => {

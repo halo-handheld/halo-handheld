@@ -112,6 +112,9 @@ impl<A: Copy + Eq> Guest<A> {
                 if let Some(progress) = room.load_message() {
                     return due.then(|| self.send(now, progress));
                 }
+                if let Some(team) = room.take_team_request() {
+                    return Some(self.send(now, Message::SwitchTeam(team)));
+                }
                 let desired = room.is_ready(Seat::Guest);
                 if !due && self.sent_ready == desired { return None; }
                 self.sent_ready = desired;

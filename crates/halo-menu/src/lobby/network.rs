@@ -51,7 +51,7 @@ pub(crate) struct Display {
 }
 
 impl Display {
-    fn new(side: Seat, playable: bool) -> Self {
+    pub(super) fn new(side: Seat, playable: bool) -> Self {
         Self {
             dedicated: false, page: Page::Preparing, side, code: Label::EMPTY,
             rows: [None; VISIBLE], focus: None, more: false, cancel: false, missing: None,
@@ -299,6 +299,9 @@ impl<B: Backend> Network<B> {
             menu.screen = MenuScreen::DedicatedServer;
             menu.server.active = false;
             menu.cursor = 0;
+            if menu.server.browser.enabled {
+                menu.open_browser();
+            }
         } else {
             menu.cursor = if side == Seat::Host { 1 } else { 2 };
         }

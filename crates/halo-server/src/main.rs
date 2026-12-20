@@ -37,6 +37,7 @@ struct Client {
     lobby: Lobby,
     last: u32,
     joined: bool,
+    team: u8,
 }
 fn send(socket: &UdpSocket, to: SocketAddr, msg: ServerMsg<'_>) {
     let mut buf = [0; MAX_FRAME];
@@ -99,6 +100,41 @@ struct Arena {
 impl Arena {
     fn occupied_count(&self) -> usize {
         self.clients[..self.max_players].iter().flatten().count()
+    }
+
+    fn lobby_team_counts(&self, exclude_slot: Option<usize>) -> (usize, usize) {
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
+            if Some(slot) == exclude_slot {
+                continue;
+            }
+            let Some(c) = entry.as_ref().filter(|c| c.joined && c.lobby.has_guest()) else {
+                continue;
+            };
+            if c.team == 1 {
+                blue += 1;
+            } else {
+                red += 1;
+            }
+        }
+        (red, blue)
+    }
+
+    fn balanced_team_for_join(&self, exclude_slot: usize) -> u8 {
+        if self.rules.mode != MpMode::TeamSlayer {
+            return 0;
+        }
+        let (red, blue) = self.lobby_team_counts(Some(exclude_slot));
+        if red <= blue { 0 } else { 1 }
+    }
+
+    fn lobby_teams_balanced(&self) -> bool {
+        if self.rules.mode != MpMode::TeamSlayer {
+            return true;
+        }
+        let (red, blue) = self.lobby_team_counts(None);
+        red >= 1 && blue >= 1 && red.abs_diff(blue) <= 1
     }
 
     fn disconnect(&mut self, slot: usize, game: Option<&mut Round<'_>>) {
@@ -193,7 +229,7 @@ impl Arena {
             if c.lobby.is_ready(Seat::Guest) {
                 roster.ready_mask |= 1 << idx;
             }
-            if self.rules.mode == MpMode::TeamSlayer && (idx & 1) == 1 {
+            if self.rules.mode == MpMode::TeamSlayer && c.team == 1 {
                 roster.team_mask |= 1 << idx;
             }
             if slot == target_slot {
@@ -351,6 +387,7 @@ impl Arena {
                     .with_required_version(self.required_version),
                 last: now,
                 joined: false,
+                team: 0,
             });
             println!("Reserved seat {}/{}", i + 1, self.max_players);
         }
@@ -470,6 +507,7 @@ impl Arena {
                         let c = self.clients[slot].as_mut().unwrap();
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
                             let just_joined = !c.joined && c.lobby.has_guest();
+                            let req_team = c.lobby.take_team_request();
                             if c.lobby.has_guest() {
                                 c.last = now;
                                 c.joined = true;
@@ -485,7 +523,40 @@ impl Arena {
                                         c.reply(&self.socket, pkt);
                                     }
                                 } else if !self.loading {
+                                    let assigned_team = self.balanced_team_for_join(slot);
+                                    self.clients[slot].as_mut().unwrap().team = assigned_team;
                                     self.countdown_started = None;
+                                    let (roster, other_prof, other_ready) =
+                                        self.build_roster_for(slot, 0);
+                                    let c = self.clients[slot].as_mut().unwrap();
+                                    c.lobby.set_arena_roster(Some(roster));
+                                    c.lobby.set_profile(Seat::Host, other_prof);
+                                    let _ = c
+                                        .lobby
+                                        .set_ready(Seat::Host, c.lobby.revision(), other_ready);
+                                    if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                                        c.reply(&self.socket, pkt);
+                                    }
+                                } else if let Some(pkt) = reply {
+                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                }
+                            } else if let Some(target_team) = req_team {
+                                if game.is_none()
+                                    && !self.loading
+                                    && self.rules.mode == MpMode::TeamSlayer
+                                    && target_team <= 1
+                                {
+                                    let current_team = self.clients[slot].as_ref().unwrap().team;
+                                    let (red, blue) = self.lobby_team_counts(None);
+                                    let target_count = if target_team == 1 { blue } else { red };
+                                    // Cap each team at ceil(max_players/2) (min 2 so 1v1 players can swap).
+                                    let team_cap = self.max_players.div_ceil(2).max(2);
+                                    if target_team != current_team && target_count < team_cap {
+                                        self.countdown_started = None;
+                                        let c = self.clients[slot].as_mut().unwrap();
+                                        c.team = target_team;
+                                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
+                                    }
                                     let (roster, other_prof, other_ready) =
                                         self.build_roster_for(slot, 0);
                                     let c = self.clients[slot].as_mut().unwrap();
@@ -548,7 +619,7 @@ impl Arena {
                 }
                 ready_count += 1;
             }
-            if ready_count >= 2 && all_ready {
+            if ready_count >= 2 && all_ready && self.lobby_teams_balanced() {
                 if self.countdown_ms == 0 {
                     launch_now = true;
                 } else {
@@ -798,10 +869,10 @@ impl Arena {
                 if let Some(slot) = self.loading_slots[r] {
                     if let Some(c) = self.clients[slot].as_ref() {
                         self.seat_profiles[r] = c.lobby.profile(Seat::Guest);
+                        if self.rules.mode == MpMode::TeamSlayer && c.team == 1 {
+                            team_mask |= 1 << r;
+                        }
                     }
-                }
-                if self.rules.mode == MpMode::TeamSlayer && (r & 1) == 1 {
-                    team_mask |= 1 << r;
                 }
             }
             self.round_seats = self.loading_slots;
@@ -1625,6 +1696,78 @@ mod tests {
         assert!(s.poll(10000, None).is_none());
         assert!(s.loading);
         assert_eq!(s.loading_count, 3);
+    }
+
+    #[test]
+    fn team_switching_and_balancing_gates_launch_and_preserves_chosen_teams() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        s.rules.mode = MpMode::TeamSlayer;
+        s.countdown_ms = 0;
+
+        let mut sessions = [0u32; 3];
+        for i in 0..3 {
+            s.join(
+                41 + i as u32,
+                SocketAddr::from(([127, 0, 0, 1], 33000 + i as u16)),
+                i as u32 * 10,
+                false,
+            );
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(format!("T{}", i + 1).as_bytes(), i as u8);
+            let offer = {
+                let c = s.clients[i].as_mut().unwrap();
+                submit(c, 1, 10 + i as u32 * 10, 0, Hello(m))
+            };
+            sessions[i] = offer.session;
+            {
+                let c = s.clients[i].as_mut().unwrap();
+                submit(c, 2, 15 + i as u32 * 10, offer.session, Accept);
+                c.joined = true;
+            }
+            let assigned = s.balanced_team_for_join(i);
+            s.clients[i].as_mut().unwrap().team = assigned;
+        }
+        // Auto-balance on join -> 0: Red, 1: Blue, 2: Red (RED 2 / BLUE 1).
+        assert_eq!(s.clients[0].as_ref().unwrap().team, 0);
+        assert_eq!(s.clients[1].as_ref().unwrap().team, 1);
+        assert_eq!(s.clients[2].as_ref().unwrap().team, 0);
+        assert!(s.lobby_teams_balanced());
+
+        // Seat 1 (Blue) switches to Red via SwitchTeam(0) -> RED 3 / BLUE 0 (imbalanced!).
+        {
+            let c1 = s.clients[1].as_mut().unwrap();
+            submit(c1, 3, 100, sessions[1], SwitchTeam(0));
+            assert_eq!(c1.lobby.take_team_request(), Some(0));
+            c1.team = 0;
+        }
+        assert!(!s.lobby_teams_balanced());
+        // Even if all 3 ready up, imbalanced teams MUST block launch!
+        for i in 0..3 {
+            submit(s.clients[i].as_mut().unwrap(), 4, 110, sessions[i], Ready(true));
+        }
+        assert!(s.poll(120, None).is_none());
+        assert!(!s.loading);
+        let roster = s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap();
+        assert_eq!(roster.team_counts(), (3, 0));
+        assert!(!roster.teams_balanced());
+
+        // Seat 0 switches to Blue -> RED 2 / BLUE 1 (balanced!), readies up -> launches with seat 0 on Blue!
+        {
+            let c0 = s.clients[0].as_mut().unwrap();
+            submit(c0, 5, 130, sessions[0], SwitchTeam(1));
+            assert_eq!(c0.lobby.take_team_request(), Some(1));
+            c0.team = 1;
+            submit(c0, 6, 140, sessions[0], Ready(true));
+        }
+        assert!(s.lobby_teams_balanced());
+        assert!(s.poll(150, None).is_none());
+        assert!(s.loading);
+        let roster = s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap();
+        assert_eq!(roster.team_counts(), (2, 1));
+        assert_eq!(roster.team(0), 1);
+        assert_eq!(roster.team(1), 0);
+        assert_eq!(roster.team(2), 0);
     }
 
     #[test]

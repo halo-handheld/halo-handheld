@@ -1662,6 +1662,7 @@ unsafe fn psp_main_inner() {
             }
             MenuAction::SaveControls => {
                 save_controls_bin(&controls_cfg);
+                let _ = inet::save_server(menu.server.endpoint);
                 if duel_session.is_playing() {
                     duel_session.sync_controls(&controls_cfg);
                 } else if duel_session.is_idle() {

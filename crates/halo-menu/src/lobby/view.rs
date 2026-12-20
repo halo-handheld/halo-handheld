@@ -334,6 +334,12 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
         let label = match row {
             Row::Ready if room.is_ready(c.seat()) => "UNREADY",
             Row::Ready => "READY",
+            Row::Team => {
+                let my_team = room
+                    .arena_roster()
+                    .map_or(0, |ar| ar.team(ar.local_seat as usize));
+                if my_team == 1 { "TEAM   < BLUE >" } else { "TEAM   < RED >" }
+            }
             Row::Bots if c.limits().is_some_and(|m| !m.capabilities.bots) => "BOTS   OFF",
             Row::Bots if r.bots == Bots::Off => "BOTS   < OFF >",
             Row::Bots => "BOTS   < ON >",
@@ -489,6 +495,9 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             } else if let Some(ar) = state.arena_roster() {
                 if ar.countdown_secs > 0 { "ALL READY - STARTING SOON" }
                 else if ar.in_progress { "PRESS READY TO JOIN MATCH" }
+                else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
+                    "BALANCE TEAMS TO START"
+                }
                 else if state.can_start(Seat::Host).is_ok() { "ALL PLAYERS READY" }
                 else if state.is_ready(c.seat()) { "WAITING FOR PLAYERS" }
                 else { "CONFIRM WHEN READY" }
@@ -496,7 +505,12 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             else if state.can_start(Seat::Host).is_ok() { "BOTH PLAYERS READY" }
             else if state.is_ready(c.seat()) { "WAITING FOR OTHER PLAYER" }
             else { "CONFIRM WHEN READY" };
-            (reason, "[X] SELECT    [O] LEAVE")
+            let footer = if c.can_switch_team() {
+                "[X] SELECT   [TRIANGLE] TEAM   [O] LEAVE"
+            } else {
+                "[X] SELECT    [O] LEAVE"
+            };
+            (reason, footer)
         }
         Page::Rules => {
             let r = c.displayed_rules(state);
@@ -644,5 +658,50 @@ mod arena_tests {
         ar.count = 6;
         ar.ready_mask = 63;
         assert_eq!(&ready_line(&ar, MpMode::TeamSlayer), b"6/6 READY  RED 3   BLUE 3");
+    }
+
+    #[test]
+    fn team_slayer_lobby_team_switch_row_and_balance_hint() {
+        use pack_format::InputTick;
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.page = NetPage::Room;
+        disp.dedicated = true;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        let rules = Rules { mode: MpMode::TeamSlayer, ..Rules::DUEL };
+        room.apply_rules(Seat::Host, rules).unwrap();
+        room.set_guest_present(true);
+        let mut ar = ArenaRoster { count: 2, local_seat: 0, team_mask: 0, ..ArenaRoster::EMPTY };
+        room.set_arena_roster(Some(ar));
+        let mut c = Controller::new(Seat::Guest, InputTick::default());
+        let _ = c.update(&mut room, InputTick::default());
+        assert!(c.can_switch_team());
+        assert_eq!(c.rows().len(), 4);
+        menu.room = Some((room, c));
+
+        let has = |m: &MenuState, needle: &str| {
+            let mut found = false;
+            draw_frontend(m, |cmd| {
+                if let Draw::Text(_, _, _, s) = cmd {
+                    if s.contains(needle) { found = true; }
+                }
+            });
+            found
+        };
+        assert!(has(&menu, "TEAM   < RED >"));
+        assert!(has(&menu, "BALANCE TEAMS TO START"));
+        assert!(has(&menu, "[TRIANGLE] TEAM"));
+
+        // Press TRIANGLE to request switching from Red (0) to Blue (1).
+        menu.update_lobby(InputTick { buttons: halo_sim::controls::btn::TRIANGLE, ..InputTick::default() });
+        let (room, _) = menu.room.as_mut().unwrap();
+        assert_eq!(room.take_team_request(), Some(1));
+
+        // Apply balanced 1v1 roster -> hint clears and TEAM row shows BLUE.
+        ar.team_mask = 0b01;
+        room.set_arena_roster(Some(ar));
+        assert!(has(&menu, "TEAM   < BLUE >"));
+        assert!(!has(&menu, "BALANCE TEAMS TO START"));
     }
 }

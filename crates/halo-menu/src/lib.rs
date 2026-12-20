@@ -73,8 +73,9 @@ pub const REMAPPABLE_ACTIONS: [Action; 10] = [
 
 /// Controls screen rows:
 /// 0: Preset | 1: Aim Assist | 2: Sensitivity | 3: Invert Y | 4: Crouch Mode |
-/// 5..14: 10 Remappable Actions | 15: Debug Metrics Overlay & Log | 16: Reset to Preset | 17: Save & Back
-pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 3;
+/// 5..14: 10 Remappable Actions | 15: Wi-Fi Profile | 16: Debug Metrics Overlay & Log |
+/// 17: Reset to Preset | 18: Save & Back
+pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 4;
 
 /// Shared directional repeat and button edges. Each screen owner chooses
 /// which of these edges are confirmations.
@@ -287,7 +288,7 @@ impl MenuState {
             MenuScreen::MainMenu => 6,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
-            MenuScreen::DedicatedServer => 4,
+            MenuScreen::DedicatedServer => 3,
             MenuScreen::PlayerProfile => 3,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 4,                      // Blood Gulch, Battle Creek, Hang 'Em High, BACK
@@ -861,6 +862,16 @@ impl MenuState {
                     }
                     15 => {
                         if left || right || confirm {
+                            let delta = if left { -1 } else { 1 };
+                            let cfg = &mut self.server.endpoint;
+                            cfg.ap_index = (cfg.ap_index + delta).rem_euclid(11);
+                            cfg.ap_ssid_len = 0;
+                            self.set_status("WI-FI PROFILE UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                    }
+                    16 => {
+                        if left || right || confirm {
                             controls.debug_overlay = !controls.debug_overlay;
                             self.set_status(if controls.debug_overlay {
                                 "DEBUG METRICS + LOG: YES"
@@ -870,7 +881,7 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                     }
-                    16 => {
+                    17 => {
                         if confirm {
                             controls.apply_preset(controls.preset);
                             self.set_status("RESET TO PRESET");

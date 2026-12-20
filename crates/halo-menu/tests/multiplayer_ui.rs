@@ -268,13 +268,16 @@ fn dedicated_server_edit_address_wifi_and_return() {
     assert_eq!(menu.server.endpoint.port,65535);
     assert!(has(&menu, "65535"));
     check_layout(&menu,ui.as_deref());
-    tap(&mut menu,DOWN);
-    tap(&mut menu,LEFT);
-    assert_eq!(menu.server.endpoint.ap_index,10);
-    check_layout(&menu,ui.as_deref());
     tap(&mut menu,CIRCLE);
     assert_eq!((menu.screen,menu.cursor),(MenuScreen::MultiplayerHome,4));
     check_layout(&menu,ui.as_deref());
+    // Wi-Fi profile is configured in Controls & Settings (row 15).
+    menu.screen = MenuScreen::ControlsMenu;
+    menu.cursor = 15;
+    tap(&mut menu, LEFT);
+    assert_eq!(menu.server.endpoint.ap_index, 10);
+    tap(&mut menu, RIGHT);
+    assert_eq!(menu.server.endpoint.ap_index, 0);
 }
 
 #[test]

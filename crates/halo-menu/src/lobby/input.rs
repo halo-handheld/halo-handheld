@@ -16,7 +16,7 @@ pub enum Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Ready, Bots, Rules, Start, Leave,
+    Ready, Team, Bots, Rules, Start, Leave,
     Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
 }
 
@@ -29,6 +29,7 @@ pub enum Effect {
     DraftChanged,
     RulesChanged,
     Ready(bool),
+    TeamSwitched,
     Load(Launch),
     Leave,
     Blocked(Block),
@@ -48,6 +49,7 @@ pub struct Controller {
     last_missing_map: Option<super::Map>,
     network: Option<Manifest>,
     playable: bool,
+    team_switch: bool,
 }
 
 impl Controller {
@@ -60,6 +62,7 @@ impl Controller {
             seat, pad, page: Page::Room, cursor: 0,
             draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
             last_missing_map: None, network: None, playable: false,
+            team_switch: false,
         }
     }
 
@@ -90,7 +93,11 @@ impl Controller {
 
     pub fn seat(&self) -> Seat { self.seat }
     pub fn page(&self) -> Page { self.page }
-    pub fn focused(&self) -> Row { self.rows()[self.cursor] }
+    pub fn can_switch_team(&self) -> bool { self.team_switch }
+    pub fn focused(&self) -> Row {
+        let rows = self.rows();
+        rows[self.cursor.min(rows.len() - 1)]
+    }
 
     pub fn displayed_rules(&self, room: &Lobby) -> Rules {
         if self.page == Page::Rules { self.draft } else { room.rules() }
@@ -99,9 +106,10 @@ impl Controller {
     pub fn rows(&self) -> &'static [Row] {
         use Row::*;
         match self.page {
-            Page::Room => match self.seat {
-                Seat::Host => &[Ready, Bots, Rules, Start, Leave],
-                Seat::Guest => &[Ready, Rules, Leave],
+            Page::Room => match (self.seat, self.team_switch) {
+                (Seat::Host, _) => &[Ready, Bots, Rules, Start, Leave],
+                (Seat::Guest, true) => &[Ready, Team, Rules, Leave],
+                (Seat::Guest, false) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
@@ -148,6 +156,16 @@ impl Controller {
     /// One 30 Hz sample, at most one action. Start never acts as Apply or
     /// Leave. R is deliberately not a confirmation in the network lobby.
     pub fn update(&mut self, room: &mut Lobby, input: InputTick) -> Effect {
+        let can_switch = self.seat == Seat::Guest
+            && room.rules().mode == MpMode::TeamSlayer
+            && room.arena_roster().is_some_and(|ar| !ar.in_progress);
+        if self.team_switch != can_switch {
+            self.team_switch = can_switch;
+            let max = self.rows().len();
+            if self.cursor >= max {
+                self.cursor = max.saturating_sub(1);
+            }
+        }
         let held = self.pad.prev_buttons;
         let press = self.pad.pressed(input.buttons, input.lx, input.ly, true);
         if self.page == Page::Rules && room.revision() != self.draft_revision {
@@ -164,6 +182,14 @@ impl Controller {
             return Effect::None;
         }
         if press & btn::CIRCLE != 0 { return self.back(); }
+
+        if self.page == Page::Room && self.team_switch && press & btn::TRIANGLE != 0 {
+            if let Some(ar) = room.arena_roster() {
+                let next = 1 - ar.team(ar.local_seat as usize);
+                room.request_team(next);
+                return Effect::TeamSwitched;
+            }
+        }
 
         let row = self.focused();
         let cross = press & btn::CROSS != 0;
@@ -187,9 +213,9 @@ impl Controller {
         }
         let horizontal = press & (btn::LEFT | btn::RIGHT);
         if !cross && horizontal == 0 { return Effect::None; }
-        // A held direction may scroll or cycle values, but never flip Bots
+        // A held direction may scroll or cycle values, but never flip Bots/Team
         // repeatedly, especially on the room page where it invalidates Ready.
-        if row == Row::Bots && !cross && horizontal & !held == 0 {
+        if matches!(row, Row::Bots | Row::Team) && !cross && horizontal & !held == 0 {
             return Effect::None;
         }
         match row {
@@ -198,6 +224,15 @@ impl Controller {
                 match room.set_ready(self.seat, room.revision(), value) {
                     Ok(()) => Effect::Ready(value),
                     Err(reason) => Effect::Blocked(reason),
+                }
+            }
+            Row::Team if self.team_switch => {
+                if let Some(ar) = room.arena_roster() {
+                    let next = 1 - ar.team(ar.local_seat as usize);
+                    room.request_team(next);
+                    Effect::TeamSwitched
+                } else {
+                    Effect::None
                 }
             }
             Row::Rules if cross => {

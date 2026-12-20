@@ -66,6 +66,8 @@ pub enum Message {
         required: GameVersion,
         revision: u32,
     },
+    /// Guest request to switch team in a Team Slayer lobby (`0` = Red, `1` = Blue).
+    SwitchTeam(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +201,11 @@ impl Packet {
                 data[4..8].copy_from_slice(&revision.to_le_bytes());
                 (11, 8)
             }
+            Message::SwitchTeam(team) => {
+                if team > 1 { return Err(Error::Fields); }
+                data[0] = team;
+                (12, 1)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -313,7 +320,9 @@ impl Packet {
                 let revision = word(28);
                 Message::RejectVersion { required, revision }
             }
-            (1..=11, _) => return Err(Error::Length),
+            (12, 1) if data[0] <= 1 => Message::SwitchTeam(data[0]),
+            (12, 1) => return Err(Error::Fields),
+            (1..=12, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

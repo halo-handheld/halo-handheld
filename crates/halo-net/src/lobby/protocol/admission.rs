@@ -230,7 +230,11 @@ impl<A: Copy + Eq> Admission<A> {
         self.expire_contact(room, now_ms);
         match pkt.message {
             Message::Hello(m) => return self.hello(room, source, pkt, m, now_ms).map(Some),
-            Message::Accept | Message::Ready(_) | Message::Progress { .. } | Message::Leave => {}
+            Message::Accept
+            | Message::Ready(_)
+            | Message::SwitchTeam(_)
+            | Message::Progress { .. }
+            | Message::Leave => {}
             _ => return Err(Error::WrongDirection),
         }
         let p = self.peer.ok_or(Error::NotAdmitted)?;
@@ -260,6 +264,9 @@ impl<A: Copy + Eq> Admission<A> {
             }
             Message::Ready(value) if p.reservation.is_none() => {
                 room.set_ready(Seat::Guest, pkt.revision, value).map_err(|_| Error::NotAdmitted)?;
+            }
+            Message::SwitchTeam(team) if p.reservation.is_none() && team <= 1 => {
+                room.request_team(team);
             }
             _ => return Err(Error::NotAdmitted),
         }
