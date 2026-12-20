@@ -372,6 +372,19 @@ impl<B: Backend> Network<B> {
                                 (self.list.len > 0).then_some(0)
                             };
                             self.refreshed = now;
+                            // Each dedicated lobby entry maps 1:1 to a single server room.
+                            // Skip the redundant intermediate "AVAILABLE MATCHES" screen and
+                            // join directly into the lobby so the player only has to Ready Up.
+                            if view.dedicated && self.playable && self.list.len == 1 {
+                                if let Some(Listing { key: Key::Room(key), name, .. }) = self.list.items[0] {
+                                    adapter.join(key, now).map_err(B::explain)?;
+                                    view.code = name;
+                                    view.page = Page::Connecting;
+                                    self.list = List::empty();
+                                    self.refreshed = 0;
+                                    return Ok(Step::Browse(adapter, content));
+                                }
+                            }
                             view.page = Page::Rooms;
                             if was_empty && self.list.len > 0 && !new {
                                 view.pressed &= !btn::CROSS;
