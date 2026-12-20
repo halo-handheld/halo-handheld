@@ -2,6 +2,12 @@
 
 A native Rust game engine and dedicated multiplayer server targeting the Sony PlayStation Portable (PSP-2000/3000/Go, 64 MB RAM mode), written from scratch to run **Halo: Combat Evolved** map data natively on PSP hardware.
 
+| Blood Gulch (MP) | Battle Creek (MP) | The Silent Cartographer (Campaign) |
+| :---: | :---: | :---: |
+| ![Blood Gulch](docs/screenshots/bloodgulch.png) | ![Battle Creek](docs/screenshots/battlecreek.png) | ![The Silent Cartographer](docs/screenshots/silent_cartographer.png) |
+
+*Native 480×272 PSP captures running on user-supplied original Xbox Halo CE map data.*
+
 ---
 
 ## Legal Disclaimer & Game Assets Policy
@@ -54,7 +60,9 @@ Requires `pspdev` / `rust-psp` (`cargo-psp`):
 ./tools/build-eboot.sh
 ```
 
-### 4. Build & Run Dedicated Server (`halo-server`)
+### 4. Build & Run Dedicated Server (`halo-server`) — *Optional, Not Needed to Play*
+> **Players do NOT need this step!** You only need this if you want to **host your own online multiplayer server** (e.g., on a PC or cloud VPS). To play the game or join existing servers, stop after Step 1 (`./setup.sh`).
+
 ```bash
 cargo build --release -p halo-server
 ./target/release/halo-server \
