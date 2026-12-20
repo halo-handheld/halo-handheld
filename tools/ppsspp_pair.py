@@ -399,7 +399,7 @@ def verify_dedicated(path, check_recovery):
     if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
         raise SystemExit(f'Expected a clean quit, rejoin and live rematch. See {path}')
     for index, match in enumerate(rounds, 1):
-        rows = re.findall(r'Playing tick=(\d+) fired=(\d+),(\d+) inputs=\[(\d+), (\d+)\]', match)
+        rows = re.findall(r'Playing tick=(\d+) (?:pings=\[[^\]\n]*\] )?fired=(\d+),(\d+) (?:applied|inputs)=\[(\d+), (\d+)\]', match)
         if not rows or int(rows[-1][0]) < 90:
             raise SystemExit(f'Round {index} did not reach tick 90. See {path}')
         tick, shots_a, shots_b, a, b = map(int, rows[-1])
@@ -487,6 +487,8 @@ def dedicated_pair(args, repo, sticks, emulator):
         command = ['target/release/halo-server', '--bind', address, '--map', args.map]
         if args.action == 'server-check':
             command += ['--countdown-secs', '0']
+            if args.team:
+                command += ['--mode', 'team']
         env = os.environ.copy()
         if args.action in ('finish-check', 'crossing-check'):
             command = [args.test_server, '--ignored', '--exact', 'match_check::live_pair', '--nocapture']
@@ -509,6 +511,14 @@ def dedicated_pair(args, repo, sticks, emulator):
                         pause_list=getattr(args, 'pause_list', None)) as endpoints:
                 for f, endpoint in zip(files, endpoints):
                     f.write_text(endpoint + '\n0\n', encoding='ascii')
+                # Automated matches must use the isolated loopback endpoints,
+                # even when the client opens the public browser by default.
+                if args.action in ('server-check', 'finish-check', 'crossing-check', 'recovery-check'):
+                    for f in files.copy():
+                        switch = f.with_name('discovery.txt')
+                        backups.append(switch.read_bytes() if switch.exists() else None)
+                        files.append(switch)
+                        switch.write_text('off')
                 launch(args, sticks, emulator, dedicated=True)
             if args.action == 'server-check':
                 verify_dedicated(path, args.play_rtt_ms is not None)

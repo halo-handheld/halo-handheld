@@ -363,6 +363,8 @@ def cmd_server(args):
         run(cmd)
 
 def cmd_pair(args):
+    if args.team and args.action != "server-check":
+        raise SystemExit("--team requires pair server-check")
     sys.dont_write_bytecode = True
     if args.action not in ("server-check", "finish-check", "crossing-check", "dedicated") and (any(args.rtt_ms) or args.loss_pct):
         raise SystemExit("Simulated delay and loss require pair dedicated, server-check, crossing-check or finish-check.")
@@ -419,6 +421,7 @@ def main():
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
     pair.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("P1", "P2"),
                       help="Added round-trip delay per player for dedicated, server-check, crossing-check or finish-check")
+    pair.add_argument("--team", action="store_true", help="Run server-check in Team Slayer")
     pair.add_argument("--runner-burst", action="store_true",
                       help="Drop six runner input packets at the first movement in crossing-check")
     pair.add_argument("--play-rtt-ms", nargs=2, type=int, metavar=("P1", "P2"),

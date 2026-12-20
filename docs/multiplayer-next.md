@@ -111,6 +111,7 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [x] **Real player callsigns in MP kill feed & personal kill/death banners** (fixed in `crates/halo-psp/src/hud.rs` & `crates/halo-sim/src/multiplayer/network.rs` — replaces hardcoded `Master Chief` / `Host` / `Guest` / bot names with actual Player Profile callsigns across Local Practice, Ad Hoc, and Dedicated Arena).
 ### Phase 3A · Lobbies and rematches
 
+- [x] **MP-3A.01 · Lobby counts.** Show the server's ready count in dedicated lobbies and the Red and Blue player counts in Team Slayer. Verify with `python3 tools/dev.py pair server-check --team --port 27418` after `pair build`.
 - [ ] **MP-3A.01 · Team switching.** Add Switch Team to the Team Slayer lobby. Show the resulting teams before ready-up, prevent overfilled teams, and test 1v1, 2v2 and 3v3. Keep a two-person match playable without bots.
 - [ ] **MP-3A.02 · Post-game report.** Show the winner, team totals, kills and deaths. Add assists and accuracy once the server can supply reliable counts. Check that each player sees the same final scores.
 - [ ] **MP-3A.03 · Keep the group together through map changes.** Extend the existing return-to-lobby flow. Keep connected players, callsigns and team choices when the next map loads. Reset scores and readiness. Verify a full round on Battle Creek followed by Blood Gulch without returning to the browser. If a map is missing, keep the group in the lobby and offer a compatible map.

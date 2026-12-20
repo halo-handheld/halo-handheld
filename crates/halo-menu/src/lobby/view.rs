@@ -2,7 +2,7 @@
 //! existing menu primitives. No command buffer, strings or textures allocated.
 use super::input::{Controller, Page, Row};
 use super::network::{Display, Page as NetPage};
-use super::{Block, Bots, Lobby, Rules, Seat};
+use super::{ArenaRoster, Block, Bots, Lobby, Rules, Seat};
 use crate::{MenuScreen, MenuState, TextField};
 use halo_net::discovery::ScanProgress;
 use pack_format::campaign::MpMode;
@@ -203,6 +203,21 @@ fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a
     core::str::from_utf8(&buf[..n]).unwrap_or("WINNER")
 }
 
+// The server validates roster masks and caps the arena at six seats.
+fn ready_line(ar: &ArenaRoster, mode: MpMode) -> [u8; 25] {
+    let mut line = *b"0/0 READY  RED 0   BLUE 0";
+    line[0] += ar.ready_mask.count_ones() as u8;
+    line[2] += ar.count;
+    if mode == MpMode::TeamSlayer {
+        let blue = ar.team_mask.count_ones() as u8;
+        line[15] += ar.count - blue;
+        line[24] += blue;
+    } else {
+        line[9..].fill(b' ');
+    }
+    line
+}
+
 fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let dedicated = net.is_some_and(|d| d.dedicated);
@@ -263,7 +278,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnM
             };
             draw(Text(30, 181, Gold, line));
         } else if ar.count >= 2 {
-            draw(Text(30, 181, Selected, "ALL READY TO START"));
+            let line = ready_line(&ar, r.mode);
+            draw(Text(30, 181, Selected, core::str::from_utf8(&line).unwrap_or("").trim_end()));
         } else {
             draw(Text(30, 181, Muted, "WAITING FOR 2+ PLAYERS"));
         }
@@ -607,4 +623,26 @@ fn browser(menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         else if matches!(net.page, Offer(_)) { "[X] ACCEPT    [O] CANCEL" }
         else { "[O] CANCEL" };
     draw(Text(30, 247, Muted, keys));
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    #[test]
+    fn lobby_ready_line_tracks_actual_roster() {
+        let mut ar = ArenaRoster { count: 2, team_mask: 2, ..ArenaRoster::EMPTY };
+        for (mask, expected) in [(0, "0/2 READY"), (2, "1/2 READY"), (3, "2/2 READY")] {
+            ar.ready_mask = mask;
+            let line = ready_line(&ar, MpMode::SlayerFfa);
+            assert_eq!(core::str::from_utf8(&line).unwrap().trim_end(), expected);
+        }
+        assert_eq!(&ready_line(&ar, MpMode::TeamSlayer), b"2/2 READY  RED 1   BLUE 1");
+        ar.count = 5;
+        ar.team_mask = 0b11100;
+        assert_eq!(&ready_line(&ar, MpMode::TeamSlayer), b"2/5 READY  RED 2   BLUE 3");
+        ar.count = 6;
+        ar.ready_mask = 63;
+        assert_eq!(&ready_line(&ar, MpMode::TeamSlayer), b"6/6 READY  RED 3   BLUE 3");
+    }
 }
