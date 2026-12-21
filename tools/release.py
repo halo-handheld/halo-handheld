@@ -348,7 +348,10 @@ def main() -> int:
 
     run(["git", "add", "crates/halo-net/src/lobby/content.rs", "crates/halo-net/src/lobby.rs", "CHANGELOG.md", "deploy/Dockerfile.server", "deploy/ansible/group_vars/all.yml"])
     for hp in sorted(HOST_VARS_DIR.glob("*.yml")):
-        run(["git", "add", str(hp.relative_to(ROOT))])
+        rel = str(hp.relative_to(ROOT))
+        ignored = subprocess.run(["git", "check-ignore", "-q", rel], cwd=ROOT)
+        if ignored.returncode != 0:
+            run(["git", "add", rel])
     run(["git", "commit", "-m", f"chore(release): cut {display} ({tag})"])
     run(["git", "tag", "-a", tag, "-m", f"Halo Handheld {display}"])
 
