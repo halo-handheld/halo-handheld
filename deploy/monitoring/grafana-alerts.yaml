@@ -1,0 +1,156 @@
+apiVersion: 1
+# Import via Grafana Cloud -> Alerting -> Alert rules -> New -> Import (or use as a reference).
+# First configure a Discord Webhook contact point under:
+#   Alerting -> Contact points -> Add contact point -> Type: Discord
+# Replace `__PROMETHEUS_UID__` with your Grafana Cloud Prometheus datasource UID.
+
+groups:
+  - orgId: 1
+    name: halo-handheld-alerts
+    folder: Halo Handheld
+    interval: 1m
+    rules:
+      - uid: halo-lobby-down
+        title: Halo Lobby Down
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          app: halo-handheld
+        annotations:
+          summary: "Lobby {{ $labels.title }} ({{ $labels.region }}) is down on {{ $labels.host }}"
+          description: "HDIR UDP ping failed or stopped responding on port {{ $labels.port }} for 2 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __PROMETHEUS_UID__
+            model:
+              expr: halo_lobby_up
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: C
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+
+      - uid: halo-directory-down
+        title: Halo Directory Down
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          app: halo-handheld
+        annotations:
+          summary: "HDIR Directory on {{ $labels.host }} is unreachable"
+          description: "halo-directory UDP query on port {{ $labels.port }} failed for 2 minutes."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __PROMETHEUS_UID__
+            model:
+              expr: halo_directory_up
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: C
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+
+      - uid: halo-host-high-ram
+        title: Halo VPS High Memory Usage (>85%)
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          app: halo-handheld
+        annotations:
+          summary: "{{ $labels.host }} RAM usage above 85% ({{ $values.A | printf \"%.1f\" }}%)"
+          description: "1 GB Nanode is getting tight on memory; check container RSS and swap."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __PROMETHEUS_UID__
+            model:
+              expr: halo_host_mem_used_percent
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: C
+              conditions:
+                - evaluator: { type: gt, params: [85] }
+
+      - uid: halo-host-high-disk
+        title: Halo VPS High Disk Usage (>80%)
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          app: halo-handheld
+        annotations:
+          summary: "{{ $labels.host }} disk usage above 80% ({{ $values.A | printf \"%.1f\" }}%)"
+          description: "25 GB SSD is filling up; check Docker build cache and logs."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __PROMETHEUS_UID__
+            model:
+              expr: halo_host_disk_used_percent
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: C
+              conditions:
+                - evaluator: { type: gt, params: [80] }
+
+      - uid: halo-container-crashloop
+        title: Halo Container Restarting Frequently
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          app: halo-handheld
+        annotations:
+          summary: "Container {{ $labels.container }} on {{ $labels.host }} restarted >=2 times in 10m"
+          description: "Check `docker logs {{ $labels.container }}` on {{ $labels.host }}."
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __PROMETHEUS_UID__
+            model:
+              expr: increase(halo_container_restarts[10m])
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              refId: C
+              conditions:
+                - evaluator: { type: gte, params: [2] }

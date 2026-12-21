@@ -163,6 +163,14 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     tap(&mut m, RIGHT);
     assert_eq!(m.profile.ffa_color, 2);
 
+    // Edit Helmet (row 2): Mark V -> Mark VI -> Recon
+    tap(&mut m, DOWN);
+    tap(&mut m, RIGHT);
+    tap(&mut m, RIGHT);
+    assert_eq!(m.profile.helmet, 2);
+    assert_eq!(m.mp_config.player_helmet, 2);
+    tap(&mut m, UP);
+
     // The keyboard owns all buttons until it returns a value or cancels.
     m.profile_dirty = false;
     tap(&mut m, UP);
@@ -190,6 +198,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert_eq!(m.text_request(), None);
     assert_eq!(m.profile.as_str(), "PLAYER_1-ABC");
     assert_eq!(m.profile.ffa_color, 2);
+    assert_eq!(m.profile.helmet, 2);
     assert!(m.profile_dirty);
 
     // Set max-length 12-char host name and enter Ad Hoc Lobby
@@ -346,8 +355,18 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
     tap(&mut browser_menu, DOWN);
     tap(&mut browser_menu, CROSS);
     let b = &mut browser_menu.server.browser;
+    let master_addr = "192.168.100.1:27450".parse().unwrap();
+    b.scan.master = Some(master_addr);
     let mut id = 0;
-    b.scan.tick(30, |_, data| id = wire::decode(data).unwrap().0);
+    let mut vid = 0;
+    b.scan.tick(30, |_, data| {
+        if let Some((k, msg)) = wire::decode(data) {
+            match msg {
+                wire::Message::VersionQuery => vid = k,
+                _ => id = k,
+            }
+        }
+    });
     let mut buf = [0; MAX_PACKET];
     let newer = GameVersion {
         patch: GAME_VERSION.patch.saturating_add(1),
@@ -374,8 +393,30 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
     check_layout(&browser_menu, None);
     if let Some(bytes) = &ui { check_layout(&browser_menu, Some(bytes)); }
 
+    // 1b. Verify HDIR VersionReply optional update notice renders cleanly in Server Browser AND Lobby!
+    let opt_newer = GameVersion {
+        minor: GAME_VERSION.minor.saturating_add(1),
+        patch: 0,
+        ..GAME_VERSION
+    };
+    let notice = halo_net::directory::ReleaseNotice {
+        latest: opt_newer,
+        minimum: GAME_VERSION,
+    };
+    assert!(browser_menu.server.browser.scan.receive(
+        95,
+        master_addr,
+        wire::encode(&mut buf, vid, wire::Message::VersionReply(notice)),
+    ));
+    let expected_opt = format!("NEW VERSION {} OUT!", opt_newer.format_str(&mut vbuf));
+    assert!(has(&browser_menu, &expected_opt), "missing {expected_opt} in Server Browser");
+    check_layout(&browser_menu, None);
+    if let Some(bytes) = &ui { check_layout(&browser_menu, Some(bytes)); }
+
     // 2. Verify Lobby room + Chat composer with 3 full-length 36-char chat messages passes layout.
     let mut lobby = host(BOTH);
+    lobby.server.browser.scan.release_notice = Some(notice);
+    assert!(has(&lobby, &expected_opt), "missing {expected_opt} in Lobby");
     for seq in 1..=3u32 {
         let msg = LobbyChat::from_profile(
             seq,

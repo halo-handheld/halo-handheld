@@ -27,9 +27,12 @@ FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="halo-server" \
       org.opencontainers.image.description="Authoritative headless multiplayer server & UDP directory for Halo Handheld PSP (no game assets included)" \
-      org.opencontainers.image.version="alpha-1.0.0"
+      org.opencontainers.image.version="alpha-1.1.0"
 
-RUN groupadd --system --gid 10001 halo \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 halo \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin halo \
     && mkdir -p /packs \
     && chown halo:halo /packs

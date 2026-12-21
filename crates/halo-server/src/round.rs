@@ -304,6 +304,7 @@ impl<'a> Round<'a> {
         &mut self,
         ticket: LoadTicket,
         armor_color: u8,
+        helmet: u8,
         now_ms: u32,
     ) -> Option<usize> {
         if !self.accepts_jip() {
@@ -339,7 +340,7 @@ impl<'a> Round<'a> {
             // 3. Otherwise expand into a fresh seat up to max_players
             .or_else(|| (self.player_count < self.max_players).then_some(self.player_count))?;
 
-        if !self.duel.spawn_jip_seat(seat, target_team, armor_color) {
+        if !self.duel.spawn_jip_seat(seat, target_team, armor_color, helmet) {
             return None;
         }
         self.player_count = self.duel.player_count();
@@ -769,7 +770,7 @@ mod tests {
         round.afk_warned[1] = true;
         round.idle_ticks[2] = 500;
         assert!(round.drop_seat(1));
-        assert_eq!(round.join_in_progress(ticket(4), 0, 100), Some(1));
+        assert_eq!(round.join_in_progress(ticket(4), 0, 0, 100), Some(1));
         assert_eq!(round.idle_ticks[1], 0);
         assert!(!round.afk_warned[1]);
         assert_eq!(round.idle_ticks[2], 500);

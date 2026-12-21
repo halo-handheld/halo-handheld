@@ -188,6 +188,43 @@ impl Info {
 
 pub type Entry = (SocketAddrV4, Info);
 
+/// Latest & minimum release versions reported by `halo-directory` (`HDIR` Tag 9).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReleaseNotice {
+    pub latest: GameVersion,
+    pub minimum: GameVersion,
+}
+
+impl ReleaseNotice {
+    pub const SIZE: usize = 8;
+
+    pub const fn to_wire(self) -> [u8; Self::SIZE] {
+        let a = self.latest.to_wire();
+        let b = self.minimum.to_wire();
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    }
+
+    pub fn from_wire(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            latest: GameVersion::from_wire([b[0], b[1], b[2], b[3]])?,
+            minimum: GameVersion::from_wire([b[4], b[5], b[6], b[7]])?,
+        })
+    }
+
+    /// True when a newer version exists than the running binary (`GAME_VERSION`).
+    pub fn update_available(self) -> bool {
+        self.latest > GAME_VERSION
+    }
+
+    /// True when online servers require a newer version than the running binary.
+    pub fn update_required(self) -> bool {
+        GAME_VERSION < self.minimum
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Message<'a> {
     Register(Info),
@@ -197,6 +234,10 @@ pub enum Message<'a> {
     Ping,
     Pong(Info),
     List(&'a [u8]),
+    /// Client -> directory: request latest published release & minimum online version.
+    VersionQuery,
+    /// Directory -> client: latest GitHub release & minimum online version.
+    VersionReply(ReleaseNotice),
 }
 use Message::*;
 
@@ -226,6 +267,11 @@ pub fn encode<'a>(out: &'a mut [u8; MAX_PACKET], id: u64, message: Message<'_>) 
             let len = bytes.len().min(MAX_PACKET - HEADER);
             out[HEADER..HEADER + len].copy_from_slice(&bytes[..len]);
             (5, len)
+        }
+        VersionQuery => (8, 0),
+        VersionReply(notice) => {
+            out[HEADER..HEADER + ReleaseNotice::SIZE].copy_from_slice(&notice.to_wire());
+            (9, ReleaseNotice::SIZE)
         }
     };
     header(out, tag, id);
@@ -274,6 +320,8 @@ pub fn decode(bytes: &[u8]) -> Option<(u64, Message<'_>)> {
             5 if b.len() % ROW == 0 && entries(b).count() == b.len() / ROW => List(b),
             6 if b.len() == INFO => Ping,
             7 => Pong(Info::read(b)?),
+            8 if b.is_empty() => VersionQuery,
+            9 => VersionReply(ReleaseNotice::from_wire(b)?),
             _ => return None,
         },
     ))
@@ -298,13 +346,41 @@ mod tests {
         };
         let addr = "127.0.0.1:27400".parse().unwrap();
         let mut buf = [0; MAX_PACKET];
-        for msg in [Register(info), Challenge, Ack, Query, Ping, Pong(info)] {
+        let notice = ReleaseNotice {
+            latest: GameVersion { major: 1, minor: 2, patch: 0, ..GAME_VERSION },
+            minimum: GAME_VERSION,
+        };
+        for msg in [
+            Register(info),
+            Challenge,
+            Ack,
+            Query,
+            Ping,
+            Pong(info),
+            VersionQuery,
+            VersionReply(notice),
+        ] {
             let wire = encode(&mut buf, 123, msg);
             assert_eq!(decode(wire), Some((123, msg)));
             for n in 0..wire.len() {
                 assert!(decode(&wire[..n]).is_none());
             }
         }
+        assert!(notice.update_available());
+        assert!(!notice.update_required());
+        assert_eq!(
+            GameVersion::parse_tag("alpha-v1.1.0"),
+            Some(GameVersion { phase: crate::lobby::ReleasePhase::Alpha, major: 1, minor: 1, patch: 0 })
+        );
+        assert_eq!(
+            GameVersion::parse_tag("beta-v2.0.3"),
+            Some(GameVersion { phase: crate::lobby::ReleasePhase::Beta, major: 2, minor: 0, patch: 3 })
+        );
+        assert_eq!(
+            GameVersion::parse_tag("v1.0.0"),
+            Some(GameVersion { phase: crate::lobby::ReleasePhase::Release, major: 1, minor: 0, patch: 0 })
+        );
+        assert_eq!(GameVersion::parse_tag("alpha-v1.1"), None);
         let full = encode_list(&mut buf, 44, core::iter::repeat((addr, info)));
         assert_eq!(full.len(), MAX_PACKET);
         let Some((44, List(bytes))) = decode(full) else {

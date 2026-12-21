@@ -1,0 +1,102 @@
+---
+- name: Check for optional local secrets.yml (gitignored)
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/secrets.yml"
+  delegate_to: localhost
+  become: false
+  register: grafana_local_secrets_file
+  tags: [always, monitoring]
+
+- name: Load optional local secrets.yml
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/secrets.yml"
+  when: grafana_local_secrets_file.stat.exists
+  no_log: true
+  tags: [always, monitoring]
+
+- name: Determine whether Grafana Cloud monitoring is configured
+  ansible.builtin.set_fact:
+    grafana_configured: >-
+      {{ (grafana_monitoring_enabled | default(true) | bool)
+         and (grafana_cloud_token | default('') | length > 0)
+         and (grafana_metrics_url | default('') | length > 0)
+         and (grafana_metrics_user | default('') | string | length > 0) }}
+  tags: [always, monitoring]
+
+- name: Notice when Grafana Cloud credentials are not yet set in secrets.yml
+  ansible.builtin.debug:
+    msg: >-
+      Skipping halo-metrics-agent on {{ inventory_hostname }} — set
+      grafana_cloud_token, grafana_metrics_url, and grafana_metrics_user in
+      deploy/ansible/secrets.yml (see secrets.example.yml), then run
+      `ansible-playbook monitoring.yml`.
+  when: not grafana_configured
+  tags: [monitoring]
+
+- name: Install and configure halo-metrics-agent (outbound HTTPS push only)
+  when: grafana_configured
+  tags: [monitoring]
+  block:
+    - name: Create /etc/halo-metrics and /var/lib/halo-metrics
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/halo-metrics, group: docker, mode: "0750" }
+        - { path: /var/lib/halo-metrics, group: "{{ deploy_user }}", mode: "0750" }
+
+    - name: Upload zero-dependency halo_metrics_agent.py collector
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../monitoring/halo_metrics_agent.py"
+        dest: "{{ halo_dir }}/halo_metrics_agent.py"
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+      notify: Restart halo-metrics-agent
+
+    - name: Render /etc/halo-metrics/config.json (contains Grafana Cloud token)
+      ansible.builtin.template:
+        src: config.json.j2
+        dest: /etc/halo-metrics/config.json
+        owner: "{{ deploy_user }}"
+        group: docker
+        mode: "0600"
+      no_log: true
+      notify: Restart halo-metrics-agent
+
+    - name: Install hardened systemd unit for halo-metrics-agent
+      ansible.builtin.template:
+        src: halo-metrics-agent.service.j2
+        dest: /etc/systemd/system/halo-metrics-agent.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd daemon
+        - Restart halo-metrics-agent
+
+    - name: Flush handlers so agent starts with latest config
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure halo-metrics-agent service is enabled and running
+      ansible.builtin.systemd:
+        name: halo-metrics-agent
+        enabled: true
+        state: started
+
+    - name: Run live dry-run check of host, Docker, and HDIR UDP collection
+      ansible.builtin.command: >-
+        python3 {{ halo_dir }}/halo_metrics_agent.py
+        --config /etc/halo-metrics/config.json --once --dry-run
+      become_user: "{{ deploy_user }}"
+      register: metrics_dry_run
+      changed_when: false
+
+    - name: Print sample collected lines (count + HDIR lobby status)
+      ansible.builtin.debug:
+        msg: >-
+          Collected {{ metrics_dry_run.stdout_lines | length }} metric lines.
+          Lobbies: {{ metrics_dry_run.stdout_lines | select('search', '^halo_lobby,') | list }}

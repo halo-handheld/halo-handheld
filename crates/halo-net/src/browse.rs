@@ -1,6 +1,6 @@
 //! Portable server browser state. One sweep per six seconds, one retry.
 //! Only a fresh direct reply makes a listing selectable.
-use crate::directory::{self as wire, Info, Message::*, LIMIT, MAX_PACKET};
+use crate::directory::{self as wire, Info, Message::*, ReleaseNotice, LIMIT, MAX_PACKET};
 use core::net::{Ipv4Addr, SocketAddrV4 as Addr};
 
 const ROWS: usize = LIMIT + 8;
@@ -41,6 +41,8 @@ pub struct Scan {
     pub lan: bool,
     pub favorites: [Option<Addr>; 6],
     pub searching: bool,
+    /// Latest & minimum release versions reported by `halo-directory` (persisted into Lobby).
+    pub release_notice: Option<ReleaseNotice>,
 }
 
 impl Scan {
@@ -54,6 +56,7 @@ impl Scan {
         lan: true,
         favorites: [None; 6],
         searching: true,
+        release_notice: None,
     };
     pub fn reset(&mut self) {
         self.rows.fill(None);
@@ -115,6 +118,9 @@ impl Scan {
                     self.upsert(addr, info, now, None);
                 }
             }
+            VersionReply(notice) if Some(from) == self.master => {
+                self.release_notice = Some(notice);
+            }
             Pong(info)
                 if self.lan
                     || self.saved == Some(from)
@@ -172,8 +178,13 @@ impl Scan {
         let retry = self.attempt == 1 && age >= 800;
         if self.attempt == 0 || retry {
             self.attempt += 1;
-            if let Some(master) = self.master.filter(|_| !self.directory_answered) {
-                send(master, wire::encode(&mut buf, id, Query));
+            if let Some(master) = self.master {
+                if !self.directory_answered {
+                    send(master, wire::encode(&mut buf, id, Query));
+                }
+                // Immediate VersionQuery at t=0 triggers halo-directory's GitHub check;
+                // the +800ms retry picks up any freshly-cut GitHub Release reply cleanly.
+                send(master, wire::encode(&mut buf, id, VersionQuery));
             }
             let ping = wire::encode(&mut buf, id, Ping);
             if self.lan {

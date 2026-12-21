@@ -253,7 +253,7 @@ pub fn find_nearest_nav_node(pos: [f32; 3], nav_nodes: &[PackNavNode]) -> i16 {
     for (i, n) in nav_nodes.iter().enumerate() {
         let dx = n.centroid[0] - pos[0];
         let dy = n.centroid[1] - pos[1];
-        let dz = (n.centroid[2] - pos[2]) * 2.5; // prefer same floor level
+        let dz = (n.centroid[2] - pos[2]) * 3.0; // strongly prefer same floor level
         let d2 = dx * dx + dy * dy + dz * dz;
         if d2 < best_d2 {
             best_d2 = d2;
@@ -261,6 +261,48 @@ pub fn find_nearest_nav_node(pos: [f32; 3], nav_nodes: &[PackNavNode]) -> i16 {
         }
     }
     best_idx
+}
+
+/// Wall-aware nearest nav node lookup: collects the 4 closest walkable nodes and returns the
+/// closest one NOT separated from `pos` by a solid BSP wall (prevents bots under a ramp from
+/// snapping onto a ramp node behind a wall overhead!).
+fn find_nearest_nav_node_col(pos: [f32; 3], nav_nodes: &[PackNavNode], bsp_col: CollisionWorld<'_>) -> i16 {
+    if nav_nodes.is_empty() {
+        return -1;
+    }
+    if bsp_col.tris.is_empty() {
+        return find_nearest_nav_node(pos, nav_nodes);
+    }
+    let mut top: [(i16, f32); 4] = [(-1, f32::MAX); 4];
+    for (i, n) in nav_nodes.iter().enumerate() {
+        let dx = n.centroid[0] - pos[0];
+        let dy = n.centroid[1] - pos[1];
+        let dz = (n.centroid[2] - pos[2]) * 3.5;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < top[3].1 {
+            for slot in 0..4 {
+                if d2 < top[slot].1 {
+                    let mut k = 3;
+                    while k > slot {
+                        top[k] = top[k - 1];
+                        k -= 1;
+                    }
+                    top[slot] = (i as i16, d2);
+                    break;
+                }
+            }
+        }
+    }
+    for &(cand, _) in &top {
+        if cand < 0 {
+            break;
+        }
+        let nc = nav_nodes[cand as usize].centroid;
+        if crate::collision::check_wall_segment(pos, nc, bsp_col).is_none() {
+            return cand;
+        }
+    }
+    top[0].0
 }
 
 /// Tier 1: Zero-alloc 96-sector stack A* pathfinder over the coarsened walkable sector graph
@@ -295,11 +337,12 @@ pub fn compute_nav_waypoint_with_doors_col(
     if nav_nodes.is_empty() {
         return goal_pos;
     }
+    let bsp_col = col.without_props();
     let direct_d2 = dist_sq_3(from_pos, goal_pos);
     // Only take the direct straight-line shortcut if NO solid BSP wall separates from_pos and goal_pos!
     if direct_d2 < 2.25
         && (from_pos[2] - goal_pos[2]).abs() < 1.2
-        && crate::collision::check_wall_segment(from_pos, goal_pos, col.without_props()).is_none()
+        && crate::collision::check_wall_segment(from_pos, goal_pos, bsp_col).is_none()
     {
         return goal_pos;
     }
@@ -319,7 +362,7 @@ pub fn compute_nav_waypoint_with_doors_col(
                 let nb = nav_nodes[cur].neighbors[k] as usize;
                 if nb < nav_nodes.len() {
                     let nc = nav_nodes[nb].centroid;
-                    if (nc[2] - from_pos[2]).abs() < 1.35 {
+                    if (nc[2] - from_pos[2]).abs() < 0.75 {
                         let nd2 = dist_sq_3(nc, from_pos);
                         if nd2 < best_d2 {
                             best_d2 = nd2;
@@ -333,23 +376,35 @@ pub fn compute_nav_waypoint_with_doors_col(
                 break;
             }
         }
-        if best_d2 < 49.0 && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 1.35 {
+        let cached_clear = best_d2 < 49.0
+            && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 0.75
+            && (bsp_col.tris.is_empty()
+                || crate::collision::check_wall_segment(from_pos, nav_nodes[best_i].centroid, bsp_col).is_none());
+        if cached_clear {
             *cached_node = best_i as i16;
             best_i
         } else {
-            let n = find_nearest_nav_node(from_pos, nav_nodes);
+            let n = find_nearest_nav_node_col(from_pos, nav_nodes, bsp_col);
             *cached_node = n;
             if n < 0 { return goal_pos; }
             n as usize
         }
     } else {
-        let n = find_nearest_nav_node(from_pos, nav_nodes);
+        let n = find_nearest_nav_node_col(from_pos, nav_nodes, bsp_col);
         *cached_node = n;
         if n < 0 { return goal_pos; }
         n as usize
     };
 
-    const MAX_ASTAR: usize = 48;
+    #[inline]
+    fn nav_h(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = (a[2] - b[2]) * 3.0;
+        sqrtf_approx(dx * dx + dy * dy + dz * dz)
+    }
+
+    const MAX_ASTAR: usize = 192;
     let mut node_id = [u16::MAX; MAX_ASTAR];
     let mut g_cost = [f32::MAX; MAX_ASTAR];
     let mut f_cost = [f32::MAX; MAX_ASTAR];
@@ -357,7 +412,7 @@ pub fn compute_nav_waypoint_with_doors_col(
     let mut closed = [false; MAX_ASTAR];
     let mut count = 1usize;
 
-    let h0 = sqrtf_approx(dist_sq_3(nav_nodes[start].centroid, goal_pos));
+    let h0 = nav_h(nav_nodes[start].centroid, goal_pos);
     node_id[0] = start as u16;
     g_cost[0] = 0.0;
     f_cost[0] = h0;
@@ -381,30 +436,70 @@ pub fn compute_nav_waypoint_with_doors_col(
         closed[cur_slot] = true;
         let cur_n = node_id[cur_slot] as usize;
         let cur_c = nav_nodes[cur_n].centroid;
-        let cur_h = sqrtf_approx(dist_sq_3(cur_c, goal_pos));
+        let cur_h = nav_h(cur_c, goal_pos);
         if cur_h < best_h {
             best_h = cur_h;
             best_slot = cur_slot;
         }
-        if cur_h < 1.65 {
+        if cur_h < 1.65 && (cur_c[2] - goal_pos[2]).abs() < 0.95 {
             best_slot = cur_slot;
             break;
         }
 
+        // Collect outgoing neighbors; for compact indoor/MP navmeshes (`<= 512` nodes), also
+        // recover reverse edges when `cur_n` hit the 4-neighbor pack cap (e.g. Chill Out node 38 -> 99).
+        let mut adj = [u16::MAX; 8];
+        let mut adj_len = 0usize;
         let ncnt = (nav_nodes[cur_n].neighbor_count as usize).min(4);
         for k in 0..ncnt {
             let nb = nav_nodes[cur_n].neighbors[k];
-            if nb == u16::MAX || (nb as usize) >= nav_nodes.len() {
-                continue;
+            if nb != u16::MAX && (nb as usize) < nav_nodes.len() {
+                adj[adj_len] = nb;
+                adj_len += 1;
             }
+        }
+        if nav_nodes.len() <= 512 && ncnt >= 4 {
+            let cur_u16 = cur_n as u16;
+            for (ri, rn) in nav_nodes.iter().enumerate() {
+                if adj_len >= adj.len() {
+                    break;
+                }
+                if ri == cur_n {
+                    continue;
+                }
+                let rnc = (rn.neighbor_count as usize).min(4);
+                let mut points_here = false;
+                for rk in 0..rnc {
+                    if rn.neighbors[rk] == cur_u16 {
+                        points_here = true;
+                        break;
+                    }
+                }
+                if points_here {
+                    let ri_u16 = ri as u16;
+                    if !adj[..adj_len].contains(&ri_u16) {
+                        adj[adj_len] = ri_u16;
+                        adj_len += 1;
+                    }
+                }
+            }
+        }
+
+        for k in 0..adj_len {
+            let nb = adj[k];
             let nb_c = nav_nodes[nb as usize].centroid;
             let step_dz = nb_c[2] - cur_c[2];
-            // Never route walking AI up vertical ledges/cryo-pedestals (>0.65 wu climb or >1.2 wu drop).
-            if step_dz > 0.65 || step_dz < -1.20 {
+            let step_dxy = sqrtf_approx(
+                (nb_c[0] - cur_c[0]) * (nb_c[0] - cur_c[0])
+                    + (nb_c[1] - cur_c[1]) * (nb_c[1] - cur_c[1]),
+            );
+            // Allow gentle walkable ramps (e.g. Chill Out NE ramp dz=+0.79 over dxy=2.0..3.3 wu)
+            // while still blocking steep vertical ledges/cryo-pedestals!
+            if step_dz > 0.90 || (step_dz > 0.55 && step_dz > step_dxy * 0.62) || step_dz < -1.20 {
                 continue;
             }
             let mut step_cost = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
-            if step_dz > 0.35 {
+            if step_dz > 0.35 && step_dz > step_dxy * 0.50 {
                 step_cost += 6.0;
             }
             for m in machines {
@@ -429,7 +524,7 @@ pub fn compute_nav_waypoint_with_doors_col(
             if existing != usize::MAX {
                 if !closed[existing] && cand_g < g_cost[existing] {
                     g_cost[existing] = cand_g;
-                    f_cost[existing] = cand_g + sqrtf_approx(dist_sq_3(nb_c, goal_pos));
+                    f_cost[existing] = cand_g + nav_h(nb_c, goal_pos);
                     parent[existing] = cur_slot as u8;
                 }
             } else if count < MAX_ASTAR {
@@ -437,7 +532,7 @@ pub fn compute_nav_waypoint_with_doors_col(
                 count += 1;
                 node_id[s] = nb;
                 g_cost[s] = cand_g;
-                f_cost[s] = cand_g + sqrtf_approx(dist_sq_3(nb_c, goal_pos));
+                f_cost[s] = cand_g + nav_h(nb_c, goal_pos);
                 parent[s] = cur_slot as u8;
             }
         }
@@ -446,12 +541,136 @@ pub fn compute_nav_waypoint_with_doors_col(
     if best_slot == 0 {
         return goal_pos;
     }
-    let mut step = best_slot;
-    while parent[step] != 0 {
-        step = parent[step] as usize;
+
+    // Reconstruct forward node sequence `path[0] = start .. path[plen - 1] = best_slot`.
+    let mut rev_path = [0u16; MAX_ASTAR];
+    let mut plen = 0usize;
+    let mut cur_s = best_slot;
+    while plen < MAX_ASTAR {
+        rev_path[plen] = node_id[cur_s];
+        plen += 1;
+        if cur_s == 0 {
+            break;
+        }
+        cur_s = parent[cur_s] as usize;
     }
-    let next_idx = node_id[step] as usize;
-    if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.81 {
+    if plen < 2 {
+        return goal_pos;
+    }
+    // Reverse in-place so `path[0]` is `start` and `path[1]` is immediate next hop.
+    for i in 0..(plen / 2) {
+        rev_path.swap(i, plen - 1 - i);
+    }
+
+    // Wall- and floor-safe string-pulling lookahead:
+    // prevents infinite 2-tick ping-pong when `from_pos` drifts closer to a 1-neighbor side-sliver
+    // polygon (e.g. Chill Out nodes 192 <-> 2 -> 56, 57 <-> 6 -> 33) where `path[1]` is behind us,
+    // while NEVER cutting across an ascending ramp's side wall!
+    let mut chosen_k = 1usize;
+    let max_look = (plen - 1).min(3);
+    if max_look >= 2 {
+        let bsp_col = col.without_props();
+        let has_col = !bsp_col.tris.is_empty();
+        for k in (2..=max_look).rev() {
+            let cand_n = rev_path[k] as usize;
+            let cand_c = nav_nodes[cand_n].centroid;
+            let d2 = dist_sq_3(from_pos, cand_c);
+            if d2 > 5.5 * 5.5 {
+                continue;
+            }
+            // Never string-pull UP a ramp (avoids walking into the solid side curb of a ramp!).
+            let dz = cand_c[2] - from_pos[2];
+            if dz > 0.22 || dz < -0.95 {
+                continue;
+            }
+            // Every intermediate node must be on the same floor as `from_pos` (flat corridor/balcony).
+            let mut mid_flat = true;
+            for mi in 1..k {
+                if (nav_nodes[rev_path[mi] as usize].centroid[2] - from_pos[2]).abs() > 0.22 {
+                    mid_flat = false;
+                    break;
+                }
+            }
+            if !mid_flat {
+                continue;
+            }
+            // If descending (`dz < -0.22`), only skip a backtracking 1-hop sliver (`k == 2` & `path[1]` behind us).
+            if dz < -0.22 {
+                if k > 2 {
+                    continue;
+                }
+                let p1 = nav_nodes[rev_path[1] as usize].centroid;
+                let v1x = p1[0] - from_pos[0];
+                let v1y = p1[1] - from_pos[1];
+                let v2x = cand_c[0] - from_pos[0];
+                let v2y = cand_c[1] - from_pos[1];
+                if v1x * v2x + v1y * v2y >= 0.0 {
+                    continue;
+                }
+            }
+            // Never string-pull through a locked door.
+            let mut door_blocked = false;
+            for m in machines {
+                if m.is_blocking() && m.is_locked() {
+                    let dx = cand_c[0] - m.pos[0];
+                    let dy = cand_c[1] - m.pos[1];
+                    if dx * dx + dy * dy < 2.25 && (cand_c[2] - m.pos[2]).abs() < 2.2 {
+                        door_blocked = true;
+                        break;
+                    }
+                }
+            }
+            if door_blocked {
+                continue;
+            }
+            if has_col {
+                if crate::collision::check_wall_segment(from_pos, cand_c, bsp_col).is_some() {
+                    continue;
+                }
+                // Verify solid walkable floor exists beneath intermediate sample points so bots
+                // NEVER shortcut across open balcony/atrium voids or clip ramp side walls!
+                let samples = if k == 2 { 1usize } else { 2usize };
+                let mut floor_ok = true;
+                for si in 1..=samples {
+                    let frac = (si as f32) / ((samples + 1) as f32);
+                    let sx = from_pos[0] + (cand_c[0] - from_pos[0]) * frac;
+                    let sy = from_pos[1] + (cand_c[1] - from_pos[1]) * frac;
+                    let sz = from_pos[2] + (cand_c[2] - from_pos[2]) * frac;
+                    match crate::collision::raycast_world([sx, sy, sz + 0.45], [0.0, 0.0, -1.0], 1.25, bsp_col) {
+                        Some(hit) if hit.normal[2] >= 0.45 && (sz - hit.point[2]).abs() <= 0.45 => {}
+                        _ => {
+                            floor_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !floor_ok {
+                    continue;
+                }
+            } else {
+                // Without collision triangles, only skip a backtracking hop (`path[1]` behind `from_pos -> path[2]`).
+                if k > 2 {
+                    continue;
+                }
+                let p1 = nav_nodes[rev_path[1] as usize].centroid;
+                let v1x = p1[0] - from_pos[0];
+                let v1y = p1[1] - from_pos[1];
+                let v2x = cand_c[0] - from_pos[0];
+                let v2y = cand_c[1] - from_pos[1];
+                if v1x * v2x + v1y * v2y >= 0.0 {
+                    continue;
+                }
+            }
+            chosen_k = k;
+            break;
+        }
+    }
+
+    let next_idx = rev_path[chosen_k] as usize;
+    if chosen_k >= 2 {
+        // Advance cached node off any side-sliver so the next local walk stays on the main spine!
+        *cached_node = rev_path[chosen_k - 1] as i16;
+    } else if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.81 {
         *cached_node = next_idx as i16;
     }
     nav_nodes[next_idx].centroid
@@ -559,6 +778,18 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
             [12.98, -2.53, -7.95],  // West main floor pillars
             [27.99, -2.55, -7.95],  // East main floor pillars
             [28.53, -14.10, -2.79], // Blue High Base ledge
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [8.19, -2.72, 2.38],  // Camo balcony
+            [10.24, 0.48, 3.53],  // Top Sniper perch
+            [10.06, 4.02, 3.53],  // Upper East Plasma hall
+            [5.12, 6.66, 3.53],   // Upper Center bridge
+            [0.74, 12.23, 0.75],  // North Rocket balcony
+            [-5.46, 10.36, 0.00], // Shotgun room
+            [-3.45, 6.39, 0.00],  // West Overshield hall
+            [1.79, 1.35, 0.00],   // Lower Center floor
         ];
         Some(PTS[(wp as usize) % PTS.len()])
     } else {
@@ -2036,7 +2267,9 @@ impl World {
                                     }
                                     if score_d2 < best_ed2 {
                                         best_ed2 = score_d2;
-                                        let flank = if role == 1 { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
+                                        let tight_indoor = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID
+                                            || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+                                        let flank = if role == 1 && !tight_indoor { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
                                         hunt_pt = Some([ob.pos[0] + flank, ob.pos[1] - flank * 0.6, ob.pos[2]]);
                                     }
                                 }
@@ -2315,13 +2548,16 @@ impl World {
                     continue;
                 }
                 let dz = pk.pos[2] - my_pos[2];
-                if dz.abs() > 1.8 {
+                let is_chill_pk = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID;
+                let max_pk_dz = if is_chill_pk { 0.55 } else { 1.8 };
+                if dz.abs() > max_pk_dz {
                     continue;
                 }
                 let dx = pk.pos[0] - my_pos[0];
                 let dy = pk.pos[1] - my_pos[1];
                 let d2 = dx * dx + dy * dy;
-                if d2 > 11.0 * 11.0 {
+                let max_pk_d2 = if is_chill_pk { 5.5 * 5.5 } else { 11.0 * 11.0 };
+                if d2 > max_pk_d2 {
                     continue;
                 }
                 let want_prio: u8 = if pk.is_weapon {
@@ -2406,7 +2642,7 @@ impl World {
             let mut nav_node = self.ai[idx].nav_node;
             let use_nav = new_behavior != AiBehavior::Attack
                 && danger_grenade.is_none()
-                && dist_sq_3(my_pos, gp) > 2.5 * 2.5
+                && (dist_sq_3(my_pos, gp) > 2.5 * 2.5 || (my_pos[2] - gp[2]).abs() > 0.95)
                 && !nav_nodes.is_empty();
             let waypoint = if use_nav {
                 let reached_cached = !self.ai[idx].has_waypoint
@@ -2418,6 +2654,9 @@ impl World {
                     || self.ai[idx].stuck_ticks >= 12
                     || ((self.tick_count as usize + idx * 7) % 16) == 0;
                 if need_repath {
+                    if self.ai[idx].stuck_ticks >= 12 {
+                        nav_node = -1;
+                    }
                     compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
                 } else {
                     self.ai[idx].next_waypoint
@@ -2474,14 +2713,22 @@ impl World {
                     if oi == idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
                         continue;
                     }
+                    // Never shove teammates/enemies across completely different vertical floors (e.g. Chill Out 3-tier balconies)!
+                    if (my_pos[2] - self.bipeds[oi].pos[2]).abs() > 1.35 {
+                        continue;
+                    }
                     let ox = my_pos[0] - self.bipeds[oi].pos[0];
                     let oy = my_pos[1] - self.bipeds[oi].pos[1];
                     let od2 = ox * ox + oy * oy;
                     let in_bc_choke = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
                         && (my_pos[0] > 19.0 || my_pos[0] < 9.0);
+                    let is_chill_out = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID;
                     let (sep_r, sep_w) = if in_bc_choke {
                         // Tight corridor/doorway spacing so teammates file smoothly through Battle Creek base entrances!
                         (0.55f32, 0.28f32)
+                    } else if is_chill_out && self.bipeds[oi].team == my_team && is_mp_bot {
+                        // Tight multi-tier indoor corridor spacing so Chill Out teammates never shove each other into walls!
+                        (1.05f32, 0.55f32)
                     } else if self.bipeds[oi].team == my_team && is_mp_bot {
                         (2.25f32, 1.35f32)
                     } else {

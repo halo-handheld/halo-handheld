@@ -1,0 +1,10 @@
+---
+- name: Reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart halo-metrics-agent
+  ansible.builtin.systemd:
+    name: halo-metrics-agent
+    state: restarted
+    enabled: true

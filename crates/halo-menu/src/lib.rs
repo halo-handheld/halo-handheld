@@ -218,6 +218,7 @@ impl MenuState {
 
     pub fn set_profile(&mut self, profile: PlayerProfile) {
         self.profile = profile;
+        self.mp_config.player_helmet = profile.helmet;
     }
 
     pub fn lobby(&self) -> Option<&lobby::Lobby> {
@@ -319,7 +320,7 @@ impl MenuState {
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
             MenuScreen::DedicatedServer => 3,
-            MenuScreen::PlayerProfile => 4,
+            MenuScreen::PlayerProfile => 5,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 5,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
@@ -572,7 +573,7 @@ impl MenuState {
                 }
             }
             MenuScreen::PlayerProfile => {
-                if back || (confirm && self.cursor == 3) {
+                if back || (confirm && self.cursor == 4) {
                     self.screen = MenuScreen::MultiplayerHome;
                     self.cursor = 4;
                     self.last_sfx = MenuSfx::Back;
@@ -591,7 +592,8 @@ impl MenuState {
                             let next = PlayerProfile::from_str_with_color(
                                 PROFILE_NAME_PRESETS[pi],
                                 self.profile.ffa_color,
-                            );
+                            )
+                            .with_helmet(self.profile.helmet);
                             self.set_profile(next);
                             self.profile_dirty = true;
                             self.set_status("PRESET NAME APPLIED");
@@ -609,6 +611,16 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         2 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            let hcnt = pack_format::campaign::HELMET_COUNT as i32;
+                            let h = ((self.profile.helmet as i32) + step).rem_euclid(hcnt) as u8;
+                            self.profile.helmet = h;
+                            self.mp_config.player_helmet = h;
+                            self.profile_dirty = true;
+                            self.set_status("HELMET UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        3 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let cnt = pack_format::campaign::PROFILE_EMBLEM_NAMES.len() as i32;
                             self.emblem = ((self.emblem as i32) + step).rem_euclid(cnt) as u8;

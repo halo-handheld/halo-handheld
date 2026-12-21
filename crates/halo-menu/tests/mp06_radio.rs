@@ -64,7 +64,7 @@ fn inet_errors_point_to_the_failing_operation() {
     use halo_menu::lobby::network::Backend;
     use mp_backend::Platform;
     assert_eq!(Platform::explain(Error::Sdk("UDP receive", 111)), "PORT REFUSED - CHECK SERVER");
-    assert_eq!(Platform::explain(Error::Sdk("UDP send", 117)), "HOST UNREACHABLE - CHECK WI-FI");
+    assert_eq!(Platform::explain(Error::Sdk("UDP send", 117)), "SERVER UNREACHABLE - CHECK WI-FI");
     assert_eq!(Platform::explain(Error::Sdk("UDP send", 118)), "NO ROUTE - CHECK WI-FI");
     assert!(Platform::explain(Error::Sdk("UDP send", 22)).starts_with("UDP SEND"));
     assert!(Platform::explain(Error::Sdk("UDP receive", 22)).starts_with("UDP RECEIVE"));

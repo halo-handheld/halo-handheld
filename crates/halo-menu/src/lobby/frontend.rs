@@ -79,7 +79,9 @@ impl MenuState {
                             .or_else(|| Some(room.rules().map.other()));
                     }
                 }
-                self.set_status(super::view::block_message(reason));
+                let dedicated = self.network.as_ref().is_some_and(|d| d.dedicated);
+                let on_rules = controller.page() == super::input::Page::Rules;
+                self.set_status(super::view::block_message_for(reason, dedicated, on_rules));
                 MenuSfx::Error
             }
             Effect::Load(launch) => {

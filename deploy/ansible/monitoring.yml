@@ -1,0 +1,14 @@
+---
+# Deploy or update the lightweight Grafana Cloud metrics & Loki collector
+# (~15 MB RAM, outbound HTTPS push only — zero new inbound ports).
+#
+# Usage:
+#   ansible-playbook monitoring.yml
+#   ansible-playbook monitoring.yml --limit halo-us-east
+
+- name: Deploy and verify Halo Handheld Grafana Cloud monitoring agent
+  hosts: halo_servers
+  become: true
+  roles:
+    - role: grafana_agent
+      tags: [monitoring]

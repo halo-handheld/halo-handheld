@@ -125,3 +125,19 @@ ssh -i ~/.ssh/id_ed25519_halo_linode halo@YOUR_SERVER_IP \
   ansible-playbook deploy.yml --tags packs,config,start,verify
   ```
 - **Add a second VPS (`us-west`, `eu-west`):** Add its IP to `inventory.ini`, run `ansible-playbook site.yml -u root --limit halo-us-west`, then `ansible-playbook deploy.yml --limit halo-us-west`.
+
+---
+
+## 7. Grafana Cloud Free Monitoring (Optional — Outbound HTTPS Only)
+
+Tracks live lobbies via HDIR v1 UDP Ping, **region connection stats** (join share, joins over time, matches by region & map), host CPU/RAM/disk/network, Docker container health, and optional `[STATS]` logs in Loki — **~15 MB RAM, zero new inbound ports, <3% of Grafana Cloud Free's 10,000 series quota**.
+
+1. Sign up for **Grafana Cloud Free** and create an **Access Policy** with scope `metrics:write` (plus `logs:write` if enabling Loki).
+2. Copy the credentials block from `deploy/ansible/secrets.example.yml` into your gitignored `deploy/ansible/secrets.yml`.
+3. Deploy the agent to every server:
+   ```bash
+   cd ~/Desktop/halo-handheld/deploy/ansible
+   ansible-playbook monitoring.yml
+   ```
+4. In Grafana Cloud → **Dashboards → Import**, upload `deploy/monitoring/grafana-dashboard.json` and pick your Prometheus (and optional Loki) datasource.
+5. *(Optional)* Configure a Discord Webhook under **Alerting → Contact points**, then import `deploy/monitoring/grafana-alerts.yaml` (replace `__PROMETHEUS_UID__` with your datasource UID) for downtime, high-RAM, disk, and crashloop alerts.

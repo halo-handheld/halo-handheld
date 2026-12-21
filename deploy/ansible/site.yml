@@ -15,3 +15,5 @@
       tags: [security, base]
     - role: docker_host
       tags: [docker]
+    - role: grafana_agent
+      tags: [monitoring]

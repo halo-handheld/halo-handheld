@@ -1,31 +1,235 @@
 //! In-memory registry. Only the observed source endpoint can be advertised.
 //! Unverified heartbeats cannot overwrite or evict verified records.
-use halo_net::directory::{self as wire, Info, Message::*, LIMIT, MAX_PACKET};
+//! Also answers `HDIR` `VersionQuery` with the latest GitHub Release & minimum
+//! required version so PSP clients get instant update notifications (notify-only).
+use halo_net::{
+    directory::{self as wire, Info, Message::*, ReleaseNotice, LIMIT, MAX_PACKET},
+    lobby::{GameVersion, GAME_VERSION, MIN_COMPAT_VERSION},
+};
 use std::{
     collections::BTreeMap,
     hash::{BuildHasher, RandomState},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    process::Command,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
 const RATE_WINDOW_MS: u64 = 1_000;
 const RATE_MAX_PPS: u16 = 20;
 const RATE_MAX_IPS: usize = 1024;
+const GITHUB_COOLDOWN_UNAUTH: Duration = Duration::from_secs(60);
+const GITHUB_COOLDOWN_AUTH: Duration = Duration::from_secs(15);
+const GITHUB_PERIODIC: Duration = Duration::from_secs(600);
 
-#[derive(Default)]
+/// Extract the highest non-draft `GameVersion` from a GitHub Releases API JSON array
+/// (`GET /repos/<owner>/<repo>/releases?per_page=8`), without pulling in serde/json deps.
+fn parse_github_releases_json(body: &str) -> Option<GameVersion> {
+    let mut best: Option<GameVersion> = None;
+    let mut rest = body;
+    while let Some(pos) = rest.find("\"tag_name\"") {
+        let after_key = &rest[pos + "\"tag_name\"".len()..];
+        let Some(colon) = after_key.find(':') else { break };
+        let after_colon = after_key[colon + 1..].trim_start();
+        if !after_colon.starts_with('"') {
+            rest = after_colon;
+            continue;
+        }
+        let val_start = &after_colon[1..];
+        let Some(end_q) = val_start.find('"') else { break };
+        let tag = &val_start[..end_q];
+        // Check whether this release object is marked `"draft":true` before the next `"tag_name"`.
+        let next_obj_end = val_start[end_q..]
+            .find("\"tag_name\"")
+            .unwrap_or(val_start.len() - end_q);
+        let snippet = &val_start[end_q..end_q + next_obj_end];
+        let is_draft = snippet.contains("\"draft\":true") || snippet.contains("\"draft\": true");
+        if !is_draft {
+            if let Some(ver) = GameVersion::parse_tag(tag) {
+                best = Some(match best {
+                    Some(prev) if prev >= ver => prev,
+                    _ => ver,
+                });
+            }
+        }
+        rest = &val_start[end_q + 1..];
+    }
+    best
+}
+
+struct TrackerInner {
+    latest: GameVersion,
+    last_fetch: Option<Instant>,
+    refresh_requested: bool,
+}
+
+#[derive(Clone)]
+struct ReleaseTracker {
+    state: Arc<(Mutex<TrackerInner>, Condvar)>,
+    cooldown: Duration,
+    enabled: bool,
+}
+
+impl ReleaseTracker {
+    fn new(floor: GameVersion, github_repo: Option<String>, token: Option<String>) -> Self {
+        let cooldown = if token.is_some() {
+            GITHUB_COOLDOWN_AUTH
+        } else {
+            GITHUB_COOLDOWN_UNAUTH
+        };
+        let state = Arc::new((
+            Mutex::new(TrackerInner {
+                latest: floor,
+                last_fetch: None,
+                refresh_requested: github_repo.is_some(),
+            }),
+            Condvar::new(),
+        ));
+        let enabled = github_repo.is_some();
+        if let Some(repo) = github_repo {
+            let bg = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("gh-releases".into())
+                .spawn(move || github_poll_loop(bg, repo, token, cooldown));
+        }
+        Self { state, cooldown, enabled }
+    }
+
+    fn latest(&self) -> GameVersion {
+        self.state.0.lock().map(|g| g.latest).unwrap_or(GAME_VERSION)
+    }
+
+    /// Wake the background GitHub Releases poller immediately if cooldown has elapsed.
+    fn trigger_if_stale(&self) {
+        if !self.enabled {
+            return;
+        }
+        if let Ok(mut g) = self.state.0.lock() {
+            let stale = g
+                .last_fetch
+                .is_none_or(|t| t.elapsed() >= self.cooldown);
+            if stale && !g.refresh_requested {
+                g.refresh_requested = true;
+                self.state.1.notify_one();
+            }
+        }
+    }
+}
+
+fn fetch_github_latest(repo: &str, token: Option<&str>) -> Option<GameVersion> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=8");
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "4",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: halo-handheld-directory",
+    ]);
+    if let Some(tok) = token {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
+    }
+    cmd.arg(&url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    parse_github_releases_json(&body)
+}
+
+fn github_poll_loop(
+    state: Arc<(Mutex<TrackerInner>, Condvar)>,
+    repo: String,
+    token: Option<String>,
+    cooldown: Duration,
+) {
+    loop {
+        {
+            let Ok(mut g) = state.0.lock() else { return };
+            if !g.refresh_requested {
+                let wait = g
+                    .last_fetch
+                    .map(|t| GITHUB_PERIODIC.saturating_sub(t.elapsed()))
+                    .unwrap_or(Duration::ZERO);
+                if !wait.is_zero() {
+                    let (ng, _) = state.1.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
+                    g = ng;
+                }
+            }
+            if let Some(last) = g.last_fetch {
+                if last.elapsed() < cooldown {
+                    g.refresh_requested = false;
+                    continue;
+                }
+            }
+            g.refresh_requested = false;
+            g.last_fetch = Some(Instant::now());
+        }
+        if let Some(ver) = fetch_github_latest(&repo, token.as_deref()) {
+            if let Ok(mut g) = state.0.lock() {
+                if ver > g.latest {
+                    let mut vbuf = [0u8; 20];
+                    println!(
+                        "Detected new GitHub Release for {repo}: {}",
+                        ver.format_str(&mut vbuf)
+                    );
+                    g.latest = ver;
+                }
+            }
+        }
+    }
+}
+
 struct Registry {
     live: BTreeMap<SocketAddrV4, (u64, Info)>,
     pending: BTreeMap<SocketAddrV4, (u64, u64, Info)>,
     rates: BTreeMap<Ipv4Addr, (u64, u16)>,
     secret: Option<Vec<u8>>,
+    tracker: ReleaseTracker,
     random: RandomState,
     sequence: u64,
 }
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            live: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            rates: BTreeMap::new(),
+            secret: None,
+            tracker: ReleaseTracker::new(GAME_VERSION, None, None),
+            random: RandomState::default(),
+            sequence: 0,
+        }
+    }
+}
 impl Registry {
-    fn with_secret(secret: Option<Vec<u8>>) -> Self {
+    fn with_config(secret: Option<Vec<u8>>, tracker: ReleaseTracker) -> Self {
         Self {
             secret: secret.filter(|s| !s.is_empty()),
+            tracker,
             ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_secret(secret: Option<Vec<u8>>) -> Self {
+        Self::with_config(secret, ReleaseTracker::new(GAME_VERSION, None, None))
+    }
+
+    fn current_release_notice(&self) -> ReleaseNotice {
+        let live_min = self
+            .live
+            .values()
+            .map(|(_, info)| info.minimum)
+            .max()
+            .unwrap_or(MIN_COMPAT_VERSION);
+        let latest = self.tracker.latest().max(live_min);
+        ReleaseNotice {
+            latest,
+            minimum: live_min,
         }
     }
 
@@ -97,11 +301,22 @@ impl Registry {
                 }
                 None
             }
-            Query => Some(wire::encode_list(
-                out,
-                id,
-                self.live.iter().map(|(&addr, &(_, info))| (addr, info)),
-            )),
+            Query => {
+                self.tracker.trigger_if_stale();
+                Some(wire::encode_list(
+                    out,
+                    id,
+                    self.live.iter().map(|(&addr, &(_, info))| (addr, info)),
+                ))
+            }
+            VersionQuery => {
+                self.tracker.trigger_if_stale();
+                Some(wire::encode(
+                    out,
+                    id,
+                    VersionReply(self.current_release_notice()),
+                ))
+            }
             _ => None,
         }
     }
@@ -113,6 +328,15 @@ fn main() -> Result<(), String> {
         .ok()
         .map(|s| s.trim().as_bytes().to_vec())
         .filter(|s| !s.is_empty());
+    let mut github_repo = std::env::var("HALO_GITHUB_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let github_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut latest_floor = GAME_VERSION;
     let mut args = std::env::args().skip(1);
     let mut enabled =
         wire::ENABLED && !std::env::var("HALO_DISCOVERY").is_ok_and(|v| wire::disabled(&v));
@@ -123,8 +347,22 @@ fn main() -> Result<(), String> {
                 let s = args.next().ok_or("Missing --secret TOKEN")?;
                 secret = (!s.trim().is_empty()).then(|| s.trim().as_bytes().to_vec());
             }
+            "--github-repo" => {
+                let r = args.next().ok_or("Missing --github-repo OWNER/REPO")?;
+                github_repo = (!r.trim().is_empty()).then(|| r.trim().to_owned());
+            }
+            "--latest-version" => {
+                let v = args.next().ok_or("Missing --latest-version VERSION")?;
+                latest_floor = GameVersion::parse_tag(&v)
+                    .ok_or("Invalid --latest-version (use e.g. ALPHA:1.1.0 or alpha-v1.1.0)")?;
+            }
             "--no-discovery" => enabled = false,
-            _ => return Err("Usage: halo-directory [--bind IP:PORT] [--secret TOKEN] [--no-discovery]".into()),
+            _ => {
+                return Err(
+                    "Usage: halo-directory [--bind IP:PORT] [--secret TOKEN] [--github-repo OWNER/REPO] [--latest-version VER] [--no-discovery]"
+                        .into(),
+                )
+            }
         }
     }
     if !enabled {
@@ -136,12 +374,16 @@ fn main() -> Result<(), String> {
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))
         .map_err(|e| e.to_string())?;
+    let mut vbuf = [0u8; 20];
     println!(
-        "Directory listening {address} (auth={} rate_limit={}pps/ip)",
+        "Directory listening {address} (auth={} rate_limit={}pps/ip github={} floor={})",
         if secret.is_some() { "required" } else { "open" },
-        RATE_MAX_PPS
+        RATE_MAX_PPS,
+        github_repo.as_deref().unwrap_or("off"),
+        latest_floor.format_str(&mut vbuf),
     );
-    let mut registry = Registry::with_secret(secret);
+    let tracker = ReleaseTracker::new(latest_floor, github_repo, github_token);
+    let mut registry = Registry::with_config(secret, tracker);
     let origin = Instant::now();
     let mut buf = [0; MAX_PACKET + 1];
     let mut out = [0; MAX_PACKET];
@@ -279,5 +521,32 @@ mod tests {
         assert_eq!(allowed, RATE_MAX_PPS);
         // After the 1-second window resets, queries succeed again.
         assert!(r.receive(1200, client, wire::encode(&mut tx, 999, Query), &mut rx).is_some());
+    }
+
+    #[test]
+    fn github_releases_parser_and_version_query_reply() {
+        let sample = r#"[
+            {"tag_name":"alpha-v1.3.0","draft":true,"prerelease":true},
+            {"tag_name":"alpha-v1.2.0","draft":false,"prerelease":true},
+            {"tag_name":"alpha-v1.1.0","draft":false,"prerelease":true}
+        ]"#;
+        let parsed = parse_github_releases_json(sample).unwrap();
+        assert_eq!(
+            parsed,
+            GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 2, patch: 0 }
+        );
+        let tracker = ReleaseTracker::new(parsed, None, None);
+        let mut r = Registry::with_config(None, tracker);
+        let client = "127.0.0.2:50000".parse().unwrap();
+        let mut tx = [0; MAX_PACKET];
+        let mut rx = [0; MAX_PACKET];
+        let reply = r
+            .receive(10, client, wire::encode(&mut tx, 777, VersionQuery), &mut rx)
+            .unwrap();
+        let Some((777, VersionReply(notice))) = wire::decode(reply) else {
+            panic!("expected VersionReply");
+        };
+        assert_eq!(notice.latest, parsed);
+        assert_eq!(notice.minimum, MIN_COMPAT_VERSION);
     }
 }

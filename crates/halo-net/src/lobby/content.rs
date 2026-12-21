@@ -46,8 +46,8 @@ pub struct GameVersion {
 pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Alpha,
     major: 1,
-    minor: 0,
-    patch: 1,
+    minor: 1,
+    patch: 0,
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.
@@ -116,6 +116,54 @@ impl GameVersion {
         push_u8(buf, &mut n, self.patch);
         core::str::from_utf8(&buf[..n]).unwrap_or("ALPHA 1.0.0")
     }
+
+    /// Parse a release tag or version string (`"alpha-v1.1.0"`, `"beta-v1.0.0"`,
+    /// `"v1.2.3"`, `"ALPHA:1.1.0"`, `"BETA 1.0.0"`, `"1.2.3"`) into a canonical `GameVersion`.
+    pub fn parse_tag(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let (phase, rest) = if let Some(r) = strip_prefix_ci(s, "alpha-v")
+            .or_else(|| strip_prefix_ci(s, "alpha:"))
+            .or_else(|| strip_prefix_ci(s, "alpha "))
+        {
+            (ReleasePhase::Alpha, r)
+        } else if let Some(r) = strip_prefix_ci(s, "beta-v")
+            .or_else(|| strip_prefix_ci(s, "beta:"))
+            .or_else(|| strip_prefix_ci(s, "beta "))
+        {
+            (ReleasePhase::Beta, r)
+        } else if let Some(r) = strip_prefix_ci(s, "release-v")
+            .or_else(|| strip_prefix_ci(s, "release:"))
+            .or_else(|| strip_prefix_ci(s, "release "))
+            .or_else(|| strip_prefix_ci(s, "v"))
+        {
+            (ReleasePhase::Release, r)
+        } else {
+            (ReleasePhase::Release, s)
+        };
+        let mut parts = rest.trim().split('.');
+        let major = parse_u8_strict(parts.next()?)?;
+        let minor = parse_u8_strict(parts.next()?)?;
+        let patch = parse_u8_strict(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { phase, major, minor, patch })
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn parse_u8_strict(s: &str) -> Option<u8> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u8>().ok()
 }
 
 #[repr(u8)]

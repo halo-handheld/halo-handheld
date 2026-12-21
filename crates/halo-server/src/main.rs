@@ -1207,7 +1207,7 @@ impl Arena {
                         c.cancel_midmatch_join(&self.socket);
                     } else if st.confirmed {
                         let prof = c.lobby.profile(Seat::Guest);
-                        if let Some(r) = g.join_in_progress(st.ticket, prof.ffa_color, now) {
+                        if let Some(r) = g.join_in_progress(st.ticket, prof.ffa_color, prof.helmet, now) {
                             self.round_seats[r] = Some(slot);
                             self.seat_profiles[r] = prof;
                             jip_joined = true;
@@ -1730,14 +1730,18 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             )
             .map_err(|e| format!("{e:?}"))?;
             let mut colors = [0u8; MAX_PLAYERS];
+            let mut helmets = [0u8; MAX_PLAYERS];
             for r in 0..launch.count {
                 if let Some(slot) = launch.slots[r] {
                     if let Some(c) = arena.clients[slot].as_ref() {
-                        colors[r] = c.lobby.profile(Seat::Guest).ffa_color;
+                        let p = c.lobby.profile(Seat::Guest);
+                        colors[r] = p.ffa_color;
+                        helmets[r] = p.helmet;
                     }
                 }
             }
             duel.set_arena_armor_colors(colors);
+            duel.set_arena_helmets(helmets);
             let nonce = now.wrapping_add(arena.seed);
             #[cfg(test)]
             let nonce = if crossing {

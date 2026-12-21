@@ -1,0 +1,27 @@
+[Unit]
+Description=Halo Handheld Grafana Cloud Metrics & Loki Agent
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+User={{ deploy_user }}
+Group=docker
+ExecStart=/usr/bin/python3 {{ halo_dir }}/halo_metrics_agent.py --config /etc/halo-metrics/config.json
+Restart=always
+RestartSec=10
+
+# Resource caps tuned for 1 GB Nanode VPS
+MemoryMax=64M
+CPUQuota=10%
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/halo-metrics
+ReadOnlyPaths=/etc/halo-metrics {{ halo_dir }}/halo_metrics_agent.py
+
+[Install]
+WantedBy=multi-user.target

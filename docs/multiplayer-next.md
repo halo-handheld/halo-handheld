@@ -153,10 +153,31 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [ ] Check hit registration, weapon pickups, grenade timing, respawns and spawn safety under latency and packet loss.
 - [ ] Synchronize Warthogs and Ghosts on Blood Gulch. Test seat changes, passengers, damage and late joins while keeping snapshots within 1,200 bytes.
 
-### Phase 4 · Public Launch Security & Ops Hardening
-- [ ] **UDP DoS & Spoofing Hardening:** Stateless return-address cookie before seat reservation, per-IP packet/join rate limits, and bounded reply amplification caps in `halo-server` & `halo-directory`.
-- [ ] **Operator Metrics & Controls:** Periodic logging of tick p99, active occupancy, and outbound GB/day (bandwidth cap alerting), plus admin commands (kick, map switch, maintenance lock).
-- [ ] **Public Release Cutoff:** Complete [Phase 3B](#phase-3b-directory-domain-and-dns) and a clean 72-hour soak test across real PSPs on separate networks before cutting the first public release. Then unlock future version increments past `ALPHA 1.0.0`.
+### Phase 4 · Public Launch Security, Ops & Beta (`BETA 1.0.0`) Release Plan
+
+#### Release Gates (Required Before Cutting `BETA 1.0.0` & Flipping Repo Public)
+- [ ] **Public Repo & Legal Hygiene Audit (Before Flipping Repo Public):**
+  - Double-check entire git history has **zero** retail Halo `.map` / `.hpak` assets or retail textures/audio.
+  - Double-check entire git history has **zero** leaked tokens, VPS IPs, or SSH keys (`secrets.yml`, `inventory.ini` strictly gitignored and absent from history).
+  - Write/verify a crisp public `README.md` with clear, player-friendly instructions for legally cooking user-owned Halo CE maps and installing on PSP (`ms0:` / `ef0:` / CategoryLite) and PPSSPP.
+- [ ] **Lightweight Public-Lobby Anti-Abuse:**
+  - **Chat spam throttle:** Enforce a per-client cooldown (e.g., max 1 chat message per 2s in `halo-server`) so nobody can flood the lobby chat feed.
+  - **Basic IP blocklist / kick:** Support a hot-reloadable `--banlist <path>` file on `halo-server` (reloadable without restarting lobbies) to block disruptive IPs in public rooms.
+- [ ] **Verify Stable Directory Hostname (`DEFAULT_MASTER_HOST`) & Map Rotations:**
+  - Confirm `DEFAULT_MASTER_HOST` points to a domain you control (so moving VPS providers later never breaks shipped `EBOOT.PBP` builds) and verify cold-DNS + `master_cache.txt` fallback on real PSP.
+  - Add **Chill Out** (`chillout`) to live Ansible server map rotations (`group_vars/all.yml` + `host_vars/*.yml`) and verify all 4 maps rotate cleanly.
+- [x] **Operator Monitoring & Release Pipeline:**
+  - Grafana Cloud Free metrics + alerts live across US-EAST & EU-WEST, `halo-directory` challenge auth + per-IP rate limiting, guarded `tools/release.py`, tag-triggered `.github/workflows/release.yml`, and notify-only in-game `NEW VERSION` banners (Server Browser, Lobby, and Post-Match Lobby Return).
+- [ ] **Real-PSP Multi-Round & 48–72h Soak Test (`MP-3A.06`):**
+  - Play 5+ back-to-back matches across map rotations (`Battle Creek → Blood Gulch → Hang 'Em High → Chill Out`), JIP, Warthogs/Ghosts, and custom helmets on physical PSPs across separate networks; verify clean 48–72h server uptime in Grafana with zero leaks/restarts.
+
+#### Optional Headline Feature (`BETA 1.0.0` or Fast-Follow `BETA 1.1.0`)
+- [ ] **Capture the Flag (Blood Gulch):** Strong headline mode for `BETA 1.0.0` if desired, though Slayer + Team Slayer across 4 maps + vehicles + 8 custom helmets + lobby chat is already complete enough to ship `BETA 1.0.0` first and drop CTF in `BETA 1.1.0`.
+
+#### Release Sequence
+1. **Closed Alpha (`ALPHA 1.1.0`):** Deploy `ALPHA 1.1.0` (`SIMULATION_REVISION = 16`) to US/EU servers and playtest Chill Out, 8 helmets, lobby chat, and GitHub version notices with closed Discord testers (real PSP + PPSSPP).
+2. **Beta Hardening:** Complete the 4 Release Gates above (repo/legal audit, chat throttle + banlist, `DEFAULT_MASTER_HOST` + Chill Out rotation, 48–72h real-PSP soak).
+3. **Public Beta (`BETA 1.0.0`):** Flip repo public, cut `beta-v1.0.0` via `python3 tools/release.py BETA 1.0.0 [--breaking]`, push tags (`git push origin main --tags`) so CI publishes the official GitHub Release + Discord announcement, and open servers publicly.
 
 ### Phase 5 · Post-Launch Modes & Maps
 Limit the next expansion to three objective modes, each with a separate playtest.

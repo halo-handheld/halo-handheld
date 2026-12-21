@@ -77,6 +77,38 @@ impl Browser {
         self.focus = None;
         self.notice = Some("CONNECTING TO WI-FI");
     }
+
+    /// Format an in-game update notification banner when `halo-directory` reports a newer
+    /// GitHub Release (`latest > GAME_VERSION`) or a required version (`GAME_VERSION < minimum`).
+    /// Returns `Some((required, text))`, or `None` when the client is up to date.
+    pub fn format_update_notice<'a>(&self, buf: &'a mut [u8; 40]) -> Option<(bool, &'a str)> {
+        let notice = self.scan.release_notice?;
+        let required = notice.update_required();
+        if !required && !notice.update_available() {
+            return None;
+        }
+        let ver = if required { notice.minimum } else { notice.latest };
+        let mut vbuf = [0u8; 20];
+        let vstr = ver.format_str(&mut vbuf);
+        let mut n = 0usize;
+        let push = |dst: &mut [u8; 40], idx: &mut usize, src: &[u8]| {
+            for &b in src {
+                if *idx < dst.len() {
+                    dst[*idx] = b;
+                    *idx += 1;
+                }
+            }
+        };
+        if required {
+            push(buf, &mut n, b"UPDATE REQUIRED: ");
+            push(buf, &mut n, vstr.as_bytes());
+        } else {
+            push(buf, &mut n, b"NEW VERSION ");
+            push(buf, &mut n, vstr.as_bytes());
+            push(buf, &mut n, b" OUT!");
+        }
+        core::str::from_utf8(&buf[..n]).ok().map(|s| (required, s))
+    }
 }
 impl MenuState {
     pub(super) fn browser_input(&mut self, pressed: u32) {
@@ -283,5 +315,11 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         Label,
         "[TRIANGLE] FILTER    [R] FAVORITE    [SQUARE] REFRESH",
     ));
-    draw(Text(24, 245, HeaderInk, "[SELECT] DIRECT IP   [O] BACK"));
+    let mut ubuf = [0u8; 40];
+    if let Some((_req, banner)) = b.format_update_notice(&mut ubuf) {
+        draw(Text(24, 245, HeaderInk, "[SELECT] IP  [O] BACK"));
+        draw(Column(200, 245, 268, Gold, banner));
+    } else {
+        draw(Text(24, 245, HeaderInk, "[SELECT] DIRECT IP   [O] BACK"));
+    }
 }

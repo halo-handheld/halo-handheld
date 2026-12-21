@@ -117,11 +117,12 @@ fn seat_armor_color(mode: MpMode, seat_idx: usize, team_mask: u8, armor_colors: 
     }
 }
 
-fn spawn_seat(seat_idx: usize, team: u8, armor_color: u8, start: SlayerStart) -> Biped {
+fn spawn_seat(seat_idx: usize, team: u8, armor_color: u8, helmet: u8, start: SlayerStart) -> Biped {
     let mut b = Biped::human(start.position, start.facing);
     b.on_ground = true;
     b.team = team;
     b.armor_color = armor_color;
+    b.helmet = helmet % (pack_format::campaign::HELMET_COUNT as u8);
     b.name_id = seat_idx as u8;
     b
 }
@@ -324,10 +325,15 @@ impl<'a> DuelLoad<'a> {
             })?;
         if let Some(r) = roster {
             duel.set_arena_armor_colors(core::array::from_fn(|i| r.slots[i].ffa_color));
+            duel.set_arena_helmets(core::array::from_fn(|i| r.slots[i].helmet));
         } else {
             duel.set_armor_colors([
                 room.profile(Seat::Host).ffa_color,
                 room.profile(Seat::Guest).ffa_color,
+            ]);
+            duel.set_helmets([
+                room.profile(Seat::Host).helmet,
+                room.profile(Seat::Guest).helmet,
             ]);
         }
         room.finish_load(ticket, Ok(actual), now);
@@ -359,6 +365,7 @@ pub struct Duel<'a> {
     humans: [Human; MAX_PLAYERS],
     footsteps: [u8; MAX_PLAYERS],
     armor_colors: [u8; MAX_PLAYERS],
+    helmets: [u8; MAX_PLAYERS],
     server_seed: Option<u32>,
     starts: Starts,
     items: items::Items,
@@ -503,7 +510,7 @@ impl<'a> Duel<'a> {
             let index = indices[s];
             let team = seat_team(rules.mode, s, team_mask);
             let color = seat_armor_color(rules.mode, s, team_mask, &default_colors);
-            world.bipeds[s] = spawn_seat(s, team, color, starts.entries[index]);
+            world.bipeds[s] = spawn_seat(s, team, color, 0, starts.entries[index]);
             humans[s] = Human { next_start: index + 1, ..Human::default() };
         }
         for s in player_count..MAX_PLAYERS {
@@ -520,7 +527,7 @@ impl<'a> Duel<'a> {
             world, col, player_count, active_mask, team_mask, bot_mask: 0, arena_mode,
             humans, starts, items,
             footsteps: [0; MAX_PLAYERS], server_seed: None,
-            armor_colors: default_colors, effects: Default::default(),
+            armor_colors: default_colors, helmets: [0; MAX_PLAYERS], effects: Default::default(),
         })
     }
 
@@ -586,7 +593,7 @@ impl<'a> Duel<'a> {
             let index = indices[i];
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
-            self.world.bipeds[i] = spawn_seat(i, team, color, self.starts.entries[index]);
+            self.world.bipeds[i] = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[index]);
             self.humans[i].next_start = index + 1;
         }
         true
@@ -612,7 +619,7 @@ impl<'a> Duel<'a> {
             let idx = starts[i] as usize;
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
-            let mut b = spawn_seat(i, team, color, self.starts.entries[idx]);
+            let mut b = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[idx]);
             if (self.active_mask & (1 << i)) == 0 {
                 b.active = false;
                 b.health = 0.0;
@@ -695,7 +702,7 @@ impl<'a> Duel<'a> {
     }
 
     /// Spawn a Join-in-Progress human cleanly into `seat` (either an open slot or taking over a bot).
-    pub fn spawn_jip_seat(&mut self, seat: usize, team: u8, armor_color: u8) -> bool {
+    pub fn spawn_jip_seat(&mut self, seat: usize, team: u8, armor_color: u8, helmet: u8) -> bool {
         if seat >= MAX_PLAYERS || self.starts.len == 0 {
             return false;
         }
@@ -722,6 +729,7 @@ impl<'a> Duel<'a> {
         }
         self.world.clear_biped_vehicle_seats(seat);
         let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        let hcap = pack_format::campaign::HELMET_COUNT as u8;
         self.player_count = self.player_count.max(seat + 1);
         self.active_mask |= 1 << seat;
         self.bot_mask &= !(1 << seat);
@@ -731,10 +739,11 @@ impl<'a> Duel<'a> {
             self.team_mask &= !(1 << seat);
         }
         self.armor_colors[seat] = armor_color % cap;
+        self.helmets[seat] = helmet % hcap;
         let mode = self.world.mp_config.mode;
         let seat_tm = seat_team(mode, seat, self.team_mask);
         let color = seat_armor_color(mode, seat, self.team_mask, &self.armor_colors);
-        self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.starts.entries[idx]);
+        self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.helmets[seat], self.starts.entries[idx]);
         self.humans[seat] = Human {
             next_start: idx + 1,
             ..Human::default()
@@ -862,6 +871,24 @@ impl<'a> Duel<'a> {
         if mode != MpMode::TeamSlayer {
             self.world.mp_config.team1_color = self.armor_colors[0];
             self.world.mp_config.team2_color = self.armor_colors[1];
+        }
+    }
+
+    pub fn set_helmets(&mut self, helmets: [u8; 2]) {
+        let cap = pack_format::campaign::HELMET_COUNT as u8;
+        self.helmets[0] = helmets[0] % cap;
+        self.helmets[1] = helmets[1] % cap;
+        self.world.bipeds[0].helmet = self.helmets[0];
+        self.world.bipeds[1].helmet = self.helmets[1];
+    }
+
+    pub fn set_arena_helmets(&mut self, helmets: [u8; MAX_PLAYERS]) {
+        let cap = pack_format::campaign::HELMET_COUNT as u8;
+        for i in 0..MAX_PLAYERS {
+            self.helmets[i] = helmets[i] % cap;
+            if i < self.player_count {
+                self.world.bipeds[i].helmet = self.helmets[i];
+            }
         }
     }
 
@@ -1088,7 +1115,7 @@ impl<'a> Duel<'a> {
         let mode = w.mp_config.mode;
         let team = seat_team(mode, i, self.team_mask);
         let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
-        *b = spawn_seat(i, team, color, start);
+        *b = spawn_seat(i, team, color, self.helmets[i], start);
         b.kills = kills;
         b.deaths = h.deaths;
         h.next_start = index + 1;

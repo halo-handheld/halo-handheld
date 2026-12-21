@@ -490,6 +490,8 @@ pub struct Biped {
     pub name_id: u8,
     /// Per-biped armor color index (`0..8`, used for MP team/FFA colors).
     pub armor_color: u8,
+    /// Per-biped Spartan helmet index (`0` = Stock Halo CE Mark V, `1..=7` = custom).
+    pub helmet: u8,
     /// Authentic Halo CE 1.5s (`45`-tick) Overshield charge-up shimmer & bar-sweep timer.
     pub overshield_charge_ticks: u8,
     /// Authentic Halo CE 45s (`1350`-tick) Active Camouflage invisibility timer (clears on death, suppresses enemy aim assist).
@@ -580,6 +582,7 @@ impl Biped {
         deaths: 0,
         name_id: 0,
         armor_color: 0,
+        helmet: 0,
         overshield_charge_ticks: 0,
         active_camo_ticks: 0,
         death_flying: false,
@@ -5500,6 +5503,7 @@ impl World {
             p.vel = [0.0; 3];
             p.team = p_team;
             p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5619,6 +5623,7 @@ impl World {
             p.vel = [0.0; 3];
             p.team = p_team;
             p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5759,6 +5764,7 @@ impl World {
             p.vel = [0.0; 3];
             p.team = p_team;
             p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5946,6 +5952,7 @@ impl World {
             p.vel = [0.0; 3];
             p.team = p_team;
             p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -10064,6 +10071,7 @@ mod tier2_opence_parity_tests {
             player_team: 0,
             team1_color: 2, // Green
             team2_color: 4, // Purple
+            ..MpMatchConfig::DEFAULT
         };
         let spawned = w.spawn_bloodgulch_bots();
         assert_eq!(spawned, 5);
@@ -12665,18 +12673,58 @@ mod tier2_opence_parity_tests {
             );
         }
 
-        // Run 60 ticks of live multi-tier AI combat on real Chill Out BSP & verify zero wall crossings & zero falls!
-        w.mp_config.team1_bots = 4;
-        w.mp_config.team2_bots = 4;
-        let _ = w.spawn_chillout_bots();
-        let view = ai::AiViewParams::from_player(&w);
-        for _ in 0..60 {
-            w.tick_controls_world(ControlValues::default(), col);
-            w.step_ai(col, nav_nodes, &[], view, false);
-            w.step_multiplayer_slayer_with_col(Some(col));
+        // Run 360 ticks (12s) of live multi-tier AI Team Slayer on real Chill Out BSP under BOTH
+        // `scheduler_enabled = false` (dedicated server) and `scheduler_enabled = true` (PSP runtime):
+        // verify EVERY Team 1 (player's team!) and Team 2 bot actively navigates ramps & rooms cleanly
+        // with 0 wall crossings & 0 floor falls!
+        for &sched in &[false, true] {
+            let mut sim = World::new([6.46, 1.23, 2.38], 1.57);
+            sim.script_vm.mission_id = pack_format::campaign::CHILL_OUT_MISSION_ID;
+            sim.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+            sim.mp_config.team1_bots = 3;
+            sim.mp_config.team2_bots = 4;
+            let _ = sim.spawn_chillout_bots();
+            let mut start_pos = [[0.0f32; 3]; MAX_BIPEDS];
+            let mut max_disp = [0.0f32; MAX_BIPEDS];
+            let mut max_stuck = [0u8; MAX_BIPEDS];
+            for bi in 1..MAX_BIPEDS {
+                if sim.bipeds[bi].active {
+                    start_pos[bi] = sim.bipeds[bi].pos;
+                }
+            }
+            let view = ai::AiViewParams::from_player(&sim);
+            for _ in 0..360 {
+                sim.tick_controls_world(ControlValues::default(), col);
+                sim.step_ai(col, nav_nodes, &[], view, sched);
+                sim.step_multiplayer_slayer_with_col(Some(col));
+                for bi in 1..MAX_BIPEDS {
+                    if sim.bipeds[bi].active && sim.bipeds[bi].health > 0.0 {
+                        let dx = sim.bipeds[bi].pos[0] - start_pos[bi][0];
+                        let dy = sim.bipeds[bi].pos[1] - start_pos[bi][1];
+                        let dz = sim.bipeds[bi].pos[2] - start_pos[bi][2];
+                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if d > max_disp[bi] {
+                            max_disp[bi] = d;
+                        }
+                        if sim.ai[bi].stuck_ticks > max_stuck[bi] {
+                            max_stuck[bi] = sim.ai[bi].stuck_ticks;
+                        }
+                    }
+                }
+            }
+            assert_eq!(sim.wall_crossings, 0, "Chill Out (sched={sched}) must have 0 wall crossings!");
+            assert!(sim.bipeds[0].pos[2] > -5.0, "Player must not fall through Chill Out floor: {:?}", sim.bipeds[0].pos);
+            for bi in 1..=7 {
+                assert!(
+                    max_disp[bi] >= 4.0,
+                    "Chill Out (sched={sched}) bot[{bi}] (team={}) barely moved (max_disp={:.2}, pos={:?}, max_stuck={})!",
+                    sim.bipeds[bi].team,
+                    max_disp[bi],
+                    sim.bipeds[bi].pos,
+                    max_stuck[bi],
+                );
+            }
         }
-        assert_eq!(w.wall_crossings, 0, "Chill Out must have 0 wall crossings during 60 ticks!");
-        assert!(w.bipeds[0].pos[2] > -5.0, "Player must not fall through Chill Out floor: {:?}", w.bipeds[0].pos);
     }
 
     #[test]

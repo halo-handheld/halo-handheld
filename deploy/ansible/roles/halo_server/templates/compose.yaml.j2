@@ -47,6 +47,14 @@ services:
     command:
       - "--bind"
       - "{{ halo_public_ip }}:{{ halo_directory_port }}"
+{% if halo_github_repo is defined and halo_github_repo %}
+      - "--github-repo"
+      - "{{ halo_github_repo }}"
+{% endif %}
+{% if halo_latest_version is defined and halo_latest_version %}
+      - "--latest-version"
+      - "{{ halo_latest_version }}"
+{% endif %}
 
 {% endif %}
 {% for lobby in halo_lobbies | selectattr('enabled', 'equalto', true) %}

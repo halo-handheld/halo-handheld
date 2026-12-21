@@ -116,12 +116,13 @@ def main() -> int:
     print(f"Updated GAME_VERSION -> {display}")
     print(f"SIMULATION_REVISION: {sim_note}")
     print("\nNext steps:")
-    print("  1. cargo test --locked -p halo-net -p halo-menu -p halo-server")
-    print("  2. python3 tools/dev.py build")
+    print(f"  1. Roll `## [Unreleased]` into `## [{display}]` (tag `{tag}`) in CHANGELOG.md")
+    print("  2. cargo test --locked -p halo-net -p halo-menu -p halo-server")
+    print("  3. python3 tools/dev.py build")
     if args.breaking:
-        print(f"  3. Update require_version: \"{cli_ver}\" in deploy/ansible/group_vars/all.yml & host_vars/*.yml, then redeploy US + EU VPS")
-    print(f"  4. git commit -am \"Release {display}\" && git tag {tag} && git push origin main --tags")
-    print("  5. Regenerate source zip: git archive --format=zip --prefix=halo-handheld/ -o ~/Desktop/halo-handheld-src.zip HEAD")
+        print(f"  4. Update require_version: \"{cli_ver}\" in deploy/ansible/group_vars/all.yml & host_vars/*.yml, then redeploy US + EU VPS")
+    print(f"  5. git commit -am \"Release {display}\" && git tag {tag} && git push origin main --tags")
+    print("  6. Regenerate source zip: git archive --format=zip --prefix=halo-handheld/ -o ~/Desktop/halo-handheld-src.zip HEAD")
     return 0
 
 

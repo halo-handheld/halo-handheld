@@ -623,6 +623,9 @@ impl NetworkDuel<'_> {
     pub fn set_arena_armor_colors(&mut self, colors: [u8; MAX_PLAYERS]) {
         self.duel.set_arena_armor_colors(colors);
     }
+    pub fn set_arena_helmets(&mut self, helmets: [u8; MAX_PLAYERS]) {
+        self.duel.set_arena_helmets(helmets);
+    }
     pub fn is_arena(&self) -> bool { self.arena_mode }
     pub fn local_seat(&self) -> usize {
         if self.arena_mode { self.arena_local_seat } else { slot(self.ticket.seat) }
@@ -1525,6 +1528,7 @@ impl NetworkDuel<'_> {
             let mode = w.mp_config.mode;
             b.team = seat_team(mode, i, team_mask);
             b.armor_color = seat_armor_color(mode, i, team_mask, &self.duel.armor_colors);
+            b.helmet = self.duel.helmets[i];
             self.duel.humans[i] = Human {
                 coyote: p.coyote,
                 jump_buffer: p.jump_buffer,

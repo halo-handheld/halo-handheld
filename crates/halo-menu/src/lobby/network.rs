@@ -190,11 +190,16 @@ impl<B: Backend> Network<B> {
             return false;
         };
         let res = link.tick_game(room, now, game, input).map_err(B::explain);
+        let dedicated = menu.network.as_ref().is_some_and(|d| d.dedicated);
         let peer_err = match link.peer() {
             Peer::Guest(guest) => match guest.phase() {
                 Phase::Rejected(reason) => Some(AdvanceErr::Static(refusal(reason))),
                 Phase::VersionMismatch { required, .. } => Some(AdvanceErr::Version(required)),
-                Phase::TimedOut => Some(AdvanceErr::Static("HOST TIMED OUT")),
+                Phase::TimedOut => Some(AdvanceErr::Static(if dedicated {
+                    "SERVER TIMED OUT"
+                } else {
+                    "HOST TIMED OUT"
+                })),
                 Phase::Cancelled => Some(AdvanceErr::Static("LOBBY CLOSED")),
                 _ => None,
             },
@@ -558,7 +563,13 @@ impl<B: Backend> Network<B> {
                             Phase::VersionMismatch { required, .. } => {
                                 return Err(AdvanceErr::Version(required));
                             }
-                            Phase::TimedOut => return Err("HOST TIMED OUT".into()),
+                            Phase::TimedOut => {
+                                return Err(if view.dedicated {
+                                    "SERVER TIMED OUT"
+                                } else {
+                                    "HOST TIMED OUT"
+                                }.into())
+                            }
                             Phase::Cancelled => return Err("LOBBY CLOSED".into()),
                         },
                     }

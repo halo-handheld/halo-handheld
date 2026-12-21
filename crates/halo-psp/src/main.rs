@@ -27,6 +27,7 @@ mod script_loader;
 mod hud_assets;
 mod memory;
 mod paths;
+mod helmets;
 mod models;
 mod audio;
 mod font;
@@ -1906,6 +1907,7 @@ unsafe fn psp_main_inner() {
                                 if last_arena_roster != Some(ar) {
                                     last_arena_roster = Some(ar);
                                     duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
+                                    duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
                                     hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                                 }
                             }
@@ -1954,6 +1956,9 @@ unsafe fn psp_main_inner() {
                     last_duel_phase = None;
                     prop_renderer::release_owned_prop_slab();
                     multiplayer.return_to_lobby(&mut menu, pad_tick, msg);
+                    if menu.server.active {
+                        browser.trigger_version_check(&mut menu, now_ms);
+                    }
                     audio::silence_vehicle_engine();
                     mark!("MP LOBBY_RETURN");
                 }
@@ -1980,6 +1985,15 @@ unsafe fn psp_main_inner() {
             }
             if !menu.server.browser.open || boot_mem.full_40mb || boot_mem.is_net_compact() {
                 browser.frame(&mut menu, now_ms);
+            }
+            if previous_screen != MenuScreen::AdHocLobby
+                && menu.screen == MenuScreen::AdHocLobby
+                && menu.server.active
+            {
+                browser.trigger_version_check(&mut menu, now_ms);
+            }
+            if duel_session.is_idle() && menu.screen == MenuScreen::AdHocLobby && menu.server.active {
+                browser.poll_version_check(&mut menu, now_ms);
             }
             if previous_screen == MenuScreen::AdHocLobby
                 || menu.screen == MenuScreen::AdHocLobby
@@ -2140,6 +2154,7 @@ unsafe fn psp_main_inner() {
                         if let Some(ar) = menu.lobby().and_then(|r| r.arena_roster()) {
                             last_arena_roster = Some(ar);
                             duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
+                            duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
                             hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                         } else {
                             last_arena_roster = None;
@@ -4600,6 +4615,7 @@ unsafe fn psp_main_inner() {
                     let prev_phase = (profile_preview_ticks as f32) * (1.0 / 30.0);
                     triangles_drawn += shared_assets.draw_profile_spartan_preview(
                         menu.profile.ffa_color,
+                        menu.profile.helmet,
                         prev_yaw,
                         prev_phase,
                         &mut texture_changes,

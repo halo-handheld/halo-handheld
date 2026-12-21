@@ -1,0 +1,32 @@
+{
+  "host": {{ inventory_hostname | to_json }},
+  "region": {{ (halo_region | default('us-east')) | lower | to_json }},
+  "interval_secs": {{ grafana_interval_secs | default(30) | int }},
+  "udp_timeout_secs": {{ grafana_udp_timeout_secs | default(2.0) | float }},
+  "state_file": "/var/lib/halo-metrics/state.json",
+  "metrics_url": {{ grafana_metrics_url | default('') | to_json }},
+  "metrics_user": {{ grafana_metrics_user | default('') | string | to_json }},
+  "loki_url": {{ grafana_loki_url | default('') | to_json }},
+  "loki_user": {{ grafana_loki_user | default('') | string | to_json }},
+  "loki_filter_mode": {{ grafana_loki_filter_mode | default('stats') | to_json }},
+  "token": {{ grafana_cloud_token | default('') | to_json }},
+  "directory": {
+    "enabled": {{ (halo_directory_enabled | default(false)) | bool | to_json }},
+    "probe_host": {{ (halo_public_ip if (halo_directory_enabled | default(false)) else '127.0.0.1') | to_json }},
+    "port": {{ halo_directory_port | default(27450) | int }}
+  },
+  "lobbies": [
+{% for lobby in halo_lobbies | selectattr('enabled', 'equalto', true) %}
+    {
+      "name": {{ lobby.name | to_json }},
+      "title": {{ (lobby.title | default(lobby.name[:16])) | to_json }},
+      "region": {{ (lobby.region | default(halo_region | default('us-east'))) | lower | to_json }},
+      "probe_host": {{ (halo_public_ip if ((halo_directory_enabled | default(false)) or (halo_master_host | default('') | length > 0)) else '127.0.0.1') | to_json }},
+      "port": {{ lobby.port | int }},
+      "map": {{ lobby.map | to_json }},
+      "mode": {{ lobby.mode | to_json }},
+      "max_players": {{ lobby.max_players | int }}
+    }{% if not loop.last %},{% endif %}
+{% endfor %}
+  ]
+}

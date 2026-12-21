@@ -1861,7 +1861,7 @@ fn dedicated_blocked_join_preserves_bot_until_a_start_is_free() {
         d.world.bipeds[i].pos = d.starts.entries[i].position;
     }
     // A fifth player cannot take an occupied start or expand the roster.
-    assert!(!d.spawn_jip_seat(4, 1, 3));
+    assert!(!d.spawn_jip_seat(4, 1, 3, 0));
     assert_eq!(d.player_count(), 4);
     assert_eq!(d.active_mask(), 15);
     assert_eq!(d.server_seed, Some(123));
@@ -1883,11 +1883,11 @@ fn dedicated_blocked_join_preserves_bot_until_a_start_is_free() {
         d.world.vehicles[0].seats[role] = 1;
         let original = d.starts.len;
         d.starts.len = 1; // only the occupied start at seat zero remains
-        assert!(!d.spawn_jip_seat(1, 1, 3));
+        assert!(!d.spawn_jip_seat(1, 1, 3, 0));
         assert_eq!(d.bot_mask(), 2);
         assert_eq!(d.world.vehicles[0].seats[role], 1);
         d.starts.len = original;
-        assert!(d.spawn_jip_seat(1, 1, 3));
+        assert!(d.spawn_jip_seat(1, 1, 3, 0));
         assert_eq!(d.bot_mask(), 0);
         assert!(d.world.biped_vehicle(1).is_none());
         assert_eq!(d.world.bipeds[1].pos, d.starts.entries[1].position);

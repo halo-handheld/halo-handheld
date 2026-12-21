@@ -421,17 +421,169 @@ impl Session {
     }
 }
 
+/// Lightweight non-blocking one-shot `HDIR` `VersionQuery` probe used when entering
+/// the Online Lobby or returning to the Lobby after a match ends (closes its UDP socket
+/// immediately after reply or timeout so zero sockets stay open during gameplay).
+struct VersionProbe {
+    socket: i32,
+    master: Addr,
+    started: u32,
+    token: u64,
+    attempts: u8,
+}
+
+impl Drop for VersionProbe {
+    fn drop(&mut self) {
+        unsafe {
+            sys::sceNetInetClose(self.socket);
+        }
+    }
+}
+
 #[derive(Default)]
-pub struct Driver(Option<Session>);
+pub struct Driver {
+    session: Option<Session>,
+    version_probe: Option<VersionProbe>,
+}
 impl Driver {
+    /// Trigger an immediate non-blocking `HDIR` `VersionQuery` to `halo-directory`
+    /// (which refreshes against GitHub Releases and replies with `VersionReply`).
+    /// Safe to call when entering the Online Lobby or returning from a finished match.
+    pub fn trigger_version_check(&mut self, menu: &mut halo_menu::MenuState, now: u32) {
+        self.version_probe = None;
+        let b = &mut menu.server.browser;
+        if !b.enabled {
+            return;
+        }
+        let Some(master) = b.scan.master else {
+            return;
+        };
+        if check_wlan().is_err() {
+            return;
+        }
+        let mut st = ApctlState::Disconnected;
+        if unsafe { sys::sceNetApctlGetState(&mut st) } < 0 || !matches!(st, ApctlState::GotIp) {
+            return;
+        }
+        let Ok(sock) = InetStack::datagram() else {
+            return;
+        };
+        let any = sys::sockaddr {
+            sa_len: 16,
+            sa_family: AF_INET as u8,
+            sa_data: [0; 14],
+        };
+        if unsafe { sys::sceNetInetBind(sock, &any, 16) } < 0 {
+            unsafe {
+                sys::sceNetInetClose(sock);
+            }
+            return;
+        }
+        let token = ((now as u64) << 32) | 0x5645_5231u64; // "VER1"
+        self.version_probe = Some(VersionProbe {
+            socket: sock,
+            master,
+            started: now,
+            token,
+            attempts: 0,
+        });
+        trace_inet(false, "lobby version check triggered");
+        self.poll_version_check(menu, now);
+    }
+
+    /// Poll an active one-shot Lobby/Post-Match `VersionQuery` probe (non-blocking).
+    /// Sends at `t = 0 ms` (wakes GitHub fetch on `halo-directory`) and `+1200 ms`
+    /// (picks up any freshly-published GitHub Release), then closes cleanly at `3500 ms`.
+    pub fn poll_version_check(&mut self, menu: &mut halo_menu::MenuState, now: u32) {
+        if menu.screen != halo_menu::MenuScreen::AdHocLobby {
+            self.version_probe = None;
+            return;
+        }
+        let Some(p) = self.version_probe.as_mut() else {
+            return;
+        };
+        let age = now.wrapping_sub(p.started);
+        if age >= 3_500 {
+            self.version_probe = None;
+            return;
+        }
+        let send_now = p.attempts == 0 || (p.attempts == 1 && age >= 1_200);
+        if send_now {
+            p.attempts += 1;
+            let mut buf = [0u8; MAX_PACKET];
+            let pkt = wire::encode(&mut buf, p.token, wire::Message::VersionQuery);
+            let mut addr = sys::sockaddr {
+                sa_len: 16,
+                sa_family: AF_INET as u8,
+                sa_data: [0; 14],
+            };
+            addr.sa_data[..2].copy_from_slice(&p.master.port().to_be_bytes());
+            addr.sa_data[2..6].copy_from_slice(&p.master.ip().octets());
+            let _ = unsafe {
+                abi::sceNetInetSendto(
+                    p.socket,
+                    pkt.as_ptr().cast(),
+                    pkt.len(),
+                    MSG_DONTWAIT,
+                    &addr,
+                    16,
+                )
+            };
+        }
+        let mut rx = [0u8; MAX_PACKET + 1];
+        for _ in 0..8 {
+            let mut addr = sys::sockaddr {
+                sa_len: 16,
+                sa_family: AF_INET as u8,
+                sa_data: [0; 14],
+            };
+            let mut len = 16;
+            let n = unsafe {
+                abi::sceNetInetRecvfrom(
+                    p.socket,
+                    rx.as_mut_ptr().cast(),
+                    rx.len(),
+                    MSG_DONTWAIT,
+                    &mut addr,
+                    &mut len,
+                )
+            };
+            if n < 0 {
+                break;
+            }
+            if len >= 8 && addr.sa_family == AF_INET as u8 && (n as usize) <= MAX_PACKET {
+                let d = addr.sa_data;
+                let src = Addr::new(
+                    Ipv4Addr::new(d[2], d[3], d[4], d[5]),
+                    u16::from_be_bytes([d[0], d[1]]),
+                );
+                if src == p.master {
+                    if let Some((id, wire::Message::VersionReply(notice))) =
+                        wire::decode(&rx[..n as usize])
+                    {
+                        if id == p.token {
+                            menu.server.browser.scan.release_notice = Some(notice);
+                            // Close right away once the follow-up post-GitHub reply has landed.
+                            if p.attempts >= 2 {
+                                self.version_probe = None;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn frame(&mut self, menu: &mut halo_menu::MenuState, now: u32) {
         let cfg = menu.server.endpoint;
         let b = &mut menu.server.browser;
         if !b.enabled || !b.open || menu.screen != halo_menu::MenuScreen::DedicatedServer {
-            self.0 = None;
+            self.session = None;
             b.open = false;
             return;
         }
+        self.version_probe = None;
         if b.favorites_dirty {
             let mut data = halo_prof::StackBuf::<160>::new();
             for addr in b.scan.favorites.iter().flatten() {
@@ -451,13 +603,13 @@ impl Driver {
                     .filter(|a| wire::valid(*a));
                 // If Wi-Fi is still connecting, or the prior session never received a reply,
                 // recreate the session/socket cleanly so [SQUARE] always recovers from stalls.
-                let recycle = self.0.as_ref().is_some_and(|session| {
+                let recycle = self.session.as_ref().is_some_and(|session| {
                     session.socket.is_none() || !session.any_reply || b.scan.directory_offline()
                 });
                 if recycle {
-                    self.0 = None;
+                    self.session = None;
                 }
-                if let Some(session) = &mut self.0 {
+                if let Some(session) = &mut self.session {
                     b.notice = None;
                     if master_host().is_some() && session.dns_phase == DnsPhase::Done {
                         session.dns_phase = DnsPhase::PendingStart;
@@ -468,7 +620,7 @@ impl Driver {
                     } else {
                         DnsPhase::NotNeeded
                     };
-                    self.0 = Some(Session {
+                    self.session = Some(Session {
                         stack: InetStack::open(&cfg, make_client_id(now))?,
                         since: now,
                         socket: None,
@@ -481,7 +633,7 @@ impl Driver {
                     });
                 }
             }
-            if let Some(s) = &mut self.0 {
+            if let Some(s) = &mut self.session {
                 s.poll(b, &cfg, now)?;
             }
             Ok::<(), Error>(())
@@ -495,7 +647,7 @@ impl Driver {
                 Error::Timeout => "WI-FI TIMED OUT - SQUARE TO RETRY",
                 _ => "WI-FI FAILED - SQUARE TO RETRY",
             });
-            self.0 = None;
+            self.session = None;
             flush_trace_inet();
         }
     }

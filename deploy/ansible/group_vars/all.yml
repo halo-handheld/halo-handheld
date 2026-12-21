@@ -17,16 +17,26 @@ halo_udp_port_range: "27400:27402"
 # UDP Server Discovery Directory (HDIR v1 on udp/27450)
 halo_directory_enabled: true
 halo_directory_port: 27450
+halo_github_repo: "halo-handheld/halo-handheld"
 halo_public_ip: "{{ ansible_host }}"
 halo_region: "us-east"
 
 # 1 GB swapfile safety net on 1 GB Nanodes (used during apt / remote Docker builds)
 swap_size_mb: 1024
 
+# ── Grafana Cloud Free Monitoring (Outbound HTTPS Push Only) ─────────────────
+# Put `grafana_cloud_token`, `grafana_metrics_url`, `grafana_metrics_user`
+# (and optional `grafana_loki_url`, `grafana_loki_user`) in gitignored `secrets.yml`.
+# See `deploy/ansible/secrets.example.yml`. Skips cleanly until credentials are set.
+grafana_monitoring_enabled: true
+grafana_interval_secs: 30
+grafana_udp_timeout_secs: 2.0
+grafana_loki_filter_mode: "stats"
+
 # ── Host Paths & Build Strategy ──────────────────────────────────────────────
 halo_dir: /opt/halo
 halo_packs_dir: /opt/halo/packs
-halo_server_image: "halo-server:alpha-1.0.1"
+halo_server_image: "halo-server:alpha-1.1.0"
 
 # `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
 #           (requires NO Docker on your Mac!).
@@ -42,43 +52,43 @@ local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs
 # `title` must be 1-16 printable ASCII chars (shown in the PSP Server Browser).
 halo_lobbies:
   - name: halo-beavercreek
-    title: "US-EAST SLAYER"
+    title: "BATTLE CREEK"
     region: "us-east"
     enabled: true
     port: 27400
     map: beavercreek
-    rotation: "beavercreek,bloodgulch,hangemhigh"
+    rotation: "beavercreek,bloodgulch,hangemhigh,chillout"
     mode: ffa
     max_players: 6
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.0.1"
+    require_version: "ALPHA:1.1.0"
 
   - name: halo-bloodgulch
-    title: "US-EAST GULCH"
+    title: "BLOOD GULCH"
     region: "us-east"
     enabled: true
     port: 27401
     map: bloodgulch
-    rotation: "bloodgulch,hangemhigh,beavercreek"
+    rotation: "bloodgulch,hangemhigh,beavercreek,chillout"
     mode: team
     max_players: 6
     score_limit: 25
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.0.1"
+    require_version: "ALPHA:1.1.0"
 
   - name: halo-hangemhigh
-    title: "US-EAST HANGEM"
+    title: "HANG 'EM HIGH"
     region: "us-east"
     enabled: true
     port: 27402
     map: hangemhigh
-    rotation: "hangemhigh,beavercreek,bloodgulch"
+    rotation: "hangemhigh,chillout,beavercreek,bloodgulch"
     mode: ffa
     max_players: 6
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.0.1"
+    require_version: "ALPHA:1.1.0"

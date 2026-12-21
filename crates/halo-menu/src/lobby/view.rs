@@ -36,12 +36,20 @@ use Draw::*;
 use Ink::{Gold, Label, Muted, Selected};
 
 pub(super) fn block_message(reason: Block) -> &'static str {
+    block_message_for(reason, false, false)
+}
+
+pub(super) fn block_message_for(reason: Block, dedicated: bool, on_rules_page: bool) -> &'static str {
     match reason {
+        Block::MissingGuest if dedicated => "2+ PLAYERS REQUIRED",
         Block::MissingGuest => "SECOND HUMAN PLAYER REQUIRED",
+        Block::HostOnly if dedicated && on_rules_page => "SERVER CONTROLS MATCH RULES",
+        Block::HostOnly if dedicated => "MATCH AUTO-STARTS WHEN READY",
         Block::HostOnly => "HOST ONLY",
         Block::InvalidRules => "CHECK MATCH RULES",
         Block::MapUnavailable => "OTHER MAP NOT INSTALLED",
         Block::StaleRevision => "ROOM CHANGED - REVIEW RULES",
+        Block::NotReady if dedicated => "PLAYERS MUST BE READY",
         Block::NotReady => "BOTH PLAYERS MUST BE READY",
         Block::Loading => "LOADING MATCH",
     }
@@ -507,7 +515,7 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
     draw(Text(30, 247, Muted, "[O] CANCEL"));
 }
 
-fn carnage(room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
+fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let Some(st) = room.carnage() else { return };
     let team_mode = r.mode == MpMode::TeamSlayer;
@@ -583,6 +591,10 @@ fn carnage(room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
 
     draw(Panel(20, 218, 460, 240));
     draw(Text(30, 223, Gold, "FINAL STANDINGS"));
+    let mut ubuf = [0u8; 40];
+    if let Some((_req, notice)) = menu.server.browser.format_update_notice(&mut ubuf) {
+        draw(Column(178, 223, 272, Gold, notice));
+    }
     draw(Text(23, 247, Muted, "[X] / [O] CONTINUE TO LOBBY"));
 }
 
@@ -619,10 +631,15 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Text(324, 176, Muted, tag));
 }
 
-fn confirm_leave(c: &Controller, draw: &mut impl FnMut(Draw<'_>)) {
-    draw(Header("LEAVE LOBBY?"));
+fn confirm_leave(c: &Controller, dedicated: bool, draw: &mut impl FnMut(Draw<'_>)) {
+    draw(Header(if dedicated { "LEAVE SERVER?" } else { "LEAVE LOBBY?" }));
     draw(Panel(66, 73, 414, 184));
-    draw(Text(82, 86, Gold, "LEAVING CLEARS THIS ROOM'S RULES"));
+    draw(Text(
+        82,
+        86,
+        Gold,
+        if dedicated { "DISCONNECT FROM THIS SERVER?" } else { "LEAVING CLEARS THIS ROOM'S RULES" },
+    ));
     for (i, row) in c.rows().iter().copied().enumerate() {
         let y = 118 + i as i16 * 28;
         let selected = row == c.focused();
@@ -645,9 +662,10 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     if state.loading() {
         return loading_screen(state, menu.network.as_ref(), &mut draw);
     }
+    let dedicated = menu.network.as_ref().is_some_and(|d| d.dedicated);
     let (hint, buttons) = match c.page() {
-        Page::ConfirmLeave => return confirm_leave(c, &mut draw),
-        Page::Carnage => return carnage(state, &mut draw),
+        Page::ConfirmLeave => return confirm_leave(c, dedicated, &mut draw),
+        Page::Carnage => return carnage(menu, state, &mut draw),
         Page::Chat => {
             chat_composer(state, c, menu.network.as_ref(), &mut draw);
             draw_chat_panel(menu, state, c, "SELECT A MESSAGE OR TYPE CUSTOM", &mut draw);
@@ -656,9 +674,9 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         }
         Page::Room => {
             room(state, c, menu.network.as_ref(), menu.emblem, &mut draw);
-            let reason = if menu.network.is_none() {
-                state.can_start(c.seat()).err().map(block_message).unwrap_or("SETUP ONLY")
-            } else if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
+            let mut ubuf = [0u8; 40];
+            let update_notice = menu.server.browser.format_update_notice(&mut ubuf).map(|(_, s)| s);
+            let reason = if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
                 if vs.my_vote != u8::MAX {
                     "VOTE RECORDED - WAITING FOR OTHERS"
                 } else {
@@ -668,6 +686,8 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
                 if ar.countdown_secs > 0 {
                     if state.can_start(Seat::Host).is_ok() { "ALL READY - STARTING SOON" }
                     else { "AUTO-STARTING - PRESS READY" }
+                } else if let Some(upd) = update_notice {
+                    upd
                 } else if ar.in_progress {
                     "PRESS READY TO JOIN MATCH"
                 } else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
@@ -675,8 +695,12 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
                 } else {
                     ""
                 }
+            } else if let Some(upd) = update_notice {
+                upd
+            } else if menu.network.is_none() {
+                state.can_start(c.seat()).err().map(block_message).unwrap_or("SETUP ONLY")
             } else if !state.has_guest() {
-                "WAITING FOR GUEST"
+                if dedicated { "WAITING FOR PLAYERS" } else { "WAITING FOR GUEST" }
             } else if state.can_start(Seat::Host).is_ok() {
                 "BOTH PLAYERS READY"
             } else {
@@ -728,7 +752,9 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         Rooms => "AD HOC ROOMS",
         Peers => "PLAYERS IN ROOM",
         Connecting => "CONNECTING",
+        Contact if net.dedicated => "CONTACTING SERVER",
         Contact => "CONTACTING HOST",
+        Offer(_) if net.dedicated => "SERVER MATCH",
         Offer(_) => "HOST OFFER",
         Accepting => "CONFIRMING SEAT",
         Room => return,
@@ -765,12 +791,14 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             Preparing => "READING INSTALLED MAPS",
             Rooms if net.dedicated => "NO OPEN SLOTS",
             Rooms => "NO ROOMS FOUND",
+            Peers if net.dedicated => "WAITING FOR SERVER",
             Peers => "WAITING FOR A HOST",
             Scanning(ScanProgress::JoiningNetwork) => "CONNECTING TO WI-FI",
             Scanning(ScanProgress::Reconnecting) => "RECONNECTING TO WI-FI",
             Scanning(ScanProgress::Retrying) => "CONTACTING SERVER AGAIN",
             Scanning(_) if net.dedicated => "CONTACTING SERVER",
             Scanning(_) => "LOOKING FOR NEARBY PLAYERS",
+            Contact | Accepting if net.dedicated => "WAITING FOR SERVER REPLY",
             Contact | Accepting => "WAITING FOR HOST REPLY",
             _ => "PLEASE WAIT",
         };
@@ -788,6 +816,7 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         Peers if net.focus.is_none() && net.rows[0].is_some() => "LIST CHANGED - SELECT A PLAYER",
         Peers if net.more => "UP / DOWN TO BROWSE MORE PLAYERS",
         Peers => "SELECT THE PLAYER HOSTING",
+        Offer(_) if net.dedicated => "CONFIRM THE SERVER'S RULES",
         Offer(_) => "CONFIRM THE HOST'S RULES",
         Scanning(_) if net.dedicated => "CHECKING FOR OPEN SLOTS",
         _ if net.dedicated => "WAITING FOR MATCH DETAILS",
@@ -978,5 +1007,81 @@ mod arena_tests {
             }
         });
         assert!(saw_chat);
+    }
+
+    #[test]
+    fn dedicated_server_ui_never_implies_player_host() {
+        use halo_sim::controls::btn;
+        use pack_format::InputTick;
+
+        let has_exact = |m: &MenuState, needle: &str| -> bool {
+            let mut found = false;
+            draw_frontend(m, |cmd| match cmd {
+                Draw::Header(s) | Draw::Text(_, _, _, s) | Draw::Column(_, _, _, _, s) => {
+                    if s == needle { found = true; }
+                }
+                _ => {}
+            });
+            found
+        };
+        let has_substr = |m: &MenuState, needle: &str| -> bool {
+            let mut found = false;
+            draw_frontend(m, |cmd| match cmd {
+                Draw::Header(s) | Draw::Text(_, _, _, s) | Draw::Column(_, _, _, _, s) => {
+                    if s.contains(needle) { found = true; }
+                }
+                _ => {}
+            });
+            found
+        };
+
+        // 1. Connecting / Accepting / Offer screens on a dedicated server say SERVER, never HOST.
+        for (page, expected) in [
+            (NetPage::Contact, "CONTACTING SERVER"),
+            (NetPage::Contact, "WAITING FOR SERVER REPLY"),
+            (NetPage::Accepting, "WAITING FOR SERVER REPLY"),
+            (NetPage::Offer(Rules::DUEL), "SERVER MATCH"),
+            (NetPage::Offer(Rules::DUEL), "CONFIRM THE SERVER'S RULES"),
+        ] {
+            let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+            let mut disp = Display::new(Seat::Guest, true);
+            disp.dedicated = true;
+            disp.page = page;
+            menu.network = Some(disp);
+            assert!(has_exact(&menu, expected), "dedicated page missing {expected:?}");
+            assert!(!has_substr(&menu, "HOST"), "dedicated page must never mention HOST");
+        }
+
+        // 2. Inside a dedicated lobby: pressing START shows auto-start notice (never "HOST ONLY"),
+        //    and ConfirmLeave says "LEAVE SERVER?" / "DISCONNECT FROM THIS SERVER?".
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.dedicated = true;
+        disp.page = NetPage::Room;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: 0, ..ArenaRoster::EMPTY }));
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+        menu.update_lobby(InputTick::default());
+
+        menu.update_lobby(InputTick { buttons: btn::START, ..InputTick::default() });
+        assert!(has_exact(&menu, "MATCH AUTO-STARTS WHEN READY"));
+        assert!(!has_substr(&menu, "HOST"));
+
+        menu.update_lobby(InputTick { buttons: btn::CIRCLE, ..InputTick::default() });
+        assert!(has_exact(&menu, "LEAVE SERVER?"));
+        assert!(has_exact(&menu, "DISCONNECT FROM THIS SERVER?"));
+        assert!(!has_substr(&menu, "HOST"));
+
+        // 3. Custom Ad Hoc / Relay rooms (dedicated = false) still accurately refer to HOST.
+        let mut adhoc = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut ad_disp = Display::new(Seat::Guest, true);
+        ad_disp.dedicated = false;
+        ad_disp.page = NetPage::Contact;
+        adhoc.network = Some(ad_disp);
+        assert!(has_exact(&adhoc, "CONTACTING HOST"));
+        assert!(has_exact(&adhoc, "WAITING FOR HOST REPLY"));
     }
 }

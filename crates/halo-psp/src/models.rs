@@ -211,6 +211,7 @@ struct CachedBipedPose {
     used_bones: u64,
     has_hand: bool,
     hand_local: RigidPose,
+    head_local: RigidPose,
     bones: [ScePspFMatrix4; MAX_SKEL_NODES],
 }
 
@@ -220,6 +221,7 @@ impl CachedBipedPose {
         used_bones: 0,
         has_hand: false,
         hand_local: RigidPose::IDENTITY,
+        head_local: RigidPose::IDENTITY,
         bones: [IDENT_PSP_MAT; MAX_SKEL_NODES],
     };
 }
@@ -234,6 +236,8 @@ struct BipedRunMeta {
     shield_near: bool,
     shield_phase: f32,
     camo_alpha: u8,
+    helmet: u8,
+    head_mat: ScePspFMatrix4,
 }
 
 impl BipedRunMeta {
@@ -244,6 +248,8 @@ impl BipedRunMeta {
         shield_near: false,
         shield_phase: 0.0,
         camo_alpha: 0,
+        helmet: 0,
+        head_mat: IDENT_PSP_MAT,
     };
 }
 
@@ -1503,6 +1509,42 @@ fn pose_inv(p: RigidPose) -> RigidPose {
     let ir = q_conj(p.rot);
     let ip = q_rot(ir, [-p.pos[0], -p.pos[1], -p.pos[2]]);
     RigidPose { rot: ir, pos: ip }
+}
+
+const CYBORG_HEAD_NODE: usize = 12;
+
+#[inline]
+fn pose_to_mat4(p: RigidPose) -> Mat4 {
+    let [qx, qy, qz, qw] = p.rot;
+    let xx = qx * qx; let yy = qy * qy; let zz = qz * qz;
+    let xy = qx * qy; let xz = qx * qz; let yz = qy * qz;
+    let wx = qw * qx; let wy = qw * qy; let wz = qw * qz;
+    Mat4 {
+        cols: [
+            [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0],
+            [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0],
+            [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0],
+            [p.pos[0], p.pos[1], p.pos[2], 1.0],
+        ],
+    }
+}
+
+/// Collapse stock Cyborg `node[12]` head vertices to a zero-area point centered at the
+/// animated neck base `head_pos`, hiding the stock Mark V dome while tucking blended
+/// neck-collar vertices cleanly inside a custom helmet's dark collar.
+#[inline]
+fn collapsed_head_bone_matrix(head_pos: [f32; 3], center: [f32; 3], inv_s: [f32; 3]) -> ScePspFMatrix4 {
+    ScePspFMatrix4 {
+        x: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        y: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        z: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        w: ScePspFVector4 {
+            x: (head_pos[0] - center[0]) * inv_s[0],
+            y: (head_pos[1] - center[1]) * inv_s[1],
+            z: (head_pos[2] - center[2]) * inv_s[2],
+            w: 1.0,
+        },
+    }
 }
 
 #[inline]
@@ -3029,6 +3071,7 @@ impl SharedAssets {
             let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
             let run_meta = &mut *(&raw mut BIPED_RUN_META);
             let mut any_shield = false;
+            let mut any_custom_helmet = false;
 
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
@@ -3180,6 +3223,14 @@ impl SharedAssets {
                 if eff_shield_fx > 0 {
                     any_shield = true;
                 }
+                let custom_helmet = if key_mid == 14 && b.helmet > 0 && ncnt > CYBORG_HEAD_NODE {
+                    b.helmet
+                } else {
+                    0
+                };
+                if custom_helmet > 0 {
+                    any_custom_helmet = true;
+                }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
@@ -3187,6 +3238,8 @@ impl SharedAssets {
                     shield_near: d2 <= 10.0 * 10.0,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                     camo_alpha,
+                    helmet: custom_helmet,
+                    head_mat: IDENT_PSP_MAT,
                 };
 
                 let (draw_clip, draw_phase) = if b.health <= 0.0 {
@@ -3212,6 +3265,7 @@ impl SharedAssets {
                 // Evaluate per-biped animated bone matrices using shared precomputed `bind_inv`!
                 let mut hand_local = RigidPose::IDENTITY;
                 let mut has_hand = false;
+                let mut head_local = RigidPose::IDENTITY;
                 if ncnt > 0 && !anims.is_empty() {
                     let clip = anims.iter().find(|c| c.clip_kind == draw_clip).unwrap_or(&anims[0]);
                     if let Some(poses) = anim_clip_poses(bytes, clip) {
@@ -3263,6 +3317,7 @@ impl SharedAssets {
                             *gb = pcache.bones;
                             hand_local = pcache.hand_local;
                             has_hand = pcache.has_hand;
+                            head_local = pcache.head_local;
                         } else {
                             let p0_base = eff_f0 * c_ncnt;
                             let p1_base = f1 * c_ncnt;
@@ -3350,12 +3405,16 @@ impl SharedAssets {
                                     }
                                 }
                             }
+                            if ncnt > CYBORG_HEAD_NODE {
+                                head_local = anim_g[CYBORG_HEAD_NODE];
+                            }
                             if cache_eligible {
                                 pcache.key = cache_key;
                                 pcache.used_bones = used_bones;
                                 pcache.bones = *gb;
                                 pcache.hand_local = hand_local;
                                 pcache.has_hand = has_hand;
+                                pcache.head_local = head_local;
                             }
                         }
                     }
@@ -3363,6 +3422,16 @@ impl SharedAssets {
                     for n in 0..ncnt {
                         run_bones[slot][n] = IDENT_PSP_MAT;
                     }
+                }
+
+                if custom_helmet > 0 {
+                    let h_ext = crate::helmets::helmet_extent();
+                    let hm = mw
+                        .mul(&pose_to_mat4(head_local))
+                        .mul(&Mat4::from_scale(Vec3::new(h_ext, h_ext, h_ext)));
+                    run_meta[slot].head_mat = mat4_to_psp_m(hm);
+                    run_bones[slot][CYBORG_HEAD_NODE] =
+                        collapsed_head_bone_matrix(head_local.pos, m.center, inv_m_scale);
                 }
 
                 if wants_weapon && HELD_WEAPON_COUNT < 64 {
@@ -3447,8 +3516,14 @@ impl SharedAssets {
                             | VertexType::VERTEX_16BIT
                             | VertexType::TRANSFORM_3D)
                             .bits();
+                        let is_cyborg_visor_part = key_mid == 14
+                            && part.bone_count == 1
+                            && part.bones[0] == CYBORG_HEAD_NODE as u8;
                         for slot in 0..run_len {
                             let rm = run_meta[slot];
+                            if is_cyborg_visor_part && rm.helmet > 0 {
+                                continue;
+                            }
                             if rm.camo_alpha > 0 {
                                 let ca = rm.camo_alpha as u32;
                                 let inv = (255u32).saturating_sub(ca);
@@ -3545,6 +3620,22 @@ impl SharedAssets {
                 sys::sceGuLightMode(LightMode::SingleColor);
             }
             sys::sceGuDisable(GuState::Blend);
+
+            if any_custom_helmet {
+                for slot in 0..run_len {
+                    let rm = run_meta[slot];
+                    if rm.helmet > 0 {
+                        tris += crate::helmets::draw_helmet(
+                            rm.helmet,
+                            key_clut,
+                            &rm.head_mat,
+                            rm.camo_alpha,
+                            tex_changes,
+                        );
+                    }
+                }
+                bound_tex = u16::MAX;
+            }
 
             // Batched Personal Energy Shield Plasma Shell pass (binds VRAM SHIELD_PLASMA ONCE per squad & uses 4x lighter LOD1 mesh!)
             if any_shield {
@@ -4846,10 +4937,11 @@ impl SharedAssets {
     }
 
     /// CP-6: Render a live slowly rotating 3D Spartan on the right half of `MenuScreen::PlayerProfile`,
-    /// tinted live with `armor_color` CLUT (`(color % MP_COLOR_COUNT) + 1`).
+    /// tinted live with `armor_color` CLUT (`(color % MP_COLOR_COUNT) + 1`) and wearing `helmet`.
     pub unsafe fn draw_profile_spartan_preview(
         &self,
         armor_color: u8,
+        helmet: u8,
         yaw: f32,
         phase: f32,
         tex_changes: &mut u32,
@@ -4876,6 +4968,7 @@ impl SharedAssets {
         // Compute smooth looping idle skeleton pose for the preview Spartan.
         let mut bone_mats = [IDENT_PSP_MAT; MAX_SKEL_NODES];
         let mut has_anim_pose = false;
+        let mut head_local = RigidPose::IDENTITY;
         if ncnt > 0 && !anims.is_empty() {
             let mut bind_l = [RigidPose::IDENTITY; MAX_SKEL_NODES];
             let mut bind_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
@@ -4890,6 +4983,9 @@ impl SharedAssets {
                     bl
                 };
                 bind_inv[n] = pose_inv(bind_g[n]);
+            }
+            if ncnt > CYBORG_HEAD_NODE {
+                head_local = bind_g[CYBORG_HEAD_NODE];
             }
             if let Some(clip) = anims
                 .iter()
@@ -4944,9 +5040,17 @@ impl SharedAssets {
                         let delta = pose_mul(anim_g[n], bind_inv[n]);
                         bone_mats[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
                     }
+                    if ncnt > CYBORG_HEAD_NODE {
+                        head_local = anim_g[CYBORG_HEAD_NODE];
+                    }
                     has_anim_pose = true;
                 }
             }
+        }
+        let use_custom_helmet = helmet > 0 && ncnt > CYBORG_HEAD_NODE;
+        if use_custom_helmet {
+            bone_mats[CYBORG_HEAD_NODE] =
+                collapsed_head_bone_matrix(head_local.pos, m.center, inv_m_scale);
         }
 
         // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 68..194).
@@ -5031,6 +5135,12 @@ impl SharedAssets {
         let mut tris = 0u32;
         let mut lit_on = false;
         for part in parts {
+            if use_custom_helmet
+                && part.bone_count == 1
+                && part.bones[0] == CYBORG_HEAD_NODE as u8
+            {
+                continue;
+            }
             let is_add = part.preset >= SurfacePreset::Additive as u8;
             let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
             let want_lit = has_normals && !is_add;
@@ -5097,6 +5207,15 @@ impl SharedAssets {
         if lit_on {
             sys::sceGuDisable(GuState::Lighting);
             sys::sceGuLightMode(LightMode::SingleColor);
+        }
+        if use_custom_helmet {
+            let h_ext = crate::helmets::helmet_extent();
+            let h_mat = mat4_to_psp_m(
+                Mat4::from_rotation_z(yaw)
+                    .mul(&pose_to_mat4(head_local))
+                    .mul(&Mat4::from_scale(Vec3::new(h_ext, h_ext, h_ext))),
+            );
+            tris += crate::helmets::draw_helmet(helmet, team_clut, &h_mat, 0, tex_changes);
         }
         sys::sceGuDisable(GuState::Light0);
         sys::sceGuDisable(GuState::Light1);
