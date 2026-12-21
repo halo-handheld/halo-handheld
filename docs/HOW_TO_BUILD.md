@@ -76,7 +76,20 @@ Open your **Terminal** app:
 
 *(Windows users who don't have WSL2 yet: open PowerShell as Administrator, run `wsl --install`, restart your PC, then open **Ubuntu** from the Start menu and continue below.)*
 
-### A. Install basic tools
+### Option A: One-Command Automatic Installer (Recommended!)
+Download this project and run `./install-tools.sh` — it automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** in one shot:
+```bash
+git clone https://github.com/halo-handheld/halo-handheld.git
+cd halo-handheld
+./install-tools.sh
+```
+*(If you downloaded the `.zip` instead of using `git`, unzip it, `cd` into the unzipped folder, and run `./install-tools.sh`. On macOS, if Apple's Command Line Tools popup appears, click Install, let it finish, and run `./install-tools.sh` once more.)*
+
+Close and reopen your terminal when it finishes, then jump straight to **Step 3**!
+
+### Option B: Manual Install (Step by Step)
+
+#### A. Install basic tools
 - **macOS:**
   ```bash
   xcode-select --install
@@ -86,19 +99,19 @@ Open your **Terminal** app:
   sudo apt update && sudo apt install -y build-essential git python3 pkg-config curl
   ```
 
-### B. Install Rust
+#### B. Install Rust
 Run this command and press Enter when asked (accept the defaults):
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 Then **close and reopen your terminal** so Rust is ready to use.
 
-### C. Install `cargo-psp` (lets Rust build for PSP)
+#### C. Install `cargo-psp` (lets Rust build for PSP)
 ```bash
 cargo install cargo-psp
 ```
 
-### D. Install PSPDEV (packages the game into `EBOOT.PBP`)
+#### D. Install PSPDEV (packages the game into `EBOOT.PBP`)
 Follow the official PSPDEV instructions for your computer here:
 - https://pspdev.github.io/installation.html
 

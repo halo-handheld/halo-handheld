@@ -56,7 +56,20 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 > **Non-technical or first time?** Follow the full plain-English **[Beginner Build Guide](docs/HOW_TO_BUILD.md)**! Every tester builds their own `EBOOT.PBP` and map packs locally from their own legal copy of Xbox *Halo: Combat Evolved*.
 
-### Step 1: Install Build Tools (Choose Your OS)
+### Step 1: Install Build Tools (One Time Only)
+
+- **Windows 10 / 11 users first:** Open **PowerShell as Administrator**, run `wsl --install`, restart your PC, open **Ubuntu** from the Start menu, then run the single command below.
+
+**macOS / Linux / Windows WSL2 Ubuntu (one command):**
+```bash
+git clone https://github.com/halo-handheld/halo-handheld.git
+cd halo-handheld
+./install-tools.sh
+```
+That automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** (into `~/pspdev` and adds them to your `PATH`). Close and reopen your terminal once it finishes.
+
+<details>
+<summary>Manual installation steps (if you prefer running each command yourself)</summary>
 
 #### macOS
 ```bash
@@ -67,7 +80,7 @@ cargo install cargo-psp
 ```
 Install **PSPDEV** from https://pspdev.github.io/installation.html and make sure `pspdev/bin` is on your `PATH`.
 
-#### Linux (Ubuntu / Debian)
+#### Linux (Ubuntu / Debian / WSL2)
 ```bash
 sudo apt update && sudo apt install -y build-essential git python3 pkg-config curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -76,12 +89,7 @@ cargo install cargo-psp
 ```
 Install **PSPDEV** from https://pspdev.github.io/installation.html and add `export PATH="$PSPDEV/bin:$PATH"` to your `~/.bashrc`.
 
-#### Windows 10 / 11 (via WSL2 Ubuntu)
-1. Open **PowerShell as Administrator** and run:
-   ```powershell
-   wsl --install
-   ```
-2. Restart your PC, open the **Ubuntu** app from the Start menu, and follow the **Linux (Ubuntu / Debian)** commands above.
+</details>
 
 ### Step 2: Convert Your Maps & Generate `EBOOT.PBP`
 Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
