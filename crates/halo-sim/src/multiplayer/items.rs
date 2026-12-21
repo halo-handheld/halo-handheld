@@ -219,6 +219,8 @@ impl Items {
             kind: new, mag_ammo: item.ammo_loaded, reserve_ammo: item.ammo_reserve,
         };
         b.reload_timer = 0;
+        b.shotgun_reload_stage = 0;
+        b.shotgun_reload_was_empty = false;
         b.scoped = false;
         b.zoom_level = 0;
         b.weapon_bloom = 0.;

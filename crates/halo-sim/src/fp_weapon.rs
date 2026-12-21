@@ -17,6 +17,14 @@ pub enum FpAnimState {
     Firing,
     ReloadFull,
     ReloadEmpty,
+    /// Shotgun shell-by-shell reload intro (`first-person enter`, 15f).
+    ReloadEnter,
+    /// Shotgun single-shell insert loop (`first-person reload-empty`, 12f per shell).
+    ReloadLoop,
+    /// Shotgun shell-by-shell reload exit with shell chambered (`first-person exit-full`, 24f).
+    ReloadExitFull,
+    /// Shotgun shell-by-shell reload exit from empty with pump (`first-person exit-empty`, 42f).
+    ReloadExitEmpty,
     Ready,
     PutAway,
     Melee,
@@ -120,16 +128,24 @@ impl FpWeaponController {
             (WeaponKind::RocketLauncher, FpAnimState::ThrowGrenade) => 43,
             (WeaponKind::RocketLauncher, FpAnimState::Posing) => 118,
 
-            // Retail Xbox `weapons\shotgun\fp\fp.antr` clip lengths
-            (WeaponKind::Shotgun, FpAnimState::Firing) => 28,
-            (WeaponKind::Shotgun, FpAnimState::ReloadFull) => 45,
-            (WeaponKind::Shotgun, FpAnimState::ReloadEmpty) => 52,
-            (WeaponKind::Shotgun, FpAnimState::Ready) => 22,
+            // Exact retail Xbox `weapons\shotgun\fp\fp.antr` clip lengths
+            (WeaponKind::Shotgun, FpAnimState::Firing) => 26,
+            (WeaponKind::Shotgun, FpAnimState::ReloadEnter) => 15,
+            (WeaponKind::Shotgun, FpAnimState::ReloadLoop) => 12,
+            (WeaponKind::Shotgun, FpAnimState::ReloadExitFull) => 24,
+            (WeaponKind::Shotgun, FpAnimState::ReloadExitEmpty) => 42,
+            (WeaponKind::Shotgun, FpAnimState::ReloadFull) => 15,
+            (WeaponKind::Shotgun, FpAnimState::ReloadEmpty) => 12,
+            (WeaponKind::Shotgun, FpAnimState::Ready) => 23,
             (WeaponKind::Shotgun, FpAnimState::PutAway) => 11,
-            (WeaponKind::Shotgun, FpAnimState::Melee) => 38,
+            (WeaponKind::Shotgun, FpAnimState::Melee) => 36,
             (WeaponKind::Shotgun, FpAnimState::ThrowGrenade) => 37,
-            (WeaponKind::Shotgun, FpAnimState::Posing) => 90,
+            (WeaponKind::Shotgun, FpAnimState::Posing) => 66,
 
+            (_, FpAnimState::ReloadEnter) => 15,
+            (_, FpAnimState::ReloadLoop) => 12,
+            (_, FpAnimState::ReloadExitFull) => 24,
+            (_, FpAnimState::ReloadExitEmpty) => 42,
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,
@@ -143,6 +159,10 @@ impl FpWeaponController {
             FpAnimState::Firing => FpClipKind::Firing,
             FpAnimState::ReloadFull => FpClipKind::ReloadFull,
             FpAnimState::ReloadEmpty => FpClipKind::ReloadEmpty,
+            FpAnimState::ReloadEnter => FpClipKind::ReloadEnter,
+            FpAnimState::ReloadLoop => FpClipKind::ReloadEmpty,
+            FpAnimState::ReloadExitFull => FpClipKind::ReloadExitFull,
+            FpAnimState::ReloadExitEmpty => FpClipKind::ReloadExitEmpty,
             FpAnimState::Ready => FpClipKind::Ready,
             FpAnimState::PutAway => FpClipKind::PutAway,
             FpAnimState::Melee => FpClipKind::Melee,
@@ -191,10 +211,36 @@ impl FpWeaponController {
         }
         self.visual_weapon = weapon;
         self.pending_weapon = None;
-        self.enter(if was_empty {
-            FpAnimState::ReloadEmpty
+        if weapon == WeaponKind::Shotgun {
+            self.enter(FpAnimState::ReloadEnter);
         } else {
-            FpAnimState::ReloadFull
+            self.enter(if was_empty {
+                FpAnimState::ReloadEmpty
+            } else {
+                FpAnimState::ReloadFull
+            });
+        }
+    }
+
+    pub fn on_shotgun_shell(&mut self) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = WeaponKind::Shotgun;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::ReloadLoop);
+    }
+
+    pub fn on_shotgun_exit(&mut self, was_empty: bool) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = WeaponKind::Shotgun;
+        self.pending_weapon = None;
+        self.enter(if was_empty {
+            FpAnimState::ReloadExitEmpty
+        } else {
+            FpAnimState::ReloadExitFull
         });
     }
 
@@ -251,6 +297,10 @@ impl FpWeaponController {
             | FpAnimState::Firing
             | FpAnimState::ReloadFull
             | FpAnimState::ReloadEmpty
+            | FpAnimState::ReloadEnter
+            | FpAnimState::ReloadLoop
+            | FpAnimState::ReloadExitFull
+            | FpAnimState::ReloadExitEmpty
             | FpAnimState::Melee
             | FpAnimState::ThrowGrenade => {
                 self.state_ticks += 1;

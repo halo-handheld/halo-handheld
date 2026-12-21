@@ -722,7 +722,9 @@ impl NetworkDuel<'_> {
             let spec = b.current_weapon_spec();
             if cur_slot.mag_ammo < spec.mag_size && cur_slot.reserve_ammo > 0 {
                 w.fp_weapon.on_reload(cur_kind, cur_slot.mag_ammo == 0);
-                w.play_reload_sound(lseat, cur_kind);
+                if cur_kind != crate::WeaponKind::Shotgun {
+                    w.play_reload_sound(lseat, cur_kind);
+                }
                 self.pred.unacked_reload = 22;
             }
         }
@@ -1164,7 +1166,19 @@ impl NetworkDuel<'_> {
                     if current != old { w.fp_weapon.on_weapon_swap(old, current); }
                     if fired && current == shot_kind { w.fp_weapon.on_fire(current); }
                     if reloading {
-                        w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        if current == crate::WeaponKind::Shotgun {
+                            if p.reload_timer <= 12 {
+                                w.fp_weapon.on_shotgun_shell();
+                            } else if p.reload_timer <= 15 {
+                                w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                            } else if p.reload_timer <= 24 {
+                                w.fp_weapon.on_shotgun_exit(false);
+                            } else {
+                                w.fp_weapon.on_shotgun_exit(true);
+                            }
+                        } else {
+                            w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                        }
                         // The opening frame may have been lost. Step advances once after receive.
                         w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
                     }
@@ -1385,7 +1399,8 @@ impl NetworkDuel<'_> {
             let mut emit_fire_fx = fired;
             let mut emit_grenade_fx = threw_grenade;
             let mut emit_gswitch_fx = switched_grenade;
-            let mut emit_reload_fx = reloading;
+            let mut emit_reload_fx = reloading
+                && (current != crate::WeaponKind::Shotgun || p.reload_timer <= 12);
             if i == local_seat {
                 w.aim_assist_active = p.assisted && p.health > 0.;
                 w.last_shot_hit |= hit;
@@ -1418,7 +1433,28 @@ impl NetworkDuel<'_> {
                         }
                     }
                     if reloading {
-                        if self.pred.unacked_reload > 0 {
+                        if current == crate::WeaponKind::Shotgun {
+                            if p.reload_timer <= 12 {
+                                // Shell-by-shell insert loop: always restart 12f shell clip & play SFX!
+                                self.pred.unacked_reload = 0;
+                                w.fp_weapon.on_shotgun_shell();
+                            } else if p.reload_timer <= 15 {
+                                emit_reload_fx = false;
+                                if self.pred.unacked_reload > 0 {
+                                    self.pred.unacked_reload = 0;
+                                } else {
+                                    w.fp_weapon.on_reload(current, selected.mag_ammo == 0);
+                                }
+                            } else if p.reload_timer <= 24 {
+                                emit_reload_fx = false;
+                                self.pred.unacked_reload = 0;
+                                w.fp_weapon.on_shotgun_exit(false);
+                            } else {
+                                emit_reload_fx = false;
+                                self.pred.unacked_reload = 0;
+                                w.fp_weapon.on_shotgun_exit(true);
+                            }
+                        } else if self.pred.unacked_reload > 0 {
                             self.pred.unacked_reload = 0;
                             emit_reload_fx = false;
                         } else {

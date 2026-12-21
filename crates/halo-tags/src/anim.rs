@@ -438,7 +438,7 @@ pub fn extract_fp_weapon_anims(
     }
 
     // (FpClipKind u8, looping, max_keyframes, exact/substring match priority list)
-    let queries: [(u8, bool, usize, &[&str]); 10] = [
+    let queries: [(u8, bool, usize, &[&str]); 13] = [
         (0, true,  20, &["first-person idle"]),
         (1, true,  14, &["first-person moving"]),
         (2, false, 16, &["first-person firing", "first-person fire-1"]),
@@ -449,6 +449,9 @@ pub fn extract_fp_weapon_anims(
         (7, false, 24, &["first-person melee"]),
         (8, false, 20, &["first-person throw-grenade"]),
         (9, false, 24, &["first-person posing"]),
+        (10, false, 16, &["first-person enter"]),
+        (11, false, 24, &["first-person exit-full"]),
+        (12, false, 42, &["first-person exit-empty"]),
     ];
 
     let mut out: Vec<ExtractedFpClip> = Vec::new();

@@ -434,6 +434,10 @@ pub struct Biped {
     pub weapons: [WeaponSlot; 2],
     pub fire_cooldown: u8,
     pub reload_timer: u8,
+    /// Shotgun shell-by-shell reload phase: `0=None`, `1=Enter(15f)`, `2=Loop(12f/shell)`,
+    /// `3=ExitFull(24f)`, `4=ExitEmpty(42f)`.
+    pub shotgun_reload_stage: u8,
+    pub shotgun_reload_was_empty: bool,
     pub melee_cooldown: u8,
     pub scoped: bool,
     /// Multi-stage Halo CE scope zoom: `0 = 1x`, `1 = 2x` (Pistol/Sniper), `2 = 10x` (Sniper Rifle).
@@ -531,6 +535,8 @@ impl Biped {
         ],
         fire_cooldown: 0,
         reload_timer: 0,
+        shotgun_reload_stage: 0,
+        shotgun_reload_was_empty: false,
         melee_cooldown: 0,
         scoped: false,
         zoom_level: 0,
@@ -597,6 +603,8 @@ impl Biped {
         let old = self.weapons[self.active_weapon as usize].kind;
         self.active_weapon ^= 1;
         self.reload_timer = 0;
+        self.shotgun_reload_stage = 0;
+        self.shotgun_reload_was_empty = false;
         self.weapon_bloom = 0.0;
         self.scoped = false;
         self.zoom_level = 0;
@@ -2752,6 +2760,8 @@ impl World {
                 b.weapons[0].mag_ammo = 60;
                 b.weapons[1].mag_ammo = 12;
                 b.reload_timer = 0;
+                b.shotgun_reload_stage = 0;
+                b.shotgun_reload_was_empty = false;
                 b.hit_flash_ticks = 0;
                 b.plasma_heat = 0.0;
                 b.plasma_overheated = false;
@@ -2871,34 +2881,90 @@ impl World {
             let wslot = &mut b.weapons[b.active_weapon as usize];
             let auto_reload = cv.fire && wslot.mag_ammo == 0;
             let mut started_reload: Option<(WeaponKind, bool)> = None;
+            let mut shotgun_shell_fx = false;
+            let mut shotgun_exit_fx: Option<bool> = None;
             if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
                 let was_empty = wslot.mag_ammo == 0;
-                b.reload_timer = if was_empty && wslot.kind == WeaponKind::Pistol {
-                    67
-                } else if was_empty && wslot.kind == WeaponKind::SniperRifle {
-                    90
-                } else if was_empty && wslot.kind == WeaponKind::RocketLauncher {
-                    125
+                if wslot.kind == WeaponKind::Shotgun {
+                    // Authentic Halo CE M90 Shotgun shell-by-shell reload:
+                    // Enter (15f) -> Loop (12f per shell, +1 mag / -1 reserve) -> ExitFull (24f) or ExitEmpty (42f)
+                    b.shotgun_reload_stage = 1;
+                    b.shotgun_reload_was_empty = was_empty;
+                    b.reload_timer = 15;
                 } else {
-                    spec.reload_ticks
-                };
+                    b.shotgun_reload_stage = 0;
+                    b.shotgun_reload_was_empty = false;
+                    b.reload_timer = if was_empty && wslot.kind == WeaponKind::Pistol {
+                        67
+                    } else if was_empty && wslot.kind == WeaponKind::SniperRifle {
+                        90
+                    } else if was_empty && wslot.kind == WeaponKind::RocketLauncher {
+                        125
+                    } else {
+                        spec.reload_ticks
+                    };
+                }
                 b.weapon_bloom = 0.0;
                 b.zoom_level = 0;
                 b.scoped = false;
                 started_reload = Some((wslot.kind, was_empty));
             }
-            // Shoot-to-cancel reload: pulling Fire mid-reload with rounds still in the old magazine
-            // immediately cancels the reload without refilling ammo and lets the player fire right away!
+            // Shoot-to-cancel reload: pulling Fire mid-reload with rounds in the magazine
+            // (including mid-Shotgun shell-by-shell reload once >=1 shell is loaded!)
+            // immediately cancels the reload and lets the player fire right away!
             if cv.fire && b.reload_timer > 0 && !unarmed && wslot.mag_ammo > 0 {
                 b.reload_timer = 0;
+                b.shotgun_reload_stage = 0;
+                b.shotgun_reload_was_empty = false;
             }
             if b.reload_timer > 0 {
                 b.reload_timer -= 1;
                 if b.reload_timer == 0 {
-                    let needed = spec.mag_size.saturating_sub(wslot.mag_ammo);
-                    let take = needed.min(wslot.reserve_ammo);
-                    wslot.mag_ammo += take;
-                    wslot.reserve_ammo -= take;
+                    if wslot.kind == WeaponKind::Shotgun && b.shotgun_reload_stage != 0 {
+                        match b.shotgun_reload_stage {
+                            1 => {
+                                // Enter finished -> load first shell (12f)
+                                if wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
+                                    b.shotgun_reload_stage = 2;
+                                    b.reload_timer = 12;
+                                    shotgun_shell_fx = true;
+                                } else {
+                                    b.shotgun_reload_stage = 0;
+                                    b.shotgun_reload_was_empty = false;
+                                }
+                            }
+                            2 => {
+                                // One shell finished inserting -> +1 mag / -1 reserve
+                                if wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
+                                    wslot.mag_ammo += 1;
+                                    wslot.reserve_ammo -= 1;
+                                }
+                                if wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
+                                    // More shells needed -> loop another 12f shell insert!
+                                    b.reload_timer = 12;
+                                    shotgun_shell_fx = true;
+                                } else {
+                                    // Tube full or reserve empty -> play ExitEmpty (42f pump) or ExitFull (24f)
+                                    let was_empty = b.shotgun_reload_was_empty;
+                                    b.shotgun_reload_stage = if was_empty { 4 } else { 3 };
+                                    b.reload_timer = if was_empty { 42 } else { 24 };
+                                    shotgun_exit_fx = Some(was_empty);
+                                }
+                            }
+                            _ => {
+                                // ExitFull / ExitEmpty finished -> ready to fire!
+                                b.shotgun_reload_stage = 0;
+                                b.shotgun_reload_was_empty = false;
+                            }
+                        }
+                    } else {
+                        let needed = spec.mag_size.saturating_sub(wslot.mag_ammo);
+                        let take = needed.min(wslot.reserve_ammo);
+                        wslot.mag_ammo += take;
+                        wslot.reserve_ammo -= take;
+                        b.shotgun_reload_stage = 0;
+                        b.shotgun_reload_was_empty = false;
+                    }
                 }
             }
             if b.fire_cooldown > 0 {
@@ -3022,7 +3088,16 @@ impl World {
             if local { self.aim_assist_active = result.assisted; }
             if let Some((rk, was_empty)) = started_reload {
                 if local { self.fp_weapon.on_reload(rk, was_empty); }
-                self.play_reload_sound(pi, rk);
+                if rk != WeaponKind::Shotgun {
+                    self.play_reload_sound(pi, rk);
+                }
+            }
+            if shotgun_shell_fx {
+                if local { self.fp_weapon.on_shotgun_shell(); }
+                self.play_reload_sound(pi, WeaponKind::Shotgun);
+            }
+            if let Some(was_empty) = shotgun_exit_fx {
+                if local { self.fp_weapon.on_shotgun_exit(was_empty); }
             }
             if dryfire_now {
                 self.bipeds[pi].fire_cooldown = 10;
@@ -3591,6 +3666,8 @@ impl World {
                 self.bipeds[pi].grenade_cd = 18;
                 self.bipeds[pi].throw_anim_ticks = 15;
                 self.bipeds[pi].reload_timer = 0;
+                self.bipeds[pi].shotgun_reload_stage = 0;
+                self.bipeds[pi].shotgun_reload_was_empty = false;
                 self.bipeds[pi].plasma_charge = 0.0;
                 self.bipeds[pi].was_firing_plasma = false;
                 self.bipeds[pi].needler_ramp = 0;
@@ -3635,6 +3712,8 @@ impl World {
             let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
             self.bipeds[pi].melee_cooldown = 20;
             self.bipeds[pi].reload_timer = 0;
+            self.bipeds[pi].shotgun_reload_stage = 0;
+            self.bipeds[pi].shotgun_reload_was_empty = false;
             self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].scoped = false;
             if local { self.fp_weapon.on_melee(wkind); }
@@ -6042,6 +6121,8 @@ impl World {
             p.fire_cooldown = 0;
             p.fire_anim_ticks = 0;
             p.reload_timer = 0;
+            p.shotgun_reload_stage = 0;
+            p.shotgun_reload_was_empty = false;
             p.weapon_bloom = 0.0;
             p.melee_cooldown = 0;
             p.plasma_heat = 0.0;
@@ -6187,6 +6268,8 @@ impl World {
             p.anim_clip = 0;
             p.fire_cooldown = 0;
             p.reload_timer = 0;
+            p.shotgun_reload_stage = 0;
+            p.shotgun_reload_was_empty = false;
             p.weapon_bloom = 0.0;
             p.plasma_heat = 0.0;
             p.plasma_overheated = false;
@@ -8552,6 +8635,8 @@ impl World {
                     reserve_ammo: new_pk.ammo_reserve,
                 };
                 self.bipeds[pi].reload_timer = 0;
+                self.bipeds[pi].shotgun_reload_stage = 0;
+                self.bipeds[pi].shotgun_reload_was_empty = false;
                 self.bipeds[pi].scoped = false;
                 if self.fp_weapon.state == fp_weapon::FpAnimState::Unarmed {
                     self.pickups[swap_idx].active = false;
@@ -11804,6 +11889,81 @@ mod tier2_opence_parity_tests {
         let rt_before = w.bipeds[0].reload_timer;
         w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
         assert_eq!(w.bipeds[0].reload_timer, rt_before - 1, "Empty reload must keep counting down when fire is pressed");
+    }
+
+    #[test]
+    fn shotgun_shell_by_shell_reload_enter_loop_exit_and_cancel() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        let col = CollisionWorld::EMPTY;
+        w.bipeds[0].active_weapon = 0;
+        w.bipeds[0].weapons[0] = WeaponSlot {
+            kind: WeaponKind::Shotgun,
+            mag_ammo: 10,
+            reserve_ammo: 24,
+        };
+        w.fp_weapon = fp_weapon::FpWeaponController::new(WeaponKind::Shotgun);
+
+        // 1. Reload with 2 shells missing (10/12): Enter(15f) -> 2x Loop(12f) -> ExitFull(24f)
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadEnter);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 1);
+        assert_eq!(w.bipeds[0].reload_timer, 14); // 15 set then decremented once on start tick
+
+        for _ in 0..14 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadLoop);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 2);
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 10);
+
+        // After 12 ticks: shell #1 inserted (10 -> 11), loops for shell #2!
+        for _ in 0..12 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 11);
+        assert_eq!(w.bipeds[0].weapons[0].reserve_ammo, 23);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadLoop);
+
+        // After 12 more ticks: shell #2 inserted (11 -> 12), enters ExitFull (24f)!
+        for _ in 0..12 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 12);
+        assert_eq!(w.bipeds[0].weapons[0].reserve_ammo, 22);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadExitFull);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 3);
+
+        // Finish ExitFull (24 ticks)
+        for _ in 0..24 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.bipeds[0].reload_timer, 0);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 0);
+
+        // 2. Reload from empty (0/12) with 3 reserve shells: Enter(15) -> 3x Loop(36) -> ExitEmpty(42)
+        w.bipeds[0].weapons[0].mag_ammo = 0;
+        w.bipeds[0].weapons[0].reserve_ammo = 3;
+        w.tick_controls_world(ControlValues { reload: true, ..ControlValues::default() }, col);
+        for _ in 0..(14 + 12) {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 1, "first shell loaded from empty");
+        // Finish remaining 2 shells -> must enter ExitEmpty (42f pump)
+        for _ in 0..24 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 3);
+        assert_eq!(w.bipeds[0].weapons[0].reserve_ammo, 0);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::ReloadExitEmpty);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 4);
+
+        // 3. Shoot-to-cancel mid-ExitEmpty immediately cancels reload and fires!
+        w.bipeds[0].fire_cooldown = 0;
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].reload_timer, 0);
+        assert_eq!(w.bipeds[0].shotgun_reload_stage, 0);
+        assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 2);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Firing);
     }
 
     #[test]

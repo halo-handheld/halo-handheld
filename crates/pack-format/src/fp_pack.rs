@@ -69,6 +69,12 @@ pub enum FpClipKind {
     Melee = 7,
     ThrowGrenade = 8,
     Posing = 9,
+    /// Shotgun shell-by-shell reload intro (`first-person enter`, 15f).
+    ReloadEnter = 10,
+    /// Shotgun shell-by-shell reload outro with round chambered (`first-person exit-full`, 24f).
+    ReloadExitFull = 11,
+    /// Shotgun shell-by-shell reload outro from empty with pump (`first-person exit-empty`, 42f).
+    ReloadExitEmpty = 12,
 }
 
 /// Semantic FP weapon bone roles (stored in `FpNode.role`, zero struct-size overhead).
