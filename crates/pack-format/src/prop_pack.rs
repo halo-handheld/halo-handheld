@@ -310,6 +310,7 @@ pub struct PackPropModel {
     pub lod_count: u8,
     pub walk_frames: u8,
     pub run_frames: u8,
+    pub _pad_lods: [u8; 2],
     pub lods: [PackPropLod; MAX_PROP_LODS],
 }
 

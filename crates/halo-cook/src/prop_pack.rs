@@ -1538,6 +1538,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
             lod_count: lod_count as u8,
             walk_frames: counts[0],
             run_frames: counts[1],
+            _pad_lods: [0; 2],
             lods,
         });
         model_keys.push(cache_key);
