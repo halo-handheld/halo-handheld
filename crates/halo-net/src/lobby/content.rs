@@ -46,7 +46,7 @@ pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Alpha,
     major: 1,
     minor: 0,
-    patch: 0,
+    patch: 1,
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.

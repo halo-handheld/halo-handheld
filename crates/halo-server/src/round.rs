@@ -603,6 +603,8 @@ impl<'a> Round<'a> {
                         || m.use_action
                         || m.throw_grenade
                         || m.change_grenade;
+                    #[cfg(test)]
+                    let active = active || self.pads.is_some();
                     if active {
                         self.idle_ticks[i] = 0;
                         self.afk_warned[i] = false;

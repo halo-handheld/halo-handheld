@@ -14,7 +14,7 @@ use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 /// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
 /// live per-player ping, and versioned compatibility rejection.
-pub const SIMULATION_REVISION: u32 = 14;
+pub const SIMULATION_REVISION: u32 = 15;
 
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;
