@@ -90,7 +90,10 @@ impl<const N: usize> Write for StackBuf<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let bytes = s.as_bytes();
         let avail = N.saturating_sub(self.len);
-        let n = bytes.len().min(avail);
+        let mut n = bytes.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
         self.len += n;
         if n < bytes.len() {

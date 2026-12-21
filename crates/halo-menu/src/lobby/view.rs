@@ -112,37 +112,38 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Text(43, 247, Muted, "[X] SELECT    [O] BACK"));
 }
 
+fn push_utf8_prefix(dst: &mut [u8], n: &mut usize, src: &str, max_bytes: usize) {
+    let limit = max_bytes.min(dst.len());
+    for ch in src.chars() {
+        let clen = ch.len_utf8();
+        if *n + clen > limit {
+            break;
+        }
+        let mut enc = [0u8; 4];
+        let s = ch.encode_utf8(&mut enc);
+        dst[*n..*n + clen].copy_from_slice(s.as_bytes());
+        *n += clen;
+    }
+}
+
 fn format_host_label<'a>(buf: &'a mut [u8; 24], name: &str) -> &'a str {
     let mut n = 0usize;
-    for &b in name.as_bytes() {
-        if n < 12 { buf[n] = b; n += 1; }
-    }
-    for &b in b" (HOST)" {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
+    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, " (HOST)", 24);
     core::str::from_utf8(&buf[..n]).unwrap_or("SPARTAN (HOST)")
 }
 
 fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
     let mut n = 0usize;
-    for &b in name.as_bytes() {
-        if n < 12 { buf[n] = b; n += 1; }
-    }
-    for &b in b" WON" {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
+    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, " WON", 20);
     core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
 
 fn format_team_name<'a>(buf: &'a mut [u8; 20], name: &'a str, team: u8) -> &'a str {
     let mut n = 0usize;
-    let tag: &[u8] = if team == 0 { b"[R] " } else { b"[B] " };
-    for &b in tag {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
-    for &b in name.as_bytes() {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
+    push_utf8_prefix(buf, &mut n, if team == 0 { "[R] " } else { "[B] " }, 20);
+    push_utf8_prefix(buf, &mut n, name, 20);
     core::str::from_utf8(&buf[..n]).unwrap_or(name)
 }
 
@@ -167,12 +168,8 @@ fn format_countdown<'a>(buf: &'a mut [u8; 24], secs: u8) -> &'a str {
 
 fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a str {
     let mut n = 0usize;
-    for &b in name.as_bytes() {
-        if n < 12 { buf[n] = b; n += 1; }
-    }
-    for &b in b" WON (" {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
+    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, " WON (", 32);
     let mut tmp = [0u8; 5];
     let mut k = 0usize;
     let mut v = kills;

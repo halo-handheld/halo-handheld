@@ -313,3 +313,62 @@ fn versioned_rejection_and_game_version_ordering_and_formatting() {
     let wire = reply.encode(&mut buf).unwrap();
     assert_eq!(Packet::decode(wire), Ok(reply));
 }
+
+#[test]
+fn multilingual_chat_and_profile_wire_round_trip_and_reject_invalid_utf8() {
+    use crate::lobby::{ChatText, LobbyChat};
+    use pack_format::campaign::PlayerProfile;
+
+    let mut buf = [0u8; MAX_PACKET];
+    let cases = [
+        ("José Peña", "JOSÉ PEÑA", "¡Buena partida! ¿Otra más?", "¡BUENA PARTIDA! ¿OTRA MÁS?"),
+        ("스파르탄", "스파르탄", "준비하세요! 가자!", "준비하세요! 가자!"),
+        ("マスター", "マスター", "準備OK！ よろしく！", "準備OK！ よろしく！"),
+        ("士官長", "士官長", "再来一局！准备好了！", "再来一局！准备好了！"),
+    ];
+    for (idx, (raw_name, exp_name, raw_msg, exp_msg)) in cases.iter().enumerate() {
+        let profile = PlayerProfile::from_str_with_color(raw_name, idx as u8);
+        assert_eq!(profile.as_str(), *exp_name);
+
+        let chat = ChatText::from_str(raw_msg).expect("valid multilingual chat");
+        assert_eq!(chat.as_str(), *exp_msg);
+
+        let send_pkt = Packet {
+            session: 42,
+            attempt: 1,
+            sequence: idx as u32 + 1,
+            revision: 3,
+            message: Message::SendChat(chat),
+        };
+        let wire = send_pkt.encode(&mut buf).unwrap();
+        assert_eq!(Packet::decode(wire), Ok(send_pkt));
+
+        let bcast = LobbyChat::from_profile(idx as u32 + 1, profile, chat);
+        assert_eq!(bcast.sender_str(), *exp_name);
+        assert_eq!(bcast.text.as_str(), *exp_msg);
+        let bcast_pkt = Packet {
+            session: 42,
+            attempt: 1,
+            sequence: idx as u32 + 10,
+            revision: 3,
+            message: Message::Chat(bcast),
+        };
+        let wire = bcast_pkt.encode(&mut buf).unwrap();
+        assert_eq!(Packet::decode(wire), Ok(bcast_pkt));
+    }
+
+    // Corrupt a multi-byte UTF-8 sequence in a wire SendChat packet and confirm decode rejects it.
+    let mut bad = Packet {
+        session: 42,
+        attempt: 1,
+        sequence: 99,
+        revision: 3,
+        message: Message::SendChat(ChatText::from_str("스파르탄").unwrap()),
+    }
+    .encode(&mut buf)
+    .unwrap()
+    .to_vec();
+    // Payload starts at offset 28: byte 28 = len, bytes 29.. = UTF-8 text.
+    bad[29] = 0xFF;
+    assert_eq!(Packet::decode(&bad), Err(Error::Fields));
+}

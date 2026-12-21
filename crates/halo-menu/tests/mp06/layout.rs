@@ -15,8 +15,14 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                     if let Some(bytes) = pack {
                         let desc = &parse_ui_header(bytes).unwrap().fonts[1];
                         let glyphs = ui_font_glyphs(bytes, desc).unwrap();
-                        s.bytes().map(|c| glyphs[(c - UI_FONT_FIRST_CHAR) as usize].advance as i16).sum()
-                    } else { 8 * s.len() as i16 }
+                        s.chars().map(|ch| {
+                            if ch.is_ascii() {
+                                glyphs[(ch as u8 - UI_FONT_FIRST_CHAR) as usize].advance as i16
+                            } else {
+                                12
+                            }
+                        }).sum()
+                    } else { 8 * s.chars().count() as i16 }
                 });
                 (x, y, false, label)
             }
@@ -25,8 +31,14 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                     if let Some(bytes) = pack {
                         let desc = &parse_ui_header(bytes).unwrap().fonts[1];
                         let glyphs = ui_font_glyphs(bytes, desc).unwrap();
-                        s.bytes().map(|c| glyphs[(c - UI_FONT_FIRST_CHAR) as usize].advance as i16).sum()
-                    } else { 8 * s.len() as i16 }
+                        s.chars().map(|ch| {
+                            if ch.is_ascii() {
+                                glyphs[(ch as u8 - UI_FONT_FIRST_CHAR) as usize].advance as i16
+                            } else {
+                                12
+                            }
+                        }).sum()
+                    } else { 8 * s.chars().count() as i16 }
                 };
                 let full = format!("{sender}: {body}");
                 let fitted = halo_menu::lobby::view::fit_column(&full, width, measure);
@@ -36,12 +48,17 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                     let desc = &parse_ui_header(bytes).unwrap().fonts[1];
                     let glyphs = ui_font_glyphs(bytes, desc).unwrap();
                     let (mut lo, mut hi) = (272i16, 0i16);
-                    for b in fitted.bytes() {
-                        let g = glyphs[(b - UI_FONT_FIRST_CHAR) as usize];
-                        if g.h > 0 && g.w > 0 {
-                            let gy = y + desc.ascent - g.oy as i16;
-                            lo = lo.min(gy);
-                            hi = hi.max(gy + g.h as i16 + 1);
+                    for ch in fitted.chars() {
+                        if ch.is_ascii() {
+                            let g = glyphs[(ch as u8 - UI_FONT_FIRST_CHAR) as usize];
+                            if g.h > 0 && g.w > 0 {
+                                let gy = y + desc.ascent - g.oy as i16;
+                                lo = lo.min(gy);
+                                hi = hi.max(gy + g.h as i16 + 1);
+                            }
+                        } else {
+                            lo = lo.min(y);
+                            hi = hi.max(y + 13);
                         }
                     }
                     (lo, hi)
@@ -85,23 +102,29 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                 return;
             }
         };
-        assert!(label.is_ascii() && label.len() <= 60);
+        assert!(label.chars().count() <= 60);
         let (width, top, bottom) = if let Some(bytes) = pack {
             let desc = &parse_ui_header(bytes).unwrap().fonts[if large { 0 } else { 1 }];
             let glyphs = ui_font_glyphs(bytes, desc).unwrap();
             let (mut w, mut lo, mut hi) = (0i16, 272i16, 0i16);
-            for b in label.bytes() {
-                let g = glyphs[(b - UI_FONT_FIRST_CHAR) as usize];
-                if g.h > 0 && g.w > 0 {
-                    let gy = y + desc.ascent - g.oy as i16;
-                    lo = lo.min(gy);
-                    hi = hi.max(gy + g.h as i16 + 1);
+            for ch in label.chars() {
+                if ch.is_ascii() {
+                    let g = glyphs[(ch as u8 - UI_FONT_FIRST_CHAR) as usize];
+                    if g.h > 0 && g.w > 0 {
+                        let gy = y + desc.ascent - g.oy as i16;
+                        lo = lo.min(gy);
+                        hi = hi.max(gy + g.h as i16 + 1);
+                    }
+                    w += g.advance as i16;
+                } else {
+                    lo = lo.min(y);
+                    hi = hi.max(y + if large { 18 } else { 13 });
+                    w += if large { 16 } else { 12 };
                 }
-                w += g.advance as i16;
             }
             (w, lo, hi)
         } else {
-            (8 * label.len() as i16, y, y + 8)
+            (8 * label.chars().count() as i16, y, y + 8)
         };
         let x = if large { ((480 - width) / 2).max(28) } else { x };
         let right = x + width;

@@ -29,6 +29,8 @@ mod memory;
 mod models;
 mod audio;
 mod font;
+#[cfg(target_os = "psp")]
+mod pgf_font;
 mod menu_ui;
 mod osk;
 mod ui_assets;

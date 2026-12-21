@@ -82,20 +82,82 @@ pub unsafe fn draw_rect(x0: i16, y0: i16, x1: i16, y1: i16, color_abgr: u32) {
 pub fn measure_text(text: &str, large: bool) -> i16 {
     if let Some((_desc, glyphs, _pixels)) = ui_assets::font_desc(large) {
         let mut w = 0i16;
-        for &b in text.as_bytes() {
-            let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
-            if idx < UI_FONT_CHAR_COUNT {
-                w += glyphs[idx].advance as i16;
+        if text.is_ascii() {
+            for &b in text.as_bytes() {
+                let idx = b.saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+                if idx < UI_FONT_CHAR_COUNT {
+                    w += glyphs[idx].advance as i16;
+                } else {
+                    w += 6;
+                }
+            }
+            return w;
+        }
+        let pgf_scale = if large { 1.0 } else { 0.72 };
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                let idx = (ch as u8).saturating_sub(UI_FONT_FIRST_CHAR) as usize;
+                if idx < UI_FONT_CHAR_COUNT {
+                    w += glyphs[idx].advance as i16;
+                } else {
+                    w += 6;
+                }
             } else {
-                w += 6;
+                #[cfg(target_os = "psp")]
+                {
+                    w += crate::pgf_font::measure_char(ch, pgf_scale);
+                }
+                #[cfg(not(target_os = "psp"))]
+                {
+                    let _ = pgf_scale;
+                    w += if large { 16 } else { 12 };
+                }
             }
         }
         return w;
     }
-    (text.len() as i16) * 8
+    (text.chars().count() as i16) * 8
 }
 
 pub unsafe fn draw_text_styled(x: i16, y: i16, color_abgr: u32, text: &str, large: bool) {
+    if !text.is_ascii() {
+        let baseline = ui_assets::font_desc(large).map_or(y + 11, |(d, _, _)| y + d.ascent);
+        let pgf_scale = if large { 1.0 } else { 0.72 };
+        let mut cx = x;
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii() {
+                    i += 1;
+                }
+                if let Ok(run) = core::str::from_utf8(&bytes[start..i]) {
+                    draw_text_styled_ascii(cx, y, color_abgr, run, large);
+                    cx += measure_text(run, large);
+                }
+            } else if let Ok(rest) = core::str::from_utf8(&bytes[i..]) {
+                let Some(ch) = rest.chars().next() else { break };
+                #[cfg(target_os = "psp")]
+                {
+                    cx += crate::pgf_font::draw_char(cx, baseline, color_abgr, ch, pgf_scale);
+                }
+                #[cfg(not(target_os = "psp"))]
+                {
+                    let _ = (baseline, pgf_scale);
+                    cx += if large { 16 } else { 12 };
+                }
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+    draw_text_styled_ascii(x, y, color_abgr, text, large);
+}
+
+unsafe fn draw_text_styled_ascii(x: i16, y: i16, color_abgr: u32, text: &str, large: bool) {
     let Some((desc, glyphs, pixels)) = ui_assets::font_desc(large) else {
         draw_text_msx(x, y, color_abgr, text);
         return;
@@ -243,6 +305,46 @@ pub unsafe fn draw_text_large(x: i16, y: i16, color_abgr: u32, text: &str) {
 
 /// Draw compact Bungie `ui\small_ui` text at exact PSP-480x272 Halo CE HUD scale (~0.78x).
 pub unsafe fn draw_text_hud_compact(x: i16, y: i16, color_abgr: u32, text: &str) {
+    if !text.is_ascii() {
+        let sc = 0.78f32;
+        let baseline = ui_assets::font_desc(false)
+            .map_or(y + 9, |(d, _, _)| (y as f32 + (d.ascent as f32) * sc) as i16);
+        let pgf_scale = 0.56f32;
+        let mut cx = x;
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii() {
+                    i += 1;
+                }
+                if let Ok(run) = core::str::from_utf8(&bytes[start..i]) {
+                    draw_text_hud_compact_ascii(cx, y, color_abgr, run);
+                    cx += ((measure_text(run, false) as f32) * sc + 0.5) as i16;
+                }
+            } else if let Ok(rest) = core::str::from_utf8(&bytes[i..]) {
+                let Some(ch) = rest.chars().next() else { break };
+                #[cfg(target_os = "psp")]
+                {
+                    cx += crate::pgf_font::draw_char(cx, baseline, color_abgr, ch, pgf_scale);
+                }
+                #[cfg(not(target_os = "psp"))]
+                {
+                    let _ = (baseline, pgf_scale);
+                    cx += 10;
+                }
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+    draw_text_hud_compact_ascii(x, y, color_abgr, text);
+}
+
+unsafe fn draw_text_hud_compact_ascii(x: i16, y: i16, color_abgr: u32, text: &str) {
     let Some((desc, glyphs, pixels)) = ui_assets::font_desc(false) else {
         draw_text_msx(x, y, color_abgr, text);
         return;

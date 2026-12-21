@@ -2,7 +2,7 @@
 use crate::{MenuSfx, MenuState};
 use halo_net::lobby::{ChatText, LOBBY_CHAT_MAX_LEN};
 use halo_net::relay::parse_ipv4;
-use pack_format::campaign::{PlayerProfile, PROFILE_CHARSET, PROFILE_NAME_MAX};
+use pack_format::campaign::{PlayerProfile, PROFILE_NAME_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextField {
@@ -87,11 +87,7 @@ impl MenuState {
         let Some(s) = input else { return };
         let error = match field {
             TextField::PlayerName => {
-                if s.len() <= field.limit()
-                    && !s.trim_matches(' ').is_empty()
-                    && s.bytes()
-                        .all(|b| PROFILE_CHARSET.contains(&b.to_ascii_uppercase()))
-                {
+                if PlayerProfile::is_valid_input(s) {
                     let next = PlayerProfile::from_bytes(s.as_bytes(), self.profile.ffa_color);
                     if next.as_str() != self.profile.as_str() {
                         self.set_profile(next);
@@ -100,7 +96,7 @@ impl MenuState {
                     }
                     return;
                 }
-                "USE A-Z  0-9  -  _  SPACE"
+                "USE A-Z  0-9  ACCENTS  CJK (12B MAX)"
             }
             TextField::ServerIp => {
                 if let Some(ip) = parse_ipv4(s).filter(|ip| {

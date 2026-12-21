@@ -178,7 +178,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert_eq!(m.text_request(), None);
     assert_eq!(m.status_str(), "KEYBOARD UNAVAILABLE");
     assert!(!m.profile_dirty);
-    for bad in ["", "   ", "NOT@VALID", "É", "ABCDEFGHIJKLM"] {
+    for bad in ["", "   ", "NOT@VALID", "😀", "ABCDEFGHIJKLM", "스파르탄전"] {
         tap(&mut m, CROSS);
         m.finish_text(Some(bad));
         assert!(!m.status_str().is_empty());
@@ -389,6 +389,80 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
     check_layout(&lobby, None);
     if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
     tap(&mut lobby, DOWN);
+    check_layout(&lobby, None);
+    if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
+}
+
+#[test]
+fn multilingual_player_names_and_lobby_chat_layout() {
+    use halo_net::lobby::{ChatText, LobbyChat};
+    use pack_format::campaign::PlayerProfile;
+
+    let ui = std::env::var_os("HALO_TEST_PACKS")
+        .map(|p| std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).unwrap());
+
+    // 1. Player Profile OSK accepts Spanish accents, Korean, Japanese, and Chinese callsigns.
+    let mut m = home(BOTH);
+    for _ in 0..4 { tap(&mut m, DOWN); }
+    tap(&mut m, CROSS);
+    assert_eq!(m.screen, MenuScreen::PlayerProfile);
+
+    for (typed, expected) in [
+        ("José Peña", "JOSÉ PEÑA"),
+        ("스파르탄", "스파르탄"),
+        ("マスター", "マスター"),
+        ("士官長", "士官長"),
+    ] {
+        m.profile_dirty = false;
+        tap(&mut m, CROSS);
+        assert_eq!(m.text_request(), Some(TextField::PlayerName));
+        m.finish_text(Some(typed));
+        assert_eq!(m.profile.as_str(), expected);
+        assert!(m.profile_dirty);
+        assert_eq!(TextField::PlayerName.value(&m, &mut [0; 15]), expected);
+    }
+
+    // 2. Lobby roster & chat feed render Spanish, Korean, Japanese, and Chinese without overflow/panic.
+    let mut lobby = host(BOTH);
+    {
+        let room = lobby.lobby_mut().unwrap();
+        room.set_profile(
+            halo_menu::lobby::Seat::Host,
+            PlayerProfile::from_str_with_color("JOSÉ PEÑA", 1),
+        );
+        room.set_guest_present(true);
+        room.set_profile(
+            halo_menu::lobby::Seat::Guest,
+            PlayerProfile::from_str_with_color("스파르탄", 2),
+        );
+        room.push_chat(LobbyChat::from_profile(
+            1,
+            PlayerProfile::from_str_with_color("JOSÉ PEÑA", 1),
+            ChatText::from_str("¡Buena partida! ¿Otra más?").unwrap(),
+        ));
+        room.push_chat(LobbyChat::from_profile(
+            2,
+            PlayerProfile::from_str_with_color("스파르탄", 2),
+            ChatText::from_str("준비하세요!").unwrap(),
+        ));
+        room.push_chat(LobbyChat::from_profile(
+            3,
+            PlayerProfile::from_str_with_color("士官長", 3),
+            ChatText::from_str("準備OK！ 再来一局！").unwrap(),
+        ));
+    }
+    assert!(has(&lobby, "JOSÉ PEÑA (HOST)"));
+    assert!(has(&lobby, "스파르탄"));
+    check_layout(&lobby, None);
+    if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
+
+    // 3. Typing a multilingual custom chat message via OSK queues valid UTF-8.
+    tap(&mut lobby, SQUARE);
+    tap(&mut lobby, CROSS);
+    assert_eq!(lobby.text_request(), Some(TextField::LobbyChat));
+    lobby.finish_text(Some("¡Vamos! 가자!"));
+    let queued = lobby.lobby_mut().unwrap().take_chat_request().unwrap();
+    assert_eq!(queued.as_str(), "¡VAMOS! 가자!");
     check_layout(&lobby, None);
     if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
 }

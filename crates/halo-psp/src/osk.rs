@@ -25,12 +25,28 @@ fn wide(text: &str) -> [u16; CAP] {
 }
 
 unsafe fn open(field: TextField, menu: &MenuState) -> i32 {
-    let (label, inputtype) = match field {
-        TextField::PlayerName => ("Player name (A-Z, 0-9, - _)", SceUtilityOskInputType::All),
+    let (label, osk_lang, inputtype) = match field {
+        TextField::PlayerName => (
+            "Player name",
+            SceUtilityOskInputLanguage::Default,
+            SceUtilityOskInputType::All,
+        ),
         // The digit-only keyboard has no period key.
-        TextField::ServerIp => ("Server IP (IPv4)", SceUtilityOskInputType::All),
-        TextField::ServerPort => ("Server port (1-65535)", SceUtilityOskInputType::LatinDigit),
-        TextField::LobbyChat => ("Lobby message", SceUtilityOskInputType::All),
+        TextField::ServerIp => (
+            "Server IP (IPv4)",
+            SceUtilityOskInputLanguage::English,
+            SceUtilityOskInputType::All,
+        ),
+        TextField::ServerPort => (
+            "Server port (1-65535)",
+            SceUtilityOskInputLanguage::English,
+            SceUtilityOskInputType::LatinDigit,
+        ),
+        TextField::LobbyChat => (
+            "Lobby message",
+            SceUtilityOskInputLanguage::Default,
+            SceUtilityOskInputType::All,
+        ),
     };
     TITLE = wide(label);
     INITIAL = wide(field.value(menu, &mut [0; 15]));
@@ -44,7 +60,7 @@ unsafe fn open(field: TextField, menu: &MenuState) -> i32 {
     data.write(SceUtilityOskData {
         unk_00: 0,
         unk_04: 0,
-        language: SceUtilityOskInputLanguage::English,
+        language: osk_lang,
         unk_12: 0,
         inputtype,
         lines: 1,
@@ -89,15 +105,24 @@ unsafe fn finish(menu: &mut MenuState) {
     if (*params).base.result < 0 {
         menu.keyboard_failed();
     } else if matches!((*data).result, SceUtilityOskResult::Changed) {
-        // All three fields accept ASCII. Never truncate UTF-16 into a valid
-        // but different character (especially in a network address).
+        // Encode the Sony OSK UTF-16 output into UTF-8 (supports Spanish/European accents,
+        // Korean Hangul, Japanese Kana/Kanji, and Chinese Hanzi as well as ASCII).
         let output = OUTPUT;
         let n = output.iter().position(|&c| c == 0).unwrap_or(CAP);
-        let mut bytes = [0; CAP];
-        for (dest, &unit) in bytes.iter_mut().zip(&output[..n]) {
-            *dest = if unit <= 127 { unit as u8 } else { b'?' };
+        let mut bytes = [0u8; CAP * 3];
+        let mut len = 0usize;
+        for decoded in core::char::decode_utf16(output[..n].iter().copied()) {
+            let Ok(ch) = decoded else { continue };
+            let clen = ch.len_utf8();
+            if len + clen > bytes.len() {
+                break;
+            }
+            let mut enc = [0u8; 4];
+            let s = ch.encode_utf8(&mut enc);
+            bytes[len..len + clen].copy_from_slice(s.as_bytes());
+            len += clen;
         }
-        menu.finish_text(core::str::from_utf8(&bytes[..n]).ok());
+        menu.finish_text(core::str::from_utf8(&bytes[..len]).ok());
     } else {
         menu.finish_text(None);
     }

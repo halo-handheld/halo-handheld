@@ -512,11 +512,62 @@ pub const PROFILE_EMBLEM_NAMES: [&str; 8] = [
     "TARGET",
 ];
 
-/// Valid characters in a saved player name (`A-Z`, `0-9`, `-`, `_`, space).
+/// Valid ASCII characters in a saved player name (`A-Z`, `0-9`, `-`, `_`, space).
 pub const PROFILE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ";
 
+/// Returns true for canonical non-ASCII BMP characters permitted in player names
+/// (Spanish/European accents, Cyrillic, Korean Hangul, Japanese Kana/Kanji, Chinese Hanzi).
+pub const fn is_valid_unicode_profile_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x024F
+            | 0x0400..=0x04FF
+            | 0x1100..=0x11FF
+            | 0x3040..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xFF10..=0xFF19
+            | 0xFF21..=0xFF3A
+            | 0xFF41..=0xFF5A
+            | 0xFF65..=0xFF9F
+    )
+}
+
+/// Uppercase ASCII (`a-z`) and Latin-1 accented lowercase (`à-ö`, `ø-þ`) for crisp Halo UI consistency.
+pub const fn uppercase_latin_char(c: char) -> char {
+    let u = c as u32;
+    if c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else if matches!(u, 0x00E0..=0x00F6 | 0x00F8..=0x00FE) {
+        match char::from_u32(u - 0x20) {
+            Some(up) => up,
+            None => c,
+        }
+    } else {
+        c
+    }
+}
+
+/// Returns true for characters accepted on input before ASCII/Latin-1 uppercasing.
+pub const fn is_valid_profile_char(c: char) -> bool {
+    matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | ' ')
+        || is_valid_unicode_profile_char(c)
+}
+
+/// Returns true for canonical characters permitted on the wire and in `PROFILE.BIN`.
+pub const fn is_canonical_profile_char(c: char) -> bool {
+    matches!(c, 'A'..='Z' | '0'..='9' | '-' | '_' | ' ')
+        || is_valid_unicode_profile_char(c)
+}
+
 /// Persistent player profile for Multiplayer (Local Practice FFA + Ad Hoc Lobby/Match).
-/// Canonical representation: `name[..name_len]` is sanitized uppercase ASCII, zero-padded after `name_len`.
+/// Canonical representation: `name[..name_len]` is sanitized UTF-8 (ASCII uppercased), zero-padded after `name_len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlayerProfile {
     pub name: [u8; PROFILE_NAME_MAX],
@@ -537,29 +588,65 @@ impl PlayerProfile {
         ffa_color: 1, // Blue
     };
 
-    /// Construct a sanitized profile from raw bytes (e.g. PSP XMB username, file, or network).
+    /// Validate user-entered name before committing (non-empty, fits in 12 UTF-8 bytes).
+    pub fn is_valid_input(s: &str) -> bool {
+        let trimmed = s.trim_matches(' ');
+        !trimmed.is_empty()
+            && trimmed.len() <= PROFILE_NAME_MAX
+            && trimmed.chars().all(is_valid_profile_char)
+    }
+
+    /// Construct a sanitized profile from raw UTF-8 bytes (e.g. PSP XMB username, file, or network).
     pub fn from_bytes(raw: &[u8], ffa_color: u8) -> Self {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let slice = &raw[..end];
         let mut cleaned = [0u8; PROFILE_NAME_MAX];
         let mut n = 0usize;
         let mut started = false;
-        for &b in raw {
-            if b == 0 {
-                break;
+
+        let mut push_char = |ch: char| {
+            let ch = uppercase_latin_char(ch);
+            if !is_canonical_profile_char(ch) {
+                return;
             }
-            let ch = match b {
-                b'a'..=b'z' => b - b'a' + b'A',
-                b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b' ' => b,
-                _ => continue,
-            };
-            if ch == b' ' && !started {
-                continue;
+            if ch == ' ' && !started {
+                return;
             }
             started = true;
-            if n < PROFILE_NAME_MAX {
-                cleaned[n] = ch;
-                n += 1;
+            let clen = ch.len_utf8();
+            if n + clen <= PROFILE_NAME_MAX {
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                cleaned[n..n + clen].copy_from_slice(s.as_bytes());
+                n += clen;
+            }
+        };
+
+        // Walk valid UTF-8 chunks cleanly, skipping any malformed byte sequences.
+        let mut rest = slice;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        push_char(ch);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let good = err.valid_up_to();
+                    if good > 0 {
+                        if let Ok(valid) = core::str::from_utf8(&rest[..good]) {
+                            for ch in valid.chars() {
+                                push_char(ch);
+                            }
+                        }
+                    }
+                    let skip = err.error_len().unwrap_or(1);
+                    rest = &rest[good + skip..];
+                }
             }
         }
+
         while n > 0 && cleaned[n - 1] == b' ' {
             n -= 1;
             cleaned[n] = 0;
@@ -580,7 +667,7 @@ impl PlayerProfile {
         core::str::from_utf8(&self.name[..len]).unwrap_or("SPARTAN")
     }
 
-    /// Fixed 13-byte wire layout: 12 zero-padded ASCII name bytes + 1 byte `(color & 0x0F) | (len << 4)`.
+    /// Fixed 13-byte wire layout: 12 zero-padded UTF-8 name bytes + 1 byte `(color & 0x0F) | (len << 4)`.
     pub fn to_wire(self) -> [u8; 13] {
         let mut out = [0u8; 13];
         let len = (self.name_len as usize).min(PROFILE_NAME_MAX);
@@ -590,7 +677,7 @@ impl PlayerProfile {
         out
     }
 
-    /// Strict wire decoder: rejects invalid length, color index, trailing garbage, or non-ASCII characters.
+    /// Strict wire decoder: rejects invalid length, color index, trailing garbage, or invalid UTF-8/chars.
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 13 {
             return None;
@@ -606,12 +693,11 @@ impl PlayerProfile {
                 return None;
             }
         }
-        for &b in &bytes[..len] {
-            if !matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b' ') {
-                return None;
-            }
+        let s = core::str::from_utf8(&bytes[..len]).ok()?;
+        if s.starts_with(' ') || s.ends_with(' ') {
+            return None;
         }
-        if bytes[0] == b' ' || bytes[len - 1] == b' ' {
+        if !s.chars().all(is_canonical_profile_char) {
             return None;
         }
         let mut name = [0u8; PROFILE_NAME_MAX];
@@ -698,5 +784,21 @@ mod profile_tests {
         let empty = PlayerProfile::from_bytes(b"   !!!", 9);
         assert_eq!(empty.as_str(), "SPARTAN");
         assert_eq!(empty.ffa_color, 1);
+
+        // Multilingual UTF-8 names (Spanish accents, Korean, Japanese, Chinese) round-trip cleanly.
+        for (input, expected) in [
+            ("José Peña", "JOSÉ PEÑA"),
+            ("스파르탄", "스파르탄"),
+            ("マスター", "マスター"),
+            ("士官長117", "士官長117"),
+            ("스파르탄117", "스파르탄"), // cleanly truncated at 12-byte UTF-8 boundary
+        ] {
+            let prof = PlayerProfile::from_str_with_color(input, 2);
+            assert_eq!(prof.as_str(), expected);
+            let w = prof.to_wire();
+            assert_eq!(PlayerProfile::from_wire(&w), Some(prof));
+            let f = prof.encode_file();
+            assert_eq!(PlayerProfile::decode_file(&f), Some(prof));
+        }
     }
 }

@@ -10,7 +10,9 @@ pub use content::{
     Capabilities, GameVersion, Manifest, Map, Maps, ReleasePhase, GAME_VERSION, MIN_COMPAT_VERSION,
 };
 
-use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
+use pack_format::campaign::{
+    is_canonical_profile_char, uppercase_latin_char, Difficulty, MpMode, PlayerProfile,
+};
 
 /// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
 /// live per-player ping, and versioned compatibility rejection.
@@ -37,7 +39,13 @@ pub const LOBBY_CHAT_PRESETS: [&str; 8] = [
     "GULCH NEXT?",
 ];
 
-/// Bounded printable-ASCII lobby chat text (37 bytes on wire).
+/// Returns true for printable BMP Unicode characters permitted in lobby chat
+/// (ASCII, Spanish/European accents, Cyrillic, Korean, Japanese, Chinese, CJK punctuation).
+pub const fn is_valid_chat_char(c: char) -> bool {
+    matches!(c as u32, 0x0020..=0x007E | 0x00A0..=0xD7FF | 0xF900..=0xFFFD)
+}
+
+/// Bounded UTF-8 lobby chat text (37 bytes on wire).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatText {
     pub text: [u8; LOBBY_CHAT_MAX_LEN],
@@ -50,7 +58,7 @@ impl ChatText {
         len: 0,
     };
 
-    /// Trim, uppercase, and sanitize printable ASCII into a valid lobby message.
+    /// Trim, uppercase ASCII/Latin-1, and sanitize UTF-8 into a valid lobby message (<=36 bytes).
     pub fn from_str(input: &str) -> Option<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -58,15 +66,19 @@ impl ChatText {
         }
         let mut out = [0u8; LOBBY_CHAT_MAX_LEN];
         let mut n = 0usize;
-        for &b in trimmed.as_bytes() {
-            if n >= LOBBY_CHAT_MAX_LEN {
-                break;
-            }
-            if !(32..=126).contains(&b) {
+        for ch in trimmed.chars() {
+            if !is_valid_chat_char(ch) {
                 return None;
             }
-            out[n] = b.to_ascii_uppercase();
-            n += 1;
+            let ch = uppercase_latin_char(ch);
+            let clen = ch.len_utf8();
+            if n + clen > LOBBY_CHAT_MAX_LEN {
+                break;
+            }
+            let mut enc = [0u8; 4];
+            let s = ch.encode_utf8(&mut enc);
+            out[n..n + clen].copy_from_slice(s.as_bytes());
+            n += clen;
         }
         while n > 0 && out[n - 1] == b' ' {
             n -= 1;
@@ -88,10 +100,13 @@ impl ChatText {
 
     pub fn valid(&self) -> bool {
         let n = self.len as usize;
-        (1..=LOBBY_CHAT_MAX_LEN).contains(&n)
-            && self.text[..n].iter().all(|c| (32..=126).contains(c))
-            && self.text[..n].iter().any(|&c| c != b' ')
-            && self.text[n..].iter().all(|&c| c == 0)
+        if !(1..=LOBBY_CHAT_MAX_LEN).contains(&n) || !self.text[n..].iter().all(|&c| c == 0) {
+            return false;
+        }
+        let Ok(s) = core::str::from_utf8(&self.text[..n]) else {
+            return false;
+        };
+        s.chars().all(is_valid_chat_char) && s.chars().any(|c| !c.is_whitespace())
     }
 }
 
@@ -131,11 +146,13 @@ impl LobbyChat {
 
     pub fn valid(&self) -> bool {
         let sn = self.sender_len as usize;
-        self.seq != 0
-            && (1..=12).contains(&sn)
-            && self.sender[..sn].iter().all(|c| (32..=126).contains(c))
-            && self.sender[sn..].iter().all(|&c| c == 0)
-            && self.text.valid()
+        if self.seq == 0 || !(1..=12).contains(&sn) || !self.sender[sn..].iter().all(|&c| c == 0) {
+            return false;
+        }
+        let Ok(s) = core::str::from_utf8(&self.sender[..sn]) else {
+            return false;
+        };
+        s.chars().all(is_canonical_profile_char) && self.text.valid()
     }
 }
 
