@@ -16,6 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain from rust-toolchain.toml
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
       - uses: Swatinem/rust-cache@v2
       - name: Run host tests
         run: cargo test --locked
@@ -27,6 +29,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain from rust-toolchain.toml
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-psp (pinned rev)
         run: |
