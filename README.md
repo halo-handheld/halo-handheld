@@ -62,8 +62,8 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 **macOS / Linux / Windows WSL2 Ubuntu (one command):**
 ```bash
-git clone https://github.com/halo-handheld/halo-handheld.git
-cd halo-handheld
+git clone https://github.com/halo-handheld/ce-handheld.git
+cd ce-handheld
 ./install-tools.sh
 ```
 That automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** (into `~/pspdev` and adds them to your `PATH`). Close and reopen your terminal once it finishes.
@@ -106,8 +106,8 @@ Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
 
 Clone first if you're using GitHub:
 ```bash
-git clone https://github.com/halo-handheld/halo-handheld.git
-cd halo-handheld
+git clone https://github.com/halo-handheld/ce-handheld.git
+cd ce-handheld
 ```
 Both tools ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and compile `EBOOT.PBP` into **`dist/HALO/`**.
 *(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, and `hangemhigh.map`.)*

@@ -79,8 +79,8 @@ Open your **Terminal** app:
 ### Option A: One-Command Automatic Installer (Recommended!)
 Download this project and run `./install-tools.sh` — it automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** in one shot:
 ```bash
-git clone https://github.com/halo-handheld/halo-handheld.git
-cd halo-handheld
+git clone https://github.com/halo-handheld/ce-handheld.git
+cd ce-handheld
 ./install-tools.sh
 ```
 *(If you downloaded the `.zip` instead of using `git`, unzip it, `cd` into the unzipped folder, and run `./install-tools.sh`. On macOS, if Apple's Command Line Tools popup appears, click Install, let it finish, and run `./install-tools.sh` once more.)*
@@ -127,8 +127,8 @@ export PATH="$PSPDEV/bin:$PATH"
 
 Download/clone this repository:
 ```bash
-git clone https://github.com/halo-handheld/halo-handheld.git
-cd halo-handheld
+git clone https://github.com/halo-handheld/ce-handheld.git
+cd ce-handheld
 ```
 
 Now run **either** the easy **GUI window** or the **Terminal script**:
