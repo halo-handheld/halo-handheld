@@ -33,7 +33,7 @@ const CONNECT_RETRY_MS: u32 = 180;
 const HEARTBEAT_MS: u32 = 400;
 const ROOMS_REFRESH_MS: u32 = 750;
 
-const RELAY_CFG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/relay.txt\0";
+const RELAY_CFG_PATH: &str = "relay.txt";
 /// Sony `SCE_NET_APCTL_ERROR_ALREADY_CONNECTED` / busy-connecting status codes.
 const SCE_APCTL_ALREADY_CONNECTED: i32 = 0x8041_0A04u32 as i32;
 const SCE_APCTL_BUSY: i32 = 0x8041_0A05u32 as i32;
@@ -216,7 +216,7 @@ fn flush_trace_inet() {
         } else {
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
         };
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/mp_trace.txt\0".as_ptr(), flags, 0o777);
+        let fd = crate::paths::open_app_file("mp_trace.txt", flags, 0o777);
         if fd.0 >= 0 {
             if len > 0 {
                 let _ = sys::sceIoWrite(fd, (&raw const TRACE_BUF) as *const c_void, len);
@@ -285,12 +285,12 @@ pub fn trace_mp_net(stats: halo_sim::multiplayer::NetStats, reason: &str) {
     flush_trace_inet();
 }
 
-/// Read `ms0:/PSP/GAME/HALO/relay.txt` if present and valid.
+/// Read `<APP_DIR>relay.txt` if present and valid.
 pub fn load_relay_config() -> Option<RelayConfig> {
     read_config(RELAY_CFG_PATH)
 }
 
-const SERVER_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/server.txt\0";
+const SERVER_PATH: &str = "server.txt";
 
 pub fn saved_server() -> Option<RelayConfig> {
     read_config(SERVER_PATH)
@@ -305,23 +305,26 @@ pub fn save_server(cfg: RelayConfig) -> bool {
     write_file(SERVER_PATH, data.as_str().as_bytes())
 }
 
-fn write_file(path: &'static [u8], bytes: &[u8]) -> bool {
+fn write_file(rel: &str, bytes: &[u8]) -> bool {
     unsafe {
-        let fd = sys::sceIoOpen(path.as_ptr(),
-            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC, 0o777);
+        let fd = crate::paths::open_app_file(
+            rel,
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+            0o777,
+        );
         if fd.0 < 0 { return false; }
         let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len());
         sys::sceIoClose(fd) == 0 && n == bytes.len() as i32
     }
 }
 
-fn read_config(path: &'static [u8]) -> Option<RelayConfig> {
-    parse_relay_config(read_file(path, &mut [0; 256])?)
+fn read_config(rel: &str) -> Option<RelayConfig> {
+    parse_relay_config(read_file(rel, &mut [0; 256])?)
 }
 
-fn read_file<'a>(path: &'static [u8], raw: &'a mut [u8; 256]) -> Option<&'a [u8]> {
+fn read_file<'a>(rel: &str, raw: &'a mut [u8; 256]) -> Option<&'a [u8]> {
     unsafe {
-        let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        let fd = crate::paths::open_app_file(rel, IoOpenFlags::RD_ONLY, 0);
         if fd.0 < 0 {
             return None;
         }

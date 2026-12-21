@@ -217,7 +217,7 @@ struct StreamChannel {
     ring: StreamRingBuffer<STREAM_RING_BUF_BYTES>,
     pending_open: bool,
     pending_hash: u32,
-    pending_path: [u8; 96],
+    pending_path: [u8; 256],
     pending_path_len: usize,
     pending_sub_off: u32,
     pending_sub_len: u32,
@@ -243,7 +243,7 @@ impl StreamChannel {
             ring: StreamRingBuffer::new(),
             pending_open: false,
             pending_hash: 0,
-            pending_path: [0u8; 96],
+            pending_path: [0u8; 256],
             pending_path_len: 0,
             pending_sub_off: 0,
             pending_sub_len: 0,
@@ -266,7 +266,7 @@ struct AudioShared {
     cmd_queue: [VoiceCmd; 48],
     cmd_count: usize,
     streams: [StreamChannel; 2],
-    map_prefix: [u8; 64],
+    map_prefix: [u8; 224],
     map_prefix_len: usize,
     mixer_tid: SceUid,
     reader_tid: SceUid,
@@ -292,7 +292,7 @@ static AUDIO: SyncCell<AudioShared> = SyncCell::new(AudioShared {
     cmd_queue: [VoiceCmd::EMPTY; 48],
     cmd_count: 0,
     streams: [StreamChannel::new(), StreamChannel::new()],
-    map_prefix: [0u8; 64],
+    map_prefix: [0u8; 224],
     map_prefix_len: 0,
     mixer_tid: SceUid(-1),
     reader_tid: SceUid(-1),
@@ -365,10 +365,10 @@ pub fn init_mission_audio(
     bank_buf: &mut [u8],
     map_dir: &str,
 ) -> AudioInitInfo {
-    let mut bank_path = [0u8; 96];
+    let mut bank_path = [0u8; 256];
     let mut plen = 0usize;
     for &b in map_dir.as_bytes() {
-        if plen + 16 < bank_path.len() {
+        if plen + 16 < bank_path.len() && plen < 224 {
             bank_path[plen] = b;
             plen += 1;
         }
@@ -549,10 +549,10 @@ pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: 
         }
     }
 
-    let mut bank_path = [0u8; 96];
+    let mut bank_path = [0u8; 256];
     let mut plen = 0usize;
     for &b in map_dir.as_bytes() {
-        if plen + 16 < bank_path.len() {
+        if plen + 16 < bank_path.len() && plen < 224 {
             bank_path[plen] = b;
             plen += 1;
         }
@@ -840,11 +840,7 @@ pub fn init_ui_audio() -> bool {
         if UI_BANK_LEN > 0 {
             return true;
         }
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/packs/ui/sounds.hbnk\0".as_ptr(),
-            IoOpenFlags::RD_ONLY,
-            0o777,
-        );
+        let fd = crate::paths::open_app_file("packs/ui/sounds.hbnk", IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 < 0 {
             return false;
         }
@@ -946,7 +942,8 @@ pub fn set_title_music_active(active: bool, tick: u32) {
         st.pending_hash = 0;
         if active {
             let (lq, rq) = gain_pan_to_q15(0.82, 0.0);
-            let path = b"ms0:/PSP/GAME/HALO/packs/ui/music.hstr\0";
+            let mut pbuf = [0u8; crate::paths::PATH_BUF_LEN];
+            let path = crate::paths::app_path("packs/ui/music.hstr", &mut pbuf);
             st.pending_path[..path.len()].copy_from_slice(path);
             st.pending_path_len = path.len();
             st.pending_sub_off = 0;
@@ -970,7 +967,7 @@ pub fn set_title_music_active(active: bool, tick: u32) {
 fn load_script_audio_index(map_dir: &str) {
     unsafe {
         SCRIPT_AUDIO_COUNT = 0;
-        let mut path = [0u8; 96];
+        let mut path = [0u8; 256];
         let mut plen = 0usize;
         for &b in map_dir.as_bytes() {
             if plen + 20 < path.len() {
@@ -1268,7 +1265,7 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
         }
         let mut did_work = false;
         for slot in 0..2 {
-            let mut open_path = [0u8; 96];
+            let mut open_path = [0u8; 256];
             let mut open_len = 0usize;
             let mut open_sub_off = 0u32;
             let mut open_sub_len = 0u32;

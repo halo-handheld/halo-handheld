@@ -26,6 +26,7 @@ mod prop_renderer;
 mod script_loader;
 mod hud_assets;
 mod memory;
+mod paths;
 mod models;
 mod audio;
 mod font;
@@ -65,7 +66,86 @@ use psp::sys::{
 use psp::vram_alloc::get_vram_allocator;
 use psp_math::{Mat4, Vec3, Vec4};
 
-psp::module!("halo_psp", 1, 0);
+// Custom PSP module header (equivalent to `psp::module!("halo_psp", 1, 0)`) that captures
+// `argv[0]`'s parent folder into `paths::init_from_argv` so all file I/O (main + worker
+// threads) works in CategoryLite subfolders, PSP Go `ef0:`, and renamed install folders.
+#[doc(hidden)]
+mod __psp_module {
+    #[no_mangle]
+    #[link_section = ".rodata.sceModuleInfo"]
+    #[used]
+    static MODULE_INFO: psp::Align16<psp::sys::SceModuleInfo> =
+        psp::Align16(psp::sys::SceModuleInfo {
+            mod_attribute: 0,
+            mod_version: [1, 0],
+            mod_name: psp::sys::SceModuleInfo::name("halo_psp"),
+            terminal: 0,
+            gp_value: unsafe { &_gp },
+            stub_top: unsafe { &__lib_stub_top },
+            stub_end: unsafe { &__lib_stub_bottom },
+            ent_top: unsafe { &__lib_ent_top },
+            ent_end: unsafe { &__lib_ent_bottom },
+        });
+
+    extern "C" {
+        static _gp: u8;
+        static __lib_ent_bottom: u8;
+        static __lib_ent_top: u8;
+        static __lib_stub_bottom: u8;
+        static __lib_stub_top: u8;
+    }
+
+    #[no_mangle]
+    #[link_section = ".lib.ent"]
+    #[used]
+    static LIB_ENT: psp::sys::SceLibraryEntry = psp::sys::SceLibraryEntry {
+        name: core::ptr::null(),
+        version: (1, 0),
+        attribute: psp::sys::SceLibAttr::SCE_LIB_IS_SYSLIB,
+        entry_len: 4,
+        var_count: 1,
+        func_count: 1,
+        entry_table: &LIB_ENT_TABLE,
+    };
+
+    #[no_mangle]
+    #[link_section = ".rodata.sceResident"]
+    #[used]
+    static LIB_ENT_TABLE: psp::sys::SceLibraryEntryTable = psp::sys::SceLibraryEntryTable {
+        module_start_nid: 0xd632acdb,
+        module_info_nid: 0xf01d73a7,
+        module_start,
+        module_info: &MODULE_INFO.0,
+    };
+
+    use core::ffi::c_void;
+
+    #[no_mangle]
+    extern "C" fn module_start(argc_bytes: usize, argv: *mut c_void) -> isize {
+        extern "C" fn main_thread(argc: usize, argv: *mut c_void) -> i32 {
+            #[cfg(target_os = "psp")]
+            unsafe {
+                super::paths::init_from_argv(argc, argv as *const u8);
+            }
+            let _ = psp::catch_unwind(super::psp_main);
+            0
+        }
+
+        unsafe {
+            let id = psp::sys::sceKernelCreateThread(
+                b"main_thread\0".as_ptr(),
+                main_thread,
+                32,
+                256 * 1024,
+                psp::sys::ThreadAttributes::USER | psp::sys::ThreadAttributes::VFPU,
+                core::ptr::null_mut(),
+            );
+            psp::sys::sceKernelStartThread(id, argc_bytes, argv);
+        }
+
+        0
+    }
+}
 
 /// Real PSP-3000 hardware fix (`real-hw-gotchas.md` §6):
 /// PSP firmware starts every user thread with `FCR31 = 0x00000E00` (traps enabled for Invalid Operation,
@@ -106,7 +186,7 @@ unsafe fn trace_step(msg: &str) {
     } else {
         IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
     };
-    let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/perf/boot_trace.txt\0".as_ptr(), flags, 0o777);
+    let fd = paths::open_app_file("perf/boot_trace.txt", flags, 0o777);
     if fd.0 >= 0 {
         let bytes = entry.as_bytes();
         let _ = sys::sceIoWrite(fd, bytes.as_ptr() as *const c_void, bytes.len());
@@ -321,9 +401,11 @@ fn init_sky_dome(horizon_abgr: u32) {
 }
 
 fn try_load_file(candidates: &[&[u8]], dst: &mut [u8]) -> Option<(usize, usize)> {
+    let mut pbuf = [0u8; paths::PATH_BUF_LEN];
     for (ci, path) in candidates.iter().enumerate() {
+        let resolved = paths::resolve_z(path, &mut pbuf);
         unsafe {
-            let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+            let fd = sys::sceIoOpen(resolved.as_ptr(), IoOpenFlags::RD_ONLY, 0);
             if fd.0 < 0 {
                 continue;
             }
@@ -653,24 +735,16 @@ unsafe fn bind_bsp_texture(bytes: &[u8], tx: &pack_format::PackTexture, pix_ptr:
 }
 
 
-/// Build null-terminated `ms0:/PSP/GAME/HALO/packs/<code>/<file>\0` into a stack buffer (zero alloc!).
-fn build_mission_path<'a>(code: &str, file: &str, out: &'a mut [u8; 96]) -> &'a [u8] {
-    let mut wi = 0usize;
-    for part in ["ms0:/PSP/GAME/HALO/packs/", code, "/", file] {
-        for &b in part.as_bytes() {
-            if wi + 1 < out.len() {
-                out[wi] = b;
-                wi += 1;
-            }
-        }
-    }
-    out[wi] = 0;
-    &out[..=wi]
+/// Build null-terminated `<APP_DIR>packs/<code>/<file>\0` into a stack buffer (zero alloc!).
+fn build_mission_path<'a>(code: &str, file: &str, out: &'a mut [u8]) -> &'a [u8] {
+    paths::app_path_parts(&["packs/", code, "/", file], out)
 }
 
 fn file_exists_z(path_z: &[u8]) -> bool {
+    let mut pbuf = [0u8; paths::PATH_BUF_LEN];
+    let resolved = paths::resolve_z(path_z, &mut pbuf);
     unsafe {
-        let fd = sys::sceIoOpen(path_z.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        let fd = sys::sceIoOpen(resolved.as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 >= 0 {
             sys::sceIoClose(fd);
             true
@@ -680,10 +754,10 @@ fn file_exists_z(path_z: &[u8]) -> bool {
     }
 }
 
-/// Auto-discover all installed Halo CE campaign missions on `ms0:` (extensible for all 10 maps `a10`..`d40`!).
+/// Auto-discover all installed Halo CE campaign missions in `<APP_DIR>packs/`.
 fn discover_installed_missions() -> u16 {
     let mut mask = 0u16;
-    let mut pbuf = [0u8; 96];
+    let mut pbuf = [0u8; paths::PATH_BUF_LEN];
     for i in 0..CAMPAIGN_MISSION_COUNT {
         let pz = build_mission_path(CAMPAIGN_MISSIONS[i].code, "bsp0.hpak", &mut pbuf);
         if file_exists_z(pz) {
@@ -693,7 +767,7 @@ fn discover_installed_missions() -> u16 {
     mask
 }
 
-const DEBUG_LOG_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/debug_metrics.csv\0";
+const DEBUG_LOG_PATH: &str = "debug_metrics.csv";
 const DEBUG_LOG_HEADER: &[u8] = b"frame,tick,mission,bsp,fps,cpu_sim_ms,cpu_ai_ms,cpu_list_ms,ge_ms,tris,tex_changes,near_plane,px,py,pz,vx,vy,vz,yaw,pitch,on_ground,crouching,health,shield,weapon,mag_ammo,plasma_heat,plasma_charge,active_bipeds,active_proj,arena_kb,hud_mismatches,ai_combat_cnt,ai_avg_speed,obj_pops,obj_skipped,lod_flickers,prop_tri_overrun,ai_enabled,ai_riders,ai_paused,ai_orders,ai_grounded,lod_changes,lod_oscillations,near_lod_downgrades,near_billboards,audio_underruns,audio_max_gap_ms,music_restarts,hs_cinematic,hs_cryo,hs_input,wall_crossings\n";
 static mut DEBUG_LOG_BUF: [u8; 65536] = [0; 65536];
 static mut DEBUG_LOG_LEN: usize = 0;
@@ -710,7 +784,7 @@ unsafe fn debug_log_flush() {
     } else {
         IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
     };
-    let fd = sys::sceIoOpen(DEBUG_LOG_PATH.as_ptr(), flags, 0o777);
+    let fd = paths::open_app_file(DEBUG_LOG_PATH, flags, 0o777);
     if fd.0 >= 0 {
         if !init {
             sys::sceIoWrite(fd, DEBUG_LOG_HEADER.as_ptr() as *const c_void, DEBUG_LOG_HEADER.len());
@@ -736,7 +810,7 @@ unsafe fn debug_log_push(line: &str) {
     }
 }
 
-const REC_INP_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/recorded_input.inp\0";
+const REC_INP_PATH: &str = "recorded_input.inp";
 static mut REC_INP_BUF: [InputTick; 1024] = [InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0, 0] }; 1024];
 static mut REC_INP_LEN: usize = 0;
 static mut REC_INP_INIT: bool = false;
@@ -757,7 +831,7 @@ unsafe fn rec_inp_flush() {
     } else {
         IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
     };
-    let fd = sys::sceIoOpen(REC_INP_PATH.as_ptr(), flags, 0o777);
+    let fd = paths::open_app_file(REC_INP_PATH, flags, 0o777);
     if fd.0 >= 0 {
         let byte_len = len * core::mem::size_of::<InputTick>();
         sys::sceIoWrite(fd, core::ptr::addr_of!(REC_INP_BUF) as *const c_void, byte_len);
@@ -807,7 +881,7 @@ unsafe fn draw_debug_banner_bg(x0: i16, y0: i16, x1: i16, y1: i16, color: u32) {
 fn load_controls_bin() -> ControlsConfig {
     let mut raw = [0u8; CONTROLS_BIN_SIZE];
     unsafe {
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/controls.bin\0".as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        let fd = paths::open_app_file("controls.bin", IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 >= 0 {
             let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
             sys::sceIoClose(fd);
@@ -824,8 +898,8 @@ fn save_controls_bin(cfg: &ControlsConfig) {
     let mut raw = [0u8; CONTROLS_BIN_SIZE];
     cfg.to_bytes(&mut raw);
     unsafe {
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/controls.bin\0".as_ptr(),
+        let fd = paths::open_app_file(
+            "controls.bin",
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
             0o777,
         );
@@ -840,11 +914,7 @@ fn load_profile_bin() -> (pack_format::campaign::PlayerProfile, u8) {
     use pack_format::campaign::{PlayerProfile, PROFILE_FILE_SIZE};
     let mut raw = [0u8; PROFILE_FILE_SIZE];
     unsafe {
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/profile.bin\0".as_ptr(),
-            IoOpenFlags::RD_ONLY,
-            0o777,
-        );
+        let fd = paths::open_app_file("profile.bin", IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 >= 0 {
             let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
             sys::sceIoClose(fd);
@@ -871,8 +941,8 @@ fn load_profile_bin() -> (pack_format::campaign::PlayerProfile, u8) {
 fn save_profile_bin(profile: pack_format::campaign::PlayerProfile, emblem: u8) {
     let raw = profile.encode_file_with_emblem(emblem);
     unsafe {
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/profile.bin\0".as_ptr(),
+        let fd = paths::open_app_file(
+            "profile.bin",
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
             0o777,
         );
@@ -890,13 +960,15 @@ fn apply_controls_to_world(world: &mut World, cfg: &ControlsConfig) {
     world.invert_look_y = cfg.invert_y;
 }
 
-const CHK_CUR_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/checkpoint-v2.bin\0";
-const CHK_PREV_PATH: &[u8] = b"ms0:/PSP/GAME/HALO/checkpoint-prev.bin\0";
+const CHK_CUR_PATH: &[u8] = b"checkpoint-v2.bin\0";
+const CHK_PREV_PATH: &[u8] = b"checkpoint-prev.bin\0";
 
 fn write_raw_bin(path_z: &[u8], data: &[u8]) -> bool {
+    let mut pbuf = [0u8; paths::PATH_BUF_LEN];
+    let resolved = paths::resolve_z(path_z, &mut pbuf);
     unsafe {
         let fd = sys::sceIoOpen(
-            path_z.as_ptr(),
+            resolved.as_ptr(),
             IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
             0o777,
         );
@@ -917,8 +989,10 @@ fn write_raw_bin(path_z: &[u8], data: &[u8]) -> bool {
 }
 
 fn read_checkpoint_path(path_z: &[u8], scratch: &mut [u8]) -> Option<usize> {
+    let mut pbuf = [0u8; paths::PATH_BUF_LEN];
+    let resolved = paths::resolve_z(path_z, &mut pbuf);
     unsafe {
-        let fd = sys::sceIoOpen(path_z.as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
+        let fd = sys::sceIoOpen(resolved.as_ptr(), IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 < 0 {
             return None;
         }
@@ -1025,8 +1099,8 @@ unsafe fn psp_main_inner() {
     clear_fpu_traps();
     psp::enable_home_button();
     unsafe { let _ = sys::scePowerSetClockFrequency(333, 333, 166); }
-    let _ = sys::sceIoMkdir(b"ms0:/PSP/GAME/HALO/perf\0".as_ptr(), 0o777);
-    TRACE_ENABLED = file_exists_z(b"ms0:/PSP/GAME/HALO/launch_trace.flag\0");
+    let _ = paths::mkdir_app("perf", 0o777);
+    TRACE_ENABLED = paths::app_file_exists("launch_trace.flag");
     trace_step("LAUNCH-1212-2 BOOT_START");
     font::init_font();
 
@@ -1086,16 +1160,16 @@ unsafe fn psp_main_inner() {
     };
 
     // Boot map selection flags: `map_bloodgulch.flag`, `map_a30.flag`, else `a10` (Pillar of Autumn).
-    let prefer_hh = file_exists_z(b"ms0:/PSP/GAME/HALO/map_hangemhigh.flag\0");
-    let prefer_bc = !prefer_hh && file_exists_z(b"ms0:/PSP/GAME/HALO/map_beavercreek.flag\0");
-    let prefer_bg = !prefer_hh && !prefer_bc && file_exists_z(b"ms0:/PSP/GAME/HALO/map_bloodgulch.flag\0");
-    let prefer_b30 = !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"ms0:/PSP/GAME/HALO/map_b30.flag\0");
-    let prefer_a30 = !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"ms0:/PSP/GAME/HALO/map_a30.flag\0");
+    let prefer_hh = file_exists_z(b"map_hangemhigh.flag\0");
+    let prefer_bc = !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
+    let prefer_bg = !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
+    let prefer_b30 = !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
+    let prefer_a30 = !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"map_a30.flag\0");
     let pack_loaded = if prefer_hh {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/hangemhigh/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"packs/hangemhigh/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
         )
@@ -1104,8 +1178,8 @@ unsafe fn psp_main_inner() {
     } else if prefer_bc {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"packs/beavercreek/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
         )
@@ -1114,8 +1188,8 @@ unsafe fn psp_main_inner() {
     } else if prefer_bg {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"packs/bloodgulch/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
         )
@@ -1124,8 +1198,8 @@ unsafe fn psp_main_inner() {
     } else if prefer_b30 {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"packs/b30/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
         )
@@ -1134,8 +1208,8 @@ unsafe fn psp_main_inner() {
     } else if prefer_a30 {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
+                b"packs/a30/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
         )
@@ -1144,9 +1218,9 @@ unsafe fn psp_main_inner() {
     } else {
         try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/packs/a10/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/a30/bsp0.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/b30/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+                b"packs/a30/bsp0.hpak\0",
+                b"packs/b30/bsp0.hpak\0",
                 b"bsp0.hpak\0",
             ],
             boot_mem.section_slot_a.as_mut_slice(),
@@ -1194,17 +1268,17 @@ unsafe fn psp_main_inner() {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
         let sh_paths: &[&[u8]] = if map_tag == "HH" {
-            &[b"ms0:/PSP/GAME/HALO/packs/hangemhigh/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+            &[b"packs/hangemhigh/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "BC" {
-            &[b"ms0:/PSP/GAME/HALO/packs/beavercreek/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+            &[b"packs/beavercreek/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "BG" {
-            &[b"ms0:/PSP/GAME/HALO/packs/bloodgulch/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+            &[b"packs/bloodgulch/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "B30" {
-            &[b"ms0:/PSP/GAME/HALO/packs/b30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+            &[b"packs/b30/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "A30" {
-            &[b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0"]
+            &[b"packs/a30/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else {
-            &[b"ms0:/PSP/GAME/HALO/packs/a10/shared.hpak\0", b"ms0:/PSP/GAME/HALO/packs/a30/shared.hpak\0", b"shared.hpak\0"]
+            &[b"packs/a10/shared.hpak\0", b"packs/a30/shared.hpak\0", b"shared.hpak\0"]
         };
         if let Some((n, _)) = try_load_file(sh_paths, slice) {
             shared_ptr = buf_ptr as *const u8;
@@ -1223,10 +1297,8 @@ unsafe fn psp_main_inner() {
         let slice = core::slice::from_raw_parts_mut(buf_ptr, 7200 * core::mem::size_of::<InputTick>());
         if let Some((n, idx)) = try_load_file(
             &[
-                b"ms0:/PSP/GAME/HALO/harness.inp\0",
-                b"ms0:/PSP/GAME/HALO/ai_stress.inp\0",
+                b"harness.inp\0",
                 b"ai_stress.inp\0",
-                b"ms0:/PSP/GAME/HALO/a10_route.inp\0",
                 b"a10_route.inp\0",
             ],
             slice,
@@ -1234,11 +1306,11 @@ unsafe fn psp_main_inner() {
             input_file_len = n / core::mem::size_of::<InputTick>();
             input_file_ptr = buf_ptr as *const InputTick;
             harness_mode = idx == 0;
-            ai_stress_mode = idx == 1 || idx == 2;
+            ai_stress_mode = idx == 1;
         }
     }
-    let debug_log_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_log.flag\0");
-    let record_input_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/record_input.flag\0");
+    let debug_log_flag = file_exists_z(b"debug_log.flag\0");
+    let record_input_flag = file_exists_z(b"record_input.flag\0");
 
     // Step 4.1 & 4.9: Spawn cooked encounters (or large-fight stress scene)
     let mut loaded_encounters = 0usize;
@@ -1259,7 +1331,7 @@ unsafe fn psp_main_inner() {
                 if ai_stress_mode {
                     let _ = world.spawn_a10_large_fight();
                 } else if map_tag == "A10" {
-                    let bench_combat = !harness_mode && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+                    let bench_combat = !harness_mode && !file_exists_z(b"test_cutscene.flag\0") && input_file_len > 0;
                     if bench_combat || !world.hs_vm.loaded {
                         for e in encs {
                             let nm = e.name_str();
@@ -1327,14 +1399,8 @@ unsafe fn psp_main_inner() {
         pack_len.unwrap_or(0),
     );
     // Optional video burst flag (`record_video.flag` triggers 36-frame 15 fps capture to perf/vid_NNN.ppm)
-    let record_video = {
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/record_video.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
-        if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
-    };
-    let voice_stress = {
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/voice_stress.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
-        if fd.0 >= 0 { sys::sceIoClose(fd); true } else { false }
-    };
+    let record_video = paths::app_file_exists("record_video.flag");
+    let voice_stress = paths::app_file_exists("voice_stress.flag");
     let mut active_mission_id: u8 = if map_tag == "HH" {
         pack_format::campaign::HANG_EM_HIGH_MISSION_ID
     } else if map_tag == "BC" {
@@ -1362,16 +1428,10 @@ unsafe fn psp_main_inner() {
         .alloc_aligned(CHECKPOINT_MAX_BYTES, 16)
         .unwrap_or(ptr::null_mut());
 
-    let mut audio_dir_buf = [0u8; 64];
+    let mut audio_dir_buf = [0u8; paths::PATH_BUF_LEN];
     let audio_map_dir = {
         let m = mission_by_id(active_mission_id);
-        let mut wi = 0usize;
-        for part in ["ms0:/PSP/GAME/HALO/packs/", m.code] {
-            for &b in part.as_bytes() {
-                if wi < audio_dir_buf.len() { audio_dir_buf[wi] = b; wi += 1; }
-            }
-        }
-        core::str::from_utf8(&audio_dir_buf[..wi]).unwrap_or("ms0:/PSP/GAME/HALO/packs/a10")
+        paths::app_dir_str(&["packs/", m.code], &mut audio_dir_buf)
     };
     let _ui_pack_ok = ui_assets::init_ui_assets(&mut boot_mem.mission_arena);
     let _hud_pack_ok = hud_assets::init_hud_assets(&mut boot_mem.mission_arena);
@@ -1380,7 +1440,7 @@ unsafe fn psp_main_inner() {
     models::init_procedural_textures(fx_vram_ptr, fx_vram_cap);
     let _prop_slab_ok = prop_renderer::alloc_prop_slab(&mut boot_mem.mission_arena);
     let _script_slab_ok = script_loader::alloc_script_slab(&mut boot_mem.mission_arena);
-    let _bench_combat = !harness_mode && map_tag == "A10" && !file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0") && input_file_len > 0;
+    let _bench_combat = !harness_mode && map_tag == "A10" && !file_exists_z(b"test_cutscene.flag\0") && input_file_len > 0;
     let _apply_unarmed = !ai_stress_mode && !_bench_combat;
     let (_loaded_mach, _loaded_pickups) = prop_renderer::load_map_props(world, audio_map_dir, _apply_unarmed);
     let _scripts_loaded = script_loader::load_map_scripts(world, audio_map_dir);
@@ -1404,14 +1464,14 @@ unsafe fn psp_main_inner() {
     };
     let _ = (audio_info.loaded_entries, audio_info.thread_ok, audio::PLATFORM_PATH_TABLE[0].budget_ms);
 
-    let test_menu_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_menu.flag\0");
-    let show_debug_overlay = file_exists_z(b"ms0:/PSP/GAME/HALO/debug_overlay.flag\0");
-    let test_bsp_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0");
-    let test_cutscene_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_cutscene.flag\0");
-    let test_a30_lz_flag = file_exists_z(b"ms0:/PSP/GAME/HALO/test_a30_lz.flag\0");
+    let test_menu_flag = file_exists_z(b"test_menu.flag\0");
+    let show_debug_overlay = file_exists_z(b"debug_overlay.flag\0");
+    let test_bsp_flag = file_exists_z(b"test_bsp_switch.flag\0");
+    let test_cutscene_flag = file_exists_z(b"test_cutscene.flag\0");
+    let test_a30_lz_flag = file_exists_z(b"test_a30_lz.flag\0");
     let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
-    let has_chk = file_exists_z(b"ms0:/PSP/GAME/HALO/checkpoint-v2.bin\0");
+    let has_chk = file_exists_z(b"checkpoint-v2.bin\0");
     let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh;
     if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
@@ -1454,9 +1514,7 @@ unsafe fn psp_main_inner() {
     menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
     {
-        let sfd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/test_bsp_switch.flag\0".as_ptr(), IoOpenFlags::RD_ONLY, 0);
-        if sfd.0 >= 0 {
-            sys::sceIoClose(sfd);
+        if paths::app_file_exists("test_bsp_switch.flag") {
             world.bipeds[0].pos = [-37.0, -16.2, 0.05];
             world.bipeds[0].yaw = core::f32::consts::FRAC_PI_2;
         }
@@ -1665,9 +1723,9 @@ unsafe fn psp_main_inner() {
             }
             let slice = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
             let preview_paths: &[&[u8]] = &[
-                b"ms0:/PSP/GAME/HALO/packs/beavercreek/shared.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/bloodgulch/shared.hpak\0",
-                b"ms0:/PSP/GAME/HALO/packs/hangemhigh/shared.hpak\0",
+                b"packs/beavercreek/shared.hpak\0",
+                b"packs/bloodgulch/shared.hpak\0",
+                b"packs/hangemhigh/shared.hpak\0",
             ];
             if let Some((n, _)) = try_load_file(preview_paths, slice) {
                 shared_ptr = shared_buf_ptr as *const u8;
@@ -1981,10 +2039,9 @@ unsafe fn psp_main_inner() {
                         mp_session::LoaderStep::Ready { prepared, bsp_len, shared_len: sh_n, prop_len } => {
                             let ticket = duel_session.active_ticket().unwrap();
                             let m = mission_by_id(ticket.rules.map as u8);
-                            let mut dir = halo_prof::StackBuf::<64>::new();
-                            use core::fmt::Write;
-                            let _ = write!(dir, "ms0:/PSP/GAME/HALO/packs/{}", m.code);
-                            if let Some(info) = audio::reload_mission_audio(audio_bank_ptr, audio_bank_cap, dir.as_str()) {
+                            let mut dir_buf = [0u8; paths::PATH_BUF_LEN];
+                            let dir = paths::app_dir_str(&["packs/", m.code], &mut dir_buf);
+                            if let Some(info) = audio::reload_mission_audio(audio_bank_ptr, audio_bank_cap, dir) {
                                 audio_info = info;
                             }
                             let props_ok = prop_renderer::publish_staged_props(prop_len);
@@ -2535,7 +2592,7 @@ unsafe fn psp_main_inner() {
                 let mut name = halo_prof::StackBuf::<16>::new();
                 use core::fmt::Write;
                 let _ = write!(name, "bsp{}.hpak", target_bsp);
-                let mut path = [0u8; 96];
+                let mut path = [0u8; paths::PATH_BUF_LEN];
                 let bsp = build_mission_path(m.code, name.as_str(), &mut path);
                 let Some((len, _)) = try_load_file(&[bsp], boot_mem.section_slot_a.as_mut_slice()) else {
                     break 'launch Some("BSP READ FAILED");
@@ -2568,9 +2625,8 @@ unsafe fn psp_main_inner() {
                     }
                 }
                 mark!("SHARED bytes={} AUDIO_BEGIN", n);
-                let mut dir = halo_prof::StackBuf::<64>::new();
-                let _ = write!(dir, "ms0:/PSP/GAME/HALO/packs/{}", m.code);
-                let adir = dir.as_str();
+                let mut dir_buf = [0u8; paths::PATH_BUF_LEN];
+                let adir = paths::app_dir_str(&["packs/", m.code], &mut dir_buf);
                 let Some(info) = audio::reload_mission_audio(audio_bank_ptr, audio_bank_cap, adir) else {
                     break 'launch Some("AUDIO READER BUSY");
                 };
@@ -4706,13 +4762,13 @@ unsafe fn psp_main_inner() {
                     us_to_ms(pp[0]), us_to_ms(pp[1]), us_to_ms(pp[2]), pp[5],
                     us_to_ms(pp[3]), pp[6], us_to_ms(pp[4]), pp[7], texture_changes,
                 );
-                sys::sceIoMkdir(b"ms0:/PSP/GAME/HALO/perf\0".as_ptr(), 0o777);
+                paths::mkdir_app("perf", 0o777);
                 let flags = if frame_idx == 10 {
                     IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
                 } else {
                     IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
                 };
-                let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/perf/pass_breakdown.txt\0".as_ptr(), flags, 0o777);
+                let fd = paths::open_app_file("perf/pass_breakdown.txt", flags, 0o777);
                 if fd.0 >= 0 {
                     sys::sceIoWrite(fd, pb.as_bytes().as_ptr() as *const c_void, pb.as_bytes().len());
                     sys::sceIoClose(fd);
@@ -4819,7 +4875,6 @@ unsafe fn psp_main_inner() {
                 sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                 sys::sceKernelDcacheInvalidateRange(vid_readback_ptr as *const c_void, (480 * 272 * 2) as u32);
 
-                let mut ppm_path = [0u8; 64];
                 let vid_idx = if !harness_mode && test_cutscene_flag {
                     match frame_idx {
                         3180 => 101,
@@ -4832,13 +4887,13 @@ unsafe fn psp_main_inner() {
                 } else {
                     (frame_idx / 2) as usize
                 };
-                let base = b"ms0:/PSP/GAME/HALO/perf/vid_000.ppm\0";
-                ppm_path[..base.len()].copy_from_slice(base);
-                ppm_path[28] = b'0' + ((vid_idx / 100) % 10) as u8;
-                ppm_path[29] = b'0' + ((vid_idx / 10) % 10) as u8;
-                ppm_path[30] = b'0' + (vid_idx % 10) as u8;
-                let fd = sys::sceIoOpen(
-                    ppm_path.as_ptr(),
+                let mut rel_ppm = *b"perf/vid_000.ppm";
+                rel_ppm[9] = b'0' + ((vid_idx / 100) % 10) as u8;
+                rel_ppm[10] = b'0' + ((vid_idx / 10) % 10) as u8;
+                rel_ppm[11] = b'0' + (vid_idx % 10) as u8;
+                let rel_str = core::str::from_utf8(&rel_ppm).unwrap_or("perf/vid_000.ppm");
+                let fd = paths::open_app_file(
+                    rel_str,
                     IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
                     0o777,
                 );
@@ -4926,8 +4981,8 @@ unsafe fn psp_main_inner() {
                 };
                 let mut mtxt = halo_prof::StackBuf::<1024>::new();
                 let _ = mem_rep.write_report(&mut mtxt);
-                let mfd = sys::sceIoOpen(
-                    b"ms0:/PSP/GAME/HALO/perf/memory_report.txt\0".as_ptr(),
+                let mfd = paths::open_app_file(
+                    "perf/memory_report.txt",
                     IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
                     0o777,
                 );
@@ -4963,9 +5018,9 @@ unsafe fn psp_main_inner() {
                     arena_hw_kb
                 );
                 unsafe {
-                    sys::sceIoMkdir(b"ms0:/PSP/GAME/HALO/perf\0".as_ptr(), 0o777);
-                    let fd = sys::sceIoOpen(
-                        b"ms0:/PSP/GAME/HALO/perf/boot_status.txt\0".as_ptr(),
+                    paths::mkdir_app("perf", 0o777);
+                    let fd = paths::open_app_file(
+                        "perf/boot_status.txt",
                         IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
                         0o777,
                     );
@@ -4981,11 +5036,11 @@ unsafe fn psp_main_inner() {
                 || (!profiler.is_written() && profiler.recorded_count() >= overlay::MAX_CAPTURE_FRAMES)
             {
                 let out_path: &[u8] = if voice_stress {
-                    b"ms0:/PSP/GAME/HALO/perf/voice_stress.csv\0"
+                    b"perf/voice_stress.csv\0"
                 } else if test_menu_flag {
-                    b"ms0:/PSP/GAME/HALO/perf/menu.csv\0"
+                    b"perf/menu.csv\0"
                 } else {
-                    b"ms0:/PSP/GAME/HALO/perf/a10_route.csv\0"
+                    b"perf/a10_route.csv\0"
                 };
                 profiler.write_csv(out_path);
             }

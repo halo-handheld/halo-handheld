@@ -58,7 +58,7 @@ impl Catalog {
 fn fingerprint(map: Map, scratch: &mut [u8]) -> Digest {
     let id = map as u8;
     let mut files = [(0, 0); slayer::FILES.len()];
-    let mut buf = [0; 96];
+    let mut buf = [0u8; 256];
     for (index, file) in slayer::FILES.into_iter().enumerate() {
         let path = crate::build_mission_path(mission_by_id(id).code, file, &mut buf);
         files[index] = read_pack(path, file, id, scratch)

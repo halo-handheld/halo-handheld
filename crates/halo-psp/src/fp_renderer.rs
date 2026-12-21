@@ -406,11 +406,7 @@ pub fn init_fp_weapons(arena: &mut Arena) -> bool {
         if !FP_PACK_PTR.is_null() {
             return true;
         }
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/packs/ui/fp_weapons.hpak\0".as_ptr(),
-            IoOpenFlags::RD_ONLY,
-            0o777,
-        );
+        let fd = crate::paths::open_app_file("packs/ui/fp_weapons.hpak", IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 < 0 {
             return false;
         }

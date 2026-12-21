@@ -93,7 +93,7 @@ fn trace_mp(truncate: bool, msg: &str) {
         IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
     };
     unsafe {
-        let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/mp_trace.txt\0".as_ptr(), flags, 0o777);
+        let fd = crate::paths::open_app_file("mp_trace.txt", flags, 0o777);
         if fd.0 >= 0 {
             let _ = sys::sceIoWrite(fd, msg.as_ptr() as *const c_void, msg.len());
             let _ = sys::sceIoWrite(fd, b"\n".as_ptr() as *const c_void, 1);

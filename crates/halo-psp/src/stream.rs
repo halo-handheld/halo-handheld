@@ -61,36 +61,23 @@ unsafe extern "C" fn loader_thread_entry(_args: usize, _argp: *mut c_void) -> i3
         let dst = sh.slot_ptrs[slot];
         let cap = sh.slot_caps[slot];
 
-        // Build null-terminated path: "ms0:/PSP/GAME/HALO/packs/<map>/bsp<N>.hpak\0"
-        let mut path = [0u8; 64];
-        let prefix = b"ms0:/PSP/GAME/HALO/packs/";
-        let mut wi = 0usize;
-        for &b in prefix {
-            path[wi] = b;
-            wi += 1;
-        }
-        for &b in &sh.map_dir {
-            if b == 0 { break; }
-            path[wi] = b;
-            wi += 1;
-        }
-        for &b in b"/bsp" {
-            path[wi] = b;
-            wi += 1;
-        }
-        if bsp >= 10 {
-            path[wi] = b'0' + ((bsp / 10) % 10) as u8;
-            wi += 1;
-        }
-        path[wi] = b'0' + (bsp % 10) as u8;
-        wi += 1;
-        for &b in b".hpak\0" {
-            path[wi] = b;
-            wi += 1;
-        }
+        // Build null-terminated path: "<APP_DIR>packs/<map>/bsp<N>.hpak\0"
+        let mut path = [0u8; crate::paths::PATH_BUF_LEN];
+        let map_end = sh.map_dir.iter().position(|&b| b == 0).unwrap_or(sh.map_dir.len());
+        let map_str = core::str::from_utf8(&sh.map_dir[..map_end]).unwrap_or("a10");
+        let mut num_buf = [0u8; 2];
+        let num_str = if bsp >= 10 {
+            num_buf[0] = b'0' + ((bsp / 10) % 10) as u8;
+            num_buf[1] = b'0' + (bsp % 10) as u8;
+            core::str::from_utf8(&num_buf[..2]).unwrap_or("0")
+        } else {
+            num_buf[0] = b'0' + (bsp % 10) as u8;
+            core::str::from_utf8(&num_buf[..1]).unwrap_or("0")
+        };
+        let path_z = crate::paths::app_path_parts(&["packs/", map_str, "/bsp", num_str, ".hpak"], &mut path);
 
         let t0 = sys::sceKernelGetSystemTimeLow();
-        let fd = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+        let fd = sys::sceIoOpen(path_z.as_ptr(), IoOpenFlags::RD_ONLY, 0);
         if fd.0 < 0 || dst.is_null() {
             if fd.0 >= 0 { sys::sceIoClose(fd); }
             sh.loaded_bytes.store(0, Ordering::Relaxed);

@@ -8,10 +8,10 @@ use core::{
 use halo_menu::lobby::browser::Browser;
 use halo_net::directory::{self as wire, MAX_PACKET};
 
-const SWITCH: &[u8] = b"ms0:/PSP/GAME/HALO/discovery.txt\0";
-const MASTER: &[u8] = b"ms0:/PSP/GAME/HALO/master.txt\0";
-const MASTER_CACHE: &[u8] = b"ms0:/PSP/GAME/HALO/master_cache.txt\0";
-const FAVORITES: &[u8] = b"ms0:/PSP/GAME/HALO/favorites.txt\0";
+const SWITCH: &str = "discovery.txt";
+const MASTER: &str = "master.txt";
+const MASTER_CACHE: &str = "master_cache.txt";
+const FAVORITES: &str = "favorites.txt";
 const SO_BROADCAST: i32 = 0x20;
 
 static mut MASTER_HOST: [u8; 254] = [0; 254];
@@ -55,7 +55,7 @@ fn write_cached_master(host: &str, port: u16, ip: Ipv4Addr) {
     let _ = write_file(MASTER_CACHE, buf.as_str().as_bytes());
 }
 
-fn text<'a>(path: &'static [u8], buf: &'a mut [u8; 256]) -> Option<&'a str> {
+fn text<'a>(path: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
     core::str::from_utf8(read_file(path, buf)?)
         .ok()
         .map(str::trim)

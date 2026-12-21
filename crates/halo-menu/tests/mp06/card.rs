@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, ffi::{c_void, CStr}, path::PathBuf};
 
-pub(super) fn build_mission_path<'a>(code: &str, file: &str, out: &'a mut [u8; 96]) -> &'a [u8] {
+pub(super) fn build_mission_path<'a>(code: &str, file: &str, out: &'a mut [u8]) -> &'a [u8] {
     let path = format!("{code}/{file}\0");
     out[..path.len()].copy_from_slice(path.as_bytes());
     &out[..path.len()]

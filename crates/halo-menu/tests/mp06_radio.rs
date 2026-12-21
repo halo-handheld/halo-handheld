@@ -9,6 +9,55 @@ mod mp_content;
 mod mp_backend;
 #[path = "../../halo-psp/src/inet/policy.rs"]
 mod inet_policy;
+#[path = "../../halo-psp/src/paths.rs"]
+mod paths;
+
+#[test]
+fn category_lite_and_ef0_path_resolution() {
+    // Standard install
+    assert_eq!(
+        paths::parse_app_dir(b"ms0:/PSP/GAME/HALO/EBOOT.PBP\0"),
+        Some(&b"ms0:/PSP/GAME/HALO/"[..])
+    );
+    // CategoryLite subfolder
+    assert_eq!(
+        paths::parse_app_dir(b"ms0:/PSP/GAME/CAT_FPS/HALO/EBOOT.PBP\0"),
+        Some(&b"ms0:/PSP/GAME/CAT_FPS/HALO/"[..])
+    );
+    // Deep / long CategoryLite subfolder
+    assert_eq!(
+        paths::parse_app_dir(b"ms0:/PSP/GAME/CAT_Homebrew_Shooters/HaloCE_Beta/EBOOT.PBP\0"),
+        Some(&b"ms0:/PSP/GAME/CAT_Homebrew_Shooters/HaloCE_Beta/"[..])
+    );
+    // PSP Go internal storage (ef0:) + CategoryLite
+    assert_eq!(
+        paths::parse_app_dir(b"ef0:/PSP/GAME/CAT_Games/HALO/EBOOT.PBP\0"),
+        Some(&b"ef0:/PSP/GAME/CAT_Games/HALO/"[..])
+    );
+    // Invalid / empty argv[0] returns None (caller keeps default ms0:/PSP/GAME/HALO/)
+    assert_eq!(paths::parse_app_dir(b""), None);
+    assert_eq!(paths::parse_app_dir(b"EBOOT.PBP\0"), None);
+    assert_eq!(paths::parse_app_dir(b"/no/device/EBOOT.PBP\0"), None);
+
+    // Relative vs already-prefixed paths
+    let mut buf = [0u8; paths::PATH_BUF_LEN];
+    assert_eq!(
+        paths::app_path("packs/ui/ui.hpak", &mut buf),
+        b"ms0:/PSP/GAME/HALO/packs/ui/ui.hpak\0"
+    );
+    assert_eq!(
+        paths::resolve_z(b"packs/bloodgulch/bsp0.hpak\0", &mut buf),
+        b"ms0:/PSP/GAME/HALO/packs/bloodgulch/bsp0.hpak\0"
+    );
+    assert_eq!(
+        paths::resolve_z(b"ef0:/PSP/GAME/CAT_FPS/HALO/packs/a10/bsp0.hpak\0", &mut buf),
+        b"ef0:/PSP/GAME/CAT_FPS/HALO/packs/a10/bsp0.hpak\0"
+    );
+    assert_eq!(
+        paths::app_dir_str(&["packs/", "beavercreek"], &mut buf),
+        "ms0:/PSP/GAME/HALO/packs/beavercreek"
+    );
+}
 
 #[test]
 fn inet_errors_point_to_the_failing_operation() {

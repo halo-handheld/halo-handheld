@@ -45,7 +45,7 @@ pub unsafe fn load_map_scripts(world: &mut World, map_dir: &str) -> bool {
     if SCRIPT_PACK.buf_ptr.is_null() {
         return false;
     }
-    let mut path_buf = [0u8; 128];
+    let mut path_buf = [0u8; 256];
     let mut wi = 0usize;
     for &b in map_dir.as_bytes() {
         if wi + 16 < path_buf.len() {

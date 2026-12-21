@@ -38,15 +38,17 @@ impl Profiler {
         self.written
     }
 
-    /// Write recorded samples to `ms0:/PSP/GAME/HALO/perf/<run>.csv` (Step 0.7).
-    pub fn write_csv(&mut self, path_z: &[u8]) -> bool {
+    /// Write recorded samples to `<APP_DIR>perf/<run>.csv` (Step 0.7).
+    pub fn write_csv(&mut self, rel_or_path_z: &[u8]) -> bool {
         if self.written || self.count == 0 || self.samples.is_null() {
             return false;
         }
         unsafe {
-            sys::sceIoMkdir(b"ms0:/PSP/GAME/HALO/perf\0".as_ptr(), 0o777);
-            let fd = sys::sceIoOpen(
-                path_z.as_ptr(),
+            crate::paths::mkdir_app("perf", 0o777);
+            let end = rel_or_path_z.iter().position(|&b| b == 0).unwrap_or(rel_or_path_z.len());
+            let rel = core::str::from_utf8(&rel_or_path_z[..end]).unwrap_or("perf/run.csv");
+            let fd = crate::paths::open_app_file(
+                rel,
                 IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
                 0o777,
             );

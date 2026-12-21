@@ -125,7 +125,7 @@ impl StagedLoader {
                 while budget > 0 && *file_idx < slayer::FILES.len() {
                     let (slab_ptr, slab_cap) = slabs[*file_idx];
                     if fd.0 < 0 {
-                        let mut pbuf = [0u8; 96];
+                        let mut pbuf = [0u8; 256];
                         let path = crate::build_mission_path(code, slayer::FILES[*file_idx], &mut pbuf);
                         let opened = sys::sceIoOpen(path.as_ptr(), IoOpenFlags::RD_ONLY, 0);
                         if opened.0 < 0 {

@@ -35,11 +35,7 @@ pub fn init_hud_assets(arena: &mut Arena) -> bool {
         if !HUD_PACK_PTR.is_null() {
             return true;
         }
-        let fd = sys::sceIoOpen(
-            b"ms0:/PSP/GAME/HALO/packs/ui/hud.hpak\0".as_ptr(),
-            IoOpenFlags::RD_ONLY,
-            0o777,
-        );
+        let fd = crate::paths::open_app_file("packs/ui/hud.hpak", IoOpenFlags::RD_ONLY, 0o777);
         if fd.0 < 0 {
             return false;
         }

@@ -431,7 +431,7 @@ pub unsafe fn load_map_props(
     apply_unarmed_profile: bool,
 ) -> (usize, usize) {
     PROP_PACK.len = 0;
-    let mut path_buf = [0u8; 128];
+    let mut path_buf = [0u8; 256];
     let mut wi = 0usize;
     for &b in map_dir.as_bytes() {
         if wi + 16 < path_buf.len() {

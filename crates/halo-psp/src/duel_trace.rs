@@ -24,7 +24,7 @@ pub unsafe fn record(
             core::ptr::addr_of!(FRAMES).cast::<u8>(),
             COUNT * WORDS * 4,
         );
-        super::write_raw_bin(b"ms0:/PSP/GAME/HALO/crossing.bin\0", data);
+        super::write_raw_bin(b"crossing.bin\0", data);
         COUNT = CAP;
         return;
     }
