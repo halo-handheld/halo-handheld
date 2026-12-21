@@ -17,6 +17,7 @@ jobs:
   verify-and-test:
     name: Verify tag & run host tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Verify git tag matches stamped GAME_VERSION
@@ -27,13 +28,18 @@ jobs:
           toolchain: nightly-2026-12-01
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
+      - name: Strip PSP-only git dep so Cargo skips rust-psp/rustc submodules
+        run: |
+          sed -i '/"crates\/halo-psp"/d; /^psp = /d' Cargo.toml
+          sed -i '/^psp\.workspace = true$/d' crates/psp-math/Cargo.toml
       - name: Run host unit & integration tests
-        run: cargo test --locked
+        run: cargo test
 
   build-psp:
     name: Build PSP EBOOT.PBP
     needs: verify-and-test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain from rust-toolchain.toml
@@ -43,6 +49,17 @@ jobs:
           components: rust-src
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
+      - name: Cache cargo-psp binaries
+        id: cargo-psp-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-psp
+            ~/.cargo/bin/mksfo
+            ~/.cargo/bin/pack-pbp
+            ~/.cargo/bin/prxgen
+            ~/.cargo/bin/prxmin
+          key: cargo-psp-${{ runner.os }}-0aeb0b54fff77497959fc62ac4e433d382dd11d9
       - name: Shallow-clone rust-psp (skip libunwind/rustc submodule) & install cargo-psp
         run: |
           set -euo pipefail
@@ -50,7 +67,9 @@ jobs:
           git clone --depth 1 --no-checkout --filter=blob:none https://github.com/overdrivenpotato/rust-psp.git "$RUNNER_TEMP/rust-psp"
           git -C "$RUNNER_TEMP/rust-psp" fetch --depth 1 origin "$RUST_PSP_REV"
           git -C "$RUNNER_TEMP/rust-psp" checkout --quiet "$RUST_PSP_REV"
-          cargo install --locked --path "$RUNNER_TEMP/rust-psp/cargo-psp"
+          if [[ "${{ steps.cargo-psp-cache.outputs.cache-hit }}" != "true" ]]; then
+            cargo install --locked --path "$RUNNER_TEMP/rust-psp/cargo-psp"
+          fi
           mkdir -p .cargo
           printf '\n[patch."https://github.com/overdrivenpotato/rust-psp"]\npsp = { path = "%s/rust-psp/psp" }\n' "$RUNNER_TEMP" >> .cargo/config.toml
       - name: Build release EBOOT.PBP (MEMSIZE=1, profiler off)
@@ -72,6 +91,7 @@ jobs:
     name: Build Linux Server & Directory
     needs: verify-and-test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain from rust-toolchain.toml
@@ -80,9 +100,13 @@ jobs:
           toolchain: nightly-2026-12-01
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
+      - name: Strip PSP-only git dep so Cargo skips rust-psp/rustc submodules
+        run: |
+          sed -i '/"crates\/halo-psp"/d; /^psp = /d' Cargo.toml
+          sed -i '/^psp\.workspace = true$/d' crates/psp-math/Cargo.toml
       - name: Build halo-server & halo-directory (linux-amd64)
         run: |
-          cargo build --release --locked -p halo-server --bins
+          cargo build --release -p halo-server --bins
           strip target/release/halo-server target/release/halo-directory
           mkdir -p server-artifacts
           tar -czf "server-artifacts/halo-server-${GITHUB_REF_NAME}-linux-amd64.tar.gz" \
