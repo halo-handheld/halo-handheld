@@ -17,7 +17,7 @@ halo_udp_port_range: "27400:27402"
 # UDP Server Discovery Directory (HDIR v1 on udp/27450)
 halo_directory_enabled: true
 halo_directory_port: 27450
-halo_github_repo: "halo-handheld/halo-handheld"
+halo_github_repo: "halo-handheld/ce-handheld"
 halo_public_ip: "{{ ansible_host }}"
 halo_region: "us-east"
 
