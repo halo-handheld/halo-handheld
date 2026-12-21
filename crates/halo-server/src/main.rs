@@ -153,6 +153,19 @@ struct Arena {
     control_rates: BTreeMap<IpAddr, (u32, u16)>,
 }
 
+fn ip_tag(ip: IpAddr) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    let bytes: &[u8] = match ip {
+        IpAddr::V4(v4) => &v4.octets(),
+        IpAddr::V6(v6) => &v6.octets(),
+    };
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 impl Arena {
     fn allow_control_ip(&mut self, now: u32, ip: IpAddr) -> bool {
         if let Some((start, count)) = self.control_rates.get_mut(&ip) {
@@ -218,8 +231,25 @@ impl Arena {
     }
 
     fn disconnect(&mut self, slot: usize, game: Option<&mut Round<'_>>) {
-        if slot >= self.max_players || self.clients[slot].take().is_none() {
+        if slot >= self.max_players {
             return;
+        }
+        let Some(dropped) = self.clients[slot].take() else {
+            return;
+        };
+        if dropped.joined {
+            let active = self.clients[..self.max_players]
+                .iter()
+                .filter(|c| c.as_ref().is_some_and(|c| c.joined))
+                .count();
+            println!(
+                "[STATS] leave seat={} active={}/{} client={:08x} name=\"{}\"",
+                slot + 1,
+                active,
+                self.max_players,
+                ip_tag(dropped.addr.ip()),
+                dropped.lobby.profile(Seat::Guest).as_str()
+            );
         }
         self.countdown_started = None;
         self.roster_resends[slot] = 0;
@@ -602,6 +632,27 @@ impl Arena {
                                 c.joined = true;
                             }
                             if just_joined {
+                                {
+                                    let (name, tag) = {
+                                        let c = self.clients[slot].as_ref().unwrap();
+                                        (
+                                            c.lobby.profile(Seat::Guest).as_str().to_owned(),
+                                            ip_tag(c.addr.ip()),
+                                        )
+                                    };
+                                    let active = self.clients[..self.max_players]
+                                        .iter()
+                                        .filter(|c| c.as_ref().is_some_and(|c| c.joined))
+                                        .count();
+                                    println!(
+                                        "[STATS] join seat={} active={}/{} client={:08x} name=\"{}\"",
+                                        slot + 1,
+                                        active,
+                                        self.max_players,
+                                        tag,
+                                        name
+                                    );
+                                }
                                 if let Some(g) = game.as_deref() {
                                     let (roster, host_prof) = self.build_jip_roster_for(slot, g);
                                     let c = self.clients[slot].as_mut().unwrap();
@@ -984,6 +1035,10 @@ impl Arena {
                 self.loading_slots = active;
                 self.loading_count = count;
                 println!("Loading {:?} for {} players", self.rules.map, count);
+                println!(
+                    "[STATS] match_start map={:?} mode={:?} players={}",
+                    self.rules.map, self.rules.mode, count
+                );
             }
         }
         if !self.loading {
@@ -1535,6 +1590,19 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     &res.kills[..n],
                     &res.deaths[..n],
                     res.tick
+                );
+                let winner_name = arena
+                    .seat_profiles
+                    .get(res.winner as usize)
+                    .map(|p| p.as_str())
+                    .unwrap_or("UNKNOWN");
+                println!(
+                    "[STATS] match_end map={:?} mode={:?} players={} duration_s={} winner=\"{}\"",
+                    arena.rules.map,
+                    arena.rules.mode,
+                    n,
+                    res.tick / 30,
+                    winner_name
                 );
                 // Advance map rotation & open interactive map vote if multiple maps are loaded.
                 if loaded.len() > 1 {
