@@ -495,10 +495,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="card-head">
         <h2><span class="step">3</span> Build Options</h2>
       </div>
-      <div class="radios">
-        <label><input type="radio" name="mode" value="mp" checked /> Multiplayer only (~30 MB)</label>
-        <label><input type="radio" name="mode" value="all" /> Campaign + MP (~180 MB)</label>
-      </div>
+      <div class="hint" style="margin-bottom:10px;">Builds <strong>Multiplayer only (~30 MB)</strong> for the closed beta.</div>
       <div class="row">
         <label class="lbl">Output folder</label>
         <input id="outInput" type="text" />
@@ -529,7 +526,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     function modeVal() {
-      return document.querySelector('input[name="mode"]:checked').value;
+      return "mp";
     }
 
     async function refreshTools() {
@@ -609,9 +606,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("verifyBtn").onclick = verifyMaps;
     document.getElementById("browseMapsBtn").onclick = () => browse("mapsInput", "Select folder with original Xbox Halo CE .map files");
     document.getElementById("browseOutBtn").onclick = () => browse("outInput", "Select output folder", "/HALO");
-    document.querySelectorAll('input[name="mode"]').forEach(el => el.onchange = () => {
-      if (document.getElementById("mapsInput").value.trim()) verifyMaps();
-    });
 
     document.getElementById("buildBtn").onclick = async () => {
       logCursor = 0;
