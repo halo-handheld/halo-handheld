@@ -248,7 +248,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
             if r.info.team { "TEAM SLAYER" } else { "SLAYER" },
         ));
         let status = if !r.info.compatible() {
-            "UPDATE REQUIRED"
+            "GAME UPDATE REQUIRED"
         } else if r.ping.is_none() {
             "NO REPLY"
         } else if r.info.players >= r.info.capacity {
