@@ -432,6 +432,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .chip.bad { border-color: rgba(248,113,113,0.45); background: var(--red-dim); color: var(--red); }
     .radios { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; font-size: 13.5px; }
     .radios label, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13.5px; }
+    .disabled-opt { opacity: 0.45; cursor: not-allowed !important; }
     .status-bar {
       font-size: 13.5px; padding: 10px 12px; border-radius: 9px;
       background: var(--soft); border: 1px solid var(--border); margin: 10px 0;
@@ -495,13 +496,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="card-head">
         <h2><span class="step">3</span> Build Options</h2>
       </div>
-      <div class="hint" style="margin-bottom:10px;">Builds <strong>Multiplayer only (~30 MB)</strong> for the closed beta.</div>
+      <div class="radios">
+        <label><input type="radio" name="mode" value="mp" checked /> Multiplayer only (~30 MB)</label>
+        <label class="disabled-opt" title="Locked during closed beta"><input type="radio" name="mode" value="all" disabled /> Campaign + MP (~180 MB) — locked for beta</label>
+      </div>
       <div class="row">
         <label class="lbl">Output folder</label>
         <input id="outInput" type="text" />
         <button id="browseOutBtn">Browse…</button>
       </div>
-      <label class="chk"><input id="packsOnly" type="checkbox" /> Server packs only (skip building <code>EBOOT.PBP</code>)</label>
+      <label class="chk disabled-opt" title="Only needed for hosting a dedicated server"><input id="packsOnly" type="checkbox" disabled /> Server packs only (skip building <code>EBOOT.PBP</code>)</label>
     </div>
 
     <div class="card">
