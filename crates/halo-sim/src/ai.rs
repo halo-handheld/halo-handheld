@@ -1132,6 +1132,15 @@ impl World {
                 let dy = t_eye[1] - my_eye[1];
                 let dz = t_eye[2] - my_eye[2];
                 let d2 = dx * dx + dy * dy + dz * dz;
+                // Authentic Halo CE Active Camo stealth vs. AI: invisible beyond bump range (~2.2 wu)
+                // unless actively firing a weapon or taking damage!
+                if tb.active_camo_ticks > 0
+                    && tb.fire_anim_ticks == 0
+                    && tb.hit_flash_ticks == 0
+                    && d2 > 2.2 * 2.2
+                {
+                    continue;
+                }
                 let is_elevated_sniper = is_mp_bot
                     && ((ti == self.player_index && (dz > 1.35 || tb.zoom_level > 0))
                         || (ti != self.player_index && self.ai[ti].weapon_kind == 4 && dz > 1.6));
@@ -1245,9 +1254,15 @@ impl World {
         } else if self.ai[idx].seen_target && self.ai[idx].target_idx >= 0 {
             let ti = self.ai[idx].target_idx as usize;
             if ti < MAX_BIPEDS && self.bipeds[ti].active && self.bipeds[ti].health > 0.0 {
-                let d = sqrtf_approx(dist_sq_3(my_pos, self.bipeds[ti].pos));
-                if d <= eff_sight {
-                    best_seen = Some((ti, d, self.bipeds[ti].pos));
+                let tb = &self.bipeds[ti];
+                let d2 = dist_sq_3(my_pos, tb.pos);
+                let cloaked = tb.active_camo_ticks > 0
+                    && tb.fire_anim_ticks == 0
+                    && tb.hit_flash_ticks == 0
+                    && d2 > 2.2 * 2.2;
+                let d = sqrtf_approx(d2);
+                if !cloaked && d <= eff_sight {
+                    best_seen = Some((ti, d, tb.pos));
                 }
             }
         }
@@ -1445,6 +1460,9 @@ impl World {
                     if !tb.active || tb.health <= 0.0 || tb.team == my_team {
                         continue;
                     }
+                    if tb.active_camo_ticks > 0 && tb.fire_anim_ticks == 0 && tb.hit_flash_ticks == 0 {
+                        continue;
+                    }
                     let d2 = dist_sq_3(tb.pos, hpos);
                     if d2 < 16.0 && near_t.map_or(true, |(_, bd)| d2 < bd) {
                         near_t = Some((ti, d2));
@@ -1468,6 +1486,16 @@ impl World {
             let ti = self.ai[idx].target_idx as usize;
             if ti >= MAX_BIPEDS || !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 {
                 self.ai[idx].target_idx = -1;
+            } else {
+                let tb = &self.bipeds[ti];
+                if tb.active_camo_ticks > 0
+                    && tb.fire_anim_ticks == 0
+                    && tb.hit_flash_ticks == 0
+                    && dist_sq_3(my_pos, tb.pos) > 2.2 * 2.2
+                {
+                    self.ai[idx].target_idx = -1;
+                    self.ai[idx].seen_target = false;
+                }
             }
         }
 

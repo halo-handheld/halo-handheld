@@ -2090,8 +2090,12 @@ impl World {
         if !b.active || b.health <= 0.0 {
             return false;
         }
+        let firing = b.fire_cooldown > 0 || b.fire_anim_ticks > 0;
+        if b.active_camo_ticks > 0 && b.team != self.bipeds[self.player_index].team {
+            return firing;
+        }
         let speed_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
-        (!b.crouching && speed_sq > 0.08) || b.fire_cooldown > 0 || b.fire_anim_ticks > 0
+        (!b.crouching && speed_sq > 0.08) || firing
     }
 
     /// Record a shattered `COL_FLAG_BREAKABLE` glass triangle (plus coplanar neighbor glass within 1.1 wu).
@@ -5818,6 +5822,9 @@ impl World {
                 continue;
             }
             let is_friendly = tb.team == p.team;
+            if !is_friendly && tb.active_camo_ticks > 0 && tb.fire_anim_ticks == 0 {
+                continue;
+            }
             let max_range = if is_friendly { ally_max_range } else { enemy_max_range };
             let (_, z_max, base_hr, _, chest_off, _) = tb.hit_capsule();
             let dx = tb.pos[0] - eye[0];

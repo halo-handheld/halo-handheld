@@ -533,15 +533,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
             draw_mp_gametype_badge(308, 6, world.mp_config.mode, p.armor_color);
         }
-        if p.active_camo_ticks > 0 && show_sh {
-            let secs = ((p.active_camo_ticks as u32) + 29) / 30;
-            let mut cbuf = StackBuf::<20>::new();
-            let _ = write!(&mut cbuf, "CAMO {}s", secs);
-            let blink_c = p.active_camo_ticks > 90 || ((world.tick_count >> 2) & 1) == 0;
-            if blink_c {
-                draw_text_hud_compact(398, 40, 0xE8F0_F8FF, cbuf.as_str());
-            }
-        }
 
         // -----------------------------------------------------------------
         // 3. Bottom-Left: Exact Pixel-Center-Locked Circular Motion Tracker
@@ -735,6 +726,18 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
 
         end_hud_atlas();
+    }
+
+    // Draw Active Camouflage timer AFTER `end_hud_atlas()` so `draw_text_hud_compact` never
+    // unbinds the HUD sprite atlas or disables Texture2D/Blend mid-HUD pass!
+    if p.active_camo_ticks > 0 && (!world.hs_vm.loaded || world.hs_vm.hud_show_shield) {
+        let secs = ((p.active_camo_ticks as u32) + 29) / 30;
+        let mut cbuf = StackBuf::<20>::new();
+        let _ = write!(&mut cbuf, "CAMO {}s", secs);
+        let blink_c = p.active_camo_ticks > 90 || ((world.tick_count >> 2) & 1) == 0;
+        if blink_c {
+            draw_text_hud_compact(398, 40, 0xE8F0_F8FF, cbuf.as_str());
+        }
     }
 
     // ---------------------------------------------------------------------

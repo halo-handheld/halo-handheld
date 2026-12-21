@@ -3159,22 +3159,27 @@ impl SharedAssets {
                         }
                     }
                 }
-                let eff_shield_fx = if d2 <= 32.0 * 32.0 { shield_fx } else { 0 };
-                if eff_shield_fx > 0 {
-                    any_shield = true;
-                }
                 let camo_alpha = if b.active_camo_ticks > 0 && b.health > 0.0 {
                     if b.fire_anim_ticks > 0 || b.hit_flash_ticks > 0 {
-                        92u8
+                        68u8
                     } else if b.active_camo_ticks < 90 {
                         // Last 3s fade-out shimmer warning
-                        42u8.saturating_add(((90 - b.active_camo_ticks) * 2) as u8)
+                        22u8.saturating_add(((90 - b.active_camo_ticks) * 2) as u8)
                     } else {
-                        36u8
+                        18u8
                     }
                 } else {
                     0u8
                 };
+                // Hide glowing shield plasma shell while cloaked unless actively taking hits
+                let eff_shield_fx = if d2 <= 32.0 * 32.0 && (camo_alpha == 0 || b.hit_flash_ticks > 0) {
+                    shield_fx
+                } else {
+                    0
+                };
+                if eff_shield_fx > 0 {
+                    any_shield = true;
+                }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
@@ -3469,9 +3474,8 @@ impl SharedAssets {
                             tris += pt_tris;
                             if rm.camo_alpha > 0 {
                                 sys::sceGuDepthMask(0);
-                                if is_add {
-                                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-                                } else {
+                                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                                if !is_add {
                                     sys::sceGuDisable(GuState::Blend);
                                 }
                             }

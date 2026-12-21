@@ -1562,6 +1562,43 @@ fn active_camo_ticks_down_and_syncs_in_snapshot() {
 
     d.advance(Frame { tick: 0, ..Frame::default() }).unwrap();
     assert_eq!(d.world.bipeds[1].active_camo_ticks, 1349, "active camo timer must decrement each tick");
+
+    // Cloaked enemy moving is hidden from enemy radar unless firing, and AI drops lock beyond bump range.
+    d.world.bipeds[0].team = 0;
+    d.world.bipeds[1].team = 1;
+    d.world.bipeds[1].vel = [2.0, 0.0, 0.0];
+    d.world.bipeds[1].fire_cooldown = 0;
+    d.world.bipeds[1].fire_anim_ticks = 0;
+    assert!(!d.world.is_visible_on_radar(1), "cloaked enemy must be hidden from radar while moving");
+    d.world.bipeds[1].fire_anim_ticks = 4;
+    assert!(d.world.is_visible_on_radar(1), "cloaked enemy must show on radar when firing");
+    d.world.bipeds[1].fire_anim_ticks = 0;
+
+    // Guest applying a snapshot where host is cloaked must receive ticks >= 90 (full stealth, not fade-out opaque!).
+    let mut wh = World::new([0., 0., 0.], 0.);
+    let mut wg = World::new([0., 0., 0.], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 0, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    let Body::Snapshot { accepted, mut players, pickups, projectiles, effects } = first.body else {
+        panic!("expected snapshot");
+    };
+    players[0].camo_active = true;
+    guest.receive(
+        400,
+        Packet {
+            tick: 1,
+            body: Body::Snapshot { accepted, players, pickups, projectiles, effects },
+            ..first
+        },
+    );
+    assert!(
+        guest.world().bipeds[0].active_camo_ticks >= 90,
+        "remote cloaked seat must have ticks >= 90 so 3P camo renders translucent, got {}",
+        guest.world().bipeds[0].active_camo_ticks
+    );
 }
 
 #[test]

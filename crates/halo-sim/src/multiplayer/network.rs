@@ -1185,7 +1185,15 @@ impl NetworkDuel<'_> {
             b.fire_anim_ticks = p.fire_anim_ticks;
             b.hit_flash_ticks = p.hit_flash_ticks;
             b.shield_depleted_ticks = p.shield_depleted_ticks;
-            b.active_camo_ticks = if p.camo_active { 1 } else { 0 };
+            b.active_camo_ticks = if p.camo_active {
+                if i == w.player_index {
+                    if b.active_camo_ticks > 1 { b.active_camo_ticks.saturating_sub(1).max(1) } else { 1350 }
+                } else {
+                    120
+                }
+            } else {
+                0
+            };
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;
@@ -1453,7 +1461,15 @@ impl NetworkDuel<'_> {
             b.fire_anim_ticks = p.fire_anim_ticks;
             b.hit_flash_ticks = p.hit_flash_ticks;
             b.shield_depleted_ticks = p.shield_depleted_ticks;
-            b.active_camo_ticks = if p.camo_active { 1 } else { 0 };
+            b.active_camo_ticks = if p.camo_active {
+                if i == w.player_index {
+                    if b.active_camo_ticks > 1 { b.active_camo_ticks.saturating_sub(1).max(1) } else { 1350 }
+                } else {
+                    120
+                }
+            } else {
+                0
+            };
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;

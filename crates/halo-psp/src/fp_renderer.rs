@@ -1528,6 +1528,7 @@ pub unsafe fn draw_fp_weapon_rig(
     }
 
     sys::sceGuDepthMask(0);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
     sys::sceGuDisable(GuState::Blend);
     sys::sceGuEnable(GuState::CullFace);
     sys::sceGuTexScale(1.0, 1.0);
