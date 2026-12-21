@@ -190,13 +190,16 @@ impl<A: Copy + Eq> Guest<A> {
                     room.install_load(ticket, now);
                     if digest != self.local.maps[rules.map] {
                         room.abort_load(LoadFailure::Content);
-                    } else if !self.sent_ready || !room.is_ready(Seat::Guest) {
-                        // A withdrawn Ready can cross a launch request in flight.
+                    } else if room.arena_roster().is_none()
+                        && (!self.sent_ready || !room.is_ready(Seat::Guest))
+                    {
+                        // A withdrawn Ready can cross a launch request in flight (ad hoc 1v1).
                         // Repeat the cancellation even if the guest presses Ready again.
                         room.abort_load(LoadFailure::Cancelled);
                     } else {
-                        // Load also confirms host readiness after a lost State.
+                        // Load also confirms readiness after a lost State or arena auto-start.
                         room.ready = [true; 2];
+                        self.sent_ready = true;
                     }
                     self.last_tx = now.wrapping_sub(REFRESH_MS);
                 }

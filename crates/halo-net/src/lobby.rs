@@ -33,7 +33,7 @@ pub struct ArenaRoster {
     pub last_winner: u8,
     /// Per-seat kills (FFA) or `[red_kills, blue_kills, ...]` (Team Slayer) from the last round.
     pub last_kills: [u16; MAX_ARENA_PLAYERS],
-    /// Pre-load lobby countdown remaining in seconds (`0` = idle, `1..=10` = counting down).
+    /// Pre-load lobby countdown remaining in seconds (`0` = idle, `1..=60` = counting down).
     pub countdown_secs: u8,
     /// `true` when the arena match is already live and accepting Join-in-Progress.
     pub in_progress: bool,
@@ -61,7 +61,7 @@ impl ArenaRoster {
             && (self.ready_mask >> self.count) == 0
             && (self.team_mask >> self.count) == 0
             && (self.last_winner == u8::MAX || self.last_winner < MAX_ARENA_PLAYERS as u8)
-            && self.countdown_secs <= 10
+            && self.countdown_secs <= 60
     }
 
     pub fn is_ready(&self, seat: usize) -> bool {

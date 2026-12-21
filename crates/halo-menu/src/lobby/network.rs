@@ -520,7 +520,7 @@ impl<B: Backend> Network<B> {
                     } else {
                         self.reported_failure = None;
                         let cur_cd = room.arena_roster().map_or(0, |ar| ar.countdown_secs);
-                        if cur_cd > 0 && cur_cd != self.last_countdown_secs {
+                        if cur_cd > 0 && cur_cd <= 5 && cur_cd != self.last_countdown_secs {
                             countdown_beep = true;
                         }
                         self.last_countdown_secs = cur_cd;

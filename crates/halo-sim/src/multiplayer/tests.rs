@@ -1283,15 +1283,15 @@ fn dedicated_rewind_tracks_crossing_targets_for_both_seats_without_moving_them()
                 d.world.bipeds[shooter].pitch = -0.025;
                 let mut ages = [0; 2];
                 if case != "live" { ages[if case == "other seat" { target } else { shooter }] = usize::MAX; }
-                for tick in 0..=4 {
+                for tick in 0..=6 {
                     // Sniper bullets skip their launch frame and test after movement.
-                    let y = if tick == 3 && case == "teleport" { 5. } else if kind == SniperRifle {
-                        (tick as f32 - 2.).max(0.) * 0.27
-                    } else { tick as f32 * 0.135 };
+                    let y = if tick == 5 && case == "teleport" { 5. } else if kind == SniperRifle {
+                        (tick as f32 - 2.).max(0.) * 0.135
+                    } else { tick as f32 * 0.09 };
                     d.world.bipeds[target].pos = [4., y, 0.];
-                    if tick == 3 && case == "life" { d.world.bipeds[target].deaths += 1; }
+                    if tick == 5 && case == "life" { d.world.bipeds[target].deaths += 1; }
                     let mut frame = Frame { tick, ..Frame::default() };
-                    if tick == 4 {
+                    if tick == 6 {
                         if shooter == 0 { frame.host.fire = true; } else { frame.guest.fire = true; }
                         assert!(d.advance_with_history(Frame::default(), &mut history, ages).is_err());
                     }
@@ -1299,7 +1299,7 @@ fn dedicated_rewind_tracks_crossing_targets_for_both_seats_without_moving_them()
                 }
                 if kind == SniperRifle {
                     assert_eq!(d.world.bipeds[target].shield, 75.);
-                    d.advance_with_history(Frame { tick: 5, ..Frame::default() }, &mut history, ages).unwrap();
+                    d.advance_with_history(Frame { tick: 7, ..Frame::default() }, &mut history, ages).unwrap();
                 }
                 assert_eq!(d.humans[shooter].shots.fired, 1);
                 assert_eq!(d.world.bipeds[target].shield < 75., case == "delayed", "{shooter} {kind:?} {case}");

@@ -3,7 +3,7 @@
 use super::{Biped, Duel, DuelError, Frame, Movement};
 use halo_net::play::MAX_PLAYERS;
 
-pub const MAX_REWIND: usize = 4; // 133 ms at 30 Hz, below the 150 ms limit
+pub const MAX_REWIND: usize = 6; // 200 ms at 30 Hz for US <-> EU cross-region play
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pose {
@@ -24,6 +24,10 @@ impl Pose {
     fn continuous(self, next: Self) -> bool {
         self.deaths == next.deaths && (0..3).all(|k| (self.pos[k] - next.pos[k]).abs() < 1.)
     }
+
+    fn continuous_span(self, current: Self) -> bool {
+        self.deaths == current.deaths && (0..3).all(|k| (self.pos[k] - current.pos[k]).abs() < 2.5)
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -37,7 +41,7 @@ impl Targets {
             .get(i)
             .copied()
             .flatten()
-            .filter(|p| p.continuous(current))
+            .filter(|p| p.continuous_span(current))
             .unwrap_or(current)
     }
 }

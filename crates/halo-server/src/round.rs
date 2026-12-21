@@ -339,12 +339,22 @@ impl<'a> Round<'a> {
         self.inputs[seat] = Inputs::default();
         self.done[seat] = false;
         self.last_input[seat] = self.duel.world().tick_count;
-        self.rewind[seat] = MAX_REWIND;
+        self.rewind[seat] = 4.min(MAX_REWIND);
         self.pings[seat] = u16::MAX;
         self.last_ping_sent_ms[seat] = now_ms.wrapping_sub(950);
         self.bot_nav_cache[seat] = -1;
         self.emit_event(ARENA_EVENT_JOINED, seat);
         Some(seat)
+    }
+
+    /// Map smoothed RTT (ms) to bounded per-seat lag-compensation rewind ticks at 30 Hz.
+    /// Baseline 3 ticks covers 15 Hz snapshot interpolation + input lead; each ~67 ms of RTT
+    /// adds 1 half-RTT tick (33.3 ms), clamped to `MAX_REWIND` (6 ticks = 200 ms).
+    fn rewind_ticks_for_rtt(rtt_ms: u16) -> usize {
+        if rtt_ms == u16::MAX {
+            return 3;
+        }
+        (3 + (rtt_ms as usize) / 67).min(MAX_REWIND)
     }
 
     fn record_ping(&mut self, seat: usize, rtt_ms: u32) {
@@ -358,6 +368,7 @@ impl<'a> Round<'a> {
         } else {
             ((cur as u32 * 3 + sample as u32) / 4).clamp(1, 9999) as u16
         };
+        self.rewind[seat] = Self::rewind_ticks_for_rtt(self.pings[seat]);
     }
 
     /// Issue lightweight 1 Hz `Body::Ping` probes to every active human during `Playing`.
@@ -540,7 +551,9 @@ impl<'a> Round<'a> {
                     self.rewind[i] = 0;
                     continue;
                 }
-                self.rewind[i] = if self.fast_echoes[i] * 2 > self.echoed[i].count_ones() {
+                self.rewind[i] = if self.pings[i] != u16::MAX {
+                    Self::rewind_ticks_for_rtt(self.pings[i])
+                } else if self.fast_echoes[i] * 2 > self.echoed[i].count_ones() {
                     3
                 } else {
                     MAX_REWIND
@@ -795,11 +808,123 @@ mod tests {
             }
             if both_ready {
                 assert!(matches!(round.step(now + 33), Step::Send(_)));
-                assert_eq!(&round.rewind[..2], &[3, MAX_REWIND]);
+                assert_eq!(&round.rewind[..2], &[3, 3]);
             } else {
                 assert!(matches!(round.step(now + 33), Step::Abort));
             }
         }
+    }
+
+    #[test]
+    fn dynamic_rtt_updates_rewind_and_lands_high_rtt_hitscan_on_moving_target() {
+        use halo_sim::collision::make_collision_tri;
+        use halo_sim::{WeaponKind, WeaponSlot, World};
+        use halo_net::lobby::Rules;
+
+        // Verify RTT -> rewind mapping across LAN, US cross-country, and US<->EU latencies.
+        assert_eq!(Round::rewind_ticks_for_rtt(u16::MAX), 3);
+        assert_eq!(Round::rewind_ticks_for_rtt(15), 3);
+        assert_eq!(Round::rewind_ticks_for_rtt(80), 4);
+        assert_eq!(Round::rewind_ticks_for_rtt(150), 5);
+        assert_eq!(Round::rewind_ticks_for_rtt(210), MAX_REWIND);
+        assert_eq!(Round::rewind_ticks_for_rtt(500), MAX_REWIND);
+
+        // End-to-end 200ms RTT (6-tick rewind) hitscan shot against a moving target.
+        let floor = [
+            make_collision_tri([-16., -16., 0.], [16., -16., 0.], [16., 16., 0.]),
+            make_collision_tri([-16., -16., 0.], [16., 16., 0.], [-16., 16., 0.]),
+        ];
+        let starts = [
+            pack_format::campaign::SlayerStart {
+                position: [-4., 0., 0.],
+                facing: 0.,
+            },
+            pack_format::campaign::SlayerStart {
+                position: [4., 0., 0.],
+                facing: core::f32::consts::PI,
+            },
+        ];
+        let mut world = World::new([0.; 3], 0.);
+        let duel = Duel::start(
+            &mut world,
+            Rules::DUEL,
+            Seat::Host,
+            &starts,
+            halo_sim::collision::CollisionWorld::from_flat(&floor),
+        )
+        .unwrap();
+        let mut tickets = [None; MAX_PLAYERS];
+        for i in 0..2 {
+            tickets[i] = Some(LoadTicket {
+                session: (i + 1) as u32,
+                attempt: 1,
+                revision: 1,
+                round: 1,
+                digest: 1,
+                rules: Rules::DUEL,
+                seat: Seat::Host,
+            });
+        }
+        let mut round = Round::new(duel, &[], 2, 2, 0, false, tickets, 77);
+        // Fast-forward past countdown into live Playing state.
+        round.elapsed = COUNTDOWN_TICKS + 1;
+        round.duel.world_mut().aim_assist_mode = halo_sim::controls::AimAssistMode::Off;
+        round.duel.world_mut().psp_aim_assist_override = false;
+        // Simulate 210ms RTT PingEcho on seat 0 -> dynamically raises rewind[0] to MAX_REWIND (6).
+        let mut buf = [0; halo_net::play::MAX_BYTES];
+        let echo = Packet {
+            start: round.start,
+            tick: 1000,
+            body: Body::PingEcho,
+        };
+        let bytes = echo.encode(tickets[0].unwrap(), &mut buf).unwrap();
+        round.receive(0, bytes, 1210);
+        assert_eq!(round.pings()[0], 210);
+        assert_eq!(round.rewind[0], MAX_REWIND);
+
+        // Seat 0 stands at (-4, 0, 0) aiming straight along +X; seat 1 crosses y=0 at tick 0
+        // and moves smoothly to y=0.60 by tick 6 (outside live capsule radius ~0.28).
+        round.duel.world_mut().bipeds[0].pos = [-4., 0., 0.];
+        round.duel.world_mut().bipeds[0].yaw = 0.;
+        round.duel.world_mut().bipeds[0].pitch = -0.025;
+        round.duel.world_mut().bipeds[0].weapons[0] = WeaponSlot {
+            kind: WeaponKind::Pistol,
+            mag_ammo: 12,
+            reserve_ammo: 0,
+        };
+        let initial_shield = round.duel.world().bipeds[1].shield;
+        for tick in 0..=MAX_REWIND as u32 {
+            round.duel.world_mut().bipeds[1].pos = [4., tick as f32 * 0.10, 0.];
+            let mut m0 = Movement::default();
+            if tick == MAX_REWIND as u32 {
+                m0.fire = true;
+            }
+            let pkt0 = Packet {
+                start: round.start,
+                tick,
+                body: Body::Input {
+                    count: 1,
+                    samples: [m0, Movement::default(), Movement::default()],
+                },
+            };
+            let b0 = pkt0.encode(tickets[0].unwrap(), &mut buf).unwrap();
+            round.receive(0, b0, 1210 + tick * 33);
+            let pkt1 = Packet {
+                start: round.start,
+                tick,
+                body: Body::Input {
+                    count: 1,
+                    samples: [Movement::default(); 3],
+                },
+            };
+            let b1 = pkt1.encode(tickets[1].unwrap(), &mut buf).unwrap();
+            round.receive(1, b1, 1210 + tick * 33);
+            let _ = round.step(1210 + tick * 33);
+        }
+        assert!(
+            round.duel.world().bipeds[1].shield < initial_shield,
+            "210ms RTT hitscan shot with 6-tick rewind must hit moving target"
+        );
     }
 
     #[test]

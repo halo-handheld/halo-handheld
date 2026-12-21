@@ -859,6 +859,7 @@ impl<'a> Duel<'a> {
     pub fn active_mask(&self) -> u8 { self.active_mask }
     pub fn team_mask(&self) -> u8 { self.team_mask }
     pub fn world(&self) -> &World { self.world }
+    pub fn world_mut(&mut self) -> &mut World { self.world }
     pub fn player(&self, seat: Seat) -> &Biped { &self.world.bipeds[slot(seat)] }
     pub fn player_seat(&self, seat_idx: usize) -> &Biped { &self.world.bipeds[seat_idx] }
     pub fn respawn_ticks(&self, seat: Seat) -> Option<u16> { self.humans[slot(seat)].respawn }

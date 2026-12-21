@@ -33,6 +33,8 @@ const ROOM: [u8; 8] = *b"SLAYER01";
 const CONTROL_RATE_WINDOW_MS: u32 = 1_000;
 const CONTROL_RATE_MAX_PPS: u16 = 30;
 const CONTROL_RATE_MAX_IPS: usize = 1024;
+const DEFAULT_AUTO_START_MS: u32 = 25_000;
+const DEFAULT_LOBBY_AFK_MS: u32 = 60_000;
 
 struct Client {
     id: u32,
@@ -40,6 +42,7 @@ struct Client {
     admission: Admission<u32>,
     lobby: Lobby,
     last: u32,
+    lobby_active_ms: u32,
     joined: bool,
     team: u8,
 }
@@ -135,7 +138,10 @@ struct Arena {
     rules: Rules,
     seed: u32,
     countdown_ms: u32,
+    auto_start_ms: u32,
     countdown_started: Option<u32>,
+    countdown_fast: bool,
+    lobby_afk_ms: u32,
     bot_backfill: bool,
     required_version: GameVersion,
     loading: bool,
@@ -252,6 +258,7 @@ impl Arena {
             );
         }
         self.countdown_started = None;
+        self.countdown_fast = false;
         self.roster_resends[slot] = 0;
         if let Some(g) = game {
             if let Some(r) = self.round_seats.iter().position(|&s| s == Some(slot)) {
@@ -297,6 +304,7 @@ impl Arena {
 
     fn reset(&mut self) {
         self.countdown_started = None;
+        self.countdown_fast = false;
         self.loading = false;
         self.loading_slots = [None; MAX_PLAYERS];
         self.loading_count = 0;
@@ -485,6 +493,7 @@ impl Arena {
             };
             self.seed = self.seed.wrapping_add(1).max(1);
             if self.countdown_started.take().is_some() {
+                self.countdown_fast = false;
                 println!("Lobby countdown cancelled — new player joined.");
             }
             let mut lobby = Lobby::new();
@@ -496,6 +505,7 @@ impl Arena {
                 admission: Admission::new(self.manifest, self.seed)
                     .with_required_version(self.required_version),
                 last: now,
+                lobby_active_ms: now,
                 joined: false,
                 team: 0,
             });
@@ -623,6 +633,7 @@ impl Arena {
                         }
                     } else {
                         let c = self.clients[slot].as_mut().unwrap();
+                        let prev_ready = c.lobby.is_ready(Seat::Guest);
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
                             let just_joined = !c.joined && c.lobby.has_guest();
                             let req_team = c.lobby.take_team_request();
@@ -630,6 +641,13 @@ impl Arena {
                             if c.lobby.has_guest() {
                                 c.last = now;
                                 c.joined = true;
+                            }
+                            if just_joined
+                                || c.lobby.is_ready(Seat::Guest) != prev_ready
+                                || req_team.is_some()
+                                || req_vote.is_some()
+                            {
+                                c.lobby_active_ms = now;
                             }
                             if just_joined {
                                 {
@@ -666,6 +684,7 @@ impl Arena {
                                     let assigned_team = self.balanced_team_for_join(slot);
                                     self.clients[slot].as_mut().unwrap().team = assigned_team;
                                     self.countdown_started = None;
+                                    self.countdown_fast = false;
                                     let (roster, other_prof, other_ready) =
                                         self.build_roster_for(slot, 0);
                                     let c = self.clients[slot].as_mut().unwrap();
@@ -693,6 +712,7 @@ impl Arena {
                                     let team_cap = self.max_players.div_ceil(2).max(2);
                                     if target_team != current_team && target_count < team_cap {
                                         self.countdown_started = None;
+                                        self.countdown_fast = false;
                                         let c = self.clients[slot].as_mut().unwrap();
                                         c.team = target_team;
                                         let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
@@ -803,51 +823,160 @@ impl Arena {
     fn poll(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> Option<Launch> {
         let in_game = game.is_some();
 
-        // Pre-compute 5-second lobby countdown state before broadcasting rosters so every
-        // client receives the live `STARTING IN 5..1` tick (or instant cancellation) immediately.
+        // Kick players who sit in the lobby without readying up or interacting for 60s.
+        if self.lobby_afk_ms > 0 {
+            for i in 0..self.max_players {
+                if let Some(c) = self.clients[i].as_mut() {
+                    if c.lobby.loading()
+                        || c.lobby.is_ready(Seat::Guest)
+                        || (in_game && self.round_seats.contains(&Some(i)))
+                    {
+                        c.lobby_active_ms = now;
+                    }
+                }
+            }
+            for i in 0..self.max_players {
+                let kick = !self.loading
+                    && self.clients[i].as_ref().is_some_and(|c| {
+                        c.joined
+                            && c.lobby.has_guest()
+                            && !c.lobby.loading()
+                            && !c.lobby.is_ready(Seat::Guest)
+                            && (!in_game || !self.round_seats.contains(&Some(i)))
+                            && now.wrapping_sub(c.lobby_active_ms) >= self.lobby_afk_ms
+                    });
+                if kick {
+                    let name = self.clients[i]
+                        .as_ref()
+                        .map(|c| c.lobby.profile(Seat::Guest).as_str().to_owned())
+                        .unwrap_or_default();
+                    println!(
+                        "Idle lobby AFK kick seat={} name=\"{}\" ({}s without ready/interaction).",
+                        i + 1,
+                        name,
+                        self.lobby_afk_ms / 1000
+                    );
+                    self.disconnect(i, game.as_deref_mut());
+                }
+            }
+        }
+
+        // Pre-compute lobby countdown state before broadcasting rosters so every client
+        // receives the live countdown tick immediately:
+        // - 25s auto-start once >= 2 joined players are present and teams are balanced.
+        // - Drops immediately to `countdown_ms` (5s) once all players press Ready.
+        // - Resets/cancels whenever players join, leave, unready, or unbalance teams.
         let mut countdown_secs = 0u8;
         let mut launch_now = false;
+        let mut auto_launch = false;
         if !in_game && !self.loading {
+            let mut joined_count = 0usize;
             let mut ready_count = 0usize;
             let mut all_ready = true;
+            let mut any_connecting = false;
             for entry in &self.clients[..self.max_players] {
                 let Some(c) = entry else { continue };
-                if !c.joined
-                    || !c.lobby.has_guest()
-                    || !c.lobby.is_ready(Seat::Guest)
-                    || c.lobby.loading()
-                {
+                if !c.joined || !c.lobby.has_guest() {
+                    any_connecting = true;
                     all_ready = false;
-                    break;
+                    continue;
                 }
-                ready_count += 1;
-            }
-            if ready_count >= 2 && all_ready && self.lobby_teams_balanced() {
-                if self.countdown_ms == 0 {
-                    launch_now = true;
+                if c.lobby.loading() {
+                    all_ready = false;
+                    continue;
+                }
+                joined_count += 1;
+                if c.lobby.is_ready(Seat::Guest) {
+                    ready_count += 1;
                 } else {
-                    let started = match self.countdown_started {
-                        Some(t) => t,
-                        None => {
+                    all_ready = false;
+                }
+            }
+            if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
+                if all_ready && ready_count == joined_count {
+                    if self.countdown_ms == 0 {
+                        launch_now = true;
+                        self.countdown_started = None;
+                        self.countdown_fast = false;
+                    } else {
+                        let started = match (self.countdown_started, self.countdown_fast) {
+                            (Some(t), true) => t,
+                            (Some(t), false) => {
+                                let rem_ms = self.auto_start_ms.saturating_sub(now.wrapping_sub(t));
+                                let adjusted = if rem_ms <= self.countdown_ms {
+                                    now.wrapping_sub(self.countdown_ms - rem_ms)
+                                } else {
+                                    now
+                                };
+                                self.countdown_started = Some(adjusted);
+                                self.countdown_fast = true;
+                                println!(
+                                    "All {} players ready — starting in {}s...",
+                                    ready_count,
+                                    rem_ms.min(self.countdown_ms).div_ceil(1000)
+                                );
+                                adjusted
+                            }
+                            (None, _) => {
+                                self.countdown_started = Some(now);
+                                self.countdown_fast = true;
+                                println!(
+                                    "All {} players ready — starting in {}s...",
+                                    ready_count,
+                                    self.countdown_ms.div_ceil(1000)
+                                );
+                                now
+                            }
+                        };
+                        let elapsed = now.wrapping_sub(started);
+                        if elapsed >= self.countdown_ms {
+                            launch_now = true;
+                            self.countdown_started = None;
+                            self.countdown_fast = false;
+                        } else {
+                            let rem_ms = self.countdown_ms - elapsed;
+                            countdown_secs = rem_ms.div_ceil(1000).clamp(1, 60) as u8;
+                        }
+                    }
+                } else if self.auto_start_ms > 0 && self.vote.is_none() {
+                    let started = match (self.countdown_started, self.countdown_fast) {
+                        (Some(t), false) => t,
+                        (Some(_), true) => {
                             self.countdown_started = Some(now);
+                            self.countdown_fast = false;
                             println!(
-                                "All {} players ready — starting in {}s...",
-                                ready_count,
-                                self.countdown_ms.div_ceil(1000)
+                                "All-ready countdown cancelled — resetting auto-start to {}s.",
+                                self.auto_start_ms.div_ceil(1000)
+                            );
+                            now
+                        }
+                        (None, _) => {
+                            self.countdown_started = Some(now);
+                            self.countdown_fast = false;
+                            println!(
+                                "Auto-start countdown started for {} players ({}s)...",
+                                joined_count,
+                                self.auto_start_ms.div_ceil(1000)
                             );
                             now
                         }
                     };
                     let elapsed = now.wrapping_sub(started);
-                    if elapsed >= self.countdown_ms {
+                    if elapsed >= self.auto_start_ms {
                         launch_now = true;
+                        auto_launch = true;
                         self.countdown_started = None;
+                        self.countdown_fast = false;
                     } else {
-                        let rem_ms = self.countdown_ms - elapsed;
-                        countdown_secs = rem_ms.div_ceil(1000).clamp(1, 10) as u8;
+                        let rem_ms = self.auto_start_ms - elapsed;
+                        countdown_secs = rem_ms.div_ceil(1000).clamp(1, 60) as u8;
                     }
+                } else if self.countdown_started.take().is_some() {
+                    self.countdown_fast = false;
+                    println!("Lobby countdown cancelled.");
                 }
             } else if self.countdown_started.take().is_some() {
+                self.countdown_fast = false;
                 println!("Lobby countdown cancelled.");
             }
         }
@@ -1009,9 +1138,18 @@ impl Arena {
             let mut active = [None; MAX_PLAYERS];
             let mut count = 0usize;
             let mut all_ready = true;
-            for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
+            for (slot, entry) in self.clients[..self.max_players].iter_mut().enumerate() {
                 let Some(c) = entry else { continue };
-                if !c.joined || !c.lobby.has_guest() || c.lobby.can_start(Seat::Host).is_err() {
+                if !c.joined || !c.lobby.has_guest() {
+                    all_ready = false;
+                    break;
+                }
+                if auto_launch {
+                    let rev = c.lobby.revision();
+                    let _ = c.lobby.set_ready(Seat::Host, rev, true);
+                    let _ = c.lobby.set_ready(Seat::Guest, rev, true);
+                }
+                if c.lobby.can_start(Seat::Host).is_err() {
                     all_ready = false;
                     break;
                 }
@@ -1363,7 +1501,10 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         manifest,
         rules,
         countdown_ms: (countdown_secs as u32) * 1000,
+        auto_start_ms: DEFAULT_AUTO_START_MS,
         countdown_started: None,
+        countdown_fast: false,
+        lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
         bot_backfill,
         required_version,
         loading: false,
@@ -1429,6 +1570,9 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         let Some(launch) = arena.poll(now, game.as_mut()) else {
             if game.take().is_some() {
                 arena.reset();
+                for c in arena.clients[..arena.max_players].iter_mut().flatten() {
+                    c.lobby_active_ms = now;
+                }
                 println!("Match stopped. Lobby open.")
             }
             next = Instant::now() + interval;
@@ -1617,16 +1761,23 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     println!("Map rotation -> {:?} (vote opened for 15s)", arena.rules.map);
                 }
                 arena.countdown_started = None;
+                arena.countdown_fast = false;
                 arena.loading = false;
                 arena.loading_slots = [None; MAX_PLAYERS];
                 arena.loading_count = 0;
                 arena.round_seats = [None; MAX_PLAYERS];
                 arena.roster_resends = [0; MAX_PLAYERS];
+                for c in arena.clients[..arena.max_players].iter_mut().flatten() {
+                    c.lobby_active_ms = now;
+                }
                 game = None;
             }
             Step::Abort => {
                 println!("Round cancelled");
                 arena.reset();
+                for c in arena.clients[..arena.max_players].iter_mut().flatten() {
+                    c.lobby_active_ms = now;
+                }
                 game = None
             }
             Step::Wait => {}
@@ -1683,7 +1834,10 @@ mod tests {
             rules: Rules::DUEL,
             seed: 1,
             countdown_ms: 0,
+            auto_start_ms: 0,
             countdown_started: None,
+            countdown_fast: false,
+            lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
             bot_backfill: false,
             required_version: MIN_COMPAT_VERSION,
             loading: false,
@@ -2168,5 +2322,127 @@ mod tests {
                 revision: SIMULATION_REVISION + 1,
             }
         );
+    }
+
+    #[test]
+    fn auto_start_lobby_countdown_speeds_up_on_all_ready_and_resets_on_changes() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        s.countdown_ms = 5_000;
+        s.auto_start_ms = DEFAULT_AUTO_START_MS;
+        let mut sessions = [0u32; 3];
+        for i in 0..2 {
+            s.join(
+                101 + i as u32,
+                SocketAddr::from(([127, 0, 0, 1], 35000 + i as u16)),
+                1000,
+                false,
+            );
+            let c = s.clients[i].as_mut().unwrap();
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(format!("A{}", i + 1).as_bytes(), i as u8);
+            let offer = submit(c, 1, 1000, 0, Hello(m));
+            sessions[i] = offer.session;
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = true;
+        }
+        // Neither player pressed Ready, yet >=2 joined players starts the 25s auto-start countdown.
+        assert!(s.poll(1050, None).is_none());
+        assert!(!s.loading);
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            25
+        );
+        // After 10s (with 2.5s lobby keepalives), countdown is at 15s.
+        let mut seq = 3u32;
+        for step in 1..=4 {
+            let t = 1050 + step * 2_500;
+            for i in 0..2 {
+                submit(s.clients[i].as_mut().unwrap(), seq, t, sessions[i], Ready(false));
+            }
+            seq += 1;
+            assert!(s.poll(t, None).is_none());
+        }
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            15
+        );
+        // Both players press Ready -> drops immediately from 15s to 5s!
+        for i in 0..2 {
+            submit(s.clients[i].as_mut().unwrap(), seq, 11_100, sessions[i], Ready(true));
+        }
+        seq += 1;
+        assert!(s.poll(11_150, None).is_none());
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            5
+        );
+        assert!(s.countdown_fast);
+
+        // Player 1 unreadies -> cancels 5s fast countdown and resets to fresh 25s auto-start!
+        submit(s.clients[0].as_mut().unwrap(), seq, 12_000, sessions[0], Ready(false));
+        seq += 1;
+        assert!(s.poll(12_100, None).is_none());
+        assert!(!s.countdown_fast);
+        assert_eq!(
+            s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap().countdown_secs,
+            25
+        );
+
+        // Let the full 25s auto-start elapse (with 2.5s lobby heartbeats) -> force-launches even though P1 isn't ready!
+        for step in 1..=9 {
+            let t = 12_100 + step * 2_500;
+            submit(s.clients[0].as_mut().unwrap(), seq, t, sessions[0], Ready(false));
+            submit(s.clients[1].as_mut().unwrap(), seq, t, sessions[1], Ready(true));
+            seq += 1;
+            assert!(s.poll(t, None).is_none());
+            assert!(!s.loading);
+        }
+        submit(s.clients[0].as_mut().unwrap(), seq, 37_000, sessions[0], Ready(false));
+        submit(s.clients[1].as_mut().unwrap(), seq, 37_000, sessions[1], Ready(true));
+        assert!(s.poll(37_100, None).is_none());
+        assert!(s.loading);
+        assert_eq!(s.loading_count, 2);
+    }
+
+    #[test]
+    fn idle_lobby_afk_kick_removes_unready_inactive_players_after_60s() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        s.auto_start_ms = 0; // Isolate idle-lobby AFK behavior.
+        s.lobby_afk_ms = DEFAULT_LOBBY_AFK_MS;
+        let mut sessions = [0u32; 2];
+        for i in 0..2 {
+            s.join(
+                111 + i as u32,
+                SocketAddr::from(([127, 0, 0, 1], 36000 + i as u16)),
+                1000,
+                false,
+            );
+            let c = s.clients[i].as_mut().unwrap();
+            let offer = submit(c, 1, 1000, 0, Hello(s.manifest));
+            sessions[i] = offer.session;
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = true;
+            c.lobby_active_ms = 1010;
+        }
+        // Seat 1 readies up; seat 0 never readies or interacts (only sends keepalive Ready(false)).
+        submit(s.clients[1].as_mut().unwrap(), 3, 2000, sessions[1], Ready(true));
+        let mut seq = 4u32;
+        for step in 1..=23 {
+            let t = 1010 + step * 2_500; // up to 58_510 (< 61_010)
+            submit(s.clients[0].as_mut().unwrap(), seq, t, sessions[0], Ready(false));
+            submit(s.clients[1].as_mut().unwrap(), seq, t, sessions[1], Ready(true));
+            seq += 1;
+            let _ = s.poll(t, None);
+            assert!(s.clients[0].is_some(), "seat 0 should not be kicked before 60s (t={t})");
+            assert!(s.clients[1].is_some());
+        }
+        // At 61_010ms (60s idle since 1010ms), seat 0 is kicked while ready seat 1 stays!
+        submit(s.clients[0].as_mut().unwrap(), seq, 61_000, sessions[0], Ready(false));
+        submit(s.clients[1].as_mut().unwrap(), seq, 61_000, sessions[1], Ready(true));
+        let _ = s.poll(61_010, None);
+        assert!(s.clients[0].is_none(), "unready inactive seat 0 must be kicked at 60s");
+        assert!(s.clients[1].is_some(), "ready seat 1 must remain connected");
     }
 }

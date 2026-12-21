@@ -602,7 +602,10 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
                     "MAP VOTE OPEN - PICK NEXT MAP"
                 }
             } else if let Some(ar) = state.arena_roster() {
-                if ar.countdown_secs > 0 { "ALL READY - STARTING SOON" }
+                if ar.countdown_secs > 0 {
+                    if state.can_start(Seat::Host).is_ok() { "ALL READY - STARTING SOON" }
+                    else { "AUTO-STARTING - PRESS READY TO SPEED UP" }
+                }
                 else if ar.in_progress { "PRESS READY TO JOIN MATCH" }
                 else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
                     "BALANCE TEAMS TO START"
