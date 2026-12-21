@@ -4949,11 +4949,12 @@ impl SharedAssets {
             }
         }
 
-        // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 64..194).
-        sys::sceGuScissor(304, 64, 460, 194);
+        // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 68..194).
+        sys::sceGuScissor(304, 68, 460, 194);
+        sys::sceGuDepthMask(0);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(sys::ClearBuffer::DEPTH_BUFFER_BIT);
-        sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 129, 156, 130);
+        sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 131, 156, 126);
 
         sys::sceGuEnable(GuState::DepthTest);
         sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -4970,15 +4971,41 @@ impl SharedAssets {
         sys::sceGumMatrixMode(MatrixMode::Projection);
         sys::sceGumPushMatrix();
         sys::sceGumLoadIdentity();
-        sys::sceGumPerspective(38.0, 156.0 / 130.0, 0.20, 16.0);
+        sys::sceGumPerspective(36.0, 156.0 / 126.0, 0.20, 16.0);
 
+        // NOTE: rust-psp's `sceGumLookAt` has an upstream bug that leaves View as Identity!
+        // Build the exact right-handed look-at matrix directly (matching `main.rs:3227`).
         sys::sceGumMatrixMode(MatrixMode::View);
         sys::sceGumPushMatrix();
-        sys::sceGumLoadIdentity();
-        let eye = ScePspFVector3 { x: 1.44, y: 0.0, z: 0.42 };
-        let center = ScePspFVector3 { x: 0.0, y: 0.0, z: 0.36 };
-        let up = ScePspFVector3 { x: 0.0, y: 0.0, z: 1.0 };
-        sys::sceGumLookAt(&eye, &center, &up);
+        let cam_pos = [1.28f32, 0.0, 0.38];
+        let target = [0.0f32, 0.0, 0.35];
+        let fx = target[0] - cam_pos[0];
+        let fy = target[1] - cam_pos[1];
+        let fz = target[2] - cam_pos[2];
+        let fl = psp_math::rsqrtf_approx((fx * fx + fy * fy + fz * fz).max(1e-6));
+        let fwd = [fx * fl, fy * fl, fz * fl];
+        // right = normalize(cross(fwd, up=[0,0,1])) = normalize([fwd.y, -fwd.x, 0])
+        let rl = psp_math::rsqrtf_approx((fwd[1] * fwd[1] + fwd[0] * fwd[0]).max(1e-6));
+        let right = [fwd[1] * rl, -fwd[0] * rl, 0.0];
+        // cam_up = cross(right, fwd)
+        let cam_up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let view_mat = sys::ScePspFMatrix4 {
+            x: sys::ScePspFVector4 { x: right[0], y: cam_up[0], z: -fwd[0], w: 0.0 },
+            y: sys::ScePspFVector4 { x: right[1], y: cam_up[1], z: -fwd[1], w: 0.0 },
+            z: sys::ScePspFVector4 { x: right[2], y: cam_up[2], z: -fwd[2], w: 0.0 },
+            w: sys::ScePspFVector4 {
+                x: -dot3(right, cam_pos),
+                y: -dot3(cam_up, cam_pos),
+                z: dot3(fwd, cam_pos),
+                w: 1.0,
+            },
+        };
+        sys::sceGumLoadMatrix(&view_mat);
 
         let preview_env = WorldLightEnv {
             sun_dir_world: [0.68, -0.45, 0.58],
@@ -5071,6 +5098,8 @@ impl SharedAssets {
             sys::sceGuDisable(GuState::Lighting);
             sys::sceGuLightMode(LightMode::SingleColor);
         }
+        sys::sceGuDisable(GuState::Light0);
+        sys::sceGuDisable(GuState::Light1);
         sys::sceGuDisable(GuState::Blend);
         sys::sceGuDepthMask(0);
         sys::sceGuEnable(GuState::CullFace);

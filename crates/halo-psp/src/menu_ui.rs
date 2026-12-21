@@ -387,14 +387,14 @@ pub unsafe fn draw_menu(
 
             // Right panel: Live 3D Rotating Spartan Preview + Emblem Badge & Callsign
             draw_halo_panel(298, 46, 466, 232);
-            draw_text_small(308, 52, COL_HALO_HEADER, "SPARTAN PREVIEW");
+            draw_text_small(308, 50, COL_HALO_HEADER, "SPARTAN PREVIEW");
             begin_2d();
-            // Subtle dark studio stage for the live 3D Spartan viewport (304..460, 64..194)
-            draw_rect(304, 64, 460, 194, 0xD812_0C06);
-            draw_rect(304, 64, 460, 66, armor_abgr);
+            // Subtle dark studio stage for the live 3D Spartan viewport (304..460, 68..194)
+            draw_rect(304, 68, 460, 194, 0xD812_0C06);
+            draw_rect(304, 68, 460, 70, armor_abgr);
             draw_rect(304, 192, 460, 194, (armor_abgr & 0x00FF_FFFF) | 0x9000_0000);
             // Emblem badge tucked cleanly in top-right corner of preview stage
-            draw_profile_emblem(446, 78, 10, eidx as u8, armor_abgr);
+            draw_profile_emblem(446, 82, 10, eidx as u8, armor_abgr);
             end_2d();
             let pw = measure_text(name, false);
             draw_text_small(382 - pw / 2, 199, COL_HALO_SEL_TEXT, name);
