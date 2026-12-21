@@ -162,11 +162,17 @@ fn main() -> Result<(), String> {
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
                         | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
                 ) =>
             {
                 registry.expire(now)
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                eprintln!("Directory recv_from transient error (continuing): {e}");
+                registry.expire(now);
+            }
         }
     }
 }

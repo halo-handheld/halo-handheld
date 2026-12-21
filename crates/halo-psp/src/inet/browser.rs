@@ -131,6 +131,8 @@ struct Session {
     since: u32,
     socket: Option<i32>,
     dns_phase: DnsPhase,
+    any_reply: bool,
+    fatal_errno: Option<i32>,
     traced_sends: u8,
     traced_recvs: u8,
     traced_recv_err: bool,
@@ -148,6 +150,32 @@ impl Drop for Session {
     }
 }
 impl Session {
+    fn try_warm_recovery(&mut self, b: &mut Browser, now: u32, reason: Error) -> Result<bool, Error> {
+        if !self.stack.association.recover(Stage::Scanning, true, reason) {
+            return Ok(false);
+        }
+        trace_inet(false, "browser retry stale Wi-Fi");
+        if self.dns_phase == DnsPhase::Running {
+            dns::cancel();
+            self.dns_phase = DnsPhase::PendingStart;
+        } else if master_host().is_some() && self.dns_phase == DnsPhase::Done {
+            self.dns_phase = DnsPhase::PendingStart;
+        }
+        if let Some(sock) = self.socket.take() {
+            unsafe {
+                sys::sceNetInetClose(sock);
+            }
+        }
+        self.fatal_errno = None;
+        self.any_reply = false;
+        self.stack.restart_discovery()?;
+        self.since = now;
+        b.scan.reset();
+        b.notice = Some("RECONNECTING TO WI-FI");
+        flush_trace_inet();
+        Ok(true)
+    }
+
     fn poll(&mut self, b: &mut Browser, cfg: &RelayConfig, now: u32) -> Result<(), Error> {
         check_wlan()?;
         let sock = if let Some(sock) = self.socket {
@@ -162,7 +190,6 @@ impl Session {
                 return Ok(());
             }
             let sock = InetStack::datagram()?;
-            self.socket = Some(sock);
             let any = sys::sockaddr {
                 sa_len: 16,
                 sa_family: AF_INET as u8,
@@ -171,8 +198,14 @@ impl Session {
             let bind_rc = unsafe { sys::sceNetInetBind(sock, &any, 16) };
             trace_inet_rc("browser bind", bind_rc);
             if bind_rc < 0 {
-                trace_inet_rc("browser bind_errno", unsafe { sys::sceNetInetGetErrno() });
+                let errno = unsafe { sys::sceNetInetGetErrno() };
+                trace_inet_rc("browser bind_errno", errno);
+                unsafe {
+                    sys::sceNetInetClose(sock);
+                }
+                return Err(Error::Sdk("UDP bind", errno));
             }
+            self.socket = Some(sock);
             if b.scan.lan {
                 let yes = 1i32;
                 let rc = unsafe {
@@ -199,11 +232,17 @@ impl Session {
                 );
                 trace_inet(false, line.as_str());
             }
+            flush_trace_inet();
             sock
         };
         self.poll_dns(b);
+        // Wait for async DNS to finish before starting the first sweep when we have no
+        // cached master IP yet, so we don't burn sweep #1 and flash "NO SERVERS FOUND".
+        let waiting_for_initial_dns =
+            matches!(self.dns_phase, DnsPhase::PendingStart | DnsPhase::Running)
+                && b.scan.master.is_none();
         let mut rx = [0; MAX_PACKET + 1];
-        for _ in 0..12 {
+        for _ in 0..32 {
             let mut addr = sys::sockaddr {
                 sa_len: 16,
                 sa_family: AF_INET as u8,
@@ -222,9 +261,14 @@ impl Session {
             };
             if n < 0 {
                 let err = unsafe { sys::sceNetInetGetErrno() };
-                if !policy::would_block(err) && !self.traced_recv_err {
-                    self.traced_recv_err = true;
-                    trace_inet_rc("browser recv_errno", err);
+                if !policy::would_block(err) {
+                    if !self.traced_recv_err {
+                        self.traced_recv_err = true;
+                        trace_inet_rc("browser recv_errno", err);
+                    }
+                    if matches!(err, 9 | 114..=118) {
+                        self.fatal_errno = Some(err);
+                    }
                 }
                 break;
             }
@@ -235,6 +279,10 @@ impl Session {
             );
             let valid_hdr = len >= 8 && addr.sa_family == AF_INET as u8 && (n as usize) <= MAX_PACKET;
             let ok = valid_hdr && b.scan.receive(now, src, &rx[..n as usize]);
+            if ok {
+                self.any_reply = true;
+                self.fatal_errno = None;
+            }
             if self.traced_recvs < 8 {
                 self.traced_recvs += 1;
                 let mut line = halo_prof::StackBuf::<128>::new();
@@ -246,40 +294,62 @@ impl Session {
                 trace_inet(false, line.as_str());
             }
         }
-        b.scan.tick(now, |dest, bytes| {
-            let mut addr = sys::sockaddr {
-                sa_len: 16,
-                sa_family: AF_INET as u8,
-                sa_data: [0; 14],
-            };
-            addr.sa_data[..2].copy_from_slice(&dest.port().to_be_bytes());
-            addr.sa_data[2..6].copy_from_slice(&dest.ip().octets());
-            let rc = unsafe {
-                abi::sceNetInetSendto(
-                    sock,
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    MSG_DONTWAIT,
-                    &addr,
-                    16,
-                )
-            };
-            if self.traced_sends < 8 {
-                self.traced_sends += 1;
+        if !waiting_for_initial_dns {
+            let mut send_fatal = None;
+            b.scan.tick(now, |dest, bytes| {
+                let mut addr = sys::sockaddr {
+                    sa_len: 16,
+                    sa_family: AF_INET as u8,
+                    sa_data: [0; 14],
+                };
+                addr.sa_data[..2].copy_from_slice(&dest.port().to_be_bytes());
+                addr.sa_data[2..6].copy_from_slice(&dest.ip().octets());
+                let rc = unsafe {
+                    abi::sceNetInetSendto(
+                        sock,
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        MSG_DONTWAIT,
+                        &addr,
+                        16,
+                    )
+                };
                 let err = if rc < 0 {
                     unsafe { sys::sceNetInetGetErrno() }
                 } else {
                     0
                 };
-                let mut line = halo_prof::StackBuf::<128>::new();
-                let _ = write!(
-                    line,
-                    "browser sendto {dest} len={} rc={rc} errno={err}",
-                    bytes.len()
-                );
-                trace_inet(false, line.as_str());
+                if rc < 0 && !dest.ip().is_broadcast() && matches!(err, 9 | 114..=118) {
+                    send_fatal = Some(err);
+                }
+                if self.traced_sends < 8 {
+                    self.traced_sends += 1;
+                    let mut line = halo_prof::StackBuf::<128>::new();
+                    let _ = write!(
+                        line,
+                        "browser sendto {dest} len={} rc={rc} errno={err}",
+                        bytes.len()
+                    );
+                    trace_inet(false, line.as_str());
+                }
+            });
+            if send_fatal.is_some() {
+                self.fatal_errno = send_fatal;
             }
-        });
+            if let Some(err) = self.fatal_errno.take() {
+                let reason = Error::Sdk("UDP send", err);
+                if self.try_warm_recovery(b, now, reason)? {
+                    return Ok(());
+                }
+                if err == 9 {
+                    return Err(reason);
+                }
+            } else if !self.any_reply && b.scan.directory_offline() {
+                if self.try_warm_recovery(b, now, Error::Timeout)? {
+                    return Ok(());
+                }
+            }
+        }
         b.sync();
         Ok(())
     }
@@ -299,7 +369,11 @@ impl Session {
                     let _ = write!(line, "browser dns start host={host}:{port}");
                     trace_inet(false, line.as_str());
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if b.scan.master.is_none() {
+                        b.notice = Some("RESOLVING SERVER ADDRESS");
+                    }
+                }
                 Err(_) => {
                     self.dns_phase = DnsPhase::Done;
                     if b.scan.master.is_none() {
@@ -320,6 +394,8 @@ impl Session {
                         b.scan.master = Some(addr);
                         write_cached_master(host, port, ip);
                         b.scan.reset();
+                    } else if b.scan.directory_offline() {
+                        b.scan.reset();
                     }
                     b.notice = None;
                     let mut line = halo_prof::StackBuf::<128>::new();
@@ -328,6 +404,7 @@ impl Session {
                 }
                 dns::Status::Failed => {
                     self.dns_phase = DnsPhase::Done;
+                    trace_inet_rc("browser dns fail", dns::last_rc());
                     if b.scan.master.is_some() {
                         trace_inet(false, "browser dns failed; using cached master");
                         b.notice = None;
@@ -372,12 +449,18 @@ impl Driver {
                 b.scan.saved = saved_server()
                     .map(|s| Addr::new(s.ip.into(), s.port))
                     .filter(|a| wire::valid(*a));
+                // If Wi-Fi is still connecting, or the prior session never received a reply,
+                // recreate the session/socket cleanly so [SQUARE] always recovers from stalls.
+                let recycle = self.0.as_ref().is_some_and(|session| {
+                    session.socket.is_none() || !session.any_reply || b.scan.directory_offline()
+                });
+                if recycle {
+                    self.0 = None;
+                }
                 if let Some(session) = &mut self.0 {
-                    if session.socket.is_some() {
-                        b.notice = None;
-                        if master_host().is_some() && session.dns_phase == DnsPhase::Done {
-                            session.dns_phase = DnsPhase::PendingStart;
-                        }
+                    b.notice = None;
+                    if master_host().is_some() && session.dns_phase == DnsPhase::Done {
+                        session.dns_phase = DnsPhase::PendingStart;
                     }
                 } else {
                     let dns_phase = if master_host().is_some() {
@@ -390,6 +473,8 @@ impl Driver {
                         since: now,
                         socket: None,
                         dns_phase,
+                        any_reply: false,
+                        fatal_errno: None,
                         traced_sends: 0,
                         traced_recvs: 0,
                         traced_recv_err: false,
@@ -406,10 +491,12 @@ impl Driver {
             b.sync();
             b.notice = Some(match e {
                 Error::WlanOff => "TURN ON WLAN THEN PRESS SQUARE",
+                Error::Sdk("wifi profile", _) => "CHECK WI-FI PROFILE - SQUARE RETRY",
                 Error::Timeout => "WI-FI TIMED OUT - SQUARE TO RETRY",
                 _ => "WI-FI FAILED - SQUARE TO RETRY",
             });
             self.0 = None;
+            flush_trace_inet();
         }
     }
 }

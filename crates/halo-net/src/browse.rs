@@ -4,8 +4,11 @@ use crate::directory::{self as wire, Info, Message::*, LIMIT, MAX_PACKET};
 use core::net::{Ipv4Addr, SocketAddrV4 as Addr};
 
 const ROWS: usize = LIMIT + 8;
-const TIMEOUT: u32 = 2000;
+const TIMEOUT: u32 = 3000;
 const INTERVAL: u32 = 6000;
+const ROW_RETRY_MS: u32 = 700;
+const MAX_ROW_PROBES: u8 = 2;
+const MISS_EXPIRE: u32 = 2 * INTERVAL + TIMEOUT;
 const BROADCAST: Addr = Addr::new(Ipv4Addr::BROADCAST, crate::relay::DEFAULT_PORT);
 
 #[derive(Copy, Clone, Debug)]
@@ -16,6 +19,7 @@ pub struct Row {
     seen: u32,
     listed: u32,
     probed: Option<u32>,
+    probe_count: u8,
 }
 
 impl Row {
@@ -82,6 +86,7 @@ impl Scan {
                 seen: now,
                 listed: now,
                 probed: None,
+                probe_count: 0,
             });
         }
     }
@@ -126,16 +131,19 @@ impl Scan {
             self.started = Some(now);
             self.attempt = 0;
             self.directory_answered = false;
+            for row in self.rows.iter_mut().flatten() {
+                row.probe_count = 0;
+            }
         }
         let start = self.started.unwrap();
         let age = now.wrapping_sub(start);
         self.searching = age < TIMEOUT;
         for slot in &mut self.rows {
             if let Some(row) = slot {
-                if now.wrapping_sub(row.seen) >= INTERVAL + TIMEOUT {
+                if now.wrapping_sub(row.seen) >= MISS_EXPIRE {
                     row.ping = None;
                 }
-                if row.ping.is_none() && now.wrapping_sub(row.listed) >= INTERVAL + TIMEOUT {
+                if row.ping.is_none() && now.wrapping_sub(row.listed) >= MISS_EXPIRE {
                     *slot = None;
                 }
             }
@@ -166,19 +174,27 @@ impl Scan {
             }
         }
         let ping = wire::encode(&mut buf, id, Ping);
-        // Stagger the unicast burst over several frames on handheld Wi-Fi.
+        // Stagger the unicast burst over several frames on handheld Wi-Fi, giving
+        // every row (including rows discovered after the 800ms Query retry) two
+        // independent probe attempts per sweep.
         let mut count = 0;
         for row in self.rows.iter_mut().flatten() {
             if row.ping.is_some() && now.wrapping_sub(row.seen) <= age {
                 continue;
             }
-            if row.probed.is_some_and(|t| {
-                now.wrapping_sub(t) <= age && (t.wrapping_sub(start) >= 800 || age < 800)
-            }) {
+            if row.probe_count >= MAX_ROW_PROBES {
+                continue;
+            }
+            if row.probe_count > 0
+                && row
+                    .probed
+                    .is_some_and(|t| now.wrapping_sub(t) < ROW_RETRY_MS)
+            {
                 continue;
             }
             send(row.address, ping);
             row.probed = Some(now);
+            row.probe_count = row.probe_count.saturating_add(1);
             count += 1;
             if count >= 4 {
                 break;
@@ -279,8 +295,74 @@ mod tests {
         }
         s.tick(6000, |_, _| {});
         assert!(!s.receive(6001, server, wire::encode(&mut buf, id, Pong(info))));
-        s.tick(8100, |_, _| panic!());
+        // One missed sweep keeps the previously live row selectable while reporting directory offline.
+        s.tick(9100, |_, _| panic!());
+        assert_eq!(s.rows().count(), 1);
+        assert!(s.directory_offline());
+        // Two missed sweeps evict the unresponsive row cleanly.
+        s.tick(12000, |_, _| {});
+        s.tick(15100, |_, _| panic!());
         assert_eq!(s.rows().count(), 0);
         assert!(s.directory_offline());
+    }
+
+    #[test]
+    fn late_directory_list_still_gets_two_ping_attempts() {
+        let master = "127.0.0.1:27450".parse().unwrap();
+        let server = "127.0.0.1:27400".parse().unwrap();
+        let mut s = Scan::NEW;
+        s.master = Some(master);
+        s.lan = false;
+        let mut buf = [0; MAX_PACKET];
+        let info = Info {
+            name: *b"US EAST SLAYER  ",
+            region: 1,
+            map: Map::BattleCreek,
+            players: 1,
+            capacity: 6,
+            team: false,
+            playing: false,
+            open: true,
+            minimum: GAME_VERSION,
+            simulation: SIMULATION_REVISION,
+        };
+        let mut query_id = 0;
+        s.tick(1000, |a, b| {
+            assert_eq!(a, master);
+            query_id = wire::decode(b).unwrap().0;
+        });
+        // First Query dropped; retry Query fires at +800ms.
+        s.tick(1800, |a, b| {
+            assert_eq!(a, master);
+            query_id = wire::decode(b).unwrap().0;
+        });
+        // Directory List arrives at +900ms (past the 800ms mark).
+        let reply = wire::encode_list(&mut buf, query_id, [(server, info)].into_iter());
+        assert!(s.receive(1900, master, reply));
+        // Initial Ping fires immediately at 1900ms.
+        let mut pings = 0usize;
+        let mut last_ping_id = 0u64;
+        s.tick(1900, |a, b| {
+            assert_eq!(a, server);
+            pings += 1;
+            last_ping_id = wire::decode(b).unwrap().0;
+        });
+        assert_eq!(pings, 1);
+        // No spam before ROW_RETRY_MS.
+        s.tick(2200, |_, _| panic!("premature retry"));
+        // Retry Ping fires after ROW_RETRY_MS (1900 + 700 = 2600ms).
+        s.tick(2600, |a, b| {
+            assert_eq!(a, server);
+            pings += 1;
+            last_ping_id = wire::decode(b).unwrap().0;
+        });
+        assert_eq!(pings, 2);
+        // No 3rd ping in the same sweep.
+        s.tick(3500, |_, _| panic!("exceeded max row probes"));
+        // Pong to the retry Ping succeeds and records exact RTT.
+        assert!(s.receive(2720, server, wire::encode(&mut buf, last_ping_id, Pong(info))));
+        let row = s.rows().next().unwrap();
+        assert_eq!(row.ping, Some(120));
+        assert!(row.joinable());
     }
 }

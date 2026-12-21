@@ -294,11 +294,19 @@ impl Arena {
                     slot + 1
                 );
             }
+        } else if (self.loading && self.loading_slots[..self.loading_count].contains(&Some(slot)))
+            || self.round_seats.contains(&Some(slot))
+        {
+            self.last_winner = u8::MAX;
+            self.last_kills = [0; MAX_PLAYERS];
+            println!("Left seat {} during match launch — cancelling.", slot + 1);
+            self.reset();
         } else {
             self.last_winner = u8::MAX;
             self.last_kills = [0; MAX_PLAYERS];
             println!("Left seat {}. Arena remains online.", slot + 1);
-            self.reset();
+            // Preserve remaining players' Ready states and any unrelated active load.
+            // `countdown_started` was already cleared above so countdown re-evaluates cleanly.
         }
     }
 
@@ -467,12 +475,37 @@ impl Arena {
                     },
                 );
             }
-            if id == ID
-                || id == 0
-                || self.clients[..self.max_players]
-                    .iter()
-                    .flatten()
-                    .any(|c| c.id == id || c.addr == addr)
+            if id == ID || id == 0 {
+                return send(
+                    &self.socket,
+                    addr,
+                    ServerMsg::Error {
+                        code: ERR_BAD_REQUEST,
+                    },
+                );
+            }
+            // If a player crashed/cancelled with a dropped Leave packet and quickly reconnects
+            // from the exact same NAT address with a fresh `client_id`, evict the stale ghost
+            // lobby slot instead of rejecting them with `ERR_BAD_REQUEST`.
+            if let Some(stale) = self.clients[..self.max_players].iter().position(|c| {
+                c.as_ref().is_some_and(|c| {
+                    c.addr == addr
+                        && c.id != id
+                        && (!c.joined || now.wrapping_sub(c.last) >= 2_500)
+                })
+            }) {
+                if !self.round_seats.contains(&Some(stale)) {
+                    println!(
+                        "Replacing stale ghost slot {} for quick reconnect from {addr}.",
+                        stale + 1
+                    );
+                    self.disconnect(stale, None);
+                }
+            }
+            if self.clients[..self.max_players]
+                .iter()
+                .flatten()
+                .any(|c| c.id == id || c.addr == addr)
             {
                 return send(
                     &self.socket,
@@ -535,16 +568,30 @@ impl Arena {
         for _ in 0..192 {
             let (n, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
-                Err(e) => return Err(e),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => {
+                    eprintln!("Arena recv_from transient error (continuing): {e}");
+                    break;
+                }
             };
             if n > MAX_FRAME {
                 continue;
             }
             if buf[..n].starts_with(b"HDIR") {
                 if self.allow_control_ip(now, addr.ip()) {
-                    self.discovery_reply(addr, &buf[..n], playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
+                    self.discovery_reply(now, addr, &buf[..n], playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
                 }
                 continue;
             }
@@ -1868,7 +1915,7 @@ mod tests {
         listener.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
         let mut tx = [0; MAX_PACKET];
         let mut rx = [0; MAX_PACKET];
-        arena.discovery_reply(addr, encode(&mut tx, 5, Ping), false, false);
+        arena.discovery_reply(0, addr, encode(&mut tx, 5, Ping), false, false);
         arena.heartbeat(0, false, false);
         assert!(listener.recv(&mut rx).is_err());
         arena.advertiser = Some(Advertiser::new("arena", "us-east", Some(&addr.to_string())).unwrap());
@@ -1880,11 +1927,11 @@ mod tests {
         assert!(info.open && !info.playing);
         arena.heartbeat(14999, false, false);
         assert!(listener.recv(&mut rx).is_err());
-        arena.discovery_reply(addr, encode(&mut tx, 51, Challenge), false, false);
+        arena.discovery_reply(14999, addr, encode(&mut tx, 51, Challenge), false, false);
         let n = listener.recv(&mut rx).unwrap();
         assert_eq!(decode(&rx[..n]), Some((51, Ack)));
         for jip in [true, false] {
-            arena.discovery_reply(addr, encode(&mut tx, 6, Ping), true, jip);
+            arena.discovery_reply(15000, addr, encode(&mut tx, 6, Ping), true, jip);
             let n = listener.recv(&mut rx).unwrap();
             let Some((6, Pong(info))) = decode(&rx[..n]) else {panic!()};
             assert_eq!(info.open, jip);
@@ -2444,5 +2491,28 @@ mod tests {
         let _ = s.poll(61_010, None);
         assert!(s.clients[0].is_none(), "unready inactive seat 0 must be kicked at 60s");
         assert!(s.clients[1].is_some(), "ready seat 1 must remain connected");
+        assert!(
+            s.clients[1].as_ref().unwrap().lobby.is_ready(Seat::Guest),
+            "ready seat 1 must stay Ready after seat 0 is AFK-kicked"
+        );
+    }
+
+    #[test]
+    fn quick_reconnect_from_same_nat_addr_replaces_stale_ghost_slot() {
+        let mut s = arena_with_max(4);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 36500));
+        s.join(1001, addr, 1000, false);
+        assert_eq!(s.clients[0].as_ref().unwrap().id, 1001);
+        // Unjoined ghost is immediately replaced by a fresh reconnect from the same SocketAddr.
+        s.join(2002, addr, 1100, false);
+        assert_eq!(s.clients[0].as_ref().unwrap().id, 2002);
+        // Once joined and actively talking, a spoofed/duplicate join within 2.5s is still rejected.
+        s.clients[0].as_mut().unwrap().joined = true;
+        s.clients[0].as_mut().unwrap().last = 1100;
+        s.join(3003, addr, 2000, false);
+        assert_eq!(s.clients[0].as_ref().unwrap().id, 2002);
+        // After >=2.5s of silence (dropped Leave packet), reconnect succeeds cleanly.
+        s.join(3003, addr, 3700, false);
+        assert_eq!(s.clients[0].as_ref().unwrap().id, 3003);
     }
 }

@@ -64,6 +64,59 @@ pub(super) fn ensure_resolver() -> Result<(), Error> {
     Ok(())
 }
 
+/// Cleanly tear down warm Infrastructure Wi-Fi modules before switching to local Ad Hoc
+/// so Sony's `sceNetInit`/`NetCommon` never collide across modes.
+pub fn teardown() {
+    dns::cancel();
+    for _ in 0..50 {
+        if !dns::is_running() {
+            break;
+        }
+        unsafe {
+            let _ = sys::sceKernelDelayThread(2_000);
+        }
+    }
+    unsafe {
+        if WARM_RESOLVER {
+            let _ = sys::sceNetResolverTerm();
+            WARM_RESOLVER = false;
+        }
+        if WARM_APCTL {
+            let mut st = ApctlState::Disconnected;
+            if sys::sceNetApctlGetState(&mut st) >= 0 && !matches!(st, ApctlState::Disconnected) {
+                let _ = sys::sceNetApctlDisconnect();
+                for _ in 0..25 {
+                    let _ = sys::sceKernelDelayThread(4_000);
+                    let mut cur = ApctlState::Disconnected;
+                    if sys::sceNetApctlGetState(&mut cur) < 0 || matches!(cur, ApctlState::Disconnected) {
+                        break;
+                    }
+                }
+            }
+            let _ = sys::sceNetApctlTerm();
+            WARM_APCTL = false;
+            WARM_PROFILE = 0;
+        }
+        if WARM_INET {
+            let _ = sys::sceNetInetTerm();
+            WARM_INET = false;
+        }
+        if WARM_NET {
+            let _ = sys::sceNetTerm();
+            WARM_NET = false;
+        }
+        if WARM_INET_MOD {
+            let _ = sys::sceUtilityUnloadNetModule(NetModule::NetInet);
+            WARM_INET_MOD = false;
+        }
+        if WARM_COMMON {
+            let _ = sys::sceUtilityUnloadNetModule(NetModule::NetCommon);
+            WARM_COMMON = false;
+        }
+    }
+    flush_trace_inet();
+}
+
 unsafe fn connect_profile(index: i32) -> i32 {
     let rc = sys::sceNetApctlConnect(index);
     if rc >= 0 {
@@ -91,7 +144,7 @@ fn trace_local_ip() {
 
 // Static RX staging ring for data frames received during `poll()`/`maintain()` so
 // `OnlineRadio` stays small on the PSP stack while never dropping a game packet.
-const RX_RING_CAP: usize = 16;
+const RX_RING_CAP: usize = 32;
 struct RxSlot {
     used: bool,
     src_id: u32,
@@ -144,18 +197,55 @@ unsafe fn rx_ring_pop(out: &mut [u8; RECEIVE_CAP]) -> Option<(u32, usize)> {
     Some((src, len))
 }
 
-fn trace_inet(truncate: bool, msg: &str) {
-    let flags = if truncate {
-        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
-    } else {
-        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
-    };
+// Batch `mp_trace.txt` writes in RAM and flush only at milestone/error/close boundaries
+// so opening the Server Browser never triggers 20-30 synchronous Memory Stick open/close stalls.
+const TRACE_BUF_CAP: usize = 4096;
+static mut TRACE_BUF: [u8; TRACE_BUF_CAP] = [0; TRACE_BUF_CAP];
+static mut TRACE_LEN: usize = 0;
+static mut TRACE_TRUNCATE: bool = false;
+
+fn flush_trace_inet() {
     unsafe {
+        let len = TRACE_LEN;
+        let trunc = TRACE_TRUNCATE;
+        if len == 0 && !trunc {
+            return;
+        }
+        let flags = if trunc {
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+        } else {
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+        };
         let fd = sys::sceIoOpen(b"ms0:/PSP/GAME/HALO/mp_trace.txt\0".as_ptr(), flags, 0o777);
         if fd.0 >= 0 {
-            let _ = sys::sceIoWrite(fd, msg.as_ptr() as *const c_void, msg.len());
-            let _ = sys::sceIoWrite(fd, b"\n".as_ptr() as *const c_void, 1);
+            if len > 0 {
+                let _ = sys::sceIoWrite(fd, (&raw const TRACE_BUF) as *const c_void, len);
+            }
             let _ = sys::sceIoClose(fd);
+        }
+        TRACE_LEN = 0;
+        TRACE_TRUNCATE = false;
+    }
+}
+
+fn trace_inet(truncate: bool, msg: &str) {
+    let bytes = msg.as_bytes();
+    let need = bytes.len() + 1;
+    unsafe {
+        if truncate {
+            TRACE_LEN = 0;
+            TRACE_TRUNCATE = true;
+        } else if TRACE_LEN + need > TRACE_BUF_CAP {
+            flush_trace_inet();
+        }
+        let dst = &mut *(&raw mut TRACE_BUF);
+        let avail = TRACE_BUF_CAP.saturating_sub(TRACE_LEN + 1);
+        let take = bytes.len().min(avail);
+        if take > 0 {
+            dst[TRACE_LEN..TRACE_LEN + take].copy_from_slice(&bytes[..take]);
+            TRACE_LEN += take;
+            dst[TRACE_LEN] = b'\n';
+            TRACE_LEN += 1;
         }
     }
 }
@@ -192,6 +282,7 @@ pub fn trace_mp_net(stats: halo_sim::multiplayer::NetStats, reason: &str) {
         stats.pred_swaps,
     );
     trace_inet(false, buf.as_str());
+    flush_trace_inet();
 }
 
 /// Read `ms0:/PSP/GAME/HALO/relay.txt` if present and valid.
@@ -530,10 +621,12 @@ impl InetStack {
         }
         let disconnected = matches!(st, ApctlState::Disconnected);
         if !disconnected { self.ap_seen_active = true; }
-        if (expired || (disconnected && self.ap_seen_active)) && self.try_next_ap(cfg, st) {
+        let stalled_idle = disconnected && !self.ap_seen_active && now.wrapping_sub(*since) >= 6_000;
+        if (expired || stalled_idle || (disconnected && self.ap_seen_active)) && self.try_next_ap(cfg, st) {
             *since = now;
         } else if expired {
             trace_inet(false, "inet apctl timeout");
+            flush_trace_inet();
             return Err(Error::Timeout);
         }
         Ok(false)
@@ -648,6 +741,7 @@ impl Drop for InetStack {
             rx_ring_clear();
         }
         trace_inet(false, "inet drop done");
+        flush_trace_inet();
     }
 }
 
@@ -793,6 +887,7 @@ impl OnlineRadio {
                     self.peer_count = peer_count.min(MAX_PEERS);
                     if self.stage != Stage::Connected {
                         trace_inet(false, "inet room connected ok");
+                        flush_trace_inet();
                         self.stage = Stage::Connected;
                     }
                 }
@@ -807,6 +902,7 @@ impl OnlineRadio {
                     self.room_count = count.min(MAX_ROOMS);
                     if self.stage == Stage::Scanning {
                         trace_inet(false, "inet room list ok");
+                        flush_trace_inet();
                         self.stage = Stage::Rooms;
                     }
                 }
@@ -824,6 +920,9 @@ impl OnlineRadio {
             }
             ServerMsg::Error { code } => {
                 if matches!(self.role, Role::Guest(_)) && self.stage == Stage::Connecting {
+                    if code == halo_net::relay::ERR_ROOM_FULL {
+                        return Err(Error::Sdk("room full", code as i32));
+                    }
                     return Err(Error::InvalidSelection);
                 }
                 if self.stage == Stage::Connected && code == halo_net::relay::ERR_NOT_FOUND {
@@ -1035,6 +1134,7 @@ impl Discovery for OnlineRadio {
             self.room_count = 0;
             self.peer_count = 0;
             self.stack = None;
+            flush_trace_inet();
         }
         res
     }

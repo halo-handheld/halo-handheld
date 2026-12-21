@@ -18,9 +18,12 @@ const RETRIES: i32 = 2;
 
 static STATE: AtomicU32 = AtomicU32::new(IDLE);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+static LAUNCH_GEN: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_RID: AtomicI32 = AtomicI32::new(-1);
+static CANCEL_IN_CALL: AtomicU32 = AtomicU32::new(0);
 static RESULT_IP: AtomicU32 = AtomicU32::new(0);
 static RESULT_GEN: AtomicU32 = AtomicU32::new(0);
+static RESULT_RC: AtomicI32 = AtomicI32::new(0);
 
 static mut HOST_BUF: [u8; 256] = [0; 256];
 static mut RESOLVER_BUF: [u8; RESOLVER_BUF_LEN] = [0; RESOLVER_BUF_LEN];
@@ -33,31 +36,60 @@ pub enum Status {
     Failed,
 }
 
+pub fn is_running() -> bool {
+    STATE.load(Ordering::Acquire) == RUNNING
+}
+
+pub fn last_rc() -> i32 {
+    RESULT_RC.load(Ordering::Acquire)
+}
+
 extern "C" fn dns_worker(_args: usize, _argp: *mut c_void) -> i32 {
-    let my_gen = GENERATION.load(Ordering::Acquire);
+    let my_gen = LAUNCH_GEN.load(Ordering::Acquire);
     let mut rid: i32 = -1;
     let mut addr = sys::in_addr(0);
-    let ok = unsafe {
-        let rc_create =
-            sys::sceNetResolverCreate(&mut rid, (*(&raw mut RESOLVER_BUF)).as_mut_ptr().cast(), RESOLVER_BUF_LEN as u32);
-        trace_inet_rc("dns create", rc_create);
-        if rc_create < 0 {
-            false
-        } else {
-            ACTIVE_RID.store(rid, Ordering::Release);
-            let rc = abi::sceNetResolverStartNtoA(
-                rid,
-                (*(&raw const HOST_BUF)).as_ptr(),
-                &mut addr,
-                TIMEOUT_SECS,
-                RETRIES,
+    let mut last_rc = 0i32;
+    let ok = if my_gen != GENERATION.load(Ordering::Acquire) {
+        false
+    } else {
+        unsafe {
+            let rc_create = sys::sceNetResolverCreate(
+                &mut rid,
+                (*(&raw mut RESOLVER_BUF)).as_mut_ptr().cast(),
+                RESOLVER_BUF_LEN as u32,
             );
-            trace_inet_rc("dns resolve", rc);
-            ACTIVE_RID.store(-1, Ordering::Release);
-            let _ = sys::sceNetResolverDelete(rid);
-            rc >= 0 && addr.0 != 0
+            last_rc = rc_create;
+            if rc_create < 0 {
+                false
+            } else {
+                // Publish `rid` before re-checking `GENERATION` so a concurrent `cancel()`
+                // either stops the resolver or causes us to skip the blocking call entirely.
+                ACTIVE_RID.store(rid, Ordering::Release);
+                let ok = if my_gen != GENERATION.load(Ordering::Acquire) {
+                    false
+                } else {
+                    let rc = abi::sceNetResolverStartNtoA(
+                        rid,
+                        (*(&raw const HOST_BUF)).as_ptr(),
+                        &mut addr,
+                        TIMEOUT_SECS,
+                        RETRIES,
+                    );
+                    last_rc = rc;
+                    rc >= 0 && addr.0 != 0
+                };
+                ACTIVE_RID.store(-1, Ordering::Release);
+                // Wait for any in-progress `sceNetResolverStop(rid)` on the main thread to
+                // finish before deleting `rid` so firmware never stops a deleted/reused handle.
+                while CANCEL_IN_CALL.load(Ordering::Acquire) != 0 {
+                    let _ = sys::sceKernelDelayThread(1000);
+                }
+                let _ = sys::sceNetResolverDelete(rid);
+                ok
+            }
         }
     };
+    RESULT_RC.store(last_rc, Ordering::Release);
     if my_gen == GENERATION.load(Ordering::Acquire) {
         RESULT_GEN.store(my_gen, Ordering::Release);
         if ok {
@@ -97,6 +129,7 @@ pub fn start(host: &str) -> Result<bool, Error> {
         return Ok(false);
     }
     let gen = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    LAUNCH_GEN.store(gen, Ordering::Release);
     RESULT_GEN.store(gen.wrapping_sub(1), Ordering::Release);
     unsafe {
         let buf = &mut *(&raw mut HOST_BUF);
@@ -155,10 +188,12 @@ pub fn poll() -> Status {
 /// Cancels any active lookup so firmware stops blocking and discards stale output.
 pub fn cancel() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    CANCEL_IN_CALL.fetch_add(1, Ordering::AcqRel);
     let rid = ACTIVE_RID.load(Ordering::Acquire);
     if rid >= 0 {
         unsafe {
             let _ = sys::sceNetResolverStop(rid);
         }
     }
+    CANCEL_IN_CALL.fetch_sub(1, Ordering::AcqRel);
 }

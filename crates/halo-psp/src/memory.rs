@@ -12,9 +12,9 @@ pub const KB: usize = 1024;
 /// largest BSP `a10/bsp5` 7.78 MB / `a10/bsp6` 7.00 MB / `b30/bsp0` 6.38 MB!).
 pub const MISSION_ARENA_BYTES: usize = 22 * MB;
 pub const SECTION_SLOT_BYTES: usize = 8 * MB;
-/// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.75 MiB / `bloodgulch` 1.72 MiB),
-/// freeing ~6.4 MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
-pub const NET_COMPACT_SLOT_A_BYTES: usize = 1920 * KB;
+/// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.88 MiB / `bloodgulch` 1.76 MiB),
+/// freeing ~6+ MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
+pub const NET_COMPACT_SLOT_A_BYTES: usize = 2176 * KB;
 pub const DISPLAY_BLOCK_BYTES: usize = 2 * MB;
 
 #[allow(dead_code)]

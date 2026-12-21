@@ -150,6 +150,7 @@ impl Stack {
     fn open() -> Result<Self> {
         #[cfg(target_os = "psp")]
         {
+            crate::inet::teardown();
             use core::fmt::Write;
             let (free_kb, max_kb) = crate::memory::BootMemory::kernel_free_kb();
             let mut buf = halo_prof::StackBuf::<96>::new();

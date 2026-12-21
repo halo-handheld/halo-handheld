@@ -48,7 +48,8 @@ impl Backend for Platform<'_> {
     #[cfg(target_os = "psp")]
     fn dedicated(&mut self, cfg: halo_net::relay::RelayConfig, now: u32)
         -> Result<Self::Adapter, &'static str> {
-        if !crate::inet::save_server(cfg) { return Err("CANNOT SAVE SERVER ADDRESS"); }
+        // Best-effort save of the last joined address; never block joining on Memory Stick I/O.
+        let _ = crate::inet::save_server(cfg);
         crate::inet::OnlineRadio::scan(cfg, now)
             .map(crate::radio::DeviceRadio::Online).map_err(Self::explain)
     }
@@ -88,6 +89,7 @@ impl Backend for Platform<'_> {
             Error::Sdk("scan" | "results" | "peers", _) => "NETWORK SEARCH FAILED",
             Error::Sdk("create", _) => "CANNOT CREATE ROOM",
             Error::Sdk("join", _) => "CANNOT JOIN ROOM",
+            Error::Sdk("room full", _) => "SERVER FULL",
             Error::Sdk("room list expired", _) => "SERVER STOPPED RESPONDING",
             Error::Sdk("wifi profile", _) => "CHECK WI-FI PROFILE",
             Error::Sdk("UDP socket", _) => "CANNOT OPEN UDP SOCKET",
