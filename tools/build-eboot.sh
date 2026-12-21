@@ -43,17 +43,23 @@ PIC1="$ROOT/crates/halo-psp/assets/PIC1.PNG"
 [[ -f "$PIC1" ]] || PIC1="NULL"
 
 if [[ -f "$PRX" ]]; then
-  if [[ "$DUEL" -eq 1 ]]; then
-    # Match adhocctl's product on both isolated test devices.
-    mksfo --bare -s TITLE="Halo Handheld" -s DISC_ID=HBMP00001 -s CATEGORY=MG \
-      -s DISC_VERSION=1.00 -s PSP_SYSTEM_VER=1.00 -d BOOTABLE=1 -d PARENTAL_LEVEL=1 \
-      -d REGION=32768 "Halo Handheld" "$SFO"
-  else
-    mksfo "Halo Handheld" "$SFO"
-  fi
+  DISC_VER="$(python3 -c '
+import re, pathlib
+text = pathlib.Path("crates/halo-net/src/lobby/content.rs").read_text(encoding="utf-8")
+m = re.search(r"pub const GAME_VERSION:\s*GameVersion\s*=\s*GameVersion\s*\{([^}]+)\}", text)
+assert m, "GAME_VERSION not found"
+body = m.group(1)
+major = int(re.search(r"major:\s*(\d+)", body).group(1))
+minor = int(re.search(r"minor:\s*(\d+)", body).group(1))
+print(f"{major}.{minor:02d}")
+')"
+  # Match adhocctl product + stamped DISC_VERSION on every build so XMB Game Info matches GAME_VERSION.
+  mksfo --bare -s TITLE="Halo Handheld" -s DISC_ID=HBMP00001 -s CATEGORY=MG \
+    -s DISC_VERSION="$DISC_VER" -s PSP_SYSTEM_VER=1.00 -d BOOTABLE=1 -d PARENTAL_LEVEL=1 \
+    -d REGION=32768 "Halo Handheld" "$SFO"
   python3 "$ROOT/tools/patch-sfo-memsize.py" "$SFO"
   pack-pbp "$PBP" "$SFO" "$ICON0" NULL NULL "$PIC1" NULL "$PRX" NULL
-  echo "Built $PBP with MEMSIZE=1 (64 MB mode), ICON0=$ICON0, PIC1=$PIC1"
+  echo "Built $PBP with MEMSIZE=1 (64 MB mode), DISC_VERSION=$DISC_VER, ICON0=$ICON0, PIC1=$PIC1"
 else
   echo "ERROR: $PRX not found"
   exit 1

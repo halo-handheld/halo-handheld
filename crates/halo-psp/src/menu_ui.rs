@@ -191,7 +191,7 @@ pub unsafe fn draw_menu(
             } else {
                 draw_text_small(26, 250, COL_HALO_MUTED, "[D-PAD] NAVIGATE   [X] SELECT");
             }
-            draw_text_small(352, 250, COL_HALO_MUTED, "PSP-3000 EDITION");
+            draw_text_small(378, 250, COL_HALO_MUTED, "PSP EDITION");
         }
 
         MenuScreen::MissionSelect => {

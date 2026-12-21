@@ -355,10 +355,13 @@ impl InetStack {
         {
             use core::fmt::Write;
             let (free_kb, max_kb) = crate::memory::BootMemory::kernel_free_kb();
+            let mut vbuf = [0u8; 20];
+            let ver = halo_net::lobby::GAME_VERSION.format_str(&mut vbuf);
             let mut buf = halo_prof::StackBuf::<128>::new();
             let _ = write!(
                 buf,
-                "inet open start free_kb={free_kb} max_kb={max_kb} srv={}.{}.{}.{}:{}",
+                "inet open start ver={ver} sim={} free_kb={free_kb} max_kb={max_kb} srv={}.{}.{}.{}:{}",
+                halo_net::lobby::SIMULATION_REVISION,
                 cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3], cfg.port
             );
             trace_inet(true, buf.as_str());

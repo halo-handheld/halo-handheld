@@ -41,7 +41,7 @@ pub struct GameVersion {
     pub patch: u8,
 }
 
-/// Current stamped game version. Frozen at `ALPHA 1.0.0` until public release cutoff.
+/// Current stamped game version. Bump via `tools/bump_version.py` on each release cut.
 pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Alpha,
     major: 1,
@@ -50,8 +50,8 @@ pub const GAME_VERSION: GameVersion = GameVersion {
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.
-/// Patch releases that keep `SIMULATION_REVISION` unchanged remain wire-compatible;
-/// breaking net/sim updates bump both `SIMULATION_REVISION` and `MIN_COMPAT_VERSION`.
+/// Non-breaking cuts bump only `GAME_VERSION`; breaking net/sim cuts bump
+/// `GAME_VERSION`, `MIN_COMPAT_VERSION`, and `SIMULATION_REVISION` together.
 pub const MIN_COMPAT_VERSION: GameVersion = GAME_VERSION;
 
 impl GameVersion {

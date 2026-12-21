@@ -686,12 +686,25 @@ mod version_tests {
     #[test]
     fn version_mismatch_formats_exact_required_version() {
         let mut buf = [0u8; 48];
-        let newer = GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 0, patch: 1 };
-        assert_eq!(format_version_mismatch(&mut buf, newer), "OUT OF DATE - UPDATE TO ALPHA 1.0.1");
-        let beta = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 0, patch: 0 };
-        assert_eq!(format_version_mismatch(&mut buf, beta), "OUT OF DATE - UPDATE TO BETA 1.0.0");
-        let rel = GameVersion { phase: ReleasePhase::Release, major: 1, minor: 0, patch: 0 };
-        assert_eq!(format_version_mismatch(&mut buf, rel), "OUT OF DATE - UPDATE TO 1.0.0");
+        let mut vbuf = [0u8; 20];
+        let newer = GameVersion {
+            patch: GAME_VERSION.patch.saturating_add(1),
+            ..GAME_VERSION
+        };
+        assert_eq!(
+            format_version_mismatch(&mut buf, newer).strip_prefix("OUT OF DATE - UPDATE TO "),
+            Some(newer.format_str(&mut vbuf))
+        );
+        let future_rel = GameVersion {
+            phase: ReleasePhase::Release,
+            major: GAME_VERSION.major.saturating_add(1),
+            minor: 0,
+            patch: 0,
+        };
+        assert_eq!(
+            format_version_mismatch(&mut buf, future_rel).strip_prefix("OUT OF DATE - UPDATE TO "),
+            Some(future_rel.format_str(&mut vbuf))
+        );
         assert_eq!(format_version_mismatch(&mut buf, GAME_VERSION), "GAME VERSIONS DIFFER");
     }
 }

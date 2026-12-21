@@ -1289,13 +1289,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         });
     }
     let mut rotation_idx = 0usize;
-    let simulation = if required_version > GAME_VERSION {
-        SIMULATION_REVISION + 1
-    } else if required_version < GAME_VERSION {
-        SIMULATION_REVISION.saturating_sub(1).max(1)
-    } else {
-        SIMULATION_REVISION
-    };
+    let simulation = SIMULATION_REVISION;
     let manifest = Manifest {
         simulation,
         capabilities: Capabilities::ARENA,
@@ -1336,14 +1330,17 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             .subsec_nanos(),
     };
     let mut ver_buf = [0u8; 20];
+    let mut gver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} min_ver={} digest={:08x}",
+        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} ver={} sim={} min_ver={} digest={:08x}",
         rules.map,
         rules.mode,
         playlist,
         rules.score_limit,
         countdown_secs,
         bot_backfill,
+        GAME_VERSION.format_str(&mut gver_buf),
+        simulation,
         required_version.format_str(&mut ver_buf),
         loaded[0].digest
     );

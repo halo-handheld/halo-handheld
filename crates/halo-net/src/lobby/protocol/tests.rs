@@ -290,11 +290,13 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
 fn versioned_rejection_and_game_version_ordering_and_formatting() {
     use crate::lobby::{GameVersion, ReleasePhase, GAME_VERSION};
     let mut fbuf = [0u8; 20];
-    assert_eq!(GAME_VERSION.format_str(&mut fbuf), "ALPHA 1.0.0");
+    assert!(!GAME_VERSION.format_str(&mut fbuf).is_empty());
+    let alpha = GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 0, patch: 0 };
     let next = GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 0, patch: 1 };
     let beta = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 0, patch: 0 };
     let rel = GameVersion { phase: ReleasePhase::Release, major: 1, minor: 2, patch: 3 };
-    assert!(GAME_VERSION < next && next < beta && beta < rel);
+    assert!(alpha < next && next < beta && beta < rel);
+    assert_eq!(alpha.format_str(&mut fbuf), "ALPHA 1.0.0");
     assert_eq!(beta.format_str(&mut fbuf), "BETA 1.0.0");
     assert_eq!(rel.format_str(&mut fbuf), "1.2.3");
 
