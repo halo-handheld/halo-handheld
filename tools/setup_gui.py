@@ -156,10 +156,31 @@ def check_tools_detail(need_eboot: bool) -> dict:
 
 def validate_maps(raw_path: str, mode: str) -> dict:
     if not raw_path.strip():
-        return {"ok": False, "error": "Enter or pick your Xbox .map folder first.", "items": []}
-    maps_dir = core.clean_user_path(raw_path)
-    if not maps_dir.is_dir():
-        return {"ok": False, "error": f"Folder not found: {maps_dir}", "items": []}
+        return {"ok": False, "error": "Enter or pick your extracted Xbox game folder (or its maps/ folder).", "items": []}
+    picked = core.clean_user_path(raw_path)
+    if picked.is_file() and picked.suffix.lower() in (".iso", ".xiso"):
+        return {
+            "ok": False,
+            "error": (
+                f"You selected an ISO file ({picked.name}). Extract it first using extract-xiso "
+                "(click 'How to extract from your Xbox ISO' below), then select the extracted folder."
+            ),
+            "items": [],
+        }
+    if not picked.is_dir():
+        return {"ok": False, "error": f"Folder not found: {picked}", "items": []}
+
+    maps_dir, isos = core.resolve_maps_dir(picked)
+    if isos:
+        names = ", ".join(p.name for p in isos[:3])
+        return {
+            "ok": False,
+            "error": (
+                f"Found ISO file(s) ({names}), not extracted .map files yet. "
+                "Follow 'How to extract from your Xbox ISO' below, then pick the extracted folder."
+            ),
+            "items": [],
+        }
 
     required = core.REQUIRED_MAPS_ALL if mode == "all" else core.REQUIRED_MAPS_MP
     items = []
@@ -445,15 +466,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-head">
-        <h2><span class="step">2</span> Original Xbox Halo CE <code>.map</code> Folder</h2>
+        <h2><span class="step">2</span> Original Xbox Halo CE Folder (extracted ISO or <code>maps/</code>)</h2>
       </div>
       <div class="row">
-        <input id="mapsInput" type="text" placeholder="/path/to/your/xbox/maps" />
+        <input id="mapsInput" type="text" placeholder="/path/to/extracted-halo  (or its maps/ folder)" />
         <button id="browseMapsBtn">Browse…</button>
         <button id="verifyBtn">Verify Maps</button>
       </div>
-      <div id="mapsMsg" class="hint">Pick the folder containing <code>ui.map</code>, <code>beavercreek.map</code>, <code>bloodgulch.map</code>, and <code>hangemhigh.map</code>.</div>
+      <div id="mapsMsg" class="hint">
+        You can pick either the <strong>extracted Xbox game folder</strong> (with a <code>maps/</code> subfolder inside)
+        or the <strong><code>maps/</code> folder directly</strong>. Raw <code>.iso</code> / <code>.xiso</code> files must be extracted first.
+      </div>
       <div id="mapsList" class="maps-list"></div>
+      <details style="margin-top:10px;background:#070d16;border:1px solid var(--border);border-radius:9px;padding:10px 12px;font-size:13px;">
+        <summary style="cursor:pointer;color:var(--cyan);font-weight:600;">Only have a single .iso / .xiso file? How to extract your .map files (1 minute)</summary>
+        <div style="margin-top:8px;color:var(--muted);line-height:1.55;">
+          <p style="margin:0 0 6px;">Download the free tool <strong>extract-xiso</strong>: <span style="color:var(--text);font-family:var(--mono);font-size:12px;">https://github.com/XboxDev/extract-xiso/releases</span></p>
+          <p style="margin:0 0 4px;"><strong style="color:var(--text);">Easy drag-and-drop command (macOS / Linux / Windows WSL2):</strong></p>
+          <pre style="margin:4px 0 8px;background:#0e1828;border:1px solid var(--border);border-radius:7px;padding:8px;font-family:var(--mono);font-size:12px;color:#dff3ff;overflow-x:auto;">extract-xiso -x "/path/to/your/Halo.iso"</pre>
+          <p style="margin:0 0 4px;"><strong style="color:var(--text);">No command line (Windows GUI option):</strong></p>
+          <p style="margin:0 0 6px;">Use <strong>Repackinator</strong> or <strong>extract-xiso</strong> — drag your legal Xbox Halo CE <code>.iso</code> onto <code>extract-xiso.exe</code> and it unpacks into a folder automatically.</p>
+          <p style="margin:0;">When it finishes, click <strong>Browse…</strong> above and select that unpacked folder (or its <code>maps/</code> subfolder). We'll check all required files automatically!</p>
+        </div>
+      </details>
     </div>
 
     <div class="card">

@@ -137,6 +137,31 @@ def find_map_file(maps_dir: Path, name: str) -> Path | None:
     return None
 
 
+def resolve_maps_dir(folder: Path) -> tuple[Path, list[Path]]:
+    """Accept either the `maps/` folder directly OR an extracted Xbox game root containing `maps/`.
+
+    Returns `(effective_maps_dir, found_iso_files)`.
+    """
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return folder, []
+
+    if any(e.is_file() and e.suffix.lower() == ".map" for e in entries):
+        return folder, []
+
+    for sub in entries:
+        if sub.is_dir() and sub.name.lower() == "maps":
+            try:
+                if any(f.is_file() and f.suffix.lower() == ".map" for f in sub.iterdir()):
+                    return sub, []
+            except OSError:
+                pass
+
+    isos = [e for e in entries if e.is_file() and e.suffix.lower() in (".iso", ".xiso")]
+    return folder, isos
+
+
 def prompt_maps_dir() -> Path:
     print()
     print("Where are your original Xbox Halo: Combat Evolved .map files?")
@@ -356,7 +381,17 @@ def main() -> int:
         print(f"\nError: maps folder does not exist: {maps_dir}")
         return 1
 
-    print_header("Checking your .map files")
+    maps_dir, isos = resolve_maps_dir(maps_dir)
+    if isos:
+        names = ", ".join(p.name for p in isos[:3])
+        print(f"\nFound Xbox ISO file(s) ({names}) — please extract the .map files first!")
+        print("How to extract with extract-xiso (https://github.com/XboxDev/extract-xiso):")
+        print(f"  extract-xiso -x \"{isos[0]}\"")
+        print("Then re-run setup and pick the newly extracted folder (or its 'maps' subfolder).")
+        print("Full step-by-step instructions: docs/HOW_TO_BUILD.md")
+        return 1
+
+    print_header(f"Checking your .map files ({maps_dir})")
     maps_files: dict[str, Path] = {}
     problems: list[str] = []
     for name in required_names:

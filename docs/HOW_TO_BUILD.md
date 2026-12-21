@@ -34,11 +34,22 @@ No coding experience is needed. Just copy and paste the commands one step at a t
 
 ---
 
-## Step 1: Get the `.map` files from your legal Xbox copy
+## Step 1: Extract `.map` files from your legal Xbox ISO
 
-From your own legally dumped original Xbox *Halo: Combat Evolved* disc image (`.iso` / `.xiso`), extract the `maps/` folder using any standard Xbox ISO tool (for example, `extract-xiso`).
+Our setup tool needs the **extracted `.map` files** — not the raw single `.iso` / `.xiso` file itself. *(Good news: you can point the setup tool at either the main extracted game folder OR the `maps/` subfolder inside it — it finds `maps/` automatically!)*
 
-Put the `.map` files in a simple folder on your computer, like `~/halo-maps/`.
+### How to unpack your legal Xbox *Halo: Combat Evolved* ISO
+Download the free, open-source tool **`extract-xiso`**:
+- https://github.com/XboxDev/extract-xiso/releases
+
+- **Windows (no terminal needed):** Unzip `extract-xiso.exe`, then **drag and drop your legal Xbox `Halo.iso` directly onto `extract-xiso.exe`**. A new folder will appear next to it with a `maps/` folder inside!
+- **macOS / Linux / Windows WSL2:** Open Terminal and run:
+  ```bash
+  extract-xiso -x "/path/to/your/Halo.iso"
+  ```
+  *(On macOS you can drag and drop your `.iso` file into Terminal right after `extract-xiso -x ` so you don't have to type the path!)*
+
+When it finishes, remember where that extracted folder is — you'll pick it in Step 3.
 
 ### Which `.map` files do you need?
 
