@@ -10,8 +10,50 @@ use halo_net::directory::{self as wire, MAX_PACKET};
 
 const SWITCH: &[u8] = b"ms0:/PSP/GAME/HALO/discovery.txt\0";
 const MASTER: &[u8] = b"ms0:/PSP/GAME/HALO/master.txt\0";
+const MASTER_CACHE: &[u8] = b"ms0:/PSP/GAME/HALO/master_cache.txt\0";
 const FAVORITES: &[u8] = b"ms0:/PSP/GAME/HALO/favorites.txt\0";
 const SO_BROADCAST: i32 = 0x20;
+
+static mut MASTER_HOST: [u8; 254] = [0; 254];
+static mut MASTER_HOST_LEN: usize = 0;
+static mut MASTER_PORT: u16 = wire::DEFAULT_MASTER_PORT;
+
+fn set_master_host(host: &str, port: u16) {
+    let bytes = host.as_bytes();
+    let n = bytes.len().min(254);
+    unsafe {
+        let dst = &mut *(&raw mut MASTER_HOST);
+        dst[..n].copy_from_slice(&bytes[..n]);
+        MASTER_HOST_LEN = n;
+        MASTER_PORT = port;
+    }
+}
+
+fn master_host() -> Option<(&'static str, u16)> {
+    unsafe {
+        let n = MASTER_HOST_LEN;
+        if n == 0 {
+            return None;
+        }
+        let ptr = (&raw const MASTER_HOST) as *const u8;
+        let s = core::str::from_utf8(core::slice::from_raw_parts(ptr, n)).ok()?;
+        Some((s, MASTER_PORT))
+    }
+}
+
+fn read_cached_master(host: &str, port: u16) -> Option<Addr> {
+    let mut buf = [0; 256];
+    let contents = text(MASTER_CACHE, &mut buf)?;
+    contents
+        .lines()
+        .find_map(|line| wire::parse_cache_entry(line, host, port))
+}
+
+fn write_cached_master(host: &str, port: u16, ip: Ipv4Addr) {
+    let mut buf = halo_prof::StackBuf::<256>::new();
+    let _ = writeln!(buf, "{host}:{port}={ip}");
+    let _ = write_file(MASTER_CACHE, buf.as_str().as_bytes());
+}
 
 fn text<'a>(path: &'static [u8], buf: &'a mut [u8; 256]) -> Option<&'a str> {
     core::str::from_utf8(read_file(path, buf)?)
@@ -33,7 +75,37 @@ pub fn configure(b: &mut Browser) {
         return;
     }
     b.scan.lan = !setting.eq_ignore_ascii_case("unicast");
-    b.scan.master = text(MASTER, &mut buf).and_then(configured);
+    set_master_host("", 0);
+    b.scan.master = None;
+    match text(MASTER, &mut buf) {
+        Some(raw)
+            if wire::disabled(raw)
+                || raw.eq_ignore_ascii_case("none")
+                || raw.eq_ignore_ascii_case("lan") =>
+        {
+            trace_inet(false, "browser master disabled by master.txt");
+        }
+        Some(raw) => match wire::parse_endpoint(raw, wire::DEFAULT_MASTER_PORT) {
+            Some(wire::Endpoint::Addr(addr)) => {
+                b.scan.master = Some(addr);
+            }
+            Some(wire::Endpoint::Host { host, port }) => {
+                set_master_host(host, port);
+                b.scan.master = read_cached_master(host, port);
+            }
+            None => {
+                trace_inet(false, "browser master.txt invalid; using default host");
+                set_master_host(wire::DEFAULT_MASTER_HOST, wire::DEFAULT_MASTER_PORT);
+                b.scan.master =
+                    read_cached_master(wire::DEFAULT_MASTER_HOST, wire::DEFAULT_MASTER_PORT);
+            }
+        },
+        None => {
+            set_master_host(wire::DEFAULT_MASTER_HOST, wire::DEFAULT_MASTER_PORT);
+            b.scan.master =
+                read_cached_master(wire::DEFAULT_MASTER_HOST, wire::DEFAULT_MASTER_PORT);
+        }
+    }
     if let Some(list) = text(FAVORITES, &mut buf) {
         for (slot, addr) in b
             .scan
@@ -46,16 +118,28 @@ pub fn configure(b: &mut Browser) {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DnsPhase {
+    NotNeeded,
+    PendingStart,
+    Running,
+    Done,
+}
+
 struct Session {
     stack: InetStack,
     since: u32,
     socket: Option<i32>,
+    dns_phase: DnsPhase,
     traced_sends: u8,
     traced_recvs: u8,
     traced_recv_err: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.dns_phase == DnsPhase::Running {
+            dns::cancel();
+        }
         if let Some(sock) = self.socket.take() {
             unsafe {
                 sys::sceNetInetClose(sock);
@@ -107,13 +191,17 @@ impl Session {
                 let mut line = halo_prof::StackBuf::<128>::new();
                 let _ = write!(
                     line,
-                    "browser opened master={:?} saved={:?} lan={}",
-                    b.scan.master, b.scan.saved, b.scan.lan
+                    "browser opened host={:?} master={:?} saved={:?} lan={}",
+                    master_host().map(|(h, _)| h),
+                    b.scan.master,
+                    b.scan.saved,
+                    b.scan.lan
                 );
                 trace_inet(false, line.as_str());
             }
             sock
         };
+        self.poll_dns(b);
         let mut rx = [0; MAX_PACKET + 1];
         for _ in 0..12 {
             let mut addr = sys::sockaddr {
@@ -195,6 +283,65 @@ impl Session {
         b.sync();
         Ok(())
     }
+
+    fn poll_dns(&mut self, b: &mut Browser) {
+        let Some((host, port)) = master_host() else {
+            return;
+        };
+        match self.dns_phase {
+            DnsPhase::PendingStart => match dns::start(host) {
+                Ok(true) => {
+                    self.dns_phase = DnsPhase::Running;
+                    if b.scan.master.is_none() {
+                        b.notice = Some("RESOLVING SERVER ADDRESS");
+                    }
+                    let mut line = halo_prof::StackBuf::<128>::new();
+                    let _ = write!(line, "browser dns start host={host}:{port}");
+                    trace_inet(false, line.as_str());
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    self.dns_phase = DnsPhase::Done;
+                    if b.scan.master.is_none() {
+                        b.notice = Some("DNS FAILED - SQUARE TO RETRY");
+                    }
+                }
+            },
+            DnsPhase::Running => match dns::poll() {
+                dns::Status::Running => {
+                    if b.scan.master.is_none() {
+                        b.notice = Some("RESOLVING SERVER ADDRESS");
+                    }
+                }
+                dns::Status::Resolved(ip) => {
+                    self.dns_phase = DnsPhase::Done;
+                    let addr = Addr::new(ip, port);
+                    if b.scan.master != Some(addr) {
+                        b.scan.master = Some(addr);
+                        write_cached_master(host, port, ip);
+                        b.scan.reset();
+                    }
+                    b.notice = None;
+                    let mut line = halo_prof::StackBuf::<128>::new();
+                    let _ = write!(line, "browser dns ok {host}:{port} -> {ip}");
+                    trace_inet(false, line.as_str());
+                }
+                dns::Status::Failed => {
+                    self.dns_phase = DnsPhase::Done;
+                    if b.scan.master.is_some() {
+                        trace_inet(false, "browser dns failed; using cached master");
+                        b.notice = None;
+                    } else {
+                        b.notice = Some("DNS FAILED - SQUARE TO RETRY");
+                    }
+                }
+                dns::Status::Idle => {
+                    self.dns_phase = DnsPhase::PendingStart;
+                }
+            },
+            DnsPhase::NotNeeded | DnsPhase::Done => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -225,15 +372,24 @@ impl Driver {
                 b.scan.saved = saved_server()
                     .map(|s| Addr::new(s.ip.into(), s.port))
                     .filter(|a| wire::valid(*a));
-                if let Some(session) = &self.0 {
+                if let Some(session) = &mut self.0 {
                     if session.socket.is_some() {
                         b.notice = None;
+                        if master_host().is_some() && session.dns_phase == DnsPhase::Done {
+                            session.dns_phase = DnsPhase::PendingStart;
+                        }
                     }
                 } else {
+                    let dns_phase = if master_host().is_some() {
+                        DnsPhase::PendingStart
+                    } else {
+                        DnsPhase::NotNeeded
+                    };
                     self.0 = Some(Session {
                         stack: InetStack::open(&cfg, make_client_id(now))?,
                         since: now,
                         socket: None,
+                        dns_phase,
                         traced_sends: 0,
                         traced_recvs: 0,
                         traced_recv_err: false,

@@ -5,6 +5,7 @@
 //! non-blocking on the 30 Hz main loop so `[O] CANCEL` and `HOME` always respond.
 
 mod policy;
+mod dns;
 pub mod browser;
 use policy::Association;
 use crate::adhoc::{abi, group_name, Error};
@@ -45,8 +46,23 @@ static mut WARM_INET_MOD: bool = false;
 static mut WARM_NET: bool = false;
 static mut WARM_INET: bool = false;
 static mut WARM_APCTL: bool = false;
+static mut WARM_RESOLVER: bool = false;
 // Track the profile we actually requested, including auto-selection fallbacks.
 static mut WARM_PROFILE: i32 = 0;
+
+pub(super) fn ensure_resolver() -> Result<(), Error> {
+    unsafe {
+        if !WARM_RESOLVER {
+            let rc = sys::sceNetResolverInit();
+            trace_inet_rc("sceNetResolverInit", rc);
+            if rc < 0 {
+                return Err(Error::Sdk("resolver", rc));
+            }
+            WARM_RESOLVER = true;
+        }
+    }
+    Ok(())
+}
 
 unsafe fn connect_profile(index: i32) -> i32 {
     let rc = sys::sceNetApctlConnect(index);

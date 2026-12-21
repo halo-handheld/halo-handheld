@@ -11,6 +11,84 @@ pub const MAX_PACKET: usize = HEADER + LIMIT * ROW;
 pub const REGIONS: [&str; 8] = [
     "LAN", "US-EAST", "US-WEST", "US-CENT", "EU-WEST", "EU-EAST", "AP-EAST", "SA-EAST",
 ];
+pub const DEFAULT_MASTER_HOST: &str = "master.pocketce.win";
+pub const DEFAULT_MASTER_PORT: u16 = 27450;
+
+/// Parsed directory target from `master.txt` (either a raw IPv4 address or a DNS hostname).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Endpoint<'a> {
+    Addr(SocketAddrV4),
+    Host { host: &'a str, port: u16 },
+}
+
+pub fn valid_hostname(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return false;
+    }
+    let mut label_len = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            if label_len == 0 || bytes[i - 1] == b'-' {
+                return false;
+            }
+            label_len = 0;
+            continue;
+        }
+        let ok = b.is_ascii_alphanumeric() || b == b'-';
+        if !ok || (label_len == 0 && b == b'-') {
+            return false;
+        }
+        label_len += 1;
+        if label_len > 63 {
+            return false;
+        }
+    }
+    label_len > 0 && bytes[bytes.len() - 1] != b'-'
+}
+
+/// Parses `ip:port`, `host:port`, `ip`, or `host` using `default_port` when omitted.
+pub fn parse_endpoint(input: &str, default_port: u16) -> Option<Endpoint<'_>> {
+    let s = input.trim();
+    if s.is_empty() || s.bytes().any(|b| b <= 32 || b >= 127) {
+        return None;
+    }
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.contains(':') {
+                return None;
+            }
+            let port: u16 = p.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, port)
+        }
+        None => {
+            if default_port == 0 {
+                return None;
+            }
+            (s, default_port)
+        }
+    };
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        let addr = SocketAddrV4::new(ip, port);
+        return valid(addr).then_some(Endpoint::Addr(addr));
+    }
+    valid_hostname(host).then_some(Endpoint::Host { host, port })
+}
+
+/// Parses a `master_cache.txt` line formatted as `<host>:<port>=<ipv4>`.
+pub fn parse_cache_entry(line: &str, host: &str, port: u16) -> Option<SocketAddrV4> {
+    let (key, value) = line.trim().split_once('=')?;
+    let (cached_host, cached_port) = key.rsplit_once(':')?;
+    if !cached_host.eq_ignore_ascii_case(host) || cached_port.parse::<u16>().ok()? != port {
+        return None;
+    }
+    let ip: Ipv4Addr = value.trim().parse().ok()?;
+    let addr = SocketAddrV4::new(ip, port);
+    valid(addr).then_some(addr)
+}
 
 /// One build switch across every target. Runtime switches can only disable it.
 pub const ENABLED: bool = match option_env!("HALO_DISCOVERY") {
@@ -252,5 +330,74 @@ mod tests {
         }
         assert!(decode(&buf[..MAX_PACKET - 1]).is_none());
         assert!(disabled(" OFF\n") && disabled("0") && !disabled("1"));
+    }
+
+    #[test]
+    fn endpoint_and_cache_parsing_accepts_ip_host_and_rejects_bad_input() {
+        assert_eq!(
+            parse_endpoint("198.51.100.10:27450\n", DEFAULT_MASTER_PORT),
+            Some(Endpoint::Addr("198.51.100.10:27450".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_endpoint("master.pocketce.win", DEFAULT_MASTER_PORT),
+            Some(Endpoint::Host {
+                host: "master.pocketce.win",
+                port: 27450,
+            })
+        );
+        assert_eq!(
+            parse_endpoint("MASTER.POCKETCE.WIN:28000", DEFAULT_MASTER_PORT),
+            Some(Endpoint::Host {
+                host: "MASTER.POCKETCE.WIN",
+                port: 28000,
+            })
+        );
+        for bad in [
+            "",
+            "   ",
+            "0.0.0.0:27450",
+            "224.0.0.1:27450",
+            "master.pocketce.win:0",
+            "master.pocketce.win:99999",
+            "-bad.pocketce.win",
+            "bad-.pocketce.win",
+            "bad..pocketce.win",
+            "bad host.win",
+            "a:b:c",
+        ] {
+            assert_eq!(parse_endpoint(bad, DEFAULT_MASTER_PORT), None, "accepted {bad:?}");
+        }
+        assert_eq!(
+            parse_cache_entry(
+                "master.pocketce.win:27450=198.51.100.42\n",
+                "master.pocketce.win",
+                27450
+            ),
+            Some("198.51.100.42:27450".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cache_entry(
+                "other.example.com:27450=198.51.100.42",
+                "master.pocketce.win",
+                27450
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cache_entry(
+                "master.pocketce.win:27451=198.51.100.42",
+                "master.pocketce.win",
+                27450
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cache_entry(
+                "master.pocketce.win:27450=0.0.0.0",
+                "master.pocketce.win",
+                27450
+            ),
+            None
+        );
     }
 }

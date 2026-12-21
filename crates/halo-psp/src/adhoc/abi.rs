@@ -57,6 +57,7 @@ unsafe extern "C" {
     static __sceNetInetSetsockopt_stub: u8;
     static __sceNetInetSendto_stub: u8;
     static __sceNetInetRecvfrom_stub: u8;
+    static __sceNetResolverStartNtoA_stub: u8;
     fn halo_net_i5(a: u32, b: u32, c: u32, d: u32, e: u32, stub: *const u8) -> i32;
     fn halo_net_i7(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, stub: *const u8) -> i32;
 }
@@ -138,4 +139,24 @@ pub unsafe fn sceNetInetRecvfrom(sock: i32, data: *mut c_void, len: usize, flags
                                  from: *mut psp::sys::sockaddr, size: *mut u32) -> i32 {
     unsafe { halo_net_i7(sock as u32, data as u32, len as u32, flags as u32, from as u32,
                           size as u32, 0, &raw const __sceNetInetRecvfrom_stub) }
+}
+
+/// 5-argument DNS resolver import requires the dual MIPS-EABI + o32 trampoline.
+pub unsafe fn sceNetResolverStartNtoA(
+    rid: i32,
+    hostname: *const u8,
+    addr: *mut psp::sys::in_addr,
+    timeout: u32,
+    retry: i32,
+) -> i32 {
+    unsafe {
+        halo_net_i5(
+            rid as u32,
+            hostname as u32,
+            addr as u32,
+            timeout,
+            retry as u32,
+            &raw const __sceNetResolverStartNtoA_stub,
+        )
+    }
 }
