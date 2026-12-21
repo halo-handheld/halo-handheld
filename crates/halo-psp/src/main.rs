@@ -1569,6 +1569,8 @@ unsafe fn psp_main_inner() {
     // Show confirmation for one complete display frame before blocking on Memory Stick I/O.
     let mut last_lobby = "OFF";
     let mut queued_launch: Option<u8> = None;
+    let mut profile_preview_ticks: u32 = 0;
+    let mut profile_spartan_tried: bool = false;
     loop {
         // --- 1. 30 Hz Simulation Tick (Steps 2.1 - 2.9), timed by cpu_sim_ms ---
         let _ = sys::scePowerTick(sys::PowerTick::All);
@@ -1647,6 +1649,36 @@ unsafe fn psp_main_inner() {
             save_profile_bin(menu.profile, menu.emblem);
             hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
             hud::set_mp_local_emblem(menu.emblem);
+        }
+        // CP-6: Lazy-load MP Spartan shared.hpak cleanly between frames when opening PlayerProfile.
+        if menu.screen == MenuScreen::PlayerProfile
+            && !shared_assets.has_spartan()
+            && !profile_spartan_tried
+            && !shared_buf_ptr.is_null()
+        {
+            profile_spartan_tried = true;
+            if ge_in_flight {
+                sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                ge_in_flight = false;
+            }
+            let slice = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
+            let preview_paths: &[&[u8]] = &[
+                b"ms0:/PSP/GAME/HALO/packs/beavercreek/shared.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/bloodgulch/shared.hpak\0",
+                b"ms0:/PSP/GAME/HALO/packs/hangemhigh/shared.hpak\0",
+            ];
+            if let Some((n, _)) = try_load_file(preview_paths, slice) {
+                shared_ptr = shared_buf_ptr as *const u8;
+                shared_len = n;
+                shared_assets = models::SharedAssets::init_with_slab(
+                    shared_buf_ptr,
+                    n,
+                    mission_vram_ptr,
+                    boot_shared_cap,
+                    fp_pack_ok,
+                );
+                sys::sceKernelDcacheWritebackAll();
+            }
         }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
@@ -4479,6 +4511,17 @@ unsafe fn psp_main_inner() {
                     world.script_vm.mission_ticks,
                     if !world.hs_vm.objective_str().is_empty() { world.hs_vm.objective_str() } else { world.script_vm.current_objective_text() },
                 );
+                if menu.screen == MenuScreen::PlayerProfile {
+                    profile_preview_ticks = profile_preview_ticks.wrapping_add(1);
+                    let prev_yaw = 0.35 + (profile_preview_ticks as f32) * 0.024;
+                    let prev_phase = (profile_preview_ticks as f32) * (1.0 / 30.0);
+                    triangles_drawn += shared_assets.draw_profile_spartan_preview(
+                        menu.profile.ffa_color,
+                        prev_yaw,
+                        prev_phase,
+                        &mut texture_changes,
+                    );
+                }
             }
         }
         let sim_w = player.weapons[player.active_weapon as usize];

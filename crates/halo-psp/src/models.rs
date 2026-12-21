@@ -1817,6 +1817,13 @@ impl SharedAssets {
         models.iter().find(|m| m.model_id == id as u32)
     }
 
+    pub fn has_spartan(&self) -> bool {
+        let Some(bytes) = self.bytes() else { return false };
+        let Some(hdr) = parse_shared_header(bytes) else { return false };
+        let Some(models) = shared_models(bytes, hdr) else { return false };
+        models.iter().any(|m| m.model_id == 14)
+    }
+
     unsafe fn bind_texture(
         &self,
         bytes: &[u8],
@@ -4832,5 +4839,245 @@ impl SharedAssets {
         sys::sceGuEnable(GuState::CullFace);
         sys::sceGuTexScale(1.0, 1.0);
         Some(tris)
+    }
+
+    /// CP-6: Render a live slowly rotating 3D Spartan on the right half of `MenuScreen::PlayerProfile`,
+    /// tinted live with `armor_color` CLUT (`(color % MP_COLOR_COUNT) + 1`).
+    pub unsafe fn draw_profile_spartan_preview(
+        &self,
+        armor_color: u8,
+        yaw: f32,
+        phase: f32,
+        tex_changes: &mut u32,
+    ) -> u32 {
+        let Some(bytes) = self.bytes() else { return 0 };
+        let Some(hdr) = parse_shared_header(bytes) else { return 0 };
+        let Some(models) = shared_models(bytes, hdr) else { return 0 };
+        let Some(m) = models.iter().find(|m| m.model_id == 14) else { return 0 };
+        let Some(parts) = model_parts(bytes, m) else { return 0 };
+        let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
+
+        let team_clut: u8 = (armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1;
+        let nodes = model_nodes(bytes, m).unwrap_or(&[]);
+        let anims = model_anims(bytes, m).unwrap_or(&[]);
+        let ncnt = nodes.len().min(MAX_SKEL_NODES);
+        let m_norm = Mat4::from_translation(Vec3::new(m.center[0], m.center[1], m.center[2]))
+            .mul(&Mat4::from_scale(Vec3::new(m.scale[0], m.scale[1], m.scale[2])));
+        let inv_m_scale = [
+            1.0 / m.scale[0].max(1e-4),
+            1.0 / m.scale[1].max(1e-4),
+            1.0 / m.scale[2].max(1e-4),
+        ];
+
+        // Compute smooth looping idle skeleton pose for the preview Spartan.
+        let mut bone_mats = [IDENT_PSP_MAT; MAX_SKEL_NODES];
+        let mut has_anim_pose = false;
+        if ncnt > 0 && !anims.is_empty() {
+            let mut bind_l = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+            let mut bind_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+            let mut bind_inv = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+            for n in 0..ncnt {
+                let bn = &nodes[n];
+                let bl = RigidPose { rot: q_conj(bn.rot), pos: bn.pos };
+                bind_l[n] = bl;
+                bind_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                    pose_mul(bind_g[bn.parent as usize], bl)
+                } else {
+                    bl
+                };
+                bind_inv[n] = pose_inv(bind_g[n]);
+            }
+            if let Some(clip) = anims
+                .iter()
+                .find(|c| c.clip_kind == pack_format::ANIM_CLIP_IDLE)
+                .or_else(|| anims.first())
+            {
+                if let Some(poses) = anim_clip_poses(bytes, clip) {
+                    let fcnt = (clip.frame_count as usize).max(1);
+                    let c_ncnt = clip.node_count as usize;
+                    let raw_f = phase * 30.0;
+                    let f_mod = raw_f - ((raw_f as u32 / fcnt as u32) as f32) * (fcnt as f32);
+                    let f0 = (f_mod as usize) % fcnt;
+                    let f1 = (f0 + 1) % fcnt;
+                    let frac = (f_mod - (f0 as f32)).clamp(0.0, 1.0);
+                    let p0_base = f0 * c_ncnt;
+                    let p1_base = f1 * c_ncnt;
+                    const INV_32767: f32 = 1.0 / 32767.0;
+                    let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                    for n in 0..ncnt {
+                        let bn = &nodes[n];
+                        let al = if n < c_ncnt && p0_base + n < poses.len() && p1_base + n < poses.len() {
+                            let p0 = &poses[p0_base + n];
+                            let p1 = &poses[p1_base + n];
+                            let q0 = q_conj([
+                                p0.rot[0] as f32 * INV_32767,
+                                p0.rot[1] as f32 * INV_32767,
+                                p0.rot[2] as f32 * INV_32767,
+                                p0.rot[3] as f32 * INV_32767,
+                            ]);
+                            let q1 = q_conj([
+                                p1.rot[0] as f32 * INV_32767,
+                                p1.rot[1] as f32 * INV_32767,
+                                p1.rot[2] as f32 * INV_32767,
+                                p1.rot[3] as f32 * INV_32767,
+                            ]);
+                            RigidPose {
+                                rot: q_nlerp(q0, q1, frac),
+                                pos: [
+                                    p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
+                                    p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
+                                    p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
+                                ],
+                            }
+                        } else {
+                            bind_l[n]
+                        };
+                        anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
+                            pose_mul(anim_g[bn.parent as usize], al)
+                        } else {
+                            al
+                        };
+                        let delta = pose_mul(anim_g[n], bind_inv[n]);
+                        bone_mats[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                    }
+                    has_anim_pose = true;
+                }
+            }
+        }
+
+        // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 64..194).
+        sys::sceGuScissor(304, 64, 460, 194);
+        sys::sceGuClearDepth(0);
+        sys::sceGuClear(sys::ClearBuffer::DEPTH_BUFFER_BIT);
+        sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 129, 156, 130);
+
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+        sys::sceGuDepthMask(0);
+        sys::sceGuEnable(GuState::CullFace);
+        sys::sceGuDisable(GuState::Fog);
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuEnable(GuState::Texture2D);
+        sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+        sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
+
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumPushMatrix();
+        sys::sceGumLoadIdentity();
+        sys::sceGumPerspective(38.0, 156.0 / 130.0, 0.20, 16.0);
+
+        sys::sceGumMatrixMode(MatrixMode::View);
+        sys::sceGumPushMatrix();
+        sys::sceGumLoadIdentity();
+        let eye = ScePspFVector3 { x: 1.44, y: 0.0, z: 0.42 };
+        let center = ScePspFVector3 { x: 0.0, y: 0.0, z: 0.36 };
+        let up = ScePspFVector3 { x: 0.0, y: 0.0, z: 1.0 };
+        sys::sceGumLookAt(&eye, &center, &up);
+
+        let preview_env = WorldLightEnv {
+            sun_dir_world: [0.68, -0.45, 0.58],
+            sun_rgb: [1.0, 0.96, 0.90],
+            spec_rgb: [1.0, 0.98, 0.92],
+            rim_rgb: [0.35, 0.58, 0.95],
+            ambient_rgb: [0.54, 0.56, 0.62],
+        };
+        setup_world_ge_lights(&preview_env, &[]);
+
+        for k in 0..8u32 {
+            sys::sceGuBoneMatrix(k, &IDENT_PSP_MAT);
+        }
+
+        let model_mat = Mat4::from_rotation_z(yaw).mul(&m_norm);
+        let psp_mat = mat4_to_psp_m(model_mat);
+        sys::sceGumMatrixMode(MatrixMode::Model);
+        sys::sceGumLoadIdentity();
+        sys::sceGumUpdateMatrix();
+        sys::sceGuSetMatrix(MatrixMode::Model, &psp_mat);
+
+        let mut bound_tex = u16::MAX;
+        let mut tris = 0u32;
+        let mut lit_on = false;
+        for part in parts {
+            let is_add = part.preset >= SurfacePreset::Additive as u8;
+            let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
+            let want_lit = has_normals && !is_add;
+            if want_lit && !lit_on {
+                set_world_model_material(14);
+                lit_on = true;
+            } else if !want_lit && lit_on {
+                sys::sceGuDisable(GuState::Lighting);
+                sys::sceGuLightMode(LightMode::SingleColor);
+                lit_on = false;
+            }
+            if is_add {
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            } else {
+                sys::sceGuDisable(GuState::Blend);
+            }
+            self.bind_texture(bytes, textures, part.texture_index, team_clut, &mut bound_tex, tex_changes);
+            let norm_flag = if has_normals { VertexType::NORMAL_8BIT } else { VertexType::empty() };
+            if (part.flags & PART_FLAG_SKINNED) != 0 && has_anim_pose {
+                if let Some((vptr, vcnt)) = shared_skinned_part_ptr(bytes, part) {
+                    let bc = (part.bone_count as usize).min(8);
+                    for k in 0..bc {
+                        let gb_idx = (part.bones[k] as usize).min(MAX_SKEL_NODES - 1);
+                        sys::sceGuBoneMatrix(k as u32, &bone_mats[gb_idx]);
+                    }
+                    let vtype = shared_weights_vtype(part)
+                        | VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | norm_flag
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D;
+                    sys::sceGuDrawArray(GuPrimitive::Triangles, vtype, vcnt as i32, ptr::null_mut(), vptr);
+                    tris += (vcnt / 3) as u32;
+                }
+            } else if let Some(verts) = model_part_lit_vertices(bytes, part) {
+                sys::sceGuDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::NORMAL_8BIT
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            } else if let Some(verts) = model_part_vertices(bytes, part) {
+                sys::sceGuDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_16BIT
+                        | VertexType::COLOR_5650
+                        | VertexType::VERTEX_16BIT
+                        | VertexType::TRANSFORM_3D,
+                    verts.len() as i32,
+                    ptr::null_mut(),
+                    verts.as_ptr() as *const c_void,
+                );
+                tris += (verts.len() / 3) as u32;
+            }
+        }
+
+        if lit_on {
+            sys::sceGuDisable(GuState::Lighting);
+            sys::sceGuLightMode(LightMode::SingleColor);
+        }
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuDepthMask(0);
+        sys::sceGuEnable(GuState::CullFace);
+        sys::sceGuTexScale(1.0, 1.0);
+        sys::sceGumMatrixMode(MatrixMode::View);
+        sys::sceGumPopMatrix();
+        sys::sceGumMatrixMode(MatrixMode::Projection);
+        sys::sceGumPopMatrix();
+        sys::sceGumMatrixMode(MatrixMode::Model);
+        sys::sceGuViewport(2048, 2048, 480, 272);
+        sys::sceGuScissor(0, 0, 480, 272);
+        tris
     }
 }
