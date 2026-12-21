@@ -33,12 +33,16 @@ jobs:
           toolchain: nightly-2026-12-01
           components: rust-src
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-psp (pinned rev)
+      - name: Shallow-clone rust-psp (skip libunwind/rustc submodule) & install cargo-psp
         run: |
-          cargo install --locked \
-            --git https://github.com/overdrivenpotato/rust-psp \
-            --rev 0aeb0b54fff77497959fc62ac4e433d382dd11d9 \
-            cargo-psp
+          set -euo pipefail
+          RUST_PSP_REV=0aeb0b54fff77497959fc62ac4e433d382dd11d9
+          git clone --depth 1 --no-checkout --filter=blob:none https://github.com/overdrivenpotato/rust-psp.git "$RUNNER_TEMP/rust-psp"
+          git -C "$RUNNER_TEMP/rust-psp" fetch --depth 1 origin "$RUST_PSP_REV"
+          git -C "$RUNNER_TEMP/rust-psp" checkout --quiet "$RUST_PSP_REV"
+          cargo install --locked --path "$RUNNER_TEMP/rust-psp/cargo-psp"
+          mkdir -p .cargo
+          printf '\n[patch."https://github.com/overdrivenpotato/rust-psp"]\npsp = { path = "%s/rust-psp/psp" }\n' "$RUNNER_TEMP" >> .cargo/config.toml
       - name: Build halo-psp (profiler on)
         run: ./tools/build-eboot.sh --release
       - name: Build halo-psp (profiler off, verify no profiler symbols)
