@@ -16,6 +16,7 @@
 *.flac
 packs/
 dist/
+releases/
 maps/
 .DS_Store
 harness_out/
