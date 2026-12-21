@@ -74,6 +74,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-01
+      - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
       - name: Build halo-server & halo-directory (linux-amd64)
         run: |
@@ -126,7 +127,6 @@ jobs:
             --notes-file release-notes.md \
             ${PRERELEASE_FLAG}
       - name: Post sanitized announcement to Discord (optional)
-        if: ${{ secrets.DISCORD_RELEASE_WEBHOOK != '' }}
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
           TAG: ${{ github.ref_name }}
@@ -134,6 +134,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, urllib.request
+          webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
+          if not webhook_url:
+              print("DISCORD_RELEASE_WEBHOOK not set; skipping Discord post.")
+              raise SystemExit(0)
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
           notes = open("release-notes.md", encoding="utf-8").read().strip()
@@ -144,7 +148,7 @@ jobs:
           if len(content) > 1950:
               content = content[:1940] + "\n..."
           req = urllib.request.Request(
-              os.environ["WEBHOOK_URL"],
+              webhook_url,
               data=json.dumps({"content": content}).encode("utf-8"),
               headers={"Content-Type": "application/json", "User-Agent": "halo-handheld-release"},
               method="POST",
