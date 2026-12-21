@@ -303,7 +303,7 @@ impl<B: Backend> Network<B> {
                 menu.open_browser();
             }
         } else {
-            menu.cursor = if side == Seat::Host { 1 } else { 2 };
+            menu.cursor = if side == Seat::Host { 2 } else { 3 };
         }
         menu.network = Some(Display::new(side, self.playable));
         if let Some(message) = error {

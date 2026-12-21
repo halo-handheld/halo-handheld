@@ -30,7 +30,7 @@ impl MenuState {
     pub(super) fn leave_lobby(&mut self) {
         self.room = None;
         self.screen = MenuScreen::MultiplayerHome;
-        self.cursor = 1;
+        self.cursor = 2;
         self.status_ticks = 0;
         self.last_sfx = MenuSfx::Back;
     }

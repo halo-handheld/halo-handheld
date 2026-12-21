@@ -47,6 +47,7 @@ pub enum MenuScreen {
     DifficultySelect,
     PauseMenu,
     ControlsMenu,
+    ControlsSubmenu,
     Scoreboard,
     QuickChat,
 }
@@ -89,11 +90,14 @@ pub const REMAPPABLE_ACTIONS: [Action; 10] = [
     Action::Flashlight,
 ];
 
-/// Controls screen rows:
+/// Settings hub rows:
+/// 0: Controls | 1: Wi-Fi Profile | 2: Debug Metrics Overlay & Log | 3: Save & Back
+pub const SETTINGS_ROW_COUNT: usize = 4;
+
+/// Controls submenu rows:
 /// 0: Preset | 1: Aim Assist | 2: Sensitivity | 3: Invert Y | 4: Crouch Mode |
-/// 5..14: 10 Remappable Actions | 15: Wi-Fi Profile | 16: Debug Metrics Overlay & Log |
-/// 17: Reset to Preset | 18: Save & Back
-pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 4;
+/// 5..14: 10 Remappable Actions | 15: Reset to Preset | 16: Save & Back
+pub const CONTROLS_ROW_COUNT: usize = 5 + REMAPPABLE_ACTIONS.len() + 2;
 
 /// Shared directional repeat and button edges. Each screen owner chooses
 /// which of these edges are confirmations.
@@ -240,7 +244,7 @@ impl MenuState {
             | MenuScreen::MultiplayerSelect
             | MenuScreen::MultiplayerSetup
             | MenuScreen::DifficultySelect => true,
-            MenuScreen::MissionSelect | MenuScreen::ControlsMenu => {
+            MenuScreen::MissionSelect | MenuScreen::ControlsMenu | MenuScreen::ControlsSubmenu => {
                 self.return_screen != MenuScreen::PauseMenu
             }
             MenuScreen::None | MenuScreen::PauseMenu | MenuScreen::Scoreboard | MenuScreen::QuickChat => false,
@@ -327,7 +331,8 @@ impl MenuState {
                     7
                 }
             }
-            MenuScreen::ControlsMenu => CONTROLS_ROW_COUNT,
+            MenuScreen::ControlsMenu => SETTINGS_ROW_COUNT,
+            MenuScreen::ControlsSubmenu => CONTROLS_ROW_COUNT,
             MenuScreen::Scoreboard => 1,
             MenuScreen::QuickChat => QUICK_CHAT_MESSAGES.len() + 1,
         }
@@ -531,7 +536,7 @@ impl MenuState {
             }
             MenuScreen::DedicatedServer | MenuScreen::AdHocLobby => {} // handled before the generic menu cursor
             MenuScreen::MultiplayerHome => {
-                if confirm && self.cursor == 4 && !back {
+                if confirm && self.cursor == 1 && !back {
                     self.screen = MenuScreen::DedicatedServer;
                     self.cursor = 0;
                     if self.server.browser.enabled {
@@ -547,15 +552,15 @@ impl MenuState {
                     self.screen = MenuScreen::MultiplayerSelect;
                     self.cursor = 0;
                     self.last_sfx = MenuSfx::Forward;
-                } else if confirm && self.cursor == 3 {
+                } else if confirm && self.cursor == 4 {
                     self.screen = MenuScreen::PlayerProfile;
                     self.cursor = 0;
                     self.last_sfx = MenuSfx::Forward;
                 } else if pressed & btn::CROSS != 0 {
                     match self.cursor {
-                        1 | 2 if self.network.is_some() => self.begin_network(self.cursor == 1),
-                        1 => self.open_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] }),
-                        2 => {
+                        2 | 3 if self.network.is_some() => self.begin_network(self.cursor == 2),
+                        2 => self.open_lobby(pack_format::InputTick { buttons, lx, ly, _pad: [0; 2] }),
+                        3 => {
                             self.set_status("JOIN UNAVAILABLE - NETWORKING PENDING");
                             self.last_sfx = MenuSfx::Error;
                         }
@@ -569,7 +574,7 @@ impl MenuState {
             MenuScreen::PlayerProfile => {
                 if back || (confirm && self.cursor == 3) {
                     self.screen = MenuScreen::MultiplayerHome;
-                    self.cursor = 3;
+                    self.cursor = 4;
                     self.last_sfx = MenuSfx::Back;
                 } else {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
@@ -885,6 +890,53 @@ impl MenuState {
                 }
                 match self.cursor {
                     0 => {
+                        if confirm {
+                            self.screen = MenuScreen::ControlsSubmenu;
+                            self.cursor = 0;
+                            self.last_sfx = MenuSfx::Forward;
+                        }
+                    }
+                    1 => {
+                        if left || right || confirm {
+                            let delta = if left { -1 } else { 1 };
+                            let cfg = &mut self.server.endpoint;
+                            cfg.ap_index = (cfg.ap_index + delta).rem_euclid(11);
+                            cfg.ap_ssid_len = 0;
+                            self.set_status("WI-FI PROFILE UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                    }
+                    2 => {
+                        if left || right || confirm {
+                            controls.debug_overlay = !controls.debug_overlay;
+                            self.set_status(if controls.debug_overlay {
+                                "DEBUG METRICS + LOG: YES"
+                            } else {
+                                "DEBUG METRICS + LOG: NO"
+                            });
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                    }
+                    _ => {
+                        if confirm {
+                            self.screen = self.return_screen;
+                            self.cursor = 0;
+                            self.set_status("SETTINGS SAVED");
+                            self.last_sfx = MenuSfx::Forward;
+                            return MenuAction::SaveControls;
+                        }
+                    }
+                }
+            }
+            MenuScreen::ControlsSubmenu => {
+                if back {
+                    self.screen = MenuScreen::ControlsMenu;
+                    self.cursor = 0;
+                    self.last_sfx = MenuSfx::Back;
+                    return MenuAction::SaveControls;
+                }
+                match self.cursor {
+                    0 => {
                         if left || right || confirm {
                             let next = match (controls.preset, left) {
                                 (ControlPreset::StickAims, false) => ControlPreset::StickMoves,
@@ -936,27 +988,6 @@ impl MenuState {
                         }
                     }
                     15 => {
-                        if left || right || confirm {
-                            let delta = if left { -1 } else { 1 };
-                            let cfg = &mut self.server.endpoint;
-                            cfg.ap_index = (cfg.ap_index + delta).rem_euclid(11);
-                            cfg.ap_ssid_len = 0;
-                            self.set_status("WI-FI PROFILE UPDATED");
-                            self.last_sfx = MenuSfx::Cursor;
-                        }
-                    }
-                    16 => {
-                        if left || right || confirm {
-                            controls.debug_overlay = !controls.debug_overlay;
-                            self.set_status(if controls.debug_overlay {
-                                "DEBUG METRICS + LOG: YES"
-                            } else {
-                                "DEBUG METRICS + LOG: NO"
-                            });
-                            self.last_sfx = MenuSfx::Cursor;
-                        }
-                    }
-                    17 => {
                         if confirm {
                             controls.apply_preset(controls.preset);
                             self.set_status("RESET TO PRESET");
@@ -965,7 +996,7 @@ impl MenuState {
                     }
                     _ => {
                         if confirm {
-                            self.screen = self.return_screen;
+                            self.screen = MenuScreen::ControlsMenu;
                             self.cursor = 0;
                             self.set_status("CONTROLS SAVED");
                             self.last_sfx = MenuSfx::Forward;
@@ -1056,6 +1087,9 @@ mod phase9_menu_tests {
     fn step_9_4_to_9_8_controls_screen_settings_remap_swap_and_start_protection() {
         let mut cfg = ControlsConfig::default_config();
         let mut m = MenuState::new(MenuScreen::ControlsMenu, 0b11, false);
+        // Row 0 in Settings is the dedicated CONTROLS button -> opens ControlsSubmenu!
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.screen, MenuScreen::ControlsSubmenu);
 
         tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(cfg.preset, ControlPreset::StickMoves);

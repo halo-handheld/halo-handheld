@@ -28,6 +28,7 @@ fn home(mask: u16) -> MenuState {
 fn host(mask: u16) -> MenuState {
     let mut m = home(mask);
     tap(&mut m, DOWN);
+    tap(&mut m, DOWN);
     tap(&mut m, CROSS);
     assert_eq!(m.screen, MenuScreen::AdHocLobby);
     assert!(m.is_frontend());
@@ -65,7 +66,7 @@ fn multiplayer_ui_leave_confirmation_preserves_offline_profile() {
     let mut cfg = ControlsConfig::default_config();
     for _ in 0..15 { assert_eq!(m.update(CROSS, &mut cfg, false), MenuAction::Stay); }
     assert_eq!(m.screen, MenuScreen::MultiplayerHome);
-    assert_eq!(m.cursor, 1);
+    assert_eq!(m.cursor, 2);
     tap(&mut m, 0);
     tap(&mut m, CROSS);
     assert!(has(&m, "1V1  /  NO BOTS"));
@@ -75,7 +76,7 @@ fn multiplayer_ui_leave_confirmation_preserves_offline_profile() {
 #[test]
 fn multiplayer_ui_join_and_missing_map_do_not_fake_a_session() {
     let mut m = home(0);
-    for b in [DOWN, CROSS] { tap(&mut m, b); }
+    for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
     assert!(has(&m, "INSTALL A MULTIPLAYER MAP FIRST"));
     for b in [DOWN, CROSS] { tap(&mut m, b); }
     assert!(has(&m, "JOIN UNAVAILABLE - NETWORKING PENDING"));
@@ -115,6 +116,7 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
     let mut m = home(BOTH);
     for _ in 0..m.row_count() { check(&m); tap(&mut m, DOWN); }
     tap(&mut m, DOWN);
+    tap(&mut m, DOWN);
     tap(&mut m, CROSS);
     for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
     for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
@@ -145,8 +147,8 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
 
     let all_maps = BOTH | (1 << HANG);
     let mut m = home(all_maps);
-    // Navigate to PLAYER PROFILE (index 3) and enter it
-    for _ in 0..3 { tap(&mut m, DOWN); }
+    // Navigate to PLAYER PROFILE (index 4) and enter it
+    for _ in 0..4 { tap(&mut m, DOWN); }
     tap(&mut m, CROSS);
     assert_eq!(m.screen, MenuScreen::PlayerProfile);
 
@@ -193,10 +195,10 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     // Set max-length 12-char host name and enter Ad Hoc Lobby
     m.set_profile(PlayerProfile::from_str_with_color("MASTER CHIEF", 5));
     tap(&mut m, CIRCLE);
-    assert_eq!((m.screen, m.cursor), (MenuScreen::MultiplayerHome, 3));
+    assert_eq!((m.screen, m.cursor), (MenuScreen::MultiplayerHome, 4));
     check(&m);
 
-    // Open Host Ad Hoc Lobby (index 1)
+    // Open Host Ad Hoc Lobby (index 2)
     tap(&mut m, UP);
     tap(&mut m, UP);
     tap(&mut m, CROSS);
@@ -230,7 +232,7 @@ fn dedicated_server_edit_address_wifi_and_return() {
     let mut menu=home(BOTH);
     let ui=std::env::var_os("HALO_TEST_PACKS").and_then(|p|
         std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).ok());
-    for key in [UP,UP,CROSS] { tap(&mut menu,key); }
+    for key in [DOWN, CROSS] { tap(&mut menu, key); }
     assert_eq!(menu.screen,MenuScreen::DedicatedServer);
     if menu.server.browser.enabled {
         assert!(menu.server.browser.open && has(&menu, "SERVER BROWSER"));
@@ -270,11 +272,11 @@ fn dedicated_server_edit_address_wifi_and_return() {
     assert!(has(&menu, "65535"));
     check_layout(&menu,ui.as_deref());
     tap(&mut menu,CIRCLE);
-    assert_eq!((menu.screen,menu.cursor),(MenuScreen::MultiplayerHome,4));
+    assert_eq!((menu.screen,menu.cursor),(MenuScreen::MultiplayerHome,1));
     check_layout(&menu,ui.as_deref());
-    // Wi-Fi profile is configured in Controls & Settings (row 15).
+    // Wi-Fi profile is configured in Settings (row 1).
     menu.screen = MenuScreen::ControlsMenu;
-    menu.cursor = 15;
+    menu.cursor = 1;
     tap(&mut menu, LEFT);
     assert_eq!(menu.server.endpoint.ap_index, 10);
     tap(&mut menu, RIGHT);
@@ -288,14 +290,14 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     let mut menu = home(BOTH);
     assert_eq!(menu.server.browser.enabled, wire::ENABLED);
     menu.server.browser.enabled = false;
-    for key in [UP, UP, CROSS] { tap(&mut menu, key); }
+    for key in [DOWN, CROSS] { tap(&mut menu, key); }
     tap(&mut menu, TRIANGLE);
     assert!(!menu.server.browser.open && !menu.server.browser.refresh);
     assert!(!has(&menu, "[TRIANGLE] BROWSE"));
     assert!(has(&menu, "SAVE AND FIND MATCH"));
     menu.server.browser.enabled = true;
     tap(&mut menu, CIRCLE);
-    assert_eq!((menu.screen, menu.cursor), (MenuScreen::MultiplayerHome, 4));
+    assert_eq!((menu.screen, menu.cursor), (MenuScreen::MultiplayerHome, 1));
     tap(&mut menu, CROSS);
     assert!(menu.server.browser.open && has(&menu, "SERVER BROWSER"));
     let b = &mut menu.server.browser;

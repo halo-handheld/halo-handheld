@@ -56,6 +56,7 @@ impl<'a> Console<'a> {
 
     fn start(&mut self, host: bool) {
         self.tap(DOWN);
+        self.tap(DOWN);
         if !host { self.tap(DOWN); }
         assert!(calls().is_empty());
         self.frame(CROSS);
@@ -133,7 +134,7 @@ fn mp06d_host_duel_ready_guard_and_exit_keep_offline_settings() {
     ui.frame(CROSS);
     ui.frame(CROSS);
     assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
-    assert_eq!(ui.menu.cursor, 1);
+    assert_eq!(ui.menu.cursor, 2);
     assert_eq!((ui.menu.mp_config, ui.menu.pending_mission_id, ui.menu.selected_difficulty), profile);
     assert_eq!(card(|c| c.reads), reads);
     assert!(calls().ends_with(&CLEAN));
@@ -172,7 +173,7 @@ fn mp06d_join_rechecks_player_confirms_offer_once_then_cancels() {
     ui.tap(DOWN);
     ui.tap(CROSS);
     assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
-    assert_eq!(ui.menu.cursor, 2);
+    assert_eq!(ui.menu.cursor, 3);
     assert_eq!(Packet::decode(&sent()).unwrap().message, Message::Leave);
     assert!(calls().ends_with(&CLEAN));
 }
@@ -182,6 +183,7 @@ fn mp06d_cancel_before_card_read_and_during_scan_then_retry_without_rereading() 
     let _guard = setup();
     let mut scratch = Scratch::new();
     let mut ui = Console::new(&mut scratch);
+    ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(DOWN);
     ui.frame(CROSS);
@@ -202,7 +204,7 @@ fn mp06d_cancel_before_card_read_and_during_scan_then_retry_without_rereading() 
     assert!(ui.has("SCANNING FOR ROOMS"));
     assert_eq!(card(|c| c.reads), reads);
     ui.tap(CIRCLE);
-    assert_eq!(ui.menu.cursor, 2);
+    assert_eq!(ui.menu.cursor, 3);
 }
 
 #[test]
@@ -225,6 +227,7 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
     let mut scratch = Scratch::new();
     let mut ui = Console::new(&mut scratch);
     card(|c| c.files.clear());
+    ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
     assert!(ui.has("CANNOT OPEN BSP0.HPAK"));
@@ -336,6 +339,7 @@ fn mp08a_missing_start_tables_show_a_pack_error_before_wlan() {
             }
         }
     });
+    ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
     assert!(ui.has("UPDATE BSP0.HPAK STARTS"));

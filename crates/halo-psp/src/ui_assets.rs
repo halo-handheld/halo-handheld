@@ -373,7 +373,7 @@ pub unsafe fn render_ui_ringworld(frame_tick: u32, screen: MenuScreen) -> (u32, 
     let (screen_ox, screen_oy, screen_oz, target_bias_z) = match screen {
         MenuScreen::MissionSelect => (2.2f32, -0.4f32, 1.8f32, -1.5f32),
         MenuScreen::DifficultySelect => (-1.6f32, 0.8f32, 2.4f32, 1.0f32),
-        MenuScreen::ControlsMenu => (1.2f32, 1.2f32, -1.2f32, 0.5f32),
+        MenuScreen::ControlsMenu | MenuScreen::ControlsSubmenu => (1.2f32, 1.2f32, -1.2f32, 0.5f32),
         _ => (0.0f32, 0.0f32, 0.0f32, 0.0f32),
     };
 

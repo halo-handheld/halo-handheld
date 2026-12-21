@@ -84,10 +84,10 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     let relay = menu.server.legacy_relay;
     let choices = [
         ("LOCAL PRACTICE", "PLAY OFFLINE WITH OR WITHOUT BOTS"),
+        ("SERVER BROWSER", if menu.server.browser.enabled { "BROWSE LIVE SERVERS OR JOIN BY IP" } else { "JOIN A SERVER BY IP ADDRESS" }),
         (if relay {"HOST RELAY"} else {"HOST AD HOC"}, if live { "OPEN A TWO PLAYER ROOM" } else { "SET UP A LOBBY - RADIO OFFLINE" }),
         (if relay {"JOIN RELAY"} else {"JOIN AD HOC"}, if live { "FIND A ROOM AND CHOOSE A HOST" } else { "JOIN UNAVAILABLE - NETWORKING PENDING" }),
         ("PLAYER PROFILE", "SET YOUR CALLSIGN AND DEFAULT FFA ARMOR COLOR"),
-        ("DEDICATED SERVER", if menu.server.browser.enabled { "BROWSE LIVE SERVERS OR JOIN BY IP" } else { "JOIN A SERVER BY IP ADDRESS" }),
         ("BACK", "RETURN TO MAIN MENU"),
     ];
     for (i, (label, _)) in choices.iter().enumerate() {
@@ -95,10 +95,10 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         let selected = menu.cursor == i;
         if selected { draw(Focus(51, y - 2, 429, y + 17)); }
         draw(Text(65, y, if selected { Selected } else { Label }, label));
-        if i == 1 { draw(Text(298, y, Gold, if live { "1V1" } else { "SETUP ONLY" })); }
-        if i == 2 { draw(Text(298, y, if live { Gold } else { Muted }, if live { "SCAN" } else { "UNAVAILABLE" })); }
-        if i == 4 { draw(Text(298, y, Gold, if menu.server.browser.enabled { "BROWSE" } else { "DIRECT IP" })); }
-        if i == 3 { draw(Text(298, y, Gold, menu.profile.as_str())); }
+        if i == 1 { draw(Text(298, y, Gold, if menu.server.browser.enabled { "BROWSE" } else { "DIRECT IP" })); }
+        if i == 2 { draw(Text(298, y, Gold, if live { "1V1" } else { "SETUP ONLY" })); }
+        if i == 3 { draw(Text(298, y, if live { Gold } else { Muted }, if live { "SCAN" } else { "UNAVAILABLE" })); }
+        if i == 4 { draw(Text(298, y, Gold, menu.profile.as_str())); }
     }
     let hint = if menu.status_str().is_empty() {
         choices[menu.cursor.min(choices.len() - 1)].1
@@ -647,7 +647,7 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         _ if net.side == Seat::Host => "HOST AD HOC",
         _ => "JOIN AD HOC",
     };
-    draw(Header(if net.dedicated { "DEDICATED SERVER" } else { title }));
+    draw(Header(if net.dedicated { "SERVER BROWSER" } else { title }));
     draw(Panel(28, 44, 452, 73));
     let sub = match net.page {
         Preparing => "CHECKING MAP FILES",

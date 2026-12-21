@@ -88,7 +88,7 @@ impl MenuState {
         if pressed & btn::CIRCLE != 0 {
             b.open = false;
             self.screen = crate::MenuScreen::MultiplayerHome;
-            self.cursor = 4;
+            self.cursor = 1;
             self.status_ticks = 0;
             self.last_sfx = MenuSfx::Back;
         } else if pressed & btn::SELECT != 0 {

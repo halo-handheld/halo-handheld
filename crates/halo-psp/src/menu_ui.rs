@@ -158,7 +158,7 @@ pub unsafe fn draw_menu(
                 if menu.campaign_locked { "CAMPAIGN (LOCKED)" } else { "CAMPAIGN" },
                 if menu.campaign_locked { "MISSION SELECT (LOCKED)" } else { "MISSION SELECT" },
                 "MULTIPLAYER",
-                "CONTROLS & SETTINGS",
+                "SETTINGS",
                 if menu.campaign_locked {
                     "LOAD CHECKPOINT (LOCKED)"
                 } else if menu.has_checkpoint {
@@ -676,10 +676,45 @@ pub unsafe fn draw_menu(
         }
 
         MenuScreen::ControlsMenu => {
-            draw_screen_header("CONTROLS & SETTINGS");
+            draw_screen_header("SETTINGS");
             let mut vbuf = [0u8; 20];
             let ver = halo_net::lobby::GAME_VERSION.format_str(&mut vbuf);
             draw_text_small(452 - measure_text(ver, false), 19, COL_HALO_GOLD, ver);
+            draw_halo_panel(42, 60, 438, 178);
+            let sy = 76 + (menu.cursor as i16) * 24;
+            draw_selection_bar(50, sy - 2, 430, sy + 18);
+
+            let mut wifi_buf = StackBuf::<40>::new();
+            if menu.server.endpoint.ap_index == 0 {
+                let _ = write!(wifi_buf, "WI-FI PROFILE: < AUTO >");
+            } else {
+                let _ = write!(wifi_buf, "WI-FI PROFILE: < PROFILE {} >", menu.server.endpoint.ap_index);
+            }
+            let dbg_label = if controls.debug_overlay {
+                "DEBUG METRICS & LOG: < YES >"
+            } else {
+                "DEBUG METRICS & LOG: < NO >"
+            };
+            let rows = ["CONTROLS", wifi_buf.as_str(), dbg_label, "SAVE & BACK"];
+            for (r, label) in rows.iter().enumerate() {
+                let y = 78 + (r as i16) * 24;
+                let col = if r == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_large(66, y, col, label);
+            }
+            let st = menu.status_str();
+            if !st.is_empty() {
+                draw_text_small(24, 250, COL_HALO_GOLD, st);
+            } else {
+                draw_text_small(24, 250, COL_HALO_MUTED, "[X] SELECT / TOGGLE   [L/R] CHANGE   [O] SAVE & BACK");
+            }
+        }
+
+        MenuScreen::ControlsSubmenu => {
+            draw_screen_header("CONTROLS");
             draw_halo_panel(18, 44, 462, 240);
 
             // Scrollable window of 10 rows using crisp Bungie `small_ui`
@@ -751,20 +786,6 @@ pub unsafe fn draw_menu(
                         }
                     }
                     15 => {
-                        if menu.server.endpoint.ap_index == 0 {
-                            let _ = write!(line, "WI-FI PROFILE: < AUTO >");
-                        } else {
-                            let _ = write!(line, "WI-FI PROFILE: < PROFILE {} >", menu.server.endpoint.ap_index);
-                        }
-                    }
-                    16 => {
-                        let _ = write!(
-                            line,
-                            "DEBUG METRICS & LOG: < {} >",
-                            if controls.debug_overlay { "YES" } else { "NO" }
-                        );
-                    }
-                    17 => {
                         let _ = write!(line, "RESET TO PRESET");
                     }
                     _ => {
