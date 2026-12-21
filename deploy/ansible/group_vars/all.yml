@@ -72,9 +72,10 @@ halo_lobbies:
   - name: halo-hangemhigh
     title: "US-EAST HANGEM"
     region: "us-east"
-    enabled: false
+    enabled: true
     port: 27402
     map: hangemhigh
+    rotation: "hangemhigh,beavercreek,bloodgulch"
     mode: ffa
     max_players: 6
     score_limit: 15
