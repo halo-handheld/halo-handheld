@@ -71,6 +71,14 @@ impl Client {
             self.data(socket, bytes)
         }
     }
+
+    fn cancel_midmatch_join(&mut self, socket: &UdpSocket) {
+        self.lobby.cancel_load(self.lobby.revision());
+        let _ = self.lobby.set_ready(Seat::Guest, self.lobby.revision(), false);
+        if let Ok(pkt) = self.admission.snapshot(&self.lobby) {
+            self.reply(socket, pkt);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1171,11 +1179,7 @@ impl Arena {
                     }
                 } else if let Some(st) = c.lobby.load_status() {
                     if !g.accepts_jip() {
-                        c.lobby.cancel_load(c.lobby.revision());
-                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
-                        if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
-                            c.reply(&self.socket, pkt);
-                        }
+                        c.cancel_midmatch_join(&self.socket);
                     } else if st.confirmed {
                         let prof = c.lobby.profile(Seat::Guest);
                         if let Some(r) = g.join_in_progress(st.ticket, prof.ffa_color, now) {
@@ -1189,7 +1193,8 @@ impl Arena {
                                 self.max_players
                             );
                         } else {
-                            c.lobby.cancel_load(c.lobby.revision());
+                            // No safe start. Return the waiting client to an unready lobby.
+                            c.cancel_midmatch_join(&self.socket);
                         }
                     } else if st.peer_loaded && !st.local_loaded {
                         if let Some(t) = c.lobby.take_load() {

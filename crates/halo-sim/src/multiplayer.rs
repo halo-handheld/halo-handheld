@@ -168,7 +168,7 @@ impl Starts {
     // Bit-exact match with single-opponent rating when `others.len() <= 1`.
     fn rated_multi(&self, seed: &mut u32, others: &[[f32; 3]], used_mask: u32) -> Option<usize> {
         let mut best = None;
-        let mut high = -1.0f32;
+        let mut high = 0.0f32;
         for (i, start) in self.entries[..self.len].iter().enumerate() {
             let mut rating = 1.0f32;
             if !others.is_empty() {
@@ -189,7 +189,7 @@ impl Starts {
             }
             // Compare squared scores to avoid a second square root per row.
             let score = rating * rating * roll;
-            if score > high && (score > 0.0 || best.is_none()) {
+            if score > high {
                 high = score;
                 best = Some(i);
             }
@@ -699,16 +699,6 @@ impl<'a> Duel<'a> {
         if seat >= MAX_PLAYERS || self.starts.len == 0 {
             return false;
         }
-        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
-        self.player_count = self.player_count.max(seat + 1);
-        self.active_mask |= 1 << seat;
-        self.bot_mask &= !(1 << seat);
-        if team != 0 {
-            self.team_mask |= 1 << seat;
-        } else {
-            self.team_mask &= !(1 << seat);
-        }
-        self.armor_colors[seat] = armor_color % cap;
         let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
         let mut enemy_cnt = 0usize;
         for j in 0..self.player_count {
@@ -721,13 +711,26 @@ impl<'a> Duel<'a> {
                 enemy_cnt += 1;
             }
         }
-        let idx = if let Some(seed) = self.server_seed.as_mut() {
-            self.starts.rated_multi(seed, &enemies[..enemy_cnt], 0).unwrap_or(0)
-        } else {
-            self.starts
-                .pick(seat % self.starts.len, (enemy_cnt > 0).then_some(enemies[0]))
-                .map_or(0, |(i, _)| i)
+        // Select before replacing a bot or expanding the roster. A failed join
+        // must leave both the incumbent and the next spawn roll untouched.
+        let mut seed = self.server_seed.unwrap_or(1);
+        let Some(idx) = self.starts.rated_multi(&mut seed, &enemies[..enemy_cnt], 0) else {
+            return false;
         };
+        if self.server_seed.is_some() {
+            self.server_seed = Some(seed);
+        }
+        self.world.clear_biped_vehicle_seats(seat);
+        let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
+        self.player_count = self.player_count.max(seat + 1);
+        self.active_mask |= 1 << seat;
+        self.bot_mask &= !(1 << seat);
+        if team != 0 {
+            self.team_mask |= 1 << seat;
+        } else {
+            self.team_mask &= !(1 << seat);
+        }
+        self.armor_colors[seat] = armor_color % cap;
         let mode = self.world.mp_config.mode;
         let seat_tm = seat_team(mode, seat, self.team_mask);
         let color = seat_armor_color(mode, seat, self.team_mask, &self.armor_colors);

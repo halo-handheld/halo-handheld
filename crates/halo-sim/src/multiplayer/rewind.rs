@@ -67,6 +67,13 @@ pub struct ShotHistory {
 }
 
 impl ShotHistory {
+    /// Seat reuse can look like ordinary movement when both lives have zero deaths.
+    pub fn forget_seat(&mut self, seat: usize) {
+        if let Some(track) = self.tracks.get_mut(seat) {
+            track.fill(None);
+        }
+    }
+
     fn sample_arena(
         &mut self,
         duel: &Duel<'_>,
@@ -137,5 +144,21 @@ impl Duel<'_> {
         self.active_mask = active_mask;
         let (rays, bullets) = history.sample_arena(self, ages);
         self.advance_arena_checked(inputs, rays, bullets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_player_cannot_be_hit_at_the_previous_occupants_pose() {
+        let mut history = ShotHistory::default();
+        let old = Pose { pos: [0.; 3], crouching: true, deaths: 0 };
+        history.tracks[0].fill(Some(old));
+        history.tracks[1].fill(Some(old));
+        history.forget_seat(1);
+        assert!(history.tracks[1].iter().all(Option::is_none));
+        assert!(history.tracks[0].iter().all(Option::is_some));
     }
 }

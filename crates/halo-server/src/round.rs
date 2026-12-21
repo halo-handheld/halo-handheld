@@ -336,7 +336,10 @@ impl<'a> Round<'a> {
         self.team_mask = self.duel.team_mask();
         self.bot_mask = self.duel.bot_mask();
         self.tickets[seat] = Some(ticket);
+        self.history.forget_seat(seat);
         self.inputs[seat] = Inputs::default();
+        self.idle_ticks[seat] = 0;
+        self.afk_warned[seat] = false;
         self.done[seat] = false;
         self.last_input[seat] = self.duel.world().tick_count;
         self.rewind[seat] = 4.min(MAX_REWIND);
@@ -731,6 +734,31 @@ impl<'a> Round<'a> {
 mod tests {
     use super::*;
     use halo_net::lobby::Seat;
+    #[test]
+    fn dedicated_reused_seat_starts_with_a_fresh_idle_budget() {
+        let Ok(packs) = std::env::var("HALO_TEST_PACKS") else { return };
+        let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
+        let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
+        let rules = halo_net::lobby::Rules::DUEL;
+        let mut world = halo_sim::World::new([0.; 3], 0.);
+        let duel = Duel::from_map_arena(&mut world, rules, 3, 0, 0, &bsp, &props).unwrap();
+        let ticket = |session| LoadTicket {
+            session, attempt: 1, revision: 1, round: 1, digest: 1, rules, seat: Seat::Host,
+        };
+        let mut tickets = [None; MAX_PLAYERS];
+        for i in 0..3 { tickets[i] = Some(ticket(i as u32 + 1)); }
+        let mut round = Round::new(duel, &[], 6, 3, 0, false, tickets, 123);
+        round.elapsed = COUNTDOWN_TICKS + 1;
+        round.idle_ticks[1] = 1799;
+        round.afk_warned[1] = true;
+        round.idle_ticks[2] = 500;
+        assert!(round.drop_seat(1));
+        assert_eq!(round.join_in_progress(ticket(4), 0, 100), Some(1));
+        assert_eq!(round.idle_ticks[1], 0);
+        assert!(!round.afk_warned[1]);
+        assert_eq!(round.idle_ticks[2], 500);
+    }
+
     #[test]
     fn dedicated_timing_echo_is_once_per_seat_and_early_probes_cannot_arm_play() {
         use halo_net::lobby::Rules;

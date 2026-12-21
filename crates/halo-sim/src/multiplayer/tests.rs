@@ -1844,3 +1844,52 @@ fn mp_arena_vehicles_warthog_ghost_seats_gunner_splatter_respawn_and_jip_sync() 
         "Abandoned vehicle away from base must respawn back at spawn_pos"
     );
 }
+
+#[test]
+fn dedicated_blocked_join_preserves_bot_until_a_start_is_free() {
+    let tris = floor();
+    let mut world = World::new([0.; 3], 0.);
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    let mut d = Duel::start_rows_inner(
+        &mut world, rules, 4, 0, 0, true,
+        [at(-9.), at(-3.), at(3.), at(9.)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    d.server_seed = Some(123);
+    for i in 0..4 {
+        d.world.bipeds[i].pos = d.starts.entries[i].position;
+    }
+    // A fifth player cannot take an occupied start or expand the roster.
+    assert!(!d.spawn_jip_seat(4, 1, 3));
+    assert_eq!(d.player_count(), 4);
+    assert_eq!(d.active_mask(), 15);
+    assert_eq!(d.server_seed, Some(123));
+
+    // A dead fourth player waits without adding another death on every retry.
+    d.world.bipeds[3].health = 0.;
+    d.starts.len = 3;
+    for _ in 0..RESPAWN_TICKS + 2 { d.update_life_seat(3); }
+    assert_eq!(d.humans[3].respawn, Some(0));
+    assert_eq!(d.world.bipeds[3].deaths, 1);
+    d.starts.len = 4;
+    d.update_life_seat(3);
+    assert_eq!(d.humans[3].respawn, None);
+    assert_eq!(d.world.bipeds[3].pos, d.starts.entries[3].position);
+    assert_eq!(d.world.bipeds[3].deaths, 1);
+
+    for role in 0..3 {
+        d.set_seat_bot(1, true);
+        d.world.vehicles[0].seats[role] = 1;
+        let original = d.starts.len;
+        d.starts.len = 1; // only the occupied start at seat zero remains
+        assert!(!d.spawn_jip_seat(1, 1, 3));
+        assert_eq!(d.bot_mask(), 2);
+        assert_eq!(d.world.vehicles[0].seats[role], 1);
+        d.starts.len = original;
+        assert!(d.spawn_jip_seat(1, 1, 3));
+        assert_eq!(d.bot_mask(), 0);
+        assert!(d.world.biped_vehicle(1).is_none());
+        assert_eq!(d.world.bipeds[1].pos, d.starts.entries[1].position);
+    }
+}
