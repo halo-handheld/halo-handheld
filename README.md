@@ -90,7 +90,7 @@ Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
   ```bash
   ./setup-gui.sh
   ```
-  *(On **macOS**, you can also double-click **`Setup Halo Handheld.command`**. On Linux/WSL2 if needed: `sudo apt install -y python3-tk`.)*
+  *(On **macOS**, you can also double-click **`Setup Halo Handheld.command`**. Opens cleanly in your browser — zero extra installs!)*
 - **Terminal:**
   ```bash
   ./setup.sh

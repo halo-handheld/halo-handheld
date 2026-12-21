@@ -1,512 +1,777 @@
 #!/usr/bin/env python3
-"""Beginner-friendly GUI setup tool for Halo Handheld (PSP).
+"""Zero-dependency local web GUI setup tool for Halo Handheld (PSP).
 
-Uses Python's built-in tkinter (no extra pip packages required) and reuses
-the validation and packaging helpers from tools/setup_game.py.
+Why a local web UI instead of Tkinter?
+- macOS's built-in Python 3.9 ships legacy Tk 8.5, which renders blank dark windows on modern macOS.
+- Python's built-in `http.server` + `webbrowser` works identically on macOS, Linux, and Windows/WSL2
+  with zero extra installs, zero pip packages, and a clean modern UI.
 
-Converts YOUR OWN legal original Xbox Halo: Combat Evolved (.map files, version 5)
-into PSP-ready game packs and builds EBOOT.PBP into a ready-to-copy HALO folder.
+Security:
+- Binds strictly to 127.0.0.1 on a random ephemeral port.
+- Every API call requires a random per-launch token embedded in the served page.
+
+Reuses all validation and packaging helpers from tools/setup_game.py.
+Uses YOUR OWN legal original Xbox Halo: Combat Evolved (.map files, version 5).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import platform
-import queue
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-# Allow importing sibling setup_game.py regardless of current working directory.
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 import setup_game as core  # noqa: E402
 
-try:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext, ttk
-except ImportError as exc:
-    sys.stderr.write(
-        "Tkinter (Python GUI library) is not installed on this system.\n"
-        f"Details: {exc}\n\n"
-        "To install it on Ubuntu/Debian/WSL2:\n"
-        "  sudo apt install -y python3-tk\n\n"
-        "Or just use the terminal version instead:\n"
-        "  ./setup.sh\n"
-    )
-    raise SystemExit(1)
+TOKEN = secrets.token_urlsafe(24)
 
 
-class SetupApp:
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("Halo Handheld (PSP) — Easy Setup")
-        self.root.geometry("760x720")
-        self.root.minsize(680, 620)
-
-        self.log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
-        self.worker: threading.Thread | None = None
-        self.active_proc: subprocess.Popen[str] | None = None
+class BuildState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running = False
+        self.status = "Ready. Choose your original Xbox .map folder to begin."
+        self.logs: list[str] = []
+        self.result: str = "idle"  # idle | running | ok | error | cancelled
         self.cancel_event = threading.Event()
-        self.verified_maps: dict[str, Path] = {}
+        self.active_proc: subprocess.Popen[str] | None = None
+        self.last_out_dir: str = str(core.DEFAULT_OUT)
 
-        self.mode_var = tk.StringVar(value="mp")
-        self.maps_var = tk.StringVar(value="")
-        self.out_var = tk.StringVar(value=str(core.DEFAULT_OUT))
-        self.master_var = tk.StringVar(value="")
-        self.packs_only_var = tk.BooleanVar(value=False)
-        self.psp_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="Ready. Pick your Xbox .map folder to begin.")
+    def reset_for_run(self, out_dir: str) -> None:
+        with self.lock:
+            self.running = True
+            self.status = "Starting build..."
+            self.logs = []
+            self.result = "running"
+            self.cancel_event.clear()
+            self.last_out_dir = out_dir
 
-        detected_psps = core.detect_psp_volumes()
-        if detected_psps:
-            self.psp_var.set(str(detected_psps[0]))
+    def log(self, line: str) -> None:
+        with self.lock:
+            self.logs.append(line)
+            if len(self.logs) > 2000:
+                self.logs = self.logs[-1500:]
 
-        self._build_ui()
-        self.refresh_tools()
-        self._poll_queue()
+    def set_status(self, text: str) -> None:
+        with self.lock:
+            self.status = text
 
-    def _build_ui(self) -> None:
-        pad = {"padx": 12, "pady": 6}
+    def finish(self, result: str, message: str) -> None:
+        with self.lock:
+            self.running = False
+            self.result = result
+            self.status = message
+            self.active_proc = None
+            self.logs.append(f"\n[{result.upper()}] {message}")
 
-        # Header
-        header = ttk.Frame(self.root, padding=(14, 12, 14, 4))
-        header.pack(fill="x")
-        ttk.Label(
-            header,
-            text="Halo Handheld (PSP) — Easy Setup",
-            font=("Helvetica", 18, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            header,
-            text=(
-                "Uses YOUR OWN legal original Xbox Halo: Combat Evolved (.map files, version 5). "
-                "Nothing copyrighted is downloaded or included."
-            ),
-            wraplength=710,
-            justify="left",
-        ).pack(anchor="w", pady=(2, 0))
+    def snapshot(self, since: int) -> dict:
+        with self.lock:
+            return {
+                "running": self.running,
+                "result": self.result,
+                "status": self.status,
+                "logs": self.logs[since:],
+                "next": len(self.logs),
+                "out_dir": self.last_out_dir,
+            }
 
-        # Step 1: Build Tools Status
-        tools_frame = ttk.LabelFrame(self.root, text="1. Build Tools Check", padding=10)
-        tools_frame.pack(fill="x", **pad)
-        self.tools_status_label = ttk.Label(tools_frame, text="Checking tools...", justify="left")
-        self.tools_status_label.pack(side="left", fill="x", expand=True)
-        btn_box = ttk.Frame(tools_frame)
-        btn_box.pack(side="right")
-        self.recheck_btn = ttk.Button(btn_box, text="Re-check Tools", command=self.refresh_tools)
-        self.recheck_btn.pack(side="left", padx=(0, 6))
-        self.help_btn = ttk.Button(btn_box, text="Install Help", command=self.show_install_help)
-        self.help_btn.pack(side="left")
 
-        # Step 2: Maps Folder
-        maps_frame = ttk.LabelFrame(
-            self.root,
-            text="2. Original Xbox Halo CE .map Folder (ui, beavercreek, bloodgulch, hangemhigh)",
-            padding=10,
-        )
-        maps_frame.pack(fill="x", **pad)
-        row = ttk.Frame(maps_frame)
-        row.pack(fill="x")
-        ttk.Entry(row, textvariable=self.maps_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(row, text="Browse...", command=self.browse_maps).pack(side="left", padx=(0, 6))
-        ttk.Button(row, text="Verify Maps", command=self.verify_maps).pack(side="left")
-        self.maps_status_label = ttk.Label(
-            maps_frame,
-            text="Select the folder containing your extracted Xbox .map files.",
-            wraplength=700,
-            justify="left",
-        )
-        self.maps_status_label.pack(anchor="w", pady=(6, 0))
+STATE = BuildState()
 
-        # Step 3: Options
-        opts_frame = ttk.LabelFrame(self.root, text="3. Build Options", padding=10)
-        opts_frame.pack(fill="x", **pad)
 
-        mode_row = ttk.Frame(opts_frame)
-        mode_row.pack(fill="x", pady=(0, 6))
-        ttk.Radiobutton(
-            mode_row,
-            text="Multiplayer only (~30 MB, recommended for beta)",
-            variable=self.mode_var,
-            value="mp",
-            command=self._on_mode_change,
-        ).pack(side="left", padx=(0, 16))
-        ttk.Radiobutton(
-            mode_row,
-            text="Campaign + MP (~180 MB)",
-            variable=self.mode_var,
-            value="all",
-            command=self._on_mode_change,
-        ).pack(side="left")
-
-        # Output dir
-        out_row = ttk.Frame(opts_frame)
-        out_row.pack(fill="x", pady=3)
-        ttk.Label(out_row, text="Output folder:", width=18).pack(side="left")
-        ttk.Entry(out_row, textvariable=self.out_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(out_row, text="Browse...", command=self.browse_out).pack(side="left")
-
-        # Optional master.txt
-        master_row = ttk.Frame(opts_frame)
-        master_row.pack(fill="x", pady=3)
-        ttk.Label(master_row, text="Server list (optional):", width=18).pack(side="left")
-        ttk.Entry(master_row, textvariable=self.master_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Label(master_row, text="e.g. HOST:27450").pack(side="left")
-
-        # Optional PSP copy
-        psp_row = ttk.Frame(opts_frame)
-        psp_row.pack(fill="x", pady=3)
-        ttk.Label(psp_row, text="Copy to PSP (optional):", width=18).pack(side="left")
-        ttk.Entry(psp_row, textvariable=self.psp_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(psp_row, text="Browse...", command=self.browse_psp).pack(side="left")
-
-        ttk.Checkbutton(
-            opts_frame,
-            text="Server packs only (skip building EBOOT.PBP)",
-            variable=self.packs_only_var,
-            command=self.refresh_tools,
-        ).pack(anchor="w", pady=(6, 0))
-
-        # Action Buttons
-        action_frame = ttk.Frame(self.root, padding=(12, 4))
-        action_frame.pack(fill="x")
-        self.build_btn = ttk.Button(
-            action_frame,
-            text="Build Game (EBOOT.PBP + Packs)",
-            command=self.start_build,
-        )
-        self.build_btn.pack(side="left", padx=(0, 8))
-        self.cancel_btn = ttk.Button(
-            action_frame,
-            text="Cancel",
-            command=self.cancel_build,
-            state="disabled",
-        )
-        self.cancel_btn.pack(side="left", padx=(0, 8))
-        self.open_btn = ttk.Button(
-            action_frame,
-            text="Open Output Folder",
-            command=self.open_output_folder,
-        )
-        self.open_btn.pack(side="left")
-
-        # Progress bar + status
-        prog_frame = ttk.Frame(self.root, padding=(12, 2))
-        prog_frame.pack(fill="x")
-        self.progress = ttk.Progressbar(prog_frame, mode="indeterminate")
-        self.progress.pack(fill="x")
-        ttk.Label(prog_frame, textvariable=self.status_var).pack(anchor="w", pady=(4, 0))
-
-        # Live Log
-        log_frame = ttk.LabelFrame(self.root, text="Build Log", padding=8)
-        log_frame.pack(fill="both", expand=True, **pad)
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=12, state="disabled", wrap="word")
-        self.log_text.pack(fill="both", expand=True)
-
-    def _on_mode_change(self) -> None:
-        if self.packs_only_var.get():
-            self.build_btn.configure(text="Convert Packs Only")
-        else:
-            self.build_btn.configure(text="Build Game (EBOOT.PBP + Packs)")
-        if self.maps_var.get().strip():
-            self.verify_maps(silent=True)
-
-    def refresh_tools(self) -> list[str]:
-        need_eboot = not self.packs_only_var.get()
-        missing = core.check_tools(need_eboot=need_eboot)
-        self._on_mode_change()
-        if not missing:
-            self.tools_status_label.configure(
-                text="OK — All required build tools found (Rust, cargo-psp, PSPDEV)."
-                if need_eboot
-                else "OK — Rust compiler found (ready for server packs)."
-            )
-        else:
-            names = [m.splitlines()[0] for m in missing]
-            self.tools_status_label.configure(
-                text="Missing: " + ", ".join(names) + "  (click 'Install Help' for steps)"
-            )
-        return missing
-
-    def show_install_help(self) -> None:
-        missing = core.check_tools(need_eboot=not self.packs_only_var.get())
-        if missing:
-            msg = "Please install these free tools first:\n\n" + "\n\n".join(missing)
-        else:
-            msg = "All required build tools are already installed!"
-        msg += "\n\nFull beginner guide: docs/HOW_TO_BUILD.md"
-        messagebox.showinfo("Build Tool Setup Help", msg)
-
-    def browse_maps(self) -> None:
-        chosen = filedialog.askdirectory(title="Select Folder Containing Xbox Halo CE .map Files")
-        if chosen:
-            self.maps_var.set(chosen)
-            self.verify_maps()
-
-    def browse_out(self) -> None:
-        chosen = filedialog.askdirectory(title="Select Output Folder for HALO/")
-        if chosen:
-            self.out_var.set(str(Path(chosen) / "HALO"))
-
-    def browse_psp(self) -> None:
-        chosen = filedialog.askdirectory(title="Select PSP Memory Stick Root Folder")
-        if chosen:
-            self.psp_var.set(chosen)
-
-    def verify_maps(self, silent: bool = False) -> bool:
-        raw = self.maps_var.get().strip()
-        if not raw:
-            self.maps_status_label.configure(text="Please choose your Xbox .map folder first.")
-            return False
-        maps_dir = core.clean_user_path(raw)
-        if not maps_dir.is_dir():
-            self.maps_status_label.configure(text=f"Folder does not exist: {maps_dir}")
-            return False
-
-        required = core.REQUIRED_MAPS_ALL if self.mode_var.get() == "all" else core.REQUIRED_MAPS_MP
-        found_map: dict[str, Path] = {}
-        problems: list[str] = []
-        for name in required:
-            p = core.find_map_file(maps_dir, name)
-            if p is None:
-                problems.append(f"Missing {name}.map")
-                continue
-            ok, reason = core.check_map_header(p)
-            if not ok:
-                problems.append(f"{p.name}: {reason}")
-                continue
-            found_map[name] = p
-
-        self.verified_maps = found_map
-        if problems:
-            self.maps_status_label.configure(text="Issues found:\n  - " + "\n  - ".join(problems))
-            if not silent:
-                messagebox.showwarning(
-                    "Map Check Found Issues",
-                    "Some required Xbox Halo CE (version 5) maps are missing or invalid:\n\n- "
-                    + "\n- ".join(problems)
-                    + "\n\nMake sure you are using original Xbox (v5) maps, not PC (v7).",
-                )
-            return False
-
-        self.maps_status_label.configure(
-            text=f"OK — All {len(required)} required original Xbox (v5) maps verified!"
-        )
-        return True
-
-    def _append_log(self, text: str) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", text + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def _log(self, text: str) -> None:
-        self.log_queue.put(("log", text))
-
-    def _set_status(self, text: str) -> None:
-        self.log_queue.put(("status", text))
-
-    def _poll_queue(self) -> None:
-        try:
-            while True:
-                kind, payload = self.log_queue.get_nowait()
-                if kind == "log":
-                    self._append_log(payload)
-                elif kind == "status":
-                    self.status_var.set(payload)
-                elif kind == "done":
-                    self._on_build_finished(ok=True, message=payload)
-                elif kind == "error":
-                    self._on_build_finished(ok=False, message=payload)
-        except queue.Empty:
-            pass
-        self.root.after(80, self._poll_queue)
-
-    def _run_step(self, cmd: list[str], cwd: Path | None = None) -> None:
-        if self.cancel_event.is_set():
-            raise RuntimeError("Cancelled by user.")
-        self._log("  > " + " ".join(cmd))
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd or core.ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        self.active_proc = proc
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            self._log(line.rstrip())
-            if self.cancel_event.is_set():
-                proc.terminate()
-                break
-        rc = proc.wait()
-        self.active_proc = None
-        if self.cancel_event.is_set():
-            raise RuntimeError("Cancelled by user.")
-        if rc != 0:
-            raise RuntimeError(f"Command failed (exit code {rc}): {' '.join(cmd)}")
-
-    def start_build(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            return
-        missing = self.refresh_tools()
-        if missing:
-            self.show_install_help()
-            return
-        if not self.verify_maps():
-            return
-
-        need_eboot = not self.packs_only_var.get()
-        if need_eboot and platform.system() == "Windows":
-            messagebox.showerror(
-                "Windows WSL2 Required for EBOOT.PBP",
-                "Building EBOOT.PBP requires macOS, Linux, or Windows WSL2 (Ubuntu).\n\n"
-                "Open Ubuntu (WSL2) and run ./setup-gui.sh (or ./setup.sh) inside WSL2.\n"
-                "You can still tick 'Server packs only' to cook packs on native Windows.",
-            )
-            return
-
-        self.cancel_event.clear()
-        self.build_btn.configure(state="disabled")
-        self.recheck_btn.configure(state="disabled")
-        self.cancel_btn.configure(state="normal")
-        self.progress.start(12)
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-
-        maps_files = dict(self.verified_maps)
-        mode = self.mode_var.get()
-        out_dir = core.clean_user_path(self.out_var.get() or str(core.DEFAULT_OUT))
-        master_val = self.master_var.get().strip()
-        psp_raw = self.psp_var.get().strip()
-
-        def worker() -> None:
-            try:
-                core.ensure_path_env()
-                self._set_status("Building asset converter (halo-cook)...")
-                self._log("=== Building halo-cook (first run takes a few minutes) ===")
-                self._run_step(["cargo", "build", "--release", "-p", "halo-cook"])
-                cook_bin = core.ROOT / "target" / "release" / "halo-cook"
-                if platform.system() == "Windows":
-                    cook_bin = cook_bin.with_suffix(".exe")
-
-                packs_dir = out_dir / "packs"
-                ui_out = packs_dir / "ui"
-                ui_out.mkdir(parents=True, exist_ok=True)
-
-                self._set_status("Converting menu UI pack...")
-                self._log("\n=== Converting menu UI pack (ui) ===")
-                self._run_step([str(cook_bin), str(maps_files["ui"]), "--out", str(ui_out)])
-
-                self._set_status("Converting HUD pack...")
-                self._log("\n=== Converting HUD pack (hud.hpak) ===")
-                self._run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--hud", "--out", str(ui_out)])
-
-                self._set_status("Converting first-person weapons pack (all 7 weapons)...")
-                self._log("\n=== Converting FP weapons pack (fp_weapons.hpak) ===")
-                self._run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--fp", "--out", str(ui_out)])
-
-                for name in core.MP_MAPS:
-                    self._set_status(f"Converting multiplayer map: {name}...")
-                    self._log(f"\n=== Converting MP map: {name} ===")
-                    m_out = packs_dir / name
-                    m_out.mkdir(parents=True, exist_ok=True)
-                    self._run_step([str(cook_bin), str(maps_files[name]), "--out", str(m_out)])
-                    self._run_step([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
-
-                if mode == "all":
-                    for name, extra_bsps in core.CAMPAIGN_MAPS:
-                        self._set_status(f"Converting campaign mission: {name}...")
-                        self._log(f"\n=== Converting campaign mission: {name} ===")
-                        m_out = packs_dir / name
-                        m_out.mkdir(parents=True, exist_ok=True)
-                        self._run_step([str(cook_bin), str(maps_files[name]), "--all-bsps", "--out", str(m_out)])
-                        for bsp in extra_bsps:
-                            self._run_step([str(cook_bin), str(maps_files[name]), "--bsp", str(bsp), "--out", str(m_out)])
-                        self._run_step([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
-                        self._run_step([str(cook_bin), str(maps_files[name]), "--scripts", "--out", str(m_out)])
-
-                if need_eboot:
-                    self._set_status("Building PSP game file (EBOOT.PBP)...")
-                    self._log("\n=== Building EBOOT.PBP ===")
-                    self._run_step([str(core.ROOT / "tools" / "build-eboot.sh")])
-                    built = core.ROOT / "target" / "mipsel-sony-psp" / "release" / "EBOOT.PBP"
-                    if not built.is_file():
-                        raise RuntimeError(f"Expected EBOOT.PBP at {built}, but it was not found.")
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(built, out_dir / "EBOOT.PBP")
-                    self._log(f"Copied EBOOT.PBP -> {out_dir / 'EBOOT.PBP'}")
-
-                if master_val:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / "master.txt").write_text(master_val + "\n", encoding="utf-8")
-                    self._log(f"Saved master.txt -> {out_dir / 'master.txt'}")
-
-                if psp_raw:
-                    psp_root = core.clean_user_path(psp_raw)
-                    if psp_root.is_dir():
-                        self._set_status("Copying HALO folder to PSP...")
-                        dst = core.copy_to_psp(out_dir, psp_root)
-                        self._log(f"Copied game to PSP -> {dst}")
-
-                size_mb = core.dir_size_mb(out_dir)
-                self.log_queue.put(("done", f"Done! Ready in {out_dir} ({size_mb:.1f} MB)."))
-            except Exception as exc:
-                self.log_queue.put(("error", str(exc)))
-
-        self.worker = threading.Thread(target=worker, daemon=True)
-        self.worker.start()
-
-    def cancel_build(self) -> None:
-        self.cancel_event.set()
-        proc = self.active_proc
-        if proc is not None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        self._set_status("Cancelling...")
-
-    def _on_build_finished(self, ok: bool, message: str) -> None:
-        self.progress.stop()
-        self.build_btn.configure(state="normal")
-        self.recheck_btn.configure(state="normal")
-        self.cancel_btn.configure(state="disabled")
-        self.status_var.set(message)
-        self._append_log("\n" + ("SUCCESS: " if ok else "ERROR: ") + message)
-        if ok:
-            messagebox.showinfo(
-                "Setup Complete!",
-                f"{message}\n\n"
-                "Copy the 'HALO' folder to PSP/GAME/HALO on your PSP (or PPSSPP) and launch Halo Handheld!",
-            )
-        elif not self.cancel_event.is_set():
-            messagebox.showerror("Build Failed", message)
-
-    def open_output_folder(self) -> None:
-        out_dir = core.clean_user_path(self.out_var.get() or str(core.DEFAULT_OUT))
-        out_dir.mkdir(parents=True, exist_ok=True)
-        sys_name = platform.system()
+def pick_folder_native(prompt: str) -> str:
+    """Open a native OS folder picker when available; return '' if cancelled or unsupported."""
+    sys_name = platform.system()
+    try:
         if sys_name == "Darwin":
-            subprocess.Popen(["open", str(out_dir)])
-        elif sys_name == "Windows":
-            subprocess.Popen(["explorer", str(out_dir)])
+            script = f'POSIX path of (choose folder with prompt "{prompt}")'
+            res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            return res.stdout.strip() if res.returncode == 0 else ""
+        if sys_name == "Linux":
+            if shutil.which("zenity"):
+                res = subprocess.run(
+                    ["zenity", "--file-selection", "--directory", f"--title={prompt}"],
+                    capture_output=True,
+                    text=True,
+                )
+                return res.stdout.strip() if res.returncode == 0 else ""
+            if shutil.which("kdialog"):
+                res = subprocess.run(
+                    ["kdialog", "--getexistingdirectory", str(Path.home())],
+                    capture_output=True,
+                    text=True,
+                )
+                return res.stdout.strip() if res.returncode == 0 else ""
+    except OSError:
+        return ""
+    return ""
+
+
+def open_folder_native(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        subprocess.Popen(["open", str(path)])
+    elif sys_name == "Windows":
+        subprocess.Popen(["explorer", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def check_tools_detail(need_eboot: bool) -> dict:
+    core.ensure_path_env()
+    rust_ok = shutil.which("cargo") is not None and shutil.which("rustc") is not None
+    cargo_psp_ok = shutil.which("cargo-psp") is not None
+    pspdev_ok = shutil.which("mksfo") is not None and shutil.which("pack-pbp") is not None
+    missing = core.check_tools(need_eboot=need_eboot)
+    return {
+        "ok": len(missing) == 0,
+        "tools": [
+            {"name": "Rust (cargo / rustc)", "ok": rust_ok, "required": True, "fix": "https://rustup.rs"},
+            {"name": "cargo-psp", "ok": cargo_psp_ok, "required": need_eboot, "fix": "cargo install cargo-psp"},
+            {
+                "name": "PSPDEV (mksfo / pack-pbp)",
+                "ok": pspdev_ok,
+                "required": need_eboot,
+                "fix": "https://pspdev.github.io/installation.html",
+            },
+        ],
+        "missing_text": "\n\n".join(missing),
+        "platform": platform.system(),
+    }
+
+
+def validate_maps(raw_path: str, mode: str) -> dict:
+    if not raw_path.strip():
+        return {"ok": False, "error": "Enter or pick your Xbox .map folder first.", "items": []}
+    maps_dir = core.clean_user_path(raw_path)
+    if not maps_dir.is_dir():
+        return {"ok": False, "error": f"Folder not found: {maps_dir}", "items": []}
+
+    required = core.REQUIRED_MAPS_ALL if mode == "all" else core.REQUIRED_MAPS_MP
+    items = []
+    all_ok = True
+    for name in required:
+        found = core.find_map_file(maps_dir, name)
+        if found is None:
+            items.append({"name": f"{name}.map", "ok": False, "message": "Missing"})
+            all_ok = False
+            continue
+        ok, reason = core.check_map_header(found)
+        items.append(
+            {
+                "name": found.name,
+                "ok": ok,
+                "message": "Valid Xbox v5" if ok else reason,
+            }
+        )
+        if not ok:
+            all_ok = False
+    return {"ok": all_ok, "error": "", "items": items, "resolved": str(maps_dir)}
+
+
+def run_step(cmd: list[str], cwd: Path | None = None) -> None:
+    if STATE.cancel_event.is_set():
+        raise RuntimeError("Cancelled by user.")
+    STATE.log("  > " + " ".join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd or core.ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    with STATE.lock:
+        STATE.active_proc = proc
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        STATE.log(line.rstrip())
+        if STATE.cancel_event.is_set():
+            proc.terminate()
+            break
+    rc = proc.wait()
+    with STATE.lock:
+        STATE.active_proc = None
+    if STATE.cancel_event.is_set():
+        raise RuntimeError("Cancelled by user.")
+    if rc != 0:
+        raise RuntimeError(f"Command failed (exit code {rc}): {' '.join(cmd)}")
+
+
+def build_worker(
+    maps_dir: Path,
+    mode: str,
+    out_dir: Path,
+    packs_only: bool,
+    master_val: str,
+    psp_raw: str,
+) -> None:
+    try:
+        core.ensure_path_env()
+        required = core.REQUIRED_MAPS_ALL if mode == "all" else core.REQUIRED_MAPS_MP
+        maps_files: dict[str, Path] = {}
+        for name in required:
+            found = core.find_map_file(maps_dir, name)
+            if found is None:
+                raise RuntimeError(f"Missing {name}.map in {maps_dir}")
+            ok, reason = core.check_map_header(found)
+            if not ok:
+                raise RuntimeError(f"Invalid {found.name}: {reason}")
+            maps_files[name] = found
+
+        STATE.set_status("Building asset converter (halo-cook)...")
+        STATE.log("=== Building halo-cook (first build takes a few minutes) ===")
+        run_step(["cargo", "build", "--release", "-p", "halo-cook"])
+        cook_bin = core.ROOT / "target" / "release" / "halo-cook"
+        if platform.system() == "Windows":
+            cook_bin = cook_bin.with_suffix(".exe")
+
+        packs_dir = out_dir / "packs"
+        ui_out = packs_dir / "ui"
+        ui_out.mkdir(parents=True, exist_ok=True)
+
+        STATE.set_status("Converting menu UI pack (ui)...")
+        STATE.log("\n=== Converting menu UI pack (ui) ===")
+        run_step([str(cook_bin), str(maps_files["ui"]), "--out", str(ui_out)])
+
+        STATE.set_status("Converting HUD pack (hud.hpak)...")
+        STATE.log("\n=== Converting HUD pack (hud.hpak) ===")
+        run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--hud", "--out", str(ui_out)])
+
+        STATE.set_status("Converting first-person weapons pack (all 7 weapons)...")
+        STATE.log("\n=== Converting FP weapons pack (fp_weapons.hpak) ===")
+        run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--fp", "--out", str(ui_out)])
+
+        for name in core.MP_MAPS:
+            STATE.set_status(f"Converting multiplayer map: {name}...")
+            STATE.log(f"\n=== Converting MP map: {name} ===")
+            m_out = packs_dir / name
+            m_out.mkdir(parents=True, exist_ok=True)
+            run_step([str(cook_bin), str(maps_files[name]), "--out", str(m_out)])
+            run_step([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
+
+        if mode == "all":
+            for name, extra_bsps in core.CAMPAIGN_MAPS:
+                STATE.set_status(f"Converting campaign mission: {name}...")
+                STATE.log(f"\n=== Converting campaign mission: {name} ===")
+                m_out = packs_dir / name
+                m_out.mkdir(parents=True, exist_ok=True)
+                run_step([str(cook_bin), str(maps_files[name]), "--all-bsps", "--out", str(m_out)])
+                for bsp in extra_bsps:
+                    run_step([str(cook_bin), str(maps_files[name]), "--bsp", str(bsp), "--out", str(m_out)])
+                run_step([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
+                run_step([str(cook_bin), str(maps_files[name]), "--scripts", "--out", str(m_out)])
+
+        if not packs_only:
+            STATE.set_status("Building PSP game file (EBOOT.PBP)...")
+            STATE.log("\n=== Building EBOOT.PBP ===")
+            run_step([str(core.ROOT / "tools" / "build-eboot.sh")])
+            built = core.ROOT / "target" / "mipsel-sony-psp" / "release" / "EBOOT.PBP"
+            if not built.is_file():
+                raise RuntimeError(f"Expected EBOOT.PBP at {built}, but it was not found.")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(built, out_dir / "EBOOT.PBP")
+            STATE.log(f"Copied EBOOT.PBP -> {out_dir / 'EBOOT.PBP'}")
+
+        if master_val:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "master.txt").write_text(master_val + "\n", encoding="utf-8")
+            STATE.log(f"Saved master.txt -> {out_dir / 'master.txt'}")
+
+        if psp_raw:
+            psp_root = core.clean_user_path(psp_raw)
+            if psp_root.is_dir():
+                STATE.set_status("Copying HALO folder to PSP...")
+                dst = core.copy_to_psp(out_dir, psp_root)
+                STATE.log(f"Copied game to PSP -> {dst}")
+
+        size_mb = core.dir_size_mb(out_dir)
+        STATE.finish("ok", f"All done! Ready in {out_dir} ({size_mb:.1f} MB). Copy the HALO folder to PSP/GAME/HALO.")
+    except Exception as exc:
+        if STATE.cancel_event.is_set():
+            STATE.finish("cancelled", "Build cancelled.")
         else:
-            subprocess.Popen(["xdg-open", str(out_dir)])
+            STATE.finish("error", str(exc))
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Halo Handheld (PSP) — Easy Setup</title>
+  <style>
+    :root {
+      --bg: #070d16;
+      --card: #0e1828;
+      --soft: #132136;
+      --border: #1e3554;
+      --text: #e6eef8;
+      --muted: #93abc7;
+      --cyan: #4cd2ff;
+      --cyan-dim: rgba(76, 210, 255, 0.14);
+      --green: #4ade80;
+      --green-dim: rgba(74, 222, 128, 0.14);
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-dim: rgba(248, 113, 113, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      color: var(--text);
+      background:
+        radial-gradient(ellipse 900px 360px at 50% -60px, rgba(76, 210, 255, 0.16), transparent 70%),
+        var(--bg);
+      padding: 24px 18px 48px;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+    .eyebrow {
+      display: inline-block; font-family: var(--mono); font-size: 11px; letter-spacing: 0.1em;
+      text-transform: uppercase; color: var(--cyan); background: var(--cyan-dim);
+      border: 1px solid rgba(76, 210, 255, 0.35); border-radius: 999px;
+      padding: 3px 10px; margin-bottom: 10px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px 18px; margin-bottom: 14px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.28);
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 10px;
+    }
+    .card h2 { margin: 0; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .step {
+      font-family: var(--mono); font-size: 11px; color: var(--cyan);
+      background: var(--cyan-dim); border: 1px solid rgba(76,210,255,0.35);
+      border-radius: 6px; padding: 2px 7px;
+    }
+    .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .tool {
+      background: var(--soft); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: 13px;
+    }
+    .tool.ok { border-color: rgba(74, 222, 128, 0.45); }
+    .tool.bad { border-color: rgba(248, 113, 113, 0.45); }
+    .pill {
+      display: inline-block; font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+      padding: 2px 7px; border-radius: 999px; margin-bottom: 4px;
+    }
+    .pill-ok { background: var(--green-dim); color: var(--green); }
+    .pill-bad { background: var(--red-dim); color: var(--red); }
+    .pill-opt { background: var(--amber-dim); color: var(--amber); }
+    .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+    .row label.lbl { width: 170px; font-size: 13px; color: var(--muted); }
+    input[type="text"] {
+      flex: 1; min-width: 220px; background: #070d16; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+      font-family: var(--mono); font-size: 12.5px; outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--cyan); }
+    button {
+      background: var(--soft); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 13px; font-size: 13px; font-weight: 600;
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    }
+    button:hover:not(:disabled) { border-color: var(--cyan); background: #182a45; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: #1496cc; border-color: #4cd2ff; color: #04111d;
+      padding: 10px 18px; font-size: 14px; font-weight: 700;
+    }
+    button.primary:hover:not(:disabled) { background: #4cd2ff; }
+    button.danger { border-color: rgba(248,113,113,0.5); color: var(--red); }
+    .maps-list { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+    .chip {
+      font-family: var(--mono); font-size: 11.5px; padding: 4px 9px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--soft);
+    }
+    .chip.ok { border-color: rgba(74,222,128,0.45); background: var(--green-dim); color: var(--green); }
+    .chip.bad { border-color: rgba(248,113,113,0.45); background: var(--red-dim); color: var(--red); }
+    .radios { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; font-size: 13.5px; }
+    .radios label, .chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13.5px; }
+    .status-bar {
+      font-size: 13.5px; padding: 10px 12px; border-radius: 9px;
+      background: var(--soft); border: 1px solid var(--border); margin: 10px 0;
+    }
+    .status-bar.ok { border-color: rgba(74,222,128,0.45); background: var(--green-dim); color: #bbf7d0; }
+    .status-bar.error { border-color: rgba(248,113,113,0.45); background: var(--red-dim); color: #fecaca; }
+    .status-bar.running { border-color: rgba(76,210,255,0.45); background: var(--cyan-dim); color: #dff3ff; }
+    pre.log {
+      background: #050a11; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; height: 220px; overflow: auto; font-family: var(--mono);
+      font-size: 12px; line-height: 1.45; margin: 0; white-space: pre-wrap; color: #c7d9ee;
+    }
+    .hint { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="eyebrow">Halo Handheld · Local Setup Wizard</div>
+    <h1>Build Your Own PSP Game (<code>EBOOT.PBP</code>)</h1>
+    <p class="sub">
+      Uses <strong>your own legal original Xbox Halo: Combat Evolved (v5)</strong> <code>.map</code> files.
+      Nothing copyrighted is downloaded or included. Runs privately on your computer.
+    </p>
+
+    <div class="card">
+      <div class="card-head">
+        <h2><span class="step">1</span> Build Tools Check</h2>
+        <button id="recheckBtn">Re-check Tools</button>
+      </div>
+      <div id="toolsGrid" class="tools"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2><span class="step">2</span> Original Xbox Halo CE <code>.map</code> Folder</h2>
+      </div>
+      <div class="row">
+        <input id="mapsInput" type="text" placeholder="/path/to/your/xbox/maps" />
+        <button id="browseMapsBtn">Browse…</button>
+        <button id="verifyBtn">Verify Maps</button>
+      </div>
+      <div id="mapsMsg" class="hint">Pick the folder containing <code>ui.map</code>, <code>beavercreek.map</code>, <code>bloodgulch.map</code>, and <code>hangemhigh.map</code>.</div>
+      <div id="mapsList" class="maps-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2><span class="step">3</span> Build Options</h2>
+      </div>
+      <div class="radios">
+        <label><input type="radio" name="mode" value="mp" checked /> Multiplayer only (~30 MB, recommended for beta)</label>
+        <label><input type="radio" name="mode" value="all" /> Campaign + MP (~180 MB)</label>
+      </div>
+      <div class="row">
+        <label class="lbl">Output folder</label>
+        <input id="outInput" type="text" />
+        <button id="browseOutBtn">Browse…</button>
+      </div>
+      <div class="row">
+        <label class="lbl">Server list (optional)</label>
+        <input id="masterInput" type="text" placeholder="HOST:27450 (writes master.txt)" />
+      </div>
+      <div class="row">
+        <label class="lbl">Copy to PSP (optional)</label>
+        <input id="pspInput" type="text" placeholder="Auto-detected if PSP is plugged in" />
+        <button id="browsePspBtn">Browse…</button>
+      </div>
+      <label class="chk"><input id="packsOnly" type="checkbox" /> Server packs only (skip building <code>EBOOT.PBP</code>)</label>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:4px;">
+        <button id="buildBtn" class="primary">Build Game (EBOOT.PBP + Packs)</button>
+        <button id="cancelBtn" class="danger" disabled>Cancel</button>
+        <button id="openOutBtn">Open Output Folder</button>
+      </div>
+      <div id="statusBar" class="status-bar">Ready. Choose your original Xbox .map folder to begin.</div>
+      <pre id="logBox" class="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN = "__TOKEN__";
+    let logCursor = 0;
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "X-Halo-Token": TOKEN, "Content-Type": "application/json" }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      return res.json();
+    }
+
+    function modeVal() {
+      return document.querySelector('input[name="mode"]:checked').value;
+    }
+
+    async function refreshTools() {
+      const packsOnly = document.getElementById("packsOnly").checked;
+      document.getElementById("buildBtn").textContent = packsOnly ? "Convert Packs Only" : "Build Game (EBOOT.PBP + Packs)";
+      const data = await api(`/api/tools?packs_only=${packsOnly ? 1 : 0}`);
+      const grid = document.getElementById("toolsGrid");
+      grid.innerHTML = "";
+      for (const t of data.tools) {
+        const div = document.createElement("div");
+        const cls = t.ok ? "ok" : (t.required ? "bad" : "");
+        const pillCls = t.ok ? "pill-ok" : (t.required ? "pill-bad" : "pill-opt");
+        const pillTxt = t.ok ? "OK" : (t.required ? "MISSING" : "OPTIONAL");
+        div.className = "tool " + cls;
+        div.innerHTML = `<span class="pill ${pillCls}">${pillTxt}</span><div><strong>${t.name}</strong></div>` +
+          (t.ok ? "" : `<div class="hint" style="margin-top:4px;word-break:break-word;">${t.fix}</div>`);
+        grid.appendChild(div);
+      }
+    }
+
+    async function verifyMaps() {
+      const maps = document.getElementById("mapsInput").value.trim();
+      const data = await api("/api/verify-maps", {
+        method: "POST",
+        body: JSON.stringify({ maps, mode: modeVal() }),
+      });
+      const msg = document.getElementById("mapsMsg");
+      const list = document.getElementById("mapsList");
+      list.innerHTML = "";
+      if (data.error) {
+        msg.textContent = data.error;
+        return false;
+      }
+      msg.textContent = data.ok ? "All required original Xbox (v5) maps verified!" : "Some maps are missing or incompatible (need Xbox v5, not PC v7).";
+      for (const item of data.items) {
+        const s = document.createElement("span");
+        s.className = "chip " + (item.ok ? "ok" : "bad");
+        s.textContent = `${item.ok ? "✓" : "✕"} ${item.name} — ${item.message}`;
+        list.appendChild(s);
+      }
+      return data.ok;
+    }
+
+    async function browse(targetId, promptText, suffix = "") {
+      const data = await api("/api/pick-folder", {
+        method: "POST",
+        body: JSON.stringify({ prompt: promptText }),
+      });
+      if (data.path) {
+        document.getElementById(targetId).value = data.path.replace(/\/+$/, "") + suffix;
+        if (targetId === "mapsInput") verifyMaps();
+      } else if (data.unsupported) {
+        alert("Folder picker is not available on this OS — please paste the folder path directly.");
+      }
+    }
+
+    async function poll() {
+      try {
+        const s = await api(`/api/status?since=${logCursor}`);
+        if (s.logs && s.logs.length) {
+          const box = document.getElementById("logBox");
+          box.textContent += s.logs.join("\n") + "\n";
+          box.scrollTop = box.scrollHeight;
+          logCursor = s.next;
+        }
+        const bar = document.getElementById("statusBar");
+        bar.textContent = s.status;
+        bar.className = "status-bar " + (s.result === "ok" ? "ok" : s.result === "error" ? "error" : s.running ? "running" : "");
+        document.getElementById("buildBtn").disabled = s.running;
+        document.getElementById("cancelBtn").disabled = !s.running;
+      } catch (e) {}
+      setTimeout(poll, 400);
+    }
+
+    document.getElementById("recheckBtn").onclick = refreshTools;
+    document.getElementById("packsOnly").onchange = refreshTools;
+    document.getElementById("verifyBtn").onclick = verifyMaps;
+    document.getElementById("browseMapsBtn").onclick = () => browse("mapsInput", "Select folder with original Xbox Halo CE .map files");
+    document.getElementById("browseOutBtn").onclick = () => browse("outInput", "Select output folder", "/HALO");
+    document.getElementById("browsePspBtn").onclick = () => browse("pspInput", "Select PSP Memory Stick root");
+    document.querySelectorAll('input[name="mode"]').forEach(el => el.onchange = () => {
+      if (document.getElementById("mapsInput").value.trim()) verifyMaps();
+    });
+
+    document.getElementById("buildBtn").onclick = async () => {
+      logCursor = 0;
+      document.getElementById("logBox").textContent = "";
+      const payload = {
+        maps: document.getElementById("mapsInput").value.trim(),
+        mode: modeVal(),
+        out: document.getElementById("outInput").value.trim(),
+        master: document.getElementById("masterInput").value.trim(),
+        psp: document.getElementById("pspInput").value.trim(),
+        packs_only: document.getElementById("packsOnly").checked,
+      };
+      const res = await api("/api/build", { method: "POST", body: JSON.stringify(payload) });
+      if (!res.started) {
+        const bar = document.getElementById("statusBar");
+        bar.className = "status-bar error";
+        bar.textContent = res.error || "Could not start build.";
+      }
+    };
+
+    document.getElementById("cancelBtn").onclick = () => api("/api/cancel", { method: "POST" });
+    document.getElementById("openOutBtn").onclick = () => api("/api/open-out", {
+      method: "POST",
+      body: JSON.stringify({ out: document.getElementById("outInput").value.trim() }),
+    });
+
+    (async () => {
+      const init = await api("/api/init");
+      document.getElementById("outInput").value = init.default_out;
+      if (init.detected_psp) document.getElementById("pspInput").value = init.detected_psp;
+      await refreshTools();
+      poll();
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return  # Keep terminal clean.
+
+    def _send_json(self, code: int, obj: dict) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _authed(self) -> bool:
+        return self.headers.get("X-Halo-Token") == TOKEN
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            body = HTML_PAGE.replace("__TOKEN__", TOKEN).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if not self._authed():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Unauthorized"})
+            return
+        qs = parse_qs(parsed.query)
+        if parsed.path == "/api/init":
+            psps = core.detect_psp_volumes()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "default_out": str(core.DEFAULT_OUT),
+                    "detected_psp": str(psps[0]) if psps else "",
+                },
+            )
+            return
+        if parsed.path == "/api/tools":
+            packs_only = qs.get("packs_only", ["0"])[0] == "1"
+            self._send_json(HTTPStatus.OK, check_tools_detail(need_eboot=not packs_only))
+            return
+        if parsed.path == "/api/status":
+            since = int(qs.get("since", ["0"])[0])
+            self._send_json(HTTPStatus.OK, STATE.snapshot(since))
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        if not self._authed():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Unauthorized"})
+            return
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/verify-maps":
+            body = self._read_json()
+            self._send_json(HTTPStatus.OK, validate_maps(body.get("maps", ""), body.get("mode", "mp")))
+            return
+        if parsed.path == "/api/pick-folder":
+            body = self._read_json()
+            sys_name = platform.system()
+            supported = sys_name == "Darwin" or (
+                sys_name == "Linux" and (shutil.which("zenity") is not None or shutil.which("kdialog") is not None)
+            )
+            path = pick_folder_native(body.get("prompt", "Select folder")) if supported else ""
+            self._send_json(HTTPStatus.OK, {"path": path, "unsupported": not supported})
+            return
+        if parsed.path == "/api/open-out":
+            body = self._read_json()
+            out_dir = core.clean_user_path(body.get("out") or str(core.DEFAULT_OUT))
+            open_folder_native(out_dir)
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if parsed.path == "/api/cancel":
+            STATE.cancel_event.set()
+            with STATE.lock:
+                proc = STATE.active_proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if parsed.path == "/api/build":
+            body = self._read_json()
+            with STATE.lock:
+                if STATE.running:
+                    self._send_json(HTTPStatus.CONFLICT, {"started": False, "error": "A build is already running."})
+                    return
+            packs_only = bool(body.get("packs_only", False))
+            tools = check_tools_detail(need_eboot=not packs_only)
+            if not tools["ok"]:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"started": False, "error": "Missing required build tools (see Step 1)."})
+                return
+            if not packs_only and platform.system() == "Windows":
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"started": False, "error": "Building EBOOT.PBP requires macOS, Linux, or Windows WSL2 (Ubuntu)."},
+                )
+                return
+            mode = body.get("mode", "mp")
+            v = validate_maps(body.get("maps", ""), mode)
+            if not v["ok"]:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"started": False, "error": v["error"] or "Fix missing/invalid .map files in Step 2."})
+                return
+            out_dir = core.clean_user_path(body.get("out") or str(core.DEFAULT_OUT))
+            STATE.reset_for_run(str(out_dir))
+            t = threading.Thread(
+                target=build_worker,
+                args=(
+                    Path(v["resolved"]),
+                    mode,
+                    out_dir,
+                    packs_only,
+                    (body.get("master") or "").strip(),
+                    (body.get("psp") or "").strip(),
+                ),
+                daemon=True,
+            )
+            t.start()
+            self._send_json(HTTPStatus.OK, {"started": True})
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
 
 def main() -> int:
-    root = tk.Tk()
-    SetupApp(root)
-    root.mainloop()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    print(f"Halo Handheld Setup GUI running at {url}")
+    print("Press Ctrl+C in this window to stop the setup server when you're finished.")
+    if "--no-open" not in sys.argv:
+        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nSetup GUI stopped.")
+    finally:
+        server.server_close()
     return 0
 
 

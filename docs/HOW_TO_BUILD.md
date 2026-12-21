@@ -111,7 +111,7 @@ Now run **either** the easy **GUI window** or the **Terminal script**:
 
 - **Option 1 — GUI window (point & click, recommended for beginners):**
   - **macOS:** Double-click **`Setup Halo Handheld.command`** (or run `./setup-gui.sh` in Terminal).
-  - **Linux / WSL2 (Ubuntu):** Run `./setup-gui.sh` *(if Python says Tkinter is missing, run `sudo apt install -y python3-tk` first).*
+  - **Linux / WSL2 (Ubuntu):** Run `./setup-gui.sh` (opens cleanly in your browser — no extra installs needed!).
 - **Option 2 — Terminal script:**
   ```bash
   ./setup.sh
