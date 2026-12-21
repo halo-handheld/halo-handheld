@@ -17,8 +17,10 @@ use halo_tags::{
 use pack_format::prop_pack::{
     fnv1a_lower, PackGameplayGlobals, PackObjectName, PackPropModel, PackPropPart,
     PackPropPlacement, PackPropTex, PackPropVert, PackStartingProfile, PackWeaponGlobals,
-    PropPackHeader, EQIP_SUB_AR_AMMO, EQIP_SUB_FRAG_GRENADE, EQIP_SUB_HEALTH_PACK,
-    EQIP_SUB_NEEDLER_AMMO, EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO, EQIP_SUB_ROCKET_AMMO, EQIP_SUB_SNIPER_AMMO, MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
+    PropPackHeader, EQIP_SUB_ACTIVE_CAMO, EQIP_SUB_AR_AMMO, EQIP_SUB_FRAG_GRENADE,
+    EQIP_SUB_HEALTH_PACK, EQIP_SUB_NEEDLER_AMMO, EQIP_SUB_OVERSHIELD, EQIP_SUB_PISTOL_AMMO,
+    EQIP_SUB_PLASMA_GRENADE, EQIP_SUB_ROCKET_AMMO, EQIP_SUB_SHOTGUN_AMMO, EQIP_SUB_SNIPER_AMMO,
+    MACH_SUB_BRIDGE_OR_BEAM, MACH_SUB_CRYOTUBE,
     MACH_SUB_DECOR, MACH_SUB_DOOR_AUTO, MACH_SUB_DOOR_SCRIPTED, MACH_SUB_LOOK_LIGHT,
     MACH_SUB_SHIELD_PAD, PROP_BLEND_ADDITIVE, PROP_BLEND_ALPHA_BLEND, PROP_BLEND_ALPHA_TEST,
     PROP_BLEND_OPAQUE, PROP_BLEND_SPECULAR, PROP_FLAG_LOCKED_CLOSED, PROP_FLAG_NOT_PLACED_AUTO, PROP_FLAG_SOLID_DOOR,
@@ -27,7 +29,7 @@ use pack_format::prop_pack::{
     PROP_MODEL_BILLBOARD_LAST, PROP_MODEL_LIFT_DOOR, PROP_MODEL_SKY, PROP_MODEL_VEHICLE,
     PackPropLod, MAX_PROP_LODS, PROP_PACK_MAGIC,
     PROP_PACK_VERSION, PROP_TEX_CLUT8_SWZ, PROP_TEX_RGB565, PROP_TEX_RGBA4444, WEAP_SUB_AR, WEAP_SUB_PISTOL,
-    WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_ROCKET, WEAP_SUB_SNIPER,
+    WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_ROCKET, WEAP_SUB_SHOTGUN, WEAP_SUB_SNIPER,
 };
 
 pub struct CookedPropStats {
@@ -109,6 +111,8 @@ fn classify_weapon_path(path: &str) -> u8 {
         WEAP_SUB_NEEDLER
     } else if low.contains("rocket") {
         WEAP_SUB_ROCKET
+    } else if low.contains("shotgun") {
+        WEAP_SUB_SHOTGUN
     } else {
         WEAP_SUB_AR
     }
@@ -120,8 +124,14 @@ fn classify_equipment_path(path: &str) -> u8 {
         EQIP_SUB_HEALTH_PACK
     } else if low.contains("over") || low.contains("shield") {
         EQIP_SUB_OVERSHIELD
+    } else if low.contains("camouflage") || low.contains("camo") {
+        EQIP_SUB_ACTIVE_CAMO
+    } else if low.contains("plasma") && low.contains("grenade") {
+        EQIP_SUB_PLASMA_GRENADE
     } else if low.contains("grenade") {
         EQIP_SUB_FRAG_GRENADE
+    } else if low.contains("shotgun") {
+        EQIP_SUB_SHOTGUN_AMMO
     } else if low.contains("rocket") {
         EQIP_SUB_ROCKET_AMMO
     } else if low.contains("needler") {

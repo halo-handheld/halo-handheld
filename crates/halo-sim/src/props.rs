@@ -144,6 +144,8 @@ pub(crate) fn initial_quantity(gameplay: &pack_format::prop_pack::PackGameplayGl
             (20, 60)
         } else if subtype == WEAP_SUB_ROCKET {
             (2, 4)
+        } else if subtype == WEAP_SUB_SHOTGUN {
+            (12, 36)
         } else {
             let wi = (subtype as usize).min(3);
             let wg = gameplay.weapons[wi];
@@ -156,6 +158,7 @@ pub(crate) fn initial_quantity(gameplay: &pack_format::prop_pack::PackGameplayGl
             EQIP_SUB_SNIPER_AMMO => (0, 8),
             EQIP_SUB_NEEDLER_AMMO => (0, 20),
             EQIP_SUB_ROCKET_AMMO => (0, 2),
+            EQIP_SUB_SHOTGUN_AMMO => (0, 12),
             EQIP_SUB_FRAG_GRENADE | EQIP_SUB_PLASMA_GRENADE => (0, 1),
             _ => (0, 0),
         }
@@ -163,7 +166,7 @@ pub(crate) fn initial_quantity(gameplay: &pack_format::prop_pack::PackGameplayGl
 }
 
 pub(crate) fn can_swap(player: &crate::Biped, item: &SimPickup) -> bool {
-    item.is_weapon && item.subtype <= pack_format::prop_pack::WEAP_SUB_ROCKET
+    item.is_weapon && item.subtype <= pack_format::prop_pack::WEAP_SUB_SHOTGUN
         && !player.weapons.iter().any(|w| w.kind as u8 == item.subtype)
 }
 
@@ -173,6 +176,7 @@ pub(crate) fn pickup_sound(queue: &mut crate::audio::AudioQueue, kind: u8) {
         1 => queue.push_2d(SoundId::HealthPackPickup, 0.85),
         2 => queue.push_2d(SoundId::OvershieldPickup, 0.98),
         4 => queue.push_2d(SoundId::FragThrow, 0.4),
+        7 => queue.push_2d(SoundId::ActiveCamoPickup, 0.95),
         _ => {}
     }
 }
@@ -196,6 +200,10 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
                 p.shield_delay_ticks = 0;
                 (2, 90)
             }
+            EQIP_SUB_ACTIVE_CAMO if p.active_camo_ticks < 1320 => {
+                p.active_camo_ticks = 1350; // 45s authentic Halo CE Active Camouflage
+                (7, 90)
+            }
             EQIP_SUB_FRAG_GRENADE if p.grenades < 4 => {
                 p.grenades += 1;
                 (4, 55)
@@ -204,7 +212,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
                 p.plasma_grenades += 1;
                 (6, 55)
             }
-            EQIP_SUB_AR_AMMO..=EQIP_SUB_ROCKET_AMMO => (3, 55),
+            EQIP_SUB_AR_AMMO..=EQIP_SUB_ROCKET_AMMO | EQIP_SUB_SHOTGUN_AMMO => (3, 55),
             _ => return None,
         };
         if kind != 3 {
@@ -213,7 +221,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
         }
     }
     let kind = if item.is_weapon {
-        if sub > WEAP_SUB_ROCKET { return None; }
+        if sub > WEAP_SUB_SHOTGUN { return None; }
         crate::weapon_kind_from_sub(sub)
     } else {
         match sub {
@@ -222,6 +230,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
             EQIP_SUB_SNIPER_AMMO => WeaponKind::SniperRifle,
             EQIP_SUB_NEEDLER_AMMO => WeaponKind::Needler,
             EQIP_SUB_ROCKET_AMMO => WeaponKind::RocketLauncher,
+            EQIP_SUB_SHOTGUN_AMMO => WeaponKind::Shotgun,
             _ => return None,
         }
     };
@@ -229,6 +238,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
         WeaponKind::SniperRifle => (24, EQIP_SUB_SNIPER_AMMO),
         WeaponKind::Needler => (80, EQIP_SUB_NEEDLER_AMMO),
         WeaponKind::RocketLauncher => (8, EQIP_SUB_ROCKET_AMMO),
+        WeaponKind::Shotgun => (60, EQIP_SUB_SHOTGUN_AMMO),
         _ => (gameplay.weapons[kind as usize].reserve_max,
               if kind == WeaponKind::Pistol { EQIP_SUB_PISTOL_AMMO } else { EQIP_SUB_AR_AMMO }),
     };

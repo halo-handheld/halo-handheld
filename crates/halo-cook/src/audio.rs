@@ -104,6 +104,9 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::WarthogImpact => (&[r"sound\sfx\impulse\impacts\jeep_hit_solid", r"sound\sfx\impulse\impacts\vehicle_impact"], false, false),
         SoundId::GhostEngine => (&[r"sound\sfx\vehicles\ghost_lp", r"sound\sfx\vehicles\banshee_engine"], false, true),
         SoundId::TeleporterActivate => (&[r"sound\sfx\ui\teleporter_activate", r"sound\sfx\ui\shield_charge"], false, false),
+        SoundId::ShotgunFire => (&[r"sound\sfx\weapons\shotgun\fire", r"sound\sfx\weapons\pistol\fire"], false, false),
+        SoundId::ShotgunReload => (&[r"sound\sfx\weapons\weapon_anims\shotgun_reload1_1", r"sound\sfx\weapons\pistol\reload"], false, false),
+        SoundId::ActiveCamoPickup => (&[r"sound\sfx\ui\pickup_invis", r"sound\sfx\ui\pickup_dbl_shield"], false, false),
     }
 }
 

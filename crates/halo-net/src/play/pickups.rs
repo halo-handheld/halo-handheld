@@ -52,10 +52,11 @@ impl PickupView {
                 0 => self.subtype == 0,
                 1 => self.subtype == 0,
                 2 => self.subtype == 1,
-                3 => (3..=7).contains(&self.subtype),
+                3 => (3..=7).contains(&self.subtype) || self.subtype == 9,
                 4 => self.subtype == 2,
                 5 => valid_kind(self.subtype),
                 6 => self.subtype == 8,
+                7 => self.subtype == 10,
                 _ => false,
             }
     }

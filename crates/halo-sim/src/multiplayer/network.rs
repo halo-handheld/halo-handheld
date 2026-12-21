@@ -1120,6 +1120,7 @@ impl NetworkDuel<'_> {
             b.fire_anim_ticks = p.fire_anim_ticks;
             b.hit_flash_ticks = p.hit_flash_ticks;
             b.shield_depleted_ticks = p.shield_depleted_ticks;
+            b.active_camo_ticks = if p.camo_active { 1 } else { 0 };
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;
@@ -1354,6 +1355,7 @@ impl NetworkDuel<'_> {
             b.fire_anim_ticks = p.fire_anim_ticks;
             b.hit_flash_ticks = p.hit_flash_ticks;
             b.shield_depleted_ticks = p.shield_depleted_ticks;
+            b.active_camo_ticks = if p.camo_active { 1 } else { 0 };
             b.pos = p.position;
             b.vel = p.velocity;
             b.yaw = p.yaw;
@@ -1585,6 +1587,7 @@ impl Duel<'_> {
             hit_flash_ticks: b.hit_flash_ticks, shield_depleted_ticks: b.shield_depleted_ticks,
             selected_grenade: b.selected_grenade, grenade_cd: b.grenade_cd,
             throw_anim_ticks: b.throw_anim_ticks,
+            camo_active: b.active_camo_ticks > 0,
             pickup: halo_net::play::pickups::PickupView {
                 grenades: b.grenades, plasma: b.plasma_grenades,
                 charge: b.overshield_charge_ticks, ..h.pickup

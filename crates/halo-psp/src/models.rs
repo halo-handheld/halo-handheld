@@ -233,6 +233,7 @@ struct BipedRunMeta {
     allow_extra_pass: bool,
     shield_near: bool,
     shield_phase: f32,
+    camo_alpha: u8,
 }
 
 impl BipedRunMeta {
@@ -242,6 +243,7 @@ impl BipedRunMeta {
         allow_extra_pass: false,
         shield_near: false,
         shield_phase: 0.0,
+        camo_alpha: 0,
     };
 }
 
@@ -3154,12 +3156,25 @@ impl SharedAssets {
                 if eff_shield_fx > 0 {
                     any_shield = true;
                 }
+                let camo_alpha = if b.active_camo_ticks > 0 && b.health > 0.0 {
+                    if b.fire_anim_ticks > 0 || b.hit_flash_ticks > 0 {
+                        92u8
+                    } else if b.active_camo_ticks < 90 {
+                        // Last 3s fade-out shimmer warning
+                        42u8.saturating_add(((90 - b.active_camo_ticks) * 2) as u8)
+                    } else {
+                        36u8
+                    }
+                } else {
+                    0u8
+                };
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
                     allow_extra_pass: force_shield_pass || (!key_lod1 && d2 <= 9.0 * 9.0 && tris < 1_600),
                     shield_near: d2 <= 10.0 * 10.0,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
+                    camo_alpha,
                 };
 
                 let (draw_clip, draw_phase) = if b.health <= 0.0 {
@@ -3176,6 +3191,7 @@ impl SharedAssets {
 
                 let wants_weapon = b.health > 0.0
                     && seated_info.is_none()
+                    && (b.active_camo_ticks == 0 || b.fire_anim_ticks > 0)
                     && d2 <= 58.0 * 58.0
                     && i != world.player_index
                     && key_mid != 12
@@ -3420,6 +3436,16 @@ impl SharedAssets {
                             | VertexType::TRANSFORM_3D)
                             .bits();
                         for slot in 0..run_len {
+                            let rm = run_meta[slot];
+                            if rm.camo_alpha > 0 {
+                                let ca = rm.camo_alpha as u32;
+                                let inv = (255u32).saturating_sub(ca);
+                                let c_fix = (ca << 16) | (ca << 8) | ca;
+                                let inv_fix = (inv << 16) | (inv << 8) | inv;
+                                sys::sceGuEnable(GuState::Blend);
+                                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, c_fix, inv_fix);
+                                sys::sceGuDepthMask(1);
+                            }
                             sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
                             let gb = &run_bones[slot];
                             for k in 0..bc {
@@ -3434,10 +3460,17 @@ impl SharedAssets {
                                 vptr,
                             );
                             tris += pt_tris;
-                            let rm = run_meta[slot];
+                            if rm.camo_alpha > 0 {
+                                sys::sceGuDepthMask(0);
+                                if is_add {
+                                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                                } else {
+                                    sys::sceGuDisable(GuState::Blend);
+                                }
+                            }
                             // Only run legacy 2nd-pass additive dyn_tint on non-hardware-lit models!
                             // Hardware-lit models receive Light 2 & Light 3 natively in 1 pass!
-                            if !want_lit && rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
+                            if !want_lit && rm.camo_alpha == 0 && rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
                                 sys::sceGuEnable(GuState::Blend);
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, rm.dyn_tint, 0x00FF_FFFF);
                                 sys::sceGuDepthFunc(DepthFunc::Equal);
@@ -3722,7 +3755,7 @@ impl SharedAssets {
         {
             let mut shad_started = false;
             for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
-                if d2 > 24.0 * 24.0 {
+                if d2 > 24.0 * 24.0 || world.bipeds[i].active_camo_ticks > 0 {
                     continue;
                 }
                 if !shad_started {
@@ -4675,7 +4708,7 @@ impl SharedAssets {
             return Some(0);
         }
         let id = match player.weapons[player.active_weapon as usize].kind {
-            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle | WeaponKind::RocketLauncher => ModelId::AssaultRifleFp,
+            WeaponKind::AssaultRifle | WeaponKind::PlasmaRifle | WeaponKind::SniperRifle | WeaponKind::RocketLauncher | WeaponKind::Shotgun => ModelId::AssaultRifleFp,
             WeaponKind::Pistol | WeaponKind::PlasmaPistol | WeaponKind::Needler => ModelId::PistolFp,
         };
         let model = self.find_model(id)?;

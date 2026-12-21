@@ -324,6 +324,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
                 sys::sceGuEnable(GuState::Texture2D);
             }
+            WeaponKind::Shotgun => {
+                // Iconic Halo CE M90 Shotgun: 2 rows of 6 shotgun shell pips (12 shells total)
+                sys::sceGuDisable(GuState::Texture2D);
+                for slot in 0..12u16 {
+                    let col_i = (slot % 6) as i16;
+                    let row_i = (slot / 6) as i16;
+                    let sx = 14i16 + col_i * 12;
+                    let sy = 24i16 + row_i * 7;
+                    let col = if slot < w.mag_ammo { visor_tint } else { HALO_CYAN_DIM };
+                    draw_rect(sx, sy, sx + 8, sy + 5, col);
+                    draw_rect(sx + 8, sy + 1, sx + 10, sy + 4, col);
+                }
+                sys::sceGuEnable(GuState::Texture2D);
+            }
             WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => {
                 let bx0 = 11i16;
                 let bx1 = 93i16;
@@ -519,6 +533,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
             draw_mp_gametype_badge(308, 6, world.mp_config.mode, p.armor_color);
         }
+        if p.active_camo_ticks > 0 && show_sh {
+            let secs = ((p.active_camo_ticks as u32) + 29) / 30;
+            let mut cbuf = StackBuf::<20>::new();
+            let _ = write!(&mut cbuf, "CAMO {}s", secs);
+            let blink_c = p.active_camo_ticks > 90 || ((world.tick_count >> 2) & 1) == 0;
+            if blink_c {
+                draw_text_hud_compact(398, 40, 0xE8F0_F8FF, cbuf.as_str());
+            }
+        }
 
         // -----------------------------------------------------------------
         // 3. Bottom-Left: Exact Pixel-Center-Locked Circular Motion Tracker
@@ -629,6 +652,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::SniperRifle => (HudSpriteId::ReticlePistol, 10i16),
                 WeaponKind::Needler => (HudSpriteId::ReticlePlasmaPistol, 17i16),
                 WeaponKind::RocketLauncher => (HudSpriteId::ReticleWarthog, 20i16),
+                WeaponKind::Shotgun => (HudSpriteId::ReticleWarthog, 24i16),
             }
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
@@ -881,6 +905,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 pack_format::prop_pack::EQIP_SUB_SNIPER_AMMO => "Picked up Sniper Ammo",
                 pack_format::prop_pack::EQIP_SUB_NEEDLER_AMMO => "Picked up Needler Ammo",
                 pack_format::prop_pack::EQIP_SUB_ROCKET_AMMO => "Picked up Rocket Ammo",
+                pack_format::prop_pack::EQIP_SUB_SHOTGUN_AMMO => "Picked up Shotgun Shells",
                 _ => "Picked up Ammo",
             },
             4 => "Picked up Frag Grenade",
@@ -891,14 +916,20 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 4 => "Picked up Sniper Rifle",
                 5 => "Picked up Needler",
                 6 => "Picked up Rocket Launcher",
+                7 => "Picked up Shotgun",
                 _ => "Picked up Assault Rifle",
             },
+            7 => "Picked up Active Camouflage",
             _ => "",
         };
         if !fmsg.is_empty() {
             let chk_vis = world.script_vm.banner_kind == BANNER_CHECKPOINT && world.script_vm.banner_ticks > 0;
             let py_flash = if chk_vis { 70 } else { 56 };
-            let fcol = if world.pickup_hud.flash_kind == 2 { 0xFF78_FF88 } else { HALO_CYAN_BRIGHT };
+            let fcol = match world.pickup_hud.flash_kind {
+                2 => 0xFF78_FF88,
+                7 => 0xFFE8_F4FF,
+                _ => HALO_CYAN_BRIGHT,
+            };
             draw_text_hud_compact(14, py_flash, fcol, fmsg);
         }
     } else if world.pickup_hud.prompt_active && p.health > 0.0 {
@@ -909,6 +940,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             4 => "Sniper Rifle",
             5 => "Needler",
             6 => "Rocket Launcher",
+            7 => "Shotgun",
             _ => "Assault Rifle",
         };
         let use_b = world.controls.bindings[Action::Use as usize].primary;
@@ -1119,6 +1151,7 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::SniperRifle => w.mag_ammo <= 1,
         WeaponKind::Needler => w.mag_ammo <= 5,
         WeaponKind::RocketLauncher => w.mag_ammo == 0,
+        WeaponKind::Shotgun => w.mag_ammo <= 3,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
 }

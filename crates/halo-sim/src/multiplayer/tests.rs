@@ -1495,3 +1495,71 @@ fn dedicated_lead_floor_locks_on_steady_high_rtt_without_oscillation() {
     assert!(locked_at.is_some(), "expected slip response to lock floor");
     assert_eq!(changes_after_lock, 0, "lead must not oscillate once floor is locked");
 }
+
+#[test]
+fn shotgun_close_range_kill_and_range_falloff() {
+    let tris = floor();
+    let mut w = World::new([0., 0., 0.], 0.);
+    let mut d = duel(&mut w, &tris, Seat::Host);
+    d.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+    d.world.bipeds[0].yaw = 0.0;
+    d.world.bipeds[0].pitch = 0.0;
+    d.world.bipeds[0].weapons[0] = crate::WeaponSlot {
+        kind: crate::WeaponKind::Shotgun,
+        mag_ammo: 12,
+        reserve_ammo: 48,
+    };
+    d.world.bipeds[0].active_weapon = 0;
+    d.world.bipeds[1].pos = [1.8, 0.0, 0.0];
+    d.world.bipeds[1].yaw = core::f32::consts::PI;
+    d.world.bipeds[1].shield = d.world.bipeds[1].max_shield;
+    d.world.bipeds[1].health = d.world.bipeds[1].max_health;
+
+    let fire = Movement { fire: true, ..Movement::default() };
+    d.advance(Frame { tick: 0, host: fire, guest: Movement::default() }).unwrap();
+    assert!(
+        d.world.bipeds[1].health <= 0.0,
+        "point-blank M90 Shotgun blast should kill full-shield Spartan (hp={} sh={})",
+        d.world.bipeds[1].health,
+        d.world.bipeds[1].shield
+    );
+
+    // At 12 wu (beyond 8.5 wu falloff), a single shotgun blast must NOT one-shot a full-health Spartan.
+    let mut w2 = World::new([0., 0., 0.], 0.);
+    let mut d2 = duel(&mut w2, &tris, Seat::Host);
+    d2.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+    d2.world.bipeds[0].yaw = 0.0;
+    d2.world.bipeds[0].pitch = 0.0;
+    d2.world.bipeds[0].weapons[0] = crate::WeaponSlot {
+        kind: crate::WeaponKind::Shotgun,
+        mag_ammo: 12,
+        reserve_ammo: 48,
+    };
+    d2.world.bipeds[0].active_weapon = 0;
+    d2.world.bipeds[1].pos = [12.0, 0.0, 0.0];
+    d2.world.bipeds[1].yaw = core::f32::consts::PI;
+    d2.world.bipeds[1].shield = d2.world.bipeds[1].max_shield;
+    d2.world.bipeds[1].health = d2.world.bipeds[1].max_health;
+    d2.advance(Frame { tick: 0, host: fire, guest: Movement::default() }).unwrap();
+    assert!(
+        d2.world.bipeds[1].health > 0.0,
+        "long-range (12 wu) shotgun blast should fall off and not one-shot"
+    );
+}
+
+#[test]
+fn active_camo_ticks_down_and_syncs_in_snapshot() {
+    let tris = floor();
+    let mut w = World::new([0., 0., 0.], 0.);
+    let mut d = duel(&mut w, &tris, Seat::Host);
+    d.world.bipeds[1].active_camo_ticks = 1350;
+
+    let Some(Body::Snapshot { players, .. }) = d.snapshot_body(None) else {
+        panic!("expected snapshot body");
+    };
+    assert!(players[1].camo_active, "cloaked seat must set Player::camo_active in snapshot");
+    assert!(!players[0].camo_active, "uncloaked seat must keep camo_active=false");
+
+    d.advance(Frame { tick: 0, ..Frame::default() }).unwrap();
+    assert_eq!(d.world.bipeds[1].active_camo_ticks, 1349, "active camo timer must decrement each tick");
+}

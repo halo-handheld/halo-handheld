@@ -493,7 +493,7 @@ unsafe fn ensure_fp_vram_uploaded(
             }
         }
     }
-    let mtex_idx = hdr.muzzle_flash_tex[(weap.weapon_id as usize).min(3)];
+    let mtex_idx = hdr.muzzle_flash_tex[if (weap.weapon_id as usize) < 4 { weap.weapon_id as usize } else { 0 }];
     if (mtex_idx as usize) < 64 && (mtex_idx as usize) < textures.len() {
         mask |= 1u64 << mtex_idx;
     }
@@ -1137,9 +1137,19 @@ pub unsafe fn draw_fp_weapon_rig(
                 sys::sceGuDisable(GuState::CullFace);
             }
             _ => {
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-                sys::sceGuDisable(GuState::Blend);
-                sys::sceGuDepthMask(0);
+                if p.active_camo_ticks > 0 {
+                    let ca = if p.fire_anim_ticks > 0 { 112u32 } else { 64u32 };
+                    let inv = 255u32 - ca;
+                    let c_fix = (ca << 16) | (ca << 8) | ca;
+                    let inv_fix = (inv << 16) | (inv << 8) | inv;
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, c_fix, inv_fix);
+                    sys::sceGuDepthMask(1);
+                } else {
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuDisable(GuState::Blend);
+                    sys::sceGuDepthMask(0);
+                }
                 if part.special != FP_SPECIAL_NONE {
                     sys::sceGuDisable(GuState::CullFace);
                 } else {
@@ -1286,7 +1296,7 @@ pub unsafe fn draw_fp_weapon_rig(
     // V8 PSP Hardware Spherical Environment Reflection (`GU_ENVIRONMENT_MAP`) on 1st-person metallic
     // weapons & anodized MJOLNIR gauntlets! World-locked `(sun_h, world_down)` projected into PSP View
     // space makes sky, horizon & sun reflections glide dynamically across the gun as you turn & look!
-    {
+    if p.active_camo_ticks == 0 {
         let shx = env.sun_dir_world[0];
         let shy = env.sun_dir_world[1];
         let sh_l2 = shx * shx + shy * shy;
@@ -1410,7 +1420,7 @@ pub unsafe fn draw_fp_weapon_rig(
     let plasma_charging = weap.weapon_id == 3 && p.plasma_charge > 0.08;
     let plasma_heating = weap.weapon_id == 2 && p.plasma_heat > 0.12;
     if p.fire_anim_ticks >= flash_thresh || plasma_charging || plasma_heating {
-        let mtex_idx = hdr.muzzle_flash_tex[(weap.weapon_id as usize).min(3)];
+        let mtex_idx = hdr.muzzle_flash_tex[if (weap.weapon_id as usize) < 4 { weap.weapon_id as usize } else { 0 }];
         if let Some(td) = textures.get(mtex_idx as usize) {
             // Convert Halo camera space -> PSP View space (`psp_x = -hy, psp_y = +hz, psp_z = -hx`)
             let px = -mh[1];

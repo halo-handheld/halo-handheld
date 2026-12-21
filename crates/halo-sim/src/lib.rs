@@ -102,6 +102,7 @@ pub enum WeaponKind {
     SniperRifle = 4,
     Needler = 5,
     RocketLauncher = 6,
+    Shotgun = 7,
 }
 
 impl WeaponKind {
@@ -366,6 +367,30 @@ pub const WEAPON_ROCKET: WeaponSpec = WeaponSpec {
     zero_spread_when_scoped: true,
 };
 
+/// Authentic Halo CE M90 Close Assault Weapon System (Shotgun):
+/// 12-shell internal tube (60 reserve max), 1.0s pump cooldown, 12-pellet spread cone (`~6.6°`),
+/// lethal point-blank (`15.0 * 12 = 180` inside `2.2 wu`) tapering cleanly to `18%` at `8.5 wu`.
+pub const WEAPON_SHOTGUN: WeaponSpec = WeaponSpec {
+    kind: WeaponKind::Shotgun,
+    mag_size: 12,
+    fire_cooldown_ticks: 30,
+    reload_ticks: 45,
+    damage: 15.0,
+    range_wu: 10.5,
+    autoaim_range_wu: 7.0,
+    tag_aim_assist_rad: 0.055,
+    psp_aim_assist_rad: 0.095,
+    bend_magnetism: true,
+    falloff_start_wu: 2.2,
+    falloff_end_wu: 8.5,
+    falloff_min_scale: 0.18,
+    spread_min_rad: 0.115,
+    spread_max_rad: 0.135,
+    bloom_per_shot: 0.25,
+    bloom_decay_per_tick: 0.05,
+    zero_spread_when_scoped: false,
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct WeaponSlot {
     pub kind: WeaponKind,
@@ -463,6 +488,8 @@ pub struct Biped {
     pub armor_color: u8,
     /// Authentic Halo CE 1.5s (`45`-tick) Overshield charge-up shimmer & bar-sweep timer.
     pub overshield_charge_ticks: u8,
+    /// Authentic Halo CE 45s (`1350`-tick) Active Camouflage invisibility timer (clears on death, suppresses enemy aim assist).
+    pub active_camo_ticks: u16,
     /// True while launched airborne by a grenade/rocket/explosive kill (`stand airborne-dead` arms-flailing flight).
     pub death_flying: bool,
     /// True after the single Halo CE ground-slam skip bounce so landed corpses settle permanently static.
@@ -548,6 +575,7 @@ impl Biped {
         name_id: 0,
         armor_color: 0,
         overshield_charge_ticks: 0,
+        active_camo_ticks: 0,
         death_flying: false,
         death_bounced: false,
         teleporter_lock: 0,
@@ -664,6 +692,7 @@ impl Biped {
             WeaponKind::SniperRifle => &WEAPON_SNIPER,
             WeaponKind::Needler => &WEAPON_NEEDLER,
             WeaponKind::RocketLauncher => &WEAPON_ROCKET,
+            WeaponKind::Shotgun => &WEAPON_SHOTGUN,
         }
     }
 
@@ -1090,7 +1119,9 @@ pub struct World {
     pub sniper_model_idx: u16,
     pub needler_model_idx: u16,
     pub rocket_model_idx: u16,
+    pub shotgun_model_idx: u16,
     pub overshield_model_idx: u16,
+    pub active_camo_model_idx: u16,
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
@@ -1224,7 +1255,9 @@ impl World {
         w.sniper_model_idx = u16::MAX;
         w.needler_model_idx = u16::MAX;
         w.rocket_model_idx = u16::MAX;
+        w.shotgun_model_idx = u16::MAX;
         w.overshield_model_idx = u16::MAX;
+        w.active_camo_model_idx = u16::MAX;
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
         for bd in &mut w.blood_decals {
@@ -1310,7 +1343,9 @@ impl World {
             sniper_model_idx: u16::MAX,
             needler_model_idx: u16::MAX,
             rocket_model_idx: u16::MAX,
+            shotgun_model_idx: u16::MAX,
             overshield_model_idx: u16::MAX,
+            active_camo_model_idx: u16::MAX,
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
@@ -1727,6 +1762,7 @@ impl World {
 
         self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
         self.bipeds[victim_idx].overshield_charge_ticks = 0;
+        self.bipeds[victim_idx].active_camo_ticks = 0;
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let victim_team = self.bipeds[victim_idx].team;
         let victim_ak = self.ai[victim_idx].actor_kind;
@@ -2722,10 +2758,10 @@ impl World {
     }
 
     fn play_reload_sound(&mut self, pi: usize, kind: WeaponKind) {
-        let id = if kind == WeaponKind::Pistol {
-            pack_format::SoundId::PistolReload
-        } else {
-            pack_format::SoundId::AssaultRifleReload
+        let id = match kind {
+            WeaponKind::Pistol => pack_format::SoundId::PistolReload,
+            WeaponKind::Shotgun => pack_format::SoundId::ShotgunReload,
+            _ => pack_format::SoundId::AssaultRifleReload,
         };
         self.player_sound(pi, id, 0.8);
     }
@@ -2738,9 +2774,10 @@ impl World {
             WeaponKind::SniperRifle => pack_format::SoundId::SniperFire,
             WeaponKind::Needler => pack_format::SoundId::NeedlerFire,
             WeaponKind::RocketLauncher => pack_format::SoundId::RocketFire,
+            WeaponKind::Shotgun => pack_format::SoundId::ShotgunFire,
             WeaponKind::AssaultRifle => pack_format::SoundId::AssaultRifleFire,
         };
-        let volume = if emp_release_fire || wkind == WeaponKind::RocketLauncher { 1.0 } else { 0.92 };
+        let volume = if emp_release_fire || matches!(wkind, WeaponKind::RocketLauncher | WeaponKind::Shotgun) { 1.0 } else { 0.92 };
         self.player_sound(pi, fsid, volume);
     }
 
@@ -2840,7 +2877,7 @@ impl World {
             let mut best_target: Option<(usize, [f32; 3], f32, f32)> = None;
             if max_angle > 0.0 && eff_autoaim_range > 0.1 {
                 for (ti, tb) in self.bipeds.iter().enumerate() {
-                    if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
+                    if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team || tb.active_camo_ticks > 0 {
                         continue;
                     }
                     // Precision headshot weapons (Sniper Rifle & M6D Pistol) check BOTH per-species head and chest
@@ -3036,7 +3073,7 @@ impl World {
                     spec.fire_cooldown_ticks
                 };
                 self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { pr_cd };
-                self.bipeds[pi].fire_anim_ticks = if wkind == WeaponKind::RocketLauncher { 12 } else if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
+                self.bipeds[pi].fire_anim_ticks = if matches!(wkind, WeaponKind::RocketLauncher | WeaponKind::Shotgun) { 12 } else if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
                 result.fired = true;
                 if local { self.fp_weapon.on_fire(wkind); }
                 self.play_fire_sound(pi, wkind, emp_release_fire);
@@ -3114,6 +3151,92 @@ impl World {
                             self.impact(&mut effects, ImpactKind::SniperBlocked, wh.point, wh.normal);
                         }
                     }
+                } else if wkind == WeaponKind::Shotgun {
+                    // Authentic Halo CE M90 Shotgun: 12-pellet spread blast with close-range lethality & distance falloff!
+                    self.emit_sound(eye, 38.0, TEAM_HUMAN);
+                    let mut total_dmg = [0.0f32; MAX_BIPEDS];
+                    let mut hit_pos = [[0.0f32; 3]; MAX_BIPEDS];
+                    let mut surf_fx = 0u8;
+                    for _ in 0..12 {
+                        let u_r = self.next_rand_f32();
+                        let u_a = self.next_rand_f32();
+                        let pdir = apply_spread_cone(aim_dir, spec.spread_min_rad, u_r, u_a);
+                        let wh = self.raycast_all(eye, pdir, spec.range_wu, col);
+                        let wt = wh.map(|h| h.t).unwrap_or(spec.range_wu);
+                        let mut p_hit: Option<(usize, f32)> = None;
+                        for (ti, tb) in self.bipeds.iter().enumerate() {
+                            if ti == pi || !tb.active || tb.health <= 0.0 {
+                                continue;
+                            }
+                            let pose = targets.pose(ti, tb);
+                            let (z_lo, z_hi, hr, _, _, _) = tb.hit_capsule_at(pose.crouching);
+                            let z0 = pose.pos[2] + z_lo;
+                            let seg_len = (z_hi - z_lo).max(0.01);
+                            let wx = eye[0] - pose.pos[0];
+                            let wy = eye[1] - pose.pos[1];
+                            let wz = eye[2] - z0;
+                            let b_dot = pdir[2];
+                            let d_w = pdir[0] * wx + pdir[1] * wy + pdir[2] * wz;
+                            let denom = 1.0 - b_dot * b_dot;
+                            let s_seg = if denom > 1e-5 {
+                                ((wz - b_dot * d_w) / denom).clamp(0.0, seg_len)
+                            } else if b_dot < 0.0 {
+                                seg_len
+                            } else {
+                                0.0
+                            };
+                            let qx = pose.pos[0] - eye[0];
+                            let qy = pose.pos[1] - eye[1];
+                            let qz = (z0 + s_seg) - eye[2];
+                            let proj = qx * pdir[0] + qy * pdir[1] + qz * pdir[2];
+                            if proj <= 0.0 {
+                                continue;
+                            }
+                            let perp_sq = (qx * qx + qy * qy + qz * qz) - proj * proj;
+                            let hr2 = hr * hr;
+                            if perp_sq <= hr2 {
+                                let half_chord = sqrtf_approx((hr2 - perp_sq).max(0.0));
+                                let entry_t = (proj - half_chord).max(0.05);
+                                let behind_cover = wh.is_some() && proj > wt;
+                                if !behind_cover && entry_t < wt && p_hit.map_or(true, |(_, bt)| entry_t < bt) {
+                                    p_hit = Some((ti, entry_t));
+                                }
+                            }
+                        }
+                        if let Some((ti, ht)) = p_hit {
+                            let scale = spec.distance_damage_scale(ht);
+                            total_dmg[ti] += spec.damage * scale;
+                            hit_pos[ti] = [eye[0] + pdir[0] * ht, eye[1] + pdir[1] * ht, eye[2] + pdir[2] * ht];
+                        } else if let Some(h) = wh {
+                            if surf_fx < 3 {
+                                surf_fx += 1;
+                                self.impact(&mut effects, ImpactKind::Surface, h.point, h.normal);
+                            }
+                        }
+                    }
+                    for ti in 0..MAX_BIPEDS {
+                        let dmg = total_dmg[ti];
+                        if dmg <= 0.0 {
+                            continue;
+                        }
+                        let hp = hit_pos[ti];
+                        let prev_sh = self.bipeds[ti].shield;
+                        let prev_hp = self.bipeds[ti].health;
+                        self.bipeds[ti].apply_damage(dmg);
+                        self.notify_ai_damaged(ti, pi, dmg, prev_sh);
+                        self.emit_damage_audio(ti, prev_sh, prev_hp);
+                        result.hit = true;
+                        let broke = prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0;
+                        self.impact(&mut effects, if broke { ImpactKind::ShieldBreak } else { ImpactKind::Hit }, hp, [0.; 3]);
+                        if self.bipeds[ti].shield <= 0.0 {
+                            let is_al = self.bipeds[ti].has_alien_blood();
+                            self.spawn_blood_splatter(hp, is_al, false, col);
+                        }
+                        if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            self.record_kill_and_blood(pi, ti, col);
+                        }
+                    }
+                    self.hs_vm.add_explosion_shake(0.14);
                 } else {
                 // Retail EMP charged plasma bolt caps at `40.0 wu`; all other weapons cap at retail `spec.range_wu`!
                 let eff_fire_range = if emp_release_fire { 40.0f32.min(spec.range_wu) } else { spec.range_wu };
@@ -3655,6 +3778,13 @@ impl World {
             let mut emit_bot_charge_fx: Option<[f32; 3]> = None;
             let mut emit_bot_depleted_spark: Option<[f32; 3]> = None;
             let is_mp_map = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+            if b.active_camo_ticks > 0 {
+                if b.health > 0.0 {
+                    b.active_camo_ticks -= 1;
+                } else {
+                    b.active_camo_ticks = 0;
+                }
+            }
             if b.overshield_charge_ticks > 0 && b.health > 0.0 {
                 // Authentic Halo CE 1.5s (`45`-tick) Overshield surge shimmer (holds 3.0x without decaying during surge!)
                 b.overshield_charge_ticks -= 1;
@@ -5934,6 +6064,7 @@ impl World {
             p.health = p.max_health;
             p.shield = p.max_shield;
             p.overshield_charge_ticks = 0;
+            p.active_camo_ticks = 0;
             p.death_flying = false;
             p.death_bounced = false;
             p.death_ticks = 0;
@@ -6905,12 +7036,19 @@ impl World {
                     self.needler_model_idx = pl.model_index;
                 } else if pl.subtype == WEAP_SUB_ROCKET && self.rocket_model_idx == u16::MAX {
                     self.rocket_model_idx = pl.model_index;
+                } else if pl.subtype == WEAP_SUB_SHOTGUN && self.shotgun_model_idx == u16::MAX {
+                    self.shotgun_model_idx = pl.model_index;
                 }
             } else if pl.kind == PROP_KIND_EQUIPMENT
                 && pl.subtype == EQIP_SUB_OVERSHIELD
                 && pl.model_index != u16::MAX
             {
                 self.overshield_model_idx = pl.model_index;
+            } else if pl.kind == PROP_KIND_EQUIPMENT
+                && pl.subtype == EQIP_SUB_ACTIVE_CAMO
+                && pl.model_index != u16::MAX
+            {
+                self.active_camo_model_idx = pl.model_index;
             }
         }
         self.machines = [props::SimMachine::EMPTY; props::MAX_MACHINES];
@@ -8182,7 +8320,7 @@ impl World {
             if !pk.active || pk.grounded {
                 continue;
             }
-            let rest_z = if !pk.is_weapon && pk.subtype == EQIP_SUB_OVERSHIELD {
+            let rest_z = if !pk.is_weapon && matches!(pk.subtype, EQIP_SUB_OVERSHIELD | EQIP_SUB_ACTIVE_CAMO) {
                 0.18f32
             } else if !pk.is_weapon && pk.subtype == EQIP_SUB_HEALTH_PACK {
                 0.04f32
@@ -8206,7 +8344,7 @@ impl World {
         use pack_format::prop_pack::*;
         if !is_weapon {
             match subtype {
-                EQIP_SUB_OVERSHIELD => 1800, // 60 s authentic Halo CE Overshield respawn
+                EQIP_SUB_OVERSHIELD | EQIP_SUB_ACTIVE_CAMO => 1800, // 60 s authentic Halo CE power-up respawn
                 EQIP_SUB_HEALTH_PACK | EQIP_SUB_FRAG_GRENADE => 900, // 30 s
                 _ => 1200, // 40 s
             }
@@ -8315,6 +8453,8 @@ impl World {
                             self.needler_model_idx
                         } else if old_sub == WEAP_SUB_ROCKET {
                             self.rocket_model_idx
+                        } else if old_sub == WEAP_SUB_SHOTGUN {
+                            self.shotgun_model_idx
                         } else {
                             self.pickup_model_idx[(old_sub as usize).min(3)]
                         },
@@ -8348,6 +8488,7 @@ fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
         4 => WeaponKind::SniperRifle,
         5 => WeaponKind::Needler,
         6 => WeaponKind::RocketLauncher,
+        7 => WeaponKind::Shotgun,
         _ => WeaponKind::AssaultRifle,
     }
 }

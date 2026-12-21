@@ -120,6 +120,16 @@ impl FpWeaponController {
             (WeaponKind::RocketLauncher, FpAnimState::ThrowGrenade) => 43,
             (WeaponKind::RocketLauncher, FpAnimState::Posing) => 118,
 
+            // Retail Xbox `weapons\shotgun\fp\fp.antr` clip lengths
+            (WeaponKind::Shotgun, FpAnimState::Firing) => 28,
+            (WeaponKind::Shotgun, FpAnimState::ReloadFull) => 45,
+            (WeaponKind::Shotgun, FpAnimState::ReloadEmpty) => 52,
+            (WeaponKind::Shotgun, FpAnimState::Ready) => 22,
+            (WeaponKind::Shotgun, FpAnimState::PutAway) => 11,
+            (WeaponKind::Shotgun, FpAnimState::Melee) => 38,
+            (WeaponKind::Shotgun, FpAnimState::ThrowGrenade) => 37,
+            (WeaponKind::Shotgun, FpAnimState::Posing) => 90,
+
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,

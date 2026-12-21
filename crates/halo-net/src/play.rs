@@ -116,7 +116,7 @@ pub struct Inventory {
 fn valid_kind(kind: u8) -> bool {
     use pack_format::prop_pack::*;
     matches!(kind, WEAP_SUB_AR | WEAP_SUB_PISTOL | WEAP_SUB_PLASMA_RIFLE | WEAP_SUB_PLASMA_PISTOL
-        | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET)
+        | WEAP_SUB_SNIPER | WEAP_SUB_NEEDLER | WEAP_SUB_ROCKET | WEAP_SUB_SHOTGUN)
 }
 
 impl InventorySlot {
@@ -196,6 +196,7 @@ pub struct Player {
     pub selected_grenade: u8,
     pub grenade_cd: u8,
     pub throw_anim_ticks: u8,
+    pub camo_active: bool,
 }
 
 /// Compact 48-byte snapshot for a remote player in a 2..=6 player dedicated arena match.
@@ -227,6 +228,7 @@ pub struct RemotePlayer {
     pub hit_flash_ticks: u8,
     pub shield_depleted_ticks: u8,
     pub throw_anim_ticks: u8,
+    pub camo_active: bool,
 }
 
 impl RemotePlayer {
@@ -257,6 +259,7 @@ impl RemotePlayer {
             hit_flash_ticks: p.hit_flash_ticks,
             shield_depleted_ticks: p.shield_depleted_ticks,
             throw_anim_ticks: p.throw_anim_ticks,
+            camo_active: p.camo_active,
         }
     }
 
@@ -290,6 +293,7 @@ impl RemotePlayer {
             hit_flash_ticks: self.hit_flash_ticks,
             shield_depleted_ticks: self.shield_depleted_ticks,
             throw_anim_ticks: self.throw_anim_ticks,
+            camo_active: self.camo_active,
             ..Player::default()
         }
     }
@@ -333,7 +337,8 @@ impl RemotePlayer {
         dst[26] = self.grounded as u8
             | ((self.ladder as u8) << 1)
             | ((self.crouching as u8) << 2)
-            | ((self.active_weapon_slot & 1) << 3);
+            | ((self.active_weapon_slot & 1) << 3)
+            | ((self.camo_active as u8) << 4);
         dst[27] = self.active_weapon_kind;
         dst[28..30].copy_from_slice(&self.kills.to_le_bytes());
         dst[30..32].copy_from_slice(&self.deaths.to_le_bytes());
@@ -362,7 +367,7 @@ impl RemotePlayer {
         let float = |i| f32::from_bits(word(src, i));
         let u16_at = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
         let i16_at = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
-        if src[26] & !15 != 0 {
+        if src[26] & !31 != 0 {
             return None;
         }
         let respawn = match src[32] {
@@ -404,6 +409,7 @@ impl RemotePlayer {
             melee_cooldown: (packed & 31) as u8,
             throw_anim_ticks: ((packed >> 5) & 15) as u8,
             reload_timer: ((packed >> 9) & 127) as u8,
+            camo_active: src[26] & 16 != 0,
         };
         let life_ok = if active {
             (p.health == 0.0) == p.respawn.is_some()
@@ -415,7 +421,7 @@ impl RemotePlayer {
             || p.melee_cooldown > 20
             || p.throw_anim_ticks > 15
             || p.reload_timer > 125
-            || p.fire_anim_ticks > 12
+            || p.fire_anim_ticks > 14
             || p.hit_flash_ticks > 22
             || p.shield_depleted_ticks > 52
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD
@@ -614,7 +620,7 @@ fn word(bytes: &[u8], i: usize) -> u32 {
 impl Player {
     pub fn valid_equipment(&self) -> bool {
         self.inventory.valid() && self.pickup.valid() && valid_kind(self.shots.last_kind)
-            && self.fire_cooldown <= 28 && self.reload_timer <= 125 && self.fire_anim_ticks <= 12
+            && self.fire_cooldown <= 32 && self.reload_timer <= 125 && self.fire_anim_ticks <= 14
             && self.hit_flash_ticks <= 22 && self.shield_depleted_ticks <= 52
     }
 
@@ -629,7 +635,8 @@ impl Player {
             | (self.ladder as u8) << 1
             | (self.crouching as u8) << 2
             | (self.assisted as u8) << 3
-            | ((self.selected_grenade & 1) << 4);
+            | ((self.selected_grenade & 1) << 4)
+            | ((self.camo_active as u8) << 5);
         dst[41] = (self.coyote & 7) | ((self.grenade_cd & 31) << 3);
         dst[42] = (self.jump_buffer & 7) | ((self.throw_anim_ticks & 15) << 3);
         dst[43] = self.next_start;
@@ -668,10 +675,11 @@ impl Player {
             selected_grenade: (src[40] >> 4) & 1,
             grenade_cd: src[41] >> 3,
             throw_anim_ticks: (src[42] >> 3) & 15,
+            camo_active: src[40] & 32 != 0,
             pickup: PickupView::read(&src[81..89]),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !31 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 20 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
+        if src[40] & !63 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 20 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
             || !p.valid_equipment()
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS

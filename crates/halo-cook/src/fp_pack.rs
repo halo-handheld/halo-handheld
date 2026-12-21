@@ -373,8 +373,8 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         }
     }
 
-    // Cook all 7 iconic Halo CE FP weapons merged with Master Chief's hands (incl. Sniper, Needler & M41 SPNKr Rocket Launcher)!
-    let specs: [(u8, &str, &str); 7] = [
+    // Cook all 8 iconic Halo CE FP weapons merged with Master Chief's hands (incl. Sniper, Needler, Rocket Launcher & M90 Shotgun)!
+    let specs: [(u8, &str, &str); 8] = [
         (0, "AssaultRifle", "weapons\\assault rifle\\fp\\fp"),
         (1, "Pistol", "weapons\\pistol\\fp\\fp"),
         (2, "PlasmaRifle", "weapons\\plasma rifle\\fp\\fp"),
@@ -382,6 +382,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         (4, "SniperRifle", "weapons\\sniper rifle\\fp\\fp"),
         (5, "Needler", "weapons\\needler\\fp\\fp"),
         (6, "RocketLauncher", "weapons\\rocket launcher\\fp\\fp"),
+        (7, "Shotgun", "weapons\\shotgun\\fp\\fp"),
     ];
 
     let mut weapon_entries: Vec<FpWeaponEntry> = Vec::new();

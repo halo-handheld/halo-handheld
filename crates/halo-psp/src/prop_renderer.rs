@@ -488,6 +488,7 @@ pub unsafe fn load_map_props(
     SNIPER_MODEL_IDX = u16::MAX;
     NEEDLER_MODEL_IDX = u16::MAX;
     ROCKET_MODEL_IDX = u16::MAX;
+    SHOTGUN_MODEL_IDX = u16::MAX;
     let pls = prop_placements(slice, hdr);
     {
         for pl in pls {
@@ -498,6 +499,8 @@ pub unsafe fn load_map_props(
                     NEEDLER_MODEL_IDX = pl.model_index;
                 } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_ROCKET && ROCKET_MODEL_IDX == u16::MAX {
                     ROCKET_MODEL_IDX = pl.model_index;
+                } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_SHOTGUN && SHOTGUN_MODEL_IDX == u16::MAX {
+                    SHOTGUN_MODEL_IDX = pl.model_index;
                 }
             }
         }
@@ -582,6 +585,7 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
     SNIPER_MODEL_IDX = u16::MAX;
     NEEDLER_MODEL_IDX = u16::MAX;
     ROCKET_MODEL_IDX = u16::MAX;
+    SHOTGUN_MODEL_IDX = u16::MAX;
     for pl in prop_placements(slice, hdr) {
         if pl.kind == pack_format::prop_pack::PROP_KIND_WEAPON && pl.model_index != u16::MAX {
             if pl.subtype == pack_format::prop_pack::WEAP_SUB_SNIPER && SNIPER_MODEL_IDX == u16::MAX {
@@ -590,6 +594,8 @@ pub unsafe fn publish_staged_props(sz: usize) -> bool {
                 NEEDLER_MODEL_IDX = pl.model_index;
             } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_ROCKET && ROCKET_MODEL_IDX == u16::MAX {
                 ROCKET_MODEL_IDX = pl.model_index;
+            } else if pl.subtype == pack_format::prop_pack::WEAP_SUB_SHOTGUN && SHOTGUN_MODEL_IDX == u16::MAX {
+                SHOTGUN_MODEL_IDX = pl.model_index;
             }
         }
     }
@@ -3409,6 +3415,7 @@ pub unsafe fn draw_world_props(
 static mut SNIPER_MODEL_IDX: u16 = u16::MAX;
 static mut NEEDLER_MODEL_IDX: u16 = u16::MAX;
 static mut ROCKET_MODEL_IDX: u16 = u16::MAX;
+static mut SHOTGUN_MODEL_IDX: u16 = u16::MAX;
 
 #[inline]
 fn mat4_from_quat_pos_scale(rot: [f32; 4], pos: [f32; 3], s: f32) -> Mat4 {
@@ -3480,6 +3487,7 @@ pub unsafe fn draw_held_weapons(
             4 => if SNIPER_MODEL_IDX != u16::MAX { SNIPER_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             5 => if NEEDLER_MODEL_IDX != u16::MAX { NEEDLER_MODEL_IDX } else { hdr.pickup_model_idx[3] },
             6 => if ROCKET_MODEL_IDX != u16::MAX { ROCKET_MODEL_IDX } else { hdr.pickup_model_idx[0] },
+            7 => if SHOTGUN_MODEL_IDX != u16::MAX { SHOTGUN_MODEL_IDX } else { hdr.pickup_model_idx[0] },
             _ => hdr.pickup_model_idx[0],
         };
         let lod: u32 = if d2 > 12.0 * 12.0 && models.get(midx as usize).is_some_and(|m| m.lod_count > 1) { 1 } else { 0 };

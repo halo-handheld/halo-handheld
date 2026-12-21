@@ -2329,6 +2329,7 @@ impl World {
                         4 => crate::WeaponKind::SniperRifle,
                         5 => crate::WeaponKind::Needler,
                         6 => crate::WeaponKind::RocketLauncher,
+                        7 => crate::WeaponKind::Shotgun,
                         _ => crate::WeaponKind::AssaultRifle,
                     };
                     let mag = match wenum {
@@ -2337,6 +2338,7 @@ impl World {
                         crate::WeaponKind::SniperRifle => 4,
                         crate::WeaponKind::Needler => 20,
                         crate::WeaponKind::RocketLauncher => 2,
+                        crate::WeaponKind::Shotgun => 12,
                         crate::WeaponKind::AssaultRifle => 60,
                     };
                     self.bipeds[idx].weapons[0] = crate::WeaponSlot { kind: wenum, mag_ammo: mag, reserve_ammo: mag * 2 };

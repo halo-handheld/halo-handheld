@@ -36,6 +36,7 @@ pub const WEAP_SUB_PLASMA_PISTOL: u8 = 3;
 pub const WEAP_SUB_SNIPER: u8 = 4;
 pub const WEAP_SUB_NEEDLER: u8 = 5;
 pub const WEAP_SUB_ROCKET: u8 = 6;
+pub const WEAP_SUB_SHOTGUN: u8 = 7;
 
 // Equipment subtypes
 pub const EQIP_SUB_HEALTH_PACK: u8 = 0;
@@ -47,6 +48,8 @@ pub const EQIP_SUB_SNIPER_AMMO: u8 = 5;
 pub const EQIP_SUB_NEEDLER_AMMO: u8 = 6;
 pub const EQIP_SUB_ROCKET_AMMO: u8 = 7;
 pub const EQIP_SUB_PLASMA_GRENADE: u8 = 8;
+pub const EQIP_SUB_SHOTGUN_AMMO: u8 = 9;
+pub const EQIP_SUB_ACTIVE_CAMO: u8 = 10;
 
 pub const PROP_BLEND_OPAQUE: u8 = 0;
 pub const PROP_BLEND_ALPHA_TEST: u8 = 1;

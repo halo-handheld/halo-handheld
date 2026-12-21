@@ -115,7 +115,7 @@ fn mp08d_inventory_slot_and_item_ids_are_validated_for_both_seats() {
     let guest = ticket(Seat::Guest);
     assert_eq!(Packet::decode(guest, &buf[..len]), Some(packet));
     for offset in [37 + 60, 37 + 89 + 60] {
-        for (field, value) in [(0, 2), (1, 7), (6, 255)] {
+        for (field, value) in [(0, 2), (1, 8), (6, 255)] {
             let mut bad = buf;
             bad[offset + field] = value;
             assert_eq!(Packet::decode(guest, &bad[..len]), None);
@@ -140,7 +140,7 @@ fn mp08d_confirmed_ranged_feedback_has_valid_ids_and_bounded_timers() {
     let guest = ticket(Seat::Guest);
     assert_eq!(Packet::decode(guest, &buf[..len]), Some(packet));
     for offset in [37, 37 + 89] {
-        for (field, value) in [(40, 32), (75, 7), (76, 29), (77, 126), (78, 13), (79, 23), (80, 53)] {
+        for (field, value) in [(40, 64), (75, 8), (76, 33), (77, 126), (78, 15), (79, 23), (80, 53)] {
             let mut bad = buf;
             bad[offset + field] = value;
             assert_eq!(Packet::decode(guest, &bad[..len]), None);
@@ -177,8 +177,8 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
         assert!(Packet::decode(receiver, &bad).is_none());
     }
     // Count, sparse masks, zero delay, invalid ID and non-finite position.
-    for (at, value) in [(215, 31), (215, 33), (216, 0), (220, 3), (301, 7),
-                        (118, 5), (119, 46), (120, 40), (121, 7), (122, 9), (123, 91)] {
+    for (at, value) in [(215, 31), (215, 33), (216, 0), (220, 3), (301, 8),
+                        (118, 5), (119, 46), (120, 40), (121, 8), (122, 11), (123, 91)] {
         let mut bad = data.to_vec();
         bad[at] = value;
         assert!(Packet::decode(receiver, &bad).is_none(), "offset {at}");

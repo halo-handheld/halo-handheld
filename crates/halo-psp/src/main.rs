@@ -4074,6 +4074,7 @@ unsafe fn psp_main_inner() {
                     WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
                     WeaponKind::Needler => ([0.72, 0.24, 0.78], 5.5),
                     WeaponKind::RocketLauncher => ([1.0, 0.52, 0.14], 8.5),
+                    WeaponKind::Shotgun => ([0.95, 0.62, 0.22], 7.0),
                     _ => ([0.68, 0.44, 0.16], 5.5),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
@@ -4532,6 +4533,7 @@ unsafe fn psp_main_inner() {
                 WeaponKind::SniperRifle => "SN",
                 WeaponKind::Needler => "ND",
                 WeaponKind::RocketLauncher => "RL",
+                WeaponKind::Shotgun => "SG",
             };
             if !menu.is_open() {
                 let is_mp_dbg = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);

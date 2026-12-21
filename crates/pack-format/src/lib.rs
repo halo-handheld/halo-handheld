@@ -1419,10 +1419,16 @@ pub enum SoundId {
     GhostEngine = 58,
     /// Retail Halo CE Multiplayer teleporter warp activation (`sound\sfx\ui\teleporter_activate`).
     TeleporterActivate = 59,
+    /// Retail Halo CE M90 Shotgun blast (`sound\sfx\weapons\shotgun\fire`).
+    ShotgunFire = 60,
+    /// Retail Halo CE M90 Shotgun shell reload (`sound\sfx\weapons\weapon_anims\shotgun_reload1_1`).
+    ShotgunReload = 61,
+    /// Retail Halo CE Active Camouflage pickup chime (`sound\sfx\ui\pickup_invis`).
+    ActiveCamoPickup = 62,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 60;
+    pub const COUNT: usize = 63;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1486,6 +1492,9 @@ impl SoundId {
             57 => Some(Self::WarthogImpact),
             58 => Some(Self::GhostEngine),
             59 => Some(Self::TeleporterActivate),
+            60 => Some(Self::ShotgunFire),
+            61 => Some(Self::ShotgunReload),
+            62 => Some(Self::ActiveCamoPickup),
             _ => None,
         }
     }
@@ -1512,12 +1521,15 @@ impl SoundId {
             | Self::FragThrow
             | Self::WarthogChaingun
             | Self::SniperFire
-            | Self::RocketFire => SoundClass::PlayerWeapon,
+            | Self::RocketFire
+            | Self::ShotgunFire
+            | Self::ShotgunReload => SoundClass::PlayerWeapon,
             Self::ShieldHit
             | Self::ShieldLow
             | Self::ShieldDepleted
             | Self::ShieldCharge
             | Self::OvershieldPickup
+            | Self::ActiveCamoPickup
             | Self::HealthPackPickup
             | Self::TeleporterActivate => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
@@ -1570,6 +1582,7 @@ impl SoundId {
             Self::ShieldLow
             | Self::ShieldCharge
             | Self::OvershieldPickup
+            | Self::ActiveCamoPickup
             | Self::HealthPackPickup => (0.0, 0.0),
             Self::ShieldPopExt => (3.0, 24.0),
             Self::ShieldHit | Self::ShieldDepleted => (2.5, 22.0),
@@ -1587,7 +1600,8 @@ impl SoundId {
             | Self::PistolFire
             | Self::PlasmaRifleFire
             | Self::PlasmaPistolFire
-            | Self::NeedlerFire => (3.0, 40.0),
+            | Self::NeedlerFire
+            | Self::ShotgunFire => (3.0, 40.0),
             Self::ElitePain
             | Self::EliteDeath
             | Self::GruntPain
