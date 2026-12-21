@@ -12,7 +12,17 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*Target: cut `ALPHA 1.1.0` (`alpha-v1.1.0`) — `SIMULATION_REVISION = 16` (breaking wire/sim cut vs `ALPHA 1.0.0`).*
+
+### Bug fixes:
+
+### New features:
+
+### Improvements:
+
+---
+
+## [ALPHA 1.1.0] — 2026-12-21
+*Tag: `alpha-v1.1.0` | `SIMULATION_REVISION = 16` (breaking wire/sim cut)*
 
 ### Bug fixes:
 - Dedicated servers retain the correct callsign on disconnect and clear map votes when a player leaves. No wire or simulation revision change.
@@ -40,7 +50,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Added explicit version-required notices (e.g., `ALPHA 1.0.1 REQUIRED`) across lobby UI and admission protocol (`afbb399`).
 - Dropped redundant `US-EAST`/`EU-WEST` prefixes from server titles in Ansible config (pending deploy with `ALPHA 1.0.1`).
 - Updated dedicated-server multiplayer UI wording so provided dedicated servers never refer to a player "host" (e.g., `CONTACTING SERVER`, `WAITING FOR SERVER REPLY`, `MATCH AUTO-STARTS WHEN READY`, `LEAVE SERVER?` / `DISCONNECT FROM THIS SERVER?`, `SERVER TIMED OUT`, `SERVER UNREACHABLE`), while keeping host terminology for player-hosted Ad Hoc / Relay custom rooms.
-
 ---
 
 ## [ALPHA 1.0.1] — 2026-12-21
