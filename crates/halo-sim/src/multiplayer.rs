@@ -509,6 +509,11 @@ impl<'a> Duel<'a> {
             world.bipeds[s] = Biped::EMPTY;
         }
         items.install(world, col);
+        if arena_mode && rules.map == halo_net::lobby::Map::BloodGulch {
+            world.spawn_bloodgulch_mp_vehicles();
+        } else {
+            world.vehicles = [crate::vehicle::Vehicle::EMPTY; crate::vehicle::MAX_VEHICLES];
+        }
         let active_mask = ((1u16 << player_count) - 1) as u8;
         Ok(Self {
             world, col, player_count, active_mask, team_mask, bot_mask: 0, arena_mode,
@@ -662,6 +667,7 @@ impl<'a> Duel<'a> {
         if seat >= self.player_count {
             return;
         }
+        self.world.clear_biped_vehicle_seats(seat);
         self.active_mask &= !(1 << seat);
         self.bot_mask &= !(1 << seat);
         let b = &mut self.world.bipeds[seat];
@@ -901,6 +907,15 @@ impl<'a> Duel<'a> {
         let mut facing = [(0.0f32, 0.0f32); MAX_PLAYERS];
         let mut fire_flags = [false; MAX_PLAYERS];
         let mut use_flags = [false; MAX_PLAYERS];
+        let glass = w.broken_glass;
+        let col = self.col.with_broken_glass(&glass[..w.broken_glass_count as usize]);
+        let cvs: [ControlValues; MAX_PLAYERS] = core::array::from_fn(|i| ControlValues::from(inputs[i]));
+        let veh_consumed = if arena && w.mp_winner < 0 {
+            let allow_vproj = projectiles::has_vehicle_projectile_capacity(w, arena);
+            w.step_mp_arena_vehicles(&cvs, active_mask, n, allow_vproj, col)
+        } else {
+            [false; MAX_PLAYERS]
+        };
         for i in 0..n {
             self.humans[i].assisted = false;
             if (active_mask & (1 << i)) == 0 {
@@ -908,11 +923,17 @@ impl<'a> Duel<'a> {
             }
             let input = inputs[i];
             fire_flags[i] = input.fire;
-            use_flags[i] = input.use_action;
+            use_flags[i] = input.use_action && !veh_consumed[i];
+            let in_veh = w.biped_vehicle(i);
             let b = &mut w.bipeds[i];
             if !b.active || b.health <= 0.0 { continue; }
+            if in_veh.is_some() {
+                let (sy, cy) = crate::sim_sin_cos(b.yaw);
+                facing[i] = (sy, cy);
+                continue;
+            }
             let h = &mut self.humans[i];
-            let cv = ControlValues::from(input);
+            let cv = cvs[i];
             b.apply_look(cv, false);
             if cv.change_weapon {
                 let (old, new) = b.change_slot();
@@ -922,15 +943,18 @@ impl<'a> Duel<'a> {
         }
         // Resolve action edges only on the authoritative tick. All active players
         // have updated their facing before any contacts are evaluated.
-        let glass = w.broken_glass;
-        let col = self.col.with_broken_glass(&glass[..w.broken_glass_count as usize]);
         for i in 0..n {
             if (active_mask & (1 << i)) == 0 {
                 continue;
             }
             let input = inputs[i];
+            let in_veh = w.biped_vehicle(i);
             let b = &mut w.bipeds[i];
-            let moving = b.active && b.health > 0. && b.on_ground && b.vel[0]*b.vel[0] + b.vel[1]*b.vel[1] > 0.35;
+            let moving = in_veh.is_none()
+                && b.active
+                && b.health > 0.
+                && b.on_ground
+                && b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] > 0.35;
             let timer = &mut self.footsteps[i];
             if !moving { *timer = 4; }
             else if *timer == 0 {
@@ -944,9 +968,17 @@ impl<'a> Duel<'a> {
                 b.grenade_cd = b.grenade_cd.saturating_sub(1);
                 continue;
             }
+            // Drivers & LAAG gunners control vehicle weapons only; Warthog passengers can shoot & throw grenades!
+            if matches!(
+                in_veh,
+                Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
+            ) {
+                b.grenade_cd = b.grenade_cd.saturating_sub(1);
+                continue;
+            }
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
-            let mut controls = ControlValues::from(input);
+            let mut controls = cvs[i];
             if controls.fire && !projectiles::has_capacity_for(w, kind, arena) { controls.fire = false; }
             let targets = match kind {
                 crate::WeaponKind::Needler | crate::WeaponKind::RocketLauncher => Targets::default(),
@@ -967,7 +999,7 @@ impl<'a> Duel<'a> {
                 let can_throw = projectiles::has_grenade_capacity_for(w, arena);
                 w.player_grenade(i, controls, eye, col, can_throw);
             }
-            if input.melee && w.mp_winner < 0 {
+            if input.melee && in_veh.is_none() && w.mp_winner < 0 {
                 let (sy, cy) = facing[i];
                 let (sp, cp) = crate::sim_sin_cos(w.bipeds[i].pitch);
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
@@ -1002,6 +1034,7 @@ impl<'a> Duel<'a> {
         let w = &mut *self.world;
         let h = &mut self.humans[i];
         if w.bipeds[i].health > 0.0 { return; }
+        w.clear_biped_vehicle_seats(i);
         let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
         let mut enemy_cnt = 0usize;
         for j in 0..n {

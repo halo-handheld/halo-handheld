@@ -15,6 +15,8 @@ pub enum Kind {
     Sniper,
     FragGrenade,
     PlasmaGrenade,
+    Bullet,
+    PlasmaBolt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +37,8 @@ impl Flight {
             Kind::Sniper => ((1..=7).contains(&self.remaining), 1024.),
             Kind::FragGrenade => (self.remaining <= 180, 32.),
             Kind::PlasmaGrenade => (self.remaining <= 120, 32.),
+            Kind::Bullet => (self.remaining <= 60, 48.),
+            Kind::PlasmaBolt => (self.remaining <= 60, 48.),
         };
         timer && self.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
             && self.velocity.iter().all(|v| v.is_finite() && v.abs() <= speed)
@@ -61,6 +65,8 @@ impl Projectiles {
                 Kind::Sniper => 2,
                 Kind::FragGrenade => 3,
                 Kind::PlasmaGrenade => 4,
+                Kind::Bullet => 5,
+                Kind::PlasmaBolt => 6,
             };
             let flags = kind | ((f.owner == Seat::Guest) as u16) << 3 | f.remaining << 4;
             row[..2].copy_from_slice(&flags.to_le_bytes());
@@ -90,6 +96,8 @@ impl Projectiles {
                 2 => Kind::Sniper,
                 3 => Kind::FragGrenade,
                 4 => Kind::PlasmaGrenade,
+                5 => Kind::Bullet,
+                6 => Kind::PlasmaBolt,
                 _ => return None,
             };
             let value = |i| f32::from_bits(super::word(row, i));
@@ -106,8 +114,8 @@ impl Projectiles {
 }
 
 /// Multi-player arena in-flight projectiles (2..=6 players, 3-bit owner seat `0..6`).
-/// Uses 20 slots (524 bytes max) so 6-player `ArenaSnapshot` always leaves >= 50 B for effects.
-pub const ARENA_SLOTS: usize = 20;
+/// Uses 16 slots (420 bytes max) so 6-player `ArenaSnapshot` fits 4 vehicles (113 B) + effects <= 1200 B MTU.
+pub const ARENA_SLOTS: usize = 16;
 pub(super) const ARENA_MAX_BYTES: usize = 4 + RECORD * ARENA_SLOTS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +138,8 @@ impl ArenaFlight {
             Kind::Sniper => ((1..=7).contains(&self.remaining), 1024.),
             Kind::FragGrenade => (self.remaining <= 180, 32.),
             Kind::PlasmaGrenade => (self.remaining <= 120, 32.),
+            Kind::Bullet => (self.remaining <= 60, 48.),
+            Kind::PlasmaBolt => (self.remaining <= 60, 48.),
         };
         timer
             && self.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
@@ -161,6 +171,8 @@ impl ArenaProjectiles {
                 Kind::Sniper => 2,
                 Kind::FragGrenade => 3,
                 Kind::PlasmaGrenade => 4,
+                Kind::Bullet => 5,
+                Kind::PlasmaBolt => 6,
             };
             let flags = kind | ((f.owner_seat as u16 & 7) << 3) | (f.remaining << 6);
             row[..2].copy_from_slice(&flags.to_le_bytes());
@@ -194,6 +206,8 @@ impl ArenaProjectiles {
                 2 => Kind::Sniper,
                 3 => Kind::FragGrenade,
                 4 => Kind::PlasmaGrenade,
+                5 => Kind::Bullet,
+                6 => Kind::PlasmaBolt,
                 _ => return None,
             };
             let owner_seat = ((flags >> 3) & 7) as u8;

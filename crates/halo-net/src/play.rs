@@ -12,8 +12,10 @@ pub mod effects;
 use effects::Effects;
 pub mod pickups;
 pub mod projectiles;
+pub mod vehicles;
 use projectiles::{ArenaProjectiles, Projectiles};
 use pickups::{PickupView, Pickups};
+use vehicles::ArenaVehicles;
 const PLAYER: usize = 89;
 pub const REMOTE_PLAYER_BYTES: usize = 48;
 const BASE: usize = 5 + 2 * PLAYER;
@@ -27,6 +29,7 @@ const _: () = assert!(
         + (MAX_PLAYERS - 1) * REMOTE_PLAYER_BYTES
         + pickups::MAX_BYTES
         + projectiles::ARENA_MAX_BYTES
+        + vehicles::MAX_BYTES
         + 16
         <= MAX_BYTES
 );
@@ -581,6 +584,7 @@ pub enum Body {
         remotes: [Option<RemotePlayer>; MAX_PLAYERS],
         pickups: Pickups,
         projectiles: ArenaProjectiles,
+        vehicles: ArenaVehicles,
         effects: Effects,
     },
     /// Dedicated 2..=6 player final scoreboard echo from client to server.
@@ -751,7 +755,7 @@ impl Packet {
             }
             Body::ArenaSnapshot {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                pings, event, local, remotes, pickups, projectiles, effects,
+                pings, event, local, remotes, pickups, projectiles, vehicles, effects,
             } => {
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
                     return None;
@@ -790,6 +794,7 @@ impl Packet {
                 }
                 offset += pickups.write(&mut data[offset..])?;
                 offset += projectiles.write(&mut data[offset..])?;
+                offset += vehicles.write(&mut data[offset..])?;
                 (8, offset + effects.write(&mut data[offset..]))
             }
             Body::ArenaResultAck { player_count, winner, kills, deaths } => {
@@ -955,10 +960,11 @@ impl Packet {
                 }
                 let (pickups, rest) = Pickups::read_prefix(&data[offset..])?;
                 let (projectiles, rest) = ArenaProjectiles::read_prefix(rest)?;
+                let (vehicles, rest) = ArenaVehicles::read_prefix(rest)?;
                 let effects = Effects::read(rest)?;
                 Body::ArenaSnapshot {
                     accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                    pings, event, local, remotes, pickups, projectiles, effects,
+                    pings, event, local, remotes, pickups, projectiles, vehicles, effects,
                 }
             }
             (Seat::Host, 9, 26) => {

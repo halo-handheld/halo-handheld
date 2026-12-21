@@ -1824,7 +1824,11 @@ impl World {
             } else if let Some((_vi, seat)) = self.biped_vehicle(killer_idx) {
                 match seat {
                     vehicle::SeatRole::Gunner => KILL_CAUSE_TURRET,
-                    _ => KILL_CAUSE_SPLATTER,
+                    vehicle::SeatRole::Passenger => {
+                        let kb = &self.bipeds[killer_idx];
+                        kb.weapons[(kb.active_weapon as usize).min(1)].kind as u8
+                    }
+                    vehicle::SeatRole::Driver => KILL_CAUSE_SPLATTER,
                 }
             } else if self.bipeds[killer_idx].melee_cooldown >= 14 {
                 KILL_CAUSE_MELEE
@@ -3779,9 +3783,6 @@ impl World {
         let mut shield_fx_pts: [([f32; 3], u32); 16] = [([0.0; 3], 0); 16];
         let mut shield_fx_cnt = 0usize;
         for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
-            if (seated_mask & (1u64 << bi_idx)) != 0 {
-                continue;
-            }
             if !b.active {
                 continue;
             }
@@ -3929,8 +3930,11 @@ impl World {
             }
 
             let prev_pos = b.pos;
-            // The transport supplies the passenger transform. Independent ground
-            // collision and gravity would pull them off the seat each tick.
+            // Seated vehicle occupants and transport passengers get their transform
+            // from the vehicle; skip independent ground collision and gravity.
+            if (seated_mask & (1u64 << bi_idx)) != 0 && b.health > 0.0 {
+                continue;
+            }
             if b.riding_obj_name_idx >= 0 {
                 if b.health > 0.0 {
                     continue;
@@ -4794,8 +4798,18 @@ impl World {
                     let spd = sqrtf_approx(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).max(1.0);
                     let cur_dir = [p.vel[0] / spd, p.vel[1] / spd, p.vel[2] / spd];
                     let mut best_home: Option<([f32; 3], f32)> = None;
+                    let owner_veh = if owner_idx < MAX_BIPEDS {
+                        self.biped_vehicle(owner_idx).map(|(vi, _)| vi)
+                    } else {
+                        None
+                    };
                     for (bi, tb) in self.bipeds.iter().enumerate() {
                         if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                            continue;
+                        }
+                        if owner_veh.is_some()
+                            && self.biped_vehicle(bi).map(|(vi, _)| vi) == owner_veh
+                        {
                             continue;
                         }
                         let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.44];
@@ -4855,8 +4869,18 @@ impl World {
                     let pb_x_hi = p.pos[0].max(pb_end_x) + 0.65;
                     let pb_y_lo = p.pos[1].min(pb_end_y) - 0.65;
                     let pb_y_hi = p.pos[1].max(pb_end_y) + 0.65;
+                    let owner_veh = if owner_idx < MAX_BIPEDS {
+                        self.biped_vehicle(owner_idx).map(|(vi, _)| vi)
+                    } else {
+                        None
+                    };
                     for (bi, tb) in self.bipeds.iter().enumerate() {
                         if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                            continue;
+                        }
+                        if owner_veh.is_some()
+                            && self.biped_vehicle(bi).map(|(vi, _)| vi) == owner_veh
+                        {
                             continue;
                         }
                         if tb.pos[0] < pb_x_lo || tb.pos[0] > pb_x_hi || tb.pos[1] < pb_y_lo || tb.pos[1] > pb_y_hi {
@@ -5157,6 +5181,11 @@ impl World {
                             } else {
                                 6.5
                             }
+                        } else if effects.is_some()
+                            && matches!(p.kind, ProjectileKind::Bullet | ProjectileKind::PlasmaBolt)
+                        {
+                            // Authoritative MP vehicle weapons: Warthog LAAG Chaingun (12.0) & Ghost Plasma (10.0).
+                            if p.kind == ProjectileKind::PlasmaBolt { 10.0 } else { 12.0 }
                         } else if bi == self.player_index && owner_idx != self.player_index {
                             let base = match shooter_wk {
                                 4 => 18.0, // Sniper Rifle
@@ -5228,6 +5257,10 @@ impl World {
                                 self.bipeds[bi].stuck_needles = self.bipeds[bi].stuck_needles.saturating_add(1).min(12);
                                 self.bipeds[bi].needle_fuse_ticks = if self.bipeds[bi].stuck_needles >= 7 { 38 } else { 44 };
                                 self.bipeds[bi].needle_owner = p.owner_biped;
+                            } else if effects.is_some()
+                                && matches!(p.kind, ProjectileKind::Bullet | ProjectileKind::PlasmaBolt)
+                            {
+                                contact(owner_idx, bi);
                             }
                         }
                         if bi == self.player_index {

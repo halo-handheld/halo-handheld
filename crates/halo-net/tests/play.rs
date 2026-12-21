@@ -394,6 +394,23 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     }
     let mut effects = halo_net::play::effects::Effects::default();
     effects.record(FxKind::Blast, [1.0, 2.0, 3.0], [0.0; 3]);
+    let mut vehicles = halo_net::play::vehicles::ArenaVehicles::default();
+    for i in 0..halo_net::play::vehicles::ARENA_VEHICLES {
+        vehicles.0[i] = Some(halo_net::play::vehicles::ArenaVehicle {
+            kind: if i < 2 { halo_net::play::vehicles::KIND_WARTHOG } else { halo_net::play::vehicles::KIND_GHOST },
+            pos: [50.0 + i as f32 * 10.0, -100.0, 1.5],
+            vel: [4.0, -2.0, 0.5],
+            yaw: 1.25 - i as f32 * 0.5,
+            up: [0.1, -0.05, 0.99],
+            turret_yaw: -0.75,
+            turret_pitch: 0.25,
+            seats: [if i == 0 { 0 } else { 7 }, if i == 0 { 1 } else { 7 }, 7],
+            health: 175,
+            engine_rpm: 180,
+            firing: i == 0,
+            steer: -2,
+        });
+    }
     let snap = Packet {
         start: 0x1234_5678,
         tick: 100,
@@ -414,18 +431,22 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             remotes,
             pickups,
             projectiles,
+            vehicles,
             effects,
         },
     };
     let wire = snap.encode(host, &mut buf).unwrap();
-    assert!(wire.len() <= MAX_BYTES, "worst-case 6p snapshot exceeded 1200 B: {}", wire.len());
+    assert!(wire.len() <= MAX_BYTES, "worst-case 6p+4v snapshot exceeded 1200 B: {}", wire.len());
     let decoded = Packet::decode(guest, wire).expect("valid 6p arena snapshot must decode");
-    let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, .. } = decoded.body else {
+    let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, vehicles: dec_veh, .. } = decoded.body else {
         panic!("expected ArenaSnapshot");
     };
     assert_eq!((local_seat, player_count, bot_mask), (2, 6, 0b10_0000));
     assert_eq!(pings, [24, 65, 112, 240, 1000, u16::MAX]);
     assert_eq!(event.kind, halo_net::play::ARENA_EVENT_LEFT_BOT);
+    assert_eq!(dec_veh.0[0].unwrap().seats, [0, 1, 7]);
+    assert_eq!(dec_veh.0[0].unwrap().firing, true);
+    assert_eq!(dec_veh.0[2].unwrap().kind, halo_net::play::vehicles::KIND_GHOST);
 
     // Ping / PingEcho live RTT round-trip (directionally isolated!)
     let ping = Packet { start: 0x1234_5678, tick: 42_500, body: Body::Ping };
@@ -444,7 +465,10 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             assert_eq!(r.kills, s as u16);
         }
     }
-    assert_eq!(dec_proj.0[19].unwrap().owner_seat, (19 % MAX_PLAYERS) as u8);
+    assert_eq!(
+        dec_proj.0[ARENA_SLOTS - 1].unwrap().owner_seat,
+        ((ARENA_SLOTS - 1) % MAX_PLAYERS) as u8
+    );
 
     // 3. ArenaResultAck round-trip
     let kills = [15, 9, 7, 5, 3, 1];
@@ -497,6 +521,7 @@ fn arena_snapshot_accepts_jip_reused_seat_with_deaths_below_kills() {
             remotes,
             pickups: Pickups::default(),
             projectiles: ArenaProjectiles::default(),
+            vehicles: halo_net::play::vehicles::ArenaVehicles::default(),
             effects: halo_net::play::effects::Effects::default(),
         },
     };

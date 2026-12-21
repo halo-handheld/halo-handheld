@@ -34,6 +34,13 @@ pub(super) fn has_grenade_capacity_for(w: &World, arena: bool) -> bool {
     w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < slots
 }
 
+/// Reserve at least 2 slots so Ghost twin plasma cannons or Warthog LAAG bursts never overflow wire slots.
+pub(super) fn has_vehicle_projectile_capacity(w: &World, arena: bool) -> bool {
+    let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
+    let used = w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count();
+    used + 2 <= slots
+}
+
 pub(super) fn finish_tick_for(w: &mut World, arena: bool) {
     let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
     let (stable, temporary) = w.projectiles[..pool].split_at_mut(slots);
@@ -57,6 +64,8 @@ pub(super) fn snapshot(w: &World) -> Option<Projectiles> {
                 ProjectileKind::SniperBullet => Kind::Sniper,
                 ProjectileKind::FragGrenade => Kind::FragGrenade,
                 ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
+                ProjectileKind::Bullet => Kind::Bullet,
+                ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
                 _ => return None,
             },
             owner: *SEATS.get(p.owner_biped as usize)?,
@@ -81,6 +90,8 @@ pub(super) fn snapshot_arena(w: &World, player_count: usize) -> Option<ArenaProj
                 ProjectileKind::SniperBullet => Kind::Sniper,
                 ProjectileKind::FragGrenade => Kind::FragGrenade,
                 ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
+                ProjectileKind::Bullet => Kind::Bullet,
+                ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
                 _ => return None,
             },
             owner_seat: p.owner_biped as u8,
@@ -110,6 +121,8 @@ impl History {
                 Kind::Sniper => ProjectileKind::SniperBullet,
                 Kind::FragGrenade => ProjectileKind::FragGrenade,
                 Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
+                Kind::Bullet => ProjectileKind::Bullet,
+                Kind::PlasmaBolt => ProjectileKind::PlasmaBolt,
             };
             let owner = slot(f.owner) as u16;
             // Each supported timer decreases once per tick after launch (frag grenades
@@ -145,6 +158,8 @@ impl History {
                 Kind::Sniper => ProjectileKind::SniperBullet,
                 Kind::FragGrenade => ProjectileKind::FragGrenade,
                 Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
+                Kind::Bullet => ProjectileKind::Bullet,
+                Kind::PlasmaBolt => ProjectileKind::PlasmaBolt,
             };
             let owner = f.owner_seat as u16;
             let same_flight = p.fuse_ticks.checked_sub(2) == Some(f.remaining)

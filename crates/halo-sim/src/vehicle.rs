@@ -92,7 +92,20 @@ pub struct Vehicle {
     pub flipped_ticks: u8,
     /// Previous-tick tire ground compression `[FL, FR, RL, RR]` for OpenCE `> 0.30` suspension clunk audio.
     pub prev_susp_comp: [f32; 4],
+    /// Original spawn transform for MP vehicle respawns (void fall / destruction / 45s abandoned).
+    pub spawn_pos: [f32; 3],
+    pub spawn_yaw: f32,
+    pub respawn_ticks: u16,
+    pub abandoned_ticks: u16,
 }
+
+/// Retail Blood Gulch MP vehicle placements: 2 Warthogs + 2 Ghosts (Red & Blue bases).
+pub const BLOOD_GULCH_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 4] = [
+    (VehicleKind::Warthog, [88.5, -145.5, 1.06], 2.20),
+    (VehicleKind::Warthog, [49.5, -90.5, 0.34], -0.95),
+    (VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52),
+    (VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54),
+];
 
 /// Retail Xbox `bloodgulch.map` `warthog.phys` + OpenCE `physics.c` constants (30 Hz tick units),
 /// tuned for planted, weighty off-road driving (heavy suspension bounce + slight rear tail-slide
@@ -286,6 +299,10 @@ impl Vehicle {
         upending_dir: 0,
         flipped_ticks: 0,
         prev_susp_comp: [0.0; 4],
+        spawn_pos: [0.0; 3],
+        spawn_yaw: 0.0,
+        respawn_ticks: 0,
+        abandoned_ticks: 0,
     };
 
     /// Right-handed local `+Y` (`left = up x forward`) for 3D rigid-body vehicles.
@@ -431,6 +448,8 @@ impl World {
                 let (sy0, cy0) = sim_sin_cos(yaw);
                 nv.pos = pos;
                 nv.yaw = yaw;
+                nv.spawn_pos = pos;
+                nv.spawn_yaw = yaw;
                 nv.forward = [cy0, sy0, 0.0];
                 nv.up = [0.0, 0.0, 1.0];
                 nv.turret_yaw = yaw;
@@ -438,6 +457,7 @@ impl World {
                 nv.health = match kind {
                     VehicleKind::Warthog => 350.0,
                     VehicleKind::Banshee => 220.0,
+                    VehicleKind::Ghost => 180.0,
                     _ => 600.0,
                 };
                 *v = nv;
@@ -445,6 +465,84 @@ impl World {
             }
         }
         Err(crate::PoolFull)
+    }
+
+    /// Spawn Blood Gulch's authoritative 2 Warthogs + 2 Ghosts into slots `0..4` for MP arena.
+    pub fn spawn_bloodgulch_mp_vehicles(&mut self) {
+        self.vehicles = [Vehicle::EMPTY; MAX_VEHICLES];
+        for (kind, pos, yaw) in BLOOD_GULCH_MP_VEHICLES {
+            let _ = self.spawn_vehicle(kind, pos, yaw);
+        }
+    }
+
+    /// Reset vehicle slot `vi` cleanly back to its original `(spawn_pos, spawn_yaw)`.
+    pub fn respawn_vehicle_slot(&mut self, vi: usize) {
+        if vi >= MAX_VEHICLES {
+            return;
+        }
+        let kind = self.vehicles[vi].kind;
+        let pos = self.vehicles[vi].spawn_pos;
+        let yaw = self.vehicles[vi].spawn_yaw;
+        let mut nv = Vehicle::EMPTY;
+        nv.active = true;
+        nv.kind = kind;
+        nv.team = match kind {
+            VehicleKind::Warthog | VehicleKind::Pelican => TEAM_HUMAN,
+            VehicleKind::Banshee | VehicleKind::CovenantDropship | VehicleKind::Ghost => TEAM_COVENANT,
+        };
+        let (sy0, cy0) = sim_sin_cos(yaw);
+        nv.pos = pos;
+        nv.yaw = yaw;
+        nv.spawn_pos = pos;
+        nv.spawn_yaw = yaw;
+        nv.forward = [cy0, sy0, 0.0];
+        nv.up = [0.0, 0.0, 1.0];
+        nv.turret_yaw = yaw;
+        nv.hover_center = pos;
+        nv.health = match kind {
+            VehicleKind::Warthog => 350.0,
+            VehicleKind::Banshee => 220.0,
+            VehicleKind::Ghost => 180.0,
+            _ => 600.0,
+        };
+        self.vehicles[vi] = nv;
+    }
+
+    /// Remove biped `bi` from any vehicle seat without teleporting (used on death/disconnect).
+    pub fn clear_biped_vehicle_seats(&mut self, bi: usize) {
+        let target = bi as i16;
+        for v in &mut self.vehicles {
+            for s in &mut v.seats {
+                if *s == target {
+                    *s = -1;
+                    v.at_rest = false;
+                }
+            }
+        }
+    }
+
+    /// World-space seat anchor positions `[Driver, Gunner, Passenger]` for vehicle `v`.
+    pub fn vehicle_seat_positions(v: &Vehicle) -> [[f32; 3]; 3] {
+        let vpos = v.pos;
+        let vyaw = v.yaw;
+        let (sy, cy) = sim_sin_cos(vyaw);
+        match v.kind {
+            VehicleKind::Warthog => [
+                v.local_to_world([0.18, 0.30, 0.28]),
+                v.local_to_world([-0.68, 0.00, 0.52]),
+                v.local_to_world([0.18, -0.30, 0.28]),
+            ],
+            VehicleKind::Ghost => [
+                [vpos[0] - 0.28 * cy, vpos[1] - 0.28 * sy, vpos[2] + 0.28],
+                [vpos[0], vpos[1], vpos[2] + 0.28],
+                [vpos[0], vpos[1], vpos[2] + 0.28],
+            ],
+            _ => [
+                [vpos[0] + 0.18 * cy - 0.30 * sy, vpos[1] + 0.18 * sy + 0.30 * cy, vpos[2] + 0.28],
+                [vpos[0] - 0.68 * cy, vpos[1] - 0.68 * sy, vpos[2] + 0.52],
+                [vpos[0] + 0.18 * cy + 0.30 * sy, vpos[1] + 0.18 * sy - 0.30 * cy, vpos[2] + 0.28],
+            ],
+        }
     }
 
     /// Spawn iconic Level 2 (*Halo* `a30_a`) vehicles right near the landing valley!
@@ -854,7 +952,8 @@ impl World {
 
             match kind {
                 VehicleKind::Warthog => {
-                    self.step_warthog(vi, player_driving, cv, col);
+                    let hdrv = player_driving.then_some(pi);
+                    self.step_warthog(vi, hdrv, cv, col);
                     // Turret / LAAG Chaingun (Step 6.4 & 6.13)
                     if player_gunning {
                         let ty = self.bipeds[pi].yaw;
@@ -986,7 +1085,8 @@ impl World {
                     self.step_banshee(vi, player_driving, cv, col);
                 }
                 VehicleKind::Ghost => {
-                    self.step_ghost(vi, player_driving, cv, col);
+                    let hdrv = player_driving.then_some(pi);
+                    self.step_ghost(vi, hdrv, cv, true, col);
                 }
                 VehicleKind::Pelican | VehicleKind::CovenantDropship => {
                     self.step_dropship(vi);
@@ -1031,6 +1131,303 @@ impl World {
         }
     }
 
+    /// Authoritative multi-player arena vehicle step (Blood Gulch Warthogs & Ghosts):
+    /// handles per-seat `[X]` enter/exit/flip & seat-switch, driver steering, LAAG gunner aim/fire,
+    /// roadkill splatters, and vehicle respawns (void/destroyed 20s, abandoned 45s).
+    /// Returns `consumed_use[seat]` for seats that interacted with a vehicle on this tick.
+    pub fn step_mp_arena_vehicles(
+        &mut self,
+        inputs: &[ControlValues; halo_net::play::MAX_PLAYERS],
+        active_mask: u8,
+        player_count: usize,
+        allow_proj_fire: bool,
+        col: CollisionWorld<'_>,
+    ) -> [bool; halo_net::play::MAX_PLAYERS] {
+        use halo_net::play::vehicles::ARENA_VEHICLES;
+        let mut consumed_use = [false; halo_net::play::MAX_PLAYERS];
+        let count = player_count.min(halo_net::play::MAX_PLAYERS);
+
+        // 1. Eject any dead or inactive occupant immediately.
+        for vi in 0..ARENA_VEHICLES {
+            if !self.vehicles[vi].active {
+                continue;
+            }
+            for s in 0..3 {
+                let occ = self.vehicles[vi].seats[s];
+                if occ >= 0 {
+                    let oi = occ as usize;
+                    if oi >= count
+                        || (active_mask & (1 << oi)) == 0
+                        || !self.bipeds[oi].active
+                        || self.bipeds[oi].health <= 0.0
+                    {
+                        self.vehicles[vi].seats[s] = -1;
+                        self.vehicles[vi].at_rest = false;
+                    }
+                }
+            }
+        }
+
+        // 2. Per-seat enter / exit / flip (`use_action` / `reload`) and Warthog seat-switch (`change_weapon`).
+        for i in 0..count {
+            if (active_mask & (1 << i)) == 0 || !self.bipeds[i].active || self.bipeds[i].health <= 0.0 {
+                continue;
+            }
+            let cv = inputs[i];
+            let in_veh = self.biped_vehicle(i);
+            if cv.use_action || cv.reload {
+                if in_veh.is_some() {
+                    self.exit_vehicle(i);
+                    consumed_use[i] = true;
+                } else if let Some(fvi) = self.near_flippable_warthog(i) {
+                    self.start_flip_warthog(i, fvi);
+                    consumed_use[i] = true;
+                } else if self.enter_nearest_vehicle(i) {
+                    consumed_use[i] = true;
+                }
+            } else if cv.change_weapon && in_veh.is_some() {
+                self.cycle_vehicle_seat(i);
+            }
+        }
+
+        // 3. Step each arena vehicle (0..ARENA_VEHICLES) with its live human driver / gunner controls.
+        for vi in 0..ARENA_VEHICLES {
+            if !self.vehicles[vi].active {
+                if self.vehicles[vi].respawn_ticks > 0 {
+                    self.vehicles[vi].respawn_ticks -= 1;
+                    if self.vehicles[vi].respawn_ticks == 0 {
+                        self.respawn_vehicle_slot(vi);
+                    }
+                }
+                continue;
+            }
+            if self.vehicles[vi].fire_cooldown > 0 {
+                self.vehicles[vi].fire_cooldown -= 1;
+            }
+            if self.vehicles[vi].boost_cooldown > 0 {
+                self.vehicles[vi].boost_cooldown -= 1;
+            }
+
+            // Void / destruction respawn (20s = 600 ticks).
+            if self.vehicles[vi].pos[2] < -15.0 || self.vehicles[vi].health <= 0.0 {
+                for s in 0..3 {
+                    let occ = self.vehicles[vi].seats[s];
+                    if occ >= 0 && (occ as usize) < MAX_BIPEDS {
+                        self.exit_vehicle(occ as usize);
+                    }
+                }
+                self.vehicles[vi].active = false;
+                self.vehicles[vi].respawn_ticks = 30 * 20;
+                continue;
+            }
+
+            // Abandoned away from base respawn (45s = 1350 ticks, classic Halo CE Blood Gulch rule).
+            let occupied = self.vehicles[vi].seats.iter().any(|&s| s >= 0);
+            if occupied {
+                self.vehicles[vi].abandoned_ticks = 0;
+            } else {
+                let sp = self.vehicles[vi].spawn_pos;
+                let vp = self.vehicles[vi].pos;
+                let dx = vp[0] - sp[0];
+                let dy = vp[1] - sp[1];
+                let dz = vp[2] - sp[2];
+                if dx * dx + dy * dy + dz * dz > 6.0 * 6.0 || self.vehicles[vi].is_flipped() {
+                    self.vehicles[vi].abandoned_ticks =
+                        self.vehicles[vi].abandoned_ticks.saturating_add(1);
+                    if self.vehicles[vi].abandoned_ticks >= 30 * 45 {
+                        self.respawn_vehicle_slot(vi);
+                        continue;
+                    }
+                } else {
+                    self.vehicles[vi].abandoned_ticks = 0;
+                }
+            }
+
+            let kind = self.vehicles[vi].kind;
+            // Apply look angles for every seated occupant.
+            for s in 0..3 {
+                let occ = self.vehicles[vi].seats[s];
+                if occ < 0 || (occ as usize) >= count {
+                    continue;
+                }
+                let bi = occ as usize;
+                let cv = inputs[bi];
+                let pb = &mut self.bipeds[bi];
+                let mut dyaw = cv.look_yaw * 0.068;
+                if s == 0
+                    && kind == VehicleKind::Warthog
+                    && cv.look_yaw.abs() < 0.05
+                    && cv.move_right.abs() > 0.15
+                {
+                    dyaw -= cv.move_right * 0.055;
+                }
+                pb.yaw += dyaw;
+                pb.pitch = (pb.pitch + cv.look_pitch * 0.055).clamp(-1.05, 1.05);
+            }
+
+            let driver_seat = (self.vehicles[vi].seats[0] >= 0
+                && (self.vehicles[vi].seats[0] as usize) < count)
+                .then_some(self.vehicles[vi].seats[0] as usize);
+            let driver_cv = driver_seat.map_or(ControlValues::default(), |di| inputs[di]);
+
+            match kind {
+                VehicleKind::Warthog => {
+                    self.step_warthog(vi, driver_seat, driver_cv, col);
+                    let gunner = self.vehicles[vi].seats[1];
+                    if gunner >= 0 && (gunner as usize) < count {
+                        let gi = gunner as usize;
+                        let ty = self.bipeds[gi].yaw;
+                        let tp = self.bipeds[gi].pitch;
+                        self.vehicles[vi].turret_yaw = ty;
+                        self.vehicles[vi].turret_pitch = tp;
+                        if inputs[gi].fire && allow_proj_fire && self.vehicles[vi].fire_cooldown == 0 {
+                            self.fire_warthog_chaingun(vi, gi, ty, tp, col);
+                        }
+                    }
+                }
+                VehicleKind::Ghost => {
+                    self.step_ghost(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                }
+                _ => {}
+            }
+
+            // Lock seated occupants to exact 3D seat anchors.
+            let seat_world = Self::vehicle_seat_positions(&self.vehicles[vi]);
+            let vvel = self.vehicles[vi].vel;
+            for s in 0..3 {
+                let occ = self.vehicles[vi].seats[s];
+                if occ >= 0 && (occ as usize) < count {
+                    let b = &mut self.bipeds[occ as usize];
+                    b.pos = seat_world[s];
+                    b.vel = vvel;
+                    b.on_ground = true;
+                }
+            }
+        }
+        consumed_use
+    }
+
+    /// Pack authoritative vehicles `0..ARENA_VEHICLES` for `Body::ArenaSnapshot`.
+    pub fn snapshot_arena_vehicles(&self) -> halo_net::play::vehicles::ArenaVehicles {
+        use halo_net::play::vehicles::{
+            ArenaVehicle, ArenaVehicles, ARENA_VEHICLES, EMPTY_SEAT, KIND_GHOST, KIND_WARTHOG,
+        };
+        let mut out = ArenaVehicles::default();
+        for i in 0..ARENA_VEHICLES {
+            let v = &self.vehicles[i];
+            if !v.active {
+                continue;
+            }
+            let kind = match v.kind {
+                VehicleKind::Warthog => KIND_WARTHOG,
+                VehicleKind::Ghost => KIND_GHOST,
+                _ => continue,
+            };
+            let seats = v.seats.map(|s| {
+                if s >= 0 && (s as usize) < halo_net::play::MAX_PLAYERS {
+                    s as u8
+                } else {
+                    EMPTY_SEAT
+                }
+            });
+            let steer = ((v.steer_angle / WARTHOG_MAX_TURN_RAD) * 3.0).clamp(-3.0, 3.0) as i8;
+            out.0[i] = Some(ArenaVehicle {
+                kind,
+                pos: v.pos,
+                vel: v.vel,
+                yaw: v.yaw,
+                up: v.up,
+                turret_yaw: v.turret_yaw,
+                turret_pitch: v.turret_pitch,
+                seats,
+                health: (v.health * 0.5).clamp(0.0, 255.0) as u8,
+                engine_rpm: (v.engine_rpm * 255.0).clamp(0.0, 255.0) as u8,
+                firing: v.fire_cooldown > 0,
+                steer,
+            });
+        }
+        out
+    }
+
+    /// Apply authoritative `ArenaVehicles` snapshot to a dedicated client replica world.
+    pub fn restore_arena_vehicles(&mut self, snap: &halo_net::play::vehicles::ArenaVehicles) {
+        use halo_net::play::vehicles::{ARENA_VEHICLES, EMPTY_SEAT, KIND_GHOST};
+        for i in 0..ARENA_VEHICLES {
+            let prev_firing = self.vehicles[i].active && self.vehicles[i].fire_cooldown > 0;
+            let Some(sv) = snap.0[i] else {
+                self.vehicles[i] = Vehicle::EMPTY;
+                continue;
+            };
+            let kind = if sv.kind == KIND_GHOST {
+                VehicleKind::Ghost
+            } else {
+                VehicleKind::Warthog
+            };
+            let (sy, cy) = sim_sin_cos(sv.yaw);
+            let up = norm3(sv.up, [0.0, 0.0, 1.0]);
+            // Orthonormalize forward against reconstructed 3D `up` vector.
+            let raw_fwd = [cy, sy, 0.0];
+            let dot_fu = dot3(raw_fwd, up);
+            let fwd_proj = [
+                raw_fwd[0] - up[0] * dot_fu,
+                raw_fwd[1] - up[1] * dot_fu,
+                raw_fwd[2] - up[2] * dot_fu,
+            ];
+            let fwd = norm3(fwd_proj, [cy, sy, 0.0]);
+            let left = cross3(up, fwd);
+            let f_xy = sqrtf_approx(fwd[0] * fwd[0] + fwd[1] * fwd[1]).max(1e-4);
+
+            let v = &mut self.vehicles[i];
+            v.active = true;
+            v.kind = kind;
+            v.team = if kind == VehicleKind::Ghost { TEAM_COVENANT } else { TEAM_HUMAN };
+            v.pos = sv.pos;
+            v.vel = sv.vel;
+            v.yaw = sv.yaw;
+            v.forward = fwd;
+            v.up = up;
+            v.pitch = lib_atan2(fwd[2], f_xy);
+            v.roll = lib_atan2(-left[2], up[2]);
+            v.turret_yaw = sv.turret_yaw;
+            v.turret_pitch = sv.turret_pitch;
+            v.seats = sv.seats.map(|s| if s == EMPTY_SEAT { -1 } else { s as i16 });
+            v.health = sv.health as f32 * 2.0;
+            v.engine_rpm = sv.engine_rpm as f32 / 255.0;
+            v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
+            v.fire_cooldown = if sv.firing { 2 } else { 0 };
+            v.on_ground = true;
+
+            if sv.firing && !prev_firing {
+                if kind == VehicleKind::Warthog {
+                    let pivot = v.local_to_world([-0.52, 0.0, 0.85]);
+                    self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, pivot, 0.90);
+                    self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
+                } else {
+                    self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.85);
+                }
+            }
+        }
+        // Keep seated bipeds aligned to their vehicle seat anchors on the replica too.
+        for i in 0..ARENA_VEHICLES {
+            if !self.vehicles[i].active {
+                continue;
+            }
+            let seat_world = Self::vehicle_seat_positions(&self.vehicles[i]);
+            let vvel = self.vehicles[i].vel;
+            for s in 0..3 {
+                let occ = self.vehicles[i].seats[s];
+                if occ >= 0 && (occ as usize) < halo_net::play::MAX_PLAYERS {
+                    let b = &mut self.bipeds[occ as usize];
+                    if b.active && b.health > 0.0 {
+                        b.pos = seat_world[s];
+                        b.vel = vvel;
+                        b.on_ground = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// OpenCE 15-mass-point rigid-body Warthog simulation (`physics.c` + `vehicles.c` + retail `warthog.phys`):
     /// - True 3D `(forward, up, ang_vel)` rigid body with retail mass (5000), COM, and inverse inertia `M[1]`
     /// - 4-wheel counter-steering (`±steer/2`, ±30° @ 180°/s), handbrake powerslide, authentic Halo CE gravity
@@ -1040,10 +1437,11 @@ impl World {
     fn step_warthog(
         &mut self,
         vi: usize,
-        player_driving: bool,
+        human_driver: Option<usize>,
         cv: ControlValues,
         col: CollisionWorld<'_>,
     ) {
+        let player_driving = human_driver.is_some();
         let mut v = self.vehicles[vi];
         v.skid_sound_cd = v.skid_sound_cd.saturating_sub(1);
         v.impact_sound_cd = v.impact_sound_cd.saturating_sub(1);
@@ -1085,7 +1483,7 @@ impl World {
         let mut want_yaw = v.yaw;
         let mut ai_wants_exit = false;
 
-        if player_driving {
+        if let Some(di) = human_driver {
             // Saturate PSP analog stick smoothly (worn PSP nubs often cap at ~0.78) so Warthog always hits 100% throttle!
             let raw_t = cv.move_forward;
             throttle = if raw_t.abs() > 0.12 {
@@ -1094,7 +1492,7 @@ impl World {
                 0.0
             };
             handbrake = cv.jump;
-            want_yaw = self.bipeds[self.player_index].yaw;
+            want_yaw = self.bipeds[di].yaw;
         } else if let Some(di) = ai_drv {
             // Autonomous MP AI Warthog driver: orbits/rushes enemies, dodges rocks/walls via 3 feelers, reverses if stuck!
             let dteam = self.bipeds[di].team;
@@ -1626,7 +2024,7 @@ impl World {
             v.engine_rpm = (v.engine_rpm - 0.06).max(0.0);
         }
 
-        let player_riding = player_driving
+        let player_riding = v.seats[0] == self.player_index as i16
             || v.seats[1] == self.player_index as i16
             || v.seats[2] == self.player_index as i16;
 
@@ -1790,7 +2188,7 @@ impl World {
         let (sy, cy) = sim_sin_cos(ty);
         let (sp, cp) = sim_sin_cos(tp);
         let dir = [cy * cp, sy * cp, sp];
-        let pivot = self.vehicles[vi].local_to_world([-0.52, 0.0, 0.85]);
+        let pivot = self.vehicles[vi].local_to_world([-0.52, 0.0, 1.04]);
         let muzzle = [pivot[0] + dir[0] * 0.65, pivot[1] + dir[1] * 0.65, pivot[2] + dir[2] * 0.4];
         let vel = [dir[0] * 16.0, dir[1] * 16.0, dir[2] * 16.0];
         if !self.raycast_all_blocked_ignoring_vehicle(pivot, dir, 0.68, col, Some(vi)) {
@@ -1804,16 +2202,17 @@ impl World {
     fn step_ghost(
         &mut self,
         vi: usize,
-        player_driving: bool,
+        human_driver: Option<usize>,
         cv: ControlValues,
+        allow_proj_fire: bool,
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
         let mut target_pitch = 0.0f32;
         let mut target_roll = 0.0f32;
-        if player_driving {
+        if let Some(di) = human_driver {
             // Halo CE Ghost: fast omnidirectional hover craft steering smoothly toward camera look yaw!
-            let want_yaw = self.bipeds[self.player_index].yaw;
+            let want_yaw = self.bipeds[di].yaw;
             let diff = wrap_angle(want_yaw - v.yaw);
             v.yaw = wrap_angle(v.yaw + diff.clamp(-0.11, 0.11));
             let (sy, cy) = sim_sin_cos(v.yaw);
@@ -1837,9 +2236,9 @@ impl World {
             target_roll = (-cv.move_right * 0.18 - diff.clamp(-0.5, 0.5) * 0.35).clamp(-0.28, 0.28);
 
             // Twin rapid-fire Ghost Plasma Cannons!
-            if cv.fire && v.fire_cooldown == 0 {
+            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
-                let (sp, cp) = sim_sin_cos(self.bipeds[self.player_index].pitch.clamp(-0.45, 0.45));
+                let (sp, cp) = sim_sin_cos(self.bipeds[di].pitch.clamp(-0.45, 0.45));
                 let dir = [cy * cp, sy * cp, sp];
                 for side in [-0.36f32, 0.36f32] {
                     let m = [
@@ -1851,7 +2250,7 @@ impl World {
                     if !self.raycast_all_blocked_ignoring_vehicle(gpivot, dir, 0.80, col, Some(vi)) {
                         let _ = self.spawn_projectile(
                             ProjectileKind::PlasmaBolt,
-                            self.player_index as u16,
+                            di as u16,
                             m,
                             [dir[0] * 14.5, dir[1] * 14.5, dir[2] * 14.5],
                             45,
@@ -1860,7 +2259,7 @@ impl World {
                     self.spawn_particle(m, [0.0, 0.0, 0.12], 0xFFFF_E850, 0.06, 2);
                 }
                 self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, v.pos, 0.90);
-                self.emit_sound(v.pos, 14.0, self.bipeds[self.player_index].team);
+                self.emit_sound(v.pos, 14.0, self.bipeds[di].team);
             }
         } else {
             v.vel[0] *= 0.86;
@@ -1903,12 +2302,20 @@ impl World {
             }
         }
 
-        // Ghost splatter at high speed!
+        // Ghost splatter at high speed! (Never splatters teammates.)
         let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
         if spd > 3.6 {
+            let drv = (v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS)
+                .then_some(v.seats[0] as usize);
+            let drv_team = drv.map(|d| self.bipeds[d].team);
             for bi in 0..MAX_BIPEDS {
                 if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
                     continue;
+                }
+                if let Some(dt) = drv_team {
+                    if self.bipeds[bi].team == dt {
+                        continue;
+                    }
                 }
                 let dx = self.bipeds[bi].pos[0] - v.pos[0];
                 let dy = self.bipeds[bi].pos[1] - v.pos[1];
@@ -1917,8 +2324,8 @@ impl World {
                     let was_alive = self.bipeds[bi].health > 0.0;
                     self.bipeds[bi].apply_damage(150.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
-                        let drv = if v.seats[0] >= 0 { v.seats[0] as usize } else { self.player_index };
-                        self.record_kill_and_blood(drv, bi, col);
+                        let killer = drv.unwrap_or(self.player_index);
+                        self.record_kill_and_blood(killer, bi, col);
                     }
                     self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.4], 0xFF40_40FF, 0.08, 8);
                 }

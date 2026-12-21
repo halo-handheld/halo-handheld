@@ -1615,3 +1615,194 @@ fn online_mp_blood_hitmarkers_kill_feed_medals_and_announcer() {
     });
     assert_eq!(guest.world().mp_medals[0].kind, crate::MEDAL_DOUBLE_KILL);
 }
+
+#[test]
+fn mp_arena_vehicles_warthog_ghost_seats_gunner_splatter_respawn_and_jip_sync() {
+    use crate::vehicle::{SeatRole, VehicleKind};
+    use halo_net::lobby::Map;
+    use halo_net::play::{ArenaEvent, Packet, MAX_PLAYERS};
+
+    // Large flat arena floor so Warthog & Ghost can drive and splatter cleanly.
+    let big_floor = [
+        make_collision_tri([-40., -40., 0.], [40., -40., 0.], [40., 40., 0.]),
+        make_collision_tri([-40., -40., 0.], [40., 40., 0.], [-40., 40., 0.]),
+    ];
+    let starts = [
+        SlayerStart { position: [-6., 0., 0.], facing: 0. },
+        SlayerStart { position: [-7.2, 0., 0.], facing: 0. },
+        SlayerStart { position: [5.5, 0., 0.], facing: core::f32::consts::PI },
+        SlayerStart { position: [-6., 8., 0.], facing: 0. },
+    ];
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    let mut ws = World::new([0.; 3], 0.);
+    let mut server = Duel::start_rows_inner(
+        &mut ws,
+        rules,
+        4,
+        0,
+        0,
+        true,
+        starts.into_iter(),
+        CollisionWorld::from_flat(&big_floor),
+    )
+    .unwrap();
+
+    // 1. Blood Gulch MP arena automatically spawns 2 Warthogs + 2 Ghosts!
+    assert!(server.world().vehicles[0].active && server.world().vehicles[0].kind == VehicleKind::Warthog);
+    assert!(server.world().vehicles[1].active && server.world().vehicles[1].kind == VehicleKind::Warthog);
+    assert!(server.world().vehicles[2].active && server.world().vehicles[2].kind == VehicleKind::Ghost);
+    assert!(server.world().vehicles[3].active && server.world().vehicles[3].kind == VehicleKind::Ghost);
+
+    // Move Warthog 0 and Ghost 2 onto our test floor near players for deterministic interaction.
+    server.world.vehicles[0].pos = [-5.0, 0.0, 0.35];
+    server.world.vehicles[0].spawn_pos = [-5.0, 0.0, 0.35];
+    server.world.vehicles[0].yaw = 0.0;
+    server.world.vehicles[0].spawn_yaw = 0.0;
+    server.world.vehicles[0].forward = [1.0, 0.0, 0.0];
+    server.world.vehicles[0].up = [0.0, 0.0, 1.0];
+    server.world.vehicles[0].at_rest = false;
+
+    server.world.vehicles[2].pos = [-5.5, 8.0, 0.36];
+    server.world.vehicles[2].spawn_pos = [-5.5, 8.0, 0.36];
+    server.world.vehicles[2].yaw = 0.0;
+    server.world.vehicles[2].spawn_yaw = 0.0;
+
+    // Position seats explicitly: 0 beside Warthog driver, 1 behind Warthog turret, 2 downrange, 3 beside Ghost.
+    server.world.bipeds[0].pos = [-5.2, 0.9, 0.0];
+    server.world.bipeds[0].yaw = 0.0;
+    server.world.bipeds[1].pos = [-6.2, 0.0, 0.0];
+    server.world.bipeds[1].yaw = 0.0;
+    server.world.bipeds[2].pos = [5.5, 0.0, 0.0];
+    server.world.bipeds[2].yaw = core::f32::consts::PI;
+    server.world.bipeds[3].pos = [-5.8, 8.5, 0.0];
+    server.world.bipeds[3].yaw = 0.0;
+
+    let mut history = ShotHistory::default();
+    let ages = [0; MAX_PLAYERS];
+    let mask = 0b1111u8;
+
+    // 2. Seat 0 enters Warthog as Driver, Seat 1 enters Warthog as Gunner, Seat 3 enters Ghost!
+    let mut inputs = [Movement::default(); MAX_PLAYERS];
+    inputs[0].use_action = true;
+    inputs[1].use_action = true;
+    inputs[3].use_action = true;
+    server
+        .advance_arena_with_history(0, &inputs, mask, &mut history, ages)
+        .unwrap();
+    assert_eq!(server.world().biped_vehicle(0), Some((0, SeatRole::Driver)));
+    assert_eq!(server.world().biped_vehicle(1), Some((0, SeatRole::Gunner)));
+    assert_eq!(server.world().biped_vehicle(3), Some((2, SeatRole::Driver)));
+
+    // 3. Seat-switch inside Warthog: Seat 1 switches Gunner -> Passenger -> Gunner.
+    let mut sw = [Movement::default(); MAX_PLAYERS];
+    sw[1].change_weapon = true;
+    server
+        .advance_arena_with_history(1, &sw, mask, &mut history, ages)
+        .unwrap();
+    assert_eq!(server.world().biped_vehicle(1), Some((0, SeatRole::Passenger)));
+    server
+        .advance_arena_with_history(2, &sw, mask, &mut history, ages)
+        .unwrap();
+    assert_eq!(server.world().biped_vehicle(1), Some((0, SeatRole::Gunner)));
+
+    // 4. Gunner fires LAAG chaingun + Ghost fires twin plasma cannons -> projectiles spawn & snapshot encodes!
+    let mut fire = [Movement::default(); MAX_PLAYERS];
+    fire[1].fire = true;
+    fire[3].fire = true;
+    server
+        .advance_arena_with_history(3, &fire, mask, &mut history, ages)
+        .unwrap();
+    assert!(
+        server.world().projectiles.iter().any(|p| p.active && p.kind == crate::ProjectileKind::Bullet),
+        "Warthog LAAG gunner must fire Bullet projectiles"
+    );
+    assert!(
+        server.world().projectiles.iter().any(|p| p.active && p.kind == crate::ProjectileKind::PlasmaBolt),
+        "Ghost driver must fire PlasmaBolt projectiles"
+    );
+    let snap_body = server
+        .arena_snapshot_body(1, Some(3), [30; MAX_PLAYERS], ArenaEvent::default())
+        .expect("ArenaSnapshot with vehicles + LAAG/Ghost projectiles must build cleanly");
+    let mut buf = [0u8; halo_net::play::MAX_BYTES];
+    let t_host = LoadTicket {
+        session: 1, attempt: 1, revision: 1, round: 1, digest: 1, rules, seat: Seat::Host,
+    };
+    let t_guest = LoadTicket { seat: Seat::Guest, ..t_host };
+    let wire = Packet { start: 99, tick: 4, body: snap_body }
+        .encode(t_host, &mut buf)
+        .expect("ArenaSnapshot with vehicles must fit <= 1200 B MTU");
+    let decoded = Packet::decode(t_guest, wire).expect("ArenaSnapshot must decode cleanly");
+
+    // 5. JIP client replica receives decoded ArenaSnapshot and immediately syncs all 4 vehicles + occupants!
+    let mut wj = World::new([0.; 3], 0.);
+    let jip_duel = Duel::start_rows_inner(
+        &mut wj,
+        rules,
+        2,
+        1,
+        0,
+        true,
+        starts.into_iter(),
+        CollisionWorld::from_flat(&big_floor),
+    )
+    .unwrap();
+    let mut jip = PreparedDuel { duel: jip_duel, ticket: t_guest }.into_network();
+    jip.enable_dedicated_starts();
+    jip.receive(500, decoded);
+    assert_eq!(jip.world().biped_vehicle(0), Some((0, SeatRole::Driver)));
+    assert_eq!(jip.world().biped_vehicle(1), Some((0, SeatRole::Gunner)));
+    assert_eq!(jip.world().biped_vehicle(3), Some((2, SeatRole::Driver)));
+
+    // 6. Seat 0 drives full throttle straight into Seat 2 -> roadkill splatter + [SPLATTER] kill feed on replica!
+    let mut tick = 4u32;
+    let mut splattered = false;
+    for _ in 0..90 {
+        let mut drive = [Movement::default(); MAX_PLAYERS];
+        drive[0].forward = 127;
+        server
+            .advance_arena_with_history(tick, &drive, mask, &mut history, ages)
+            .unwrap();
+        tick += 1;
+        if server.world().bipeds[2].deaths >= 1 {
+            splattered = true;
+            break;
+        }
+    }
+    assert!(splattered, "Driving Warthog into enemy Spartan must splatter them");
+    assert_eq!(server.world().bipeds[0].kills, 1, "Driver must be credited with splatter kill");
+    let splat_snap = server
+        .arena_snapshot_body(1, Some(tick - 1), [30; MAX_PLAYERS], ArenaEvent::default())
+        .unwrap();
+    let swire = Packet { start: 99, tick, body: splat_snap }
+        .encode(t_host, &mut buf)
+        .unwrap();
+    jip.receive(1500, Packet::decode(t_guest, swire).unwrap());
+    assert!(jip.world().mp_kill_feed[0].active);
+    assert_eq!(
+        jip.world().mp_kill_feed[0].cause,
+        crate::KILL_CAUSE_SPLATTER,
+        "Client kill feed must show [SPLATTER] for roadkill"
+    );
+
+    // 7. Exit Warthog & test abandoned vehicle respawn back to spawn_pos!
+    let mut exit = [Movement::default(); MAX_PLAYERS];
+    exit[0].use_action = true;
+    exit[1].use_action = true;
+    server
+        .advance_arena_with_history(tick, &exit, mask, &mut history, ages)
+        .unwrap();
+    tick += 1;
+    assert_eq!(server.world().biped_vehicle(0), None);
+    assert_eq!(server.world().biped_vehicle(1), None);
+    // Simulate vehicle moved far from base and abandoned for 45s -> snaps back to spawn_pos.
+    server.world.vehicles[0].pos = [20.0, 20.0, 0.35];
+    server.world.vehicles[0].abandoned_ticks = 30 * 45 - 1;
+    server
+        .advance_arena_with_history(tick, &[Movement::default(); MAX_PLAYERS], mask, &mut history, ages)
+        .unwrap();
+    assert!(
+        (server.world().vehicles[0].pos[0] - (-5.0)).abs() < 0.05,
+        "Abandoned vehicle away from base must respawn back at spawn_pos"
+    );
+}

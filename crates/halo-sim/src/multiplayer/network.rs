@@ -359,7 +359,7 @@ impl Driver for NetworkDuel<'_> {
             }
             (Seat::Guest, phase, Body::ArenaSnapshot {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                pings, event, local, remotes, pickups, projectiles, effects,
+                pings, event, local, remotes, pickups, projectiles, vehicles, effects,
             }) => {
                 let jip_first = phase == PlayPhase::Waiting && self.dedicated;
                 let first = jip_first || (matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged);
@@ -432,7 +432,7 @@ impl Driver for NetworkDuel<'_> {
                         }
                     }
                 }
-                if !projectiles.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
+                if !projectiles.valid() || !vehicles.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
                     return;
                 }
                 if !first {
@@ -494,6 +494,7 @@ impl Driver for NetworkDuel<'_> {
                 }
                 self.duel.items.restore(self.duel.world, &pickups);
                 self.flights.restore_arena(self.duel.world, tick, &projectiles);
+                self.duel.world.restore_arena_vehicles(&vehicles);
                 self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
                 for event in effects.unseen(&mut self.last_effect) {
                     self.duel.world.replay_impact(event);
@@ -656,6 +657,13 @@ impl NetworkDuel<'_> {
         let lseat = self.local_seat();
         let w = &mut *self.duel.world;
         if lseat >= w.bipeds.len() || w.bipeds[lseat].health <= 0. || w.fp_weapon.unarmed {
+            return;
+        }
+        // Drivers and LAAG gunners do not fire/reload/swap handheld weapons.
+        if matches!(
+            w.biped_vehicle(lseat),
+            Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
+        ) {
             return;
         }
         let b = w.bipeds[lseat];
@@ -1029,7 +1037,8 @@ impl NetworkDuel<'_> {
             } else if let Some((_vi, seat)) = w.biped_vehicle(k_idx) {
                 match seat {
                     crate::vehicle::SeatRole::Gunner => crate::KILL_CAUSE_TURRET,
-                    _ => crate::KILL_CAUSE_SPLATTER,
+                    crate::vehicle::SeatRole::Passenger => killer_weapon[k_idx],
+                    crate::vehicle::SeatRole::Driver => crate::KILL_CAUSE_SPLATTER,
                 }
             } else if killer_melee[k_idx] || w.bipeds[k_idx].melee_cooldown >= 14 {
                 crate::KILL_CAUSE_MELEE
@@ -1598,6 +1607,7 @@ impl NetworkDuel<'_> {
         if pending > self.lead + SLACK { return p; }
         let mut b = *self.duel.player_seat(seat_idx);
         let w = self.world();
+        let in_veh = w.biped_vehicle(seat_idx);
         let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);
         for n in 0..pending {
             let tick = base.wrapping_add(n);
@@ -1607,6 +1617,19 @@ impl NetworkDuel<'_> {
                 None => continue,
             };
             let cv = ControlValues::from(input);
+            if let Some((vi, role)) = in_veh {
+                let mut dyaw = cv.look_yaw * 0.068;
+                if role == crate::vehicle::SeatRole::Driver
+                    && w.vehicles[vi].kind == crate::vehicle::VehicleKind::Warthog
+                    && cv.look_yaw.abs() < 0.05
+                    && cv.move_right.abs() > 0.15
+                {
+                    dyaw -= cv.move_right * 0.055;
+                }
+                b.yaw += dyaw;
+                b.pitch = (b.pitch + cv.look_pitch * 0.055).clamp(-1.05, 1.05);
+                continue;
+            }
             b.apply_look(cv, false);
             b.apply_movement(cv, &self.world().gameplay, true, &mut p.coyote, &mut p.jump_buffer);
             if !b.on_ground && !b.on_ladder { b.vel[2] += GRAVITY * DT; }
@@ -1672,6 +1695,7 @@ impl Duel<'_> {
             remotes,
             pickups: self.items.snapshot(self.world()),
             projectiles: projectiles::snapshot_arena(self.world(), self.player_count)?,
+            vehicles: self.world().snapshot_arena_vehicles(),
             effects: self.effects,
         })
     }
