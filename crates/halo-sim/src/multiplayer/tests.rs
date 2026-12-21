@@ -239,6 +239,7 @@ fn mp07_supplied_scenario_starts_and_cooked_collision() {
         (Map::BattleCreek, "beavercreek", 22),
         (Map::BloodGulch, "bloodgulch", 16),
         (Map::HangEmHigh, "hangemhigh", 28),
+        (Map::ChillOut, "chillout", 25),
     ] {
         let scenario = halo_tags::HaloMap::open(std::format!("{maps}/{name}.map")).unwrap();
         let locations = scenario.slayer_starts(0).unwrap();

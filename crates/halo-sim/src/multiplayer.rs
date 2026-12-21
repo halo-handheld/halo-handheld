@@ -487,6 +487,7 @@ impl<'a> Duel<'a> {
         let initial = starts.entries[indices[local_seat]];
         world.reset_in_place(initial.position, initial.facing);
         world.script_vm.mission_id = rules.map as u8;
+        world.configure_mp_teleporters(rules.map as u8);
         world.player_index = local_seat;
         let default_colors: [u8; MAX_PLAYERS] = [0, 1, 2, 3, 4, 5];
         world.mp_config = MpMatchConfig {

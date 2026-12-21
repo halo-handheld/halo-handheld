@@ -213,7 +213,7 @@ fn main() {
                 ui_stats.camera_count,
             );
             let sibling_mp = Path::new(&map_path).parent().and_then(|parent| {
-                ["bloodgulch.map", "beavercreek.map", "hangemhigh.map"]
+                ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map"]
                     .iter()
                     .map(|n| parent.join(n))
                     .find(|p| p.exists())

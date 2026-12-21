@@ -9,7 +9,8 @@ use crate::ViewConfig;
 pub const BLOOD_GULCH_MISSION_ID: u8 = 10;
 pub const BATTLE_CREEK_MISSION_ID: u8 = 11;
 pub const HANG_EM_HIGH_MISSION_ID: u8 = 12;
-pub const CAMPAIGN_MISSION_COUNT: usize = 13;
+pub const CHILL_OUT_MISSION_ID: u8 = 13;
+pub const CAMPAIGN_MISSION_COUNT: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -247,6 +248,23 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         default_view: ViewConfig::HALO_OUTDOOR,
         next_mission_id: None,
     },
+    MissionDef {
+        id: 13,
+        code: "chillout",
+        title: "CHILL OUT",
+        subtitle: "DUDE, YOU REALLY NEED TO...",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE TELEPORTERS & POWERUPS",
+            "HOLD PINK ROOM & SNIPER BALCONY",
+            "DOMINATE CHILL OUT SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: false,
+        has_vehicles: false,
+        default_view: ViewConfig::COVENANT_INTERIOR,
+        next_mission_id: None,
+    },
 ];
 
 pub const fn mission_by_id(id: u8) -> &'static MissionDef {
@@ -458,6 +476,7 @@ impl MpMatchConfig {
         mission_id == BLOOD_GULCH_MISSION_ID
             || mission_id == BATTLE_CREEK_MISSION_ID
             || mission_id == HANG_EM_HIGH_MISSION_ID
+            || mission_id == CHILL_OUT_MISSION_ID
     }
 }
 

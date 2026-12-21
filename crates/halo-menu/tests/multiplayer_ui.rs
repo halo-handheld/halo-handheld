@@ -137,7 +137,7 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
 
 #[test]
 fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
-    use pack_format::campaign::{HANG_EM_HIGH_MISSION_ID as HANG, PlayerProfile};
+    use pack_format::campaign::{CHILL_OUT_MISSION_ID as CHILL, HANG_EM_HIGH_MISSION_ID as HANG, PlayerProfile};
     let pack = std::env::var_os("HALO_TEST_PACKS")
         .map(|dir| std::fs::read(std::path::Path::new(&dir).join("ui/ui.hpak")).unwrap());
     let check = |m: &MenuState| {
@@ -145,7 +145,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
         if pack.is_some() { check_layout(m, pack.as_deref()); }
     };
 
-    let all_maps = BOTH | (1 << HANG);
+    let all_maps = BOTH | (1 << HANG) | (1 << CHILL);
     let mut m = home(all_maps);
     // Navigate to PLAYER PROFILE (index 4) and enter it
     for _ in 0..4 { tap(&mut m, DOWN); }
@@ -214,7 +214,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert!(has(&m, "NOBLE SIX 12"), "guest must show Name without parentheses");
     assert!(!has(&m, "NOBLE SIX 12 (GUEST)"), "guest must not have parentheses");
 
-    // Cycle across all 3 maps: Battle Creek -> Blood Gulch -> Hang 'Em High -> Battle Creek
+    // Cycle across all 4 maps: Battle Creek -> Blood Gulch -> Hang 'Em High -> Chill Out -> Battle Creek
     for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
     assert!(has(&m, "BATTLE CREEK"));
     tap(&mut m, RIGHT);
@@ -222,6 +222,9 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     check(&m);
     tap(&mut m, RIGHT);
     assert!(has(&m, "HANG 'EM HIGH"));
+    check(&m);
+    tap(&mut m, RIGHT);
+    assert!(has(&m, "CHILL OUT"));
     check(&m);
     tap(&mut m, RIGHT);
     assert!(has(&m, "BATTLE CREEK"));

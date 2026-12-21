@@ -498,6 +498,7 @@ mod tests {
             (Map::BattleCreek, "beavercreek"),
             (Map::BloodGulch, "bloodgulch"),
             (Map::HangEmHigh, "hangemhigh"),
+            (Map::ChillOut, "chillout"),
         ] {
             let mut bytes = std::fs::read(std::format!("{packs}/{name}/bsp0.hpak")).unwrap();
             if matches!(slayer::split(map as u8, &bytes), Err(slayer::Error::Missing)) {

@@ -409,7 +409,7 @@ pub unsafe fn draw_menu(
         MenuScreen::MultiplayerSelect => {
             use pack_format::campaign::{
                 MpMatchConfig, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID,
-                HANG_EM_HIGH_MISSION_ID,
+                CHILL_OUT_MISSION_ID, HANG_EM_HIGH_MISSION_ID,
             };
             draw_screen_header("LOCAL PRACTICE");
 
@@ -422,6 +422,7 @@ pub unsafe fn draw_menu(
                 "BLOOD GULCH",
                 "BATTLE CREEK",
                 "HANG 'EM HIGH",
+                "CHILL OUT",
                 "BACK",
             ];
             for (i, label) in items.iter().enumerate() {
@@ -436,6 +437,7 @@ pub unsafe fn draw_menu(
                 0 => BLOOD_GULCH_MISSION_ID,
                 1 => BATTLE_CREEK_MISSION_ID,
                 2 => HANG_EM_HIGH_MISSION_ID,
+                3 => CHILL_OUT_MISSION_ID,
                 _ if MpMatchConfig::is_mp_mission(menu.pending_mission_id) => {
                     menu.pending_mission_id
                 }
@@ -448,6 +450,7 @@ pub unsafe fn draw_menu(
             let detail = match preview_id {
                 BLOOD_GULCH_MISSION_ID => "4-16 PLAYERS  |  VEHICLES",
                 BATTLE_CREEK_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
+                CHILL_OUT_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
                 _ => "4-16 PLAYERS  |  MULTI-TIER",
             };
             draw_text_small(242, 214, COL_HALO_MUTED, detail);

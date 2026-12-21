@@ -198,6 +198,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
                 Map::BattleCreek => "BATTLE CREEK",
                 Map::BloodGulch => "BLOOD GULCH",
                 Map::HangEmHigh => "HANG EM HIGH",
+                Map::ChillOut => "CHILL OUT",
             },
         ));
         let count = [b'0' + r.info.players, b'/', b'0' + r.info.capacity];

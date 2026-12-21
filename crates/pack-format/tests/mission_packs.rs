@@ -3,7 +3,7 @@ use pack_format::*;
 #[test]
 fn validate_installed_mission_data() {
     let Some(dir) = std::env::var_os("HALO_TEST_PACKS") else { return };
-    for name in ["a10", "a30", "b30", "bloodgulch", "beavercreek", "hangemhigh"] {
+    for name in ["a10", "a30", "b30", "bloodgulch", "beavercreek", "hangemhigh", "chillout"] {
         let base = std::path::Path::new(&dir).join(name);
         if !base.exists() && name.len() > 3 { continue; }
         let mut count = 0;

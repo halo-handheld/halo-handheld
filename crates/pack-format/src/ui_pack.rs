@@ -47,6 +47,7 @@ pub enum UiSpriteId {
     MpThumbBloodGulch = 17,
     MpThumbBattleCreek = 18,
     MpThumbHangEmHigh = 19,
+    MpThumbChillOut = 20,
 }
 
 impl UiSpriteId {
@@ -73,6 +74,7 @@ impl UiSpriteId {
             10 => UiSpriteId::MpThumbBloodGulch,
             11 => UiSpriteId::MpThumbBattleCreek,
             12 => UiSpriteId::MpThumbHangEmHigh,
+            13 => UiSpriteId::MpThumbChillOut,
             _ => UiSpriteId::MissionThumb9,
         }
     }

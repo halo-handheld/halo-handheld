@@ -152,7 +152,7 @@ fn mp08a_preflight_rejects_stale_truncated_or_swapped_starts_per_map() {
         });
         let packs = prepare();
         assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().reason, Failure::Starts(expected), "{fault}");
-        assert_eq!(packs.manifest().available(), Map::BloodGulch.mask() | Map::HangEmHigh.mask());
+        assert_eq!(packs.manifest().available(), Map::BloodGulch.mask() | Map::HangEmHigh.mask() | Map::ChillOut.mask());
     }
 }
 
@@ -190,6 +190,7 @@ fn mp08a_source_to_pack_to_lobby_and_duel_for_both_installed_maps() {
         (Map::BattleCreek, 22),
         (Map::BloodGulch, 16),
         (Map::HangEmHigh, 28),
+        (Map::ChillOut, 25),
     ] {
         let id = map as u8;
         let code = mission_by_id(id).code;

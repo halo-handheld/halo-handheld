@@ -5840,6 +5840,190 @@ impl World {
         count
     }
 
+    /// Configure retail Halo CE multiplayer teleporters for the active map (`Blood Gulch`, `Battle Creek`, `Chill Out`).
+    /// Shared by both Local Practice (`spawn_*_bots`) and Online Multiplayer (`Duel::new_arena`).
+    pub fn configure_mp_teleporters(&mut self, mission_id: u8) {
+        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
+        self.teleporter_count = 0;
+        if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [95.58, -155.45, 1.81],
+                from_yaw: 1.587,
+                to_pos: [82.83, -114.53, 0.70],
+                to_yaw: 3.092,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [40.06, -82.92, 1.81],
+                from_yaw: -1.577,
+                to_pos: [43.80, -126.23, 0.24],
+                to_yaw: -0.163,
+            };
+            self.teleporter_count = 2;
+        } else if mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [31.24, 13.81, -0.22],
+                from_yaw: core::f32::consts::PI,
+                to_pos: [-3.12, 13.68, -0.22],
+                to_yaw: 0.0,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [-3.09, 13.68, -0.22],
+                from_yaw: 0.0,
+                to_pos: [31.27, 13.81, -0.22],
+                to_yaw: core::f32::consts::PI,
+            };
+            self.teleporter_count = 2;
+        } else if mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
+            // Exact retail `chillout.map` `scnr.netgame_flags` (3 iconic one-way Covenant teleporters!)
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [1.46, -4.20, 0.00],
+                from_yaw: -1.571,
+                to_pos: [7.28, 0.90, 2.38],
+                to_yaw: -1.571,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [12.15, 2.64, 3.54],
+                from_yaw: -0.011,
+                to_pos: [-4.81, 7.96, 0.50],
+                to_yaw: -3.142,
+            };
+            self.teleporters[2] = Teleporter {
+                active: true,
+                from_pos: [11.17, 8.02, 0.00],
+                from_yaw: 0.000,
+                to_pos: [-1.38, -0.43, 2.78],
+                to_yaw: 0.000,
+            };
+            self.teleporter_count = 3;
+        }
+    }
+
+    /// Chill Out Multiplayer Slayer vs. Spartan Combat Bots (`chillout.map`, mission_id == 13).
+    /// Uses 100% verified retail `chillout.map` `player_starting_locations` + all 3 retail teleporters!
+    pub fn spawn_chillout_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
+        self.last_damage_ticks = 0;
+        self.fp_weapon.unarmed = false;
+
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+
+        // Retail Pink Room overlook (`[0]`) vs North Rocket/Shotgun upper balcony (`[4]`)!
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([6.46, 1.23, 2.38], -0.785)
+        } else {
+            ([-1.79, 12.55, 0.75], -0.785)
+        };
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = p_pos;
+            p.yaw = p_yaw;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.zoom_level = 0;
+            p.scoped = false;
+        }
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
+        self.configure_mp_teleporters(pack_format::campaign::CHILL_OUT_MISSION_ID);
+
+        // 100% retail `chillout.map` `player_starting_locations` across all rooms & tiers!
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+            ([5.84, -3.57, 2.38], 1.306, 0),   // Camo balcony (AR)
+            ([10.87, -4.46, 2.38], 2.401, 1),  // SE balcony (Pistol)
+            ([9.93, 1.26, 3.54], 1.514, 4),    // Top Sniper perch (Sniper)
+            ([10.02, 5.19, 3.54], -1.571, 2),  // Upper East Plasma hall (Plasma Rifle)
+            ([8.92, 0.35, 0.00], -2.356, 0),   // Lower SE room (AR)
+            ([10.51, 5.21, 0.00], 2.569, 7),   // Lower East corridor (Shotgun)
+            ([-0.58, -3.78, 0.00], 0.785, 1),  // Lower South teleporter room (Pistol)
+            ([1.76, 1.81, 0.00], -1.571, 5),   // Lower Center floor (Needler)
+        ];
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+            ([0.44, 12.59, 0.75], -1.575, 0),  // North Rocket balcony (AR)
+            ([3.86, 12.40, 0.75], 3.104, 1),   // NE walkway (Pistol)
+            ([5.83, 12.58, 1.95], -1.596, 2),  // NE upper ledge (Plasma Rifle)
+            ([-6.71, 10.04, 0.00], -1.571, 7), // Shotgun room lower (Shotgun)
+            ([-3.57, 6.34, 0.00], -3.142, 0),  // West Overshield hall (AR)
+            ([-4.96, -0.47, 2.78], 0.000, 5),  // Needler upper bridge (Needler)
+            ([-1.83, 5.35, 0.75], 1.472, 1),   // Mid-west bridge (Pistol)
+            ([5.97, 7.98, 3.54], -3.123, 0),   // Upper center bridge (AR)
+        ];
+        let mut count = 0usize;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        let mut next_name: u8 = 1;
+        for i in 0..t1_n {
+            let (pos, yaw, wk) = t1_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 0 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
+                count += 1;
+            }
+        }
+        for i in 0..t2_n {
+            let (pos, yaw, wk) = t2_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 1 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Halo 2-style reticle hover player-name tracker:
     /// detects any live MP teammate or enemy directly under the player's crosshair (on foot or in a vehicle),
     /// respects full BSP/prop/vehicle cover occlusion, snaps in crisply, holds briefly when glancing away,
@@ -6073,7 +6257,8 @@ impl World {
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh {
+        let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co {
             return;
         }
         for p in &mut self.projectiles {
@@ -6143,8 +6328,10 @@ impl World {
             let _ = self.spawn_bloodgulch_bots();
         } else if is_bc {
             let _ = self.spawn_battlecreek_bots();
-        } else {
+        } else if is_hh {
             let _ = self.spawn_hangemhigh_bots();
+        } else {
+            let _ = self.spawn_chillout_bots();
         }
         self.mp_round_end_ticks = 0;
         self.mp_round_number = self.mp_round_number.saturating_add(1).max(2);
@@ -6161,7 +6348,8 @@ impl World {
         let is_bg = mid == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh {
+        let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co {
             return;
         }
         if self.mp_winner >= 0 {
@@ -6210,12 +6398,26 @@ impl World {
             ([21.86, -19.46, -7.01], 1.58), // South trench facing courtyard
             ([32.49, -12.97, -3.91], 1.66), // Blue Base east terrace facing north
         ];
+        const CO_RED: [([f32; 3], f32); 4] = [
+            ([6.46, 1.23, 2.38], -0.785),   // Pink Room upper overlook
+            ([5.84, -3.57, 2.38], 1.306),   // Camo balcony
+            ([9.93, 1.26, 3.54], 1.514),    // Top Sniper balcony
+            ([8.92, 0.35, 0.00], -2.356),   // Lower SE hall
+        ];
+        const CO_BLUE: [([f32; 3], f32); 4] = [
+            ([-1.79, 12.55, 0.75], -0.785), // North upper balcony
+            ([0.44, 12.59, 0.75], -1.575),  // North Rocket overlook
+            ([-6.71, 10.04, 0.00], -1.571), // Shotgun room
+            ([-4.96, -0.47, 2.78], 0.000),  // Needler upper balcony
+        ];
         let (red_sp, blue_sp) = if is_bg {
             (&BG_RED, &BG_BLUE)
         } else if is_bc {
             (&BC_RED, &BC_BLUE)
-        } else {
+        } else if is_hh {
             (&HH_RED, &HH_BLUE)
+        } else {
+            (&CO_RED, &CO_BLUE)
         };
         let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if let Some(c) = col {
@@ -12400,6 +12602,81 @@ mod tier2_opence_parity_tests {
         }
         assert_eq!(w.wall_crossings, 0, "Hang 'Em High must have 0 wall crossings during 60 ticks!");
         assert!(w.bipeds[0].pos[2] > -10.0, "Player must not fall through Hang 'Em High floor: {:?}", w.bipeds[0].pos);
+    }
+
+    #[test]
+    fn chillout_spawns_floor_teleporters_and_pickups_verified_against_bsp() {
+        extern crate std;
+        let bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/chillout/bsp0.hpak";
+        let prop_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/chillout/props.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bsp_path) else {
+            return;
+        };
+        let hdr = pack_format::parse_header(&bsp_bytes).expect("chillout bsp header");
+        let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).expect("chillout bsp collision");
+        let col = CollisionWorld::from_pack(ch, cells, tris);
+        let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).expect("chillout navmesh");
+        assert!(nav_nodes.len() >= 200, "Chill Out must have cooked multi-tier navmesh, got {}", nav_nodes.len());
+
+        let mut w = World::new([6.46, 1.23, 2.38], -0.785);
+        w.script_vm.mission_id = pack_format::campaign::CHILL_OUT_MISSION_ID;
+        w.mp_config.team1_bots = 8;
+        w.mp_config.team2_bots = 8;
+        if let Ok(pb) = std::fs::read(prop_path) {
+            let (_mach, pks) = w.load_props_pack(&pb, false);
+            assert!(pks >= 20, "Chill Out must load retail pickups! got {pks}");
+        }
+        let spawned = w.spawn_chillout_bots();
+        assert_eq!(spawned, 16, "Chill Out must spawn all 16 bots cleanly");
+        assert_eq!(w.teleporter_count, 3, "Chill Out must configure all 3 retail Covenant teleporters");
+
+        // Verify EVERY active player & bot spawn sits over solid BSP floor.
+        for (bi, b) in w.bipeds.iter().enumerate() {
+            if !b.active {
+                continue;
+            }
+            let floor_hit = collision::raycast_world([b.pos[0], b.pos[1], b.pos[2] + 0.85], [0.0, 0.0, -1.0], 2.2, col);
+            assert!(
+                floor_hit.is_some_and(|h| h.normal[2] >= 0.55),
+                "Chill Out biped[{bi}] at {:?} has no solid floor!",
+                b.pos
+            );
+        }
+
+        // Verify all 3 teleporter destinations sit over solid BSP floor and stepping into each teleports the player!
+        for ti in 0..3 {
+            let tp = w.teleporters[ti];
+            assert!(tp.active);
+            let exit_floor = collision::raycast_world([tp.to_pos[0], tp.to_pos[1], tp.to_pos[2] + 0.85], [0.0, 0.0, -1.0], 2.2, col);
+            assert!(
+                exit_floor.is_some_and(|h| h.normal[2] >= 0.55),
+                "Chill Out teleporter[{ti}] exit {:?} has no solid floor!",
+                tp.to_pos
+            );
+            w.bipeds[0].pos = tp.from_pos;
+            w.bipeds[0].teleporter_lock = 0;
+            w.tick_controls_world(ControlValues::default(), col);
+            let dx = w.bipeds[0].pos[0] - tp.to_pos[0];
+            let dy = w.bipeds[0].pos[1] - tp.to_pos[1];
+            assert!(
+                dx * dx + dy * dy < 1.0,
+                "Chill Out teleporter[{ti}] failed to warp player from {:?} to {:?}, ended at {:?}",
+                tp.from_pos, tp.to_pos, w.bipeds[0].pos
+            );
+        }
+
+        // Run 60 ticks of live multi-tier AI combat on real Chill Out BSP & verify zero wall crossings & zero falls!
+        w.mp_config.team1_bots = 4;
+        w.mp_config.team2_bots = 4;
+        let _ = w.spawn_chillout_bots();
+        let view = ai::AiViewParams::from_player(&w);
+        for _ in 0..60 {
+            w.tick_controls_world(ControlValues::default(), col);
+            w.step_ai(col, nav_nodes, &[], view, false);
+            w.step_multiplayer_slayer_with_col(Some(col));
+        }
+        assert_eq!(w.wall_crossings, 0, "Chill Out must have 0 wall crossings during 60 ticks!");
+        assert!(w.bipeds[0].pos[2] > -5.0, "Player must not fall through Chill Out floor: {:?}", w.bipeds[0].pos);
     }
 
     #[test]

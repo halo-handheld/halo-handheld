@@ -336,7 +336,7 @@ fn dedicated_3p_and_6p_arena_with_midmatch_disconnect_continues_cleanly() {
             let mut adm = Admission::new(
                 Manifest {
                     simulation: SIMULATION_REVISION,
-                    maps: Maps::new(digest, 0, 0),
+                    maps: Maps::new(digest, 0, 0, 0),
                     capabilities: Capabilities::ARENA,
                     profile: PlayerProfile::DEFAULT,
                 },
@@ -348,7 +348,7 @@ fn dedicated_3p_and_6p_arena_with_midmatch_disconnect_continues_cleanly() {
                 0u32,
                 Manifest {
                     simulation: SIMULATION_REVISION,
-                    maps: Maps::new(digest, 0, 0),
+                    maps: Maps::new(digest, 0, 0, 0),
                     capabilities: Capabilities::ARENA,
                     profile: PlayerProfile::from_bytes(format!("P{}", i + 1).as_bytes(), i as u8),
                 },
@@ -530,7 +530,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
         let mut adm = Admission::new(
             Manifest {
                 simulation: SIMULATION_REVISION,
-                maps: Maps::new(digest, 0, 0),
+                maps: Maps::new(digest, 0, 0, 0),
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::DEFAULT,
             },
@@ -541,7 +541,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
             0u32,
             Manifest {
                 simulation: SIMULATION_REVISION,
-                maps: Maps::new(digest, 0, 0),
+                maps: Maps::new(digest, 0, 0, 0),
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::from_bytes(format!("P{}", seat + 1).as_bytes(), seat),
             },

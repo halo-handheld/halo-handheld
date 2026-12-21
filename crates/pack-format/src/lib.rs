@@ -559,6 +559,16 @@ impl ViewConfig {
         distant_terrain: 0,
     };
 
+    /// Covenant ship interior (`chillout`): moody indigo-violet haze for crisp indoor sightlines.
+    pub const COVENANT_INTERIOR: Self = Self {
+        fog_start: 28.0,
+        far_plane: 80.0,
+        far_switch_out: 64.0,
+        far_switch_in: 54.0,
+        sky_color_abgr: 0xFF2C_1822,
+        distant_terrain: 0,
+    };
+
     /// Halo (`a30`): open ring valley with classic PSP/Minecraft atmospheric horizon mist hiding view distance.
     pub const HALO_OUTDOOR: Self = Self {
         fog_start: 55.0,

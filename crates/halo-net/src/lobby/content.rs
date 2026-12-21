@@ -1,7 +1,8 @@
 //! Logical content identity, independent of local filenames and platform addresses.
 use super::{protocol::Refusal, Bots, Rules};
 use pack_format::campaign::{
-    BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, HANG_EM_HIGH_MISSION_ID, MpMode, PlayerProfile,
+    BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
+    HANG_EM_HIGH_MISSION_ID, MpMode, PlayerProfile,
 };
 
 /// Public release phase for version stamping and ordered update checks.
@@ -123,10 +124,11 @@ pub enum Map {
     BattleCreek = BATTLE_CREEK_MISSION_ID,
     BloodGulch = BLOOD_GULCH_MISSION_ID,
     HangEmHigh = HANG_EM_HIGH_MISSION_ID,
+    ChillOut = CHILL_OUT_MISSION_ID,
 }
 
 impl Map {
-    pub const ALL: [Self; 3] = [Self::BattleCreek, Self::BloodGulch, Self::HangEmHigh];
+    pub const ALL: [Self; 4] = [Self::BattleCreek, Self::BloodGulch, Self::HangEmHigh, Self::ChillOut];
 
     pub fn from_id(id: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|&map| map as u8 == id)
@@ -138,15 +140,17 @@ impl Map {
         match self {
             Self::BattleCreek => Self::BloodGulch,
             Self::BloodGulch => Self::HangEmHigh,
-            Self::HangEmHigh => Self::BattleCreek,
+            Self::HangEmHigh => Self::ChillOut,
+            Self::ChillOut => Self::BattleCreek,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::BattleCreek => Self::HangEmHigh,
+            Self::BattleCreek => Self::ChillOut,
             Self::BloodGulch => Self::BattleCreek,
             Self::HangEmHigh => Self::BloodGulch,
+            Self::ChillOut => Self::HangEmHigh,
         }
     }
 
@@ -160,7 +164,9 @@ impl Map {
 pub struct Maps<T>([T; Map::ALL.len()]);
 
 impl<T> Maps<T> {
-    pub const fn new(creek: T, gulch: T, hangemhigh: T) -> Self { Self([creek, gulch, hangemhigh]) }
+    pub const fn new(creek: T, gulch: T, hangemhigh: T, chillout: T) -> Self {
+        Self([creek, gulch, hangemhigh, chillout])
+    }
     pub fn from_fn(mut f: impl FnMut(Map) -> T) -> Self { Self(Map::ALL.map(&mut f)) }
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Maps<U> { Maps(self.0.map(f)) }
 }
@@ -172,6 +178,7 @@ impl<T> core::ops::Index<Map> for Maps<T> {
             Map::BattleCreek => 0,
             Map::BloodGulch => 1,
             Map::HangEmHigh => 2,
+            Map::ChillOut => 3,
         }]
     }
 }

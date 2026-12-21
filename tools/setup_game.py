@@ -23,7 +23,7 @@ DEFAULT_OUT = ROOT / "dist" / "HALO"
 XBOX_MAP_VERSION = 5
 
 UI_MAP = "ui"
-MP_MAPS = ["beavercreek", "bloodgulch", "hangemhigh"]
+MP_MAPS = ["beavercreek", "bloodgulch", "hangemhigh", "chillout"]
 CAMPAIGN_MAPS = [
     ("a10", [7, 8]),  # --all-bsps skips cutscene BSPs (space & hangar), so add them too
     ("a30", []),
