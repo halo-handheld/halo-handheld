@@ -194,6 +194,11 @@ impl<'a> Round<'a> {
 
     /// True when the round has enough remaining combatants to continue under the active policy.
     pub fn can_continue(&self) -> bool {
+        // Combat requirements no longer apply once the winning tick is frozen.
+        // Finish the scoreboard and map rotation even if everyone disconnects.
+        if self.result.is_some() {
+            return true;
+        }
         let humans = self.human_count();
         if humans == 0 {
             return false;
@@ -267,6 +272,12 @@ impl<'a> Round<'a> {
             self.tickets[seat] = None;
             self.done[seat] = true;
             self.pings[seat] = u16::MAX;
+            if self.result.is_some() {
+                // Stop sending to this seat without mutating the final world
+                // snapshot or spawning a replacement bot during the hold.
+                self.active_mask &= !(1 << seat);
+                return true;
+            }
             if self.bot_backfill && self.human_count() > 1 {
                 self.bot_mask |= 1 << seat;
                 self.bot_nav_cache[seat] = -1;
@@ -542,8 +553,13 @@ impl<'a> Round<'a> {
                     Step::Wait
                 };
             }
-            if self.result_wait >= 150 {
-                return Step::Abort;
+            // At 30 Hz leave one second for the lobby update before the
+            // client's five-second contact timeout, even if every ACK is lost.
+            if self.result_wait >= 120 {
+                // ACKs confirm delivery, not the authoritative score. Bound
+                // retries without cancelling the round for every client.
+                println!("Result delivery timed out at tick {}", self.duel.world().tick_count);
+                return Step::Complete;
             }
             if self.result_wait % 6 != 0 {
                 return Step::Wait;

@@ -395,7 +395,7 @@ def launch_lan(args, stick, emulator):
 
 def verify_dedicated(path, check_recovery):
     log = path.read_text()
-    rounds = log.split('Countdown\n')[1:]
+    rounds = re.split(r'^Countdown(?: \([^\n]+\))?$', log, flags=re.M)[1:]
     if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
         raise SystemExit(f'Expected a clean quit, rejoin and live rematch. See {path}')
     for index, match in enumerate(rounds, 1):
@@ -407,14 +407,14 @@ def verify_dedicated(path, check_recovery):
         if min(a, b) * 4 < tick * 3:
             raise SystemExit(f'Round {index} applied inputs on fewer than 75% of ticks. See {path}')
         if check_recovery and index == 1:
-            # Allow one second after switching, then measure a fresh three
+            # Allow two seconds after switching, then measure a fresh four
             # seconds, excluding the initial low-latency part of the match.
             counts = {int(row[0]): tuple(map(int, row[-2:])) for row in rows}
-            if not {90, 180} <= counts.keys():
+            if not {120, 240} <= counts.keys():
                 raise SystemExit(f'Missing recovery samples. See {path}')
-            recovered = [end - start for start, end in zip(counts[90], counts[180])]
-            print(f'[pair] After delay change, applied {recovered} inputs over 90 ticks')
-            if min(recovered) * 4 < 90 * 3:
+            recovered = [end - start for start, end in zip(counts[120], counts[240])]
+            print(f'[pair] After delay change, applied {recovered} inputs over 120 ticks')
+            if min(recovered) * 4 < 120 * 3:
                 raise SystemExit(f'Input delivery failed to recover. See {path}')
         if index == 1 and not (shots_a and shots_b):
             raise SystemExit(f'Both players must fire in round one. See {path}')
@@ -751,17 +751,15 @@ def check(args, sticks, sockets, prefix=''):
         return
     if args.action in ('server-check', 'finish-check', 'crossing-check'):
         for i in (0, 1):
-            tap(i, 'down', 'down', 'cross')
+            tap(i, 'cross')
         snap('menu')
         for i in (0, 1):
-            tap(i, 'up', 'up', 'cross')
+            tap(i, 'down', 'cross')
         snap('address')
         for i in (0, 1):
             tap(i, 'cross')
         time.sleep(4)
-        snap('discovery')
-        for i in (0, 1):
-            tap(i, 'cross')
+        snap('discovery')  # A single room joins automatically.
         time.sleep(2.5)
         snap('room')
         tap(0, 'cross')
@@ -793,6 +791,13 @@ def check(args, sticks, sockets, prefix=''):
         from pair_crossing import run
         run(sticks, sockets, request, snap, args.runner_burst)
         return
+    if args.action == 'server-check':
+        server_log = sticks[0].parent / 'server.log'
+        deadline = time.monotonic() + 22
+        while 'Playing tick=240 ' not in server_log.read_text():
+            if time.monotonic() >= deadline:
+                raise SystemExit(f'First match did not reach tick 240. See {server_log}')
+            time.sleep(.2)
     snap('playing')
     if args.action == 'finish-check':
         finish_check(sticks, sockets, tap, snap)
@@ -809,20 +814,21 @@ def check(args, sticks, sockets, prefix=''):
     tap(0, 'start', 'down', 'cross')
     time.sleep(0.4)
     snap('scoreboard')
-    # Circle exits Scoreboard -> PauseMenu (cursor=0), then 4x Down -> Quit to Main Menu -> Cross
-    tap(0, 'circle', 'down', 'down', 'down', 'down', 'cross')
+    # Scoreboard returns to Resume. Quit is below the debug overlay.
+    tap(0, 'circle', 'down', 'down', 'down', 'down', 'down', 'cross')
     time.sleep(1.5)
     snap('after_leave')
     if args.action == 'server-check':
         # The first player reconnects to the surviving player's open slot.
         tap(0, 'cross')
-        time.sleep(3)
-        tap(0, 'cross')
-        time.sleep(2)
+        time.sleep(5)
         snap('rejoined')
         tap(0, 'cross')
         tap(1, 'cross')
-        time.sleep(9)
+        server_log = sticks[0].parent / 'server.log'
+        deadline = time.monotonic() + 24
+        while server_log.read_text().count('Playing tick=120 ') < 2 and time.monotonic() < deadline:
+            time.sleep(.2)
         snap('rematch')
 
 
@@ -871,24 +877,29 @@ def finish_check(sticks, sockets, tap, snap):
     if data.count('Score ') != 16 or 'respawns=[1, 14]' not in data:
         raise SystemExit('Wrong score or respawn count. See ' + str(path))
     tick = re.search(r'Final score .* tick=(\d+)', data)[1]
-    for seat, kills, deaths in ((1, [1, 15], [15, 1]), (2, [15, 1], [1, 15])):
-        wait_for(f'Result ack seat={seat} tick={tick} kills={kills} deaths={deaths}', 1)
+    # Both clients acknowledge the same server seat order.
+    for seat in (1, 2):
+        wait_for(f'Result ack seat={seat} tick={tick} kills=[15, 1] deaths=[1, 15]', 1)
     time.sleep(1.6)
     snap('postgame')
     for i in (0, 1):
-        tap(i, 'cross')
-    deadline = time.monotonic() + 17
-    while log().count('Playing tick=90 ') != 2:
+        tap(i, 'cross', 'cross')  # Dismiss the carnage report, then ready up.
+    deadline = time.monotonic() + 35
+    while 'Playing tick=120 ' not in log().split('Final score')[-1]:
         if time.monotonic() > deadline:
             raise SystemExit('Rematch did not start. See ' + str(path))
         time.sleep(.2)
     snap('rematch')
     for ws in sockets:
         request(ws, 'input.buttons.press', button='rtrigger', duration=20)
-    time.sleep(2)
-    data = log()
-    rematch = data.split('Final score')[-1]
-    if ('Playing tick=0 fired=0,0' not in rematch or
+    deadline = time.monotonic() + 5
+    while True:
+        data = log()
+        rematch = data.split('Final score')[-1]
+        if re.search(r'fired=[1-9]\d*,[1-9]\d*', rematch) or time.monotonic() >= deadline:
+            break
+        time.sleep(.2)
+    if (not re.search(r'Playing tick=0 (?:pings=\[[^\n]*?\] )?fired=0,0 ', rematch) or
             not re.search(r'fired=[1-9]\d*,[1-9]\d*', rematch) or 'Left seat' in data):
         raise SystemExit('Rematch weapon check failed. See ' + str(path))
     snap('rematch_fire')

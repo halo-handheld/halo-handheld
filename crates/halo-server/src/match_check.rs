@@ -152,14 +152,26 @@ fn dedicated_full_round() {
     let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
     let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
     let mut world = World::new([0.; 3], 0.);
-    // Normal finish, delayed reply after the display hold, then a player
-    // going silent during postgame. Reuse one arena's world across rounds.
-    for reply in [Some(0), Some(96), None] {
-        finish_case(&mut world, &bsp, &props, reply);
+    // Reuse the world after each disruption, ending with a normal rematch.
+    for (reply, leaves, backfill) in [
+        (Some(96), 1, true),  // Winner leaves while the other client needs retries.
+        (Some(96), 0, false),
+        (None, 0, false),     // A connected client never acknowledges the score.
+        (Some(0), 2, false),  // Empty lobby during the scoreboard.
+        (Some(0), 0, false),
+    ] {
+        finish_case(&mut world, &bsp, &props, reply, leaves, backfill);
     }
 }
 
-fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option<u32>) {
+fn finish_case(
+    world: &mut World,
+    bsp: &[u8],
+    props: &[u8],
+    second_reply: Option<u32>,
+    leaves: usize,
+    backfill: bool,
+) {
     let duel = Duel::from_map_arena(world, Rules::DUEL, 2, 0, 0, bsp, props).unwrap();
     let mut tickets = [None; MAX_PLAYERS];
     for i in 0..2 {
@@ -173,7 +185,7 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
             seat: Seat::Host,
         });
     }
-    let mut round = Round::new(duel, &[], 2, 2, 0, false, tickets, SEED);
+    let mut round = Round::new(duel, &[], 2, 2, 0, backfill, tickets, SEED);
     round.pads = Some(Pads::new(bsp, props));
     let mut buf = [0; play::MAX_BYTES];
     let mut start = 0u32;
@@ -247,19 +259,26 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
         ..ack
     };
     round.receive(1, reversed.encode(tickets[1].unwrap(), &mut buf).unwrap(), now);
-    let finish = second_reply.map_or(150, |tick| 90.max(tick + 1));
+    let finish = second_reply.map_or(120, |tick| 90.max(tick + 1));
+    assert!(finish * 1000 / 30 < halo_net::lobby::protocol::CONTACT_TIMEOUT_MS);
     for n in 1..=finish {
         now += 33;
         if second_reply == Some(n - 1) {
             round.receive(1, ack.encode(tickets[1].unwrap(), &mut buf).unwrap(), now);
         }
         if n == finish {
-            if second_reply.is_some() {
-                assert!(matches!(round.step(now), Step::Complete));
-            } else {
-                assert!(matches!(round.step(now), Step::Abort));
-            }
+            assert!(matches!(round.step(now), Step::Complete));
+            assert_eq!(round.result, Some(res));
             break;
+        }
+        if n == 10 {
+            for seat in 0..leaves {
+                assert!(round.drop_seat(seat));
+                assert!(round.can_continue());
+            }
+            assert_eq!(round.human_count(), 2 - leaves);
+            assert_eq!(round.active_count(), 2 - leaves);
+            assert!(!round.accepts_jip());
         }
         if second_reply == Some(0) {
             assert!(matches!(round.step(now), Step::Wait));
@@ -270,6 +289,10 @@ fn finish_case(world: &mut World, bsp: &[u8], props: &[u8], second_reply: Option
             Step::Send(pkts) => {
                 assert_eq!(n % 6, 0);
                 for i in 0..2 {
+                    if n >= 10 && i < leaves {
+                        assert!(pkts[i].is_none());
+                        continue;
+                    }
                     let guest = LoadTicket {
                         seat: Seat::Guest,
                         ..tickets[i].unwrap()

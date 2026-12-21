@@ -56,18 +56,18 @@ def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_
                         continue
                     # Valid zero-room reply, as sent by a full dedicated server.
                     payload = payload[:6] + b'\x00'
-                # The first HPGM snapshot at/after tick 60 changes the rest of
+                # The first HPGM arena snapshot at/after tick 60 changes the rest of
                 # the run, including the rematch. Preserve FIFO on a delay drop.
                 if (play_delays is not None and downstream and not switched[role]
-                        and payload[14:20] == b'HPGM\x01\x04'
+                        and payload[14:20] == b'HPGM\x01\x08'
                         and int.from_bytes(payload[42:46], 'little') >= 60):
                     switched[role] = True
                     delay = play_delays[role]
                     print(f'[wan] player={role+1} changed RTT to {delay}ms', flush=True)
-                # HLRY data has a 14-byte envelope. HPGM v1 type 5 is a
-                # ResultAck. Exercise each real client's retry independently.
+                # HLRY data has a 14-byte envelope. HPGM v1 type 9 is an
+                # ArenaResultAck. Exercise each real client's retry independently.
                 if (lose_result_ack and not downstream and not lost_acks[role]
-                        and payload[14:20] == b'HPGM\x01\x05'):
+                        and payload[14:20] == b'HPGM\x01\x09'):
                     lost_acks[role] = True
                     dropped[downstream] += 1
                     print(f'[wan] Dropped first result acknowledgment from player {role+1}', flush=True)
