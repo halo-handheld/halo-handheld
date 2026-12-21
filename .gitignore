@@ -35,5 +35,6 @@ profile.bin
 controls.bin
 deploy/ansible/inventory.ini
 deploy/ansible/secrets.yml
+deploy/ansible/host_vars/
 deploy/*.tar
 deploy/*.tar.gz

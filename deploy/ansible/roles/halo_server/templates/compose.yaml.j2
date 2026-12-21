@@ -50,13 +50,17 @@ services:
 
 {% endif %}
 {% for lobby in halo_lobbies | selectattr('enabled', 'equalto', true) %}
+{% set use_master = (halo_directory_enabled | default(false)) or (halo_master_host is defined and halo_master_host) %}
+{% set master_addr = (halo_master_host | default(halo_public_ip)) ~ ':' ~ halo_directory_port %}
   {{ lobby.name }}:
     <<: *halo-common
     container_name: {{ lobby.name }}
-{% if halo_directory_enabled | default(false) %}
+{% if use_master %}
     network_mode: host
+{% if halo_directory_enabled | default(false) %}
     depends_on:
       - halo-directory
+{% endif %}
 {% if halo_directory_secret is defined and halo_directory_secret %}
     environment:
       HALO_DIRECTORY_SECRET: "{{ halo_directory_secret }}"
@@ -67,10 +71,10 @@ services:
 {% endif %}
     command:
       - "--bind"
-{% if halo_directory_enabled | default(false) %}
+{% if use_master %}
       - "{{ halo_public_ip }}:{{ lobby.port }}"
       - "--master"
-      - "{{ halo_public_ip }}:{{ halo_directory_port }}"
+      - "{{ master_addr }}"
       - "--name"
       - "{{ lobby.title | default(lobby.name[:16]) }}"
       - "--region"
