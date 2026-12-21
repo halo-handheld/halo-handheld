@@ -504,15 +504,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="outInput" type="text" />
         <button id="browseOutBtn">Browse…</button>
       </div>
-      <div class="row">
-        <label class="lbl">Server list (optional)</label>
-        <input id="masterInput" type="text" placeholder="HOST:27450 (writes master.txt)" />
-      </div>
-      <div class="row">
-        <label class="lbl">Copy to PSP (optional)</label>
-        <input id="pspInput" type="text" placeholder="Auto-detected if PSP is plugged in" />
-        <button id="browsePspBtn">Browse…</button>
-      </div>
       <label class="chk"><input id="packsOnly" type="checkbox" /> Server packs only (skip building <code>EBOOT.PBP</code>)</label>
     </div>
 
@@ -618,7 +609,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("verifyBtn").onclick = verifyMaps;
     document.getElementById("browseMapsBtn").onclick = () => browse("mapsInput", "Select folder with original Xbox Halo CE .map files");
     document.getElementById("browseOutBtn").onclick = () => browse("outInput", "Select output folder", "/HALO");
-    document.getElementById("browsePspBtn").onclick = () => browse("pspInput", "Select PSP Memory Stick root");
     document.querySelectorAll('input[name="mode"]').forEach(el => el.onchange = () => {
       if (document.getElementById("mapsInput").value.trim()) verifyMaps();
     });
@@ -630,8 +620,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         maps: document.getElementById("mapsInput").value.trim(),
         mode: modeVal(),
         out: document.getElementById("outInput").value.trim(),
-        master: document.getElementById("masterInput").value.trim(),
-        psp: document.getElementById("pspInput").value.trim(),
         packs_only: document.getElementById("packsOnly").checked,
       };
       const res = await api("/api/build", { method: "POST", body: JSON.stringify(payload) });
@@ -651,7 +639,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     (async () => {
       const init = await api("/api/init");
       document.getElementById("outInput").value = init.default_out;
-      if (init.detected_psp) document.getElementById("pspInput").value = init.detected_psp;
       await refreshTools();
       poll();
     })();
