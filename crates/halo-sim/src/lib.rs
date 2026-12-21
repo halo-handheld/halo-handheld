@@ -9586,6 +9586,9 @@ mod tier2_opence_parity_tests {
         let base = std::env::var("HALO_TEST_PACKS").unwrap_or_else(|_| {
             std::format!("{}/.config/ppsspp/PSP/GAME/HALO/packs", std::env::var("HOME").unwrap())
         });
+        if !std::path::Path::new(&std::format!("{}/a10/scripts.hpak", base)).exists() {
+            return;
+        }
 
         // ---- PART A: a10 (Bugs 1, 2, 3, 7, 8) ----
         let a10_sc = std::fs::read(std::format!("{}/a10/scripts.hpak", base)).expect("a10 scripts.hpak");
@@ -9817,7 +9820,12 @@ mod tier2_opence_parity_tests {
     #[test]
     fn parity_batch2_a10_cryo_and_fall_verification() {
         extern crate std;
-        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+        let base = std::env::var("HALO_TEST_PACKS").unwrap_or_else(|_| {
+            std::format!("{}/.config/ppsspp/PSP/GAME/HALO/packs", std::env::var("HOME").unwrap())
+        });
+        if !std::path::Path::new(&std::format!("{}/a10/scripts.hpak", base)).exists() {
+            return;
+        }
         let a10_sc = std::fs::read(std::format!("{}/a10/scripts.hpak", base)).expect("a10 scripts.hpak");
         let a10_pr = std::fs::read(std::format!("{}/a10/props.hpak", base)).expect("a10 props.hpak");
         let a10_sh = std::fs::read(std::format!("{}/a10/shared.hpak", base)).expect("a10 shared.hpak");
@@ -10643,7 +10651,9 @@ mod tier2_opence_parity_tests {
     #[test]
     fn a30_lz_cship_lands_on_solid_lz_plateau_without_sinking() {
         extern crate std;
-        let base = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs";
+        let base = std::env::var("HALO_TEST_PACKS").unwrap_or_else(|_| {
+            std::format!("{}/.config/ppsspp/PSP/GAME/HALO/packs", std::env::var("HOME").unwrap())
+        });
         let Ok(a30_sc) = std::fs::read(std::format!("{base}/a30/scripts.hpak")) else { return; };
         let Ok(a30_pr) = std::fs::read(std::format!("{base}/a30/props.hpak")) else { return; };
         let Ok(a30_sh) = std::fs::read(std::format!("{base}/a30/shared.hpak")) else { return; };
