@@ -44,7 +44,9 @@ struct Client {
     last: u32,
     lobby_active_ms: u32,
     last_chat_ms: u32,
-    joined: bool,
+    // Admission clears the lobby profile on Leave and timeout. Keep the
+    // accepted identity until this client slot is actually released.
+    joined: Option<PlayerProfile>,
     team: u8,
 }
 fn send(socket: &UdpSocket, to: SocketAddr, msg: ServerMsg<'_>) {
@@ -219,7 +221,7 @@ impl Arena {
             if Some(slot) == exclude_slot {
                 continue;
             }
-            let Some(c) = entry.as_ref().filter(|c| c.joined && c.lobby.has_guest()) else {
+            let Some(c) = entry.as_ref().filter(|c| c.joined.is_some() && c.lobby.has_guest()) else {
                 continue;
             };
             if c.team == 1 {
@@ -247,17 +249,26 @@ impl Arena {
         red >= 1 && blue >= 1 && red.abs_diff(blue) <= 1
     }
 
-    fn disconnect(&mut self, slot: usize, game: Option<&mut Round<'_>>) {
+    // A round can also evict a player internally after input loss or AFK.
+    // Release the client exactly once without dropping the round seat twice.
+    fn release_client(&mut self, slot: usize) -> bool {
         if slot >= self.max_players {
-            return;
+            return false;
         }
         let Some(dropped) = self.clients[slot].take() else {
-            return;
+            return false;
         };
-        if dropped.joined {
+        self.roster_resends[slot] = 0;
+        if let Some(vote) = &mut self.vote {
+            if vote.votes[slot] != u8::MAX {
+                vote.votes[slot] = u8::MAX;
+                vote.last_sent_sec = u8::MAX;
+            }
+        }
+        if let Some(profile) = dropped.joined {
             let active = self.clients[..self.max_players]
                 .iter()
-                .filter(|c| c.as_ref().is_some_and(|c| c.joined))
+                .filter(|c| c.as_ref().is_some_and(|c| c.joined.is_some()))
                 .count();
             println!(
                 "[STATS] leave seat={} active={}/{} client={:08x} name=\"{}\"",
@@ -265,12 +276,18 @@ impl Arena {
                 active,
                 self.max_players,
                 ip_tag(dropped.addr.ip()),
-                dropped.lobby.profile(Seat::Guest).as_str()
+                profile.as_str()
             );
+        }
+        true
+    }
+
+    fn disconnect(&mut self, slot: usize, game: Option<&mut Round<'_>>) {
+        if !self.release_client(slot) {
+            return;
         }
         self.countdown_started = None;
         self.countdown_fast = false;
-        self.roster_resends[slot] = 0;
         if let Some(g) = game {
             if let Some(r) = self.round_seats.iter().position(|&s| s == Some(slot)) {
                 self.round_seats[r] = None;
@@ -502,7 +519,7 @@ impl Arena {
                 c.as_ref().is_some_and(|c| {
                     c.addr == addr
                         && c.id != id
-                        && (!c.joined || now.wrapping_sub(c.last) >= 2_500)
+                        && (c.joined.is_none() || now.wrapping_sub(c.last) >= 2_500)
                 })
             }) {
                 if !self.round_seats.contains(&Some(stale)) {
@@ -551,7 +568,7 @@ impl Arena {
                 last: now,
                 lobby_active_ms: now,
                 last_chat_ms: now.wrapping_sub(2_000),
-                joined: false,
+                joined: None,
                 team: 0,
             });
             println!("Reserved seat {}/{}", i + 1, self.max_players);
@@ -585,7 +602,7 @@ impl Arena {
             self.chat_history[LOBBY_CHAT_HISTORY - 1] = Some(msg);
         }
         for entry in &mut self.clients[..self.max_players] {
-            let Some(c) = entry.as_mut().filter(|c| c.joined && c.lobby.has_guest()) else {
+            let Some(c) = entry.as_mut().filter(|c| c.joined.is_some() && c.lobby.has_guest()) else {
                 continue;
             };
             c.lobby.push_chat(msg);
@@ -717,13 +734,21 @@ impl Arena {
                         let c = self.clients[slot].as_mut().unwrap();
                         let prev_ready = c.lobby.is_ready(Seat::Guest);
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
-                            let just_joined = !c.joined && c.lobby.has_guest();
+                            // Process a protocol leave before the vote tally and
+                            // before a reconnect can reuse the same endpoint.
+                            if c.joined.is_some() && !c.lobby.has_guest() {
+                                self.disconnect(slot, game.as_deref_mut());
+                                continue;
+                            }
+                            let just_joined = c.joined.is_none() && c.lobby.has_guest();
                             let req_team = c.lobby.take_team_request();
                             let req_vote = c.lobby.take_vote_request();
                             let req_chat = c.lobby.take_chat_request();
                             if c.lobby.has_guest() {
                                 c.last = now;
-                                c.joined = true;
+                                if just_joined {
+                                    c.joined = Some(c.lobby.profile(Seat::Guest));
+                                }
                             }
                             if just_joined
                                 || c.lobby.is_ready(Seat::Guest) != prev_ready
@@ -744,7 +769,7 @@ impl Arena {
                                     };
                                     let active = self.clients[..self.max_players]
                                         .iter()
-                                        .filter(|c| c.as_ref().is_some_and(|c| c.joined))
+                                        .filter(|c| c.as_ref().is_some_and(|c| c.joined.is_some()))
                                         .count();
                                     println!(
                                         "[STATS] join seat={} active={}/{} client={:08x} name=\"{}\"",
@@ -890,7 +915,7 @@ impl Arena {
         let mut active_slots = 0usize;
         let mut voted_slots = 0usize;
         for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
-            if entry.as_ref().is_some_and(|c| c.joined && c.lobby.has_guest()) {
+            if entry.as_ref().is_some_and(|c| c.joined.is_some() && c.lobby.has_guest()) {
                 active_slots += 1;
                 if (vote.votes[slot] as usize) < vote.option_count() {
                     voted_slots += 1;
@@ -951,7 +976,7 @@ impl Arena {
             for i in 0..self.max_players {
                 let kick = !self.loading
                     && self.clients[i].as_ref().is_some_and(|c| {
-                        c.joined
+                        c.joined.is_some()
                             && c.lobby.has_guest()
                             && !c.lobby.loading()
                             && !c.lobby.is_ready(Seat::Guest)
@@ -989,7 +1014,7 @@ impl Arena {
             let mut any_connecting = false;
             for entry in &self.clients[..self.max_players] {
                 let Some(c) = entry else { continue };
-                if !c.joined || !c.lobby.has_guest() {
+                if c.joined.is_none() || !c.lobby.has_guest() {
                     any_connecting = true;
                     all_ready = false;
                     continue;
@@ -1139,8 +1164,8 @@ impl Arena {
                 if let Ok(Some((_, pkt))) = c.admission.poll(&mut c.lobby, now) {
                     c.reply(&self.socket, pkt);
                 }
-                (c.joined && !c.lobby.has_guest())
-                    || (!c.joined && now.wrapping_sub(c.last) > 6000)
+                (c.joined.is_some() && !c.lobby.has_guest())
+                    || (c.joined.is_none() && now.wrapping_sub(c.last) > 6000)
             } else {
                 false
             };
@@ -1159,7 +1184,7 @@ impl Arena {
                 let Some(c) = self.clients[slot].as_mut() else {
                     continue;
                 };
-                if !c.joined || !c.lobby.has_guest() {
+                if c.joined.is_none() || !c.lobby.has_guest() {
                     continue;
                 }
                 if !c.lobby.loading() {
@@ -1250,7 +1275,7 @@ impl Arena {
             let mut all_ready = true;
             for (slot, entry) in self.clients[..self.max_players].iter_mut().enumerate() {
                 let Some(c) = entry else { continue };
-                if !c.joined || !c.lobby.has_guest() {
+                if c.joined.is_none() || !c.lobby.has_guest() {
                     all_ready = false;
                     break;
                 }
@@ -1748,8 +1773,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         for r in 0..g.player_count() {
             if (hmask & (1 << r)) == 0 {
                 if let Some(slot) = arena.round_seats[r].take() {
-                    arena.clients[slot] = None;
-                    arena.roster_resends[slot] = 0;
+                    arena.release_client(slot);
                 }
             }
         }
@@ -2090,7 +2114,7 @@ mod tests {
             let offer = submit(c, 1, 0, 0, Hello(manifest));
             sessions[i] = offer.session;
             submit(c, 2, 1, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
             submit(c, 3, 2, offer.session, Ready(true));
         }
         assert!(s.poll(3, None).is_none());
@@ -2101,6 +2125,38 @@ mod tests {
     fn loading_pair() -> (Arena, [u32; 2]) {
         let (s, sessions) = loading_group(2);
         (s, [sessions[0], sessions[1]])
+    }
+
+    #[test]
+    fn departure_keeps_identity_and_clears_vote_before_seat_reuse() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(2);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 31920));
+        s.vote = ActiveVote::new(&[Map::BattleCreek, Map::BloodGulch], 0);
+        for id in 11..15 {
+            s.join(id, addr, 0, false);
+            let c = s.clients[0].as_mut().unwrap();
+            assert!(c.joined.is_none());
+            assert_eq!(s.vote.as_ref().unwrap().state_for(0, 10).my_vote, u8::MAX);
+            let mut manifest = s.manifest;
+            manifest.profile = PlayerProfile::from_bytes(format!("P{id}").as_bytes(), 0);
+            let offer = submit(c, 1, 0, 0, Hello(manifest));
+            submit(c, 2, 1, offer.session, Accept);
+            c.joined = Some(c.lobby.profile(Seat::Guest));
+            s.roster_resends[0] = 3;
+            let vote = s.vote.as_mut().unwrap();
+            vote.votes[0] = 1;
+            vote.last_sent_sec = 10;
+            c.admission.disconnect(&mut c.lobby);
+            assert!(!c.lobby.has_guest());
+            assert_eq!(c.joined, Some(manifest.profile));
+            s.disconnect(0, None);
+            assert!(!s.release_client(0));
+            let vote = s.vote.as_ref().unwrap();
+            assert_eq!(vote.state_for(0, 10).counts, [0; 3]);
+            assert_eq!(vote.last_sent_sec, u8::MAX);
+            assert_eq!(s.roster_resends[0], 0);
+        }
     }
 
     #[test]
@@ -2230,7 +2286,7 @@ mod tests {
             let offer = submit(c, 1, 0, 0, Hello(m));
             sessions[i] = offer.session;
             submit(c, 2, 1, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
             submit(c, 3, 2, offer.session, Ready(true));
         }
         // Starts 5s countdown at t=100, does NOT load yet.
@@ -2270,7 +2326,7 @@ mod tests {
         let offer = submit(c2, 1, 3400, 0, Hello(m2));
         sessions[2] = offer.session;
         submit(c2, 2, 3410, offer.session, Accept);
-        c2.joined = true;
+        c2.joined = Some(c2.lobby.profile(Seat::Guest));
         submit(c2, 3, 3420, offer.session, Ready(true));
 
         assert!(s.poll(3500, None).is_none());
@@ -2330,7 +2386,7 @@ mod tests {
             {
                 let c = s.clients[i].as_mut().unwrap();
                 submit(c, 2, 15 + i as u32 * 10, offer.session, Accept);
-                c.joined = true;
+                c.joined = Some(c.lobby.profile(Seat::Guest));
             }
             let assigned = s.balanced_team_for_join(i);
             s.clients[i].as_mut().unwrap().team = assigned;
@@ -2390,7 +2446,7 @@ mod tests {
             let offer = submit(c, 1, 1000, 0, Hello(s.manifest));
             sessions[i] = offer.session;
             submit(c, 2, 1010, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
         }
         // Cast two votes for BloodGulch (option 1) -> finishes early without waiting 15s!
         for i in 0..2 {
@@ -2458,7 +2514,7 @@ mod tests {
             let offer = submit(c, 1, 1000, 0, Hello(m));
             sessions[i] = offer.session;
             submit(c, 2, 1010, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
         }
         // Neither player pressed Ready, yet >=2 joined players starts the 25s auto-start countdown.
         assert!(s.poll(1050, None).is_none());
@@ -2537,7 +2593,7 @@ mod tests {
             let offer = submit(c, 1, 1000, 0, Hello(s.manifest));
             sessions[i] = offer.session;
             submit(c, 2, 1010, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
             c.lobby_active_ms = 1010;
         }
         // Seat 1 readies up; seat 0 never readies or interacts (only sends keepalive Ready(false)).
@@ -2574,7 +2630,7 @@ mod tests {
         s.join(2002, addr, 1100, false);
         assert_eq!(s.clients[0].as_ref().unwrap().id, 2002);
         // Once joined and actively talking, a spoofed/duplicate join within 2.5s is still rejected.
-        s.clients[0].as_mut().unwrap().joined = true;
+        s.clients[0].as_mut().unwrap().joined = Some(PlayerProfile::DEFAULT);
         s.clients[0].as_mut().unwrap().last = 1100;
         s.join(3003, addr, 2000, false);
         assert_eq!(s.clients[0].as_ref().unwrap().id, 2002);
@@ -2601,7 +2657,7 @@ mod tests {
             let offer = submit(c, 1, 1000, 0, Hello(m));
             sessions[i] = offer.session;
             submit(c, 2, 1010, offer.session, Accept);
-            c.joined = true;
+            c.joined = Some(c.lobby.profile(Seat::Guest));
             c.lobby.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: i as u8, ..ArenaRoster::EMPTY }));
         }
         // Seat 0 sends a chat message via wire packet -> stored on server and pushed to all joined clients.

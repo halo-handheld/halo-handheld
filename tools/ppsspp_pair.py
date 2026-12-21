@@ -398,6 +398,13 @@ def verify_dedicated(path, check_recovery):
     rounds = re.split(r'^Countdown(?: \([^\n]+\))?$', log, flags=re.M)[1:]
     if len(rounds) != 2 or 'Round cancelled' in log or 'Left seat' not in rounds[0]:
         raise SystemExit(f'Expected a clean quit, rejoin and live rematch. See {path}')
+    # The first client must leave and reclaim its own slot under the same
+    # callsign. Both emulators share an IP, so the address tag cannot tell.
+    events = re.findall(r'^\[STATS\] (join|leave) seat=(\d+) .*? name="(.*)"$', log, re.M)
+    if ([kind for kind, _, _ in events] != ['join', 'join', 'leave', 'join']
+            or events[2][1:] != events[3][1:]
+            or events[2][1:] not in [event[1:] for event in events[:2]]):
+        raise SystemExit(f'Unexpected player identity during quit and rejoin. See {path}')
     for index, match in enumerate(rounds, 1):
         rows = re.findall(r'Playing tick=(\d+) (?:pings=\[[^\]\n]*\] )?fired=(\d+),(\d+) (?:applied|inputs)=\[(\d+), (\d+)\]', match)
         if not rows or int(rows[-1][0]) < 90:
