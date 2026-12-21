@@ -496,7 +496,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <h2><span class="step">3</span> Build Options</h2>
       </div>
       <div class="radios">
-        <label><input type="radio" name="mode" value="mp" checked /> Multiplayer only (~30 MB, recommended for beta)</label>
+        <label><input type="radio" name="mode" value="mp" checked /> Multiplayer only (~30 MB)</label>
         <label><input type="radio" name="mode" value="all" /> Campaign + MP (~180 MB)</label>
       </div>
       <div class="row">
