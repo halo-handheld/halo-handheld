@@ -84,12 +84,24 @@ Install **PSPDEV** from https://pspdev.github.io/installation.html and add `expo
 2. Restart your PC, open the **Ubuntu** app from the Start menu, and follow the **Linux (Ubuntu / Debian)** commands above.
 
 ### Step 2: Convert Your Maps & Generate `EBOOT.PBP`
+Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
+
+- **GUI (Easy window — macOS / Linux / WSL2):**
+  ```bash
+  ./setup-gui.sh
+  ```
+  *(On **macOS**, you can also double-click **`Setup Halo Handheld.command`**. On Linux/WSL2 if needed: `sudo apt install -y python3-tk`.)*
+- **Terminal:**
+  ```bash
+  ./setup.sh
+  ```
+
+Clone first if you're using GitHub:
 ```bash
 git clone https://github.com/halo-handheld/halo-handheld.git
 cd halo-handheld
-./setup.sh
 ```
-The script will ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and compile `EBOOT.PBP` into **`dist/HALO/`**.
+Both tools ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and compile `EBOOT.PBP` into **`dist/HALO/`**.
 *(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, and `hangemhigh.map`.)*
 
 ### Step 3: Copy & Paste the Game onto Your PSP

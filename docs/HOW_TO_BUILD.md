@@ -107,12 +107,17 @@ git clone https://github.com/halo-handheld/halo-handheld.git
 cd halo-handheld
 ```
 
-Now run the easy setup script:
-```bash
-./setup.sh
-```
+Now run **either** the easy **GUI window** or the **Terminal script**:
 
-The script will:
+- **Option 1 — GUI window (point & click, recommended for beginners):**
+  - **macOS:** Double-click **`Setup Halo Handheld.command`** (or run `./setup-gui.sh` in Terminal).
+  - **Linux / WSL2 (Ubuntu):** Run `./setup-gui.sh` *(if Python says Tkinter is missing, run `sudo apt install -y python3-tk` first).*
+- **Option 2 — Terminal script:**
+  ```bash
+  ./setup.sh
+  ```
+
+Both options will:
 1. Check that all tools are installed (and tell you clearly if anything is missing).
 2. Ask if you want **Multiplayer only** (option 1) or **Campaign + Multiplayer** (option 2).
 3. Ask where your `maps` folder is.
