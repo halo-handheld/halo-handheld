@@ -48,7 +48,9 @@ impl<'a> Console<'a> {
     fn has(&self, expected: &str) -> bool {
         let mut found = false;
         draw_frontend(&self.menu, |item| match item {
-            Draw::Text(_, _, _, s) | Draw::Header(s) => found |= s == expected,
+            Draw::Text(_, _, _, s) | Draw::Column(_, _, _, _, s) | Draw::Header(s) => {
+                found |= s == expected
+            }
             _ => {}
         });
         found

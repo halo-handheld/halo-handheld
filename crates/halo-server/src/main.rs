@@ -43,6 +43,7 @@ struct Client {
     lobby: Lobby,
     last: u32,
     lobby_active_ms: u32,
+    last_chat_ms: u32,
     joined: bool,
     team: u8,
 }
@@ -155,6 +156,8 @@ struct Arena {
     last_kills: [u16; MAX_PLAYERS],
     carnage_seq: u32,
     last_carnage: Option<CarnageStats>,
+    chat_seq: u32,
+    chat_history: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
     vote: Option<ActiveVote>,
     control_rates: BTreeMap<IpAddr, (u32, u16)>,
 }
@@ -539,6 +542,7 @@ impl Arena {
                     .with_required_version(self.required_version),
                 last: now,
                 lobby_active_ms: now,
+                last_chat_ms: now.wrapping_sub(2_000),
                 joined: false,
                 team: 0,
             });
@@ -559,6 +563,28 @@ impl Arena {
                 peers,
             },
         );
+    }
+
+    fn broadcast_lobby_chat(&mut self, msg: LobbyChat) {
+        for slot in &mut self.chat_history {
+            if slot.is_none() {
+                *slot = Some(msg);
+                break;
+            }
+        }
+        if !self.chat_history.iter().flatten().any(|m| m.seq == msg.seq) {
+            self.chat_history.rotate_left(1);
+            self.chat_history[LOBBY_CHAT_HISTORY - 1] = Some(msg);
+        }
+        for entry in &mut self.clients[..self.max_players] {
+            let Some(c) = entry.as_mut().filter(|c| c.joined && c.lobby.has_guest()) else {
+                continue;
+            };
+            c.lobby.push_chat(msg);
+            if let Ok(pkt) = c.admission.chat_packet(&c.lobby, msg) {
+                c.reply(&self.socket, pkt);
+            }
+        }
     }
 
     fn receive(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> io::Result<()> {
@@ -685,6 +711,7 @@ impl Arena {
                             let just_joined = !c.joined && c.lobby.has_guest();
                             let req_team = c.lobby.take_team_request();
                             let req_vote = c.lobby.take_vote_request();
+                            let req_chat = c.lobby.take_chat_request();
                             if c.lobby.has_guest() {
                                 c.last = now;
                                 c.joined = true;
@@ -693,6 +720,7 @@ impl Arena {
                                 || c.lobby.is_ready(Seat::Guest) != prev_ready
                                 || req_team.is_some()
                                 || req_vote.is_some()
+                                || req_chat.is_some()
                             {
                                 c.lobby_active_ms = now;
                             }
@@ -743,6 +771,35 @@ impl Arena {
                                     if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
                                         c.reply(&self.socket, pkt);
                                     }
+                                    for msg in self.chat_history.iter().copied().flatten() {
+                                        c.lobby.push_chat(msg);
+                                        if let Ok(pkt) = c.admission.chat_packet(&c.lobby, msg) {
+                                            c.reply(&self.socket, pkt);
+                                        }
+                                    }
+                                } else if let Some(pkt) = reply {
+                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                }
+                            } else if let Some(chat) = req_chat {
+                                let (allowed, sender_prof) = {
+                                    let c = self.clients[slot].as_mut().unwrap();
+                                    let ok = !self.loading
+                                        && chat.valid()
+                                        && now.wrapping_sub(c.last_chat_ms) >= 800;
+                                    if ok {
+                                        c.last_chat_ms = now;
+                                    }
+                                    (ok, c.lobby.profile(Seat::Guest))
+                                };
+                                if allowed {
+                                    self.chat_seq = self.chat_seq.wrapping_add(1).max(1);
+                                    let entry = LobbyChat::from_profile(self.chat_seq, sender_prof, chat);
+                                    println!(
+                                        "[CHAT] {}: {}",
+                                        entry.sender_str(),
+                                        entry.text_str()
+                                    );
+                                    self.broadcast_lobby_chat(entry);
                                 } else if let Some(pkt) = reply {
                                     self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
                                 }
@@ -1565,6 +1622,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         last_kills: [0; MAX_PLAYERS],
         carnage_seq: 0,
         last_carnage: None,
+        chat_seq: 0,
+        chat_history: [None; LOBBY_CHAT_HISTORY],
         vote: None,
         control_rates: BTreeMap::new(),
         seed: std::time::SystemTime::now()
@@ -1898,6 +1957,8 @@ mod tests {
             last_kills: [0; MAX_PLAYERS],
             carnage_seq: 0,
             last_carnage: None,
+            chat_seq: 0,
+            chat_history: [None; LOBBY_CHAT_HISTORY],
             vote: None,
             control_rates: BTreeMap::new(),
             clients: core::array::from_fn(|_| None),
@@ -2514,5 +2575,40 @@ mod tests {
         // After >=2.5s of silence (dropped Leave packet), reconnect succeeds cleanly.
         s.join(3003, addr, 3700, false);
         assert_eq!(s.clients[0].as_ref().unwrap().id, 3003);
+    }
+
+    #[test]
+    fn lobby_chat_broadcasts_rate_limits_and_replays_history_on_join() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        let mut sessions = [0u32; 2];
+        for i in 0..2 {
+            s.join(
+                500 + i as u32,
+                SocketAddr::from(([127, 0, 0, 1], 37000 + i as u16)),
+                1000,
+                false,
+            );
+            let c = s.clients[i].as_mut().unwrap();
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(if i == 0 { b"ALEX" } else { b"CHIEF" }, i as u8);
+            let offer = submit(c, 1, 1000, 0, Hello(m));
+            sessions[i] = offer.session;
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = true;
+            c.lobby.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: i as u8, ..ArenaRoster::EMPTY }));
+        }
+        // Seat 0 sends a chat message via wire packet -> stored on server and pushed to all joined clients.
+        let chat = ChatText::from_str("ready up!").unwrap();
+        let c0 = s.clients[0].as_mut().unwrap();
+        let _ = submit(c0, 3, 2000, sessions[0], SendChat(chat));
+        let queued = c0.lobby.take_chat_request().unwrap();
+        assert_eq!(queued.as_str(), "READY UP!");
+        s.chat_seq = 1;
+        let entry = LobbyChat::from_profile(1, s.clients[0].as_ref().unwrap().lobby.profile(Seat::Guest), queued);
+        s.broadcast_lobby_chat(entry);
+        assert_eq!(s.chat_history[0].unwrap().text_str(), "READY UP!");
+        assert_eq!(s.clients[0].as_ref().unwrap().lobby.chat_log()[0].unwrap().sender_str(), "ALEX");
+        assert_eq!(s.clients[1].as_ref().unwrap().lobby.chat_log()[0].unwrap().text_str(), "READY UP!");
     }
 }

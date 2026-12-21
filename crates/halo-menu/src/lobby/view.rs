@@ -2,7 +2,7 @@
 //! existing menu primitives. No command buffer, strings or textures allocated.
 use super::input::{Controller, Page, Row};
 use super::network::{Display, Page as NetPage};
-use super::{ArenaRoster, Block, Bots, Lobby, Rules, Seat};
+use super::{ArenaRoster, Block, Bots, Lobby, Rules, Seat, LOBBY_CHAT_PRESETS};
 use crate::{MenuScreen, MenuState};
 use halo_net::discovery::ScanProgress;
 use pack_format::campaign::MpMode;
@@ -17,6 +17,8 @@ pub enum Draw<'a> {
     Focus(i16, i16, i16, i16),
     Text(i16, i16, Ink, &'a str),
     Column(i16, i16, i16, Ink, &'a str),
+    /// `(x, y, max_w, sender_ink, sender, body)` colored `SENDER: BODY` lobby chat line.
+    ChatLine(i16, i16, i16, Ink, &'a str, &'a str),
     MapThumb(i16, i16, i16, i16, u8),
     /// `(cx, cy, emblem_id, armor_color)` Spartan emblem badge drawn in lobby rows.
     Emblem(i16, i16, u8, u8),
@@ -132,17 +134,6 @@ fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
 
-fn format_count<'a>(buf: &'a mut [u8; 16], cur: u8, max: u8) -> &'a str {
-    let mut n = 0usize;
-    if cur < 10 { buf[n] = b'0' + cur; n += 1; }
-    buf[n] = b'/'; n += 1;
-    if max < 10 { buf[n] = b'0' + max; n += 1; }
-    for &b in b" PLAYERS" {
-        if n < buf.len() { buf[n] = b; n += 1; }
-    }
-    core::str::from_utf8(&buf[..n]).unwrap_or("PLAYERS")
-}
-
 fn format_team_name<'a>(buf: &'a mut [u8; 20], name: &'a str, team: u8) -> &'a str {
     let mut n = 0usize;
     let tag: &[u8] = if team == 0 { b"[R] " } else { b"[B] " };
@@ -220,27 +211,120 @@ fn ready_line(ar: &ArenaRoster, mode: MpMode) -> [u8; 25] {
     line
 }
 
-fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, draw: &mut impl FnMut(Draw<'_>)) {
+fn format_short_count<'a>(buf: &'a mut [u8; 8], cur: u8, max: u8) -> &'a str {
+    let mut n = 0usize;
+    if cur < 10 { buf[n] = b'0' + cur; n += 1; }
+    buf[n] = b'/'; n += 1;
+    if max < 10 { buf[n] = b'0' + max; n += 1; }
+    for &b in b" PLR" {
+        if n < buf.len() { buf[n] = b; n += 1; }
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("PLR")
+}
+
+fn draw_lobby_top_bar(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let dedicated = net.is_some_and(|d| d.dedicated);
     draw(Header(if dedicated { "SERVER LOBBY" } else { "AD HOC LOBBY" }));
-    draw(Panel(20, 44, 460, 73));
-    draw(Text(32, 51, Selected, map_name(r)));
-    draw(Text(185, 51, Ink::Header, mode(r)));
-    draw(Text(339, 51, Ink::Header, target(r)));
-
-    draw(Panel(20, 78, 290, 200));
+    draw(Panel(20, 41, 460, 63));
+    draw(Text(30, 44, Selected, map_name(r)));
+    draw(Text(175, 44, Ink::Header, mode(r)));
+    draw(Text(296, 44, Ink::Header, target(r)));
     if let Some(ar) = room.arena_roster() {
-        let mut cbuf = [0u8; 16];
-        if let Some(net) = net {
-            draw(Text(30, 83, Ink::Header, net.code.text()));
-        } else {
-            draw(Text(30, 83, Ink::Header, "ARENA"));
+        let mut cbuf = [0u8; 8];
+        draw(Text(400, 44, Gold, format_short_count(&mut cbuf, ar.count, ar.max_players)));
+    } else if let Some(net) = net {
+        draw(Text(384, 44, Gold, net.code.text()));
+    }
+}
+
+fn draw_chat_panel(
+    menu: &MenuState,
+    room: &Lobby,
+    c: &Controller,
+    hint: &str,
+    draw: &mut impl FnMut(Draw<'_>),
+) {
+    draw(Panel(20, 179, 460, 243));
+    draw(Text(30, 182, Ink::Header, "LOBBY CHAT"));
+    let banner = if !menu.status_str().is_empty() {
+        (Gold, menu.status_str())
+    } else if !hint.is_empty() {
+        (Gold, hint)
+    } else {
+        (Muted, "[SQUARE] QUICK CHAT  /  TYPE")
+    };
+    draw(Column(144, 182, 308, banner.0, banner.1));
+
+    let my_prof = room.profile(c.seat());
+    let my_name = my_prof.as_str();
+    let mut drawn = 0usize;
+    for msg in room.chat_log().iter().flatten() {
+        let y = 197 + (drawn as i16) * 15;
+        let is_me = msg.sender_str() == my_name;
+        let sender_ink = if is_me { Gold } else { Ink::Header };
+        draw(ChatLine(30, y, 420, sender_ink, msg.sender_str(), msg.text_str()));
+        drawn += 1;
+    }
+    if drawn == 0 {
+        draw(Text(30, 210, Muted, "NO MESSAGES YET - PRESS [SQUARE] TO CHAT"));
+    }
+}
+
+fn chat_composer(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
+    draw_lobby_top_bar(room, net, draw);
+    draw(Panel(20, 66, 460, 176));
+    let cur = c.chat_cursor();
+    if cur == 0 {
+        draw(Focus(28, 70, 452, 90));
+    }
+    draw(Text(38, 73, if cur == 0 { Selected } else { Gold }, "TYPE MESSAGE..."));
+    draw(Text(344, 73, if cur == 0 { Selected } else { Ink::Header }, "[X] KEYBOARD"));
+    for (idx, preset) in LOBBY_CHAT_PRESETS.iter().enumerate() {
+        let row = (idx / 2) as i16;
+        let col = (idx % 2) as i16;
+        let x0 = if col == 0 { 28 } else { 244 };
+        let x1 = if col == 0 { 236 } else { 452 };
+        let y = 95 + row * 19;
+        let active = cur == idx + 1;
+        if active {
+            draw(Focus(x0, y - 2, x1, y + 15));
         }
-        draw(Text(188, 83, Gold, format_count(&mut cbuf, ar.count, ar.max_players)));
+        draw(Text(x0 + 10, y, if active { Selected } else { Label }, preset));
+    }
+}
+
+fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, draw: &mut impl FnMut(Draw<'_>)) {
+    let r = room.rules();
+    let dedicated = net.is_some_and(|d| d.dedicated);
+    draw_lobby_top_bar(room, net, draw);
+
+    draw(Panel(20, 66, 290, 176));
+    if let Some(ar) = room.arena_roster() {
+        if ar.countdown_secs > 0 {
+            let mut cdbuf = [0u8; 24];
+            draw(Text(30, 70, Gold, format_countdown(&mut cdbuf, ar.countdown_secs)));
+        } else if ar.in_progress {
+            draw(Text(30, 70, Selected, "MATCH IN PROGRESS - PRESS READY"));
+        } else if ar.last_winner != u8::MAX {
+            let mut sbuf = [0u8; 32];
+            let line = if r.mode == MpMode::TeamSlayer {
+                let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
+                format_score(&mut sbuf, w, ar.last_kills[0], ar.last_kills[1])
+            } else {
+                let wi = (ar.last_winner as usize).min(5);
+                format_arena_winner(&mut sbuf, ar.slots[wi].as_str(), ar.last_kills[wi])
+            };
+            draw(Text(30, 70, Gold, line));
+        } else if ar.count >= 2 {
+            let line = ready_line(&ar, r.mode);
+            draw(Text(30, 70, Ink::Header, core::str::from_utf8(&line).unwrap_or("").trim_end()));
+        } else {
+            draw(Text(30, 70, Muted, "WAITING FOR 2+ PLAYERS"));
+        }
         let slots_shown = (ar.max_players as usize).clamp(2, 6);
         for row in 0..slots_shown {
-            let y = 98 + (row as i16) * 13;
+            let y = 86 + (row as i16) * 14;
             if row < ar.count as usize {
                 let prof = ar.slots[row];
                 let mut tbuf = [0u8; 20];
@@ -266,47 +350,21 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
                 draw(Text(224, y, Muted, "--"));
             }
         }
-        if ar.countdown_secs > 0 {
-            let mut cdbuf = [0u8; 24];
-            draw(Text(30, 181, Gold, format_countdown(&mut cdbuf, ar.countdown_secs)));
-        } else if ar.in_progress {
-            draw(Text(30, 181, Selected, "MATCH IN PROGRESS - PRESS READY"));
-        } else if ar.last_winner != u8::MAX {
-            let mut sbuf = [0u8; 32];
-            let line = if r.mode == MpMode::TeamSlayer {
-                let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
-                format_score(&mut sbuf, w, ar.last_kills[0], ar.last_kills[1])
-            } else {
-                let wi = (ar.last_winner as usize).min(5);
-                format_arena_winner(&mut sbuf, ar.slots[wi].as_str(), ar.last_kills[wi])
-            };
-            draw(Text(30, 181, Gold, line));
-        } else if ar.count >= 2 {
-            let line = ready_line(&ar, r.mode);
-            draw(Text(30, 181, Selected, core::str::from_utf8(&line).unwrap_or("").trim_end()));
-        } else {
-            draw(Text(30, 181, Muted, "WAITING FOR 2+ PLAYERS"));
-        }
     } else {
-        if let Some(net) = net {
-            draw(Text(30, 85, Ink::Header, "ROOM"));
-            draw(Text(100, 85, Gold, net.code.text()));
-        } else {
-            draw(Text(30, 85, Ink::Header, "PLAYERS"));
-        }
+        draw(Text(30, 70, Ink::Header, "PLAYERS"));
         let host_prof = room.profile(Seat::Host);
         let mut hbuf = [0u8; 24];
         let host_label = format_host_label(&mut hbuf, host_prof.as_str());
         let host_emb = if c.seat() == Seat::Host { local_emblem } else { 0 };
-        draw(Emblem(34, 111, host_emb, host_prof.ffa_color));
-        draw(Text(45, 106, Label, if dedicated {host_prof.as_str()} else {host_label}));
-        draw(Text(224, 106, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
+        draw(Emblem(34, 94, host_emb, host_prof.ffa_color));
+        draw(Text(45, 89, Label, if dedicated {host_prof.as_str()} else {host_label}));
+        draw(Text(224, 89, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
 
         if room.has_guest() {
             let guest_prof = room.profile(Seat::Guest);
             let guest_emb = if c.seat() == Seat::Guest { local_emblem } else { 0 };
-            draw(Emblem(34, 131, guest_emb, guest_prof.ffa_color));
-            draw(Text(45, 126, Label, guest_prof.as_str()));
+            draw(Emblem(34, 112, guest_emb, guest_prof.ffa_color));
+            draw(Text(45, 107, Label, guest_prof.as_str()));
             let guest_status = if room.is_ready(Seat::Guest) {
                 "READY"
             } else if c.seat() == Seat::Guest {
@@ -314,13 +372,13 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             } else {
                 "WAITING"
             };
-            draw(Text(224, 126, Gold, guest_status));
+            draw(Text(224, 107, Gold, guest_status));
         } else {
-            draw(Text(30, 126, Muted, "PLAYER 2"));
-            draw(Text(224, 126, Gold, "OPEN"));
+            draw(Text(30, 107, Muted, "PLAYER 2"));
+            draw(Text(224, 107, Gold, "OPEN"));
         }
 
-        draw(Text(30, 152, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
+        draw(Text(30, 134, Ink::Header, if room.last_result().is_some() { "LAST ROUND" } else { "MATCH FORMAT" }));
         if let Some(res) = room.last_result() {
             let mut wbuf = [0u8; 20];
             let winner = format_winner_label(&mut wbuf, room.profile(res.winner).as_str());
@@ -329,16 +387,16 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             // the named winner's score first on both devices.
             let i = res.winner as usize;
             let line = format_score(&mut buf, winner, res.kills[i], res.kills[1 - i]);
-            draw(Text(30, 173, Gold, line));
+            draw(Text(30, 152, Gold, line));
         } else {
-            draw(Text(30, 173, Selected, roster(r)));
+            draw(Text(30, 152, Selected, roster(r)));
         }
     }
 
     let playable = net.is_some_and(|n| n.playable);
-    draw(Panel(295, 78, 460, 200));
+    draw(Panel(295, 66, 460, 176));
     for (i, row) in c.rows().iter().copied().enumerate() {
-        let y = 86 + i as i16 * 22;
+        let y = 72 + i as i16 * 20;
         let label = match row {
             Row::Ready if room.is_ready(c.seat()) => "UNREADY",
             Row::Ready => "READY",
@@ -361,6 +419,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
                     "VOTE MAP"
                 }
             }
+            Row::Chat => "CHAT",
             Row::Bots if c.limits().is_some_and(|m| !m.capabilities.bots) => "BOTS   OFF",
             Row::Bots if r.bots == Bots::Off => "BOTS   < OFF >",
             Row::Bots => "BOTS   < ON >",
@@ -375,7 +434,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             || (row == Row::Bots && c.limits().is_some_and(|m| !m.capabilities.bots))
             || (row == Row::Ready && !room.has_guest());
         let color = if c.focused() == row {
-            draw(Focus(301, y - 2, 454, y + 17));
+            draw(Focus(301, y - 2, 454, y + 16));
             Selected
         } else if disabled { Muted } else { Label };
         draw(Text(310, y, color, label));
@@ -589,13 +648,17 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
     let (hint, buttons) = match c.page() {
         Page::ConfirmLeave => return confirm_leave(c, &mut draw),
         Page::Carnage => return carnage(state, &mut draw),
+        Page::Chat => {
+            chat_composer(state, c, menu.network.as_ref(), &mut draw);
+            draw_chat_panel(menu, state, c, "SELECT A MESSAGE OR TYPE CUSTOM", &mut draw);
+            draw(Text(23, 247, Muted, "[X] SEND    [D-PAD] PICK    [O] BACK"));
+            return;
+        }
         Page::Room => {
             room(state, c, menu.network.as_ref(), menu.emblem, &mut draw);
             let reason = if menu.network.is_none() {
-                state.can_start(c.seat()).err().map(block_message).unwrap_or("READY")
+                state.can_start(c.seat()).err().map(block_message).unwrap_or("SETUP ONLY")
             } else if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
-                let mut vbuf = [0u8; 40];
-                let _ = &mut vbuf;
                 if vs.my_vote != u8::MAX {
                     "VOTE RECORDED - WAITING FOR OTHERS"
                 } else {
@@ -604,25 +667,29 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             } else if let Some(ar) = state.arena_roster() {
                 if ar.countdown_secs > 0 {
                     if state.can_start(Seat::Host).is_ok() { "ALL READY - STARTING SOON" }
-                    else { "AUTO-STARTING - PRESS READY TO SPEED UP" }
-                }
-                else if ar.in_progress { "PRESS READY TO JOIN MATCH" }
-                else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
+                    else { "AUTO-STARTING - PRESS READY" }
+                } else if ar.in_progress {
+                    "PRESS READY TO JOIN MATCH"
+                } else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
                     "BALANCE TEAMS TO START"
+                } else {
+                    ""
                 }
-                else if state.can_start(Seat::Host).is_ok() { "ALL PLAYERS READY" }
-                else if state.is_ready(c.seat()) { "WAITING FOR PLAYERS" }
-                else { "CONFIRM WHEN READY" }
-            } else if !state.has_guest() { "WAITING FOR GUEST" }
-            else if state.can_start(Seat::Host).is_ok() { "BOTH PLAYERS READY" }
-            else if state.is_ready(c.seat()) { "WAITING FOR OTHER PLAYER" }
-            else { "CONFIRM WHEN READY" };
-            let footer = if c.can_switch_team() {
-                "[X] SELECT   [TRIANGLE] TEAM   [O] LEAVE"
+            } else if !state.has_guest() {
+                "WAITING FOR GUEST"
+            } else if state.can_start(Seat::Host).is_ok() {
+                "BOTH PLAYERS READY"
             } else {
-                "[X] SELECT    [O] LEAVE"
+                ""
             };
-            (reason, footer)
+            let footer = if c.can_switch_team() {
+                "[X] SELECT   [SQUARE] CHAT   [TRIANGLE] TEAM   [O] LEAVE"
+            } else {
+                "[X] SELECT    [SQUARE] CHAT    [O] LEAVE"
+            };
+            draw_chat_panel(menu, state, c, reason, &mut draw);
+            draw(Text(23, 247, Muted, footer));
+            return;
         }
         Page::Rules => {
             let r = c.displayed_rules(state);
@@ -783,7 +850,7 @@ mod arena_tests {
         let has = |m: &MenuState, needle: &str| {
             let mut found = false;
             draw_frontend(m, |cmd| {
-                if let Draw::Text(_, _, _, s) = cmd {
+                if let Draw::Text(_, _, _, s) | Draw::Column(_, _, _, _, s) = cmd {
                     if s.contains(needle) { found = true; }
                 }
             });
@@ -847,5 +914,69 @@ mod arena_tests {
         // Press CROSS to dismiss back to lobby room.
         menu.update_lobby(InputTick { buttons: halo_sim::controls::btn::CROSS, ..InputTick::default() });
         assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
+    }
+
+    #[test]
+    fn lobby_chat_presets_and_custom_osk_text_queue_and_render() {
+        use crate::lobby::{ChatText, LobbyChat};
+        use crate::TextField;
+        use halo_sim::controls::btn;
+        use pack_format::{campaign::PlayerProfile, InputTick};
+
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.page = NetPage::Room;
+        disp.dedicated = true;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: 0, ..ArenaRoster::EMPTY }));
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+        menu.update_lobby(InputTick::default());
+
+        // Dedicated guest menu replaces redundant VIEW RULES with CHAT.
+        assert_eq!(menu.room.as_ref().unwrap().1.rows(), &[Row::Ready, Row::Chat, Row::Leave]);
+
+        // Press SQUARE -> opens chat composer on row 0 ("TYPE MESSAGE...").
+        menu.update_lobby(InputTick { buttons: btn::SQUARE, ..InputTick::default() });
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Chat);
+        assert_eq!(menu.room.as_ref().unwrap().1.chat_cursor(), 0);
+
+        // Press CROSS on row 0 -> requests OSK LobbyChat input; submitting queues chat & closes composer.
+        menu.update_lobby(InputTick { buttons: btn::CROSS, ..InputTick::default() });
+        assert_eq!(menu.text_request(), Some(TextField::LobbyChat));
+        menu.finish_text(Some("good luck everyone!"));
+        assert_eq!(menu.text_request(), None);
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
+        let queued = menu.room.as_mut().unwrap().0.take_chat_request().unwrap();
+        assert_eq!(queued.as_str(), "GOOD LUCK EVERYONE!");
+
+        // Open composer again, move DOWN to preset 0 ("READY UP!") and RIGHT to preset 1 ("GOOD GAME!").
+        menu.update_lobby(InputTick::default());
+        menu.update_lobby(InputTick { buttons: btn::SQUARE, ..InputTick::default() });
+        menu.update_lobby(InputTick { buttons: btn::DOWN, ..InputTick::default() });
+        menu.update_lobby(InputTick { buttons: btn::RIGHT, ..InputTick::default() });
+        menu.update_lobby(InputTick { buttons: btn::CROSS, ..InputTick::default() });
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
+        let preset = menu.room.as_mut().unwrap().0.take_chat_request().unwrap();
+        assert_eq!(preset.as_str(), "GOOD GAME!");
+
+        // Push a received chat message and verify Draw::ChatLine renders it cleanly.
+        let msg = LobbyChat::from_profile(
+            1,
+            PlayerProfile::from_bytes(b"CHIEF", 2),
+            ChatText::from_str("LET'S GO!").unwrap(),
+        );
+        menu.room.as_mut().unwrap().0.push_chat(msg);
+        let mut saw_chat = false;
+        draw_frontend(&menu, |cmd| {
+            if let Draw::ChatLine(_, _, _, _, sender, body) = cmd {
+                if sender == "CHIEF" && body == "LET'S GO!" {
+                    saw_chat = true;
+                }
+            }
+        });
+        assert!(saw_chat);
     }
 }

@@ -247,8 +247,9 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
             HeaderInk,
             if r.info.team { "TEAM SLAYER" } else { "SLAYER" },
         ));
+        let mut vbuf = [0u8; 48];
         let status = if !r.info.compatible() {
-            "GAME UPDATE REQUIRED"
+            super::network::format_version_mismatch(&mut vbuf, r.info.minimum)
         } else if r.ping.is_none() {
             "NO REPLY"
         } else if r.info.players >= r.info.capacity {

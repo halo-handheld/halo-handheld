@@ -3,7 +3,7 @@
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             REFRESH_MS};
-use crate::lobby::{Block, Capabilities, GameVersion, Lobby, LoadTicket, Seat};
+use crate::lobby::{Block, Capabilities, GameVersion, Lobby, LobbyChat, LoadTicket, Seat};
 
 pub const RESERVATION_MS: u32 = 5_000;
 
@@ -37,6 +37,7 @@ pub struct Admission<A> {
     retired: [Option<(A, u32)>; 4],
     next_session: u32,
     next_round: u32,
+    next_chat_seq: u32,
     sequence: u32,
 }
 
@@ -44,7 +45,7 @@ impl<A: Copy + Eq> Admission<A> {
     pub fn new(local: Manifest, seed: u32) -> Self {
         Self {
             local, required_version: None, peer: None, retired: [None; 4],
-            next_session: seed.max(1), next_round: 1, sequence: 0,
+            next_session: seed.max(1), next_round: 1, next_chat_seq: 0, sequence: 0,
         }
     }
 
@@ -85,6 +86,13 @@ impl<A: Copy + Eq> Admission<A> {
         if !vote.valid() { return Err(Error::Fields); }
         let (session, attempt) = (p.session, p.attempt);
         Ok(self.reply(session, attempt, room.revision(), Message::VoteState(vote)))
+    }
+
+    pub fn chat_packet(&mut self, room: &Lobby, msg: LobbyChat) -> Result<Packet, Error> {
+        let p = self.peer.as_ref().ok_or(Error::NotAdmitted)?;
+        if !msg.valid() { return Err(Error::Fields); }
+        let (session, attempt) = (p.session, p.attempt);
+        Ok(self.reply(session, attempt, room.revision(), Message::Chat(msg)))
     }
 
     pub(crate) fn game_target(&self, ticket: LoadTicket) -> Option<A> {
@@ -135,6 +143,20 @@ impl<A: Copy + Eq> Admission<A> {
         -> Result<Option<(A, Packet)>, Error>
     {
         self.expire_contact(room, now);
+        // In 1v1 Ad Hoc mode (no dedicated ArenaRoster), host-originated lobby chat
+        // is appended locally and pushed immediately to the guest.
+        if room.arena_roster().is_none() {
+            if let Some(chat) = room.take_chat_request() {
+                self.next_chat_seq = self.next_chat_seq.wrapping_add(1).max(1);
+                let msg = LobbyChat::from_profile(self.next_chat_seq, room.profile(Seat::Host), chat);
+                room.push_chat(msg);
+                if let Some(peer) = self.peer {
+                    if peer.reservation.is_none() {
+                        return Ok(Some((peer.source, self.chat_packet(room, msg)?)));
+                    }
+                }
+            }
+        }
         let Some(peer) = self.peer.as_mut() else { return Ok(None) };
         if peer.reservation.is_some() || now.wrapping_sub(peer.last_refresh) < REFRESH_MS {
             return Ok(None);
@@ -248,6 +270,7 @@ impl<A: Copy + Eq> Admission<A> {
             | Message::Ready(_)
             | Message::SwitchTeam(_)
             | Message::CastVote(_)
+            | Message::SendChat(_)
             | Message::Progress { .. }
             | Message::Leave => {}
             _ => return Err(Error::WrongDirection),
@@ -285,6 +308,20 @@ impl<A: Copy + Eq> Admission<A> {
             }
             Message::CastVote(option) if p.reservation.is_none() && option <= 2 => {
                 room.request_vote(option);
+            }
+            Message::SendChat(chat) if p.reservation.is_none() && chat.valid() => {
+                if room.arena_roster().is_none() {
+                    self.next_chat_seq = self.next_chat_seq.wrapping_add(1).max(1);
+                    let msg = LobbyChat::from_profile(self.next_chat_seq, p.manifest.profile, chat);
+                    room.push_chat(msg);
+                    self.peer = Some(Peer {
+                        last_sequence: pkt.sequence, reservation: None,
+                        last_rx: now_ms, last_refresh: now_ms, ..p
+                    });
+                    return self.chat_packet(room, msg).map(Some);
+                } else {
+                    room.request_chat(chat);
+                }
             }
             _ => return Err(Error::NotAdmitted),
         }

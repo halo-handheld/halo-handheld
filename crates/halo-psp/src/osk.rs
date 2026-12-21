@@ -6,7 +6,7 @@ use core::{
 use halo_menu::{MenuState, TextField};
 use psp::sys::*;
 
-const CAP: usize = 32;
+const CAP: usize = 48;
 
 // The utility holds these pointers across frames, including during shutdown.
 // Keep the storage at fixed addresses without retaining Rust references to it.
@@ -30,6 +30,7 @@ unsafe fn open(field: TextField, menu: &MenuState) -> i32 {
         // The digit-only keyboard has no period key.
         TextField::ServerIp => ("Server IP (IPv4)", SceUtilityOskInputType::All),
         TextField::ServerPort => ("Server port (1-65535)", SceUtilityOskInputType::LatinDigit),
+        TextField::LobbyChat => ("Lobby message", SceUtilityOskInputType::All),
     };
     TITLE = wide(label);
     INITIAL = wide(field.value(menu, &mut [0; 15]));

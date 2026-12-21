@@ -1,7 +1,7 @@
 //! Pad-driven lobby UI. Drafts belong to one controller, while the room owns
 //! confirmed rules and readiness. No rendering, sockets or campaign settings.
 
-use super::{Manifest, Block, Bots, Launch, Lobby, Rules, Seat};
+use super::{Block, Bots, ChatText, Launch, Lobby, Manifest, Rules, Seat, LOBBY_CHAT_PRESETS};
 use crate::MenuPad;
 use halo_sim::controls::btn;
 use pack_format::campaign::{Difficulty, MpMode};
@@ -13,11 +13,12 @@ pub enum Page {
     Rules,
     ConfirmLeave,
     Carnage,
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Ready, Team, Vote, Bots, Rules, Start, Leave,
+    Ready, Team, Vote, Chat, Bots, Rules, Start, Leave,
     Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
 }
 
@@ -32,6 +33,8 @@ pub enum Effect {
     Ready(bool),
     TeamSwitched,
     VoteCast,
+    OpenTypeChat,
+    ChatSent,
     Load(Launch),
     Leave,
     Blocked(Block),
@@ -45,12 +48,14 @@ pub struct Controller {
     pad: MenuPad,
     page: Page,
     cursor: usize,
+    chat_cursor: usize,
     draft: Rules,
     draft_revision: u32,
     available_maps: u16,
     last_missing_map: Option<super::Map>,
     network: Option<Manifest>,
     playable: bool,
+    arena_mode: bool,
     team_switch: bool,
     vote_open: bool,
     vote_cursor: usize,
@@ -63,9 +68,10 @@ impl Controller {
         let mut pad = MenuPad::new();
         pad.pressed(entry.buttons, entry.lx, entry.ly, true);
         Self {
-            seat, pad, page: Page::Room, cursor: 0,
+            seat, pad, page: Page::Room, cursor: 0, chat_cursor: 0,
             draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
             last_missing_map: None, network: None, playable: false,
+            arena_mode: false,
             team_switch: false,
             vote_open: false,
             vote_cursor: 0,
@@ -101,6 +107,12 @@ impl Controller {
     pub fn page(&self) -> Page { self.page }
     pub fn can_switch_team(&self) -> bool { self.team_switch }
     pub fn vote_cursor(&self) -> usize { self.vote_cursor }
+    pub fn chat_cursor(&self) -> usize { self.chat_cursor }
+    pub fn close_chat(&mut self) {
+        if self.page == Page::Chat {
+            self.room_page(if self.arena_mode { Row::Chat } else { Row::Ready });
+        }
+    }
     pub fn focused(&self) -> Row {
         let rows = self.rows();
         rows[self.cursor.min(rows.len() - 1)]
@@ -113,15 +125,19 @@ impl Controller {
     pub fn rows(&self) -> &'static [Row] {
         use Row::*;
         match self.page {
-            Page::Room => match (self.seat, self.team_switch, self.vote_open) {
-                (Seat::Host, _, _) => &[Ready, Bots, Rules, Start, Leave],
-                (Seat::Guest, true, true) => &[Ready, Team, Vote, Rules, Leave],
-                (Seat::Guest, true, false) => &[Ready, Team, Rules, Leave],
-                (Seat::Guest, false, true) => &[Ready, Vote, Rules, Leave],
-                (Seat::Guest, false, false) => &[Ready, Rules, Leave],
+            Page::Room => match (self.seat, self.arena_mode, self.team_switch, self.vote_open) {
+                (Seat::Host, _, _, _) => &[Ready, Bots, Rules, Start, Leave],
+                (Seat::Guest, true, true, true) => &[Ready, Team, Vote, Chat, Leave],
+                (Seat::Guest, true, true, false) => &[Ready, Team, Chat, Leave],
+                (Seat::Guest, true, false, true) => &[Ready, Vote, Chat, Leave],
+                (Seat::Guest, true, false, false) => &[Ready, Chat, Leave],
+                (Seat::Guest, false, true, true) => &[Ready, Team, Vote, Rules, Leave],
+                (Seat::Guest, false, true, false) => &[Ready, Team, Rules, Leave],
+                (Seat::Guest, false, false, true) => &[Ready, Vote, Rules, Leave],
+                (Seat::Guest, false, false, false) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
-            Page::Carnage => &[Back],
+            Page::Carnage | Page::Chat => &[Back],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
                 (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Apply, Back],
                 (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Apply, Back],
@@ -146,6 +162,7 @@ impl Controller {
                 return Effect::Opened;
             }
             Page::Rules => self.room_page(Row::Rules),
+            Page::Chat => self.room_page(if self.arena_mode { Row::Chat } else { Row::Ready }),
             Page::ConfirmLeave => self.room_page(Row::Ready),
             Page::Carnage => self.room_page(Row::Ready),
         }
@@ -167,12 +184,14 @@ impl Controller {
     /// One 30 Hz sample, at most one action. Start never acts as Apply or
     /// Leave. R is deliberately not a confirmation in the network lobby.
     pub fn update(&mut self, room: &mut Lobby, input: InputTick) -> Effect {
+        let is_arena = room.arena_roster().is_some();
         let can_switch = self.seat == Seat::Guest
             && room.rules().mode == MpMode::TeamSlayer
             && room.arena_roster().is_some_and(|ar| !ar.in_progress);
         let vote_active = self.seat == Seat::Guest
             && room.map_vote().is_some_and(|v| v.seconds_left > 0);
-        if self.team_switch != can_switch || self.vote_open != vote_active {
+        if self.arena_mode != is_arena || self.team_switch != can_switch || self.vote_open != vote_active {
+            self.arena_mode = is_arena;
             self.team_switch = can_switch;
             self.vote_open = vote_active;
             if let Some(vs) = room.map_vote() {
@@ -213,6 +232,50 @@ impl Controller {
             return Effect::None;
         }
         if press & btn::CIRCLE != 0 { return self.back(); }
+
+        if self.page == Page::Chat {
+            if press & btn::SQUARE != 0 {
+                return self.back();
+            }
+            if press & btn::UP != 0 {
+                self.chat_cursor = match self.chat_cursor {
+                    0 => 7,
+                    1 | 2 => 0,
+                    n => n - 2,
+                };
+                return Effect::Moved;
+            }
+            if press & btn::DOWN != 0 {
+                self.chat_cursor = match self.chat_cursor {
+                    0 => 1,
+                    7 | 8 => 0,
+                    n => n + 2,
+                };
+                return Effect::Moved;
+            }
+            if press & (btn::LEFT | btn::RIGHT) != 0 && self.chat_cursor >= 1 {
+                self.chat_cursor = ((self.chat_cursor - 1) ^ 1) + 1;
+                return Effect::Moved;
+            }
+            if press & btn::CROSS != 0 {
+                if self.chat_cursor == 0 {
+                    return Effect::OpenTypeChat;
+                }
+                let idx = (self.chat_cursor - 1).min(LOBBY_CHAT_PRESETS.len() - 1);
+                if let Some(chat) = ChatText::from_str(LOBBY_CHAT_PRESETS[idx]) {
+                    room.request_chat(chat);
+                }
+                self.close_chat();
+                return Effect::ChatSent;
+            }
+            return Effect::None;
+        }
+
+        if self.page == Page::Room && press & btn::SQUARE != 0 {
+            self.page = Page::Chat;
+            self.chat_cursor = 0;
+            return Effect::Opened;
+        }
 
         if self.page == Page::Room && self.team_switch && press & btn::TRIANGLE != 0 {
             if let Some(ar) = room.arena_roster() {
@@ -280,6 +343,11 @@ impl Controller {
                 } else {
                     Effect::None
                 }
+            }
+            Row::Chat if cross => {
+                self.page = Page::Chat;
+                self.chat_cursor = 0;
+                Effect::Opened
             }
             Row::Rules if cross => {
                 self.draft = room.rules();

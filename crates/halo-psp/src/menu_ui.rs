@@ -287,6 +287,35 @@ pub unsafe fn draw_menu(
                     draw_profile_emblem(cx, cy, 5, emblem_id, armor);
                     end_2d();
                 }
+                Draw::ChatLine(x, y, max_w, ink, sender, body) => {
+                    let sender_color = match ink {
+                        Ink::Label => COL_HALO_TEXT,
+                        Ink::Selected => COL_HALO_SEL_TEXT,
+                        Ink::Header => COL_HALO_HEADER,
+                        Ink::Muted => COL_HALO_MUTED,
+                        Ink::Gold => COL_HALO_GOLD,
+                        Ink::Good => 0xFF91_FF8E,
+                        Ink::Slow => 0xFF86_89FF,
+                    };
+                    let mut prefix = StackBuf::<16>::new();
+                    let _ = write!(prefix, "{sender}: ");
+                    let pstr = halo_menu::lobby::view::fit_column(
+                        prefix.as_str(),
+                        max_w,
+                        |s| measure_text(s, false),
+                    );
+                    draw_text_small(x, y, sender_color, pstr);
+                    let pw = measure_text(pstr, false);
+                    let rem = max_w - pw;
+                    if rem > 8 {
+                        let bstr = halo_menu::lobby::view::fit_column(
+                            body,
+                            rem,
+                            |s| measure_text(s, false),
+                        );
+                        draw_text_small(x + pw, y, COL_HALO_SEL_TEXT, bstr);
+                    }
+                }
                 Draw::Text(x, y, ink, text) | Draw::Column(x, y, _, ink, text) => {
                     let text = if let Draw::Column(_, _, w, _, _) = item {
                         halo_menu::lobby::view::fit_column(text, w, |s| measure_text(s, false))

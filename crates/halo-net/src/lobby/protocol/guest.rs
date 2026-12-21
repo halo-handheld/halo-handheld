@@ -118,6 +118,9 @@ impl<A: Copy + Eq> Guest<A> {
                 if let Some(option) = room.take_vote_request() {
                     return Some(self.send(now, Message::CastVote(option)));
                 }
+                if let Some(chat) = room.take_chat_request() {
+                    return Some(self.send(now, Message::SendChat(chat)));
+                }
                 let desired = room.is_ready(Seat::Guest);
                 if !due && self.sent_ready == desired { return None; }
                 self.sent_ready = desired;
@@ -296,6 +299,13 @@ impl<A: Copy + Eq> Guest<A> {
             Message::VoteState(vs) if self.phase == Phase::Joined => {
                 if !vs.valid() { return Err(Error::Fields); }
                 room.set_map_vote((vs.seconds_left > 0).then_some(vs));
+                self.last_host_sequence = Some(pkt.sequence);
+                self.last_rx = now;
+                return Ok(None);
+            }
+            Message::Chat(msg) if self.phase == Phase::Joined => {
+                if !msg.valid() { return Err(Error::Fields); }
+                room.push_chat(msg);
                 self.last_host_sequence = Some(pkt.sequence);
                 self.last_rx = now;
                 return Ok(None);

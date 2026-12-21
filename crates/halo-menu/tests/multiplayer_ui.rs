@@ -38,7 +38,7 @@ fn host(mask: u16) -> MenuState {
 fn has(m: &MenuState, expected: &str) -> bool {
     let mut found = false;
     draw_frontend(m, |item| match item {
-        Draw::Header(s) | Draw::Text(_, _, _, s) => found |= s == expected,
+        Draw::Header(s) | Draw::Text(_, _, _, s) | Draw::Column(_, _, _, _, s) => found |= s == expected,
         _ => {}
     });
     found
@@ -326,4 +326,69 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     tap(&mut menu, SELECT);
     assert!(!menu.server.browser.open);
     assert!(has(&menu, "SAVE AND FIND MATCH"));
+}
+
+#[test]
+fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
+    use halo_net::directory::{self as wire, Info, Message::Pong, MAX_PACKET};
+    use halo_net::lobby::{ChatText, GameVersion, LobbyChat, Map, GAME_VERSION, SIMULATION_REVISION};
+    use pack_format::campaign::PlayerProfile;
+
+    let ui = std::env::var_os("HALO_TEST_PACKS")
+        .map(|p| std::fs::read(std::path::PathBuf::from(p).join("ui/ui.hpak")).unwrap());
+
+    // 1. Verify Server Browser displays "<VERSION> REQUIRED" when server requires a newer version.
+    let mut browser_menu = home(BOTH);
+    browser_menu.server.browser.enabled = true;
+    tap(&mut browser_menu, DOWN);
+    tap(&mut browser_menu, CROSS);
+    let b = &mut browser_menu.server.browser;
+    let mut id = 0;
+    b.scan.tick(30, |_, data| id = wire::decode(data).unwrap().0);
+    let mut buf = [0; MAX_PACKET];
+    let newer = GameVersion {
+        patch: GAME_VERSION.patch.saturating_add(1),
+        ..GAME_VERSION
+    };
+    let info = Info {
+        name: *b"US-EAST SLAYER  ",
+        region: 1,
+        map: Map::BattleCreek,
+        players: 2,
+        capacity: 6,
+        team: false,
+        playing: false,
+        open: true,
+        minimum: newer,
+        simulation: SIMULATION_REVISION + 1,
+    };
+    let addr = "192.168.100.201:27400".parse().unwrap();
+    assert!(b.scan.receive(90, addr, wire::encode(&mut buf, id, Pong(info))));
+    b.sync();
+    let mut vbuf = [0u8; 20];
+    let expected = format!("{} REQUIRED", newer.format_str(&mut vbuf));
+    assert!(has(&browser_menu, &expected), "missing {expected}");
+    check_layout(&browser_menu, None);
+    if let Some(bytes) = &ui { check_layout(&browser_menu, Some(bytes)); }
+
+    // 2. Verify Lobby room + Chat composer with 3 full-length 36-char chat messages passes layout.
+    let mut lobby = host(BOTH);
+    for seq in 1..=3u32 {
+        let msg = LobbyChat::from_profile(
+            seq,
+            PlayerProfile::from_bytes(b"MASTER CHIEF", seq as u8),
+            ChatText::from_str("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW").unwrap(),
+        );
+        lobby.lobby_mut().unwrap().push_chat(msg);
+    }
+    check_layout(&lobby, None);
+    if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
+
+    // Open Chat composer via SQUARE and verify 2x4 preset grid + live chat feed below.
+    tap(&mut lobby, SQUARE);
+    check_layout(&lobby, None);
+    if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
+    tap(&mut lobby, DOWN);
+    check_layout(&lobby, None);
+    if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
 }

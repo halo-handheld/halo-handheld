@@ -20,6 +20,43 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                 });
                 (x, y, false, label)
             }
+            Draw::ChatLine(x, y, width, _, sender, body) => {
+                let measure = |s: &str| {
+                    if let Some(bytes) = pack {
+                        let desc = &parse_ui_header(bytes).unwrap().fonts[1];
+                        let glyphs = ui_font_glyphs(bytes, desc).unwrap();
+                        s.bytes().map(|c| glyphs[(c - UI_FONT_FIRST_CHAR) as usize].advance as i16).sum()
+                    } else { 8 * s.len() as i16 }
+                };
+                let full = format!("{sender}: {body}");
+                let fitted = halo_menu::lobby::view::fit_column(&full, width, measure);
+                let rw = measure(fitted);
+                let right = x + rw;
+                let (top, bottom) = if let Some(bytes) = pack {
+                    let desc = &parse_ui_header(bytes).unwrap().fonts[1];
+                    let glyphs = ui_font_glyphs(bytes, desc).unwrap();
+                    let (mut lo, mut hi) = (272i16, 0i16);
+                    for b in fitted.bytes() {
+                        let g = glyphs[(b - UI_FONT_FIRST_CHAR) as usize];
+                        if g.h > 0 && g.w > 0 {
+                            let gy = y + desc.ascent - g.oy as i16;
+                            lo = lo.min(gy);
+                            hi = hi.max(gy + g.h as i16 + 1);
+                        }
+                    }
+                    (lo, hi)
+                } else {
+                    (y, y + 8)
+                };
+                assert!(x >= 0 && right <= 480 && top >= 0 && bottom <= 272, "off-screen chat {fitted}");
+                assert!(panels.iter().any(|&(l, t, r, b)| x >= l && y >= t && right <= r && bottom <= b),
+                        "chat outside panel: {fitted} at {x}..{right}, {top}..{bottom}");
+                for &(a, t, b, h, ref other) in &lines {
+                    assert!(right <= a || x >= b || bottom <= t || top >= h, "{fitted} overlaps {other}");
+                }
+                lines.push((x, top, right, bottom, fitted.to_owned()));
+                return;
+            }
             Draw::MapThumb(x, y, r, b, _) => {
                 assert!(0 <= x && x < r && r <= 480 && 0 <= y && y < b && b <= 272);
                 assert!(panels.iter().any(|&(l, t, pr, pb)| x >= l && y >= t && r <= pr && b <= pb),

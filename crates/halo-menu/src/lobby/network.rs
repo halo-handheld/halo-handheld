@@ -616,16 +616,15 @@ pub fn format_version_mismatch<'a>(buf: &'a mut [u8; 48], required: GameVersion)
         }
     };
     if GAME_VERSION < required {
-        push(buf, &mut n, b"OUT OF DATE - UPDATE TO ");
         push(buf, &mut n, ver.as_bytes());
+        push(buf, &mut n, b" REQUIRED");
     } else if GAME_VERSION > required {
-        push(buf, &mut n, b"SERVER OUT OF DATE (");
+        push(buf, &mut n, b"SERVER ON ");
         push(buf, &mut n, ver.as_bytes());
-        push(buf, &mut n, b")");
     } else {
-        push(buf, &mut n, b"GAME VERSIONS DIFFER");
+        push(buf, &mut n, b"GAME UPDATE REQUIRED");
     }
-    core::str::from_utf8(&buf[..n]).unwrap_or("GAME VERSIONS DIFFER")
+    core::str::from_utf8(&buf[..n]).unwrap_or("GAME UPDATE REQUIRED")
 }
 
 impl MenuState {
@@ -692,7 +691,7 @@ mod version_tests {
             ..GAME_VERSION
         };
         assert_eq!(
-            format_version_mismatch(&mut buf, newer).strip_prefix("OUT OF DATE - UPDATE TO "),
+            format_version_mismatch(&mut buf, newer).strip_suffix(" REQUIRED"),
             Some(newer.format_str(&mut vbuf))
         );
         let future_rel = GameVersion {
@@ -702,9 +701,9 @@ mod version_tests {
             patch: 0,
         };
         assert_eq!(
-            format_version_mismatch(&mut buf, future_rel).strip_prefix("OUT OF DATE - UPDATE TO "),
+            format_version_mismatch(&mut buf, future_rel).strip_suffix(" REQUIRED"),
             Some(future_rel.format_str(&mut vbuf))
         );
-        assert_eq!(format_version_mismatch(&mut buf, GAME_VERSION), "GAME VERSIONS DIFFER");
+        assert_eq!(format_version_mismatch(&mut buf, GAME_VERSION), "GAME UPDATE REQUIRED");
     }
 }

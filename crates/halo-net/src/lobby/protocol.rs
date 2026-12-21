@@ -14,7 +14,10 @@ pub const CONTACT_TIMEOUT_MS: u32 = 5_000;
 pub use admission::{Admission, RESERVATION_MS};
 pub use super::{Manifest, Maps, Capabilities, Map};
 
-use super::{ArenaRoster, Bots, CarnageStats, GameVersion, LoadFailure, LoadStage, MapVoteState, Rules, MAX_ARENA_PLAYERS};
+use super::{
+    ArenaRoster, Bots, CarnageStats, ChatText, GameVersion, LoadFailure, LoadStage, LobbyChat,
+    MapVoteState, Rules, LOBBY_CHAT_MAX_LEN, MAX_ARENA_PLAYERS,
+};
 use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
@@ -74,6 +77,10 @@ pub enum Message {
     CastVote(u8),
     /// Server-to-guest live map vote tallies & countdown (`MP-3A.04`).
     VoteState(MapVoteState),
+    /// Guest-to-host/server lobby chat message (`ALPHA 1.0.1`).
+    SendChat(ChatText),
+    /// Host/server-to-guest lobby chat broadcast (`ALPHA 1.0.1`).
+    Chat(LobbyChat),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +248,22 @@ impl Packet {
                 data[7] = vs.seconds_left;
                 (15, 8)
             }
+            Message::SendChat(chat) => {
+                if !chat.valid() { return Err(Error::Fields); }
+                data[0] = chat.len;
+                data[1..1 + LOBBY_CHAT_MAX_LEN].copy_from_slice(&chat.text);
+                (16, (1 + LOBBY_CHAT_MAX_LEN) as u16)
+            }
+            Message::Chat(msg) => {
+                if !msg.valid() { return Err(Error::Fields); }
+                data[0..4].copy_from_slice(&msg.seq.to_le_bytes());
+                data[4] = msg.sender_len;
+                data[5..17].copy_from_slice(&msg.sender);
+                data[17] = msg.sender_color;
+                data[18] = msg.text.len;
+                data[19..19 + LOBBY_CHAT_MAX_LEN].copy_from_slice(&msg.text.text);
+                (17, (19 + LOBBY_CHAT_MAX_LEN) as u16)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -387,7 +410,29 @@ impl Packet {
                 if !vs.valid() { return Err(Error::Fields); }
                 Message::VoteState(vs)
             }
-            (1..=15, _) => return Err(Error::Length),
+            (16, 37) => {
+                let mut text = [0u8; LOBBY_CHAT_MAX_LEN];
+                text.copy_from_slice(&data[1..1 + LOBBY_CHAT_MAX_LEN]);
+                let chat = ChatText { text, len: data[0] };
+                if !chat.valid() { return Err(Error::Fields); }
+                Message::SendChat(chat)
+            }
+            (17, 55) => {
+                let mut sender = [0u8; 12];
+                sender.copy_from_slice(&data[5..17]);
+                let mut text = [0u8; LOBBY_CHAT_MAX_LEN];
+                text.copy_from_slice(&data[19..19 + LOBBY_CHAT_MAX_LEN]);
+                let msg = LobbyChat {
+                    seq: word(24),
+                    sender,
+                    sender_len: data[4],
+                    sender_color: data[17],
+                    text: ChatText { text, len: data[18] },
+                };
+                if !msg.valid() { return Err(Error::Fields); }
+                Message::Chat(msg)
+            }
+            (1..=17, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

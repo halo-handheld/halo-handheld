@@ -1,5 +1,6 @@
 //! A single modal text request. The platform owns the keyboard and its buffers.
 use crate::{MenuSfx, MenuState};
+use halo_net::lobby::{ChatText, LOBBY_CHAT_MAX_LEN};
 use halo_net::relay::parse_ipv4;
 use pack_format::campaign::{PlayerProfile, PROFILE_CHARSET, PROFILE_NAME_MAX};
 
@@ -8,6 +9,7 @@ pub enum TextField {
     PlayerName,
     ServerIp,
     ServerPort,
+    LobbyChat,
 }
 
 impl TextField {
@@ -16,6 +18,7 @@ impl TextField {
             Self::PlayerName => PROFILE_NAME_MAX,
             Self::ServerIp => 15,
             Self::ServerPort => 5,
+            Self::LobbyChat => LOBBY_CHAT_MAX_LEN,
         }
     }
 
@@ -26,6 +29,7 @@ impl TextField {
             Self::PlayerName => menu.profile.as_str(),
             Self::ServerPort => decimal(cfg.port, buf),
             Self::ServerIp => ipv4(cfg.ip, buf),
+            Self::LobbyChat => "",
         }
     }
 }
@@ -118,6 +122,17 @@ impl MenuState {
                     }
                 }
                 "USE PORT 1 TO 65535"
+            }
+            TextField::LobbyChat => {
+                if let Some(chat) = ChatText::from_str(s) {
+                    if let Some((room, controller)) = self.room.as_mut() {
+                        room.request_chat(chat);
+                        controller.close_chat();
+                        self.last_sfx = MenuSfx::Forward;
+                    }
+                    return;
+                }
+                "ENTER PRINTABLE TEXT"
             }
         };
         self.set_status(error);

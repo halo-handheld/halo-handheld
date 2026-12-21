@@ -19,6 +19,126 @@ pub const SIMULATION_REVISION: u32 = 15;
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;
 
+/// Maximum ASCII characters in a single lobby chat message.
+pub const LOBBY_CHAT_MAX_LEN: usize = 36;
+
+/// Number of recent lobby chat messages displayed in the lobby UI.
+pub const LOBBY_CHAT_HISTORY: usize = 3;
+
+/// Curated 1-tap Halo lobby preset messages (2x4 grid in the chat composer).
+pub const LOBBY_CHAT_PRESETS: [&str; 8] = [
+    "READY UP!",
+    "GOOD GAME!",
+    "ONE MORE!",
+    "SWITCH TEAMS?",
+    "WAIT A SEC",
+    "LET'S GO!",
+    "NICE SHOTS!",
+    "GULCH NEXT?",
+];
+
+/// Bounded printable-ASCII lobby chat text (37 bytes on wire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatText {
+    pub text: [u8; LOBBY_CHAT_MAX_LEN],
+    pub len: u8,
+}
+
+impl ChatText {
+    pub const EMPTY: Self = Self {
+        text: [0; LOBBY_CHAT_MAX_LEN],
+        len: 0,
+    };
+
+    /// Trim, uppercase, and sanitize printable ASCII into a valid lobby message.
+    pub fn from_str(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut out = [0u8; LOBBY_CHAT_MAX_LEN];
+        let mut n = 0usize;
+        for &b in trimmed.as_bytes() {
+            if n >= LOBBY_CHAT_MAX_LEN {
+                break;
+            }
+            if !(32..=126).contains(&b) {
+                return None;
+            }
+            out[n] = b.to_ascii_uppercase();
+            n += 1;
+        }
+        while n > 0 && out[n - 1] == b' ' {
+            n -= 1;
+            out[n] = 0;
+        }
+        if n == 0 {
+            return None;
+        }
+        Some(Self {
+            text: out,
+            len: n as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        let n = (self.len as usize).min(LOBBY_CHAT_MAX_LEN);
+        core::str::from_utf8(&self.text[..n]).unwrap_or("")
+    }
+
+    pub fn valid(&self) -> bool {
+        let n = self.len as usize;
+        (1..=LOBBY_CHAT_MAX_LEN).contains(&n)
+            && self.text[..n].iter().all(|c| (32..=126).contains(c))
+            && self.text[..n].iter().any(|&c| c != b' ')
+            && self.text[n..].iter().all(|&c| c == 0)
+    }
+}
+
+/// Broadcast lobby chat message (55 bytes on wire, deduplicated by `seq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LobbyChat {
+    pub seq: u32,
+    pub sender: [u8; 12],
+    pub sender_len: u8,
+    pub sender_color: u8,
+    pub text: ChatText,
+}
+
+impl LobbyChat {
+    pub fn from_profile(seq: u32, profile: PlayerProfile, text: ChatText) -> Self {
+        let mut sender = [0u8; 12];
+        let raw = profile.as_str().as_bytes();
+        let n = raw.len().min(12);
+        sender[..n].copy_from_slice(&raw[..n]);
+        Self {
+            seq,
+            sender,
+            sender_len: n as u8,
+            sender_color: profile.ffa_color,
+            text,
+        }
+    }
+
+    pub fn sender_str(&self) -> &str {
+        let n = (self.sender_len as usize).min(12);
+        core::str::from_utf8(&self.sender[..n]).unwrap_or("SPARTAN")
+    }
+
+    pub fn text_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn valid(&self) -> bool {
+        let sn = self.sender_len as usize;
+        self.seq != 0
+            && (1..=12).contains(&sn)
+            && self.sender[..sn].iter().all(|c| (32..=126).contains(c))
+            && self.sender[sn..].iter().all(|&c| c == 0)
+            && self.text.valid()
+    }
+}
+
 /// Complete dedicated-server lobby roster for 1..=6 connected players.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaRoster {
@@ -284,6 +404,8 @@ pub struct Lobby {
     map_vote: Option<MapVoteState>,
     vote_request: Option<u8>,
     team_request: Option<u8>,
+    chat_log: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
+    chat_request: Option<ChatText>,
     loading: bool,
     barrier: Option<load::Barrier>,
     failure: Option<LoadFailure>,
@@ -305,6 +427,8 @@ impl Lobby {
             map_vote: None,
             vote_request: None,
             team_request: None,
+            chat_log: [None; LOBBY_CHAT_HISTORY],
+            chat_request: None,
             loading: false, barrier: None, failure: None, result: None,
         }
     }
@@ -348,6 +472,33 @@ impl Lobby {
     }
     pub fn take_team_request(&mut self) -> Option<u8> {
         self.team_request.take()
+    }
+    pub fn chat_log(&self) -> &[Option<LobbyChat>; LOBBY_CHAT_HISTORY] {
+        &self.chat_log
+    }
+    pub fn push_chat(&mut self, msg: LobbyChat) {
+        if !msg.valid() {
+            return;
+        }
+        if self.chat_log.iter().flatten().any(|m| m.seq == msg.seq) {
+            return;
+        }
+        for slot in &mut self.chat_log {
+            if slot.is_none() {
+                *slot = Some(msg);
+                return;
+            }
+        }
+        self.chat_log.rotate_left(1);
+        self.chat_log[LOBBY_CHAT_HISTORY - 1] = Some(msg);
+    }
+    pub fn request_chat(&mut self, text: ChatText) {
+        if text.valid() && !self.loading {
+            self.chat_request = Some(text);
+        }
+    }
+    pub fn take_chat_request(&mut self) -> Option<ChatText> {
+        self.chat_request.take()
     }
     pub fn set_profile(&mut self, seat: Seat, profile: PlayerProfile) {
         // A replacement in a persistent arena must never inherit the
