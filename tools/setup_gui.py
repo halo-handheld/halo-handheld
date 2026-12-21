@@ -505,7 +505,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="outInput" type="text" />
         <button id="browseOutBtn">Browse…</button>
       </div>
-      <label class="chk disabled-opt" title="Only needed for hosting a dedicated server"><input id="packsOnly" type="checkbox" disabled /> Server packs only (skip building <code>EBOOT.PBP</code>)</label>
+      <label class="chk"><input id="packsOnly" type="checkbox" /> Server packs only (skip building <code>EBOOT.PBP</code>) <span class="hint">— only for hosting a dedicated server</span></label>
     </div>
 
     <div class="card">
