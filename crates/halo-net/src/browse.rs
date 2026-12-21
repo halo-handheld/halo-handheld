@@ -102,6 +102,7 @@ impl Scan {
         let sent = id as u32;
         if !wire::valid(from)
             || (id >> 32) as u32 != start
+            || now.wrapping_sub(start) >= TIMEOUT
             || now.wrapping_sub(sent) > TIMEOUT
             || sent.wrapping_sub(start) > TIMEOUT
         {
@@ -120,6 +121,18 @@ impl Scan {
                     || self.favorites.contains(&Some(from))
                     || self.rows().any(|r| r.address == from) =>
             {
+                // A delayed first probe must not reopen a room that the retry
+                // reported full. Recover the previous send time from the RTT.
+                if let Some(row) = self.rows().find(|r| r.address == from) {
+                    if let Some(rtt) = row.ping {
+                        let previous = row.seen.wrapping_sub(rtt as u32);
+                        if previous.wrapping_sub(start) <= TIMEOUT
+                            && sent.wrapping_sub(start) <= previous.wrapping_sub(start)
+                        {
+                            return false;
+                        }
+                    }
+                }
                 self.upsert(from, info, now, Some(now.wrapping_sub(sent) as u16));
             }
             _ => return false,
@@ -140,10 +153,13 @@ impl Scan {
         self.searching = age < TIMEOUT;
         for slot in &mut self.rows {
             if let Some(row) = slot {
-                if now.wrapping_sub(row.seen) >= MISS_EXPIRE {
+                // Retain the row for a second sweep, but stop accepting joins
+                // when this sweep closes without a direct response.
+                let since_reply = now.wrapping_sub(row.seen);
+                if since_reply >= MISS_EXPIRE || (!self.searching && since_reply > age) {
                     row.ping = None;
                 }
-                if row.ping.is_none() && now.wrapping_sub(row.listed) >= MISS_EXPIRE {
+                if since_reply >= MISS_EXPIRE && now.wrapping_sub(row.listed) >= MISS_EXPIRE {
                     *slot = None;
                 }
             }
@@ -289,21 +305,63 @@ mod tests {
             ),
             (info, true),
         ] {
-            assert!(s.receive(12, server, wire::encode(&mut buf, id, Pong(entry))));
+            // Distinct probes, each with a 32 ms RTT across the clock wrap.
+            let now = (id as u32).wrapping_add(32);
+            assert!(s.receive(now, server, wire::encode(&mut buf, id, Pong(entry))));
+            id += 1;
             assert_eq!(s.rows().next().unwrap().joinable(), join);
             assert_eq!(s.rows().next().unwrap().ping, Some(32));
         }
         s.tick(6000, |_, _| {});
         assert!(!s.receive(6001, server, wire::encode(&mut buf, id, Pong(info))));
-        // One missed sweep keeps the previously live row selectable while reporting directory offline.
+        // Keep the row visible while disabling selection after a missed sweep.
         s.tick(9100, |_, _| panic!());
         assert_eq!(s.rows().count(), 1);
+        assert!(!s.rows().next().unwrap().joinable());
         assert!(s.directory_offline());
         // Two missed sweeps evict the unresponsive row cleanly.
         s.tick(12000, |_, _| {});
         s.tick(15100, |_, _| panic!());
         assert_eq!(s.rows().count(), 0);
         assert!(s.directory_offline());
+    }
+
+    #[test]
+    fn old_ping_cannot_reopen_full_room_and_fresh_ping_restores_it() {
+        let server = "127.0.0.1:27400".parse().unwrap();
+        let mut scan = Scan::NEW;
+        scan.lan = false;
+        scan.saved = Some(server);
+        let open = Info {
+            name: *b"FOOTHILLS       ", region: 1, map: Map::BattleCreek,
+            players: 1, capacity: 2, team: false, playing: false, open: true,
+            minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
+        };
+        let mut buf = [0; MAX_PACKET];
+        let base = u32::MAX - 300;
+        let mut first = 0;
+        let mut retry = 0;
+        scan.tick(base, |_, b| first = wire::decode(b).unwrap().0);
+        scan.tick(499, |_, b| retry = wire::decode(b).unwrap().0);
+        let full = Info { players: 2, ..open };
+        assert!(scan.receive(530, server, wire::encode(&mut buf, retry, Pong(full))));
+        for id in [first, retry] {
+            assert!(!scan.receive(550, server, wire::encode(&mut buf, id, Pong(open))));
+        }
+        let row = scan.rows().next().unwrap();
+        assert!(!row.joinable());
+        assert_eq!(row.ping, Some(31));
+        scan.tick(5700, |_, b| first = wire::decode(b).unwrap().0);
+        assert!(scan.receive(5710, server, wire::encode(&mut buf, first, Pong(open))));
+        assert!(scan.rows().next().unwrap().joinable());
+        scan.tick(11700, |_, _| {});
+        scan.tick(12500, |_, b| retry = wire::decode(b).unwrap().0);
+        scan.tick(14700, |_, _| {});
+        assert!(!scan.receive(14701, server, wire::encode(&mut buf, retry, Pong(open))));
+        assert!(!scan.rows().next().unwrap().joinable());
+        scan.tick(17700, |_, b| retry = wire::decode(b).unwrap().0);
+        assert!(scan.receive(17730, server, wire::encode(&mut buf, retry, Pong(open))));
+        assert!(scan.rows().next().unwrap().joinable());
     }
 
     #[test]

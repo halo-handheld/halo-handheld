@@ -695,7 +695,8 @@ def check(args, sticks, sockets, prefix=''):
             snap('unexpected')
             raise SystemExit(f'Missing {marker}. See {trace}')
 
-        tap(0, 'down', 'down', 'cross', 'up', 'up', 'cross')
+        # The multiplayer beta starts on Multiplayer, then Local Practice.
+        tap(0, 'cross', 'down', 'cross')
         time.sleep(1)  # Wait out PPSSPP’s debugger notification.
         snap('endpoint')
         tap(0, 'cross')

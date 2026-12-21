@@ -48,11 +48,14 @@ def routes(address, delays, loss, *, play_delays=None, runner_burst=False, lose_
                 if target is None:
                     continue
                 total[downstream] += 1
-                # Simulate a silent server without changing PSP Wi-Fi state.
-                if (pause_list is not None and pause_list.is_set() and downstream
-                        and payload.startswith(b'HLRY\x01\x82')):
-                    dropped[downstream] += 1
-                    continue
+                # Recovery checks need to remain in the room browser. A single
+                # advertised room autojoins immediately, bypassing refresh.
+                if pause_list is not None and downstream and payload.startswith(b'HLRY\x01\x82'):
+                    if pause_list.is_set():
+                        dropped[downstream] += 1
+                        continue
+                    # Valid zero-room reply, as sent by a full dedicated server.
+                    payload = payload[:6] + b'\x00'
                 # The first HPGM snapshot at/after tick 60 changes the rest of
                 # the run, including the rematch. Preserve FIFO on a delay drop.
                 if (play_delays is not None and downstream and not switched[role]

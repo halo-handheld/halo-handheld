@@ -677,6 +677,10 @@ impl InetStack {
                 return Err(Error::Sdk("UDP connect", errno));
             }
             trace_inet_rc("connect", rc);
+            // Preserve recovery diagnostics even if the server stays silent.
+            if self.association == Association::Retrying {
+                flush_trace_inet();
+            }
             self.sock = Some(sock);
             Ok(sock)
         }
