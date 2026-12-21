@@ -368,24 +368,24 @@ pub const WEAPON_ROCKET: WeaponSpec = WeaponSpec {
 };
 
 /// Authentic Halo CE M90 Close Assault Weapon System (Shotgun):
-/// 12-shell internal tube (60 reserve max), 1.0s pump cooldown, 12-pellet spread cone (`~6.6°`),
-/// lethal point-blank (`15.0 * 12 = 180` inside `2.2 wu`) tapering cleanly to `18%` at `8.5 wu`.
+/// 12-shell internal tube (60 reserve max), 1.0s pump cooldown, 15-pellet `10°` spread cone (`0.1745 rad`),
+/// 1-shot kill within `~4–5 m` (`14.0 * 15 = 210`), 2–3 shots at `5–10 m`, 3–7+ shots at `15–25 m`.
 pub const WEAPON_SHOTGUN: WeaponSpec = WeaponSpec {
     kind: WeaponKind::Shotgun,
     mag_size: 12,
     fire_cooldown_ticks: 30,
     reload_ticks: 45,
-    damage: 15.0,
+    damage: 14.0,
     range_wu: 10.5,
     autoaim_range_wu: 7.0,
     tag_aim_assist_rad: 0.055,
     psp_aim_assist_rad: 0.095,
     bend_magnetism: true,
-    falloff_start_wu: 2.2,
-    falloff_end_wu: 8.5,
-    falloff_min_scale: 0.18,
-    spread_min_rad: 0.115,
-    spread_max_rad: 0.135,
+    falloff_start_wu: 1.35,
+    falloff_end_wu: 5.5,
+    falloff_min_scale: 0.32,
+    spread_min_rad: 0.1745,
+    spread_max_rad: 0.195,
     bloom_per_shot: 0.25,
     bloom_decay_per_tick: 0.05,
     zero_spread_when_scoped: false,
@@ -3302,12 +3302,12 @@ impl World {
                         }
                     }
                 } else if wkind == WeaponKind::Shotgun {
-                    // Authentic Halo CE M90 Shotgun: 12-pellet spread blast with close-range lethality & distance falloff!
+                    // Authentic Halo CE M90 Shotgun: 15-pellet 10° cone blast with 1-shot CQB lethality & distance falloff!
                     self.emit_sound(eye, 38.0, TEAM_HUMAN);
                     let mut total_dmg = [0.0f32; MAX_BIPEDS];
                     let mut hit_pos = [[0.0f32; 3]; MAX_BIPEDS];
                     let mut surf_fx = 0u8;
-                    for _ in 0..12 {
+                    for _ in 0..15 {
                         let u_r = self.next_rand_f32();
                         let u_a = self.next_rand_f32();
                         let pdir = apply_spread_cone(aim_dir, spec.spread_min_rad, u_r, u_a);
@@ -11964,6 +11964,42 @@ mod tier2_opence_parity_tests {
         assert_eq!(w.bipeds[0].shotgun_reload_stage, 0);
         assert_eq!(w.bipeds[0].weapons[0].mag_ammo, 2);
         assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Firing);
+    }
+
+    #[test]
+    fn shotgun_damage_curve_matches_halo_ce_cqb_and_falloff() {
+        let col = CollisionWorld::EMPTY;
+        let run_shots_to_kill = |dist_wu: f32| -> u32 {
+            let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+            w.bipeds[0].active_weapon = 0;
+            w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::Shotgun, mag_ammo: 12, reserve_ammo: 48 };
+            w.bipeds[0].team = 0;
+            w.bipeds[1] = Biped::EMPTY;
+            w.bipeds[1].active = true;
+            w.bipeds[1].is_player = true;
+            w.bipeds[1].model_id = 14;
+            w.bipeds[1].team = 1;
+            w.bipeds[1].pos = [dist_wu, 0.0, 0.0];
+            w.bipeds[1].health = 75.0;
+            w.bipeds[1].max_health = 75.0;
+            w.bipeds[1].shield = 75.0;
+            w.bipeds[1].max_shield = 75.0;
+            let mut shots = 0u32;
+            while w.bipeds[1].health > 0.0 && shots < 12 {
+                w.bipeds[0].fire_cooldown = 0;
+                w.bipeds[1].shield_delay_ticks = 180; // prevent shield regen during damage calibration test
+                w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+                shots += 1;
+            }
+            shots
+        };
+
+        let stk_4m = run_shots_to_kill(1.3); // ~4.0 m: 1-shot kill
+        let stk_8m = run_shots_to_kill(2.6); // ~8.0 m: 2-3 shots
+        let stk_18m = run_shots_to_kill(5.9); // ~18.0 m: 3+ shots
+        assert_eq!(stk_4m, 1, "Shotgun must 1-shot kill full-shield Spartan at ~4 m, took {stk_4m}");
+        assert!((2..=3).contains(&stk_8m), "Shotgun should take 2-3 shots at ~8 m, took {stk_8m}");
+        assert!(stk_18m >= 3, "Shotgun should take >=3 shots at ~18 m, took {stk_18m}");
     }
 
     #[test]
