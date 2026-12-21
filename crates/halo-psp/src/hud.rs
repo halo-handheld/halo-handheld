@@ -657,6 +657,27 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
             draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
+            // Crisp Halo-style 4-spoke diagonal hitmarker tick on confirmed hits / shield pops / kills!
+            if world.hitmarker_ticks > 0 {
+                let ht = world.hitmarker_ticks as u32;
+                let max_t = if world.hitmarker_strong { 10u32 } else { 7u32 };
+                let alpha = ((ht * 245) / max_t).min(245) << 24;
+                let hm_col = if world.hitmarker_strong {
+                    alpha | 0x0048_78FF // crisp gold-coral for shield pop / kill confirm
+                } else {
+                    alpha | 0x00FF_FAEE // razor-sharp white-cyan for standard hits
+                };
+                let spread = if world.hitmarker_strong { 6i16 } else { 5i16 };
+                sys::sceGuDisable(GuState::Texture2D);
+                for step in 0..4i16 {
+                    let d = spread + step;
+                    draw_rect(cx - d - 1, cy - d - 1, cx - d + 1, cy - d + 1, hm_col);
+                    draw_rect(cx + d - 1, cy - d - 1, cx + d + 1, cy - d + 1, hm_col);
+                    draw_rect(cx - d - 1, cy + d - 1, cx - d + 1, cy + d + 1, hm_col);
+                    draw_rect(cx + d - 1, cy + d - 1, cx + d + 1, cy + d + 1, hm_col);
+                }
+                sys::sceGuEnable(GuState::Texture2D);
+            }
         }
         // Authentic Bungie retail "2x" magnification badge right outside bottom-right curve of the circle
         if circular_2x_scope {
@@ -1328,19 +1349,36 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
         }
     }
 
-    // 3. Scrolling Halo CE Kill Feed ("<Victim> was killed by <Killer>") above motion tracker
+    // 3. Compact 3-line Halo CE Kill Feed (`CHIEF [SHOTGUN] NOBLE SIX`) above motion tracker
     let mut fy = 136i16;
+    let mut shown_kf = 0usize;
     for e in &world.mp_kill_feed {
-        if !e.active || e.ttl_ticks == 0 {
+        if !e.active || e.ttl_ticks == 0 || shown_kf >= 3 {
             continue;
         }
+        shown_kf += 1;
         let vname = name_for(e.victim_name_id, e.victim_is_player);
         let kname = name_for(e.killer_name_id, e.killer_is_player);
+        let cause_tag = match e.cause {
+            halo_sim::KILL_CAUSE_AR => "AR",
+            halo_sim::KILL_CAUSE_PISTOL => "PISTOL",
+            halo_sim::KILL_CAUSE_PLASMA_RIFLE => "PLASMA RIFLE",
+            halo_sim::KILL_CAUSE_PLASMA_PISTOL => "PLASMA PISTOL",
+            halo_sim::KILL_CAUSE_SNIPER => "SNIPER",
+            halo_sim::KILL_CAUSE_NEEDLER => "NEEDLER",
+            halo_sim::KILL_CAUSE_ROCKET => "ROCKET",
+            halo_sim::KILL_CAUSE_SHOTGUN => "SHOTGUN",
+            halo_sim::KILL_CAUSE_MELEE => "MELEE",
+            halo_sim::KILL_CAUSE_GRENADE => "GRENADE",
+            halo_sim::KILL_CAUSE_SPLATTER => "SPLATTER",
+            halo_sim::KILL_CAUSE_TURRET => "TURRET",
+            _ => "KILL",
+        };
         let mut line = StackBuf::<64>::new();
         if e.is_suicide {
-            let _ = write!(&mut line, "{} committed suicide", vname);
+            let _ = write!(&mut line, "{} [SUICIDE]", vname);
         } else {
-            let _ = write!(&mut line, "{} was killed by {}", vname, kname);
+            let _ = write!(&mut line, "{} [{}] {}", kname, cause_tag, vname);
         }
         let txt = line.as_str();
         let col = if e.killer_is_player {
@@ -1348,7 +1386,7 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
         } else if e.victim_is_player {
             0xF470_80FF // warm red-coral highlight when player died
         } else {
-            0xE0E0_E8F0 // subtle crisp Halo CE feed grey-white for bot-vs-bot kills
+            0xE0E0_E8F0 // subtle crisp Halo CE feed grey-white for other kills
         };
         draw_text_hud_compact(14, fy, col, txt);
         fy += 11;
@@ -1574,10 +1612,11 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     // Collect & sort active MP combatants by kills descending, then deaths ascending
     let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
-    let is_net_mp = world.mp_config.team1_bots == 0
-        && world.mp_config.team2_bots == 0
-        && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
     let net_count = unsafe { *core::ptr::addr_of!(ARENA_PLAYER_COUNT) };
+    let is_net_mp = net_count >= 2
+        || (world.mp_config.team1_bots == 0
+            && world.mp_config.team2_bots == 0
+            && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2);
     for i in 0..halo_sim::MAX_BIPEDS {
         let include_left_human = is_net_mp
             && i < net_count
@@ -1625,6 +1664,8 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let cidx = (world.bipeds[bi].armor_color as usize) % MP_COLOR_COUNT;
         let emb = if bi == world.player_index {
             unsafe { *core::ptr::addr_of!(LOCAL_EMBLEM) }
+        } else if is_net_mp && bi < 6 {
+            (bi as u8) % 8
         } else {
             0
         };

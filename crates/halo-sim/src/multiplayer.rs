@@ -978,7 +978,10 @@ impl<'a> Duel<'a> {
             let count = contacts[i];
             let shots = &mut self.humans[i].shots;
             shots.hits = shots.hits.wrapping_add(count);
-            if i == w.player_index && count != 0 { w.last_shot_hit = true; }
+            if i == w.player_index && count != 0 {
+                w.last_shot_hit = true;
+                w.trigger_hitmarker(false);
+            }
         }
         if w.mp_winner < 0 {
             self.items.step(w, &mut self.humans[..n], &use_flags[..n], col);

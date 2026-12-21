@@ -336,6 +336,8 @@ impl Driver for NetworkDuel<'_> {
                 if first && tick == 0 {
                     // A round's initial state establishes the event counters.
                     for (h, p) in self.duel.humans.iter_mut().zip(players) { h.shots = p.shots; }
+                    for bd in &mut self.duel.world.blood_decals { *bd = crate::Decal::EMPTY; }
+                    self.duel.world.announce_mp_match_start();
                 }
                 // A stalled client may receive several snapshots before the
                 // next local step. Never advance gameplay on the replica.
@@ -346,7 +348,7 @@ impl Driver for NetworkDuel<'_> {
                 self.particle_frames = 0;
                 self.duel.items.restore(self.duel.world, &pickups);
                 self.flights.restore(self.duel.world, tick, &projectiles);
-                self.restore(tick, players);
+                self.restore(tick, first, players);
                 for event in effects.unseen(&mut self.last_effect) {
                     self.duel.world.replay_impact(event);
                 }
@@ -458,6 +460,10 @@ impl Driver for NetworkDuel<'_> {
                             }
                         }
                     }
+                    for bd in &mut self.duel.world.blood_decals { *bd = crate::Decal::EMPTY; }
+                    if !jip_first {
+                        self.duel.world.announce_mp_match_start();
+                    }
                 }
                 if !first {
                     let gap = tick.wrapping_sub(self.world().tick_count);
@@ -488,7 +494,7 @@ impl Driver for NetworkDuel<'_> {
                 }
                 self.duel.items.restore(self.duel.world, &pickups);
                 self.flights.restore_arena(self.duel.world, tick, &projectiles);
-                self.restore_arena(tick, lseat, pcount, active_mask, team_mask, local, remotes);
+                self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
                 for event in effects.unseen(&mut self.last_effect) {
                     self.duel.world.replay_impact(event);
                 }
@@ -513,6 +519,7 @@ impl Driver for NetworkDuel<'_> {
         } else if self.phase == PlayPhase::Results {
             // Retrying the frozen result must not repeat the winning action.
             self.duel.world.audio_queue.clear_tick();
+            self.duel.world.step_announcer_and_mp_hud();
             self.duel.world.last_shot_hit = false;
         }
         if self.phase == PlayPhase::Results { return self.retry_result(now); }
@@ -860,6 +867,7 @@ impl NetworkDuel<'_> {
         let Some(result) = RoundResult::from_totals(self.ticket, self.world().tick_count, scores, deaths)
             else { return false };
         self.duel.world.mp_winner = result.winner as i8;
+        self.duel.world.queue_announcer(pack_format::SoundId::AnnGameOver);
         self.result = Some(result);
         self.phase = PlayPhase::Results;
         self.contact = Some(now);
@@ -885,6 +893,7 @@ impl NetworkDuel<'_> {
             return false;
         };
         self.duel.world.mp_winner = res.winner as i8;
+        self.duel.world.queue_announcer(pack_format::SoundId::AnnGameOver);
         self.arena_result = Some(res);
         self.phase = PlayPhase::Results;
         self.contact = Some(now);
@@ -954,6 +963,7 @@ impl NetworkDuel<'_> {
             if !self.acknowledged { return self.abort(LoadFailure::Timeout); }
             self.phase = PlayPhase::Playing;
             self.contact = Some(now);
+            self.duel.world.announce_mp_match_start();
             return self.snapshot();
         }
         self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - elapsed };
@@ -981,38 +991,23 @@ impl NetworkDuel<'_> {
         self.particle_frames = self.particle_frames.saturating_add(1);
         w.last_shot_hit = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
-        w.mp_notice_ticks = w.mp_notice_ticks.saturating_sub(1);
-        w.mp_you_killed_ticks = w.mp_you_killed_ticks.saturating_sub(1);
-        w.mp_killed_by_ticks = w.mp_killed_by_ticks.saturating_sub(1);
-        for e in &mut w.mp_kill_feed {
-            if e.active {
-                if e.ttl_ticks > 1 {
-                    e.ttl_ticks -= 1;
-                } else {
-                    *e = crate::KillFeedEntry::EMPTY;
-                }
-            }
-        }
-        for m in &mut w.mp_medals {
-            if m.kind != 0 {
-                if m.ttl_ticks > 1 {
-                    m.ttl_ticks -= 1;
-                } else {
-                    *m = crate::MpMedalEvent::EMPTY;
-                }
-            }
-        }
+        w.step_announcer_and_mp_hud();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_snapshot_kill_feed(
         w: &mut World,
+        suppress: bool,
         local_seat: usize,
         count: usize,
         prev_active: [bool; MAX_PLAYERS],
         mut prev_kills: [u16; MAX_PLAYERS],
         prev_deaths: [u16; MAX_PLAYERS],
+        killer_melee: [bool; MAX_PLAYERS],
+        killer_shot: [bool; MAX_PLAYERS],
+        killer_weapon: [u8; MAX_PLAYERS],
     ) {
-        if w.tick_count == 0 {
+        if suppress {
             return;
         }
         for v in 0..count {
@@ -1029,6 +1024,20 @@ impl NetworkDuel<'_> {
                 }
                 None => (true, v),
             };
+            let cause = if is_suicide {
+                crate::KILL_CAUSE_UNKNOWN
+            } else if let Some((_vi, seat)) = w.biped_vehicle(k_idx) {
+                match seat {
+                    crate::vehicle::SeatRole::Gunner => crate::KILL_CAUSE_TURRET,
+                    _ => crate::KILL_CAUSE_SPLATTER,
+                }
+            } else if killer_melee[k_idx] || w.bipeds[k_idx].melee_cooldown >= 14 {
+                crate::KILL_CAUSE_MELEE
+            } else if !killer_shot[k_idx] && w.bipeds[k_idx].fire_anim_ticks == 0 && w.bipeds[k_idx].throw_anim_ticks > 0 {
+                crate::KILL_CAUSE_GRENADE
+            } else {
+                killer_weapon[k_idx]
+            };
             w.push_kill_feed(crate::KillFeedEntry {
                 active: true,
                 killer_name_id: k_idx as u8,
@@ -1038,33 +1047,76 @@ impl NetworkDuel<'_> {
                 killer_color: w.bipeds[k_idx].armor_color,
                 victim_color: w.bipeds[v].armor_color,
                 is_suicide,
+                cause,
                 ttl_ticks: 180,
             });
-            if !is_suicide {
-                if k_idx == local_seat {
-                    w.mp_you_killed_name_id = v as u8;
-                    w.mp_you_killed_ticks = 95;
-                }
-                if v == local_seat {
+            if v == local_seat {
+                w.mp_life_streak = 0;
+                w.mp_multikill_count = 0;
+                w.mp_multikill_timer = 0;
+                if !is_suicide {
                     w.mp_killed_by_name_id = k_idx as u8;
                     w.mp_killed_by_ticks = 105;
+                }
+            } else if !is_suicide && k_idx == local_seat {
+                w.mp_you_killed_name_id = v as u8;
+                w.mp_you_killed_ticks = 95;
+                w.trigger_hitmarker(true);
+                // Multi-kill window (4.0s / 120 ticks): Double Kill -> Triple Kill -> Killtacular!
+                if w.mp_multikill_timer > 0 {
+                    w.mp_multikill_count = w.mp_multikill_count.saturating_add(1);
+                } else {
+                    w.mp_multikill_count = 1;
+                }
+                w.mp_multikill_timer = crate::MP_MULTIKILL_WINDOW_TICKS;
+                match w.mp_multikill_count {
+                    2 => {
+                        w.push_mp_medal(crate::MEDAL_DOUBLE_KILL);
+                        w.queue_announcer(pack_format::SoundId::AnnDoubleKill);
+                    }
+                    3 => {
+                        w.push_mp_medal(crate::MEDAL_TRIPLE_KILL);
+                        w.queue_announcer(pack_format::SoundId::AnnTripleKill);
+                    }
+                    n if n >= 4 => {
+                        w.push_mp_medal(crate::MEDAL_KILLTACULAR);
+                        w.queue_announcer(pack_format::SoundId::AnnKilltacular);
+                    }
+                    _ => {}
+                }
+                // Consecutive life kill streak: 5 = Killing Spree, 10 = Running Riot!
+                w.mp_life_streak = w.mp_life_streak.saturating_add(1);
+                if w.mp_life_streak == 5 {
+                    w.push_mp_medal(crate::MEDAL_KILLING_SPREE);
+                    w.queue_announcer(pack_format::SoundId::AnnKillingSpree);
+                } else if w.mp_life_streak == 10 {
+                    w.push_mp_medal(crate::MEDAL_RUNNING_RIOT);
+                    w.queue_announcer(pack_format::SoundId::AnnRunningRiot);
                 }
             }
         }
     }
 
-    fn restore(&mut self, tick: u32, players: [Player; 2]) {
+    fn restore(&mut self, tick: u32, first: bool, players: [Player; 2]) {
         let w = &mut *self.duel.world;
         let old_notice = self.duel.humans[w.player_index].pickup.notice;
         let mut prev_active = [false; MAX_PLAYERS];
         let mut prev_kills = [0u16; MAX_PLAYERS];
         let mut prev_deaths = [0u16; MAX_PLAYERS];
+        let mut killer_melee = [false; MAX_PLAYERS];
+        let mut killer_shot = [false; MAX_PLAYERS];
+        let mut killer_weapon = [crate::KILL_CAUSE_UNKNOWN; MAX_PLAYERS];
+        let mut local_hit_now = false;
+        let mut enemy_shield_broke = false;
         for i in 0..2 {
             prev_active[i] = w.bipeds[i].active;
             prev_kills[i] = w.bipeds[i].kills;
             prev_deaths[i] = w.bipeds[i].deaths;
         }
         let mut incoming = false;
+        let glass = w.broken_glass;
+        let glass_len = w.broken_glass_count as usize;
+        let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
         for (i, p) in players.into_iter().enumerate() {
             let previous = self.duel.humans[i].shots;
             let b = &mut w.bipeds[i];
@@ -1074,6 +1126,9 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
+            killer_melee[i] = melee;
+            killer_shot[i] = hit || fired;
+            killer_weapon[i] = p.shots.last_kind;
             let threw_grenade = !respawned && p.grenade_cd > b.grenade_cd;
             let switched_grenade = !respawned && p.selected_grenade != b.selected_grenade
                 && p.pickup.grenades == b.grenades && p.pickup.plasma == b.plasma_grenades;
@@ -1089,6 +1144,7 @@ impl NetworkDuel<'_> {
             if i == w.player_index {
                 w.aim_assist_active = p.assisted && p.health > 0.;
                 w.last_shot_hit |= hit;
+                local_hit_now |= hit;
                 if respawned || p.health <= 0. {
                     self.pending = Movement::default();
                     if respawned {
@@ -1182,11 +1238,31 @@ impl NetworkDuel<'_> {
                 // Both actors are human. The shared feedback path selects
                 // local HUD audio or the remote shield burst by camera seat.
                 w.emit_damage_audio(i, shield, hp);
+                if p.health < hp {
+                    w.spawn_blood_splatter(
+                        [p.position[0], p.position[1], p.position[2] + 0.42],
+                        false,
+                        p.health <= 0.0,
+                        col,
+                    );
+                }
+                if i != w.player_index && shield > 0.0 && p.shield <= 0.0 {
+                    enemy_shield_broke = true;
+                }
+            }
+        }
+        if local_hit_now {
+            w.trigger_hitmarker(enemy_shield_broke);
+            if enemy_shield_broke {
+                w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
         }
         if incoming { incoming_hit_from(w, 1 - w.player_index); }
         let local_seat = w.player_index;
-        Self::emit_snapshot_kill_feed(w, local_seat, 2, prev_active, prev_kills, prev_deaths);
+        Self::emit_snapshot_kill_feed(
+            w, first, local_seat, 2, prev_active, prev_kills, prev_deaths,
+            killer_melee, killer_shot, killer_weapon,
+        );
         let local = players[local_seat];
         items::show(w, local.pickup, old_notice);
         w.mp_deaths = local.deaths;
@@ -1201,6 +1277,7 @@ impl NetworkDuel<'_> {
     fn restore_arena(
         &mut self,
         tick: u32,
+        first: bool,
         local_seat: usize,
         player_count: usize,
         active_mask: u8,
@@ -1214,6 +1291,11 @@ impl NetworkDuel<'_> {
         let mut prev_active = [false; MAX_PLAYERS];
         let mut prev_kills = [0u16; MAX_PLAYERS];
         let mut prev_deaths = [0u16; MAX_PLAYERS];
+        let mut killer_melee = [false; MAX_PLAYERS];
+        let mut killer_shot = [false; MAX_PLAYERS];
+        let mut killer_weapon = [crate::KILL_CAUSE_UNKNOWN; MAX_PLAYERS];
+        let mut local_hit_now = false;
+        let mut enemy_shield_broke = false;
         for i in 0..player_count {
             prev_active[i] = w.bipeds[i].active;
             prev_kills[i] = w.bipeds[i].kills;
@@ -1222,6 +1304,9 @@ impl NetworkDuel<'_> {
         let mut incoming_attacker: Option<usize> = None;
         let local_prev_hp = w.bipeds[local_seat].health;
         let local_prev_sh = w.bipeds[local_seat].shield;
+        let glass = w.broken_glass;
+        let glass_len = w.broken_glass_count as usize;
+        let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
         for i in 0..player_count {
             let active = (active_mask & (1 << i)) != 0;
             let p = if i == local_seat {
@@ -1247,6 +1332,9 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
+            killer_melee[i] = melee;
+            killer_shot[i] = hit || fired;
+            killer_weapon[i] = p.shots.last_kind;
             let threw_grenade = if i == local_seat {
                 !respawned && p.grenade_cd > b.grenade_cd
             } else {
@@ -1284,6 +1372,7 @@ impl NetworkDuel<'_> {
             if i == local_seat {
                 w.aim_assist_active = p.assisted && p.health > 0.;
                 w.last_shot_hit |= hit;
+                local_hit_now |= hit;
                 if respawned || p.health <= 0. {
                     self.pending = Movement::default();
                     self.pred.reset_actions();
@@ -1421,6 +1510,23 @@ impl NetworkDuel<'_> {
                 && (shield <= w.bipeds[i].max_shield || p.hit_flash_ticks > 0 || p.shield_delay > 0);
             if !respawned && (shield_hit || p.health < hp) {
                 w.emit_damage_audio(i, shield, hp);
+                if p.health < hp {
+                    w.spawn_blood_splatter(
+                        [p.position[0], p.position[1], p.position[2] + 0.42],
+                        false,
+                        p.health <= 0.0,
+                        col,
+                    );
+                }
+                if i != local_seat && shield > 0.0 && p.shield <= 0.0 {
+                    enemy_shield_broke = true;
+                }
+            }
+        }
+        if local_hit_now {
+            w.trigger_hitmarker(enemy_shield_broke);
+            if enemy_shield_broke {
+                w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
         }
         // Only point directional indicator when the local player actually took damage.
@@ -1429,7 +1535,10 @@ impl NetworkDuel<'_> {
                 incoming_hit_from(w, attacker);
             }
         }
-        Self::emit_snapshot_kill_feed(w, local_seat, player_count, prev_active, prev_kills, prev_deaths);
+        Self::emit_snapshot_kill_feed(
+            w, first, local_seat, player_count, prev_active, prev_kills, prev_deaths,
+            killer_melee, killer_shot, killer_weapon,
+        );
         if w.mp_config.mode == MpMode::TeamSlayer {
             let mut scores = [0u16; 2];
             for i in 0..player_count {

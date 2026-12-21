@@ -1028,7 +1028,21 @@ pub const MEDAL_KILLTACULAR: u8 = 3;
 pub const MEDAL_KILLING_SPREE: u8 = 4;
 pub const MEDAL_RUNNING_RIOT: u8 = 5;
 
-/// One scrolling Halo CE multiplayer kill-feed row (`"<Victim> was killed by <Killer>"`).
+pub const KILL_CAUSE_AR: u8 = 0;
+pub const KILL_CAUSE_PISTOL: u8 = 1;
+pub const KILL_CAUSE_PLASMA_RIFLE: u8 = 2;
+pub const KILL_CAUSE_PLASMA_PISTOL: u8 = 3;
+pub const KILL_CAUSE_SNIPER: u8 = 4;
+pub const KILL_CAUSE_NEEDLER: u8 = 5;
+pub const KILL_CAUSE_ROCKET: u8 = 6;
+pub const KILL_CAUSE_SHOTGUN: u8 = 7;
+pub const KILL_CAUSE_MELEE: u8 = 8;
+pub const KILL_CAUSE_GRENADE: u8 = 9;
+pub const KILL_CAUSE_SPLATTER: u8 = 10;
+pub const KILL_CAUSE_TURRET: u8 = 11;
+pub const KILL_CAUSE_UNKNOWN: u8 = 255;
+
+/// One scrolling Halo CE multiplayer kill-feed row (`"<Killer> [<Cause>] <Victim>"`).
 #[derive(Clone, Copy, Debug)]
 pub struct KillFeedEntry {
     pub active: bool,
@@ -1039,6 +1053,7 @@ pub struct KillFeedEntry {
     pub killer_color: u8,
     pub victim_color: u8,
     pub is_suicide: bool,
+    pub cause: u8,
     pub ttl_ticks: u16,
 }
 
@@ -1052,6 +1067,7 @@ impl KillFeedEntry {
         killer_color: 0,
         victim_color: 0,
         is_suicide: false,
+        cause: KILL_CAUSE_UNKNOWN,
         ttl_ticks: 0,
     };
 }
@@ -1090,6 +1106,8 @@ pub struct World {
     pub decal_cursor: usize,
     pub next_decal_id: u32,
     pub last_shot_hit: bool,
+    pub hitmarker_ticks: u8,
+    pub hitmarker_strong: bool,
     pub last_damage_dir: [f32; 2],
     pub last_damage_ticks: u8,
     pub player_coyote_ticks: u8,
@@ -1316,6 +1334,8 @@ impl World {
             decal_cursor: 0,
             next_decal_id: 1,
             last_shot_hit: false,
+            hitmarker_ticks: 0,
+            hitmarker_strong: false,
             last_damage_dir: [0.0, 0.0],
             last_damage_ticks: 0,
             player_coyote_ticks: 0,
@@ -1700,7 +1720,37 @@ impl World {
         self.queue_announcer(start_voice);
     }
 
+    /// Queue Halo CE's opening match voiceover ("Slayer" or "Team Slayer") for online MP rounds.
+    pub fn announce_mp_match_start(&mut self) {
+        self.mp_multikill_count = 0;
+        self.mp_multikill_timer = 0;
+        self.mp_life_streak = 0;
+        self.announcer_queue = [0; 4];
+        self.announcer_q_len = 0;
+        self.announcer_cd_ticks = 12;
+        let start_voice = if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
+            pack_format::SoundId::AnnTeamSlayer
+        } else {
+            pack_format::SoundId::AnnSlayer
+        };
+        self.queue_announcer(start_voice);
+    }
+
+    pub fn trigger_hitmarker(&mut self, strong: bool) {
+        let dur = if strong { 10 } else { 7 };
+        self.hitmarker_ticks = self.hitmarker_ticks.max(dur);
+        if strong {
+            self.hitmarker_strong = true;
+        }
+    }
+
     pub fn step_announcer_and_mp_hud(&mut self) {
+        if self.hitmarker_ticks > 0 {
+            self.hitmarker_ticks -= 1;
+            if self.hitmarker_ticks == 0 {
+                self.hitmarker_strong = false;
+            }
+        }
         if self.mp_multikill_timer > 0 {
             self.mp_multikill_timer -= 1;
             if self.mp_multikill_timer == 0 {
@@ -1769,6 +1819,19 @@ impl World {
         let is_suicide = killer_idx >= MAX_BIPEDS || killer_idx == victim_idx;
 
         if is_mp {
+            let cause = if is_suicide {
+                KILL_CAUSE_UNKNOWN
+            } else if let Some((_vi, seat)) = self.biped_vehicle(killer_idx) {
+                match seat {
+                    vehicle::SeatRole::Gunner => KILL_CAUSE_TURRET,
+                    _ => KILL_CAUSE_SPLATTER,
+                }
+            } else if self.bipeds[killer_idx].melee_cooldown >= 14 {
+                KILL_CAUSE_MELEE
+            } else {
+                let kb = &self.bipeds[killer_idx];
+                kb.weapons[(kb.active_weapon as usize).min(1)].kind as u8
+            };
             let entry = KillFeedEntry {
                 active: true,
                 killer_name_id: if is_suicide { self.bipeds[victim_idx].name_id } else { self.bipeds[killer_idx].name_id },
@@ -1778,9 +1841,13 @@ impl World {
                 killer_color: if is_suicide { self.bipeds[victim_idx].armor_color } else { self.bipeds[killer_idx].armor_color },
                 victim_color: self.bipeds[victim_idx].armor_color,
                 is_suicide,
+                cause,
                 ttl_ticks: 180,
             };
             self.push_kill_feed(entry);
+            if !is_suicide && killer_idx == self.player_index {
+                self.trigger_hitmarker(true);
+            }
             if victim_idx == self.player_index {
                 self.mp_life_streak = 0;
                 self.mp_multikill_count = 0;
@@ -3459,7 +3526,10 @@ impl World {
                 }
                 }
             }
-            if local && result.hit { self.last_shot_hit = true; }
+            if local && result.hit {
+                self.last_shot_hit = true;
+                self.trigger_hitmarker(false);
+            }
         }
         result
     }
@@ -3639,7 +3709,10 @@ impl World {
                     }
                     if local { self.hs_vm.add_explosion_shake(0.18); }
                     melee_hit = Some((ti, ps, ph));
-                    if local { self.last_shot_hit = true; }
+                    if local {
+                        self.last_shot_hit = true;
+                        self.trigger_hitmarker(ps > 0.0 && self.bipeds[ti].shield <= 0.0);
+                    }
                 }
             }
             let volume = if melee_hit.is_some() { 0.95 } else { 0.38 };
@@ -4304,6 +4377,7 @@ impl World {
                         contact(owner_idx, ti);
                         if owner_idx == self.player_index {
                             self.last_shot_hit = true;
+                            self.trigger_hitmarker(prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0);
                         }
                         if prev_sh > 0.0 {
                             self.impact(&mut effects, ImpactKind::SniperShield, hp, dir);
@@ -4416,6 +4490,7 @@ impl World {
                                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, p.pos, 0.95);
                                         if owner_idx == self.player_index {
                                             self.last_shot_hit = true;
+                                            self.trigger_hitmarker(false);
                                         }
                                         stuck_now = true;
                                         break;
@@ -4653,6 +4728,7 @@ impl World {
                             contact(owner_idx, bi);
                             if owner_idx == self.player_index && bi != self.player_index {
                                 self.last_shot_hit = true;
+                                self.trigger_hitmarker(ps > 0.0 && self.bipeds[bi].shield <= 0.0);
                             }
                             if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                                 self.record_kill_and_blood(owner_idx, bi, col);

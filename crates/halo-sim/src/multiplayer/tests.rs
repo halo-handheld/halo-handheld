@@ -1563,3 +1563,55 @@ fn active_camo_ticks_down_and_syncs_in_snapshot() {
     d.advance(Frame { tick: 0, ..Frame::default() }).unwrap();
     assert_eq!(d.world.bipeds[1].active_camo_ticks, 1349, "active camo timer must decrement each tick");
 }
+
+#[test]
+fn online_mp_blood_hitmarkers_kill_feed_medals_and_announcer() {
+    let tris = floor();
+    let mut wh = World::new([0., 0., 0.], 0.);
+    let mut wg = World::new([0., 0., 0.], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    // Acknowledge countdown on guest so first snapshot opens the round cleanly.
+    guest.receive(0, Packet { tick: 0, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(400, first);
+    assert!(
+        guest.world().announcer_q_len > 0,
+        "online MP match start must queue Halo CE Slayer announcer clip"
+    );
+
+    // Simulate a snapshot where guest (seat 1) hits host (seat 0) with Shotgun, popping shield & killing!
+    let Body::Snapshot { mut players, pickups, projectiles, effects, .. } = first.body else {
+        unreachable!()
+    };
+    players[0].shield = 0.0;
+    players[0].health = 0.0;
+    players[0].deaths = 1;
+    players[1].kills = 1;
+    players[1].shots.fired = players[1].shots.fired.wrapping_add(1);
+    players[1].shots.hits = players[1].shots.hits.wrapping_add(1);
+    players[1].shots.last_kind = crate::WeaponKind::Shotgun as u8;
+    guest.receive(433, Packet {
+        tick: 1,
+        body: Body::Snapshot { accepted: Some(1), players, pickups, projectiles, effects },
+        ..first
+    });
+    assert!(guest.world().hitmarker_ticks > 0 && guest.world().hitmarker_strong, "shield pop + kill must trigger strong hitmarker");
+    assert!(
+        guest.world().blood_decals.iter().any(|d| d.active),
+        "online MP health loss/kill must spawn crimson blood splatters"
+    );
+    assert!(guest.world().mp_kill_feed[0].active);
+    assert_eq!(guest.world().mp_kill_feed[0].cause, crate::KILL_CAUSE_SHOTGUN);
+
+    // Second quick kill within 4s window must award Double Kill medal + queue AnnDoubleKill!
+    players[0].deaths = 2;
+    players[1].kills = 2;
+    guest.receive(500, Packet {
+        tick: 3,
+        body: Body::Snapshot { accepted: Some(3), players, pickups, projectiles, effects },
+        ..first
+    });
+    assert_eq!(guest.world().mp_medals[0].kind, crate::MEDAL_DOUBLE_KILL);
+}
