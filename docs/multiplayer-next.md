@@ -157,15 +157,16 @@ ALL             SLAYER          [X] JOIN LOBBY
 
 #### Release Gates (Required Before Cutting `BETA 1.0.0` & Flipping Repo Public)
 - [ ] **Public Repo & Legal Hygiene Audit (Before Flipping Repo Public):**
-  - Double-check entire git history has **zero** retail Halo `.map` / `.hpak` assets or retail textures/audio.
-  - Double-check entire git history has **zero** leaked tokens, VPS IPs, or SSH keys (`secrets.yml`, `inventory.ini` strictly gitignored and absent from history).
-  - Write/verify a crisp public `README.md` with clear, player-friendly instructions for legally cooking user-owned Halo CE maps and installing on PSP (`ms0:` / `ef0:` / CategoryLite) and PPSSPP.
-- [ ] **Lightweight Public-Lobby Anti-Abuse:**
-  - **Chat spam throttle:** Enforce a per-client cooldown (e.g., max 1 chat message per 2s in `halo-server`) so nobody can flood the lobby chat feed.
-  - **Basic IP blocklist / kick:** Support a hot-reloadable `--banlist <path>` file on `halo-server` (reloadable without restarting lobbies) to block disruptive IPs in public rooms.
+  - [x] Double-check entire git history has **zero** retail Halo `.map` / `.hpak` / `.hbnk` assets or retail textures/audio (verified across all 340 paths; largest blob is `crates/halo-sim/src/lib.rs`, 654 KB).
+  - [x] Double-check current tree & git history for leaked tokens, SSH keys, or ignored secrets (`secrets.yml`, `inventory.ini`, `host_vars/` absent; zero real tokens). Replaced remaining live IP literal in `test_halo_metrics_agent.py` with `198.51.100.10`. *(Note: `<US_EAST_IP>` appears in 5 older commits if you wish to filter history before going public.)*
+  - [x] Update public `README.md` / `docs/HOW_TO_BUILD.md` for legal local map cooking (including simplified `--cook-only` + prebuilt `EBOOT.PBP` flow, Chill Out, `ms0:` / `ef0:` / CategoryLite, and PPSSPP).
+  - [ ] Flip `halo-handheld/ce-handheld` public once ready (explicit maintainer action).
+- [x] **Lightweight Public-Lobby Anti-Abuse:**
+  - [x] **Chat spam throttle:** Tightened per-client lobby chat cooldown from `800 ms` to `2000 ms` (`CHAT_COOLDOWN_MS`) in `halo-server`.
+  - [x] **Basic IP blocklist / kick:** Added hot-reloadable `--banlist <path>` file support in `halo-server` (auto-reloads on mtime/size change every 1s, drops packets from banned IPs, and immediately disconnects newly banned connected clients).
 - [ ] **Verify Stable Directory Hostname (`DEFAULT_MASTER_HOST`) & Map Rotations:**
-  - Confirm `DEFAULT_MASTER_HOST` points to a domain you control (so moving VPS providers later never breaks shipped `EBOOT.PBP` builds) and verify cold-DNS + `master_cache.txt` fallback on real PSP.
-  - Add **Chill Out** (`chillout`) to live Ansible server map rotations (`group_vars/all.yml` + `host_vars/*.yml`) and verify all 4 maps rotate cleanly.
+  - [x] Confirmed `DEFAULT_MASTER_HOST` (`master.pocketce.win`) resolves live (`<US_EAST_IP>`), answers HDIR `Query` (7 servers listed) & `VersionQuery` (`ALPHA 1.1.0`), and `browser.rs` implements cold-DNS + `master_cache.txt` fallback cleanly. *(Final physical-PSP cold-DNS check remains part of hardware soak test.)*
+  - [x] **Chill Out** (`chillout`) confirmed in live Ansible server map rotations (`group_vars/all.yml` + `host_vars/halo-eu-west.yml`) across all 3 rotations.
 - [x] **Operator Monitoring & Release Pipeline:**
   - Grafana Cloud Free metrics + alerts live across US-EAST & EU-WEST, `halo-directory` challenge auth + per-IP rate limiting, guarded `tools/release.py`, tag-triggered `.github/workflows/release.yml`, and notify-only in-game `NEW VERSION` banners (Server Browser, Lobby, and Post-Match Lobby Return).
 - [ ] **Real-PSP Multi-Round & 48–72h Soak Test (`MP-3A.06`):**

@@ -78,11 +78,11 @@ class TestHaloMetricsAgent(unittest.TestCase):
         req_id = 0xDEADBEEFCAFEBABE
         query = agent.build_hdir_query(req_id)
         self.assertEqual(len(query), agent.HDIR_MAX_PACKET)
-        row = bytes([173, 255, 236, 101]) + struct.pack(">H", 27402) + _make_info(name="US-EAST HANGEM", map_id=12, players=2)
+        row = bytes([198, 51, 100, 10]) + struct.pack(">H", 27402) + _make_info(name="US-EAST HANGEM", map_id=12, players=2)
         pkt = b"HDIR\x01\x05" + struct.pack(">Q", req_id) + row
         rows = agent.decode_hdir_list(pkt, req_id)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["ip"], "<US_EAST_IP>")
+        self.assertEqual(rows[0]["ip"], "198.51.100.10")
         self.assertEqual(rows[0]["port"], 27402)
         self.assertEqual(rows[0]["map"], "hangemhigh")
         self.assertEqual(rows[0]["players"], 2)

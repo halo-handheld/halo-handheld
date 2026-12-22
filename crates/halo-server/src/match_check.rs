@@ -755,6 +755,7 @@ fn live_pair() {
         countdown_secs: 0,
         bot_backfill: false,
         required_version: MIN_COMPAT_VERSION,
+        banlist: None,
     })
     .unwrap();
 }

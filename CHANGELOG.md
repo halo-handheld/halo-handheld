@@ -16,8 +16,12 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### Bug fixes:
 
 ### New features:
+- Added hot-reloadable `--banlist <path>` IP blocklist support to `halo-server` (supports IPv4/IPv6, blank lines, and `#` comments; reloads automatically without restarting lobbies and immediately kicks newly banned connected clients). No wire or simulation revision change.
 
 ### Improvements:
+- Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds). No wire or simulation revision change.
+- Updated `README.md` and `docs/HOW_TO_BUILD.md` for the simplified `--cook-only` + prebuilt `EBOOT.PBP` setup flow, Chill Out map requirement, PSP-2000/3000 (`ms0:`), PSP Go (`ef0:`), CategoryLite, and `--banlist` flag.
+- Replaced a live VPS IP literal in `deploy/monitoring/test_halo_metrics_agent.py` with RFC 5737 documentation IP `198.51.100.10`.
 
 ---
 

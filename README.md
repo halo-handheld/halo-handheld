@@ -62,41 +62,20 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 ### Step 1: Install Build Tools (One Time Only)
 
-- **Windows 10 / 11 users first:** Open **PowerShell as Administrator**, run `wsl --install`, restart your PC, open **Ubuntu** from the Start menu, then run the single command below.
+- **Windows 10 / 11 users first:** Open **PowerShell as Administrator**, run `wsl --install`, restart your PC, open **Ubuntu** from the Start menu, then run the commands below.
 
-**macOS / Linux / Windows WSL2 Ubuntu (one command):**
+**macOS / Linux / Windows WSL2 Ubuntu:**
 ```bash
 git clone https://github.com/halo-handheld/ce-handheld.git
 cd ce-handheld
-./install-tools.sh
+./install-tools.sh --cook-only
 ```
-That automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** (into `~/pspdev` and adds them to your `PATH`). Close and reopen your terminal once it finishes.
+Using a prebuilt `EBOOT.PBP` from the GitHub Releases page (`halo-handheld-*-psp.zip`) only needs OS build tools and **Rust** to cook your own `.map` files locally — no `cargo-psp` or `PSPDEV` required.
 
-<details>
-<summary>Manual installation steps (if you prefer running each command yourself)</summary>
+*(If you want to compile `EBOOT.PBP` yourself from source instead, run `./install-tools.sh` without `--cook-only` to also install `cargo-psp` and `PSPDEV`.)*
 
-#### macOS
-```bash
-xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# Close and reopen Terminal, then run:
-cargo install cargo-psp
-```
-Install **PSPDEV** from https://pspdev.github.io/installation.html and make sure `pspdev/bin` is on your `PATH`.
-
-#### Linux (Ubuntu / Debian / WSL2)
-```bash
-sudo apt update && sudo apt install -y build-essential git python3 pkg-config curl
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-# Close and reopen Terminal, then run:
-cargo install cargo-psp
-```
-Install **PSPDEV** from https://pspdev.github.io/installation.html and add `export PATH="$PSPDEV/bin:$PATH"` to your `~/.bashrc`.
-
-</details>
-
-### Step 2: Convert Your Maps & Generate `EBOOT.PBP`
-Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
+### Step 2: Convert Your Maps & Assemble `HALO/`
+Download the latest `halo-handheld-*-psp.zip` release (or compile from source), then run the **GUI window** (point & click) or **Terminal**:
 
 - **GUI (Easy window — macOS / Linux / WSL2):**
   ```bash
@@ -105,32 +84,32 @@ Pick whichever you prefer — **GUI window** (point & click) or **Terminal**:
   *(On **macOS**, you can also double-click **`Setup Halo Handheld.command`**. Opens cleanly in your browser — zero extra installs!)*
 - **Terminal:**
   ```bash
-  ./setup.sh
+  ./setup.sh --eboot /path/to/halo-handheld-alpha-v1.1.0-psp.zip
   ```
+  *(If you installed full `cargo-psp`/`PSPDEV` to build from source, run `./setup.sh` without `--eboot`.)*
 
-Clone first if you're using GitHub:
-```bash
-git clone https://github.com/halo-handheld/ce-handheld.git
-cd ce-handheld
-```
-Both tools ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and compile `EBOOT.PBP` into **`dist/HALO/`**.
-*(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, and `hangemhigh.map`.)*
+Both tools ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and output **`dist/HALO/`** with `EBOOT.PBP` ready to copy.
+*(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, `hangemhigh.map`, and `chillout.map`.)*
 
 ### Step 3: Copy & Paste the Game onto Your PSP
 1. Connect your PSP via USB (**XMB → Settings → USB Connection**).
-2. Open your PSP's Memory Stick and go to **`PSP/GAME/`**.
+2. Open your PSP's storage and go to **`PSP/GAME/`**:
+   - **PSP-2000 / PSP-3000:** Memory Stick (`ms0:/PSP/GAME/`)
+   - **PSP Go:** Internal Storage (`ef0:/PSP/GAME/`)
+   - **CategoryLite users:** Subfolders like `PSP/GAME/CAT_Homebrew/HALO/` are supported automatically.
 3. Copy and paste the entire **`dist/HALO`** folder into **`PSP/GAME/`** so it looks like this:
    ```text
    PSP/
      GAME/
        HALO/
          EBOOT.PBP
-         master.txt      <-- optional: put your server browser HOST:27450 here
+         master.txt      <-- optional: override server browser HOST:27450
          packs/
            ui/
            beavercreek/
            bloodgulch/
            hangemhigh/
+           chillout/
    ```
 4. Safely eject your PSP, then launch **Game → Memory Stick → Halo Handheld**.
 
@@ -153,15 +132,17 @@ cargo build --release -p halo-server
   --limit 15 \
   --countdown-secs 5
 ```
-**Server discovery is on by default.** Press **Triangle** in **Multiplayer → Dedicated Server** to browse. Add `--master HOST:27450 --name "EAST COAST" --region us-east` to register with your directory. No public host is bundled. See the [browser setup, test and rollback guide](docs/dedicated-server.md#server-browser).
+**Server discovery is on by default.** Press **Triangle** in **Multiplayer → Dedicated Server** to browse. Add `--master HOST:27450 --name "EAST COAST" --region us-east` to register with your directory. Public servers are discovered automatically via `master.pocketce.win:27450` (override with `master.txt`). See the [browser setup, test and rollback guide](docs/dedicated-server.md#server-browser).
 
 Set `HALO_DISCOVERY=0` when building the game and host binaries to turn the feature off everywhere. For an existing build, put `off` in `PSP/GAME/HALO/discovery.txt` and start each server with `--no-discovery`. Direct IP remains available.
 
 Optional flags:
 - `--bot-backfill` — replace mid-match leavers with an AI bot (default: Halo 2/3 classic leave policy).
 - `--mode team` — 3v3 Team Slayer (default: `ffa`).
-- `--map bloodgulch` or `--map hangemhigh` — choose map.
-- `--require-version ALPHA:1.0.0` — enforce minimum compatible client version.
+- `--map bloodgulch`, `--map hangemhigh`, or `--map chillout` — choose map.
+- `--rotation beavercreek,bloodgulch,hangemhigh,chillout` — rotate maps between rounds.
+- `--banlist /path/to/banlist.txt` — hot-reloadable IP blocklist (one IP per line, `#` comments; reloads automatically without restarting).
+- `--require-version ALPHA:1.1.0` — enforce minimum compatible client version.
 
 ---
 

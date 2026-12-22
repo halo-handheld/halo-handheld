@@ -53,11 +53,12 @@ When it finishes, remember where that extracted folder is — you'll pick it in 
 
 ### Which `.map` files do you need?
 
-**For Multiplayer only (recommended to start — faster & smaller, ~40 MB):**
+**For Multiplayer only (recommended to start — faster & smaller, ~35 MB):**
 - `ui.map`
 - `beavercreek.map` *(Battle Creek)*
 - `bloodgulch.map` *(Blood Gulch)*
 - `hangemhigh.map` *(Hang 'Em High)*
+- `chillout.map` *(Chill Out)*
 
 **If you also want the playable Campaign missions (~180 MB total), also include:**
 - `a10.map` *(The Pillar of Autumn)*

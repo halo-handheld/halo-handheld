@@ -22,19 +22,118 @@ use pack_format::{
 };
 use round::{Round, Step};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 const ID: u32 = 0x53525652;
 const ROOM: [u8; 8] = *b"SLAYER01";
 const CONTROL_RATE_WINDOW_MS: u32 = 1_000;
 const CONTROL_RATE_MAX_PPS: u16 = 30;
 const CONTROL_RATE_MAX_IPS: usize = 1024;
+const CHAT_COOLDOWN_MS: u32 = 2_000;
+const BANLIST_POLL_MS: u32 = 1_000;
 const DEFAULT_AUTO_START_MS: u32 = 25_000;
 const DEFAULT_LOBBY_AFK_MS: u32 = 60_000;
+
+struct BanList {
+    path: Option<PathBuf>,
+    ips: BTreeSet<IpAddr>,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    last_check_ms: u32,
+}
+
+impl BanList {
+    fn disabled() -> Self {
+        Self {
+            path: None,
+            ips: BTreeSet::new(),
+            stamp: None,
+            last_check_ms: 0,
+        }
+    }
+
+    fn from_path(path: Option<PathBuf>) -> Self {
+        let mut bl = Self {
+            path,
+            ips: BTreeSet::new(),
+            stamp: None,
+            last_check_ms: 0,
+        };
+        let _ = bl.reload_now();
+        bl
+    }
+
+    fn parse(contents: &str) -> BTreeSet<IpAddr> {
+        let mut out = BTreeSet::new();
+        for raw in contents.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = line.parse::<IpAddr>() {
+                out.insert(ip);
+            }
+        }
+        out
+    }
+
+    fn reload_now(&mut self) -> bool {
+        let Some(path) = self.path.as_ref() else {
+            return false;
+        };
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let changed = !self.ips.is_empty() || self.stamp.is_some();
+                self.ips.clear();
+                self.stamp = None;
+                if changed {
+                    println!("[BAN] banlist removed ({}) — cleared active bans", path.display());
+                }
+                return changed;
+            }
+            Err(e) => {
+                eprintln!("[BAN] failed to stat {}: {e}", path.display());
+                return false;
+            }
+        };
+        let new_stamp = Some((meta.modified().ok(), meta.len()));
+        if new_stamp == self.stamp {
+            return false;
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let parsed = Self::parse(&text);
+                let changed = parsed != self.ips || self.stamp.is_none();
+                self.ips = parsed;
+                self.stamp = new_stamp;
+                if changed {
+                    println!("[BAN] loaded {} IP(s) from {}", self.ips.len(), path.display());
+                }
+                changed
+            }
+            Err(e) => {
+                eprintln!("[BAN] failed to read {}: {e}", path.display());
+                false
+            }
+        }
+    }
+
+    fn maybe_reload(&mut self, now: u32) -> bool {
+        if self.path.is_none() || now.wrapping_sub(self.last_check_ms) < BANLIST_POLL_MS {
+            return false;
+        }
+        self.last_check_ms = now;
+        self.reload_now()
+    }
+
+    fn is_banned(&self, ip: IpAddr) -> bool {
+        self.ips.contains(&ip)
+    }
+}
 
 struct Client {
     id: u32,
@@ -170,6 +269,7 @@ struct Arena {
     chat_history: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
     vote: Option<ActiveVote>,
     control_rates: BTreeMap<IpAddr, (u32, u16)>,
+    banlist: BanList,
 }
 
 fn ip_tag(ip: IpAddr) -> u32 {
@@ -490,6 +590,9 @@ impl Arena {
     }
 
     fn join(&mut self, id: u32, addr: SocketAddr, now: u32, locked: bool) {
+        if self.banlist.is_banned(addr.ip()) {
+            return;
+        }
         let existing = self.clients[..self.max_players]
             .iter()
             .position(|c| c.as_ref().is_some_and(|c| c.id == id && c.addr == addr));
@@ -567,7 +670,7 @@ impl Arena {
                     .with_required_version(self.required_version),
                 last: now,
                 lobby_active_ms: now,
-                last_chat_ms: now.wrapping_sub(2_000),
+                last_chat_ms: now.wrapping_sub(CHAT_COOLDOWN_MS),
                 joined: None,
                 team: 0,
             });
@@ -612,8 +715,28 @@ impl Arena {
         }
     }
 
+    fn kick_banned(&mut self, mut game: Option<&mut Round<'_>>) {
+        for slot in 0..self.max_players {
+            let banned_addr = self.clients[slot]
+                .as_ref()
+                .filter(|c| self.banlist.is_banned(c.addr.ip()))
+                .map(|c| c.addr);
+            if let Some(addr) = banned_addr {
+                println!(
+                    "[BAN] kicking connected banned client seat={} tag={:08x}",
+                    slot + 1,
+                    ip_tag(addr.ip())
+                );
+                self.disconnect(slot, game.as_deref_mut());
+            }
+        }
+    }
+
     fn receive(&mut self, now: u32, mut game: Option<&mut Round<'_>>) -> io::Result<()> {
         let playing = game.is_some();
+        if self.banlist.maybe_reload(now) {
+            self.kick_banned(game.as_deref_mut());
+        }
         self.heartbeat(now, playing, game.as_deref().is_some_and(|g| g.accepts_jip()));
         let mut buf = [0; MAX_FRAME + 1];
         for _ in 0..192 {
@@ -637,7 +760,7 @@ impl Arena {
                     break;
                 }
             };
-            if n > MAX_FRAME {
+            if n > MAX_FRAME || self.banlist.is_banned(addr.ip()) {
                 continue;
             }
             if buf[..n].starts_with(b"HDIR") {
@@ -819,7 +942,7 @@ impl Arena {
                                     let c = self.clients[slot].as_mut().unwrap();
                                     let ok = !self.loading
                                         && chat.valid()
-                                        && now.wrapping_sub(c.last_chat_ms) >= 800;
+                                        && now.wrapping_sub(c.last_chat_ms) >= CHAT_COOLDOWN_MS;
                                     if ok {
                                         c.last_chat_ms = now;
                                     }
@@ -1403,6 +1526,7 @@ struct ServerConfig {
     countdown_secs: u8,
     bot_backfill: bool,
     required_version: GameVersion,
+    banlist: Option<PathBuf>,
 }
 
 fn parse_version(raw: &str) -> Result<GameVersion, String> {
@@ -1467,6 +1591,7 @@ fn run() -> Result<(), String> {
         countdown_secs: 5,
         bot_backfill: false,
         required_version: MIN_COMPAT_VERSION,
+        banlist: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(k) = args.next() {
@@ -1479,13 +1604,14 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
             "--master-secret" => {
                 master_secret = (!v.trim().is_empty()).then(|| v.trim().as_bytes().to_vec());
             }
+            "--banlist" => cfg.banlist = Some(v.into()),
             "--name" => name = v,
             "--region" => region = v,
             "--bind" => cfg.bind = v,
@@ -1564,6 +1690,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         countdown_secs,
         bot_backfill,
         required_version,
+        banlist,
     } = cfg;
     let playlist: Vec<Map> = if rotation.is_empty() {
         vec![rules.map]
@@ -1657,6 +1784,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         chat_history: [None; LOBBY_CHAT_HISTORY],
         vote: None,
         control_rates: BTreeMap::new(),
+        banlist: BanList::from_path(banlist),
         seed: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1995,6 +2123,7 @@ mod tests {
             chat_history: [None; LOBBY_CHAT_HISTORY],
             vote: None,
             control_rates: BTreeMap::new(),
+            banlist: BanList::disabled(),
             clients: core::array::from_fn(|_| None),
             max_players,
             last_discovery: None,
@@ -2676,5 +2805,121 @@ mod tests {
         assert_eq!(s.chat_history[0].unwrap().text_str(), "READY UP!");
         assert_eq!(s.clients[0].as_ref().unwrap().lobby.chat_log()[0].unwrap().sender_str(), "ALEX");
         assert_eq!(s.clients[1].as_ref().unwrap().lobby.chat_log()[0].unwrap().text_str(), "READY UP!");
+    }
+
+    #[test]
+    fn banlist_parses_hot_reloads_and_kicks_connected_clients() {
+        let parsed = BanList::parse(
+            "# comment line\n\n  198.51.100.42  # troll\n2001:db8::1\nnot-an-ip\n",
+        );
+        let bad_ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let bad_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let good_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(parsed.contains(&bad_ip));
+        assert!(parsed.contains(&bad_v6));
+        assert!(!parsed.contains(&good_ip));
+        assert_eq!(parsed.len(), 2);
+
+        let path = std::env::temp_dir().join(format!(
+            "halo_server_banlist_test_{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "# empty\n").unwrap();
+
+        let mut s = arena_with_max(4);
+        s.banlist = BanList::from_path(Some(path.clone()));
+        s.banlist.last_check_ms = 1000;
+        assert!(!s.banlist.is_banned(bad_ip));
+
+        // Connect both clients before bad_ip is added to the banlist.
+        s.join(10, SocketAddr::new(bad_ip, 40001), 1000, false);
+        s.join(11, SocketAddr::new(good_ip, 40002), 1000, false);
+        assert!(s.clients[0].is_some());
+        assert!(s.clients[1].is_some());
+
+        // Hot-reload banlist after adding bad_ip: kicks seat 0, keeps seat 1, blocks rejoin.
+        std::fs::write(&path, "198.51.100.42 # spammer\n").unwrap();
+        assert!(!s.banlist.maybe_reload(1500), "poll interval should throttle stat calls");
+        assert!(s.banlist.maybe_reload(2500));
+        s.kick_banned(None);
+        assert!(s.clients[0].is_none(), "banned client must be kicked");
+        assert!(s.clients[1].is_some(), "unbanned client must remain connected");
+        s.join(12, SocketAddr::new(bad_ip, 40003), 2600, false);
+        assert!(s.clients[0].is_none(), "banned IP must not be able to rejoin");
+
+        // Removing the file clears active bans on reload.
+        let _ = std::fs::remove_file(&path);
+        assert!(s.banlist.maybe_reload(4000));
+        assert!(!s.banlist.is_banned(bad_ip));
+    }
+
+    #[test]
+    fn lobby_chat_cooldown_is_two_seconds() {
+        use protocol::Message::*;
+        assert_eq!(CHAT_COOLDOWN_MS, 2_000);
+        let mut s = arena_with_max(2);
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let server_addr = s.socket.local_addr().unwrap();
+        s.join(700, client_addr, 1000, false);
+        let session = {
+            let c = s.clients[0].as_mut().unwrap();
+            let offer = submit(c, 1, 1000, 0, Hello(s.manifest));
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = Some(c.lobby.profile(Seat::Guest));
+            c.lobby.set_arena_roster(Some(ArenaRoster {
+                count: 1,
+                local_seat: 0,
+                ..ArenaRoster::EMPTY
+            }));
+            offer.session
+        };
+
+        let send_chat = |s: &Arena, seq: u32, text: &str| {
+            let mut pbuf = [0u8; protocol::MAX_PACKET];
+            let mut fbuf = [0u8; MAX_FRAME];
+            let chat = ChatText::from_str(text).unwrap();
+            let pkt = protocol::Packet {
+                session,
+                attempt: 700,
+                sequence: seq,
+                revision: s.clients[0].as_ref().unwrap().lobby.revision(),
+                message: SendChat(chat),
+            };
+            let payload = pkt.encode(&mut pbuf).unwrap();
+            let frame = encode_client(
+                &ClientMsg::Data {
+                    src_id: 700,
+                    dst_id: ID,
+                    payload,
+                },
+                &mut fbuf,
+            )
+            .unwrap();
+            client_sock.send_to(frame, server_addr).unwrap();
+        };
+
+        let deliver = |s: &mut Arena, seq: u32, now: u32, text: &str| {
+            send_chat(s, seq, text);
+            while s.clients[0].as_ref().unwrap().last < now {
+                s.receive(now, None).unwrap();
+                std::hint::spin_loop();
+            }
+        };
+
+        // 1st message accepted at t=2000.
+        deliver(&mut s, 3, 2000, "first");
+        assert_eq!(s.chat_seq, 1);
+
+        // 2nd message at t=3900 (1.9s later) rejected.
+        deliver(&mut s, 4, 3900, "too fast");
+        assert_eq!(s.chat_seq, 1);
+
+        // 3rd message at t=4000 (2.0s later) accepted.
+        deliver(&mut s, 5, 4000, "allowed");
+        assert_eq!(s.chat_seq, 2);
+        assert_eq!(s.chat_history[0].unwrap().text_str(), "FIRST");
+        assert_eq!(s.chat_history[1].unwrap().text_str(), "ALLOWED");
     }
 }
