@@ -168,6 +168,10 @@ impl<'a> Round<'a> {
         self.team_mask
     }
 
+    pub fn accolades(&self, winner: u8) -> [u8; MAX_PLAYERS] {
+        self.duel.compute_accolades(winner)
+    }
+
     pub fn pings(&self) -> [u16; MAX_PLAYERS] {
         self.pings
     }

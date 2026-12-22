@@ -46,6 +46,10 @@ impl MenuState {
         self.last_sfx = match effect {
             Effect::Moved | Effect::DraftChanged | Effect::TeamSwitched => MenuSfx::Cursor,
             Effect::VoteCast | Effect::ChatSent => MenuSfx::Forward,
+            Effect::KickVoted => {
+                self.set_status("KICK VOTE SENT");
+                MenuSfx::Forward
+            }
             Effect::OpenTypeChat => {
                 self.request_text(crate::TextField::LobbyChat);
                 return;

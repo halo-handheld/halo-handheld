@@ -107,6 +107,12 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::ShotgunFire => (&[r"sound\sfx\weapons\shotgun\fire", r"sound\sfx\weapons\pistol\fire"], false, false),
         SoundId::ShotgunReload => (&[r"sound\sfx\weapons\weapon_anims\shotgun_reload1_1", r"sound\sfx\weapons\pistol\reload"], false, false),
         SoundId::ActiveCamoPickup => (&[r"sound\sfx\ui\pickup_invis", r"sound\sfx\ui\pickup_dbl_shield"], false, false),
+        SoundId::RespawnCountdown => (&[r"sound\sfx\ui\countdown_for_respawn", r"sound\sfx\ui\countdown_timer"], false, false),
+        SoundId::PlayerRespawn => (&[r"sound\sfx\ui\player_respawn", r"sound\sfx\ui\countdown_timer_end"], false, false),
+        SoundId::MatchCountdown => (&[r"sound\sfx\ui\countdown_for_respawn", r"sound\sfx\ui\countdown_timer"], false, false),
+        SoundId::MatchCountdownEnd => (&[r"sound\sfx\ui\player_respawn", r"sound\sfx\ui\countdown_timer_end"], false, false),
+        SoundId::HitmarkerKill => (&[r"sound\sfx\ui\forward", r"sound\sfx\ui\pickup_dbl_time"], false, false),
+        SoundId::MedalChime => (&[r"sound\sfx\ui\hill_move", r"sound\sfx\ui\pickup_dbl_time", r"sound\sfx\ui\forward"], false, false),
     }
 }
 
@@ -448,8 +454,8 @@ pub fn cook_ui_audio_with_mp(map: &HaloMap, mp_map: Option<&HaloMap>) -> Result<
         (3, map, "sound\\sfx\\ui\\flag_failure"),
     ];
     if let Some(mp) = mp_map {
-        ui_sfx.push((4, mp, "sound\\sfx\\ui\\countdown_timer"));
-        ui_sfx.push((5, mp, "sound\\sfx\\ui\\countdown_timer_end"));
+        ui_sfx.push((4, mp, "sound\\sfx\\ui\\countdown_for_respawn"));
+        ui_sfx.push((5, mp, "sound\\sfx\\ui\\player_respawn"));
     }
     for (sid, src_map, query) in ui_sfx {
         let Some(snd) = extract_sound_by_name(src_map, query, false) else {

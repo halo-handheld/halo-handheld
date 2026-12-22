@@ -89,7 +89,8 @@ impl MenuState {
             TextField::PlayerName => {
                 if PlayerProfile::is_valid_input(s) {
                     let next = PlayerProfile::from_bytes(s.as_bytes(), self.profile.ffa_color)
-                        .with_helmet(self.profile.helmet);
+                        .with_helmet(self.profile.helmet)
+                        .with_visor(self.profile.visor_color);
                     if next.as_str() != self.profile.as_str() {
                         self.set_profile(next);
                         self.profile_dirty = true;

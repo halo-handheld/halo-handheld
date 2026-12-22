@@ -875,7 +875,8 @@ pub fn init_ui_audio() -> bool {
 
 /// Play one of the Bungie UI SFX:
 /// `0=cursor, 1=forward, 2=back, 3=flag_failure, 4=countdown_timer, 5=countdown_timer_end`.
-pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
+/// Trigger one of the authentic Halo CE UI sound effects (`packs/ui/sounds.hbnk`) at custom volume.
+pub fn play_ui_sfx_gain(sfx_id: u16, gain: f32, tick: u32) {
     let mut idx = sfx_id as usize;
     if idx >= UI_SFX_COUNT {
         return;
@@ -897,11 +898,12 @@ pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
         if end <= off {
             return;
         }
+        let g = gain.clamp(0.05, 1.0);
         spin_lock();
         let a = &mut *AUDIO.get();
         reserve_stream_voice_slots(a);
-        if let Some(vi) = a.allocator.allocate(SoundId::ShieldHit, SoundClass::UiShield, false, 0.85, 0.0, tick) {
-            let (lq, rq) = gain_pan_to_q15(0.85, 0.0);
+        if let Some(vi) = a.allocator.allocate(SoundId::ShieldHit, SoundClass::UiShield, false, g, 0.0, tick) {
+            let (lq, rq) = gain_pan_to_q15(g, 0.0);
             push_cmd_locked(VoiceCmd {
                 slot: vi as u8,
                 stop: false,
@@ -919,6 +921,71 @@ pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
             });
         }
         spin_unlock();
+    }
+}
+
+pub fn play_ui_sfx(sfx_id: u16, tick: u32) {
+    play_ui_sfx_gain(sfx_id, 0.85, tick);
+}
+
+/// Play authentic Halo CE hitmarker / shield-break / kill confirm audio using retail Halo CE SFX.
+pub fn play_hitmarker_sfx(kind: u8, tick: u32) {
+    match kind {
+        halo_sim::HITMARKER_HIT => {
+            // Crisp quiet Halo CE UI cursor tick for standard hits
+            play_ui_sfx_gain(0, 0.34, tick);
+        }
+        halo_sim::HITMARKER_SHIELD_BREAK => {
+            // Authentic Halo CE external shield pop (falls back to UI flag/alert chime if bank not loaded)
+            let played = unsafe {
+                spin_lock();
+                let a = &mut *AUDIO.get();
+                let sid = SoundId::ShieldPopExt as usize;
+                let ok = if sid < SoundId::COUNT && a.bank_len > 0 && a.entry_present[sid] {
+                    let entry = a.entries[sid];
+                    let off = entry.data_offset as usize;
+                    let end = off.saturating_add(entry.data_bytes as usize).min(a.bank_len);
+                    if end > off {
+                        reserve_stream_voice_slots(a);
+                        if let Some(vi) = a.allocator.allocate(SoundId::ShieldPopExt, SoundClass::UiShield, false, 0.78, 0.0, tick) {
+                            let (lq, rq) = gain_pan_to_q15(0.78, 0.0);
+                            push_cmd_locked(VoiceCmd {
+                                slot: vi as u8,
+                                stop: false,
+                                use_ui_bank: false,
+                                is_stream: false,
+                                is_looping: false,
+                                channels: entry.channels,
+                                stream_slot: 0,
+                                sound_id: entry.sound_id,
+                                stream_gen: 0,
+                                data_off: off,
+                                data_end: end,
+                                left_q15: lq,
+                                right_q15: rq,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                spin_unlock();
+                ok
+            };
+            if !played {
+                play_ui_sfx_gain(3, 0.55, tick);
+            }
+        }
+        halo_sim::HITMARKER_KILL => {
+            // Crisp authentic Halo CE forward confirm chime for kills!
+            play_ui_sfx_gain(1, 0.68, tick);
+        }
+        _ => {}
     }
 }
 

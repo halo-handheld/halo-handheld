@@ -335,91 +335,152 @@ pub unsafe fn draw_menu(
         }
         MenuScreen::PlayerProfile => {
             use pack_format::campaign::{
-                HELMET_COUNT, MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES,
-                PROFILE_EMBLEM_NAMES, PROFILE_HELMET_NAMES,
+                CAREER_WEAPON_COUNT, CAREER_WEAPON_NAMES, HELMET_COUNT, MP_COLOR_ABGR,
+                MP_COLOR_COUNT, MP_COLOR_NAMES, PROFILE_EMBLEM_NAMES, PROFILE_HELMET_NAMES,
+                VISOR_COLOR_ABGR, VISOR_COLOR_COUNT, VISOR_COLOR_NAMES,
             };
-            draw_screen_header("PLAYER PROFILE");
-
             let cidx = (menu.profile.ffa_color as usize) % MP_COLOR_COUNT;
             let hidx = (menu.profile.helmet as usize) % HELMET_COUNT;
+            let vidx = (menu.profile.visor_color as usize) % VISOR_COLOR_COUNT;
             let eidx = (menu.emblem as usize) % PROFILE_EMBLEM_NAMES.len();
             let armor_abgr = MP_COLOR_ABGR[cidx];
+            let visor_abgr = VISOR_COLOR_ABGR[vidx];
+            let (kd_w, kd_f) = menu.career.kd_hundredths();
 
-            // Left panel: Callsign + Default FFA Color + Helmet + Emblem + Save & Back
-            draw_halo_panel(16, 46, 290, 232);
-            let row_boxes: [(i16, i16); 5] = [
-                (50, 86),
-                (88, 118),
-                (120, 150),
-                (152, 182),
-                (186, 210),
-            ];
-            let (by0, by1) = row_boxes[menu.cursor.min(4)];
-            draw_selection_bar(22, by0, 284, by1);
+            if menu.profile_show_stats {
+                draw_screen_header("CAREER STATS");
+                draw_halo_panel(16, 46, 232, 236);
+                draw_text_small(28, 52, COL_HALO_GOLD, menu.profile.as_str());
+                let mut sbuf = StackBuf::<32>::new();
+                let draw_stat = |y: i16, label: &str, val: &str, vcol: u32| {
+                    draw_text_small(28, y, COL_HALO_HEADER, label);
+                    draw_text_small(142, y, vcol, val);
+                };
+                sbuf.clear();
+                let _ = write!(sbuf, "{}", menu.career.kills);
+                draw_stat(74, "KILLS", sbuf.as_str(), COL_HALO_SEL_TEXT);
+                sbuf.clear();
+                let _ = write!(sbuf, "{}", menu.career.deaths);
+                draw_stat(94, "DEATHS", sbuf.as_str(), COL_HALO_TEXT);
+                sbuf.clear();
+                let _ = write!(sbuf, "{}.{:02}", kd_w, kd_f);
+                draw_stat(114, "K/D RATIO", sbuf.as_str(), COL_HALO_GOLD);
+                sbuf.clear();
+                let _ = write!(sbuf, "{}", menu.career.wins);
+                draw_stat(134, "WINS", sbuf.as_str(), COL_HALO_SEL_TEXT);
+                sbuf.clear();
+                let _ = write!(sbuf, "{}", menu.career.matches);
+                draw_stat(154, "MATCHES", sbuf.as_str(), COL_HALO_TEXT);
+                sbuf.clear();
+                let _ = write!(sbuf, "{}", menu.career.best_spree);
+                draw_stat(174, "BEST SPREE", sbuf.as_str(), COL_HALO_GOLD);
+                draw_text_small(28, 196, COL_HALO_HEADER, "FAVORITE WEAPON");
+                draw_text_small(28, 212, COL_HALO_SEL_TEXT, menu.career.favorite_weapon_name());
 
-            // Row 0: Callsign / Player Name
-            draw_text_small(30, 53, COL_HALO_HEADER, "PLAYER NAME");
-            let name = menu.profile.as_str();
-            let name_col = if menu.cursor == 0 { COL_HALO_GOLD } else { COL_HALO_TEXT };
-            if measure_text(name, true) <= 250 {
-                draw_text_large(30, 66, name_col, name);
+                // Right panel: lifetime kills by weapon
+                draw_halo_panel(242, 46, 466, 236);
+                draw_text_small(254, 52, COL_HALO_HEADER, "WEAPON KILLS");
+                for wi in 0..CAREER_WEAPON_COUNT {
+                    let y = 74 + (wi as i16) * 19;
+                    draw_text_small(254, y, COL_HALO_TEXT, CAREER_WEAPON_NAMES[wi]);
+                    sbuf.clear();
+                    let _ = write!(sbuf, "{}", menu.career.weapon_kills[wi]);
+                    let kcol = if menu.career.weapon_kills[wi] > 0 { COL_HALO_GOLD } else { COL_HALO_MUTED };
+                    draw_text_small(414, y, kcol, sbuf.as_str());
+                }
+
+                draw_text_small(18, 250, COL_HALO_MUTED, "[SQUARE] / [O] BACK TO PLAYER PROFILE");
             } else {
-                draw_text_small(30, 68, name_col, name);
+                draw_screen_header("PLAYER PROFILE");
+
+                // Left panel: Callsign + Armor Color + Helmet + Visor Color + Emblem + Save & Back
+                draw_halo_panel(16, 46, 290, 236);
+                let row_boxes: [(i16, i16); 6] = [
+                    (49, 76),
+                    (78, 106),
+                    (108, 134),
+                    (136, 164),
+                    (166, 192),
+                    (195, 215),
+                ];
+                let (by0, by1) = row_boxes[menu.cursor.min(5)];
+                draw_selection_bar(22, by0, 284, by1);
+
+                // Row 0: Callsign / Player Name
+                draw_text_small(30, 51, COL_HALO_HEADER, "PLAYER NAME");
+                let name = menu.profile.as_str();
+                let name_col = if menu.cursor == 0 { COL_HALO_GOLD } else { COL_HALO_TEXT };
+                draw_text_small(30, 63, name_col, name);
+
+                // Row 1: Default FFA Armor Color
+                let col_lbl = if menu.cursor == 1 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_small(30, 80, COL_HALO_HEADER, "ARMOR COLOR");
+                begin_2d();
+                draw_rect(30, 95, 48, 103, 0xFFFF_FFFF);
+                draw_rect(32, 97, 46, 101, armor_abgr);
+                end_2d();
+                let mut cbuf = StackBuf::<24>::new();
+                let _ = write!(cbuf, "< {} >", MP_COLOR_NAMES[cidx]);
+                draw_text_small(56, 93, if menu.cursor == 1 { COL_HALO_GOLD } else { col_lbl }, cbuf.as_str());
+
+                // Row 2: Helmet (Stock Halo CE Mark V + 7 custom Halo 3-inspired silhouettes)
+                let hlm_lbl = if menu.cursor == 2 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_small(30, 110, COL_HALO_HEADER, "HELMET");
+                let mut hbuf = StackBuf::<24>::new();
+                let _ = write!(hbuf, "< {} >", PROFILE_HELMET_NAMES[hidx]);
+                draw_text_small(30, 122, if menu.cursor == 2 { COL_HALO_GOLD } else { hlm_lbl }, hbuf.as_str());
+
+                // Row 3: Visor Color (6 metallic polarized visor tints for ALL 8 helmets!)
+                let vis_lbl = if menu.cursor == 3 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_small(30, 138, COL_HALO_HEADER, "VISOR COLOR");
+                begin_2d();
+                draw_rect(30, 153, 48, 161, 0xFFFF_FFFF);
+                draw_rect(32, 155, 46, 159, visor_abgr);
+                end_2d();
+                let mut vbuf = StackBuf::<24>::new();
+                let _ = write!(vbuf, "< {} >", VISOR_COLOR_NAMES[vidx]);
+                draw_text_small(56, 151, if menu.cursor == 3 { COL_HALO_GOLD } else { vis_lbl }, vbuf.as_str());
+
+                // Row 4: Emblem
+                let emb_lbl = if menu.cursor == 4 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_small(30, 168, COL_HALO_HEADER, "EMBLEM");
+                let mut ebuf = StackBuf::<24>::new();
+                let _ = write!(ebuf, "< {} >", PROFILE_EMBLEM_NAMES[eidx]);
+                draw_text_small(30, 180, if menu.cursor == 4 { COL_HALO_GOLD } else { emb_lbl }, ebuf.as_str());
+
+                // Row 5: Save & Back
+                let back_col = if menu.cursor == 5 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                draw_text_small(30, 199, back_col, "SAVE & BACK");
+
+                if !menu.status_str().is_empty() {
+                    draw_text_small(30, 220, COL_HALO_GOLD, menu.status_str());
+                }
+
+                // Right panel: Live 3D Rotating Spartan Preview + Emblem Badge & Compact Career Bar
+                draw_halo_panel(298, 46, 466, 236);
+                draw_text_small(308, 50, COL_HALO_HEADER, "SPARTAN PREVIEW");
+                begin_2d();
+                // Subtle dark studio stage for the live 3D Spartan viewport (304..460, 66..184)
+                draw_rect(304, 66, 460, 184, 0xD812_0C06);
+                draw_rect(304, 66, 460, 68, armor_abgr);
+                draw_rect(304, 182, 460, 184, (armor_abgr & 0x00FF_FFFF) | 0x9000_0000);
+                // Emblem badge tucked cleanly in top-right corner of preview stage
+                draw_profile_emblem(446, 80, 10, eidx as u8, armor_abgr);
+                end_2d();
+                let pw = measure_text(name, false);
+                draw_text_small(382 - pw / 2, 188, COL_HALO_SEL_TEXT, name);
+                let mut abuf = StackBuf::<36>::new();
+                let _ = write!(abuf, "{} / {}", PROFILE_HELMET_NAMES[hidx], VISOR_COLOR_NAMES[vidx]);
+                let aw = measure_text(abuf.as_str(), false);
+                draw_text_small((382 - aw / 2).max(304), 202, visor_abgr, abuf.as_str());
+                let mut kbuf = StackBuf::<36>::new();
+                let _ = write!(kbuf, "K:{} W:{} KD:{}.{:02}", menu.career.kills, menu.career.wins, kd_w, kd_f);
+                let kw = measure_text(kbuf.as_str(), false);
+                draw_text_small((382 - kw / 2).max(304), 216, COL_HALO_MUTED, kbuf.as_str());
+
+                let footer = "[X] EDIT  [L/R] CHANGE  [SQ] STATS  [TRI] PRESET  [O] BACK";
+                draw_text_small(12, 250, COL_HALO_MUTED, footer);
             }
-
-            // Row 1: Default FFA Armor Color
-            let col_lbl = if menu.cursor == 1 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_small(30, 90, COL_HALO_HEADER, "DEFAULT FFA COLOR");
-            begin_2d();
-            draw_rect(30, 103, 52, 114, 0xFFFF_FFFF);
-            draw_rect(32, 105, 50, 112, armor_abgr);
-            end_2d();
-            let mut cbuf = StackBuf::<24>::new();
-            let _ = write!(cbuf, "< {} >", MP_COLOR_NAMES[cidx]);
-            draw_text_small(60, 103, if menu.cursor == 1 { COL_HALO_GOLD } else { col_lbl }, cbuf.as_str());
-
-            // Row 2: Helmet (Stock Halo CE Mark V + 7 custom Halo 3-inspired silhouettes)
-            let hlm_lbl = if menu.cursor == 2 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_small(30, 122, COL_HALO_HEADER, "HELMET");
-            let mut hbuf = StackBuf::<24>::new();
-            let _ = write!(hbuf, "< {} >", PROFILE_HELMET_NAMES[hidx]);
-            draw_text_small(30, 135, if menu.cursor == 2 { COL_HALO_GOLD } else { hlm_lbl }, hbuf.as_str());
-
-            // Row 3: Emblem
-            let emb_lbl = if menu.cursor == 3 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_small(30, 154, COL_HALO_HEADER, "EMBLEM");
-            let mut ebuf = StackBuf::<24>::new();
-            let _ = write!(ebuf, "< {} >", PROFILE_EMBLEM_NAMES[eidx]);
-            draw_text_small(30, 167, if menu.cursor == 3 { COL_HALO_GOLD } else { emb_lbl }, ebuf.as_str());
-
-            // Row 4: Save & Back
-            let back_col = if menu.cursor == 4 { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
-            draw_text_large(30, 190, back_col, "SAVE & BACK");
-
-            if !menu.status_str().is_empty() {
-                draw_text_small(30, 215, COL_HALO_GOLD, menu.status_str());
-            }
-
-            // Right panel: Live 3D Rotating Spartan Preview + Emblem Badge & Callsign
-            draw_halo_panel(298, 46, 466, 232);
-            draw_text_small(308, 50, COL_HALO_HEADER, "SPARTAN PREVIEW");
-            begin_2d();
-            // Subtle dark studio stage for the live 3D Spartan viewport (304..460, 68..194)
-            draw_rect(304, 68, 460, 194, 0xD812_0C06);
-            draw_rect(304, 68, 460, 70, armor_abgr);
-            draw_rect(304, 192, 460, 194, (armor_abgr & 0x00FF_FFFF) | 0x9000_0000);
-            // Emblem badge tucked cleanly in top-right corner of preview stage
-            draw_profile_emblem(446, 82, 10, eidx as u8, armor_abgr);
-            end_2d();
-            let pw = measure_text(name, false);
-            draw_text_small(382 - pw / 2, 199, COL_HALO_SEL_TEXT, name);
-            let mut abuf = StackBuf::<32>::new();
-            let _ = write!(abuf, "{} / {}", PROFILE_HELMET_NAMES[hidx], MP_COLOR_NAMES[cidx]);
-            let aw = measure_text(abuf.as_str(), false);
-            draw_text_small((382 - aw / 2).max(304), 214, armor_abgr, abuf.as_str());
-
-            let footer = "[X] EDIT / SELECT   [L/R] CHANGE   [TRI] PRESET   [O] BACK";
-            draw_text_small(18, 250, COL_HALO_MUTED, footer);
         }
         MenuScreen::MultiplayerSelect => {
             use pack_format::campaign::{

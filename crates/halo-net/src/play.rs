@@ -156,6 +156,13 @@ impl Inventory {
     }
 }
 
+/// Optional 4-bit kill-style flags packed into the high nibble of `Shots::last_kind`
+/// (`last_kind & 0x0F` holds the weapon subtype `0..=7`).
+pub const KILL_FLAG_HEADSHOT: u8 = 0x10;
+pub const KILL_FLAG_STICKY: u8 = 0x20;
+pub const KILL_FLAG_BACKSMACK: u8 = 0x40;
+pub const KILL_FLAG_SPLATTER: u8 = 0x80;
+
 /// Wrapping per-seat totals. A fresh snapshot can report a hit even when
 /// another shot missed or the active item changed before the next send.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,7 +427,7 @@ impl RemotePlayer {
             p.health == 0.0 && p.respawn.is_none()
         };
         if !valid_kind(p.active_weapon_kind)
-            || !valid_kind(p.shots.last_kind)
+            || !valid_kind(p.shots.last_kind & 0x0F)
             || p.melee_cooldown > 20
             || p.throw_anim_ticks > 15
             || p.reload_timer > 125
@@ -623,7 +630,7 @@ fn word(bytes: &[u8], i: usize) -> u32 {
 
 impl Player {
     pub fn valid_equipment(&self) -> bool {
-        self.inventory.valid() && self.pickup.valid() && valid_kind(self.shots.last_kind)
+        self.inventory.valid() && self.pickup.valid() && valid_kind(self.shots.last_kind & 0x0F)
             && self.fire_cooldown <= 32 && self.reload_timer <= 125 && self.fire_anim_ticks <= 14
             && self.hit_flash_ticks <= 22 && self.shield_depleted_ticks <= 52
     }

@@ -461,6 +461,8 @@ pub struct MpMatchConfig {
     pub team2_color: u8,
     /// Local player's selected helmet (`0` = Mark V, `1..=7` = custom Halo 3-inspired).
     pub player_helmet: u8,
+    /// Local player's selected visor tint (`0` = Gold default, `1..6` = Silver/Cyan/Crimson/Emerald/Cobalt).
+    pub player_visor: u8,
 }
 
 impl MpMatchConfig {
@@ -473,6 +475,7 @@ impl MpMatchConfig {
         team1_color: 0, // Red
         team2_color: 1, // Blue
         player_helmet: 0,
+        player_visor: 0,
     };
 
     pub fn is_mp_mission(mission_id: u8) -> bool {
@@ -533,6 +536,35 @@ pub const PROFILE_HELMET_NAMES: [&str; HELMET_COUNT] = [
     "CQB",
     "SECURITY",
     "SCOUT",
+];
+
+/// 6 selectable Spartan visor tints (`0 = Gold` classic Halo CE default).
+pub const VISOR_COLOR_COUNT: usize = 6;
+pub const VISOR_COLOR_NAMES: [&str; VISOR_COLOR_COUNT] = [
+    "GOLD",
+    "SILVER",
+    "CYAN",
+    "CRIMSON",
+    "EMERALD",
+    "COBALT",
+];
+/// Linear RGB base multipliers for visor CLUT/material tinting (`[R, G, B]` in `0..=255`).
+pub const VISOR_COLOR_RGB: [[u8; 3]; VISOR_COLOR_COUNT] = [
+    [255, 198, 56],  // 0: Gold (Halo CE classic)
+    [224, 230, 238], // 1: Silver
+    [60, 235, 255],  // 2: Cyan
+    [238, 48, 48],   // 3: Crimson
+    [64, 224, 96],   // 4: Emerald
+    [52, 128, 255],  // 5: Cobalt
+];
+/// PSP `0xAABBGGRR` UI swatch colors for the Visor Color Picker.
+pub const VISOR_COLOR_ABGR: [u32; VISOR_COLOR_COUNT] = [
+    0xFF38_C6FF, // Gold
+    0xFFEE_E6E0, // Silver
+    0xFFFF_EB3C, // Cyan
+    0xFF30_30EE, // Crimson
+    0xFF60_E040, // Emerald
+    0xFFFF_8034, // Cobalt
 ];
 
 /// Preset Spartan emblem names for Phase 6 profile customization.
@@ -610,6 +642,8 @@ pub struct PlayerProfile {
     pub ffa_color: u8,
     /// Spartan helmet ID (`0 = Stock CE Mark V`, `1..=7 = custom Halo 3-inspired`).
     pub helmet: u8,
+    /// Spartan visor tint (`0 = Gold`, `1..=5 = Silver/Cyan/Crimson/Emerald/Cobalt`).
+    pub visor_color: u8,
 }
 
 impl PlayerProfile {
@@ -618,6 +652,7 @@ impl PlayerProfile {
         name_len: 7,
         ffa_color: 0, // Red
         helmet: 0,    // Mark V
+        visor_color: 0,
     };
 
     pub const GUEST_DEFAULT: Self = Self {
@@ -625,11 +660,18 @@ impl PlayerProfile {
         name_len: 8,
         ffa_color: 1, // Blue
         helmet: 0,    // Mark V
+        visor_color: 0,
     };
 
     /// Return a copy of this profile with a sanitized helmet index (`0..HELMET_COUNT`).
     pub const fn with_helmet(mut self, helmet: u8) -> Self {
         self.helmet = helmet % (HELMET_COUNT as u8);
+        self
+    }
+
+    /// Return a copy of this profile with a sanitized visor color index (`0..VISOR_COLOR_COUNT`).
+    pub const fn with_visor(mut self, visor: u8) -> Self {
+        self.visor_color = visor % (VISOR_COLOR_COUNT as u8);
         self
     }
 
@@ -700,7 +742,7 @@ impl PlayerProfile {
         if n == 0 {
             return Self { ffa_color: color, ..Self::DEFAULT };
         }
-        Self { name: cleaned, name_len: n as u8, ffa_color: color, helmet: 0 }
+        Self { name: cleaned, name_len: n as u8, ffa_color: color, helmet: 0, visor_color: 0 }
     }
 
     pub fn from_str_with_color(s: &str, ffa_color: u8) -> Self {
@@ -712,27 +754,32 @@ impl PlayerProfile {
         core::str::from_utf8(&self.name[..len]).unwrap_or("SPARTAN")
     }
 
-    /// Fixed 14-byte wire layout: 12 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)` + `helmet` (`0..8`).
+    /// Fixed 14-byte wire layout: 12 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)`
+    /// + `(helmet & 0x0F) | ((visor_color & 0x0F) << 4)`.
     pub fn to_wire(self) -> [u8; 14] {
         let mut out = [0u8; 14];
         let len = (self.name_len as usize).min(PROFILE_NAME_MAX);
         out[..len].copy_from_slice(&self.name[..len]);
         let color = self.ffa_color % (MP_COLOR_COUNT as u8);
         out[12] = (color & 0x0F) | ((len as u8) << 4);
-        out[13] = self.helmet % (HELMET_COUNT as u8);
+        let helmet = self.helmet % (HELMET_COUNT as u8);
+        let visor = self.visor_color % (VISOR_COLOR_COUNT as u8);
+        out[13] = (helmet & 0x0F) | ((visor & 0x0F) << 4);
         out
     }
 
-    /// Strict wire decoder: rejects invalid length, color, helmet, trailing garbage, or invalid UTF-8/chars.
+    /// Strict wire decoder: rejects invalid length, color, helmet, visor, trailing garbage, or invalid UTF-8/chars.
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 14 {
             return None;
         }
-        let helmet = bytes[13];
-        if helmet as usize >= HELMET_COUNT {
+        let packed = bytes[13];
+        let helmet = packed & 0x0F;
+        let visor = packed >> 4;
+        if helmet as usize >= HELMET_COUNT || visor as usize >= VISOR_COLOR_COUNT {
             return None;
         }
-        Self::from_wire_v1(&bytes[..13]).map(|p| p.with_helmet(helmet))
+        Self::from_wire_v1(&bytes[..13]).map(|p| p.with_helmet(helmet).with_visor(visor))
     }
 
     fn from_wire_v1(bytes: &[u8]) -> Option<Self> {
@@ -759,7 +806,7 @@ impl PlayerProfile {
         }
         let mut name = [0u8; PROFILE_NAME_MAX];
         name[..len].copy_from_slice(&bytes[..len]);
-        Some(Self { name, name_len: len as u8, ffa_color: color, helmet: 0 })
+        Some(Self { name, name_len: len as u8, ffa_color: color, helmet: 0, visor_color: 0 })
     }
 
     /// Encode to a 24-byte checksummed `PROFILE.BIN` file (backward-compatible with reserved bytes).
@@ -801,7 +848,9 @@ impl PlayerProfile {
             return None;
         }
         let mut profile = Self::from_wire_v1(&bytes[5..18])?;
-        profile.helmet = bytes[19] % (HELMET_COUNT as u8);
+        let packed = bytes[19];
+        profile.helmet = (packed & 0x0F) % (HELMET_COUNT as u8);
+        profile.visor_color = (packed >> 4) % (VISOR_COLOR_COUNT as u8);
         let emblem = bytes[18] % (PROFILE_EMBLEM_NAMES.len() as u8);
         Some((profile, emblem))
     }
@@ -810,6 +859,150 @@ impl PlayerProfile {
 impl Default for PlayerProfile {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// Magic header for `ms0:/PSP/GAME/HALO/STATS.BIN` (persistent local career statistics).
+pub const STATS_FILE_MAGIC: [u8; 4] = *b"HCS1";
+pub const STATS_FILE_VERSION: u8 = 1;
+pub const STATS_FILE_SIZE: usize = 64;
+pub const CAREER_WEAPON_COUNT: usize = 8;
+
+/// Short uppercase display names matching `WeaponKind` indices `0..8`.
+pub const CAREER_WEAPON_NAMES: [&str; CAREER_WEAPON_COUNT] = [
+    "ASSAULT RIFLE",
+    "M6D PISTOL",
+    "PLASMA RIFLE",
+    "PLASMA PISTOL",
+    "SNIPER RIFLE",
+    "NEEDLER",
+    "ROCKETS",
+    "M90 SHOTGUN",
+];
+
+/// Locally persisted player career statistics shown in Player Profile (`STATS.BIN`, 64 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CareerStats {
+    pub kills: u32,
+    pub deaths: u32,
+    pub wins: u32,
+    pub matches: u32,
+    pub best_spree: u16,
+    pub weapon_kills: [u32; CAREER_WEAPON_COUNT],
+}
+
+impl CareerStats {
+    pub const ZERO: Self = Self {
+        kills: 0,
+        deaths: 0,
+        wins: 0,
+        matches: 0,
+        best_spree: 0,
+        weapon_kills: [0; CAREER_WEAPON_COUNT],
+    };
+
+    /// Accumulate one finished match into lifetime career stats.
+    pub fn record_match(
+        &mut self,
+        kills: u16,
+        deaths: u16,
+        won: bool,
+        best_spree: u16,
+        weapon_kills: &[u16; CAREER_WEAPON_COUNT],
+    ) {
+        self.kills = self.kills.saturating_add(kills as u32);
+        self.deaths = self.deaths.saturating_add(deaths as u32);
+        if won {
+            self.wins = self.wins.saturating_add(1);
+        }
+        self.matches = self.matches.saturating_add(1);
+        if best_spree > self.best_spree {
+            self.best_spree = best_spree;
+        }
+        for i in 0..CAREER_WEAPON_COUNT {
+            self.weapon_kills[i] = self.weapon_kills[i].saturating_add(weapon_kills[i] as u32);
+        }
+    }
+
+    /// Return `(whole, hundredths)` K/D ratio (e.g., `15 kills / 10 deaths -> (1, 50)`).
+    /// When `deaths == 0`, returns `(kills, 0)`.
+    pub const fn kd_hundredths(&self) -> (u32, u32) {
+        if self.deaths == 0 {
+            (self.kills, 0)
+        } else {
+            let scaled = ((self.kills as u64) * 100) / (self.deaths as u64);
+            ((scaled / 100) as u32, (scaled % 100) as u32)
+        }
+    }
+
+    /// Return the player's most-used weapon by lifetime kills, or `"NONE"` if zero weapon kills recorded.
+    pub fn favorite_weapon_name(&self) -> &'static str {
+        let mut best_i = 0usize;
+        let mut best_k = 0u32;
+        for (i, &k) in self.weapon_kills.iter().enumerate() {
+            if k > best_k {
+                best_k = k;
+                best_i = i;
+            }
+        }
+        if best_k == 0 {
+            "NONE"
+        } else {
+            CAREER_WEAPON_NAMES[best_i]
+        }
+    }
+
+    /// Encode to fixed 64-byte checksummed `STATS.BIN`.
+    pub fn encode_file(&self) -> [u8; STATS_FILE_SIZE] {
+        let mut out = [0u8; STATS_FILE_SIZE];
+        out[0..4].copy_from_slice(&STATS_FILE_MAGIC);
+        out[4] = STATS_FILE_VERSION;
+        out[6..8].copy_from_slice(&self.best_spree.to_le_bytes());
+        out[8..12].copy_from_slice(&self.kills.to_le_bytes());
+        out[12..16].copy_from_slice(&self.deaths.to_le_bytes());
+        out[16..20].copy_from_slice(&self.wins.to_le_bytes());
+        out[20..24].copy_from_slice(&self.matches.to_le_bytes());
+        for i in 0..CAREER_WEAPON_COUNT {
+            let off = 24 + i * 4;
+            out[off..off + 4].copy_from_slice(&self.weapon_kills[i].to_le_bytes());
+        }
+        // Bytes 56..60 reserved (0); bytes 60..64 FNV-1a checksum.
+        let crc = fnv1a_32(&out[0..60]);
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decode and validate a 64-byte `STATS.BIN` buffer.
+    pub fn decode_file(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < STATS_FILE_SIZE {
+            return None;
+        }
+        if bytes[0..4] != STATS_FILE_MAGIC || bytes[4] != STATS_FILE_VERSION {
+            return None;
+        }
+        let expected = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+        if fnv1a_32(&bytes[0..60]) != expected {
+            return None;
+        }
+        let u32_le = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let mut weapon_kills = [0u32; CAREER_WEAPON_COUNT];
+        for i in 0..CAREER_WEAPON_COUNT {
+            weapon_kills[i] = u32_le(24 + i * 4);
+        }
+        Some(Self {
+            kills: u32_le(8),
+            deaths: u32_le(12),
+            wins: u32_le(16),
+            matches: u32_le(20),
+            best_spree: u16::from_le_bytes([bytes[6], bytes[7]]),
+            weapon_kills,
+        })
+    }
+}
+
+impl Default for CareerStats {
+    fn default() -> Self {
+        Self::ZERO
     }
 }
 
@@ -860,19 +1053,44 @@ mod profile_tests {
             assert_eq!(PlayerProfile::decode_file(&f), Some(prof));
         }
 
-        // Helmet selection round-trips cleanly through wire (14B) & PROFILE.BIN (byte 19).
+        // Helmet + visor selection round-trip cleanly through wire (14B) & PROFILE.BIN (byte 19).
         for h in 0..(HELMET_COUNT as u8) {
-            let prof = PlayerProfile::from_bytes(b"NOBLE SIX", 3).with_helmet(h);
+            let v = h % (VISOR_COLOR_COUNT as u8);
+            let prof = PlayerProfile::from_bytes(b"NOBLE SIX", 3).with_helmet(h).with_visor(v);
             assert_eq!(prof.helmet, h);
+            assert_eq!(prof.visor_color, v);
             let w = prof.to_wire();
             assert_eq!(w.len(), 14);
             assert_eq!(PlayerProfile::from_wire(&w), Some(prof));
             let f = prof.encode_file_with_emblem(4);
             assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((prof, 4)));
         }
-        // Invalid helmet id on the wire is rejected.
+        // Invalid helmet or visor id on the wire is rejected.
         let mut bad_w = p.to_wire();
         bad_w[13] = HELMET_COUNT as u8;
         assert_eq!(PlayerProfile::from_wire(&bad_w), None);
+        bad_w[13] = (VISOR_COLOR_COUNT as u8) << 4;
+        assert_eq!(PlayerProfile::from_wire(&bad_w), None);
+    }
+
+    #[test]
+    fn career_stats_round_trip_and_queries() {
+        let mut st = CareerStats::ZERO;
+        assert_eq!(st.favorite_weapon_name(), "NONE");
+        assert_eq!(st.kd_hundredths(), (0, 0));
+        let mut wk = [0u16; CAREER_WEAPON_COUNT];
+        wk[1] = 12; // M6D Pistol
+        wk[7] = 5;  // M90 Shotgun
+        st.record_match(17, 10, true, 7, &wk);
+        assert_eq!(st.kd_hundredths(), (1, 70));
+        assert_eq!(st.favorite_weapon_name(), "M6D PISTOL");
+        assert_eq!(st.wins, 1);
+        assert_eq!(st.matches, 1);
+        assert_eq!(st.best_spree, 7);
+        let bytes = st.encode_file();
+        assert_eq!(CareerStats::decode_file(&bytes), Some(st));
+        let mut corrupted = bytes;
+        corrupted[10] ^= 0xFF;
+        assert_eq!(CareerStats::decode_file(&corrupted), None);
     }
 }

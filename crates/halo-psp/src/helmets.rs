@@ -15,6 +15,8 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+use pack_format::campaign::{VISOR_COLOR_COUNT, VISOR_COLOR_RGB};
 use psp::sys::{
     self, BlendFactor, BlendOp, ClutPixelFormat, GuPrimitive, GuState, GuTexWrapMode, LightMode,
     MatrixMode, MipmapLevel, ScePspFMatrix4, TextureColorComponent, TextureEffect, TextureFilter,
@@ -25,6 +27,48 @@ use psp::sys::{
 struct AlignedHelmets([u8; include_bytes!("../assets/helmets.bin").len()]);
 
 static HELMETS_BIN: AlignedHelmets = AlignedHelmets(*include_bytes!("../assets/helmets.bin"));
+
+/// Static 16-byte-aligned recolored visor CLUTs for all `VISOR_COLOR_COUNT` visor tints.
+/// Initialized once from the baked Gold visor CLUT luminance and flushed via D-cache writeback
+/// (`real-hw-gotchas.md` §1a: zero mid-frame VRAM writes!).
+#[repr(C, align(16))]
+struct AlignedVisorCluts([[u32; 256]; VISOR_COLOR_COUNT]);
+
+static mut VISOR_CLUTS: AlignedVisorCluts = AlignedVisorCluts([[0; 256]; VISOR_COLOR_COUNT]);
+static VISOR_CLUTS_READY: AtomicBool = AtomicBool::new(false);
+
+unsafe fn ensure_visor_cluts(hdr: HelmetHeader) {
+    if VISOR_CLUTS_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let src = HELMETS_BIN.0.as_ptr().add(hdr.visor_clut_off) as *const u32;
+    let dst_all = (&raw mut VISOR_CLUTS.0) as *mut [[u32; 256]; VISOR_COLOR_COUNT];
+    for v in 0..VISOR_COLOR_COUNT {
+        let [tr, tg, tb] = VISOR_COLOR_RGB[v];
+        for i in 0..256 {
+            let abgr = ptr::read_unaligned(src.add(i));
+            if v == 0 {
+                (*dst_all)[v][i] = abgr;
+            } else {
+                let r = (abgr & 0xFF) as u32;
+                let g = ((abgr >> 8) & 0xFF) as u32;
+                let b = ((abgr >> 16) & 0xFF) as u32;
+                let a = abgr & 0xFF00_0000;
+                // Extract polarized visor luminance (boosted slightly so bright specular facets stay crisp).
+                let lum = ((r * 77 + g * 150 + b * 29) >> 8).min(255);
+                let nr = ((lum * (tr as u32) * 290) >> 16).min(255);
+                let ng = ((lum * (tg as u32) * 290) >> 16).min(255);
+                let nb = ((lum * (tb as u32) * 290) >> 16).min(255);
+                (*dst_all)[v][i] = a | (nb << 16) | (ng << 8) | nr;
+            }
+        }
+    }
+    sys::sceKernelDcacheWritebackRange(
+        dst_all as *const c_void,
+        core::mem::size_of::<AlignedVisorCluts>() as u32,
+    );
+    VISOR_CLUTS_READY.store(true, Ordering::Release);
+}
 
 const MAGIC: [u8; 4] = *b"HLM1";
 const HEADER_SIZE: usize = 64;
@@ -131,6 +175,7 @@ pub fn helmet_extent() -> f32 {
 pub unsafe fn draw_helmet(
     helmet_id: u8,
     team_clut: u8,
+    visor_color: u8,
     model_mat: &ScePspFMatrix4,
     camo_alpha: u8,
     tex_changes: &mut u32,
@@ -139,6 +184,10 @@ pub unsafe fn draw_helmet(
     let Some(ent) = parse_entry(hdr, helmet_id) else { return 0 };
     let base = HELMETS_BIN.0.as_ptr();
     let clut_i = (team_clut as usize).min(ARMOR_CLUT_COUNT - 1);
+    let visor_i = (visor_color as usize) % VISOR_COLOR_COUNT;
+    if visor_i > 0 {
+        ensure_visor_cluts(hdr);
+    }
 
     if camo_alpha > 0 {
         let ca = camo_alpha as u32;
@@ -200,7 +249,12 @@ pub unsafe fn draw_helmet(
         sys::sceGuLightMode(LightMode::SeparateSpecularColor);
         sys::sceGuSpecular(13.0);
         sys::sceGuModelColor(0x0000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x00A8_A8A8);
-        let visor_clut_ptr = base.add(hdr.visor_clut_off) as *const c_void;
+        let visor_clut_ptr = if visor_i > 0 {
+            let tbl = (&raw const VISOR_CLUTS.0) as *const [[u32; 256]; VISOR_COLOR_COUNT];
+            (*tbl)[visor_i].as_ptr() as *const c_void
+        } else {
+            base.add(hdr.visor_clut_off) as *const c_void
+        };
         let visor_tex_ptr = base.add(hdr.visor_tex_off) as *const c_void;
         sys::sceGuClutLoad(32, visor_clut_ptr);
         sys::sceGuTexImage(MipmapLevel::None, 128, 128, 128, visor_tex_ptr);

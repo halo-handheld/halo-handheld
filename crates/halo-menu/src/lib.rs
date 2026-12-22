@@ -165,6 +165,9 @@ pub struct MenuState {
     pub emblem: u8,
     text_request: Option<TextField>,
     pub profile_dirty: bool,
+    pub career: pack_format::campaign::CareerStats,
+    pub career_dirty: bool,
+    pub profile_show_stats: bool,
     pub has_checkpoint: bool,
     pub campaign_locked: bool,
     pub awaiting_remap: Option<Action>,
@@ -202,6 +205,9 @@ impl MenuState {
             emblem: 0,
             text_request: None,
             profile_dirty: false,
+            career: pack_format::campaign::CareerStats::ZERO,
+            career_dirty: false,
+            profile_show_stats: false,
             has_checkpoint,
             campaign_locked: CAMPAIGN_LOCKED,
             awaiting_remap: None,
@@ -219,6 +225,7 @@ impl MenuState {
     pub fn set_profile(&mut self, profile: PlayerProfile) {
         self.profile = profile;
         self.mp_config.player_helmet = profile.helmet;
+        self.mp_config.player_visor = profile.visor_color;
     }
 
     pub fn lobby(&self) -> Option<&lobby::Lobby> {
@@ -320,7 +327,7 @@ impl MenuState {
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
             MenuScreen::DedicatedServer => 3,
-            MenuScreen::PlayerProfile => 5,
+            MenuScreen::PlayerProfile => 6,
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 5,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
@@ -537,7 +544,11 @@ impl MenuState {
             }
             MenuScreen::DedicatedServer | MenuScreen::AdHocLobby => {} // handled before the generic menu cursor
             MenuScreen::MultiplayerHome => {
-                if confirm && self.cursor == 1 && !back {
+                if (pressed & btn::SQUARE) != 0 && self.server.browser.enabled && !back {
+                    self.screen = MenuScreen::DedicatedServer;
+                    self.cursor = 0;
+                    self.open_quick_join();
+                } else if confirm && self.cursor == 1 && !back {
                     self.screen = MenuScreen::DedicatedServer;
                     self.cursor = 0;
                     if self.server.browser.enabled {
@@ -556,6 +567,7 @@ impl MenuState {
                 } else if confirm && self.cursor == 4 {
                     self.screen = MenuScreen::PlayerProfile;
                     self.cursor = 0;
+                    self.profile_show_stats = false;
                     self.last_sfx = MenuSfx::Forward;
                 } else if pressed & btn::CROSS != 0 {
                     match self.cursor {
@@ -573,11 +585,23 @@ impl MenuState {
                 }
             }
             MenuScreen::PlayerProfile => {
-                if back || (confirm && self.cursor == 4) {
+                if (pressed & btn::SQUARE) != 0 {
+                    self.profile_show_stats = !self.profile_show_stats;
+                    self.last_sfx = MenuSfx::Cursor;
+                } else if back {
+                    if self.profile_show_stats {
+                        self.profile_show_stats = false;
+                        self.last_sfx = MenuSfx::Back;
+                    } else {
+                        self.screen = MenuScreen::MultiplayerHome;
+                        self.cursor = 4;
+                        self.last_sfx = MenuSfx::Back;
+                    }
+                } else if confirm && self.cursor == 5 && !self.profile_show_stats {
                     self.screen = MenuScreen::MultiplayerHome;
                     self.cursor = 4;
                     self.last_sfx = MenuSfx::Back;
-                } else {
+                } else if !self.profile_show_stats {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
                     match self.cursor {
                         0 if confirm => {
@@ -593,7 +617,8 @@ impl MenuState {
                                 PROFILE_NAME_PRESETS[pi],
                                 self.profile.ffa_color,
                             )
-                            .with_helmet(self.profile.helmet);
+                            .with_helmet(self.profile.helmet)
+                            .with_visor(self.profile.visor_color);
                             self.set_profile(next);
                             self.profile_dirty = true;
                             self.set_status("PRESET NAME APPLIED");
@@ -621,6 +646,16 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         3 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
+                            let vcnt = pack_format::campaign::VISOR_COLOR_COUNT as i32;
+                            let v = ((self.profile.visor_color as i32) + step).rem_euclid(vcnt) as u8;
+                            self.profile.visor_color = v;
+                            self.mp_config.player_visor = v;
+                            self.profile_dirty = true;
+                            self.set_status("VISOR COLOR UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        4 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let cnt = pack_format::campaign::PROFILE_EMBLEM_NAMES.len() as i32;
                             self.emblem = ((self.emblem as i32) + step).rem_euclid(cnt) as u8;

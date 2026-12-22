@@ -12,14 +12,24 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
+*Target next cut: `ALPHA 1.2.0` (`SIMULATION_REVISION = 17`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
 
 ### Bug fixes:
+- Fixed Player Profile swatch & compact stats caption spacing so color swatches and the Spartan Preview stats line sit cleanly inside their panel borders.
 
 ### New features:
-- Added hot-reloadable `--banlist <path>` IP blocklist support to `halo-server` (supports IPv4/IPv6, blank lines, and `#` comments; reloads automatically without restarting lobbies and immediately kicks newly banned connected clients). No wire or simulation revision change.
+- **Quick Join:** Added one-button Quick Join (`[L]` in Server Browser and `[SQUARE]` on Multiplayer Home) that automatically joins the busiest open compatible server with an installed map.
+- **Vote-to-Kick:** Added majority lobby Vote-to-Kick (`>= active/2 + 1`, requiring 3+ players) with live `[SERVER]` chat notifications and a 60-second IP rejoin cooldown (`Message::VoteKick`, wire tag `18`).
+- **Expanded Lobby Quick-Chat:** Expanded lobby quick-chat presets from 8 to 14 (`READY UP!`, `GG!`, `NICE SHOT!`, `REMATCH?`, `WAIT 1 MIN`, `SWITCH TEAMS?`, `FLAG!`, `ONE MORE!`, `HOLD ON`, `GOOD LUCK!`, `CHANGE MAP?`, `GULCH NEXT?`, `WATCH OUT!`, `THANKS!`) with a scrollable 2-column picker.
+- **3-Tier Hitmarkers & Authentic Halo CE Audio:** Added 3-tier reticle hitmarkers (standard hit, shield break, crimson double-spoke kill) backed by authentic Halo CE retail audio (`ui/cursor`, `ShieldPopExt`, `ui/forward`), plus authentic Halo CE respawn and match countdown audio (`sound\sfx\ui\countdown_for_respawn` & `sound\sfx\ui\player_respawn`).
+- **5 New Multiplayer Medals:** Added `FIRST STRIKE`, `HEADSHOT`, `STICKY`, `BACKSMACK`, and `SPLATTER` with 18×18 octagonal HUD badges, callout banners, and authentic Halo CE `ui/hill_move` chime across Local Practice and Online Multiplayer (kill-context flags packed in high nibble of `Shots::last_kind`, zero extra MTU bytes).
+- **Visor Color Picker:** Added 6 selectable polarized visor tints (`GOLD`, `SILVER`, `CYAN`, `CRIMSON`, `EMERALD`, `COBALT`) in Player Profile for all 8 helmets (Stock Mark V + 7 custom helmets), rendered live in 3D Profile Preview and 3P gameplay, persisted in `PROFILE.BIN`, and synced over the wire (packed in high nibble of helmet byte, zero extra wire bytes).
+- **Career Stats (`STATS.BIN`):** Added locally persisted player career tracking (`Kills`, `Deaths`, `K/D`, `Wins`, `Matches`, `Best Spree`, `Favorite Weapon`, and per-weapon kill breakdown) shown in Player Profile (compact bar + `[SQUARE]` full Career Stats screen).
+- **Post-Match MVP Accolades:** Added server-computed unique match badges (`MVP`, `SHARPSHOOTER`, `DEMOLITION`, `ASSASSIN`, `ROADKILL`, `UNSTOPPABLE`, `SURVIVOR`, `PACIFIST`) displayed in the `AWARD` column of the Post-Game Carnage Report (`CarnageStats` wire tag `13`).
+- Added hot-reloadable `--banlist <path>` IP blocklist support to `halo-server` (supports IPv4/IPv6, blank lines, and `#` comments; reloads automatically without restarting lobbies and immediately kicks newly banned connected clients).
 
 ### Improvements:
-- Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds). No wire or simulation revision change.
+- Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds).
 - Updated `README.md` and `docs/HOW_TO_BUILD.md` for the simplified `--cook-only` + prebuilt `EBOOT.PBP` setup flow, Chill Out map requirement, PSP-2000/3000 (`ms0:`), PSP Go (`ef0:`), CategoryLite, and `--banlist` flag.
 - Replaced a live VPS IP literal in `deploy/monitoring/test_halo_metrics_agent.py` with RFC 5737 documentation IP `198.51.100.10`.
 

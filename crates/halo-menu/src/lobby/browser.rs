@@ -15,6 +15,8 @@ pub struct Browser {
     pub open: bool,
     pub refresh: bool,
     pub favorites_dirty: bool,
+    /// When true, automatically joins the busiest open compatible server as soon as scan finds one.
+    pub quick_join_pending: bool,
     pub scan: Scan,
     pub notice: Option<&'static str>,
     focus: Option<SocketAddrV4>,
@@ -27,6 +29,7 @@ impl Browser {
         open: false,
         refresh: false,
         favorites_dirty: false,
+        quick_join_pending: false,
         scan: Scan::NEW,
         notice: None,
         focus: None,
@@ -49,6 +52,32 @@ impl Browser {
     }
     fn selected(&self) -> Option<Row> {
         self.rows().find(|r| Some(r.address) == self.focus).copied()
+    }
+
+    /// Pick the busiest open compatible server with an installed map.
+    /// Ranking: highest active player count -> lowest ping -> favorite -> first seen.
+    pub fn best_quick_join(&self, installed_mask: u16) -> Option<Row> {
+        let mut best: Option<Row> = None;
+        for &r in self.scan.rows() {
+            if !r.joinable() || (installed_mask & r.info.map.mask()) == 0 {
+                continue;
+            }
+            let r_fav = self.scan.favorites.contains(&Some(r.address));
+            let r_ping = r.ping.unwrap_or(u16::MAX);
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    let b_fav = self.scan.favorites.contains(&Some(b.address));
+                    let b_ping = b.ping.unwrap_or(u16::MAX);
+                    (r.info.players, core::cmp::Reverse(r_ping), r_fav)
+                        > (b.info.players, core::cmp::Reverse(b_ping), b_fav)
+                }
+            };
+            if better {
+                best = Some(r);
+            }
+        }
+        best
     }
     fn favorite(&mut self, addr: SocketAddrV4) -> bool {
         let f = &mut self.scan.favorites;
@@ -119,15 +148,20 @@ impl MenuState {
         self.last_sfx = MenuSfx::Cursor;
         if pressed & btn::CIRCLE != 0 {
             b.open = false;
+            b.quick_join_pending = false;
             self.screen = crate::MenuScreen::MultiplayerHome;
             self.cursor = 1;
             self.status_ticks = 0;
             self.last_sfx = MenuSfx::Back;
         } else if pressed & btn::SELECT != 0 {
             b.open = false;
+            b.quick_join_pending = false;
             self.last_sfx = MenuSfx::Back;
         } else if pressed & btn::SQUARE != 0 {
+            b.quick_join_pending = false;
             b.start();
+        } else if pressed & btn::L != 0 {
+            self.quick_join_now();
         } else if pressed & btn::TRIANGLE != 0 {
             loop {
                 b.filter = (b.filter + 1) % (REGIONS.len() + 2);
@@ -168,6 +202,7 @@ impl MenuState {
                 return;
             }
             b.open = false;
+            b.quick_join_pending = false;
             self.server.endpoint.ip = row.address.ip().octets();
             self.server.endpoint.port = row.address.port();
             self.status_ticks = 0;
@@ -179,8 +214,57 @@ impl MenuState {
     pub(crate) fn open_browser(&mut self) {
         self.status_ticks = 0;
         self.server.browser.filter = 0;
+        self.server.browser.quick_join_pending = false;
         self.server.browser.start();
         self.last_sfx = MenuSfx::Forward;
+    }
+    pub(crate) fn open_quick_join(&mut self) {
+        self.status_ticks = 0;
+        self.server.browser.filter = 0;
+        self.server.browser.start();
+        self.server.browser.quick_join_pending = true;
+        self.set_status("QUICK JOINING BUSIEST SERVER...");
+        self.last_sfx = MenuSfx::Forward;
+    }
+    /// Join the busiest open compatible server immediately if available.
+    pub fn quick_join_now(&mut self) -> bool {
+        if self.network.is_none() {
+            self.last_sfx = MenuSfx::Error;
+            self.set_status("NETWORKING UNAVAILABLE");
+            return false;
+        }
+        let Some(row) = self.server.browser.best_quick_join(self.installed_missions_mask) else {
+            self.last_sfx = MenuSfx::Error;
+            self.set_status("NO OPEN COMPATIBLE SERVERS");
+            return false;
+        };
+        self.server.browser.open = false;
+        self.server.browser.quick_join_pending = false;
+        self.server.endpoint.ip = row.address.ip().octets();
+        self.server.endpoint.port = row.address.port();
+        self.status_ticks = 0;
+        self.begin_network(false);
+        true
+    }
+    /// Called by the PSP browser pump after polling directory/pings: once the scan finishes
+    /// (or finds an open server with live players), auto-joins when `quick_join_pending` is set.
+    pub fn poll_quick_join(&mut self) -> bool {
+        if !self.server.browser.open || !self.server.browser.quick_join_pending {
+            return false;
+        }
+        if let Some(best) = self.server.browser.best_quick_join(self.installed_missions_mask) {
+            // Wait for scan to finish so we always pick the truly busiest server, unless already finished.
+            if !self.server.browser.scan.searching || best.info.players > 0 && best.ping.is_some() {
+                return self.quick_join_now();
+            }
+            return false;
+        }
+        if !self.server.browser.scan.searching {
+            self.server.browser.quick_join_pending = false;
+            self.set_status("NO OPEN COMPATIBLE SERVERS");
+            self.last_sfx = MenuSfx::Error;
+        }
+        false
     }
 }
 
@@ -313,7 +397,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         24,
         215,
         Label,
-        "[TRIANGLE] FILTER    [R] FAVORITE    [SQUARE] REFRESH",
+        "[L] QUICK JOIN   [TRI] FILTER   [R] FAV   [SQ] REFRESH",
     ));
     let mut ubuf = [0u8; 40];
     if let Some((_req, banner)) = b.format_update_notice(&mut ubuf) {
@@ -321,5 +405,82 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         draw(Column(200, 245, 268, Gold, banner));
     } else {
         draw(Text(24, 245, HeaderInk, "[SELECT] DIRECT IP   [O] BACK"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+    use halo_net::{
+        directory::{encode, Info, Message, MAX_PACKET},
+        lobby::{GAME_VERSION, SIMULATION_REVISION},
+    };
+
+    #[test]
+    fn quick_join_picks_busiest_open_compatible_server_with_installed_map() {
+        let mut b = Browser::NEW;
+        let master = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 250), 27450);
+        b.scan.master = Some(master);
+        let mk = |ip_last: u8, players: u8, capacity: u8, open: bool, map: Map| {
+            (
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, ip_last), 27400),
+                Info {
+                    name: *b"TEST SERVER     ",
+                    region: 1,
+                    map,
+                    players,
+                    capacity,
+                    team: false,
+                    playing: false,
+                    open,
+                    minimum: GAME_VERSION,
+                    simulation: SIMULATION_REVISION,
+                },
+            )
+        };
+        let entries = [
+            (mk(1, 6, 6, true, Map::BloodGulch), 15u32),  // full -> skipped
+            (mk(2, 0, 6, true, Map::BattleCreek), 20u32), // 0 players
+            (mk(3, 4, 6, true, Map::ChillOut), 70u32),    // 4 players, 70ms
+            (mk(4, 4, 6, true, Map::HangEmHigh), 35u32),  // 4 players, 35ms (BEST)
+            (mk(5, 5, 6, false, Map::BloodGulch), 10u32), // locked -> skipped
+        ];
+        let mut pkt = [0u8; MAX_PACKET];
+        let mut query_id = None;
+        b.scan.tick(1000, |_, bytes| {
+            if let Some((id, Message::Query)) = halo_net::directory::decode(bytes) {
+                query_id = Some(id);
+            }
+        });
+        let list = halo_net::directory::encode_list(
+            &mut pkt,
+            query_id.unwrap(),
+            entries.iter().map(|(e, _)| *e),
+        );
+        b.scan.receive(1000, master, list);
+        let mut pings: [(SocketAddrV4, u64); 8] = [(master, 0); 8];
+        let mut pcnt = 0usize;
+        b.scan.tick(1000, |dst, bytes| {
+            if let Some((id, Message::Ping)) = halo_net::directory::decode(bytes) {
+                if pcnt < pings.len() {
+                    pings[pcnt] = (dst, id);
+                    pcnt += 1;
+                }
+            }
+        });
+        for &(dst, pid) in &pings[..pcnt] {
+            if let Some(((_, info), rtt)) = entries.iter().find(|((a, _), _)| *a == dst) {
+                let pong = encode(&mut pkt, pid, Message::Pong(*info));
+                b.scan.receive(1000 + *rtt, dst, pong);
+            }
+        }
+
+        let picked = b.best_quick_join(u16::MAX).unwrap();
+        assert_eq!(picked.address.ip().octets()[3], 4);
+
+        let no_hangem = u16::MAX & !Map::HangEmHigh.mask();
+        let picked2 = b.best_quick_join(no_hangem).unwrap();
+        assert_eq!(picked2.address.ip().octets()[3], 3);
     }
 }

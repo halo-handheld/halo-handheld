@@ -954,6 +954,39 @@ fn save_profile_bin(profile: pack_format::campaign::PlayerProfile, emblem: u8) {
     }
 }
 
+fn load_stats_bin() -> pack_format::campaign::CareerStats {
+    use pack_format::campaign::{CareerStats, STATS_FILE_SIZE};
+    unsafe {
+        let fd = paths::open_app_file("stats.bin", IoOpenFlags::RD_ONLY, 0o777);
+        if fd.0 >= 0 {
+            let mut raw = [0u8; STATS_FILE_SIZE];
+            let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
+            sys::sceIoClose(fd);
+            if n as usize == STATS_FILE_SIZE {
+                if let Some(st) = CareerStats::decode_file(&raw) {
+                    return st;
+                }
+            }
+        }
+    }
+    CareerStats::ZERO
+}
+
+fn save_stats_bin(stats: pack_format::campaign::CareerStats) {
+    let raw = stats.encode_file();
+    unsafe {
+        let fd = paths::open_app_file(
+            "stats.bin",
+            IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC,
+            0o777,
+        );
+        if fd.0 >= 0 {
+            sys::sceIoWrite(fd, raw.as_ptr() as *const c_void, raw.len());
+            sys::sceIoClose(fd);
+        }
+    }
+}
+
 fn apply_controls_to_world(world: &mut World, cfg: &ControlsConfig) {
     world.controls = cfg.table;
     world.aim_assist_mode = cfg.aim_assist;
@@ -1523,6 +1556,7 @@ unsafe fn psp_main_inner() {
     let (loaded_profile, loaded_emblem) = load_profile_bin();
     menu.set_profile(loaded_profile);
     menu.emblem = loaded_emblem;
+    menu.career = load_stats_bin();
     hud::set_mp_profiles(loaded_profile, None);
     hud::set_mp_local_emblem(loaded_emblem);
     // Exclusive to the main thread for this game lifetime. Keep card scratch
@@ -1733,6 +1767,10 @@ unsafe fn psp_main_inner() {
             hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
             hud::set_mp_local_emblem(menu.emblem);
         }
+        if menu.career_dirty {
+            menu.career_dirty = false;
+            save_stats_bin(menu.career);
+        }
         // CP-6: Lazy-load MP Spartan shared.hpak cleanly between frames when opening PlayerProfile.
         if menu.screen == MenuScreen::PlayerProfile
             && !shared_assets.has_spartan()
@@ -1908,8 +1946,13 @@ unsafe fn psp_main_inner() {
                                     last_arena_roster = Some(ar);
                                     duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
                                     duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
+                                    duel.set_arena_visors(core::array::from_fn(|i| ar.slots[i].visor_color));
                                     hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                                 }
+                            }
+                            let hm_sfx = duel.take_hitmarker_audio();
+                            if hm_sfx != halo_sim::HITMARKER_NONE {
+                                audio::play_hitmarker_sfx(hm_sfx, frame_idx);
                             }
                             let dw = duel.world();
                             let pl = dw.player();
@@ -1949,8 +1992,32 @@ unsafe fn psp_main_inner() {
                         draw_fb_parity = !draw_fb_parity;
                         ge_in_flight = false;
                     }
-                    if let mp_session::DuelSession::Playing { duel, .. } = &duel_session {
+                    if let mp_session::DuelSession::Playing { duel, ticket, .. } = &duel_session {
                         inet::trace_mp_net(duel.net_stats(), "complete");
+                        if msg == Some("ROUND COMPLETE") {
+                            let dw = duel.world();
+                            let local_seat = duel.local_seat();
+                            let pb = &dw.bipeds[local_seat.min(halo_sim::MAX_BIPEDS - 1)];
+                            let won = menu.lobby().is_some_and(|r| {
+                                if let Some(cs) = r.carnage() {
+                                    if r.rules().mode == pack_format::campaign::MpMode::TeamSlayer {
+                                        cs.winner == cs.team(local_seat)
+                                    } else {
+                                        cs.winner as usize == local_seat
+                                    }
+                                } else if let Some(ar) = r.arena_roster() {
+                                    if r.rules().mode == pack_format::campaign::MpMode::TeamSlayer {
+                                        ar.last_winner == ar.team(local_seat)
+                                    } else {
+                                        ar.last_winner as usize == local_seat
+                                    }
+                                } else {
+                                    r.last_result().is_some_and(|res| res.winner == ticket.seat)
+                                }
+                            });
+                            menu.career.record_match(pb.kills, pb.deaths, won, pb.best_spree, &pb.weapon_kills);
+                            menu.career_dirty = true;
+                        }
                     }
                     duel_session = mp_session::DuelSession::Idle;
                     last_duel_phase = None;
@@ -1985,6 +2052,7 @@ unsafe fn psp_main_inner() {
             }
             if !menu.server.browser.open || boot_mem.full_40mb || boot_mem.is_net_compact() {
                 browser.frame(&mut menu, now_ms);
+                menu.poll_quick_join();
             }
             if previous_screen != MenuScreen::AdHocLobby
                 && menu.screen == MenuScreen::AdHocLobby
@@ -2155,6 +2223,7 @@ unsafe fn psp_main_inner() {
                             last_arena_roster = Some(ar);
                             duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
                             duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
+                            duel.set_arena_visors(core::array::from_fn(|i| ar.slots[i].visor_color));
                             hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                         } else {
                             last_arena_roster = None;
@@ -2419,8 +2488,26 @@ unsafe fn psp_main_inner() {
             if !harness_mode && !menu.is_open() && record_input_flag {
                 rec_inp_push(pad_tick);
             }
+            let prev_mp_winner = world.mp_winner;
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer_with_col(Some(col_world));
+            if prev_mp_winner < 0 && world.mp_winner >= 0
+                && pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+            {
+                let pb = &world.bipeds[world.player_index];
+                let won = if world.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
+                    world.mp_winner as u8 == pb.team
+                } else {
+                    world.mp_winner as usize == world.player_index
+                };
+                menu.career.record_match(pb.kills, pb.deaths, won, pb.best_spree, &pb.weapon_kills);
+                menu.career_dirty = true;
+            }
+            if world.hitmarker_audio_pending != halo_sim::HITMARKER_NONE {
+                let hm_sfx = world.hitmarker_audio_pending;
+                world.hitmarker_audio_pending = halo_sim::HITMARKER_NONE;
+                audio::play_hitmarker_sfx(hm_sfx, frame_idx);
+            }
             if world.mp_round_restarted {
                 prop_renderer::reload_map_pickups(world);
             }
@@ -4609,13 +4696,14 @@ unsafe fn psp_main_inner() {
                     world.script_vm.mission_ticks,
                     if !world.hs_vm.objective_str().is_empty() { world.hs_vm.objective_str() } else { world.script_vm.current_objective_text() },
                 );
-                if menu.screen == MenuScreen::PlayerProfile {
+                if menu.screen == MenuScreen::PlayerProfile && !menu.profile_show_stats {
                     profile_preview_ticks = profile_preview_ticks.wrapping_add(1);
                     let prev_yaw = 0.35 + (profile_preview_ticks as f32) * 0.024;
                     let prev_phase = (profile_preview_ticks as f32) * (1.0 / 30.0);
                     triangles_drawn += shared_assets.draw_profile_spartan_preview(
                         menu.profile.ffa_color,
                         menu.profile.helmet,
+                        menu.profile.visor_color,
                         prev_yaw,
                         prev_phase,
                         &mut texture_changes,

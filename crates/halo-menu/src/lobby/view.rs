@@ -118,7 +118,16 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     };
     draw(Panel(42, 193, 438, 227));
     draw(Text(57, 202, Gold, hint));
-    draw(Text(43, 247, Muted, "[X] SELECT    [O] BACK"));
+    draw(Text(
+        43,
+        247,
+        Muted,
+        if menu.server.browser.enabled {
+            "[X] SELECT    [SQUARE] QUICK JOIN    [O] BACK"
+        } else {
+            "[X] SELECT    [O] BACK"
+        },
+    ));
 }
 
 fn push_utf8_prefix(dst: &mut [u8], n: &mut usize, src: &str, max_bytes: usize) {
@@ -286,17 +295,54 @@ fn chat_composer(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut
     }
     draw(Text(38, 73, if cur == 0 { Selected } else { Gold }, "TYPE MESSAGE..."));
     draw(Text(344, 73, if cur == 0 { Selected } else { Ink::Header }, "[X] KEYBOARD"));
-    for (idx, preset) in LOBBY_CHAT_PRESETS.iter().enumerate() {
-        let row = (idx / 2) as i16;
-        let col = (idx % 2) as i16;
-        let x0 = if col == 0 { 28 } else { 244 };
-        let x1 = if col == 0 { 236 } else { 452 };
-        let y = 95 + row * 19;
-        let active = cur == idx + 1;
-        if active {
-            draw(Focus(x0, y - 2, x1, y + 15));
+    let total_rows = LOBBY_CHAT_PRESETS.len().div_ceil(2);
+    let visible_rows = 4usize;
+    let cur_row = if cur == 0 { 0 } else { (cur - 1) / 2 };
+    let scroll_row = cur_row.saturating_sub(visible_rows - 1).min(total_rows.saturating_sub(visible_rows));
+    for vis_r in 0..visible_rows {
+        let abs_r = scroll_row + vis_r;
+        for col in 0..2usize {
+            let idx = abs_r * 2 + col;
+            if idx >= LOBBY_CHAT_PRESETS.len() {
+                continue;
+            }
+            let x0 = if col == 0 { 28 } else { 244 };
+            let x1 = if col == 0 { 236 } else { 452 };
+            let y = 95 + (vis_r as i16) * 19;
+            let active = cur == idx + 1;
+            if active {
+                draw(Focus(x0, y - 2, x1, y + 15));
+            }
+            draw(Text(x0 + 10, y, if active { Selected } else { Label }, LOBBY_CHAT_PRESETS[idx]));
         }
-        draw(Text(x0 + 10, y, if active { Selected } else { Label }, preset));
+    }
+}
+
+fn kick_picker(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
+    draw_lobby_top_bar(room, net, draw);
+    draw(Panel(20, 66, 460, 176));
+    draw(Text(30, 70, Gold, "VOTE TO KICK PLAYER (REQUIRES MAJORITY)"));
+    let Some(ar) = room.arena_roster() else { return };
+    let mut row_i = 0usize;
+    for seat in 0..(ar.count as usize).min(super::MAX_ARENA_PLAYERS) {
+        if seat == ar.local_seat as usize {
+            continue;
+        }
+        let y = 90 + (row_i as i16) * 17;
+        let active = row_i == c.kick_cursor();
+        if active {
+            draw(Focus(28, y - 2, 452, y + 14));
+        }
+        draw(Text(
+            38,
+            y,
+            if active { Selected } else { Label },
+            ar.slots[seat].as_str(),
+        ));
+        if active {
+            draw(Text(340, y, Gold, "[X] VOTE KICK"));
+        }
+        row_i += 1;
     }
 }
 
@@ -401,8 +447,11 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
 
     let playable = net.is_some_and(|n| n.playable);
     draw(Panel(295, 66, 460, 176));
-    for (i, row) in c.rows().iter().copied().enumerate() {
-        let y = 72 + i as i16 * 20;
+    let rows = c.rows();
+    let row_step: i16 = if rows.len() >= 6 { 17 } else { 20 };
+    let row_top: i16 = if rows.len() >= 6 { 70 } else { 72 };
+    for (i, row) in rows.iter().copied().enumerate() {
+        let y = row_top + i as i16 * row_step;
         let label = match row {
             Row::Ready if room.is_ready(c.seat()) => "UNREADY",
             Row::Ready => "READY",
@@ -427,6 +476,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
                 }
             }
             Row::Chat => "CHAT",
+            Row::Kick => "VOTE KICK",
             Row::Bots if c.limits().is_some_and(|m| !m.capabilities.bots) => "BOTS   OFF",
             Row::Bots if r.bots == Bots::Off => "BOTS   < OFF >",
             Row::Bots => "BOTS   < ON >",
@@ -538,12 +588,12 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Text(320, 51, Ink::Header, map_name(r)));
 
     draw(Panel(20, 78, 460, 212));
-    draw(Text(30, 84, Ink::Header, "#"));
-    draw(Text(54, 84, Ink::Header, "PLAYER"));
-    draw(Text(214, 84, Ink::Header, if team_mode { "TEAM" } else { "MODE" }));
-    draw(Text(294, 84, Ink::Header, "K"));
-    draw(Text(346, 84, Ink::Header, "D"));
-    draw(Text(402, 84, Ink::Header, "+/-"));
+    draw(Text(28, 84, Ink::Header, "#"));
+    draw(Text(48, 84, Ink::Header, "PLAYER"));
+    draw(Text(184, 84, Ink::Header, "AWARD"));
+    draw(Text(314, 84, Ink::Header, "K"));
+    draw(Text(360, 84, Ink::Header, "D"));
+    draw(Text(408, 84, Ink::Header, "+/-"));
 
     let order = st.sorted_seats();
     let n = (st.count as usize).min(6);
@@ -556,19 +606,24 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
             draw(Focus(26, y - 2, 454, y + 14));
         }
         let rk = [b'1' + rank as u8];
-        draw(Text(30, y, if is_me { Gold } else { Muted }, core::str::from_utf8(&rk).unwrap_or("")));
+        draw(Text(28, y, if is_me { Gold } else { Muted }, core::str::from_utf8(&rk).unwrap_or("")));
         let pname = roster_opt
             .as_ref()
             .map_or("PLAYER", |ar| ar.slots[seat].as_str());
-        draw(Text(54, y, if is_me { Selected } else { Label }, pname));
-        let tlabel = if team_mode {
-            if st.team(seat) == 1 { "BLUE" } else { "RED" }
+        let mut tnbuf = [0u8; 20];
+        let shown_name = if team_mode {
+            format_team_name(&mut tnbuf, pname, st.team(seat))
         } else {
-            "FFA"
+            pname
         };
-        draw(Text(214, y, Muted, tlabel));
-        draw(Text(294, y, Label, crate::text::decimal(st.kills[seat], &mut nbuf)));
-        draw(Text(346, y, Label, crate::text::decimal(st.deaths[seat], &mut nbuf)));
+        draw(Column(48, y, 130, if is_me { Selected } else { Label }, shown_name));
+        let award = super::accolade_label(st.accolades[seat]);
+        if !award.is_empty() {
+            let a_ink = if st.accolades[seat] == super::ACCOLADE_MVP { Gold } else { Ink::Header };
+            draw(Column(184, y, 124, a_ink, award));
+        }
+        draw(Text(314, y, Label, crate::text::decimal(st.kills[seat], &mut nbuf)));
+        draw(Text(360, y, Label, crate::text::decimal(st.deaths[seat], &mut nbuf)));
         let diff = st.kills[seat] as i32 - st.deaths[seat] as i32;
         let mut dbuf = [0u8; 8];
         let dtxt = {
@@ -586,7 +641,7 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
             core::str::from_utf8(&dbuf[..idx]).unwrap_or("0")
         };
         let dcol = if diff > 0 { Ink::Good } else if diff < 0 { Ink::Slow } else { Muted };
-        draw(Text(402, y, dcol, dtxt));
+        draw(Text(408, y, dcol, dtxt));
     }
 
     draw(Panel(20, 218, 460, 240));
@@ -670,6 +725,12 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             chat_composer(state, c, menu.network.as_ref(), &mut draw);
             draw_chat_panel(menu, state, c, "SELECT A MESSAGE OR TYPE CUSTOM", &mut draw);
             draw(Text(23, 247, Muted, "[X] SEND    [D-PAD] PICK    [O] BACK"));
+            return;
+        }
+        Page::Kick => {
+            kick_picker(state, c, menu.network.as_ref(), &mut draw);
+            draw_chat_panel(menu, state, c, "SELECT A PLAYER TO VOTE KICK", &mut draw);
+            draw(Text(23, 247, Muted, "[X] VOTE KICK    [UP/DOWN] PICK    [O] BACK"));
             return;
         }
         Page::Room => {
@@ -920,6 +981,7 @@ mod arena_tests {
             team_mask: 0,
             kills: [8, 15, 0, 0, 0, 0],
             deaths: [15, 8, 0, 0, 0, 0],
+            accolades: [crate::lobby::ACCOLADE_ASSASSIN, crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0],
         };
         room.set_carnage(stats);
         assert_eq!(&stats.sorted_seats()[..2], &[1, 0]);
@@ -931,14 +993,16 @@ mod arena_tests {
         assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Carnage);
         let mut saw_title = false;
         let mut saw_plus = false;
+        let mut saw_mvp = false;
         draw_frontend(&menu, |cmd| {
             match cmd {
                 Draw::Header(s) if s.contains("POST-GAME CARNAGE REPORT") => saw_title = true,
                 Draw::Text(_, _, _, s) if s == "+7" => saw_plus = true,
+                Draw::Column(_, _, _, _, s) if s == "MVP" => saw_mvp = true,
                 _ => {}
             }
         });
-        assert!(saw_title && saw_plus);
+        assert!(saw_title && saw_plus && saw_mvp);
 
         // Press CROSS to dismiss back to lobby room.
         menu.update_lobby(InputTick { buttons: halo_sim::controls::btn::CROSS, ..InputTick::default() });
@@ -989,7 +1053,7 @@ mod arena_tests {
         menu.update_lobby(InputTick { buttons: btn::CROSS, ..InputTick::default() });
         assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
         let preset = menu.room.as_mut().unwrap().0.take_chat_request().unwrap();
-        assert_eq!(preset.as_str(), "GOOD GAME!");
+        assert_eq!(preset.as_str(), "GG!");
 
         // Push a received chat message and verify Draw::ChatLine renders it cleanly.
         let msg = LobbyChat::from_profile(

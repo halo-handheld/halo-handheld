@@ -237,6 +237,7 @@ struct BipedRunMeta {
     shield_phase: f32,
     camo_alpha: u8,
     helmet: u8,
+    visor_color: u8,
     head_mat: ScePspFMatrix4,
 }
 
@@ -249,6 +250,7 @@ impl BipedRunMeta {
         shield_phase: 0.0,
         camo_alpha: 0,
         helmet: 0,
+        visor_color: 0,
         head_mat: IDENT_PSP_MAT,
     };
 }
@@ -3239,6 +3241,7 @@ impl SharedAssets {
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                     camo_alpha,
                     helmet: custom_helmet,
+                    visor_color: b.visor_color,
                     head_mat: IDENT_PSP_MAT,
                 };
 
@@ -3524,6 +3527,13 @@ impl SharedAssets {
                             if is_cyborg_visor_part && rm.helmet > 0 {
                                 continue;
                             }
+                            let tint_stock_visor = is_cyborg_visor_part && rm.helmet == 0 && rm.visor_color > 0;
+                            if tint_stock_visor {
+                                let vi = (rm.visor_color as usize) % pack_format::campaign::VISOR_COLOR_COUNT;
+                                let env_abgr = pack_format::campaign::VISOR_COLOR_ABGR[vi];
+                                sys::sceGuTexEnvColor(env_abgr);
+                                sys::sceGuTexFunc(TextureEffect::Blend, TextureColorComponent::Rgba);
+                            }
                             if rm.camo_alpha > 0 {
                                 let ca = rm.camo_alpha as u32;
                                 let inv = (255u32).saturating_sub(ca);
@@ -3547,6 +3557,9 @@ impl SharedAssets {
                                 vptr,
                             );
                             tris += pt_tris;
+                            if tint_stock_visor {
+                                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+                            }
                             if rm.camo_alpha > 0 {
                                 sys::sceGuDepthMask(0);
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
@@ -3628,6 +3641,7 @@ impl SharedAssets {
                         tris += crate::helmets::draw_helmet(
                             rm.helmet,
                             key_clut,
+                            rm.visor_color,
                             &rm.head_mat,
                             rm.camo_alpha,
                             tex_changes,
@@ -4942,6 +4956,7 @@ impl SharedAssets {
         &self,
         armor_color: u8,
         helmet: u8,
+        visor_color: u8,
         yaw: f32,
         phase: f32,
         tex_changes: &mut u32,
@@ -5053,12 +5068,12 @@ impl SharedAssets {
                 collapsed_head_bone_matrix(head_local.pos, m.center, inv_m_scale);
         }
 
-        // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 68..194).
-        sys::sceGuScissor(304, 68, 460, 194);
+        // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 66..184).
+        sys::sceGuScissor(304, 66, 460, 184);
         sys::sceGuDepthMask(0);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(sys::ClearBuffer::DEPTH_BUFFER_BIT);
-        sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 131, 156, 126);
+        sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 125, 156, 118);
 
         sys::sceGuEnable(GuState::DepthTest);
         sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
@@ -5158,6 +5173,15 @@ impl SharedAssets {
             } else {
                 sys::sceGuDisable(GuState::Blend);
             }
+            let is_stock_visor = !use_custom_helmet
+                && visor_color > 0
+                && part.bone_count == 1
+                && part.bones[0] == CYBORG_HEAD_NODE as u8;
+            if is_stock_visor {
+                let vi = (visor_color as usize) % pack_format::campaign::VISOR_COLOR_COUNT;
+                sys::sceGuTexEnvColor(pack_format::campaign::VISOR_COLOR_ABGR[vi]);
+                sys::sceGuTexFunc(TextureEffect::Blend, TextureColorComponent::Rgba);
+            }
             self.bind_texture(bytes, textures, part.texture_index, team_clut, &mut bound_tex, tex_changes);
             let norm_flag = if has_normals { VertexType::NORMAL_8BIT } else { VertexType::empty() };
             if (part.flags & PART_FLAG_SKINNED) != 0 && has_anim_pose {
@@ -5202,6 +5226,9 @@ impl SharedAssets {
                 );
                 tris += (verts.len() / 3) as u32;
             }
+            if is_stock_visor {
+                sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            }
         }
 
         if lit_on {
@@ -5215,7 +5242,7 @@ impl SharedAssets {
                     .mul(&pose_to_mat4(head_local))
                     .mul(&Mat4::from_scale(Vec3::new(h_ext, h_ext, h_ext))),
             );
-            tris += crate::helmets::draw_helmet(helmet, team_clut, &h_mat, 0, tex_changes);
+            tris += crate::helmets::draw_helmet(helmet, team_clut, visor_color, &h_mat, 0, tex_changes);
         }
         sys::sceGuDisable(GuState::Light0);
         sys::sceGuDisable(GuState::Light1);

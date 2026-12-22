@@ -16,7 +16,7 @@ use pack_format::campaign::{
 
 /// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
 /// live per-player ping, and versioned compatibility rejection.
-pub const SIMULATION_REVISION: u32 = 16;
+pub const SIMULATION_REVISION: u32 = 17;
 
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;
@@ -27,16 +27,22 @@ pub const LOBBY_CHAT_MAX_LEN: usize = 36;
 /// Number of recent lobby chat messages displayed in the lobby UI.
 pub const LOBBY_CHAT_HISTORY: usize = 3;
 
-/// Curated 1-tap Halo lobby preset messages (2x4 grid in the chat composer).
-pub const LOBBY_CHAT_PRESETS: [&str; 8] = [
+/// Curated 1-tap Halo lobby preset messages (scrollable list in the chat composer).
+pub const LOBBY_CHAT_PRESETS: [&str; 14] = [
     "READY UP!",
-    "GOOD GAME!",
-    "ONE MORE!",
+    "GG!",
+    "NICE SHOT!",
+    "REMATCH?",
+    "WAIT 1 MIN",
     "SWITCH TEAMS?",
-    "WAIT A SEC",
-    "LET'S GO!",
-    "NICE SHOTS!",
+    "FLAG!",
+    "ONE MORE!",
+    "HOLD ON",
+    "GOOD LUCK!",
+    "CHANGE MAP?",
     "GULCH NEXT?",
+    "WATCH OUT!",
+    "THANKS!",
 ];
 
 /// Returns true for printable BMP Unicode characters permitted in lobby chat
@@ -226,7 +232,33 @@ impl ArenaRoster {
     }
 }
 
-/// Compact post-game carnage report stats (wire-exact, 31 bytes) for `MP-3A.02`.
+/// Post-match MVP / fun accolade IDs carried in `CarnageStats::accolades`.
+pub const ACCOLADE_NONE: u8 = 0;
+pub const ACCOLADE_MVP: u8 = 1;
+pub const ACCOLADE_SHARPSHOOTER: u8 = 2;
+pub const ACCOLADE_DEMOLITIONIST: u8 = 3;
+pub const ACCOLADE_ASSASSIN: u8 = 4;
+pub const ACCOLADE_ROADKILL: u8 = 5;
+pub const ACCOLADE_UNSTOPPABLE: u8 = 6;
+pub const ACCOLADE_SURVIVOR: u8 = 7;
+pub const ACCOLADE_PACIFIST: u8 = 8;
+pub const ACCOLADE_MAX: u8 = ACCOLADE_PACIFIST;
+
+pub const fn accolade_label(id: u8) -> &'static str {
+    match id {
+        ACCOLADE_MVP => "MVP",
+        ACCOLADE_SHARPSHOOTER => "SHARPSHOOTER",
+        ACCOLADE_DEMOLITIONIST => "DEMOLITION",
+        ACCOLADE_ASSASSIN => "ASSASSIN",
+        ACCOLADE_ROADKILL => "ROADKILL",
+        ACCOLADE_UNSTOPPABLE => "UNSTOPPABLE",
+        ACCOLADE_SURVIVOR => "SURVIVOR",
+        ACCOLADE_PACIFIST => "PACIFIST",
+        _ => "",
+    }
+}
+
+/// Compact post-game carnage report stats (wire-exact, 37 bytes) for `MP-3A.02` + MVP accolades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarnageStats {
     pub round_seq: u32,
@@ -235,6 +267,7 @@ pub struct CarnageStats {
     pub team_mask: u8,
     pub kills: [u16; MAX_ARENA_PLAYERS],
     pub deaths: [u16; MAX_ARENA_PLAYERS],
+    pub accolades: [u8; MAX_ARENA_PLAYERS],
 }
 
 impl CarnageStats {
@@ -245,6 +278,8 @@ impl CarnageStats {
             && self.winner < MAX_ARENA_PLAYERS as u8
             && self.kills[self.count as usize..].iter().all(|&v| v == 0)
             && self.deaths[self.count as usize..].iter().all(|&v| v == 0)
+            && self.accolades[..self.count as usize].iter().all(|&v| v <= ACCOLADE_MAX)
+            && self.accolades[self.count as usize..].iter().all(|&v| v == 0)
     }
 
     pub fn team(&self, seat: usize) -> u8 {
@@ -421,6 +456,7 @@ pub struct Lobby {
     map_vote: Option<MapVoteState>,
     vote_request: Option<u8>,
     team_request: Option<u8>,
+    kick_request: Option<u8>,
     chat_log: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
     chat_request: Option<ChatText>,
     loading: bool,
@@ -444,6 +480,7 @@ impl Lobby {
             map_vote: None,
             vote_request: None,
             team_request: None,
+            kick_request: None,
             chat_log: [None; LOBBY_CHAT_HISTORY],
             chat_request: None,
             loading: false, barrier: None, failure: None, result: None,
@@ -489,6 +526,14 @@ impl Lobby {
     }
     pub fn take_team_request(&mut self) -> Option<u8> {
         self.team_request.take()
+    }
+    pub fn request_kick(&mut self, seat: u8) {
+        if (seat as usize) < MAX_ARENA_PLAYERS && !self.loading {
+            self.kick_request = Some(seat);
+        }
+    }
+    pub fn take_kick_request(&mut self) -> Option<u8> {
+        self.kick_request.take()
     }
     pub fn chat_log(&self) -> &[Option<LobbyChat>; LOBBY_CHAT_HISTORY] {
         &self.chat_log

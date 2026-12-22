@@ -46,7 +46,7 @@ pub struct GameVersion {
 pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Alpha,
     major: 1,
-    minor: 1,
+    minor: 2,
     patch: 0,
 };
 

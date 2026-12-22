@@ -271,6 +271,7 @@ impl<A: Copy + Eq> Admission<A> {
             | Message::SwitchTeam(_)
             | Message::CastVote(_)
             | Message::SendChat(_)
+            | Message::VoteKick(_)
             | Message::Progress { .. }
             | Message::Leave => {}
             _ => return Err(Error::WrongDirection),
@@ -308,6 +309,9 @@ impl<A: Copy + Eq> Admission<A> {
             }
             Message::CastVote(option) if p.reservation.is_none() && option <= 2 => {
                 room.request_vote(option);
+            }
+            Message::VoteKick(seat) if p.reservation.is_none() && (seat as usize) < crate::lobby::MAX_ARENA_PLAYERS => {
+                room.request_kick(seat);
             }
             Message::SendChat(chat) if p.reservation.is_none() && chat.valid() => {
                 if room.arena_roster().is_none() {

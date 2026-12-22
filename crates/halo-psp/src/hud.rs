@@ -648,24 +648,31 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
         if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
             draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
-            // Crisp Halo-style 4-spoke diagonal hitmarker tick on confirmed hits / shield pops / kills!
+            // Crisp 3-tier Halo hitmarker tick: Hit (white-cyan), Shield Break (electric gold-cyan), Kill (crimson double-spoke)!
             if world.hitmarker_ticks > 0 {
                 let ht = world.hitmarker_ticks as u32;
-                let max_t = if world.hitmarker_strong { 10u32 } else { 7u32 };
-                let alpha = ((ht * 245) / max_t).min(245) << 24;
-                let hm_col = if world.hitmarker_strong {
-                    alpha | 0x0048_78FF // crisp gold-coral for shield pop / kill confirm
-                } else {
-                    alpha | 0x00FF_FAEE // razor-sharp white-cyan for standard hits
+                let (max_t, base_rgb, spread, steps) = match world.hitmarker_kind {
+                    halo_sim::HITMARKER_KILL => (12u32, 0x0038_48FF, 6i16, 5i16),
+                    halo_sim::HITMARKER_SHIELD_BREAK => (10u32, 0x00FF_D838, 6i16, 4i16),
+                    _ => (7u32, 0x00FF_FAEE, 5i16, 4i16),
                 };
-                let spread = if world.hitmarker_strong { 6i16 } else { 5i16 };
+                let alpha = ((ht * 245) / max_t).min(245) << 24;
+                let hm_col = alpha | base_rgb;
                 sys::sceGuDisable(GuState::Texture2D);
-                for step in 0..4i16 {
+                for step in 0..steps {
                     let d = spread + step;
                     draw_rect(cx - d - 1, cy - d - 1, cx - d + 1, cy - d + 1, hm_col);
                     draw_rect(cx + d - 1, cy - d - 1, cx + d + 1, cy - d + 1, hm_col);
                     draw_rect(cx - d - 1, cy + d - 1, cx - d + 1, cy + d + 1, hm_col);
                     draw_rect(cx + d - 1, cy + d - 1, cx + d + 1, cy + d + 1, hm_col);
+                }
+                if world.hitmarker_kind == halo_sim::HITMARKER_KILL {
+                    // Subtle inner bright confirm tip on lethal kills
+                    let tip = alpha | 0x0090_F0FF;
+                    draw_rect(cx - 4, cy - 4, cx - 2, cy - 2, tip);
+                    draw_rect(cx + 2, cy - 4, cx + 4, cy - 2, tip);
+                    draw_rect(cx - 4, cy + 2, cx - 2, cy + 4, tip);
+                    draw_rect(cx + 2, cy + 2, cx + 4, cy + 4, tip);
                 }
                 sys::sceGuEnable(GuState::Texture2D);
             }
@@ -1182,7 +1189,8 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
 
 unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
     use halo_sim::{
-        MEDAL_DOUBLE_KILL, MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT,
+        MEDAL_BACKSMACK, MEDAL_DOUBLE_KILL, MEDAL_FIRST_STRIKE, MEDAL_HEADSHOT,
+        MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT, MEDAL_SPLATTER, MEDAL_STICKY,
         MEDAL_TRIPLE_KILL,
     };
     let (rim, fill, accent) = match kind {
@@ -1191,6 +1199,11 @@ unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
         MEDAL_KILLTACULAR => (0xFF70_EAFF, 0xE8A8_2868, 0xFF80_FFFF),   // Purple & Gold (4-star diamond)
         MEDAL_KILLING_SPREE => (0xFF58_D8FF, 0xE820_28B0, 0xFF50_E8FF), // Crimson & Gold (Spree chevron)
         MEDAL_RUNNING_RIOT => (0xFF40_B8FF, 0xE818_48D8, 0xFF68_FFFF),  // Fiery Red-Orange (Double chevron)
+        MEDAL_FIRST_STRIKE => (0xFF48_E8FF, 0xE818_68A8, 0xFFFF_FFFF),  // Gold & White lightning bolt
+        MEDAL_HEADSHOT => (0xFF50_50F0, 0xE824_2468, 0xFFE8_F0FF),      // Crimson & Silver crosshair
+        MEDAL_STICKY => (0xFFFF_DC48, 0xE898_3810, 0xFFFF_F490),        // Electric Plasma Blue orb
+        MEDAL_BACKSMACK => (0xFFD0_D8E0, 0xE830_4050, 0xFF40_C8FF),     // Steel & Gold blade
+        MEDAL_SPLATTER => (0xFF38_94FF, 0xE818_3478, 0xFF80_F0FF),      // Amber & Charcoal impact
         _ => (0xFFE0_C060, 0xE060_3818, 0xFFFF_FFFF),
     };
     // Crisp 18x18 octagonal Halo CE medallion shield
@@ -1198,7 +1211,7 @@ unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
     draw_rect(x, y + 2, x + 18, y + 16, rim);
     draw_rect(x + 3, y + 2, x + 15, y + 16, fill);
     draw_rect(x + 2, y + 3, x + 16, y + 15, fill);
-    // Inner emblem stars / chevrons
+    // Inner emblem stars / chevrons / skill glyphs
     let draw_star = |cx: i16, cy: i16, c: u32| {
         draw_rect(cx - 1, cy - 2, cx + 2, cy + 3, c);
         draw_rect(cx - 2, cy - 1, cx + 3, cy + 2, c);
@@ -1220,16 +1233,50 @@ unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
             draw_star(x + 9, y + 14, accent);
         }
         MEDAL_KILLING_SPREE => {
-            // Bold upward chevron + center gold star
             draw_rect(x + 4, y + 11, x + 14, y + 13, accent);
             draw_rect(x + 6, y + 9, x + 12, y + 11, accent);
             draw_star(x + 9, y + 6, 0xFF80_FFFF);
         }
         MEDAL_RUNNING_RIOT => {
-            // Twin blaze chevrons + crown
             draw_rect(x + 4, y + 12, x + 14, y + 14, accent);
             draw_rect(x + 5, y + 8, x + 13, y + 10, accent);
             draw_star(x + 9, y + 5, 0xFFFF_FFFF);
+        }
+        MEDAL_FIRST_STRIKE => {
+            // Crisp vertical lightning bolt
+            draw_rect(x + 9, y + 3, x + 12, y + 8, accent);
+            draw_rect(x + 6, y + 7, x + 12, y + 10, accent);
+            draw_rect(x + 6, y + 10, x + 9, y + 15, accent);
+        }
+        MEDAL_HEADSHOT => {
+            // Precision reticle crosshair + center bullseye dot
+            draw_rect(x + 8, y + 3, x + 10, y + 7, accent);
+            draw_rect(x + 8, y + 11, x + 10, y + 15, accent);
+            draw_rect(x + 3, y + 8, x + 7, y + 10, accent);
+            draw_rect(x + 11, y + 8, x + 15, y + 10, accent);
+            draw_rect(x + 8, y + 8, x + 10, y + 10, 0xFF40_40FF);
+        }
+        MEDAL_STICKY => {
+            // Glowing Covenant plasma grenade core + 4 sparks
+            draw_rect(x + 6, y + 6, x + 12, y + 12, accent);
+            draw_rect(x + 7, y + 7, x + 11, y + 11, 0xFFFF_FFFF);
+            draw_rect(x + 8, y + 3, x + 10, y + 5, accent);
+            draw_rect(x + 8, y + 13, x + 10, y + 15, accent);
+            draw_rect(x + 3, y + 8, x + 5, y + 10, accent);
+            draw_rect(x + 13, y + 8, x + 15, y + 10, accent);
+        }
+        MEDAL_BACKSMACK => {
+            // Diagonal melee slash / assassin blade
+            draw_rect(x + 4, y + 12, x + 8, y + 14, accent);
+            draw_rect(x + 6, y + 10, x + 10, y + 12, accent);
+            draw_rect(x + 8, y + 8, x + 12, y + 10, accent);
+            draw_rect(x + 10, y + 5, x + 14, y + 8, 0xFFFF_FFFF);
+        }
+        MEDAL_SPLATTER => {
+            // Vehicle tire / forward impact bars
+            draw_rect(x + 4, y + 5, x + 14, y + 7, accent);
+            draw_rect(x + 4, y + 8, x + 14, y + 10, 0xFFFF_FFFF);
+            draw_rect(x + 4, y + 11, x + 14, y + 13, accent);
         }
         _ => {}
     }
@@ -1237,7 +1284,8 @@ unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
 
 unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
     use halo_sim::{
-        MEDAL_DOUBLE_KILL, MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT,
+        MEDAL_BACKSMACK, MEDAL_DOUBLE_KILL, MEDAL_FIRST_STRIKE, MEDAL_HEADSHOT,
+        MEDAL_KILLING_SPREE, MEDAL_KILLTACULAR, MEDAL_RUNNING_RIOT, MEDAL_SPLATTER, MEDAL_STICKY,
         MEDAL_TRIPLE_KILL,
     };
     use pack_format::campaign::MP_BOT_NAMES;
@@ -1304,13 +1352,19 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
             MEDAL_KILLTACULAR => "KILLTACULAR!",
             MEDAL_KILLING_SPREE => "KILLING SPREE!",
             MEDAL_RUNNING_RIOT => "RUNNING RIOT!",
+            MEDAL_FIRST_STRIKE => "FIRST STRIKE!",
+            MEDAL_HEADSHOT => "HEADSHOT!",
+            MEDAL_STICKY => "STICK!",
+            MEDAL_BACKSMACK => "BACKSMACK!",
+            MEDAL_SPLATTER => "SPLATTER!",
             _ => "",
         };
         if !top_txt.is_empty() {
             let tx = 14 + (mcnt as i16) * 22 + 4;
             let tcol = match active_medals[0] {
-                MEDAL_KILLING_SPREE | MEDAL_RUNNING_RIOT => 0xFF60_D0FF,
-                MEDAL_KILLTACULAR => 0xFF80_FFFF,
+                MEDAL_KILLING_SPREE | MEDAL_RUNNING_RIOT | MEDAL_HEADSHOT => 0xFF60_D0FF,
+                MEDAL_STICKY => 0xFFFF_E450,
+                MEDAL_KILLTACULAR | MEDAL_FIRST_STRIKE => 0xFF80_FFFF,
                 _ => 0xFF70_EAFF,
             };
             draw_text_hud_compact(tx, 93, tcol, top_txt);

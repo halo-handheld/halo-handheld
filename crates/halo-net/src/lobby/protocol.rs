@@ -81,6 +81,8 @@ pub enum Message {
     SendChat(ChatText),
     /// Host/server-to-guest lobby chat broadcast (`ALPHA 1.0.1`).
     Chat(LobbyChat),
+    /// Guest-to-server vote-to-kick request for roster seat `0..MAX_ARENA_PLAYERS`.
+    VoteKick(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +236,8 @@ impl Packet {
                     let off = 19 + i * 2;
                     data[off..off + 2].copy_from_slice(&d.to_le_bytes());
                 }
-                (13, 31)
+                data[31..31 + MAX_ARENA_PLAYERS].copy_from_slice(&stats.accolades);
+                (13, 37)
             }
             Message::CastVote(option) => {
                 if option > 2 { return Err(Error::Fields); }
@@ -264,6 +267,11 @@ impl Packet {
                 data[18] = msg.text.len;
                 data[19..19 + LOBBY_CHAT_MAX_LEN].copy_from_slice(&msg.text.text);
                 (17, (19 + LOBBY_CHAT_MAX_LEN) as u16)
+            }
+            Message::VoteKick(seat) => {
+                if (seat as usize) >= MAX_ARENA_PLAYERS { return Err(Error::Fields); }
+                data[0] = seat;
+                (18, 1)
             }
         };
         out[..4].copy_from_slice(MAGIC);
@@ -381,13 +389,15 @@ impl Packet {
             }
             (12, 1) if data[0] <= 1 => Message::SwitchTeam(data[0]),
             (12, 1) => return Err(Error::Fields),
-            (13, 31) => {
+            (13, 37) => {
                 let mut kills = [0u16; MAX_ARENA_PLAYERS];
                 let mut deaths = [0u16; MAX_ARENA_PLAYERS];
+                let mut accolades = [0u8; MAX_ARENA_PLAYERS];
                 for i in 0..MAX_ARENA_PLAYERS {
                     kills[i] = u16::from_le_bytes([data[7 + i * 2], data[8 + i * 2]]);
                     deaths[i] = u16::from_le_bytes([data[19 + i * 2], data[20 + i * 2]]);
                 }
+                accolades.copy_from_slice(&data[31..31 + MAX_ARENA_PLAYERS]);
                 let stats = CarnageStats {
                     round_seq: word(24),
                     count: data[4],
@@ -395,6 +405,7 @@ impl Packet {
                     team_mask: data[6],
                     kills,
                     deaths,
+                    accolades,
                 };
                 if !stats.valid() { return Err(Error::Fields); }
                 Message::Carnage(stats)
@@ -433,7 +444,9 @@ impl Packet {
                 if !msg.valid() { return Err(Error::Fields); }
                 Message::Chat(msg)
             }
-            (1..=17, _) => return Err(Error::Length),
+            (18, 1) if (data[0] as usize) < MAX_ARENA_PLAYERS => Message::VoteKick(data[0]),
+            (18, 1) => return Err(Error::Fields),
+            (1..=18, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };
         let pkt = Self {

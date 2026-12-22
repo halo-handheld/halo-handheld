@@ -14,11 +14,12 @@ pub enum Page {
     ConfirmLeave,
     Carnage,
     Chat,
+    Kick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Ready, Team, Vote, Chat, Bots, Rules, Start, Leave,
+    Ready, Team, Vote, Chat, Kick, Bots, Rules, Start, Leave,
     Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
 }
 
@@ -33,6 +34,7 @@ pub enum Effect {
     Ready(bool),
     TeamSwitched,
     VoteCast,
+    KickVoted,
     OpenTypeChat,
     ChatSent,
     Load(Launch),
@@ -59,6 +61,8 @@ pub struct Controller {
     team_switch: bool,
     vote_open: bool,
     vote_cursor: usize,
+    kick_open: bool,
+    kick_cursor: usize,
 }
 
 impl Controller {
@@ -75,6 +79,8 @@ impl Controller {
             team_switch: false,
             vote_open: false,
             vote_cursor: 0,
+            kick_open: false,
+            kick_cursor: 0,
         }
     }
 
@@ -108,6 +114,7 @@ impl Controller {
     pub fn can_switch_team(&self) -> bool { self.team_switch }
     pub fn vote_cursor(&self) -> usize { self.vote_cursor }
     pub fn chat_cursor(&self) -> usize { self.chat_cursor }
+    pub fn kick_cursor(&self) -> usize { self.kick_cursor }
     pub fn close_chat(&mut self) {
         if self.page == Page::Chat {
             self.room_page(if self.arena_mode { Row::Chat } else { Row::Ready });
@@ -125,19 +132,23 @@ impl Controller {
     pub fn rows(&self) -> &'static [Row] {
         use Row::*;
         match self.page {
-            Page::Room => match (self.seat, self.arena_mode, self.team_switch, self.vote_open) {
-                (Seat::Host, _, _, _) => &[Ready, Bots, Rules, Start, Leave],
-                (Seat::Guest, true, true, true) => &[Ready, Team, Vote, Chat, Leave],
-                (Seat::Guest, true, true, false) => &[Ready, Team, Chat, Leave],
-                (Seat::Guest, true, false, true) => &[Ready, Vote, Chat, Leave],
-                (Seat::Guest, true, false, false) => &[Ready, Chat, Leave],
-                (Seat::Guest, false, true, true) => &[Ready, Team, Vote, Rules, Leave],
-                (Seat::Guest, false, true, false) => &[Ready, Team, Rules, Leave],
-                (Seat::Guest, false, false, true) => &[Ready, Vote, Rules, Leave],
-                (Seat::Guest, false, false, false) => &[Ready, Rules, Leave],
+            Page::Room => match (self.seat, self.arena_mode, self.team_switch, self.vote_open, self.kick_open) {
+                (Seat::Host, _, _, _, _) => &[Ready, Bots, Rules, Start, Leave],
+                (Seat::Guest, true, true, true, true) => &[Ready, Team, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, true, true, false) => &[Ready, Team, Vote, Chat, Leave],
+                (Seat::Guest, true, true, false, true) => &[Ready, Team, Chat, Kick, Leave],
+                (Seat::Guest, true, true, false, false) => &[Ready, Team, Chat, Leave],
+                (Seat::Guest, true, false, true, true) => &[Ready, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, false, true, false) => &[Ready, Vote, Chat, Leave],
+                (Seat::Guest, true, false, false, true) => &[Ready, Chat, Kick, Leave],
+                (Seat::Guest, true, false, false, false) => &[Ready, Chat, Leave],
+                (Seat::Guest, false, true, true, _) => &[Ready, Team, Vote, Rules, Leave],
+                (Seat::Guest, false, true, false, _) => &[Ready, Team, Rules, Leave],
+                (Seat::Guest, false, false, true, _) => &[Ready, Vote, Rules, Leave],
+                (Seat::Guest, false, false, false, _) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
-            Page::Carnage | Page::Chat => &[Back],
+            Page::Carnage | Page::Chat | Page::Kick => &[Back],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
                 (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Apply, Back],
                 (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Apply, Back],
@@ -163,6 +174,7 @@ impl Controller {
             }
             Page::Rules => self.room_page(Row::Rules),
             Page::Chat => self.room_page(if self.arena_mode { Row::Chat } else { Row::Ready }),
+            Page::Kick => self.room_page(if self.kick_open { Row::Kick } else { Row::Ready }),
             Page::ConfirmLeave => self.room_page(Row::Ready),
             Page::Carnage => self.room_page(Row::Ready),
         }
@@ -190,10 +202,20 @@ impl Controller {
             && room.arena_roster().is_some_and(|ar| !ar.in_progress);
         let vote_active = self.seat == Seat::Guest
             && room.map_vote().is_some_and(|v| v.seconds_left > 0);
-        if self.arena_mode != is_arena || self.team_switch != can_switch || self.vote_open != vote_active {
+        let kick_active = self.seat == Seat::Guest
+            && room.arena_roster().is_some_and(|ar| ar.count >= 3 && !ar.in_progress);
+        if self.arena_mode != is_arena
+            || self.team_switch != can_switch
+            || self.vote_open != vote_active
+            || self.kick_open != kick_active
+        {
             self.arena_mode = is_arena;
             self.team_switch = can_switch;
             self.vote_open = vote_active;
+            self.kick_open = kick_active;
+            if !kick_active && self.page == Page::Kick {
+                self.room_page(Row::Ready);
+            }
             if let Some(vs) = room.map_vote() {
                 if self.vote_cursor >= vs.option_count() {
                     self.vote_cursor = 0;
@@ -233,29 +255,67 @@ impl Controller {
         }
         if press & btn::CIRCLE != 0 { return self.back(); }
 
+        if self.page == Page::Kick {
+            let Some(ar) = room.arena_roster() else {
+                self.room_page(Row::Ready);
+                return Effect::Back;
+            };
+            let mut targets = [0u8; super::MAX_ARENA_PLAYERS];
+            let mut tcnt = 0usize;
+            for seat in 0..(ar.count as usize).min(super::MAX_ARENA_PLAYERS) {
+                if seat != ar.local_seat as usize {
+                    targets[tcnt] = seat as u8;
+                    tcnt += 1;
+                }
+            }
+            if tcnt == 0 {
+                self.room_page(Row::Ready);
+                return Effect::Back;
+            }
+            if self.kick_cursor >= tcnt {
+                self.kick_cursor = tcnt - 1;
+            }
+            if press & (btn::UP | btn::DOWN) != 0 {
+                self.kick_cursor = (self.kick_cursor + if press & btn::UP != 0 { tcnt - 1 } else { 1 }) % tcnt;
+                return Effect::Moved;
+            }
+            if press & btn::CROSS != 0 {
+                room.request_kick(targets[self.kick_cursor]);
+                self.room_page(if self.kick_open { Row::Kick } else { Row::Ready });
+                return Effect::KickVoted;
+            }
+            return Effect::None;
+        }
+
         if self.page == Page::Chat {
+            let max_idx = LOBBY_CHAT_PRESETS.len();
             if press & btn::SQUARE != 0 {
                 return self.back();
             }
             if press & btn::UP != 0 {
                 self.chat_cursor = match self.chat_cursor {
-                    0 => 7,
+                    0 => max_idx.saturating_sub(1).max(1),
                     1 | 2 => 0,
                     n => n - 2,
                 };
                 return Effect::Moved;
             }
             if press & btn::DOWN != 0 {
-                self.chat_cursor = match self.chat_cursor {
-                    0 => 1,
-                    7 | 8 => 0,
-                    n => n + 2,
+                self.chat_cursor = if self.chat_cursor == 0 {
+                    1
+                } else if self.chat_cursor + 2 > max_idx {
+                    0
+                } else {
+                    self.chat_cursor + 2
                 };
                 return Effect::Moved;
             }
             if press & (btn::LEFT | btn::RIGHT) != 0 && self.chat_cursor >= 1 {
-                self.chat_cursor = ((self.chat_cursor - 1) ^ 1) + 1;
-                return Effect::Moved;
+                let toggled = ((self.chat_cursor - 1) ^ 1) + 1;
+                if toggled <= max_idx {
+                    self.chat_cursor = toggled;
+                    return Effect::Moved;
+                }
             }
             if press & btn::CROSS != 0 {
                 if self.chat_cursor == 0 {
@@ -347,6 +407,11 @@ impl Controller {
             Row::Chat if cross => {
                 self.page = Page::Chat;
                 self.chat_cursor = 0;
+                Effect::Opened
+            }
+            Row::Kick if cross && self.kick_open => {
+                self.page = Page::Kick;
+                self.kick_cursor = 0;
                 Effect::Opened
             }
             Row::Rules if cross => {

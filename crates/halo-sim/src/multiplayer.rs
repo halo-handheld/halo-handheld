@@ -326,6 +326,7 @@ impl<'a> DuelLoad<'a> {
         if let Some(r) = roster {
             duel.set_arena_armor_colors(core::array::from_fn(|i| r.slots[i].ffa_color));
             duel.set_arena_helmets(core::array::from_fn(|i| r.slots[i].helmet));
+            duel.set_arena_visors(core::array::from_fn(|i| r.slots[i].visor_color));
         } else {
             duel.set_armor_colors([
                 room.profile(Seat::Host).ffa_color,
@@ -334,6 +335,10 @@ impl<'a> DuelLoad<'a> {
             duel.set_helmets([
                 room.profile(Seat::Host).helmet,
                 room.profile(Seat::Guest).helmet,
+            ]);
+            duel.set_visors([
+                room.profile(Seat::Host).visor_color,
+                room.profile(Seat::Guest).visor_color,
             ]);
         }
         room.finish_load(ticket, Ok(actual), now);
@@ -366,6 +371,7 @@ pub struct Duel<'a> {
     footsteps: [u8; MAX_PLAYERS],
     armor_colors: [u8; MAX_PLAYERS],
     helmets: [u8; MAX_PLAYERS],
+    visors: [u8; MAX_PLAYERS],
     server_seed: Option<u32>,
     starts: Starts,
     items: items::Items,
@@ -527,7 +533,7 @@ impl<'a> Duel<'a> {
             world, col, player_count, active_mask, team_mask, bot_mask: 0, arena_mode,
             humans, starts, items,
             footsteps: [0; MAX_PLAYERS], server_seed: None,
-            armor_colors: default_colors, helmets: [0; MAX_PLAYERS], effects: Default::default(),
+            armor_colors: default_colors, helmets: [0; MAX_PLAYERS], visors: [0; MAX_PLAYERS], effects: Default::default(),
         })
     }
 
@@ -594,6 +600,7 @@ impl<'a> Duel<'a> {
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
             self.world.bipeds[i] = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[index]);
+            self.world.bipeds[i].visor_color = self.visors[i];
             self.humans[i].next_start = index + 1;
         }
         true
@@ -620,6 +627,7 @@ impl<'a> Duel<'a> {
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
             let mut b = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[idx]);
+            b.visor_color = self.visors[i];
             if (self.active_mask & (1 << i)) == 0 {
                 b.active = false;
                 b.health = 0.0;
@@ -744,6 +752,7 @@ impl<'a> Duel<'a> {
         let seat_tm = seat_team(mode, seat, self.team_mask);
         let color = seat_armor_color(mode, seat, self.team_mask, &self.armor_colors);
         self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.helmets[seat], self.starts.entries[idx]);
+        self.world.bipeds[seat].visor_color = self.visors[seat];
         self.humans[seat] = Human {
             next_start: idx + 1,
             ..Human::default()
@@ -890,6 +899,84 @@ impl<'a> Duel<'a> {
                 self.world.bipeds[i].helmet = self.helmets[i];
             }
         }
+    }
+
+    pub fn set_visors(&mut self, visors: [u8; 2]) {
+        let cap = pack_format::campaign::VISOR_COLOR_COUNT as u8;
+        self.visors[0] = visors[0] % cap;
+        self.visors[1] = visors[1] % cap;
+        self.world.bipeds[0].visor_color = self.visors[0];
+        self.world.bipeds[1].visor_color = self.visors[1];
+    }
+
+    pub fn set_arena_visors(&mut self, visors: [u8; MAX_PLAYERS]) {
+        let cap = pack_format::campaign::VISOR_COLOR_COUNT as u8;
+        for i in 0..MAX_PLAYERS {
+            self.visors[i] = visors[i] % cap;
+            if i < self.player_count {
+                self.world.bipeds[i].visor_color = self.visors[i];
+            }
+        }
+    }
+
+    /// Compute one fun, unique post-match accolade per seat (`ACCOLADE_*`) from real match telemetry.
+    pub fn compute_accolades(&self, winner: u8) -> [u8; MAX_PLAYERS] {
+        use halo_net::lobby::{
+            ACCOLADE_ASSASSIN, ACCOLADE_DEMOLITIONIST, ACCOLADE_MVP, ACCOLADE_NONE,
+            ACCOLADE_PACIFIST, ACCOLADE_ROADKILL, ACCOLADE_SHARPSHOOTER, ACCOLADE_SURVIVOR,
+            ACCOLADE_UNSTOPPABLE,
+        };
+        let mut out = [ACCOLADE_NONE; MAX_PLAYERS];
+        let n = self.player_count.min(MAX_PLAYERS);
+        if n == 0 {
+            return out;
+        }
+        // 1. MVP: top kills (tie-break fewest deaths, then winner seat)
+        let mut mvp = (winner as usize).min(n - 1);
+        for i in 0..n {
+            let a = &self.world.bipeds[i];
+            let b = &self.world.bipeds[mvp];
+            if a.kills > b.kills || (a.kills == b.kills && a.deaths < b.deaths) {
+                mvp = i;
+            }
+        }
+        if self.world.bipeds[mvp].kills > 0 {
+            out[mvp] = ACCOLADE_MVP;
+        }
+        // 2. Specialty awards for remaining seats (never overwrite MVP)
+        let pick_best = |out: &mut [u8; MAX_PLAYERS], badge: u8, score: fn(&Biped) -> u16, min_val: u16| {
+            let mut best: Option<(usize, u16)> = None;
+            for i in 0..n {
+                if out[i] != ACCOLADE_NONE { continue; }
+                let v = score(&self.world.bipeds[i]);
+                if v >= min_val && best.is_none_or(|(_, bv)| v > bv) {
+                    best = Some((i, v));
+                }
+            }
+            if let Some((idx, _)) = best {
+                out[idx] = badge;
+            }
+        };
+        pick_best(&mut out, ACCOLADE_UNSTOPPABLE, |b| b.best_spree, 4);
+        pick_best(&mut out, ACCOLADE_SHARPSHOOTER, |b| b.headshot_kills, 2);
+        pick_best(&mut out, ACCOLADE_DEMOLITIONIST, |b| b.grenade_kills, 1);
+        pick_best(&mut out, ACCOLADE_ASSASSIN, |b| b.melee_kills, 1);
+        pick_best(&mut out, ACCOLADE_ROADKILL, |b| b.splatter_kills, 1);
+        // 3. Survivor (fewest deaths among remaining with >=1 kill) or Pacifist (0 kills)
+        let mut survivor: Option<(usize, u16)> = None;
+        for i in 0..n {
+            if out[i] != ACCOLADE_NONE { continue; }
+            let b = &self.world.bipeds[i];
+            if b.kills == 0 {
+                out[i] = ACCOLADE_PACIFIST;
+            } else if survivor.is_none_or(|(_, d)| b.deaths < d) {
+                survivor = Some((i, b.deaths));
+            }
+        }
+        if let Some((idx, _)) = survivor {
+            out[idx] = ACCOLADE_SURVIVOR;
+        }
+        out
     }
 
     pub fn player_count(&self) -> usize { self.player_count }
@@ -1042,6 +1129,10 @@ impl<'a> Duel<'a> {
             let count = contacts[i];
             let shots = &mut self.humans[i].shots;
             shots.hits = shots.hits.wrapping_add(count);
+            if w.bipeds[i].last_kill_flags != 0 {
+                shots.last_kind = (shots.last_kind & 0x0F) | (w.bipeds[i].last_kill_flags & 0xF0);
+                w.bipeds[i].last_kill_flags = 0;
+            }
             if i == w.player_index && count != 0 {
                 w.last_shot_hit = true;
                 w.trigger_hitmarker(false);
@@ -1099,6 +1190,9 @@ impl<'a> Duel<'a> {
             w.respawn_timer = remaining;
             w.death_cam_ticks = w.death_cam_ticks.saturating_add(1);
             w.death_cam_yaw += 0.022;
+            if matches!(remaining, 90 | 60 | 30) {
+                w.audio_queue.push_2d(pack_format::SoundId::RespawnCountdown, 0.92);
+            }
         }
         if remaining != 0 { return; }
         let chosen = if let Some(seed) = self.server_seed.as_mut() {
@@ -1112,12 +1206,25 @@ impl<'a> Duel<'a> {
         };
         let Some((index, start)) = chosen else { return };
         let kills = b.kills;
+        let best_spree = b.best_spree;
+        let headshot_kills = b.headshot_kills;
+        let grenade_kills = b.grenade_kills;
+        let melee_kills = b.melee_kills;
+        let splatter_kills = b.splatter_kills;
+        let weapon_kills = b.weapon_kills;
         let mode = w.mp_config.mode;
         let team = seat_team(mode, i, self.team_mask);
         let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
         *b = spawn_seat(i, team, color, self.helmets[i], start);
+        b.visor_color = self.visors[i];
         b.kills = kills;
         b.deaths = h.deaths;
+        b.best_spree = best_spree;
+        b.headshot_kills = headshot_kills;
+        b.grenade_kills = grenade_kills;
+        b.melee_kills = melee_kills;
+        b.splatter_kills = splatter_kills;
+        b.weapon_kills = weapon_kills;
         h.next_start = index + 1;
         h.respawn = None;
         h.assisted = false;
@@ -1125,6 +1232,7 @@ impl<'a> Duel<'a> {
             w.death_cam_ticks = 0;
             w.last_damage_ticks = 0;
             w.audio_queue.shield_low_timer = 0;
+            w.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
             w.fp_weapon = crate::fp_weapon::FpWeaponController::new(b.weapons[b.active_weapon as usize].kind);
         }
     }

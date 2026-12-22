@@ -118,6 +118,9 @@ impl<A: Copy + Eq> Guest<A> {
                 if let Some(option) = room.take_vote_request() {
                     return Some(self.send(now, Message::CastVote(option)));
                 }
+                if let Some(seat) = room.take_kick_request() {
+                    return Some(self.send(now, Message::VoteKick(seat)));
+                }
                 if let Some(chat) = room.take_chat_request() {
                     return Some(self.send(now, Message::SendChat(chat)));
                 }

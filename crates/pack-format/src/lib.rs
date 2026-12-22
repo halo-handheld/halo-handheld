@@ -1435,10 +1435,22 @@ pub enum SoundId {
     ShotgunReload = 61,
     /// Retail Halo CE Active Camouflage pickup chime (`sound\sfx\ui\pickup_invis`).
     ActiveCamoPickup = 62,
+    /// Retail Halo CE MP respawn countdown beep (`sound\sfx\ui\countdown_for_respawn`).
+    RespawnCountdown = 63,
+    /// Retail Halo CE MP player respawn chime (`sound\sfx\ui\player_respawn`).
+    PlayerRespawn = 64,
+    /// Retail Halo CE match/round start countdown beep (`sound\sfx\ui\countdown_timer`).
+    MatchCountdown = 65,
+    /// Retail Halo CE match/round start final countdown beep (`sound\sfx\ui\countdown_timer_end`).
+    MatchCountdownEnd = 66,
+    /// Retail Halo CE crisp UI confirm chime for kill-confirm feedback (`sound\sfx\ui\forward`).
+    HitmarkerKill = 67,
+    /// Retail Halo CE chime for skill medals without voice lines (`sound\sfx\ui\hill_move`).
+    MedalChime = 68,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 63;
+    pub const COUNT: usize = 69;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1505,6 +1517,12 @@ impl SoundId {
             60 => Some(Self::ShotgunFire),
             61 => Some(Self::ShotgunReload),
             62 => Some(Self::ActiveCamoPickup),
+            63 => Some(Self::RespawnCountdown),
+            64 => Some(Self::PlayerRespawn),
+            65 => Some(Self::MatchCountdown),
+            66 => Some(Self::MatchCountdownEnd),
+            67 => Some(Self::HitmarkerKill),
+            68 => Some(Self::MedalChime),
             _ => None,
         }
     }
@@ -1541,7 +1559,13 @@ impl SoundId {
             | Self::OvershieldPickup
             | Self::ActiveCamoPickup
             | Self::HealthPackPickup
-            | Self::TeleporterActivate => SoundClass::UiShield,
+            | Self::TeleporterActivate
+            | Self::RespawnCountdown
+            | Self::PlayerRespawn
+            | Self::MatchCountdown
+            | Self::MatchCountdownEnd
+            | Self::HitmarkerKill
+            | Self::MedalChime => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
             Self::WarthogEngine
             | Self::WarthogEnter

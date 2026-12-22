@@ -172,13 +172,35 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [ ] **Real-PSP Multi-Round & 48–72h Soak Test (`MP-3A.06`):**
   - Play 5+ back-to-back matches across map rotations (`Battle Creek → Blood Gulch → Hang 'Em High → Chill Out`), JIP, Warthogs/Ghosts, and custom helmets on physical PSPs across separate networks; verify clean 48–72h server uptime in Grafana with zero leaks/restarts.
 
-#### Optional Headline Feature (`BETA 1.0.0` or Fast-Follow `BETA 1.1.0`)
-- [ ] **Capture the Flag (Blood Gulch):** Strong headline mode for `BETA 1.0.0` if desired, though Slayer + Team Slayer across 4 maps + vehicles + 8 custom helmets + lobby chat is already complete enough to ship `BETA 1.0.0` first and drop CTF in `BETA 1.1.0`.
+#### `BETA 1.0.0` Feature & Content Master Scope (Waves 1–4)
+
+##### Wave 1 · Quality of Life + Addiction / Juice (`ALPHA 1.2.0` — Staged Locally for Playtest)
+- [x] **Quick Join** — One-button join into the busiest open compatible server (`[L]` in Server Browser, `[SQUARE]` on Multiplayer Home).
+- [x] **Vote-to-Kick** — Majority lobby vote (`>= active/2 + 1`, 3+ players) + 60s IP rejoin cooldown + live `[SERVER]` chat broadcast, complementing `--banlist`.
+- [x] **Expanded Lobby Quick-Chat** — Expanded from 8 → 14 presets (`GG!`, `NICE SHOT!`, `FLAG!`, `REMATCH?`, `WAIT 1 MIN`, `SWITCH TEAMS?`, etc.) with scrollable 2-column picker.
+- [x] **3-Tier Hitmarkers + Authentic Halo CE Audio** — Standard hit / shield-break / crimson double-spoke kill reticle ticks backed by authentic Halo CE sounds (`ui/cursor`, `ShieldPopExt`, `ui/forward`), plus authentic Halo CE respawn & match countdown audio (`sound\sfx\ui\countdown_for_respawn` & `sound\sfx\ui\player_respawn`).
+- [x] **5 New Medals** — `FIRST STRIKE`, `HEADSHOT`, `STICKY`, `BACKSMACK`, `SPLATTER` (18×18 octagonal HUD badges, banners, authentic `ui/hill_move` chime across Local Practice & Online MP).
+- [x] **Visor Color Picker** — 6 selectable polarized visor tints (`GOLD`, `SILVER`, `CYAN`, `CRIMSON`, `EMERALD`, `COBALT`) in Player Profile across all 8 helmets (live 3D Preview + 3P gameplay + `PROFILE.BIN` + wire sync).
+- [x] **Career Stats (`STATS.BIN`)** — Locally persisted Kills, Deaths, K/D, Wins, Matches, Best Spree, Favorite Weapon, and per-weapon kill breakdown in Player Profile (compact bar + `[SQUARE]` full Career Stats view).
+- [x] **Post-Match MVP Accolades** — Unique carnage badges (`MVP`, `SHARPSHOOTER`, `DEMOLITION`, `ASSASSIN`, `ROADKILL`, `UNSTOPPABLE`, `SURVIVOR`, `PACIFIST`) displayed on the Post-Game Carnage Report.
+
+##### Wave 2 · Maps & Mode Variety
+- [ ] **New Map — Wizard (`wizard.map`)** — 5th multiplayer map (tight symmetrical arena + 4 corner teleporters) across Local Practice, Ad Hoc, Online Server Browser, Map Voting, and Setup Wizard.
+- [ ] **New Map — Damnation (`damnation.map`)** — 6th multiplayer map (multi-tier Covenant shrine, expands rotation from 4 → 6 maps).
+- [ ] **Preset Slayer Variants** — `SHOTTY SNIPERS`, `ROCKETS`, `PISTOLS ONLY`, `SWAT` (server-side loadout presets + lobby/browser tags).
+
+##### Wave 3 · Objective Modes
+- [ ] **Capture the Flag (Blood Gulch)** — Flag pickup, drop/reset timer, return, carrier HUD/waypoint, team capture scoring, and authentic Halo CE CTF announcer callouts.
+- [ ] **King of the Hill** — Uncontested hill scoring, contested hill state, moving hill rotation, and authentic Halo CE KotH announcer callouts.
+
+##### Wave 4 · Heavy Vehicles (Blood Gulch)
+- [ ] **Banshee (`banshee`)** — Authoritative 3D flight physics, dual plasma cannons + fuel rod secondary, boost/pitch/roll controls, and `<=1,200 B` network sync on Blood Gulch.
+- [ ] **Scorpion Tank (`scorpion`)** — Authoritative tread drive, turret yaw/pitch aiming, main 90mm cannon + coaxial MG, passenger treads, and `<=1,200 B` network sync on Blood Gulch.
 
 #### Release Sequence
-1. **Closed Alpha (`ALPHA 1.1.0`):** Deploy `ALPHA 1.1.0` (`SIMULATION_REVISION = 16`) to US/EU servers and playtest Chill Out, 8 helmets, lobby chat, and GitHub version notices with closed Discord testers (real PSP + PPSSPP).
-2. **Beta Hardening:** Complete the 4 Release Gates above (repo/legal audit, chat throttle + banlist, `DEFAULT_MASTER_HOST` + Chill Out rotation, 48–72h real-PSP soak).
-3. **Public Beta (`BETA 1.0.0`):** Flip repo public, cut `beta-v1.0.0` via `python3 tools/release.py BETA 1.0.0 [--breaking]`, push tags (`git push origin main --tags`) so CI publishes the official GitHub Release + Discord announcement, and open servers publicly.
+1. **Closed Alpha (`ALPHA 1.1.0` → `ALPHA 1.2.0`):** Playtest `ALPHA 1.2.0` (`SIMULATION_REVISION = 17`) locally on PPSSPP/PSP (Wave 1 QoL + Juice + authentic Halo CE audio), then tag/publish & deploy to US/EU servers once verified.
+2. **Beta Content & Hardening (Waves 2–4 + Remaining Gates):** Implement Wizard + Damnation, Slayer Presets, CTF/KotH, and Banshee/Scorpion as desired for `BETA 1.0.0`, and complete the 48–72h real-PSP soak test (`MP-3A.06`).
+3. **Public Beta (`BETA 1.0.0`):** Flip `halo-handheld/ce-handheld` public, cut `beta-v1.0.0` via `python3 tools/release.py BETA 1.0.0 --breaking`, push tags (`git push origin main --tags`) so CI publishes the official GitHub Release + Discord announcement, and open servers publicly.
 
 ### Phase 5 · Post-Launch Modes & Maps
 Limit the next expansion to three objective modes, each with a separate playtest.

@@ -35,6 +35,7 @@ const CONTROL_RATE_MAX_PPS: u16 = 30;
 const CONTROL_RATE_MAX_IPS: usize = 1024;
 const CHAT_COOLDOWN_MS: u32 = 2_000;
 const BANLIST_POLL_MS: u32 = 1_000;
+const KICK_COOLDOWN_MS: u32 = 60_000;
 const DEFAULT_AUTO_START_MS: u32 = 25_000;
 const DEFAULT_LOBBY_AFK_MS: u32 = 60_000;
 
@@ -268,6 +269,8 @@ struct Arena {
     chat_seq: u32,
     chat_history: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
     vote: Option<ActiveVote>,
+    kick_votes: [u8; MAX_PLAYERS],
+    kick_bans: BTreeMap<IpAddr, u32>,
     control_rates: BTreeMap<IpAddr, (u32, u16)>,
     banlist: BanList,
 }
@@ -359,6 +362,12 @@ impl Arena {
             return false;
         };
         self.roster_resends[slot] = 0;
+        self.kick_votes[slot] = u8::MAX;
+        for kv in &mut self.kick_votes {
+            if *kv == slot as u8 {
+                *kv = u8::MAX;
+            }
+        }
         if let Some(vote) = &mut self.vote {
             if vote.votes[slot] != u8::MAX {
                 vote.votes[slot] = u8::MAX;
@@ -590,7 +599,7 @@ impl Arena {
     }
 
     fn join(&mut self, id: u32, addr: SocketAddr, now: u32, locked: bool) {
-        if self.banlist.is_banned(addr.ip()) {
+        if self.is_ip_blocked(now, addr.ip()) {
             return;
         }
         let existing = self.clients[..self.max_players]
@@ -715,6 +724,76 @@ impl Arena {
         }
     }
 
+    fn is_ip_blocked(&mut self, now: u32, ip: IpAddr) -> bool {
+        if self.banlist.is_banned(ip) {
+            return true;
+        }
+        if let Some(&kicked_at) = self.kick_bans.get(&ip) {
+            if now.wrapping_sub(kicked_at) < KICK_COOLDOWN_MS {
+                return true;
+            }
+            self.kick_bans.remove(&ip);
+        }
+        false
+    }
+
+    fn broadcast_system_chat(&mut self, text: &str) {
+        let Some(ct) = ChatText::from_str(text) else {
+            return;
+        };
+        self.chat_seq = self.chat_seq.wrapping_add(1).max(1);
+        let sys_prof = PlayerProfile::from_bytes(b"SERVER", 3);
+        let entry = LobbyChat::from_profile(self.chat_seq, sys_prof, ct);
+        self.broadcast_lobby_chat(entry);
+    }
+
+    fn handle_kick_vote(&mut self, voter_slot: usize, target_roster_seat: u8, now: u32, game: Option<&mut Round<'_>>) {
+        if game.is_some() || self.loading {
+            return;
+        }
+        // Map roster seat (0..active) back to server client slot (matching build_roster_for order).
+        let mut active_slots = [0usize; MAX_PLAYERS];
+        let mut active_count = 0usize;
+        for (idx, entry) in self.clients[..self.max_players].iter().enumerate() {
+            if entry.as_ref().is_some_and(|c| c.joined.is_some() && c.lobby.has_guest()) {
+                active_slots[active_count] = idx;
+                active_count += 1;
+            }
+        }
+        if active_count < 3 || (target_roster_seat as usize) >= active_count {
+            return;
+        }
+        let target_slot = active_slots[target_roster_seat as usize];
+        if target_slot == voter_slot {
+            return;
+        }
+        self.kick_votes[voter_slot] = target_slot as u8;
+        let votes = active_slots[..active_count]
+            .iter()
+            .filter(|&&s| self.kick_votes[s] == target_slot as u8)
+            .count();
+        let needed = active_count / 2 + 1;
+        let (target_name, target_ip) = {
+            let Some(tc) = self.clients[target_slot].as_ref() else { return };
+            (tc.lobby.profile(Seat::Guest).as_str().to_owned(), tc.addr.ip())
+        };
+        if votes >= needed {
+            println!(
+                "[VOTE] kicking seat={} name=\"{}\" ({votes}/{needed} votes) tag={:08x}",
+                target_slot + 1,
+                target_name,
+                ip_tag(target_ip),
+            );
+            self.kick_bans.insert(target_ip, now);
+            self.disconnect(target_slot, None);
+            let msg = format!("{target_name} WAS KICKED");
+            self.broadcast_system_chat(&msg);
+        } else {
+            let msg = format!("KICK {target_name}? ({votes}/{needed})");
+            self.broadcast_system_chat(&msg);
+        }
+    }
+
     fn kick_banned(&mut self, mut game: Option<&mut Round<'_>>) {
         for slot in 0..self.max_players {
             let banned_addr = self.clients[slot]
@@ -760,7 +839,7 @@ impl Arena {
                     break;
                 }
             };
-            if n > MAX_FRAME || self.banlist.is_banned(addr.ip()) {
+            if n > MAX_FRAME || self.is_ip_blocked(now, addr.ip()) {
                 continue;
             }
             if buf[..n].starts_with(b"HDIR") {
@@ -866,6 +945,7 @@ impl Arena {
                             let just_joined = c.joined.is_none() && c.lobby.has_guest();
                             let req_team = c.lobby.take_team_request();
                             let req_vote = c.lobby.take_vote_request();
+                            let req_kick = c.lobby.take_kick_request();
                             let req_chat = c.lobby.take_chat_request();
                             if c.lobby.has_guest() {
                                 c.last = now;
@@ -877,6 +957,7 @@ impl Arena {
                                 || c.lobby.is_ready(Seat::Guest) != prev_ready
                                 || req_team.is_some()
                                 || req_vote.is_some()
+                                || req_kick.is_some()
                                 || req_chat.is_some()
                             {
                                 c.lobby_active_ms = now;
@@ -937,6 +1018,11 @@ impl Arena {
                                 } else if let Some(pkt) = reply {
                                     self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
                                 }
+                            } else if let Some(target_seat) = req_kick {
+                                if let Some(pkt) = reply {
+                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                }
+                                self.handle_kick_vote(slot, target_seat, now, game.as_deref_mut());
                             } else if let Some(chat) = req_chat {
                                 let (allowed, sender_prof) = {
                                     let c = self.clients[slot].as_mut().unwrap();
@@ -1783,6 +1869,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         chat_seq: 0,
         chat_history: [None; LOBBY_CHAT_HISTORY],
         vote: None,
+        kick_votes: [u8::MAX; MAX_PLAYERS],
+        kick_bans: BTreeMap::new(),
         control_rates: BTreeMap::new(),
         banlist: BanList::from_path(banlist),
         seed: std::time::SystemTime::now()
@@ -1859,17 +1947,20 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?;
             let mut colors = [0u8; MAX_PLAYERS];
             let mut helmets = [0u8; MAX_PLAYERS];
+            let mut visors = [0u8; MAX_PLAYERS];
             for r in 0..launch.count {
                 if let Some(slot) = launch.slots[r] {
                     if let Some(c) = arena.clients[slot].as_ref() {
                         let p = c.lobby.profile(Seat::Guest);
                         colors[r] = p.ffa_color;
                         helmets[r] = p.helmet;
+                        visors[r] = p.visor_color;
                     }
                 }
             }
             duel.set_arena_armor_colors(colors);
             duel.set_arena_helmets(helmets);
+            duel.set_arena_visors(visors);
             let nonce = now.wrapping_add(arena.seed);
             #[cfg(test)]
             let nonce = if crossing {
@@ -1964,6 +2055,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     team_mask: tmask,
                     kills: res.kills,
                     deaths: res.deaths,
+                    accolades: g.accolades(res.winner),
                 };
                 arena.last_carnage = stats.valid().then_some(stats);
                 if rules.mode == MpMode::TeamSlayer {
@@ -2122,6 +2214,8 @@ mod tests {
             chat_seq: 0,
             chat_history: [None; LOBBY_CHAT_HISTORY],
             vote: None,
+            kick_votes: [u8::MAX; MAX_PLAYERS],
+            kick_bans: BTreeMap::new(),
             control_rates: BTreeMap::new(),
             banlist: BanList::disabled(),
             clients: core::array::from_fn(|_| None),
@@ -2921,5 +3015,39 @@ mod tests {
         assert_eq!(s.chat_seq, 2);
         assert_eq!(s.chat_history[0].unwrap().text_str(), "FIRST");
         assert_eq!(s.chat_history[1].unwrap().text_str(), "ALLOWED");
+    }
+
+    #[test]
+    fn vote_to_kick_requires_majority_kicks_and_applies_cooldown() {
+        use protocol::Message::*;
+        let mut s = arena_with_max(4);
+        for i in 0..3 {
+            let ip = IpAddr::from([198, 51, 100, 10 + i as u8]);
+            s.join(900 + i as u32, SocketAddr::new(ip, 41000 + i as u16), 1000, false);
+            let c = s.clients[i].as_mut().unwrap();
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(
+                match i { 0 => b"ALICE", 1 => b"BOB", _ => b"TROLL" },
+                i as u8,
+            );
+            let offer = submit(c, 1, 1000, 0, Hello(m));
+            submit(c, 2, 1010, offer.session, Accept);
+            c.joined = Some(c.lobby.profile(Seat::Guest));
+        }
+        // 1/2 votes is not yet a majority (3 players -> needs 2 votes).
+        s.handle_kick_vote(0, 2, 2000, None);
+        assert!(s.clients[2].is_some(), "single vote must not kick yet");
+        // Self-kick is ignored.
+        s.handle_kick_vote(2, 2, 2100, None);
+        assert!(s.clients[2].is_some());
+        // 2nd vote hits majority (2/2) -> kicks seat 2 & blocks IP for 60s.
+        s.handle_kick_vote(1, 2, 2200, None);
+        assert!(s.clients[2].is_none(), "majority vote must kick target");
+        let troll_ip = IpAddr::from([198, 51, 100, 12]);
+        s.join(999, SocketAddr::new(troll_ip, 41099), 30_000, false);
+        assert!(s.clients[2].is_none(), "kicked IP must stay blocked during 60s cooldown");
+        // After 60s cooldown expires, rejoin is permitted again.
+        s.join(999, SocketAddr::new(troll_ip, 41099), 65_000, false);
+        assert!(s.clients[2].is_some(), "kicked IP can rejoin after cooldown expires");
     }
 }

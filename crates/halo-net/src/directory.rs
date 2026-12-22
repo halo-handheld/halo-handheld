@@ -347,7 +347,7 @@ mod tests {
         let addr = "127.0.0.1:27400".parse().unwrap();
         let mut buf = [0; MAX_PACKET];
         let notice = ReleaseNotice {
-            latest: GameVersion { major: 1, minor: 2, patch: 0, ..GAME_VERSION },
+            latest: GameVersion { minor: GAME_VERSION.minor.saturating_add(1), ..GAME_VERSION },
             minimum: GAME_VERSION,
         };
         for msg in [

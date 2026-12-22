@@ -492,6 +492,20 @@ pub struct Biped {
     pub armor_color: u8,
     /// Per-biped Spartan helmet index (`0` = Stock Halo CE Mark V, `1..=7` = custom).
     pub helmet: u8,
+    /// Per-biped Spartan visor tint (`0` = Gold, `1..=5` = Silver/Cyan/Crimson/Emerald/Cobalt).
+    pub visor_color: u8,
+    /// Flags describing the most recent incoming hit on this biped (`halo_net::play::KILL_FLAG_*`).
+    pub last_hit_flags: u8,
+    /// Flags describing the most recent kill scored by this biped (`halo_net::play::KILL_FLAG_*`).
+    pub last_kill_flags: u8,
+    /// Per-match combat telemetry for Career Stats and post-match MVP Accolades.
+    pub current_spree: u16,
+    pub best_spree: u16,
+    pub headshot_kills: u16,
+    pub grenade_kills: u16,
+    pub melee_kills: u16,
+    pub splatter_kills: u16,
+    pub weapon_kills: [u16; 8],
     /// Authentic Halo CE 1.5s (`45`-tick) Overshield charge-up shimmer & bar-sweep timer.
     pub overshield_charge_ticks: u8,
     /// Authentic Halo CE 45s (`1350`-tick) Active Camouflage invisibility timer (clears on death, suppresses enemy aim assist).
@@ -583,6 +597,16 @@ impl Biped {
         name_id: 0,
         armor_color: 0,
         helmet: 0,
+        visor_color: 0,
+        last_hit_flags: 0,
+        last_kill_flags: 0,
+        current_spree: 0,
+        best_spree: 0,
+        headshot_kills: 0,
+        grenade_kills: 0,
+        melee_kills: 0,
+        splatter_kills: 0,
+        weapon_kills: [0; 8],
         overshield_charge_ticks: 0,
         active_camo_ticks: 0,
         death_flying: false,
@@ -1038,6 +1062,16 @@ pub const MEDAL_TRIPLE_KILL: u8 = 2;
 pub const MEDAL_KILLTACULAR: u8 = 3;
 pub const MEDAL_KILLING_SPREE: u8 = 4;
 pub const MEDAL_RUNNING_RIOT: u8 = 5;
+pub const MEDAL_FIRST_STRIKE: u8 = 6;
+pub const MEDAL_HEADSHOT: u8 = 7;
+pub const MEDAL_STICKY: u8 = 8;
+pub const MEDAL_BACKSMACK: u8 = 9;
+pub const MEDAL_SPLATTER: u8 = 10;
+
+pub const HITMARKER_NONE: u8 = 0;
+pub const HITMARKER_HIT: u8 = 1;
+pub const HITMARKER_SHIELD_BREAK: u8 = 2;
+pub const HITMARKER_KILL: u8 = 3;
 
 pub const KILL_CAUSE_AR: u8 = 0;
 pub const KILL_CAUSE_PISTOL: u8 = 1;
@@ -1119,6 +1153,10 @@ pub struct World {
     pub last_shot_hit: bool,
     pub hitmarker_ticks: u8,
     pub hitmarker_strong: bool,
+    /// `HITMARKER_HIT (1)` / `HITMARKER_SHIELD_BREAK (2)` / `HITMARKER_KILL (3)`.
+    pub hitmarker_kind: u8,
+    /// Pending hitmarker audio tier drained by the PSP audio driver each frame (`0..=3`).
+    pub hitmarker_audio_pending: u8,
     pub last_damage_dir: [f32; 2],
     pub last_damage_ticks: u8,
     pub player_coyote_ticks: u8,
@@ -1190,6 +1228,8 @@ pub struct World {
     pub mp_multikill_timer: u16,
     /// Player consecutive kills in current life (`5` = Killing Spree, `10` = Running Riot).
     pub mp_life_streak: u16,
+    /// True once the first non-suicide kill of the current match has awarded `MEDAL_FIRST_STRIKE`.
+    pub mp_first_strike_awarded: bool,
     /// Prominent personal kill callout (`"You killed <Victim>"`).
     pub mp_you_killed_name_id: u8,
     pub mp_you_killed_ticks: u16,
@@ -1347,6 +1387,8 @@ impl World {
             last_shot_hit: false,
             hitmarker_ticks: 0,
             hitmarker_strong: false,
+            hitmarker_kind: HITMARKER_NONE,
+            hitmarker_audio_pending: HITMARKER_NONE,
             last_damage_dir: [0.0, 0.0],
             last_damage_ticks: 0,
             player_coyote_ticks: 0,
@@ -1405,6 +1447,7 @@ impl World {
             mp_multikill_count: 0,
             mp_multikill_timer: 0,
             mp_life_streak: 0,
+            mp_first_strike_awarded: false,
             mp_you_killed_name_id: 0,
             mp_you_killed_ticks: 0,
             mp_killed_by_name_id: 0,
@@ -1711,6 +1754,7 @@ impl World {
         self.mp_multikill_count = 0;
         self.mp_multikill_timer = 0;
         self.mp_life_streak = 0;
+        self.mp_first_strike_awarded = false;
         self.mp_you_killed_name_id = 0;
         self.mp_you_killed_ticks = 0;
         self.mp_killed_by_name_id = 0;
@@ -1736,6 +1780,7 @@ impl World {
         self.mp_multikill_count = 0;
         self.mp_multikill_timer = 0;
         self.mp_life_streak = 0;
+        self.mp_first_strike_awarded = false;
         self.announcer_queue = [0; 4];
         self.announcer_q_len = 0;
         self.announcer_cd_ticks = 12;
@@ -1748,11 +1793,27 @@ impl World {
     }
 
     pub fn trigger_hitmarker(&mut self, strong: bool) {
-        let dur = if strong { 10 } else { 7 };
+        self.trigger_hitmarker_kind(if strong { HITMARKER_SHIELD_BREAK } else { HITMARKER_HIT });
+    }
+
+    pub fn trigger_hitmarker_kind(&mut self, kind: u8) {
+        let dur = match kind {
+            HITMARKER_KILL => 12,
+            HITMARKER_SHIELD_BREAK => 10,
+            _ => 7,
+        };
         self.hitmarker_ticks = self.hitmarker_ticks.max(dur);
-        if strong {
+        if kind >= HITMARKER_SHIELD_BREAK {
             self.hitmarker_strong = true;
         }
+        self.hitmarker_kind = self.hitmarker_kind.max(kind);
+        self.hitmarker_audio_pending = self.hitmarker_audio_pending.max(kind);
+    }
+
+    /// Push a skill medal (and authentic Halo CE chime for medals without a voice line).
+    pub fn award_skill_medal(&mut self, kind: u8) {
+        self.push_mp_medal(kind);
+        self.audio_queue.push_2d(pack_format::SoundId::MedalChime, 0.85);
     }
 
     pub fn step_announcer_and_mp_hud(&mut self) {
@@ -1760,6 +1821,7 @@ impl World {
             self.hitmarker_ticks -= 1;
             if self.hitmarker_ticks == 0 {
                 self.hitmarker_strong = false;
+                self.hitmarker_kind = HITMARKER_NONE;
             }
         }
         if self.mp_multikill_timer > 0 {
@@ -1822,16 +1884,23 @@ impl World {
         self.spawn_blood_splatter([vpos[0], vpos[1], vpos[2] + 0.40], is_alien, true, col);
 
         self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
+        self.bipeds[victim_idx].current_spree = 0;
         self.bipeds[victim_idx].overshield_charge_ticks = 0;
         self.bipeds[victim_idx].active_camo_ticks = 0;
+        let victim_hit_flags = self.bipeds[victim_idx].last_hit_flags;
+        self.bipeds[victim_idx].last_hit_flags = 0;
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let victim_team = self.bipeds[victim_idx].team;
         let victim_ak = self.ai[victim_idx].actor_kind;
         let is_suicide = killer_idx >= MAX_BIPEDS || killer_idx == victim_idx;
 
+        let mut kill_flags = victim_hit_flags;
+        let mut kill_cause = KILL_CAUSE_UNKNOWN;
         if is_mp {
             let cause = if is_suicide {
                 KILL_CAUSE_UNKNOWN
+            } else if (victim_hit_flags & halo_net::play::KILL_FLAG_STICKY) != 0 {
+                KILL_CAUSE_GRENADE
             } else if let Some((_vi, seat)) = self.biped_vehicle(killer_idx) {
                 match seat {
                     vehicle::SeatRole::Gunner => KILL_CAUSE_TURRET,
@@ -1839,7 +1908,10 @@ impl World {
                         let kb = &self.bipeds[killer_idx];
                         kb.weapons[(kb.active_weapon as usize).min(1)].kind as u8
                     }
-                    vehicle::SeatRole::Driver => KILL_CAUSE_SPLATTER,
+                    vehicle::SeatRole::Driver => {
+                        kill_flags |= halo_net::play::KILL_FLAG_SPLATTER;
+                        KILL_CAUSE_SPLATTER
+                    }
                 }
             } else if self.bipeds[killer_idx].melee_cooldown >= 14 {
                 KILL_CAUSE_MELEE
@@ -1847,6 +1919,7 @@ impl World {
                 let kb = &self.bipeds[killer_idx];
                 kb.weapons[(kb.active_weapon as usize).min(1)].kind as u8
             };
+            kill_cause = cause;
             let entry = KillFeedEntry {
                 active: true,
                 killer_name_id: if is_suicide { self.bipeds[victim_idx].name_id } else { self.bipeds[killer_idx].name_id },
@@ -1861,7 +1934,7 @@ impl World {
             };
             self.push_kill_feed(entry);
             if !is_suicide && killer_idx == self.player_index {
-                self.trigger_hitmarker(true);
+                self.trigger_hitmarker_kind(HITMARKER_KILL);
             }
             if victim_idx == self.player_index {
                 self.mp_life_streak = 0;
@@ -1878,11 +1951,49 @@ impl World {
             let killer_team = self.bipeds[killer_idx].team;
             if killer_team != victim_team {
                 self.bipeds[killer_idx].kills = self.bipeds[killer_idx].kills.saturating_add(1);
+                self.bipeds[killer_idx].last_kill_flags = kill_flags;
+                self.bipeds[killer_idx].current_spree = self.bipeds[killer_idx].current_spree.saturating_add(1);
+                if self.bipeds[killer_idx].current_spree > self.bipeds[killer_idx].best_spree {
+                    self.bipeds[killer_idx].best_spree = self.bipeds[killer_idx].current_spree;
+                }
+                if (kill_flags & halo_net::play::KILL_FLAG_HEADSHOT) != 0 {
+                    self.bipeds[killer_idx].headshot_kills = self.bipeds[killer_idx].headshot_kills.saturating_add(1);
+                }
+                if (kill_flags & halo_net::play::KILL_FLAG_STICKY) != 0 || kill_cause == KILL_CAUSE_GRENADE {
+                    self.bipeds[killer_idx].grenade_kills = self.bipeds[killer_idx].grenade_kills.saturating_add(1);
+                }
+                if (kill_flags & halo_net::play::KILL_FLAG_BACKSMACK) != 0 || kill_cause == KILL_CAUSE_MELEE {
+                    self.bipeds[killer_idx].melee_kills = self.bipeds[killer_idx].melee_kills.saturating_add(1);
+                }
+                if (kill_flags & halo_net::play::KILL_FLAG_SPLATTER) != 0 || kill_cause == KILL_CAUSE_SPLATTER {
+                    self.bipeds[killer_idx].splatter_kills = self.bipeds[killer_idx].splatter_kills.saturating_add(1);
+                }
+                if (kill_cause as usize) < 8 {
+                    self.bipeds[killer_idx].weapon_kills[kill_cause as usize] =
+                        self.bipeds[killer_idx].weapon_kills[kill_cause as usize].saturating_add(1);
+                }
+                let is_first_strike = is_mp && !self.mp_first_strike_awarded;
+                if is_first_strike {
+                    self.mp_first_strike_awarded = true;
+                }
                 if killer_idx == self.player_index {
                     self.mp_kills = self.mp_kills.saturating_add(1);
                     if is_mp {
                         self.mp_you_killed_name_id = self.bipeds[victim_idx].name_id;
                         self.mp_you_killed_ticks = 95;
+                        // 5 new Halo skill medals (First Strike, Headshot, Sticky, Backsmack, Splatter)!
+                        if is_first_strike {
+                            self.award_skill_medal(MEDAL_FIRST_STRIKE);
+                        }
+                        if (kill_flags & halo_net::play::KILL_FLAG_STICKY) != 0 {
+                            self.award_skill_medal(MEDAL_STICKY);
+                        } else if (kill_flags & halo_net::play::KILL_FLAG_BACKSMACK) != 0 {
+                            self.award_skill_medal(MEDAL_BACKSMACK);
+                        } else if (kill_flags & halo_net::play::KILL_FLAG_SPLATTER) != 0 {
+                            self.award_skill_medal(MEDAL_SPLATTER);
+                        } else if (kill_flags & halo_net::play::KILL_FLAG_HEADSHOT) != 0 {
+                            self.award_skill_medal(MEDAL_HEADSHOT);
+                        }
                         // Multi-kill window (4.0s / 120 ticks): Double Kill -> Triple Kill -> Killtacular!
                         if self.mp_multikill_timer > 0 {
                             self.mp_multikill_count = self.mp_multikill_count.saturating_add(1);
@@ -2742,9 +2853,14 @@ impl World {
             self.death_cam_yaw += 0.022; // smooth 3rd-person orbit over ~3.07s
             self.respawn_timer = 92u16.saturating_sub(self.death_cam_ticks);
             let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+            if is_mp && matches!(self.respawn_timer, 90 | 60 | 30) {
+                self.audio_queue.push_2d(pack_format::SoundId::RespawnCountdown, 0.92);
+            }
             if self.death_cam_ticks >= 92 {
                 if !is_mp {
                     self.pending_death_revert = true;
+                } else {
+                    self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
                 }
                 self.death_cam_ticks = 0;
                 self.respawn_timer = 0;
@@ -3570,6 +3686,12 @@ impl World {
                             // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
                             dmg *= 1.5;
                         }
+                        self.bipeds[ti].last_hit_flags =
+                            if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
+                                halo_net::play::KILL_FLAG_HEADSHOT
+                            } else {
+                                0
+                            };
                         if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
                             self.bipeds[ti].apply_health_damage(dmg);
                         } else {
@@ -3584,6 +3706,9 @@ impl World {
                         } else { ImpactKind::Hit };
                         self.impact(&mut effects, kind, hp, [0.; 3]);
                         if prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0 {
+                            if local {
+                                self.trigger_hitmarker_kind(HITMARKER_SHIELD_BREAK);
+                            }
                             if self.bipeds[ti].model_id == 14 {
                                 self.shield_sparks(hp, 0xFF40_E0FF);
                             } else {
@@ -3769,10 +3894,16 @@ impl World {
                         WeaponKind::RocketLauncher | WeaponKind::SniperRifle => 85.0,
                         _ => 80.0,
                     };
-                    let dmg = if back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER {
+                    let is_backsmack = back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER;
+                    let dmg = if is_backsmack {
                         (ps + ph + 25.0).max(250.0)
                     } else {
                         base_dmg
+                    };
+                    self.bipeds[ti].last_hit_flags = if is_backsmack {
+                        halo_net::play::KILL_FLAG_BACKSMACK
+                    } else {
+                        0
                     };
                     self.bipeds[ti].apply_damage(dmg);
                     self.bipeds[ti].hit_flash_ticks = 8;
@@ -4463,6 +4594,11 @@ impl World {
                         self.notify_ai_damaged(ti, owner_idx, 12.0, prev_sh);
                     } else {
                         let dmg = if is_headshot { WEAPON_SNIPER.damage * 3.0 } else { WEAPON_SNIPER.damage };
+                        self.bipeds[ti].last_hit_flags = if is_headshot {
+                            halo_net::play::KILL_FLAG_HEADSHOT
+                        } else {
+                            0
+                        };
                         self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
                         contact(owner_idx, ti);
                         if owner_idx == self.player_index {
@@ -4803,6 +4939,11 @@ impl World {
                             };
                             let ps = self.bipeds[bi].shield;
                             let ph = self.bipeds[bi].health;
+                            self.bipeds[bi].last_hit_flags = if direct_stick {
+                                halo_net::play::KILL_FLAG_STICKY
+                            } else {
+                                0
+                            };
                             self.bipeds[bi].apply_damage_ext(dmg, owner_idx == self.player_index);
                             let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
                             let imp = 4.6 * falloff;
@@ -5504,6 +5645,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5624,6 +5766,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5765,6 +5908,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -5953,6 +6097,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
             p.deaths = 0;
@@ -11677,6 +11822,67 @@ mod tier2_opence_parity_tests {
         assert!(played_ann[pack_format::SoundId::AnnKilltacular as usize], "Must play Killtacular!");
         assert!(played_ann[pack_format::SoundId::AnnKillingSpree as usize], "Must play Killing Spree!");
         assert!(played_ann[pack_format::SoundId::AnnGameOver as usize], "Must play Game Over on match win!");
+    }
+
+    #[test]
+    fn wave1_skill_medals_hitmarker_tiers_and_respawn_audio() {
+        let floor = [
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0]),
+            make_collision_tri([-10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]),
+        ];
+        let col = collision::CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        w.mp_config.score_limit = 15;
+        let _ = w.spawn_battlecreek_bots();
+        let enemy = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team != w.bipeds[0].team).unwrap();
+
+        // 1. Headshot + First Strike on kill #1
+        w.bipeds[enemy].last_hit_flags = halo_net::play::KILL_FLAG_HEADSHOT;
+        w.record_kill_and_blood(0, enemy, col);
+        assert!(w.mp_medals.iter().any(|m| m.kind == MEDAL_FIRST_STRIKE));
+        assert!(w.mp_medals.iter().any(|m| m.kind == MEDAL_HEADSHOT));
+        assert_eq!(w.hitmarker_kind, HITMARKER_KILL);
+        assert_eq!(w.hitmarker_audio_pending, HITMARKER_KILL);
+        assert_eq!(w.bipeds[0].headshot_kills, 1);
+
+        // 2. Sticky kill
+        w.bipeds[enemy].last_hit_flags = halo_net::play::KILL_FLAG_STICKY;
+        w.record_kill_and_blood(0, enemy, col);
+        assert!(w.mp_medals.iter().any(|m| m.kind == MEDAL_STICKY));
+        assert_eq!(w.bipeds[0].grenade_kills, 1);
+
+        // 3. Backsmack kill
+        w.bipeds[enemy].last_hit_flags = halo_net::play::KILL_FLAG_BACKSMACK;
+        w.record_kill_and_blood(0, enemy, col);
+        assert!(w.mp_medals.iter().any(|m| m.kind == MEDAL_BACKSMACK));
+        assert_eq!(w.bipeds[0].melee_kills, 1);
+
+        // 4. Splatter kill
+        w.bipeds[enemy].last_hit_flags = halo_net::play::KILL_FLAG_SPLATTER;
+        w.record_kill_and_blood(0, enemy, col);
+        assert!(w.mp_medals.iter().any(|m| m.kind == MEDAL_SPLATTER));
+        assert_eq!(w.bipeds[0].splatter_kills, 1);
+        assert_eq!(w.bipeds[0].best_spree, 4);
+
+        // 5. Authentic Halo CE respawn countdown & player respawn audio when local player dies in MP
+        w.bipeds[0].health = 0.0;
+        w.death_cam_ticks = 0;
+        let mut saw_cd = 0u32;
+        let mut saw_respawn = false;
+        for _ in 0..95 {
+            w.tick_controls_world(ControlValues::default(), col);
+            for ev in w.audio_queue.slice() {
+                if ev.sound_id == pack_format::SoundId::RespawnCountdown {
+                    saw_cd += 1;
+                } else if ev.sound_id == pack_format::SoundId::PlayerRespawn {
+                    saw_respawn = true;
+                }
+            }
+        }
+        assert_eq!(saw_cd, 3, "Must play 3 Halo CE respawn countdown beeps (3, 2, 1)");
+        assert!(saw_respawn, "Must play Halo CE player_respawn chime on respawn");
     }
     #[test]
     fn grenade_and_rocket_kills_launch_flying_arms_flailing_death_and_scream() {
