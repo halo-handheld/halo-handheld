@@ -62,3 +62,6 @@ strip = "debuginfo"
 # When the halo-menu crate exists, add:
 [profile.release.package.halo-menu]
 opt-level = "s"
+
+[profile.release.package.halo-net]
+opt-level = "s"

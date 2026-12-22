@@ -293,6 +293,7 @@ impl World {
         let Some(ft) = self.mp_objective.is_carrying_flag(biped_idx) else {
             return false;
         };
+        self.bipeds[biped_idx].melee_hit_delay = 0;
         let fti = ft as usize;
         let mut p = self.bipeds[biped_idx].pos;
         if let Some(c) = col {
@@ -306,6 +307,10 @@ impl World {
         if p[2] < -12.0 {
             let base = self.mp_objective.flags[fti].base_pos;
             self.mp_objective.flags[fti] = SimFlag::at_base(base);
+            if biped_idx == self.player_index {
+                let cur_w = self.bipeds[biped_idx].weapons[(self.bipeds[biped_idx].active_weapon as usize).min(1)].kind;
+                self.fp_weapon.on_flag_drop(cur_w);
+            }
             self.mp_objective.set_banner(if fti == 0 {
                 OBJ_BANNER_RED_RETURNED
             } else {
@@ -319,6 +324,10 @@ impl World {
             return true;
         }
         let alive_now = self.bipeds[biped_idx].active && self.bipeds[biped_idx].health > 0.0;
+        if biped_idx == self.player_index {
+            let cur_w = self.bipeds[biped_idx].weapons[(self.bipeds[biped_idx].active_weapon as usize).min(1)].kind;
+            self.fp_weapon.on_flag_drop(cur_w);
+        }
         let f = &mut self.mp_objective.flags[fti];
         f.state = FLAG_DROPPED;
         f.carrier = u8::MAX;
@@ -395,6 +404,7 @@ impl World {
                                     }
                                     if !local_carried_before && flags[ft].carrier_or_reset as usize == self.player_index {
                                         self.fp_weapon.on_flag_pickup();
+                                        self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
                                     }
                                 }
                                 FLAG_DROPPED => {
@@ -420,6 +430,15 @@ impl World {
                     }
                 }
                 if self.mp_winner < 0 {
+                    if local_carried_before && self.mp_objective.is_carrying_flag(self.player_index).is_none() {
+                        let pi = self.player_index;
+                        let cur_w = self.bipeds[pi].weapons[(self.bipeds[pi].active_weapon as usize).min(1)].kind;
+                        if self.bipeds[pi].health > 0.0 {
+                            self.fp_weapon.on_flag_drop(cur_w);
+                        } else {
+                            self.fp_weapon.carrying_flag = false;
+                        }
+                    }
                     if self.mp_objective.ctf_scores[0] >= limit {
                         self.mp_winner = 0;
                     } else if self.mp_objective.ctf_scores[1] >= limit {
@@ -579,6 +598,9 @@ impl World {
                     f.drop_grace_ticks = 0;
                     if bi == self.player_index {
                         self.fp_weapon.on_flag_pickup();
+                        self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
+                    } else {
+                        self.audio_queue.push_3d(SoundId::FlagReady, pos, 0.72);
                     }
                     self.mp_objective.set_banner(if team == 0 {
                         OBJ_BANNER_RED_TAKEN
@@ -604,6 +626,11 @@ impl World {
                 if dxy < 1.85 && (pos[2] - home[2]).abs() < 1.80 {
                     let enemy_base = self.mp_objective.flags[enemy_ft].base_pos;
                     self.mp_objective.flags[enemy_ft] = SimFlag::at_base(enemy_base);
+                    self.bipeds[bi].melee_hit_delay = 0;
+                    if bi == self.player_index {
+                        let cur_w = self.bipeds[bi].weapons[(self.bipeds[bi].active_weapon as usize).min(1)].kind;
+                        self.fp_weapon.on_flag_drop(cur_w);
+                    }
                     self.mp_objective.ctf_scores[team] =
                         self.mp_objective.ctf_scores[team].saturating_add(1);
                     self.mp_scores = self.mp_objective.ctf_scores;

@@ -127,6 +127,8 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::AnnHillMoved => (&[r"sound\sfx\ui\hill_move"], false, false),
         SoundId::ScorpionCannon => (&[r"sound\sfx\impulse\impacts\scorpion_projectile", r"sound\sfx\weapons\rocket launcher\fire"], false, false),
         SoundId::FuelRodFire => (&[r"sound\sfx\weapons\fuel rod gun\fire", r"sound\sfx\weapons\plasma rifle\chargefire"], false, false),
+        SoundId::FlagMelee => (&[r"sound\sfx\weapons\weapon_anims\flag_melee", r"sound\sfx\impulse\melee\assault_impact"], false, false),
+        SoundId::FlagReady => (&[r"sound\sfx\weapons\weapon_anims\flag_ready", r"sound\sfx\weapons\assault rifle\weapon ready"], false, false),
     }
 }
 

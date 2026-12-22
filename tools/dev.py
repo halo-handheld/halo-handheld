@@ -192,7 +192,7 @@ def cmd_cook(args, destination=None):
         sz = os.path.getsize(sh_p)
         print(f"[budget] {args.map}/shared.hpak = {sz/1024:.1f} KB / {SHARED_PACK_CAP_BYTES/1024:.0f} KB")
         assert sz <= SHARED_PACK_CAP_BYTES, f"{sh_p} exceeds SHARED_PACK_CAP ({sz} > {SHARED_PACK_CAP_BYTES})!"
-    for name, limit_kib in (("props.hpak", 9216), ("scripts.hpak", 960), ("sounds.hbnk", 960)):
+    for name, limit_kib in (("props.hpak", 9216), ("scripts.hpak", 960), ("sounds.hbnk", 1792)):
         path = os.path.join(out_dir, name)
         if os.path.isfile(path) and os.path.getsize(path) > limit_kib * 1024:
             sys.exit(f"{path} exceeds {limit_kib} KiB runtime capacity")

@@ -1470,10 +1470,14 @@ pub enum SoundId {
     ScorpionCannon = 81,
     /// Retail Halo CE Banshee / Hunter Fuel Rod Cannon fire (`sound\sfx\weapons\fuel rod gun\fire`).
     FuelRodFire = 82,
+    /// Retail Halo CE CTF Flag melee swing (`sound\sfx\weapons\weapon_anims\flag_melee`).
+    FlagMelee = 83,
+    /// Retail Halo CE CTF Flag pickup / ready (`sound\sfx\weapons\weapon_anims\flag_ready`).
+    FlagReady = 84,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 83;
+    pub const COUNT: usize = 85;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1560,6 +1564,8 @@ impl SoundId {
             80 => Some(Self::AnnHillMoved),
             81 => Some(Self::ScorpionCannon),
             82 => Some(Self::FuelRodFire),
+            83 => Some(Self::FlagMelee),
+            84 => Some(Self::FlagReady),
             _ => None,
         }
     }
@@ -1599,6 +1605,8 @@ impl SoundId {
             | Self::RocketFire
             | Self::ScorpionCannon
             | Self::FuelRodFire
+            | Self::FlagMelee
+            | Self::FlagReady
             | Self::ShotgunFire
             | Self::ShotgunReload => SoundClass::PlayerWeapon,
             Self::ShieldHit

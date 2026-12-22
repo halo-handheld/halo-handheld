@@ -399,6 +399,16 @@ pub struct WeaponSlot {
     pub reserve_ammo: u16,
 }
 
+/// Retail Halo CE (`weapons\flag\fp\fp.antr` `first-person melee` = 40f, `bipeds.c:4378`
+/// `player_melee_ticks = frame_count - (frame_count >> 2) = 30` ticks = 1.00s).
+pub const FLAG_MELEE_COOLDOWN_TICKS: u8 = 30;
+/// Retail Halo CE (`weapons\flag\fp\fp.antr` `anim[1]` `key_frame_index = 6`, 0.20s into swing):
+/// `bipeds.c:4386` fires `unit_cause_player_melee_damage` at frame 6 as the flagpole whips across screen.
+pub const FLAG_MELEE_HIT_DELAY_TICKS: u8 = 6;
+/// Retail Halo CE (`weapons\flag\melee.jpt!`: `min = lo = hi = 80.0`, `cyborg = 1.0`, `cyborg_shield = 1.0`):
+/// 1st front hit breaks full 75 shield + 5 HP (70 HP left), 2nd front hit kills; backsmack is 1-hit lethal.
+pub const FLAG_MELEE_DAMAGE: f32 = 80.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Biped {
     pub active: bool,
@@ -440,6 +450,8 @@ pub struct Biped {
     pub shotgun_reload_stage: u8,
     pub shotgun_reload_was_empty: bool,
     pub melee_cooldown: u8,
+    /// Pending CTF flag melee hit countdown (ticks until `key_frame_index = 6` damage evaluation).
+    pub melee_hit_delay: u8,
     pub scoped: bool,
     /// Multi-stage Halo CE scope zoom: `0 = 1x`, `1 = 2x` (Pistol/Sniper), `2 = 10x` (Sniper Rifle).
     pub zoom_level: u8,
@@ -556,6 +568,7 @@ impl Biped {
         shotgun_reload_stage: 0,
         shotgun_reload_was_empty: false,
         melee_cooldown: 0,
+        melee_hit_delay: 0,
         scoped: false,
         zoom_level: 0,
         flashlight: false,
@@ -2963,16 +2976,19 @@ impl World {
             if let Some((old, new)) = swapped_weapons {
                 self.fp_weapon.on_weapon_swap(old, new);
             }
+            let _ = self.tick_pending_flag_melee(pi, col);
             let eye = self.bipeds[pi].eye_pos();
             let mut ranged_cv = cv;
             if carrying_flag {
                 ranged_cv.fire = false;
+                // Retail `weapons\flag\flag.weap`: `_weapon_prevents_grenade_throwing_bit` (0x40).
+                ranged_cv.throw_grenade = false;
             }
             let aim_dir = self.player_ranged(pi, ranged_cv, col, (sy, cy), None, multiplayer::Targets::default()).aim_dir;
 
-            self.player_grenade(pi, cv, eye, col, true);
+            self.player_grenade(pi, ranged_cv, eye, col, true);
 
-            if cv.melee || (carrying_flag && cv.fire) { self.player_melee(pi, eye, aim_dir, col); }
+            if cv.melee || (carrying_flag && cv.fire) { let _ = self.player_melee(pi, eye, aim_dir, col); }
         } else if self.bipeds[pi].active && player_in_vehicle {
             self.death_cam_ticks = 0;
             if self.seat_allows_handheld_weapons(pi) {
@@ -2982,6 +2998,7 @@ impl World {
                 {
                     let b = &mut self.bipeds[pi];
                     b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+                    b.melee_hit_delay = 0;
                     if unarmed || carrying_flag {
                         b.scoped = false;
                         b.zoom_level = 0;
@@ -3008,14 +3025,16 @@ impl World {
                 ranged_cv.reload = false;
                 if carrying_flag {
                     ranged_cv.fire = false;
+                    ranged_cv.throw_grenade = false;
                 }
                 let _ = self.player_ranged(pi, ranged_cv, col, (sy, cy), None, multiplayer::Targets::default());
-                self.player_grenade(pi, cv, eye, col, true);
+                self.player_grenade(pi, ranged_cv, eye, col, true);
             } else {
                 let b = &mut self.bipeds[pi];
                 b.scoped = false;
                 b.zoom_level = 0;
                 b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+                b.melee_hit_delay = 0;
             }
         }
 
@@ -3901,128 +3920,235 @@ impl World {
         }
     }
 
-    // feedback belong only to the participant viewing this world.
-    fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) {
+    /// Shared melee contact resolver for both CTF Flag (`is_flag_melee = true`, called at `kf1 = 6`,
+    /// exact retail `weapons\flag\melee.jpt!` 80.0 dmg, zero Halo-2 lunge, grounded recoil, vehicle nudge)
+    /// and standard equipped weapons (`is_flag_melee = false`). Returns `true` if an enemy biped was hit.
+    fn resolve_melee_strike(
+        &mut self,
+        pi: usize,
+        eye: [f32; 3],
+        aim_dir: [f32; 3],
+        is_flag_melee: bool,
+        col: CollisionWorld<'_>,
+    ) -> bool {
         let player_team = self.bipeds[pi].team;
         let local = pi == self.player_index;
+        let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+        let scan_reach = if is_flag_melee { 1.22 } else { 1.38 };
+        let hit_reach = if is_flag_melee { 1.22 } else { 1.20 };
+
+        let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
+        for (ti, tb) in self.bipeds.iter().enumerate() {
+            if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
+                continue;
+            }
+            let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
+            let dx = tc[0] - eye[0];
+            let dy = tc[1] - eye[1];
+            let dz = tc[2] - eye[2];
+            let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+            if dist > scan_reach || dz.abs() > 0.95 {
+                continue;
+            }
+            let inv_d = 1.0 / dist.max(0.05);
+            let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
+            let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
+            if fwd_dot < 0.45 && dist > 0.65 {
+                continue;
+            }
+            if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
+                continue;
+            }
+            let score = dist - fwd_dot * 0.55;
+            if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
+                best_m = Some((ti, dist, dir, score));
+            }
+        }
+
+        let mut melee_hit: Option<(usize, f32, f32)> = None;
+        if let Some((ti, dist, dir, _)) = best_m {
+            if !is_flag_melee && dist >= 0.62 {
+                let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                self.bipeds[pi].vel[0] += (dir[0] / hlen) * 2.2;
+                self.bipeds[pi].vel[1] += (dir[1] / hlen) * 2.2;
+            }
+            if dist <= hit_reach {
+                let ps = self.bipeds[ti].shield;
+                let ph = self.bipeds[ti].health;
+                let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
+                let back_dot = dir[0] * tcy + dir[1] * tsy;
+                let base_dmg = if is_flag_melee {
+                    FLAG_MELEE_DAMAGE
+                } else {
+                    match wkind {
+                        WeaponKind::RocketLauncher | WeaponKind::SniperRifle => 85.0,
+                        _ => 80.0,
+                    }
+                };
+                let is_backsmack = back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER;
+                let dmg = if is_backsmack {
+                    (ps + ph + 25.0).max(250.0)
+                } else {
+                    base_dmg
+                };
+                self.bipeds[ti].last_hit_flags = if is_backsmack {
+                    halo_net::play::KILL_FLAG_BACKSMACK
+                } else {
+                    0
+                };
+                self.bipeds[ti].apply_damage(dmg);
+                self.bipeds[ti].hit_flash_ticks = 8;
+                let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
+                let kb = if is_flag_melee { 1.35 } else { 3.2 };
+                self.bipeds[ti].vel[0] += (dir[0] / hlen) * kb;
+                self.bipeds[ti].vel[1] += (dir[1] / hlen) * kb;
+                if !is_flag_melee {
+                    self.bipeds[ti].vel[2] += 0.85;
+                    self.bipeds[ti].on_ground = false;
+                }
+                if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
+                    self.notify_ai_damaged(ti, pi, dmg, ps);
+                }
+                let hp = [
+                    self.bipeds[ti].pos[0],
+                    self.bipeds[ti].pos[1],
+                    self.bipeds[ti].pos[2] + 0.48,
+                ];
+                self.spawn_particle(
+                    hp,
+                    [0.0, 0.0, 1.0],
+                    if is_backsmack { 0xFF30_D0FF } else { 0xFF60_F0FF },
+                    0.09,
+                    8,
+                );
+                if ps > 0.0 && self.bipeds[ti].shield <= 0.0 {
+                    for k in 0..5 {
+                        let a = (k as f32) * 1.2566;
+                        let (sa, ca) = sim_sin_cos(a);
+                        self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
+                    }
+                }
+                if local {
+                    self.hs_vm.add_explosion_shake(if is_flag_melee { 0.16 } else { 0.18 });
+                    self.last_shot_hit = true;
+                    self.trigger_hitmarker(ps > 0.0 && self.bipeds[ti].shield <= 0.0);
+                }
+                melee_hit = Some((ti, ps, ph));
+            }
+        }
+
+        if let Some((ti, ps, ph)) = melee_hit {
+            if local {
+                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.95);
+            } else {
+                self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, self.bipeds[ti].eye_pos(), 0.95);
+            }
+            self.emit_damage_audio(ti, ps, ph);
+            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                self.record_kill_and_blood(pi, ti, col);
+            } else if self.bipeds[ti].shield <= 0.0 {
+                let is_al = self.bipeds[ti].has_alien_blood();
+                let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
+                self.spawn_blood_splatter(hp, is_al, false, col);
+            }
+            return true;
+        }
+
+        if is_flag_melee {
+            // Retail `units.c:9069-9081`: meleeing an adjacent vehicle nudges it and plays contact thud.
+            for v in self.vehicles.iter_mut() {
+                if !v.active {
+                    continue;
+                }
+                let dx = v.pos[0] - eye[0];
+                let dy = v.pos[1] - eye[1];
+                let dz = (v.pos[2] + 0.55) - eye[2];
+                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                if dist <= 2.35 && dz.abs() <= 1.35 {
+                    let inv_d = 1.0 / dist.max(0.05);
+                    if (dx * aim_dir[0] + dy * aim_dir[1] + dz * aim_dir[2]) * inv_d >= 0.45 {
+                        let nudge = match v.kind {
+                            vehicle::VehicleKind::Scorpion => 0.25,
+                            vehicle::VehicleKind::Warthog => 0.75,
+                            _ => 1.15,
+                        };
+                        v.vel[0] += aim_dir[0] * nudge;
+                        v.vel[1] += aim_dir[1] * nudge;
+                        if local {
+                            self.hs_vm.add_explosion_shake(0.10);
+                            self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.78);
+                        } else {
+                            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, v.pos, 0.78);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if local {
+            self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.38);
+        } else {
+            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, eye, 0.38);
+        }
+        false
+    }
+
+    /// Advance any pending CTF flag melee swing and resolve contact on retail `key_frame_index = 6`
+    /// (`ChupathingyCE/source/units/bipeds.c:4386` + `units.c:8882` + `weapons\flag\melee.jpt!`).
+    /// Returns `true` if a melee strike connected with an enemy biped on this tick.
+    pub(crate) fn tick_pending_flag_melee(&mut self, pi: usize, col: CollisionWorld<'_>) -> bool {
+        if pi >= MAX_BIPEDS || self.bipeds[pi].melee_hit_delay == 0 {
+            return false;
+        }
+        if !self.bipeds[pi].active
+            || self.bipeds[pi].health <= 0.0
+            || self.biped_vehicle(pi).is_some()
+            || self.mp_objective.is_carrying_flag(pi).is_none()
+        {
+            self.bipeds[pi].melee_hit_delay = 0;
+            return false;
+        }
+        self.bipeds[pi].melee_hit_delay -= 1;
+        if self.bipeds[pi].melee_hit_delay == 0 {
+            let eye = self.bipeds[pi].eye_pos();
+            let (sy, cy) = sim_sin_cos(self.bipeds[pi].yaw);
+            let (sp, cp) = sim_sin_cos(self.bipeds[pi].pitch);
+            return self.resolve_melee_strike(pi, eye, [cy * cp, sy * cp, sp], true, col);
+        }
+        false
+    }
+
+    // feedback belong only to the participant viewing this world.
+    fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) -> bool {
+        let local = pi == self.player_index;
         if self.bipeds[pi].melee_cooldown == 0 && (!local || !self.fp_weapon.unarmed) {
-            let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-            self.bipeds[pi].melee_cooldown = 20;
+            let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
             self.bipeds[pi].reload_timer = 0;
             self.bipeds[pi].shotgun_reload_stage = 0;
             self.bipeds[pi].shotgun_reload_was_empty = false;
             self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].scoped = false;
+
+            if carrying_flag {
+                // Retail Halo CE (`weapons\flag\fp\fp.antr` + `bipeds.c:4365-4386`):
+                // 40-frame FP swing, 30-tick cooldown (1.00s), `flag_melee.snd!` on frame 0,
+                // and `unit_cause_player_melee_damage` at `key_frame_index = 6` (0.20s).
+                self.bipeds[pi].melee_cooldown = FLAG_MELEE_COOLDOWN_TICKS;
+                self.bipeds[pi].melee_hit_delay = FLAG_MELEE_HIT_DELAY_TICKS;
+                if local {
+                    self.fp_weapon.on_flag_melee();
+                    self.audio_queue.push_2d(pack_format::SoundId::FlagMelee, 0.92);
+                } else {
+                    self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, eye, 0.92);
+                }
+                return false;
+            }
+
+            let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
+            self.bipeds[pi].melee_cooldown = 20;
             if local { self.fp_weapon.on_melee(wkind); }
-
-            let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
-            for (ti, tb) in self.bipeds.iter().enumerate() {
-                if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
-                    continue;
-                }
-                let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
-                let dx = tc[0] - eye[0];
-                let dy = tc[1] - eye[1];
-                let dz = tc[2] - eye[2];
-                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                // Authentic Halo CE close-quarters melee reach (~1.20 wu strike, 1.38 wu lunge cone;
-                // retail melee.jpt! radius = 0.50 wu + 0.25 + 0.25 biped radii + brief lunge).
-                if dist > 1.38 || dz.abs() > 0.95 {
-                    continue;
-                }
-                let inv_d = 1.0 / dist.max(0.05);
-                let dir = [dx * inv_d, dy * inv_d, dz * inv_d];
-                let fwd_dot = dir[0] * aim_dir[0] + dir[1] * aim_dir[1] + dir[2] * aim_dir[2];
-                if fwd_dot < 0.45 && dist > 0.65 {
-                    continue;
-                }
-                if dist > 0.45 && self.raycast_all_blocked(eye, dir, (dist - 0.25).max(0.1), col) {
-                    continue;
-                }
-                let score = dist - fwd_dot * 0.55;
-                if best_m.map_or(true, |(_, _, _, bs)| score < bs) {
-                    best_m = Some((ti, dist, dir, score));
-                }
-            }
-
-            let mut melee_hit: Option<(usize, f32, f32)> = None;
-            if let Some((ti, dist, dir, _)) = best_m {
-                if dist >= 0.62 {
-                    let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
-                    self.bipeds[pi].vel[0] += (dir[0] / hlen) * 2.2;
-                    self.bipeds[pi].vel[1] += (dir[1] / hlen) * 2.2;
-                }
-                if dist <= 1.20 {
-                    let ps = self.bipeds[ti].shield;
-                    let ph = self.bipeds[ti].health;
-                    let (tsy, tcy) = sim_sin_cos(self.bipeds[ti].yaw);
-                    let back_dot = dir[0] * tcy + dir[1] * tsy;
-                    // Classic Halo melee balance: 2 front/side hits kill a full-shielded Spartan
-                    // (75 shield + 75 health = 150 HP -> 80..85 dmg/hit), 1 hit from directly behind!
-                    let base_dmg = match wkind {
-                        WeaponKind::RocketLauncher | WeaponKind::SniperRifle => 85.0,
-                        _ => 80.0,
-                    };
-                    let is_backsmack = back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER;
-                    let is_flag_bash = self.mp_objective.is_carrying_flag(pi).is_some();
-                    let dmg = if is_backsmack || is_flag_bash {
-                        (ps + ph + 25.0).max(250.0)
-                    } else {
-                        base_dmg
-                    };
-                    self.bipeds[ti].last_hit_flags = if is_backsmack {
-                        halo_net::play::KILL_FLAG_BACKSMACK
-                    } else {
-                        0
-                    };
-                    self.bipeds[ti].apply_damage(dmg);
-                    self.bipeds[ti].hit_flash_ticks = 8;
-                    let hlen = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1]).max(0.05);
-                    self.bipeds[ti].vel[0] += (dir[0] / hlen) * 3.2;
-                    self.bipeds[ti].vel[1] += (dir[1] / hlen) * 3.2;
-                    self.bipeds[ti].vel[2] += 0.85;
-                    self.bipeds[ti].on_ground = false;
-                    if self.ai[ti].enabled && self.bipeds[ti].health > 0.0 {
-                        self.notify_ai_damaged(ti, pi, dmg, ps);
-                    }
-                    let hp = [
-                        self.bipeds[ti].pos[0],
-                        self.bipeds[ti].pos[1],
-                        self.bipeds[ti].pos[2] + 0.48,
-                    ];
-                    self.spawn_particle(hp, [0.0, 0.0, 1.0], if back_dot > 0.35 { 0xFF30_D0FF } else { 0xFF60_F0FF }, 0.09, 8);
-                    if ps > 0.0 && self.bipeds[ti].shield <= 0.0 {
-                        for k in 0..5 {
-                            let a = (k as f32) * 1.2566;
-                            let (sa, ca) = sim_sin_cos(a);
-                            self.spawn_particle(hp, [ca * 1.6, sa * 1.6, 0.9], 0xFF40_E0FF, 0.095, 12);
-                        }
-                    }
-                    if local { self.hs_vm.add_explosion_shake(0.18); }
-                    melee_hit = Some((ti, ps, ph));
-                    if local {
-                        self.last_shot_hit = true;
-                        self.trigger_hitmarker(ps > 0.0 && self.bipeds[ti].shield <= 0.0);
-                    }
-                }
-            }
-            let volume = if melee_hit.is_some() { 0.95 } else { 0.38 };
-            if local {
-                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, volume);
-            } else {
-                self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, eye, volume);
-            }
-            if let Some((ti, ps, ph)) = melee_hit {
-                self.emit_damage_audio(ti, ps, ph);
-                if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
-                    self.record_kill_and_blood(pi, ti, col);
-                } else if self.bipeds[ti].shield <= 0.0 {
-                    let is_al = self.bipeds[ti].has_alien_blood();
-                    let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
-                    self.spawn_blood_splatter(hp, is_al, false, col);
-                }
-            }
+            return self.resolve_melee_strike(pi, eye, aim_dir, false, col);
         }
+        false
     }
 
     // All owners submit movement before this single shared step. Offline use
@@ -6967,6 +7093,7 @@ impl World {
             p.shotgun_reload_was_empty = false;
             p.weapon_bloom = 0.0;
             p.melee_cooldown = 0;
+            p.melee_hit_delay = 0;
             p.plasma_heat = 0.0;
             p.plasma_overheated = false;
             p.plasma_charge = 0.0;
@@ -14171,16 +14298,32 @@ mod tier2_opence_parity_tests {
         assert_eq!(w.mp_objective.flags[1].carrier, 0);
         assert_eq!(w.mp_objective.is_carrying_flag(0), Some(1));
 
-        // Carrying flag grants authentic 1-hit lethal flag melee bash against full-shielded enemy!
+        // Carrying flag uses authentic retail Xbox Halo CE flag melee (`weapons\flag\melee.jpt!`):
+        // 40f FP anim, 30-tick cooldown, 6-tick keyframe hit delay, 80.0 dmg front (2-hit kill), 1-hit backsmack!
         let blue_bot = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
         w.bipeds[0].pos = [50.0, -100.0, 0.0];
         w.bipeds[0].yaw = 0.0;
         w.bipeds[0].pitch = 0.0;
         w.bipeds[blue_bot].pos = [50.9, -100.0, 0.0];
+        w.bipeds[blue_bot].yaw = core::f32::consts::PI; // facing attacker (front melee!)
         w.bipeds[blue_bot].shield = 75.0;
         w.bipeds[blue_bot].health = 75.0;
-        w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], CollisionWorld::from_flat(&[]));
-        assert!(w.bipeds[blue_bot].health <= 0.0, "CTF flag melee bash must 1-shot kill full-shielded Spartan!");
+        let _ = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], CollisionWorld::from_flat(&[]));
+        assert_eq!(w.bipeds[0].melee_cooldown, FLAG_MELEE_COOLDOWN_TICKS);
+        assert_eq!(w.bipeds[0].melee_hit_delay, FLAG_MELEE_HIT_DELAY_TICKS);
+        for _ in 0..FLAG_MELEE_HIT_DELAY_TICKS {
+            let _ = w.tick_pending_flag_melee(0, CollisionWorld::from_flat(&[]));
+        }
+        assert_eq!(w.bipeds[blue_bot].shield, 0.0, "1st front Halo CE flag melee must strip all 75 shield");
+        assert!((w.bipeds[blue_bot].health - 70.0).abs() < 0.1, "1st front Halo CE flag melee must leave 70 HP (80 dmg), got {}", w.bipeds[blue_bot].health);
+        // 2nd front hit kills (2-hit front kill, matching retail Halo CE `weapons\flag\melee.jpt!`)
+        w.bipeds[0].melee_cooldown = 0;
+        w.bipeds[blue_bot].pos = [50.9, -100.0, 0.0];
+        let _ = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], CollisionWorld::from_flat(&[]));
+        for _ in 0..FLAG_MELEE_HIT_DELAY_TICKS {
+            let _ = w.tick_pending_flag_melee(0, CollisionWorld::from_flat(&[]));
+        }
+        assert!(w.bipeds[blue_bot].health <= 0.0, "2nd front Halo CE flag melee must kill full-shielded Spartan!");
 
         // Manual drop -> FLAG_DROPPED, then friendly Blue bot touch -> instant return to base!
         assert!(w.drop_carried_flag(0, None));
@@ -14500,6 +14643,122 @@ mod tier2_opence_parity_tests {
                 entries.iter().any(|e| e.sound_id == pack_format::SoundId::AssaultRifleFire as u16),
                 "{code}/sounds.hbnk must include AssaultRifleFire"
             );
+            assert!(
+                entries.iter().any(|e| e.sound_id == pack_format::SoundId::FlagMelee as u16),
+                "{code}/sounds.hbnk must include authentic retail FlagMelee audio"
+            );
+            assert!(
+                entries.iter().any(|e| e.sound_id == pack_format::SoundId::FlagReady as u16),
+                "{code}/sounds.hbnk must include authentic retail FlagReady audio"
+            );
         }
+    }
+
+    #[test]
+    fn halo_ce_flag_melee_exact_retail_parity() {
+        use pack_format::campaign::{MpMode, BLOOD_GULCH_MISSION_ID};
+        use pack_format::SoundId;
+
+        let mut w = World::new([0.0; 3], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::CaptureTheFlag;
+        w.mp_config.score_limit = 3;
+        w.mp_config.team1_bots = 0;
+        w.mp_config.team2_bots = 1;
+        let _ = w.spawn_bloodgulch_bots();
+        let bases = objective::ctf_flag_bases(BLOOD_GULCH_MISSION_ID);
+        let col = CollisionWorld::from_flat(&[]);
+
+        // Hold Plasma Pistol (33f gun melee) to verify flag melee NEVER inherits the hidden gun's duration!
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+        w.bipeds[0].active_weapon = 0;
+        w.bipeds[0].grenades = 2;
+
+        // 1. Pick up enemy flag -> exact retail 21-frame Ready clip + FlagReady audio!
+        w.audio_queue.clear_tick();
+        w.bipeds[0].pos = bases[1];
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.is_carrying_flag(0), Some(1));
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Ready);
+        assert_eq!(w.fp_weapon.state_duration, 21, "weapons\\flag\\fp\\fp.antr Ready must be 21f");
+        assert!(w.fp_weapon.carrying_flag);
+        assert!(
+            w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FlagReady),
+            "Picking up CTF flag must play retail FlagReady audio"
+        );
+
+        // 2. Grenade throwing MUST be blocked while carrying flag (`_weapon_prevents_grenade_throwing_bit`)!
+        let enemy = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
+        w.bipeds[0].pos = [50.0, -100.0, 0.0];
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = 0.0;
+        w.bipeds[enemy].pos = [50.95, -100.0, 0.0];
+        w.bipeds[enemy].yaw = core::f32::consts::PI; // facing carrier (front)
+        w.bipeds[enemy].shield = 150.0; // Overshield!
+        w.bipeds[enemy].health = 75.0;
+        w.tick_controls_world(ControlValues { throw_grenade: true, ..ControlValues::default() }, col);
+        assert_eq!(w.bipeds[0].grenades, 2, "Cannot throw grenades while carrying the CTF flag in Halo CE");
+
+        // 3. Initiate Flag Melee -> exact 40f FP Melee clip, 30-tick cooldown, 6-tick hit delay, FlagMelee audio!
+        w.audio_queue.clear_tick();
+        w.bipeds[0].pos = [50.0, -100.0, 0.0];
+        w.bipeds[enemy].pos = [50.95, -100.0, 0.0];
+        w.bipeds[enemy].shield = 150.0; // Overshield (freshly set right before swing)
+        w.bipeds[enemy].health = 75.0;
+        let _ = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], col);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Melee);
+        assert_eq!(w.fp_weapon.state_duration, 40, "weapons\\flag\\fp\\fp.antr Melee must be 40f (not hidden gun's 33f!)");
+        assert_eq!(w.bipeds[0].melee_cooldown, 30, "bipeds.c: 40 - (40 >> 2) = 30 ticks");
+        assert_eq!(w.bipeds[0].melee_hit_delay, 6, "weapons\\flag\\fp\\fp.antr key_frame_index = 6");
+        assert!(
+            w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FlagMelee),
+            "Frame 0 of flag swing must play FlagMelee sound"
+        );
+        // Zero damage before keyframe 6!
+        for _ in 0..5 {
+            assert!(!w.tick_pending_flag_melee(0, col));
+            assert_eq!(w.bipeds[enemy].shield, 150.0, "Damage must not apply before keyframe 6!");
+        }
+        // Frame 6 connects: exact 80.0 damage (Overshield drops 150 -> 70, NOT insta-killed!)
+        w.audio_queue.clear_tick();
+        assert!(w.tick_pending_flag_melee(0, col));
+        assert!((w.bipeds[enemy].shield - 70.0).abs() < 0.1, "Overshield must absorb exact 80.0 flag melee damage");
+        assert_eq!(w.bipeds[enemy].health, 75.0, "Overshielded enemy must survive front flag melee!");
+        assert_eq!(w.bipeds[enemy].vel[2], 0.0, "Halo CE flag melee must stay grounded (no sky-launch!)");
+        assert!(
+            w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::MeleeImpact),
+            "Contact at keyframe 6 must play armor impact thud"
+        );
+
+        // 4. Backsmack from behind with Flag -> 1-hit lethal kill (`_damage_side_effect_lethal_to_the_unsuspecting`)!
+        w.bipeds[0].melee_cooldown = 0;
+        w.bipeds[enemy].pos = [50.95, -100.0, 0.0];
+        w.bipeds[enemy].yaw = 0.0; // facing AWAY from carrier!
+        w.bipeds[enemy].shield = 75.0;
+        w.bipeds[enemy].health = 75.0;
+        let _ = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], col);
+        for _ in 0..FLAG_MELEE_HIT_DELAY_TICKS {
+            let _ = w.tick_pending_flag_melee(0, col);
+        }
+        assert!(w.bipeds[enemy].health <= 0.0, "Flag melee from behind must be a 1-hit backsmack kill!");
+        assert_eq!(w.bipeds[0].last_kill_flags, halo_net::play::KILL_FLAG_BACKSMACK);
+        assert_eq!(w.mp_kill_feed[0].cause, KILL_CAUSE_MELEE);
+
+        // 5. Dropping the flag mid-swing cancels pending damage and readies the player's equipped weapon!
+        w.bipeds[enemy].active = true;
+        w.bipeds[enemy].health = 75.0;
+        w.bipeds[enemy].shield = 75.0;
+        w.bipeds[enemy].pos = [50.95, -100.0, 0.0];
+        w.bipeds[0].melee_cooldown = 0;
+        let _ = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], col);
+        assert_eq!(w.bipeds[0].melee_hit_delay, 6);
+        assert!(w.drop_carried_flag(0, None));
+        assert_eq!(w.bipeds[0].melee_hit_delay, 0, "Dropping flag mid-swing must cancel pending hit!");
+        assert!(!w.fp_weapon.carrying_flag);
+        assert_eq!(w.fp_weapon.state, fp_weapon::FpAnimState::Ready, "Dropping flag must ready equipped weapon!");
+        for _ in 0..6 {
+            assert!(!w.tick_pending_flag_melee(0, col));
+        }
+        assert_eq!(w.bipeds[enemy].shield, 75.0, "Cancelled flag melee must deal zero damage");
     }
 }

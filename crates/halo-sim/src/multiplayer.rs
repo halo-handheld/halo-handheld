@@ -958,7 +958,13 @@ impl<'a> Duel<'a> {
         }
         let obj_goal = self.world.mp_objective_bot_goal(seat);
         let carrying_flag = self.world.mp_objective.is_carrying_flag(seat).is_some();
-        let (goal, visible, target_pos, can_shoot) = if carrying_flag {
+        let flag_blocker = carrying_flag
+            .then(|| best_target.filter(|&(_, d2, vis)| vis && d2 < 1.35 * 1.35))
+            .flatten();
+        let (goal, visible, target_pos, can_shoot) = if let Some((ti, _, _)) = flag_blocker {
+            let them = &self.world.bipeds[ti];
+            (them.pos, true, them.pos, false)
+        } else if carrying_flag {
             if let Some(og) = obj_goal {
                 let g = if !nav.is_empty() {
                     crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
@@ -1018,7 +1024,11 @@ impl<'a> Duel<'a> {
             right: strafe,
             jump: (!visible || (target_pos[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
             fire: can_shoot && fire_burst && angle.abs() < 0.18 && dist < 16.0,
-            melee: visible && dist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0,
+            melee: if carrying_flag {
+                flag_blocker.is_some() && dist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0
+            } else {
+                visible && dist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0
+            },
             change_weapon: !carrying_flag && out_of_ammo && tick % 20 == 0,
             reload: !carrying_flag && cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,
             ..Movement::default()
@@ -1283,14 +1293,21 @@ impl<'a> Duel<'a> {
             b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
             b.throw_anim_ticks = b.throw_anim_ticks.saturating_sub(1);
             if !b.active || b.health <= 0. || w.mp_winner >= 0 {
+                b.melee_hit_delay = 0;
                 b.grenade_cd = b.grenade_cd.saturating_sub(1);
                 continue;
             }
             // Drivers & Warthog LAAG gunners control vehicle weapons only;
             // Warthog passengers and Scorpion left/right tread riders can shoot & throw grenades!
             if !w.seat_allows_handheld_weapons(i) {
+                w.bipeds[i].melee_hit_delay = 0;
                 w.bipeds[i].grenade_cd = w.bipeds[i].grenade_cd.saturating_sub(1);
                 continue;
+            }
+            if w.tick_pending_flag_melee(i, col) {
+                let h = &mut self.humans[i];
+                h.shots.hits = h.shots.hits.wrapping_add(1);
+                if i != w.player_index { incoming_hit_from(w, i); }
             }
             let b = &mut w.bipeds[i];
             let eye = b.eye_pos();
@@ -1299,6 +1316,8 @@ impl<'a> Duel<'a> {
             let mut controls = cvs[i];
             if carrying_flag {
                 controls.fire = false;
+                // Retail `weapons\flag\flag.weap`: `_weapon_prevents_grenade_throwing_bit` (0x40).
+                controls.throw_grenade = false;
             }
             if controls.fire && !projectiles::has_capacity_for(w, kind, arena) { controls.fire = false; }
             let targets = match kind {
@@ -1323,7 +1342,11 @@ impl<'a> Duel<'a> {
             if (input.melee || (carrying_flag && input.fire)) && in_veh.is_none() && w.mp_winner < 0 {
                 let (sy, cy) = facing[i];
                 let (sp, cp) = crate::sim_sin_cos(w.bipeds[i].pitch);
-                w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
+                if w.player_melee(i, eye, [cy * cp, sy * cp, sp], col) {
+                    let h = &mut self.humans[i];
+                    h.shots.hits = h.shots.hits.wrapping_add(1);
+                    if i != w.player_index { incoming_hit_from(w, i); }
+                }
             }
         }
         let contacts = w.integrate_world(col, None, fire_flags, Some(&mut self.effects), bullets);

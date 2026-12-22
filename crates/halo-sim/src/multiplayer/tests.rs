@@ -2465,3 +2465,111 @@ fn online_vs_offline_vehicle_kills_camo_bots_hud_timers_teleport_and_koth_mvp_pa
         "In King of the Hill, top hill_seconds (45s) must win ACCOLADE_MVP over higher slayer kills!"
     );
 }
+
+#[test]
+fn online_ctf_flag_melee_matches_offline_halo_ce_parity() {
+    extern crate std;
+    use halo_net::lobby::{LoadTicket, Map, Rules, Seat};
+    use halo_net::play::{self, Driver};
+    use halo_net::play::objective::FLAG_CARRIED;
+    use pack_format::campaign::MpMode;
+
+    let tris = floor();
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    rules.mode = MpMode::CaptureTheFlag;
+    rules.score_limit = 3;
+    let ticket_srv = LoadTicket {
+        session: 409, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules, digest: 0x4949,
+    };
+    let ticket_cli = LoadTicket { seat: Seat::Guest, ..ticket_srv };
+
+    let mut w_srv = World::new([0.0; 3], 0.0);
+    let mut w_cli = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(
+        &mut w_srv, rules, 2, 0, 0b10, true,
+        [at(-10.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let cli_duel = Duel::start_rows_inner(
+        &mut w_cli, rules, 2, 0, 0b10, true,
+        [at(-10.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let mut client = PreparedDuel { duel: cli_duel, ticket: ticket_cli }.into_network();
+    client.enable_dedicated_starts();
+
+    // Give seat 0 (Red) the Blue flag (team 1), holding Plasma Pistol (33f gun melee) underneath.
+    srv.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+    srv.world.bipeds[0].yaw = 0.0;
+    srv.world.bipeds[0].pitch = 0.0;
+    srv.world.bipeds[0].grenades = 2;
+    srv.world.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+    srv.world.bipeds[0].active_weapon = 0;
+    srv.world.bipeds[1].pos = [0.90, 0.0, 0.0];
+    srv.world.bipeds[1].yaw = core::f32::consts::PI; // facing seat 0 (front!)
+    srv.world.bipeds[1].shield = 75.0;
+    srv.world.bipeds[1].health = 75.0;
+    srv.world.mp_objective.flags[1].state = FLAG_CARRIED;
+    srv.world.mp_objective.flags[1].carrier = 0;
+
+    // Sync initial CTF flag-carry state to online client!
+    let b0 = srv.arena_snapshot_body(0, None, [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    client.receive(1000, play::Packet { start: 1, tick: 0, body: b0 });
+    assert_eq!(client.world().mp_objective.is_carrying_flag(0), Some(1));
+
+    // 1. Server blocks grenade throw while carrying flag!
+    let mut history = ShotHistory::default();
+    let mut inputs = [play::Movement::default(); MAX_PLAYERS];
+    inputs[0].throw_grenade = true;
+    srv.advance_arena_with_history(0, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+    assert_eq!(srv.world.bipeds[0].grenades, 2, "Online CTF server must block grenade throw while carrying flag");
+
+    // 2. Client predicts flag melee via public `step()` with R trigger (`fire = true` while carrying flag) -> 40f clip + FlagMelee SFX!
+    let _ = client.step(1033, play::Movement { fire: true, ..play::Movement::default() });
+    assert_eq!(client.world().fp_weapon.state, crate::fp_weapon::FpAnimState::Melee);
+    assert_eq!(client.world().fp_weapon.state_duration, 40, "Online predicted flag melee must play exact 40f clip");
+    assert!(
+        client.world().audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::FlagMelee),
+        "Online predicted flag melee must emit FlagMelee audio immediately"
+    );
+
+    // 3. Server executes flag melee: tick 1 starts 30-tick cooldown + 6-tick hit delay, zero damage before frame 6!
+    inputs[0] = play::Movement { fire: true, ..play::Movement::default() };
+    srv.advance_arena_with_history(1, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+    assert_eq!(srv.world.bipeds[0].melee_cooldown, crate::FLAG_MELEE_COOLDOWN_TICKS);
+    assert_eq!(srv.world.bipeds[0].melee_hit_delay, crate::FLAG_MELEE_HIT_DELAY_TICKS);
+    assert_eq!(srv.world.bipeds[1].shield, 75.0, "Online flag melee must not apply before keyframe 6");
+
+    // Step 6 ticks to hit frame -> exact 80.0 dmg (75 shield -> 0, 75 health -> 70) + shots.hits increments!
+    let prev_hits = srv.humans[0].shots.hits;
+    inputs[0] = play::Movement::default();
+    for step in 0..crate::FLAG_MELEE_HIT_DELAY_TICKS {
+        srv.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+        srv.world.bipeds[1].pos = [0.90, 0.0, 0.0];
+        srv.advance_arena_with_history(2 + step as u32, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+    }
+    assert_eq!(srv.world.bipeds[1].shield, 0.0, "1st online front flag melee must strip all 75 shield");
+    assert!((srv.world.bipeds[1].health - 70.0).abs() < 0.1, "1st online front flag melee must deal exact 80 dmg (leave 70 HP)");
+    assert_eq!(srv.humans[0].shots.hits, prev_hits + 1, "Landed online flag melee must increment shots.hits for client hitmarker!");
+
+    // 4. Deliver snapshot to client -> wire preserves 30-tick melee range + client plays MeleeImpact contact thud & ShieldPopExt!
+    let b8 = srv.arena_snapshot_body(0, Some(7), [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    client.receive(1260, play::Packet { start: 1, tick: 8, body: b8 });
+    assert!(
+        client.world().bipeds[0].melee_cooldown >= 20 && client.world().bipeds[0].melee_cooldown <= 30,
+        "Wire melee_cooldown must preserve 30-tick flag melee range: {}",
+        client.world().bipeds[0].melee_cooldown
+    );
+    let audio_ids: std::vec::Vec<_> = client.world().audio_queue.slice().iter().map(|e| e.sound_id).collect();
+    assert!(
+        audio_ids.contains(&pack_format::SoundId::MeleeImpact),
+        "Online flag melee contact must play MeleeImpact contact thud on local client! Got {:?}",
+        audio_ids
+    );
+    assert!(
+        audio_ids.contains(&pack_format::SoundId::ShieldPopExt),
+        "Online flag melee popping enemy shield must emit ShieldPopExt chime! Got {:?}",
+        audio_ids
+    );
+}

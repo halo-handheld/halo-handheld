@@ -779,14 +779,22 @@ impl NetworkDuel<'_> {
 
         // 3. Melee (D-Left, or R trigger while carrying the CTF flag!)
         if (local.melee || (carrying_flag && local.fire)) && b.melee_cooldown == 0 && self.pred.melee_cd == 0 {
-            w.fp_weapon.on_melee(cur_kind);
-            self.pred.melee_cd = 20;
-            self.pred.unacked_melee = 22;
+            if carrying_flag {
+                w.fp_weapon.on_flag_melee();
+                w.audio_queue.push_2d(pack_format::SoundId::FlagMelee, 0.92);
+                self.pred.melee_cd = crate::FLAG_MELEE_COOLDOWN_TICKS;
+                self.pred.unacked_melee = crate::FLAG_MELEE_COOLDOWN_TICKS + 2;
+            } else {
+                w.fp_weapon.on_melee(cur_kind);
+                w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.42);
+                self.pred.melee_cd = 20;
+                self.pred.unacked_melee = 22;
+            }
             self.stats.pred_melees = self.stats.pred_melees.saturating_add(1);
         }
 
-        // 4. Throw grenade (L tap)
-        if local.throw_grenade && b.grenade_cd == 0 && self.pred.grenade_cd == 0 {
+        // 4. Throw grenade (L tap — blocked while carrying CTF flag, matching retail `_weapon_prevents_grenade_throwing_bit`)
+        if local.throw_grenade && !carrying_flag && b.grenade_cd == 0 && self.pred.grenade_cd == 0 {
             let use_plasma = b.selected_grenade == 1 && b.plasma_grenades > 0;
             let has_gren = if use_plasma { b.plasma_grenades > 0 } else { b.grenades > 0 };
             if has_gren {
@@ -1167,7 +1175,9 @@ impl NetworkDuel<'_> {
                     }
                     _ => crate::KILL_CAUSE_TURRET,
                 }
-            } else if killer_melee[k_idx] || w.bipeds[k_idx].melee_cooldown >= 14 {
+            } else if killer_melee[k_idx]
+                || (w.bipeds[k_idx].fire_anim_ticks == 0 && w.bipeds[k_idx].melee_cooldown >= 14)
+            {
                 crate::KILL_CAUSE_MELEE
             } else if !killer_shot[k_idx] && w.bipeds[k_idx].fire_anim_ticks == 0 && w.bipeds[k_idx].throw_anim_ticks > 0 {
                 crate::KILL_CAUSE_GRENADE
@@ -1296,6 +1306,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
+            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_flag(i).is_some();
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;
@@ -1348,7 +1359,13 @@ impl NetworkDuel<'_> {
                         w.fp_weapon.state_ticks = w.fp_weapon.state_duration.saturating_sub(p.reload_timer as u16 + 1);
                     }
                     if threw_grenade { w.fp_weapon.on_throw_grenade(current); }
-                    if melee { w.fp_weapon.on_melee(current); }
+                    if melee {
+                        if is_flag_melee {
+                            w.fp_weapon.on_flag_melee();
+                        } else {
+                            w.fp_weapon.on_melee(current);
+                        }
+                    }
                 }
             } else {
                 incoming = hit;
@@ -1430,6 +1447,18 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
             }
             if reloading { w.play_reload_sound(i, current); }
+            if melee {
+                let (sid, vol) = if is_flag_melee {
+                    (pack_format::SoundId::FlagMelee, 0.92)
+                } else {
+                    (pack_format::SoundId::MeleeImpact, 0.42)
+                };
+                if i == w.player_index {
+                    w.audio_queue.push_2d(sid, vol);
+                } else {
+                    w.audio_queue.push_3d(sid, p.position, vol);
+                }
+            }
             // Above the normal cap the shield drains on its own. That decay
             // must not make the guest hear damage on each snapshot.
             let shield_hit = p.shield < shield && (shield <= w.bipeds[i].max_shield
@@ -1455,6 +1484,11 @@ impl NetworkDuel<'_> {
             w.trigger_hitmarker(enemy_shield_broke);
             if enemy_shield_broke {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
+            }
+            let lb = &w.bipeds[w.player_index];
+            if lb.melee_cooldown >= 14 && lb.fire_anim_ticks == 0 {
+                w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.95);
+                w.hs_vm.add_explosion_shake(0.16);
             }
         }
         for (i, &(check, prev_pos, new_pos)) in teleports.iter().enumerate() {
@@ -1558,6 +1592,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
+            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_flag(i).is_some();
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;
@@ -1595,6 +1630,7 @@ impl NetworkDuel<'_> {
             let mut emit_fire_fx = fired;
             let mut emit_grenade_fx = threw_grenade;
             let mut emit_gswitch_fx = switched_grenade;
+            let mut emit_melee_fx = melee;
             let mut emit_reload_fx = reloading
                 && (current != crate::WeaponKind::Shotgun || p.reload_timer <= 12);
             if i == local_seat {
@@ -1676,6 +1712,9 @@ impl NetworkDuel<'_> {
                     if melee {
                         if self.pred.unacked_melee > 0 {
                             self.pred.unacked_melee = 0;
+                            emit_melee_fx = false;
+                        } else if is_flag_melee {
+                            w.fp_weapon.on_flag_melee();
                         } else {
                             w.fp_weapon.on_melee(current);
                         }
@@ -1773,6 +1812,18 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
             }
             if emit_reload_fx { w.play_reload_sound(i, current); }
+            if emit_melee_fx {
+                let (sid, vol) = if is_flag_melee {
+                    (pack_format::SoundId::FlagMelee, 0.92)
+                } else {
+                    (pack_format::SoundId::MeleeImpact, 0.42)
+                };
+                if i == local_seat {
+                    w.audio_queue.push_2d(sid, vol);
+                } else {
+                    w.audio_queue.push_3d(sid, p.position, vol);
+                }
+            }
             let shield_hit = p.shield < shield
                 && (shield <= w.bipeds[i].max_shield || p.hit_flash_ticks > 0 || p.shield_delay > 0);
             if !respawned && (shield_hit || p.health < hp) {
@@ -1794,6 +1845,11 @@ impl NetworkDuel<'_> {
             w.trigger_hitmarker(enemy_shield_broke);
             if enemy_shield_broke {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
+            }
+            let lb = &w.bipeds[w.player_index];
+            if lb.melee_cooldown >= 14 && lb.fire_anim_ticks == 0 {
+                w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.95);
+                w.hs_vm.add_explosion_shake(0.16);
             }
         }
         for (i, &(check, prev_pos, new_pos)) in teleports[..player_count].iter().enumerate() {

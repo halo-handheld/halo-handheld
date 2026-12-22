@@ -5548,12 +5548,29 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
             let mut fp = f.pos;
             let mut dir_x = 1.0f32;
             let mut dir_y = 0.0f32;
+            let mut swing_fwd = 0.0f32;
+            let mut swing_side = 0.0f32;
             if f.state == FLAG_CARRIED && (f.carrier as usize) < halo_sim::MAX_BIPEDS {
                 let cb = &world.bipeds[f.carrier as usize];
                 let (sy, cy) = halo_sim::sim_sin_cos(cb.yaw);
                 fp = [cb.pos[0] - cy * 0.22, cb.pos[1] - sy * 0.22, cb.pos[2] + 0.35];
                 dir_x = -cy;
                 dir_y = -sy;
+                // 3rd-person Halo CE flag melee bash: whip the carried pole forward & across screen,
+                // peaking at retail `key_frame_index = 6` (`melee_cooldown = 24`) and returning smoothly!
+                if cb.melee_cooldown > 0 {
+                    let elapsed = (halo_sim::FLAG_MELEE_COOLDOWN_TICKS as i32 - cb.melee_cooldown as i32).max(0) as f32;
+                    let swing = if elapsed <= 6.0 {
+                        elapsed / 6.0
+                    } else {
+                        (1.0 - (elapsed - 6.0) / 18.0).clamp(0.0, 1.0)
+                    };
+                    fp[0] += cy * (0.42 * swing);
+                    fp[1] += sy * (0.42 * swing);
+                    fp[2] += 0.10 * swing;
+                    swing_fwd = 1.15 * swing;
+                    swing_side = -0.35 * swing;
+                }
             }
             let perp_x = -dir_y;
             let perp_y = dir_x;
@@ -5566,6 +5583,12 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
                 let pr = 0.032f32;
                 let pole_hi = 0xFFD8_D8D8u32;
                 let pole_lo = 0xFF8A_8A92u32;
+                let top_off_x = (-dir_x) * swing_fwd + perp_x * swing_side;
+                let top_off_y = (-dir_y) * swing_fwd + perp_y * swing_side;
+                let top_off_z = -0.45 * swing_fwd;
+                let tx = fp[0] + top_off_x;
+                let ty = fp[1] + top_off_y;
+                let tz = fp[2] + pole_h + top_off_z;
                 let mut vi = 0usize;
                 let mut push_quad = |a: ObjVert, b: ObjVert, c: ObjVert, d: ObjVert| {
                     *vptr.add(vi) = a;
@@ -5580,30 +5603,30 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
                 push_quad(
                     ObjVert { color: pole_lo, x: fp[0] - pr, y: fp[1], z: fp[2] },
                     ObjVert { color: pole_lo, x: fp[0] + pr, y: fp[1], z: fp[2] },
-                    ObjVert { color: pole_hi, x: fp[0] + pr, y: fp[1], z: fp[2] + pole_h },
-                    ObjVert { color: pole_hi, x: fp[0] - pr, y: fp[1], z: fp[2] + pole_h },
+                    ObjVert { color: pole_hi, x: tx + pr, y: ty, z: tz },
+                    ObjVert { color: pole_hi, x: tx - pr, y: ty, z: tz },
                 );
                 // Pole strip B
                 push_quad(
                     ObjVert { color: pole_lo, x: fp[0], y: fp[1] - pr, z: fp[2] },
                     ObjVert { color: pole_lo, x: fp[0], y: fp[1] + pr, z: fp[2] },
-                    ObjVert { color: pole_hi, x: fp[0], y: fp[1] + pr, z: fp[2] + pole_h },
-                    ObjVert { color: pole_hi, x: fp[0], y: fp[1] - pr, z: fp[2] + pole_h },
+                    ObjVert { color: pole_hi, x: tx, y: ty + pr, z: tz },
+                    ObjVert { color: pole_hi, x: tx, y: ty - pr, z: tz },
                 );
                 // 3-segment waving pennant cloth near top of pole
-                let top_z = fp[2] + pole_h - 0.04;
-                let bot_z = fp[2] + pole_h - 0.66;
+                let top_z = tz - 0.04;
+                let bot_z = tz - 0.66;
                 let seg_len = 0.34f32;
-                let mut prev_x = fp[0];
-                let mut prev_y = fp[1];
+                let mut prev_x = tx;
+                let mut prev_y = ty;
                 let mut prev_t = top_z;
                 let mut prev_b = bot_z;
                 for seg in 1..=3 {
                     let frac = (seg as f32) / 3.0;
                     let (sw, _) = halo_sim::sim_sin_cos(phase + (ft as f32) * 1.7 + (seg as f32) * 1.15);
                     let flutter = sw * 0.09 * frac;
-                    let nx = fp[0] + dir_x * (seg_len * seg as f32) + perp_x * flutter;
-                    let ny = fp[1] + dir_y * (seg_len * seg as f32) + perp_y * flutter;
+                    let nx = tx + dir_x * (seg_len * seg as f32) + perp_x * flutter;
+                    let ny = ty + dir_y * (seg_len * seg as f32) + perp_y * flutter;
                     let nt = top_z - 0.06 * frac;
                     let nb = bot_z + 0.14 * frac;
                     let col = if seg == 2 { cloth_lo } else { cloth_hi };
@@ -5708,8 +5731,13 @@ pub unsafe fn draw_fp_flag_viewmodel(_flag_team: u8, tick: u32, melee_cd: u8) ->
     sys::sceGumLoadIdentity();
 
     let (bob_s, _) = halo_sim::sim_sin_cos((tick as f32) * 0.14);
-    let swing = if melee_cd > 10 {
-        ((melee_cd - 10) as f32) * 0.032
+    let swing = if melee_cd > 0 {
+        let elapsed = (halo_sim::FLAG_MELEE_COOLDOWN_TICKS as i32 - melee_cd as i32).max(0) as f32;
+        if elapsed <= 6.0 {
+            (elapsed / 6.0) * 0.34
+        } else {
+            (1.0 - (elapsed - 6.0) / 20.0).clamp(0.0, 1.0) * 0.34
+        }
     } else {
         0.0
     };

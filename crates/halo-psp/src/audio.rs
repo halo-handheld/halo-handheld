@@ -658,9 +658,13 @@ pub fn submit_tick_events(
                 continue;
             }
             if !a.entry_present[sid] {
-                // Backwards-compatible fallback for older un-recooked banks: use external shield hit SFX for ShieldPopExt
+                // Backwards-compatible fallback for older un-recooked banks.
                 if ev.sound_id == SoundId::ShieldPopExt && a.entry_present[SoundId::BulletImpact as usize] {
                     sid = SoundId::BulletImpact as usize;
+                } else if ev.sound_id == SoundId::FlagMelee && a.entry_present[SoundId::MeleeImpact as usize] {
+                    sid = SoundId::MeleeImpact as usize;
+                } else if ev.sound_id == SoundId::FlagReady && a.entry_present[SoundId::AssaultRifleReady as usize] {
+                    sid = SoundId::AssaultRifleReady as usize;
                 } else {
                     continue;
                 }

@@ -1348,6 +1348,7 @@ impl World {
         self.ai[idx].strafe_ticks = self.ai[idx].strafe_ticks.saturating_sub(dt_u8);
         self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.saturating_sub(dt_u8);
         self.ai[idx].melee_cd = self.ai[idx].melee_cd.saturating_sub(dt_u8);
+        self.bipeds[idx].melee_cooldown = self.bipeds[idx].melee_cooldown.saturating_sub(dt_u8);
         self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_u8);
         self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_u8);
         self.ai[idx].magic_sight_player_ticks = self.ai[idx].magic_sight_player_ticks.saturating_sub(dt_scale);
@@ -3129,7 +3130,10 @@ impl World {
                 }
 
                 // 2. Melee attacks (MP Bots & Elites up to 2.05 wu; campaign Marines only point-blank desperation <= 1.45 wu!)
-                let melee_reach = if is_mp_bot || actor_kind == ACTOR_ELITE {
+                let carrying_flag = self.mp_objective.is_carrying_flag(idx).is_some();
+                let melee_reach = if carrying_flag {
+                    1.25f32
+                } else if is_mp_bot || actor_kind == ACTOR_ELITE {
                     2.05f32
                 } else if matches!(actor_kind, ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_JOHNSON | ACTOR_CAPTAIN) {
                     1.45f32
@@ -3137,13 +3141,23 @@ impl World {
                     0.0f32 // Grunts & Jackals NEVER melee!
                 };
                 if melee_reach > 0.0 && dist <= melee_reach && self.ai[idx].melee_cd == 0 {
-                    self.ai[idx].melee_cd = match self.difficulty {
-                        pack_format::campaign::Difficulty::Easy => 52,
-                        pack_format::campaign::Difficulty::Normal => 44,
-                        pack_format::campaign::Difficulty::Heroic => 36,
-                        pack_format::campaign::Difficulty::Legendary => 30,
+                    self.ai[idx].melee_cd = if carrying_flag {
+                        crate::FLAG_MELEE_COOLDOWN_TICKS
+                    } else {
+                        match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 52,
+                            pack_format::campaign::Difficulty::Normal => 44,
+                            pack_format::campaign::Difficulty::Heroic => 36,
+                            pack_format::campaign::Difficulty::Legendary => 30,
+                        }
                     };
-                    let dmg = if ti == self.player_index {
+                    if carrying_flag {
+                        self.bipeds[idx].melee_cooldown = crate::FLAG_MELEE_COOLDOWN_TICKS;
+                        self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, my_eye, 0.90);
+                    }
+                    let dmg = if carrying_flag {
+                        crate::FLAG_MELEE_DAMAGE
+                    } else if ti == self.player_index {
                         let scale = if actor_kind == ACTOR_SPARTAN_BOT {
                             self.difficulty.enemy_damage_scale().clamp(0.65, 1.75)
                         } else {
@@ -3157,9 +3171,14 @@ impl World {
                     let ph = self.bipeds[ti].health;
                     self.bipeds[ti].apply_damage_ext(dmg, false);
                     let inv_d = 1.0 / dist.max(0.1);
-                    self.bipeds[ti].vel[0] += dx * inv_d * 2.8;
-                    self.bipeds[ti].vel[1] += dy * inv_d * 2.8;
-                    self.bipeds[ti].vel[2] += 0.45;
+                    if carrying_flag {
+                        self.bipeds[ti].vel[0] += dx * inv_d * 1.35;
+                        self.bipeds[ti].vel[1] += dy * inv_d * 1.35;
+                    } else {
+                        self.bipeds[ti].vel[0] += dx * inv_d * 2.8;
+                        self.bipeds[ti].vel[1] += dy * inv_d * 2.8;
+                        self.bipeds[ti].vel[2] += 0.45;
+                    }
                     if ti == self.player_index {
                         self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
                         self.last_damage_ticks = 24;
@@ -3175,6 +3194,10 @@ impl World {
                         self.spawn_blood_splatter(t_eye, is_al, false, col);
                     }
                     self.bipeds[idx].fire_anim_ticks = 12;
+                    return;
+                }
+                // Retail Halo CE: flag carriers cannot fire guns or throw grenades while holding the flag.
+                if carrying_flag {
                     return;
                 }
 

@@ -48,6 +48,8 @@ pub struct FpWeaponController {
     /// Walking phase counter for smooth `Moving` clip playback.
     pub move_ticks: u16,
     pub unarmed: bool,
+    /// True while the local player is carrying a CTF flag (`weapons\flag\fp\fp.antr` clip timings).
+    pub carrying_flag: bool,
 }
 
 impl FpWeaponController {
@@ -61,6 +63,20 @@ impl FpWeaponController {
             idle_ticks: 0,
             move_ticks: 0,
             unarmed: false,
+            carrying_flag: false,
+        }
+    }
+
+    /// Exact retail Xbox `weapons\flag\fp\fp.antr` clip durations (30 Hz).
+    pub const fn flag_clip_duration(st: FpAnimState) -> u16 {
+        match st {
+            FpAnimState::Ready => 21,
+            FpAnimState::Melee => 40,
+            FpAnimState::Posing => 75,
+            FpAnimState::Idle => 60,
+            FpAnimState::Moving => 25,
+            FpAnimState::Unarmed => 1,
+            _ => 21,
         }
     }
 
@@ -176,6 +192,7 @@ impl FpWeaponController {
             return;
         }
         self.unarmed = unarmed;
+        self.carrying_flag = false;
         if unarmed {
             self.state = FpAnimState::Unarmed;
             self.state_ticks = 0;
@@ -190,21 +207,45 @@ impl FpWeaponController {
     fn enter(&mut self, next: FpAnimState) {
         self.state = next;
         self.state_ticks = 0;
-        self.state_duration = Self::clip_duration(self.visual_weapon, next);
+        self.state_duration = if self.carrying_flag {
+            Self::flag_clip_duration(next)
+        } else {
+            Self::clip_duration(self.visual_weapon, next)
+        };
         if next != FpAnimState::Idle {
             self.idle_ticks = 0;
         }
     }
 
+    /// Authentic Halo CE CTF Flag pickup (`weapons\flag\fp\fp.antr` `first-person ready` = 21f).
     pub fn on_flag_pickup(&mut self) {
         if self.unarmed {
             return;
         }
+        self.carrying_flag = true;
         self.pending_weapon = None;
-        self.state = FpAnimState::Ready;
-        self.state_ticks = 0;
-        self.state_duration = 28;
-        self.idle_ticks = 0;
+        self.enter(FpAnimState::Ready);
+    }
+
+    /// Authentic Halo CE CTF Flag melee (`weapons\flag\fp\fp.antr` `first-person melee` = 40f).
+    pub fn on_flag_melee(&mut self) {
+        if self.unarmed {
+            return;
+        }
+        self.carrying_flag = true;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Melee);
+    }
+
+    /// Restore the carried gun smoothly with its `first-person ready` clip when dropping/capturing the flag.
+    pub fn on_flag_drop(&mut self, current_weapon: WeaponKind) {
+        self.carrying_flag = false;
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = current_weapon;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Ready);
     }
 
     pub fn on_fire(&mut self, weapon: WeaponKind) {
@@ -259,6 +300,7 @@ impl FpWeaponController {
         if self.unarmed {
             return;
         }
+        self.carrying_flag = false;
         self.visual_weapon = weapon;
         self.pending_weapon = None;
         self.enter(FpAnimState::Melee);
