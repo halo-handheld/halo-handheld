@@ -15,16 +15,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 CHECK_ONLY=0
+COOK_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --check|--dry-run) CHECK_ONLY=1 ;;
+    --cook-only|--no-psp) COOK_ONLY=1 ;;
     -h|--help)
-      echo "Usage: ./install-tools.sh [--check]"
-      echo "  Installs OS build tools, Rust, cargo-psp, and PSPDEV for Halo Handheld."
+      echo "Usage: ./install-tools.sh [--cook-only] [--check]"
+      echo "  --cook-only  Install only OS tools + Rust (skip cargo-psp & PSPDEV; use with prebuilt EBOOT.PBP)"
+      echo "  --check      Verify what is already installed (no changes)"
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg (use --check or --help)" >&2
+      echo "Unknown option: $arg (use --cook-only, --check, or --help)" >&2
       exit 1
       ;;
   esac
@@ -117,7 +120,9 @@ else
 fi
 
 if command -v rustc >/dev/null 2>&1; then
-  if [[ "$CHECK_ONLY" -eq 0 && -f "$ROOT/rust-toolchain.toml" ]]; then
+  if [[ "$COOK_ONLY" -eq 1 ]]; then
+    ok "Rust ready ($(cd / && rustc --version))"
+  elif [[ "$CHECK_ONLY" -eq 0 && -f "$ROOT/rust-toolchain.toml" ]]; then
     # Running rustc inside the repo triggers rustup to fetch the exact pinned nightly + rust-src.
     RUST_VER="$(cd "$ROOT" && rustc --version)"
     ok "Workspace Rust toolchain ready ($RUST_VER)"
@@ -127,6 +132,10 @@ if command -v rustc >/dev/null 2>&1; then
 fi
 
 # ── Step 3: cargo-psp ────────────────────────────────────────────────────────
+if [[ "$COOK_ONLY" -eq 1 ]]; then
+  say "Step 3/4: Skipping cargo-psp (--cook-only mode; using prebuilt EBOOT.PBP)"
+  say "Step 4/4: Skipping PSPDEV (--cook-only mode; using prebuilt EBOOT.PBP)"
+else
 say "Step 3/4: Checking cargo-psp..."
 if command -v cargo-psp >/dev/null 2>&1; then
   ok "cargo-psp installed ($(command -v cargo-psp))"
@@ -235,6 +244,7 @@ PY
   export PATH="$PSPDEV_DIR/bin:$PATH"
   ok "PSPDEV installed to $PSPDEV_DIR"
 fi
+fi
 
 # ── Shell PATH Persistence (idempotent) ──────────────────────────────────────
 ensure_profile_path() {
@@ -267,7 +277,11 @@ fi
 # ── Final Verification ───────────────────────────────────────────────────────
 say "Verification Summary"
 ALL_OK=1
-for tool in rustc cargo cargo-psp mksfo pack-pbp python3; do
+CHECK_TOOLS=(rustc cargo cargo-psp mksfo pack-pbp python3)
+if [[ "$COOK_ONLY" -eq 1 ]]; then
+  CHECK_TOOLS=(rustc cargo python3)
+fi
+for tool in "${CHECK_TOOLS[@]}"; do
   if p="$(command -v "$tool" 2>/dev/null)"; then
     ok "$tool -> $p"
   else
@@ -278,12 +292,21 @@ done
 
 echo ""
 if [[ "$ALL_OK" -eq 1 ]]; then
-  printf "All Halo Handheld build tools are ready!\n"
-  printf "Next step: run  ./setup-gui.sh  (or  ./setup.sh ) to cook your maps and build EBOOT.PBP.\n"
+  if [[ "$COOK_ONLY" -eq 1 ]]; then
+    printf "Ready to cook maps (zero cargo-psp / PSPDEV needed)!\n"
+    printf "Next step: run  ./setup.sh --maps /path/to/maps --eboot /path/to/halo-handheld-psp.zip\n"
+  else
+    printf "All Halo Handheld build tools are ready!\n"
+    printf "Next step: run  ./setup-gui.sh  (or  ./setup.sh ) to cook your maps and build EBOOT.PBP.\n"
+  fi
   if [[ "$CHECK_ONLY" -eq 0 ]]; then
     printf "(Tip: reopen your terminal or run 'source ~/.zshrc' / 'source ~/.bashrc' if building manually.)\n"
   fi
 else
-  printf "Some build tools are still missing. Run  ./install-tools.sh  to install them.\n"
+  if [[ "$COOK_ONLY" -eq 1 ]]; then
+    printf "Some build tools are still missing. Run  ./install-tools.sh --cook-only  to install them.\n"
+  else
+    printf "Some build tools are still missing. Run  ./install-tools.sh  to install them.\n"
+  fi
   exit 1
 fi

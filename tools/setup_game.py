@@ -16,6 +16,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -239,6 +241,80 @@ def cook_maps(cook_bin: Path, maps_files: dict[str, Path], out_dir: Path, mode: 
             run_cmd([str(cook_bin), str(maps_files[name]), "--scripts", "--out", str(m_out)])
 
 
+def auto_find_eboot() -> Path | None:
+    """Look for a prebuilt EBOOT.PBP or halo-handheld-*-psp.zip next to the repo."""
+    for cand in (
+        ROOT / "EBOOT.PBP",
+        ROOT / "dist" / "EBOOT.PBP",
+    ):
+        if cand.is_file():
+            return cand
+    for folder in (ROOT, ROOT / "releases", ROOT / "dist"):
+        if folder.is_dir():
+            zips = sorted(folder.glob("halo-handheld-*-psp.zip"), reverse=True)
+            if zips:
+                return zips[0]
+    return None
+
+
+def install_prebuilt_eboot(src: Path, out_dir: Path) -> Path:
+    """Copy a prebuilt EBOOT.PBP (or extract it from a halo-handheld-*-psp.zip) into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / "EBOOT.PBP"
+    if src.suffix.lower() == ".zip":
+        with zipfile.ZipFile(src, "r") as zf:
+            members = [m for m in zf.namelist() if m.endswith("EBOOT.PBP")]
+            if not members:
+                raise RuntimeError(f"No EBOOT.PBP found inside zip: {src}")
+            with zf.open(members[0]) as fin, dst.open("wb") as fout:
+                shutil.copyfileobj(fin, fout)
+        print(f"  Extracted {members[0]} from {src.name} -> {dst}")
+    else:
+        if not src.is_file():
+            raise RuntimeError(f"Prebuilt EBOOT.PBP not found: {src}")
+        shutil.copy2(src, dst)
+        print(f"  Copied prebuilt EBOOT.PBP -> {dst}")
+    return dst
+
+
+def build_halo_cook_isolated() -> Path:
+    """Build halo-cook in a tiny temporary workspace with ZERO rust-psp / PSPDEV dependency."""
+    target_dir = ROOT / "target" / "cook-only"
+    with tempfile.TemporaryDirectory(prefix="halo-cook-") as tmp:
+        ws = Path(tmp)
+        crates_dir = ws / "crates"
+        crates_dir.mkdir(parents=True)
+        for name in ("pack-format", "halo-tags", "halo-cook"):
+            shutil.copytree(ROOT / "crates" / name, crates_dir / name)
+        (ws / "Cargo.toml").write_text(
+            '[workspace]\n'
+            'resolver = "2"\n'
+            'members = ["crates/pack-format", "crates/halo-tags", "crates/halo-cook"]\n\n'
+            '[workspace.package]\n'
+            'edition = "2021"\n'
+            'license = "AGPL-3.0-only"\n'
+            'publish = false\n\n'
+            '[workspace.dependencies]\n'
+            'bytemuck = { version = "1.25", default-features = false, features = ["derive"] }\n'
+            'miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }\n'
+            'pack-format = { path = "crates/pack-format" }\n'
+            'halo-tags = { path = "crates/halo-tags" }\n',
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["CARGO_TARGET_DIR"] = str(target_dir)
+        print("  > cargo build --release -p halo-cook  (isolated host build, skips rust-psp)")
+        res = subprocess.run(["cargo", "build", "--release", "-p", "halo-cook"], cwd=ws, env=env)
+        if res.returncode != 0:
+            raise RuntimeError("Command failed while building halo-cook (exit code %d)." % res.returncode)
+    cook_bin = target_dir / "release" / "halo-cook"
+    if platform.system() == "Windows":
+        cook_bin = cook_bin.with_suffix(".exe")
+    if not cook_bin.is_file():
+        raise RuntimeError(f"Expected built halo-cook at {cook_bin}, but it was not found.")
+    return cook_bin
+
+
 def build_eboot(out_dir: Path) -> Path:
     print_header("Building PSP game file (EBOOT.PBP)")
     if platform.system() == "Windows":
@@ -317,7 +393,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--packs-only",
         action="store_true",
-        help="Only convert .map files into packs/ (skip building EBOOT.PBP)",
+        help="Only convert .map files into packs/ (skip EBOOT.PBP completely)",
+    )
+    p.add_argument(
+        "--eboot",
+        type=str,
+        help="Path to a prebuilt EBOOT.PBP or halo-handheld-*-psp.zip (skips cargo-psp & PSPDEV)",
+    )
+    p.add_argument(
+        "--build-eboot",
+        action="store_true",
+        help="Force building EBOOT.PBP from source (requires cargo-psp)",
     )
     p.add_argument(
         "--master",
@@ -343,17 +429,32 @@ def main() -> int:
     print("This tool uses YOUR OWN legal original Xbox Halo: Combat Evolved .map files")
     print("to build a playable PSP folder. Nothing copyrighted is downloaded or included.")
 
+    prebuilt_eboot: Path | None = None
+    if not args.packs_only and not args.build_eboot:
+        if args.eboot:
+            prebuilt_eboot = clean_user_path(args.eboot)
+            if not prebuilt_eboot.is_file():
+                print(f"\nError: --eboot file does not exist: {prebuilt_eboot}")
+                return 1
+        else:
+            prebuilt_eboot = auto_find_eboot()
+
+    need_compile_eboot = (not args.packs_only) and (prebuilt_eboot is None)
     need_eboot = not args.packs_only
 
     # 1. Check required tools
-    missing = check_tools(need_eboot=need_eboot)
+    missing = check_tools(need_eboot=need_compile_eboot)
     if missing:
         print_header("Missing Build Tools")
         print("Before running setup, please install these free tools:\n")
         for idx, item in enumerate(missing, 1):
             print(f"{idx}. {item}\n")
+        print("Tip: Using a prebuilt EBOOT.PBP? Pass --eboot /path/to/EBOOT.PBP (or zip)")
+        print("     to skip cargo-psp and PSPDEV — only Rust is needed to cook maps!")
         print("Full beginner guide: docs/HOW_TO_BUILD.md")
         return 1
+    if prebuilt_eboot is not None:
+        print(f"\n[OK] Using prebuilt EBOOT.PBP ({prebuilt_eboot.name}) — skipping cargo-psp & PSPDEV!")
     print("\n[OK] All required build tools were found.")
 
     # 2. Choose mode (mp vs all)
@@ -420,19 +521,20 @@ def main() -> int:
 
     out_dir = clean_user_path(args.out)
 
-    # 4. Build halo-cook and convert maps
+    # 4. Build halo-cook (isolated — never clones rust-psp!) and convert maps
     print_header("Building asset converter (halo-cook)")
-    print("The first build takes a few minutes. Please wait...")
+    print("The first build takes ~15-60 seconds. Please wait...")
     try:
-        run_cmd(["cargo", "build", "--release", "-p", "halo-cook"], cwd=ROOT)
-        cook_bin = ROOT / "target" / "release" / "halo-cook"
-        if platform.system() == "Windows":
-            cook_bin = cook_bin.with_suffix(".exe")
+        cook_bin = build_halo_cook_isolated()
         cook_maps(cook_bin, maps_files, out_dir, mode)
 
-        # 5. Build EBOOT.PBP
+        # 5. Copy prebuilt EBOOT.PBP (preferred, zero cargo-psp/PSPDEV) or build from source
         if need_eboot:
-            build_eboot(out_dir)
+            if prebuilt_eboot is not None:
+                print_header("Adding prebuilt EBOOT.PBP")
+                install_prebuilt_eboot(prebuilt_eboot, out_dir)
+            else:
+                build_eboot(out_dir)
 
         # 6. Optional master.txt for server browser
         if args.master:
