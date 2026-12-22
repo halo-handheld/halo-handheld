@@ -110,8 +110,8 @@ fn seat_team(mode: MpMode, seat_idx: usize, team_mask: u8) -> u8 {
 
 fn seat_armor_color(mode: MpMode, seat_idx: usize, team_mask: u8, armor_colors: &[u8; MAX_PLAYERS]) -> u8 {
     if mode.is_team() {
-        // Team 0 = Red (1), Team 1 = Blue (2) matching Halo CE Team Slayer & CTF colors
-        if ((team_mask >> seat_idx) & 1) == 0 { 1 } else { 2 }
+        // 0-indexed `MP_COLOR_NAMES`: Team 0 = Red (0), Team 1 = Blue (1) matching Halo CE Team Slayer & CTF
+        if ((team_mask >> seat_idx) & 1) == 0 { 0 } else { 1 }
     } else {
         armor_colors[seat_idx]
     }
@@ -623,8 +623,8 @@ impl<'a> Duel<'a> {
             mode: rules.mode, variant: rules.variant, score_limit: rules.score_limit,
             team1_bots: 0, team2_bots: 0,
             player_team: seat_team(rules.mode, local_seat, team_mask),
-            team1_color: if rules.mode.is_team() { 1 } else { default_colors[0] },
-            team2_color: if rules.mode.is_team() { 2 } else { default_colors[1] },
+            team1_color: if rules.mode.is_team() { 0 } else { default_colors[0] },
+            team2_color: if rules.mode.is_team() { 1 } else { default_colors[1] },
             ..MpMatchConfig::DEFAULT
         };
         world.init_mp_objective();
@@ -793,8 +793,8 @@ impl<'a> Duel<'a> {
         let mode = self.world.mp_config.mode;
         self.world.mp_config.player_team = seat_team(mode, local_seat, team_mask);
         if mode.is_team() {
-            self.world.mp_config.team1_color = 1;
-            self.world.mp_config.team2_color = 2;
+            self.world.mp_config.team1_color = 0;
+            self.world.mp_config.team2_color = 1;
         } else {
             self.world.mp_config.team1_color = self.armor_colors[0];
             self.world.mp_config.team2_color = self.armor_colors[1];

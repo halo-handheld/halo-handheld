@@ -4804,6 +4804,7 @@ unsafe fn psp_main_inner() {
                     &menu,
                     &controls_cfg,
                     world.script_vm.mission_ticks,
+                    frame_idx,
                     if !world.hs_vm.objective_str().is_empty() { world.hs_vm.objective_str() } else { world.script_vm.current_objective_text() },
                 );
                 if menu.screen == MenuScreen::PlayerProfile && menu.profile_page != halo_menu::ProfilePage::Stats {

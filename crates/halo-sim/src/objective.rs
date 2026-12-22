@@ -34,6 +34,9 @@ pub const OBJ_BANNER_BLUE_SCORED: u8 = 8;
 pub const OBJ_BANNER_HILL_CONTROLLED: u8 = 9;
 pub const OBJ_BANNER_HILL_CONTESTED: u8 = 10;
 pub const OBJ_BANNER_HILL_MOVED: u8 = 11;
+pub const OBJ_BANNER_YOU_HAVE_BLUE_FLAG: u8 = 12;
+pub const OBJ_BANNER_YOU_HAVE_RED_FLAG: u8 = 13;
+pub const OBJ_BANNER_FLAG_MUST_BE_AT_BASE: u8 = 14;
 
 pub const fn objective_banner_text(id: u8) -> &'static str {
     match id {
@@ -48,6 +51,9 @@ pub const fn objective_banner_text(id: u8) -> &'static str {
         OBJ_BANNER_HILL_CONTROLLED => "HILL CONTROLLED",
         OBJ_BANNER_HILL_CONTESTED => "HILL CONTESTED!",
         OBJ_BANNER_HILL_MOVED => "HILL MOVED!",
+        OBJ_BANNER_YOU_HAVE_BLUE_FLAG => "YOU HAVE THE BLUE FLAG!",
+        OBJ_BANNER_YOU_HAVE_RED_FLAG => "YOU HAVE THE RED FLAG!",
+        OBJ_BANNER_FLAG_MUST_BE_AT_BASE => "YOUR FLAG MUST BE AT BASE TO SCORE!",
         _ => "",
     }
 }
@@ -572,9 +578,15 @@ pub struct SimFlag {
     pub pos: [f32; 3],
     /// Home base position (exact retail `scnr.netgame_flags` `type=0`).
     pub base_pos: [f32; 3],
-    /// Brief pickup grace cooldown (ticks) after manual drop so carrier doesn't re-grab on same tick.
+    /// Brief pickup grace cooldown (ticks) after manual drop so carrier doesn't re-grab unintentionally.
     pub drop_grace_ticks: u8,
     pub last_dropper: u8,
+    /// Exact Halo CE `_ctf_weapon_handled_bit` (`game_engine_ctf.c:791-806`): true while away from base
+    /// so juggling / re-grabbing a dropped flag does NOT re-spam "RED/BLUE TEAM HAS THE FLAG!" announcer/banner.
+    pub handled: bool,
+    /// When tight wall geometry forces a manual drop close to `last_dropper`, require stepping clear
+    /// (`>= 1.35 wu`) before auto-pickup re-arms so the player can always move away cleanly.
+    pub dropper_must_reenter: bool,
 }
 
 impl SimFlag {
@@ -586,6 +598,8 @@ impl SimFlag {
         base_pos: [0.0; 3],
         drop_grace_ticks: 0,
         last_dropper: u8::MAX,
+        handled: false,
+        dropper_must_reenter: false,
     };
 
     pub fn at_base(base: [f32; 3]) -> Self {
@@ -597,6 +611,8 @@ impl SimFlag {
             base_pos: base,
             drop_grace_ticks: 0,
             last_dropper: u8::MAX,
+            handled: false,
+            dropper_must_reenter: false,
         }
     }
 }
@@ -620,6 +636,8 @@ pub struct MpObjectiveState {
     /// Brief HUD objective banner ID (`OBJ_BANNER_*`) + countdown ticks.
     pub banner: u8,
     pub banner_ticks: u16,
+    /// Cooldown (4s / 120 ticks) for Halo CE `flag_failure` buzzer when touching home stand while own flag is away.
+    pub flag_failure_cd: u8,
 }
 
 impl MpObjectiveState {
@@ -633,6 +651,7 @@ impl MpObjectiveState {
         hill_seconds: [0; MAX_BIPEDS],
         banner: OBJ_BANNER_NONE,
         banner_ticks: 0,
+        flag_failure_cd: 0,
     };
 
     pub fn reset_for_map(&mut self, mission_id: u8) {
@@ -723,6 +742,8 @@ impl World {
     }
 
     /// Manually or automatically drop any CTF flag currently carried by `biped_idx` (Halo CE flag juggling / death / driving).
+    /// On a manual alive drop, tosses the flag forward clear of the carrier (`~1.65 wu`, wall-clamped & floor-snapped,
+    /// matching Halo CE `unit_drop_item`) so the carrier can move away or fight without auto-repicking it up.
     pub fn drop_carried_flag(&mut self, biped_idx: usize, col: Option<CollisionWorld<'_>>) -> bool {
         if self.mp_config.mode != MpMode::CaptureTheFlag || biped_idx >= MAX_BIPEDS {
             return false;
@@ -732,11 +753,72 @@ impl World {
         };
         self.bipeds[biped_idx].melee_hit_delay = 0;
         let fti = ft as usize;
-        let mut p = self.bipeds[biped_idx].pos;
+        let alive_now = self.bipeds[biped_idx].active && self.bipeds[biped_idx].health > 0.0;
+        let base_p = self.bipeds[biped_idx].pos;
+        let yaw = self.bipeds[biped_idx].yaw;
+        let vel = self.bipeds[biped_idx].vel;
+        let (sy, cy) = crate::sim_sin_cos(yaw);
+
+        // Compute wall-safe, floor-grounded drop spot spaced outside the `1.15 wu` pickup radius on alive drops!
+        let mut p = base_p;
+        if alive_now {
+            let fwd_spd = (vel[0] * cy + vel[1] * sy).clamp(0.0, 4.0);
+            let want_dist = 1.65 + (fwd_spd * 0.06).min(0.22);
+            // Try forward first, then angled flanks & rear if carrier is staring nose-first into a wall or drop-off.
+            let angle_offs: [f32; 6] = [
+                0.0,
+                0.7853982,  // +45 deg
+                -0.7853982, // -45 deg
+                1.5707964,  // +90 deg
+                -1.5707964, // -90 deg
+                core::f32::consts::PI,
+            ];
+            let mut best_p = base_p;
+            let mut best_sep = -1.0f32;
+            let torso = [base_p[0], base_p[1], base_p[2] + 0.65];
+            for &a_off in &angle_offs {
+                let (ds, dc) = crate::sim_sin_cos(yaw + a_off);
+                let mut dist = want_dist;
+                if let Some(c) = col {
+                    if !c.tris.is_empty() {
+                        if let Some(hit) = collision::raycast_world(torso, [dc, ds, 0.0], want_dist + 0.35, c) {
+                            dist = (hit.t - 0.35).max(0.0);
+                        }
+                    }
+                }
+                let mut cand = [base_p[0] + dc * dist, base_p[1] + ds * dist, base_p[2]];
+                let mut valid_floor = true;
+                if let Some(c) = col {
+                    if !c.tris.is_empty() {
+                        if let Some(hit) =
+                            collision::raycast_world([cand[0], cand[1], base_p[2] + 0.85], [0.0, 0.0, -1.0], 24.0, c)
+                        {
+                            if hit.normal[2] >= 0.45 && hit.point[2] >= base_p[2] - 2.2 {
+                                cand[2] = hit.point[2] + 0.04;
+                            } else {
+                                valid_floor = false;
+                            }
+                        } else {
+                            valid_floor = false;
+                        }
+                    }
+                }
+                if valid_floor && dist > best_sep {
+                    best_sep = dist;
+                    best_p = cand;
+                    if dist >= 1.45 {
+                        break;
+                    }
+                }
+            }
+            p = best_p;
+        }
         if let Some(c) = col {
-            if let Some(hit) = collision::raycast_world([p[0], p[1], p[2] + 0.85], [0.0, 0.0, -1.0], 24.0, c) {
-                if hit.normal[2] >= 0.45 {
-                    p[2] = hit.point[2] + 0.04;
+            if !c.tris.is_empty() {
+                if let Some(hit) = collision::raycast_world([p[0], p[1], p[2] + 0.85], [0.0, 0.0, -1.0], 24.0, c) {
+                    if hit.normal[2] >= 0.45 {
+                        p[2] = hit.point[2] + 0.04;
+                    }
                 }
             }
         }
@@ -760,25 +842,45 @@ impl World {
             });
             return true;
         }
-        let alive_now = self.bipeds[biped_idx].active && self.bipeds[biped_idx].health > 0.0;
         if biped_idx == self.player_index {
             let cur_w = self.bipeds[biped_idx].weapons[(self.bipeds[biped_idx].active_weapon as usize).min(1)].kind;
             self.fp_weapon.on_flag_drop(cur_w);
         }
+        let drop_sep = sqrtf_approx((p[0] - base_p[0]) * (p[0] - base_p[0]) + (p[1] - base_p[1]) * (p[1] - base_p[1]));
         let f = &mut self.mp_objective.flags[fti];
         f.state = FLAG_DROPPED;
         f.carrier = u8::MAX;
         f.reset_ticks = CTF_DROP_RESET_TICKS;
         f.pos = p;
-        // ~0.73s grace only on manual alive drop/juggle; dead drop has zero grace delay.
-        f.drop_grace_ticks = if alive_now { 22 } else { 0 };
+        f.handled = true;
+        // Manual alive drop: flag lands ~1.65 wu ahead (outside `1.15 wu` pickup radius!) so standing still
+        // or moving away NEVER re-picks it up, while running forward allows classic Halo CE flag juggling after ~0.6s.
+        // If cramped geometry forced a close drop (< 1.30 wu), require the dropper to step clear first (`dropper_must_reenter`).
+        if alive_now {
+            if drop_sep < 1.30 {
+                f.drop_grace_ticks = 60;
+                f.dropper_must_reenter = true;
+            } else {
+                f.drop_grace_ticks = 18;
+                f.dropper_must_reenter = false;
+            }
+        } else {
+            f.drop_grace_ticks = 0;
+            f.dropper_must_reenter = false;
+        }
         f.last_dropper = biped_idx as u8;
         self.mp_objective.set_banner(if fti == 0 {
             OBJ_BANNER_RED_DROPPED
         } else {
             OBJ_BANNER_BLUE_DROPPED
         });
-        self.audio_queue.push_2d(SoundId::AnnFlagDropped, 0.88);
+        // Retail Halo CE (`ctf_weapon_drop` in `game_engine_ctf.c:813`) does NOT play `flag_failure` buzzer on drop!
+        // Play a crisp physical pole-drop clink instead (reserving `flag_failure` for blocked capture attempts).
+        if biped_idx == self.player_index {
+            self.audio_queue.push_2d(SoundId::FlagReady, 0.50);
+        } else {
+            self.audio_queue.push_3d(SoundId::FlagReady, p, 0.45);
+        }
         true
     }
 
@@ -804,15 +906,19 @@ impl World {
                         FLAG_CARRIED => {
                             f.carrier = wf.carrier_or_reset;
                             f.reset_ticks = 0;
+                            f.handled = true;
                         }
                         FLAG_DROPPED => {
                             f.carrier = u8::MAX;
                             f.reset_ticks = (wf.carrier_or_reset as u16) * 30;
+                            f.handled = true;
                         }
                         _ => {
                             f.carrier = u8::MAX;
                             f.reset_ticks = 0;
                             f.pos = bases[ft];
+                            f.handled = false;
+                            f.dropper_must_reenter = false;
                         }
                     }
                 }
@@ -831,15 +937,30 @@ impl World {
                             }
                             match cur {
                                 FLAG_CARRIED => {
-                                    // Red flag (0) is carried by Blue team; Blue flag (1) is carried by Red team!
-                                    if ft == 0 {
-                                        self.mp_objective.set_banner(OBJ_BANNER_BLUE_TAKEN);
-                                        self.queue_announcer(SoundId::AnnFlagTakenBlue);
-                                    } else {
-                                        self.mp_objective.set_banner(OBJ_BANNER_RED_TAKEN);
-                                        self.queue_announcer(SoundId::AnnFlagTakenRed);
+                                    let local_took = !local_carried_before
+                                        && flags[ft].carrier_or_reset as usize == self.player_index;
+                                    // Exact Halo CE `_ctf_weapon_handled_bit`: only announce "Red/Blue team has the flag"
+                                    // when first stolen from base (`FLAG_AT_BASE`), NOT on every juggle/drop re-grab!
+                                    if prev_states[ft] == FLAG_AT_BASE {
+                                        if ft == 0 {
+                                            // Red flag (0) stolen by Blue team
+                                            self.mp_objective.set_banner(if local_took {
+                                                OBJ_BANNER_YOU_HAVE_RED_FLAG
+                                            } else {
+                                                OBJ_BANNER_BLUE_TAKEN
+                                            });
+                                            self.queue_announcer(SoundId::AnnFlagTakenBlue);
+                                        } else {
+                                            // Blue flag (1) stolen by Red team
+                                            self.mp_objective.set_banner(if local_took {
+                                                OBJ_BANNER_YOU_HAVE_BLUE_FLAG
+                                            } else {
+                                                OBJ_BANNER_RED_TAKEN
+                                            });
+                                            self.queue_announcer(SoundId::AnnFlagTakenRed);
+                                        }
                                     }
-                                    if !local_carried_before && flags[ft].carrier_or_reset as usize == self.player_index {
+                                    if local_took {
                                         self.fp_weapon.on_flag_pickup();
                                         self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
                                     }
@@ -850,7 +971,7 @@ impl World {
                                     } else {
                                         OBJ_BANNER_BLUE_DROPPED
                                     });
-                                    self.audio_queue.push_2d(SoundId::AnnFlagDropped, 0.88);
+                                    self.audio_queue.push_2d(SoundId::FlagReady, 0.50);
                                 }
                                 FLAG_AT_BASE if prev_states[ft] != FLAG_AT_BASE => {
                                     if ft == 0 {
@@ -945,11 +1066,25 @@ impl World {
     }
 
     fn step_ctf(&mut self, n: usize, active_mask: u64, col: Option<CollisionWorld<'_>>) {
+        self.mp_objective.flag_failure_cd = self.mp_objective.flag_failure_cd.saturating_sub(1);
         // 1. Update carried flags & drop if carrier died, left, or entered Driver/Gunner vehicle seat.
         for ft in 0..2 {
             let f = self.mp_objective.flags[ft];
             if f.drop_grace_ticks > 0 {
                 self.mp_objective.flags[ft].drop_grace_ticks -= 1;
+            }
+            if f.state == FLAG_DROPPED && f.dropper_must_reenter {
+                let di = f.last_dropper as usize;
+                let clear = di >= n
+                    || !self.bipeds[di].active
+                    || self.bipeds[di].health <= 0.0
+                    || {
+                        let (dx, dy) = (self.bipeds[di].pos[0] - f.pos[0], self.bipeds[di].pos[1] - f.pos[1]);
+                        dx * dx + dy * dy >= 1.35 * 1.35
+                    };
+                if clear {
+                    self.mp_objective.flags[ft].dropper_must_reenter = false;
+                }
             }
             if f.state == FLAG_CARRIED {
                 let ci = f.carrier as usize;
@@ -1018,74 +1153,97 @@ impl World {
                 }
             }
 
-            // 2b. Touch enemy AT_BASE or DROPPED flag (not driving/gunning, not in drop grace) -> pick up!
+            // 2b. Touch enemy AT_BASE or DROPPED flag (not driving/gunning, not in drop grace/reenter block) -> pick up!
             let ef = self.mp_objective.flags[enemy_ft];
+            let dropper_blocked = ef.last_dropper as usize == bi
+                && (ef.drop_grace_ticks > 0 || ef.dropper_must_reenter);
             if !in_driver_gunner
                 && (ef.state == FLAG_AT_BASE || ef.state == FLAG_DROPPED)
-                && !(ef.drop_grace_ticks > 0 && ef.last_dropper as usize == bi)
+                && !dropper_blocked
             {
                 let (dx, dy) = (pos[0] - ef.pos[0], pos[1] - ef.pos[1]);
                 let dxy = sqrtf_approx(dx * dx + dy * dy);
-                if dxy < 1.40 && (pos[2] - ef.pos[2]).abs() < 1.60 {
+                if dxy < 1.15 && (pos[2] - ef.pos[2]).abs() < 1.50 {
+                    let first_steal = !ef.handled;
                     let f = &mut self.mp_objective.flags[enemy_ft];
                     f.state = FLAG_CARRIED;
                     f.carrier = bi as u8;
                     f.reset_ticks = 0;
                     f.pos = pos;
                     f.drop_grace_ticks = 0;
+                    f.dropper_must_reenter = false;
+                    f.handled = true;
                     if bi == self.player_index {
                         self.fp_weapon.on_flag_pickup();
                         self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
                     } else {
                         self.audio_queue.push_3d(SoundId::FlagReady, pos, 0.72);
                     }
-                    self.mp_objective.set_banner(if team == 0 {
-                        OBJ_BANNER_RED_TAKEN
-                    } else {
-                        OBJ_BANNER_BLUE_TAKEN
-                    });
-                    self.queue_announcer(if team == 0 {
-                        SoundId::AnnFlagTakenRed
-                    } else {
-                        SoundId::AnnFlagTakenBlue
-                    });
+                    // Authentic Halo CE (`game_engine_ctf.c:791-806`): announce steal ONLY on initial pickup
+                    // from base (`!handled`), NOT on every manual drop / juggle re-grab!
+                    if first_steal {
+                        if bi == self.player_index {
+                            self.mp_objective.set_banner(if enemy_ft == 1 {
+                                OBJ_BANNER_YOU_HAVE_BLUE_FLAG
+                            } else {
+                                OBJ_BANNER_YOU_HAVE_RED_FLAG
+                            });
+                        } else {
+                            self.mp_objective.set_banner(if team == 0 {
+                                OBJ_BANNER_RED_TAKEN
+                            } else {
+                                OBJ_BANNER_BLUE_TAKEN
+                            });
+                        }
+                        self.queue_announcer(if team == 0 {
+                            SoundId::AnnFlagTakenRed
+                        } else {
+                            SoundId::AnnFlagTakenBlue
+                        });
+                    }
                 }
             }
 
-            // 2c. Carrying enemy flag at OWN base while own flag is AT_BASE -> CAPTURE!
+            // 2c. Carrying enemy flag at OWN base: score if own flag is AT_BASE, else play Halo CE `flag_failure`!
             if self.mp_objective.flags[enemy_ft].state == FLAG_CARRIED
                 && self.mp_objective.flags[enemy_ft].carrier as usize == bi
-                && self.mp_objective.flags[team].state == FLAG_AT_BASE
             {
                 let home = self.mp_objective.flags[team].base_pos;
                 let (dx, dy) = (pos[0] - home[0], pos[1] - home[1]);
                 let dxy = sqrtf_approx(dx * dx + dy * dy);
                 if dxy < 1.85 && (pos[2] - home[2]).abs() < 1.80 {
-                    let enemy_base = self.mp_objective.flags[enemy_ft].base_pos;
-                    self.mp_objective.flags[enemy_ft] = SimFlag::at_base(enemy_base);
-                    self.bipeds[bi].melee_hit_delay = 0;
-                    if bi == self.player_index {
-                        let cur_w = self.bipeds[bi].weapons[(self.bipeds[bi].active_weapon as usize).min(1)].kind;
-                        self.fp_weapon.on_flag_drop(cur_w);
-                    }
-                    self.mp_objective.ctf_scores[team] =
-                        self.mp_objective.ctf_scores[team].saturating_add(1);
-                    self.mp_scores = self.mp_objective.ctf_scores;
-                    self.mp_objective.set_banner(if team == 0 {
-                        OBJ_BANNER_RED_SCORED
-                    } else {
-                        OBJ_BANNER_BLUE_SCORED
-                    });
-                    self.queue_announcer(if team == 0 {
-                        SoundId::AnnRedScore
-                    } else {
-                        SoundId::AnnBlueScore
-                    });
-                    if self.mp_objective.ctf_scores[team] >= self.mp_config.score_limit {
-                        self.mp_winner = team as i8;
-                        self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
-                        self.queue_announcer(SoundId::AnnGameOver);
-                        return;
+                    if self.mp_objective.flags[team].state == FLAG_AT_BASE {
+                        let enemy_base = self.mp_objective.flags[enemy_ft].base_pos;
+                        self.mp_objective.flags[enemy_ft] = SimFlag::at_base(enemy_base);
+                        self.bipeds[bi].melee_hit_delay = 0;
+                        if bi == self.player_index {
+                            let cur_w = self.bipeds[bi].weapons[(self.bipeds[bi].active_weapon as usize).min(1)].kind;
+                            self.fp_weapon.on_flag_drop(cur_w);
+                        }
+                        self.mp_objective.ctf_scores[team] =
+                            self.mp_objective.ctf_scores[team].saturating_add(1);
+                        self.mp_scores = self.mp_objective.ctf_scores;
+                        self.mp_objective.set_banner(if team == 0 {
+                            OBJ_BANNER_RED_SCORED
+                        } else {
+                            OBJ_BANNER_BLUE_SCORED
+                        });
+                        self.queue_announcer(if team == 0 {
+                            SoundId::AnnRedScore
+                        } else {
+                            SoundId::AnnBlueScore
+                        });
+                        if self.mp_objective.ctf_scores[team] >= self.mp_config.score_limit {
+                            self.mp_winner = team as i8;
+                            self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
+                            self.queue_announcer(SoundId::AnnGameOver);
+                            return;
+                        }
+                    } else if bi == self.player_index && self.mp_objective.flag_failure_cd == 0 {
+                        // Retail Halo CE (`ctf_flag_failure_sound` in `game_engine_ctf.c:635`): 4s cooldown buzzer
+                        self.mp_objective.flag_failure_cd = 120;
+                        self.mp_objective.set_banner(OBJ_BANNER_FLAG_MUST_BE_AT_BASE);
+                        self.audio_queue.push_2d(SoundId::AnnFlagDropped, 0.88);
                     }
                 }
             }

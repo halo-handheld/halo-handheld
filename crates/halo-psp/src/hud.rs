@@ -535,8 +535,14 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
         // Authentic Halo CE Top-Right Slanted Parallelogram MP Gametype & Team Indicator Box
         // positioned immediately to the left of the Shield & Health visor (`x: 308..364, y: 6..34`).
+        // In Capture the Flag, always tint strictly to the player's actual Red (0) or Blue (1) team!
         if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
-            draw_mp_gametype_badge(308, 6, world.mp_config.mode, p.armor_color);
+            let badge_color = if world.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag {
+                p.team.min(1)
+            } else {
+                p.armor_color
+            };
+            draw_mp_gametype_badge(308, 6, world.mp_config.mode, badge_color);
         }
 
         // -----------------------------------------------------------------
@@ -1227,17 +1233,27 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
 
             // Flag Carrier Action Hint right above the score ticker
-            let carrying_flag = cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag
-                && world.mp_objective.is_carrying_flag(world.player_index).is_some();
+            let carried_flag = if cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag {
+                world.mp_objective.is_carrying_flag(world.player_index)
+            } else {
+                None
+            };
             let mut fbuf = StackBuf::<64>::new();
-            if carrying_flag {
+            let mut carry_txt_col = 0xFF88_FFA0u32;
+            if let Some(cft) = carried_flag {
                 let b_bash = button_name(world.controls.bindings[Action::Fire as usize].primary);
                 let b_drop = button_name(world.controls.bindings[Action::ChangeWeapon as usize].primary);
-                let _ = write!(&mut fbuf, "CARRYING FLAG  -  [{}] BASH   [{}] DROP", b_bash, b_drop);
+                let (fname, bg_col, line_col, t_col) = if cft == 0 {
+                    ("RED FLAG", 0xA818_1840u32, 0xFF58_68FFu32, 0xFF88_98FFu32)
+                } else {
+                    ("BLUE FLAG", 0xA844_2410u32, 0xFFFF_B858u32, 0xFFFF_D488u32)
+                };
+                carry_txt_col = t_col;
+                let _ = write!(&mut fbuf, "CARRYING {}  -  [{}] BASH   [{}] DROP", fname, b_bash, b_drop);
                 let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
                 let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
-                draw_rect(fx - 6, 236, fx + fw + 6, 250, 0xA818_3810);
-                draw_rect(fx - 6, 236, fx + fw + 6, 237, 0xFF60_FF78);
+                draw_rect(fx - 6, 236, fx + fw + 6, 250, bg_col);
+                draw_rect(fx - 6, 236, fx + fw + 6, 237, line_col);
             }
 
             // Centered CTF / KotH Objective Callout Banner (`RED TEAM SCORED!`, `HILL MOVED!`, etc.)
@@ -1253,9 +1269,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 bx = (240 - bw / 2).clamp(40, (440 - bw).max(40));
                 bcol = match world.mp_objective.banner {
                     halo_sim::objective::OBJ_BANNER_RED_TAKEN
-                    | halo_sim::objective::OBJ_BANNER_RED_SCORED => 0xFF68_78FF,
+                    | halo_sim::objective::OBJ_BANNER_RED_DROPPED
+                    | halo_sim::objective::OBJ_BANNER_RED_RETURNED
+                    | halo_sim::objective::OBJ_BANNER_RED_SCORED
+                    | halo_sim::objective::OBJ_BANNER_YOU_HAVE_RED_FLAG => 0xFF68_78FF,
                     halo_sim::objective::OBJ_BANNER_BLUE_TAKEN
-                    | halo_sim::objective::OBJ_BANNER_BLUE_SCORED => 0xFFFF_C868,
+                    | halo_sim::objective::OBJ_BANNER_BLUE_DROPPED
+                    | halo_sim::objective::OBJ_BANNER_BLUE_RETURNED
+                    | halo_sim::objective::OBJ_BANNER_BLUE_SCORED
+                    | halo_sim::objective::OBJ_BANNER_YOU_HAVE_BLUE_FLAG => 0xFFFF_C868,
                     halo_sim::objective::OBJ_BANNER_HILL_CONTROLLED => 0xFF70_FF88,
                     halo_sim::objective::OBJ_BANNER_HILL_CONTESTED => 0xFF58_68FF,
                     _ => 0xFF60_EAFF,
@@ -1269,10 +1291,10 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
             draw_text_hud_compact(sx, 256, ticker_col, stxt);
-            if carrying_flag {
+            if carried_flag.is_some() {
                 let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
                 let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
-                draw_text_hud_compact(fx, 239, 0xFF88_FFA0, fbuf.as_str());
+                draw_text_hud_compact(fx, 239, carry_txt_col, fbuf.as_str());
             }
             if !btxt.is_empty() {
                 draw_text_hud_compact(bx, 45, bcol, btxt);

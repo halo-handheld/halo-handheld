@@ -1769,6 +1769,11 @@ impl World {
     }
 
     fn reset_mp_hud_and_announce(&mut self) {
+        if self.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag {
+            // Retail Halo CE CTF is always Red Team (`0`) vs Blue Team (`1`) — never leak FFA profile color!
+            self.mp_config.team1_color = 0;
+            self.mp_config.team2_color = 1;
+        }
         self.mp_kill_feed = [KillFeedEntry::EMPTY; MAX_KILL_FEED];
         self.mp_medals = [MpMedalEvent::EMPTY; MAX_MP_MEDALS];
         self.mp_multikill_count = 0;
@@ -15803,6 +15808,190 @@ mod tier2_opence_parity_tests {
                     inp.yaw,
                     inp.forward
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ctf_flag_drop_spaces_clear_prevents_auto_repickup_and_fixes_colors_and_announcer() {
+        use crate::collision::CollisionWorld;
+        use pack_format::PackCollisionTri;
+        use crate::objective::{
+            OBJ_BANNER_BLUE_DROPPED, OBJ_BANNER_FLAG_MUST_BE_AT_BASE, OBJ_BANNER_YOU_HAVE_BLUE_FLAG,
+        };
+        use halo_net::play::objective::{FLAG_AT_BASE, FLAG_CARRIED, FLAG_DROPPED};
+        use pack_format::campaign::{MpMode, BLOOD_GULCH_MISSION_ID};
+        use pack_format::SoundId;
+
+        // 1. Even if `team1_color` was previously leaked from a White FFA profile (`7`),
+        //    spawning Capture the Flag MUST enforce Red Team (`0`) vs Blue Team (`1`) everywhere!
+        let mut w = World::new([0.0; 3], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::CaptureTheFlag;
+        w.mp_config.player_team = 0;
+        w.mp_config.team1_color = 7; // Stale White FFA color
+        w.mp_config.team2_color = 3; // Stale Gold color
+        w.mp_config.team1_bots = 1;
+        w.mp_config.team2_bots = 1;
+        let _ = w.spawn_bloodgulch_bots();
+        assert_eq!(w.mp_config.team1_color, 0, "CTF Team 1 must always be RED (0)");
+        assert_eq!(w.mp_config.team2_color, 1, "CTF Team 2 must always be BLUE (1)");
+        assert_eq!(w.bipeds[0].armor_color, 0, "Red CTF player must wear RED (0) armor, never White!");
+        let blue_bot = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
+        assert_eq!(w.bipeds[blue_bot].armor_color, 1, "Blue CTF bot must wear BLUE (1) armor");
+        // Move bots away so only player 0 interacts with flags
+        for bi in 1..MAX_BIPEDS {
+            if w.bipeds[bi].active {
+                w.bipeds[bi].pos = [120.0, -180.0, 2.0];
+            }
+        }
+
+        // 2. Steal Blue flag from Blue base -> announces once (`AnnFlagTakenRed`), personal banner
+        //    says "YOU HAVE THE BLUE FLAG!" (not generic "RED TEAM HAS THE FLAG!").
+        let bases = objective::ctf_flag_bases(BLOOD_GULCH_MISSION_ID);
+        w.announcer_q_len = 0;
+        w.audio_queue.clear_tick();
+        w.bipeds[0].pos = bases[1];
+        w.bipeds[0].yaw = 0.0;
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_CARRIED);
+        assert!(w.mp_objective.flags[1].handled);
+        assert_eq!(w.mp_objective.banner, OBJ_BANNER_YOU_HAVE_BLUE_FLAG);
+        assert!(
+            w.announcer_queue[..w.announcer_q_len as usize].contains(&(SoundId::AnnFlagTakenRed as u16)),
+            "Initial steal from base must announce Red team has the flag"
+        );
+
+        // 3. Manual drop in open space -> flag lands >= 1.50 wu AHEAD (clear of `1.15 wu` pickup radius!),
+        //    shows BLUE FLAG DROPPED, does NOT play `flag_failure` buzzer, and standing still for 4 full
+        //    seconds (120 ticks) NEVER auto-re-picks it up!
+        w.bipeds[0].pos = [65.0, -120.0, 0.2];
+        w.bipeds[0].yaw = 0.0; // Facing +X
+        w.bipeds[0].vel = [0.0; 3];
+        w.announcer_q_len = 0;
+        w.audio_queue.clear_tick();
+        assert!(w.drop_carried_flag(0, None));
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_DROPPED);
+        assert_eq!(w.mp_objective.banner, OBJ_BANNER_BLUE_DROPPED);
+        assert!(
+            !w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::AnnFlagDropped),
+            "Manual flag drop must NOT play flag_failure buzzer!"
+        );
+        let drop_dx = w.mp_objective.flags[1].pos[0] - w.bipeds[0].pos[0];
+        let drop_dy = w.mp_objective.flags[1].pos[1] - w.bipeds[0].pos[1];
+        let drop_dist = crate::sqrtf_approx(drop_dx * drop_dx + drop_dy * drop_dy);
+        assert!(
+            drop_dist >= 1.50 && drop_dx > 1.40,
+            "Manual drop must toss flag cleanly ahead outside pickup radius (dist={:.2}, dx={:.2})",
+            drop_dist,
+            drop_dx
+        );
+        for _ in 0..120 {
+            w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        }
+        assert_eq!(
+            w.mp_objective.flags[1].state, FLAG_DROPPED,
+            "Player standing still after dropping flag must NEVER auto-repick it up!"
+        );
+
+        // 4. Walking intentionally over the dropped Blue flag picks it back up cleanly WITHOUT
+        //    re-spamming the announcer or "RED TEAM HAS THE FLAG!" banner (Halo CE `_ctf_weapon_handled_bit`!).
+        w.announcer_q_len = 0;
+        w.mp_objective.banner = 0;
+        w.bipeds[0].pos = w.mp_objective.flags[1].pos;
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_CARRIED);
+        assert_eq!(
+            w.announcer_q_len, 0,
+            "Re-picking up an already-dropped flag must NOT re-spam announcer!"
+        );
+        assert_eq!(
+            w.mp_objective.banner, 0,
+            "Re-picking up an already-dropped flag must NOT re-flash TEAM HAS THE FLAG banner!"
+        );
+
+        // 5. Blocked capture attempt (Red flag away while Red carrier touches Red home stand)
+        //    plays authentic Halo CE `flag_failure` buzzer (`AnnFlagDropped`) + informative banner!
+        w.mp_objective.flags[0].state = FLAG_DROPPED;
+        w.mp_objective.flags[0].pos = [80.0, -140.0, 0.2];
+        w.mp_objective.flags[0].reset_ticks = 600;
+        w.bipeds[0].pos = bases[0];
+        w.audio_queue.clear_tick();
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.banner, OBJ_BANNER_FLAG_MUST_BE_AT_BASE);
+        assert!(
+            w.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::AnnFlagDropped),
+            "Touching home base to score while own flag is away must play Halo CE flag_failure buzzer!"
+        );
+        w.mp_objective.flags[0] = objective::SimFlag::at_base(bases[0]);
+
+        // 6. Cramped tight-box wall drop (walls enclosing player at +/-0.6 wu on all 4 sides):
+        //    even when no room exists to toss 1.65 wu clear, `dropper_must_reenter` prevents
+        //    auto-repickup until the player steps >= 1.35 wu clear!
+        let tri = |v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], normal: [f32; 3]| PackCollisionTri {
+            v0,
+            v1,
+            v2,
+            normal,
+            d: -(normal[0] * v0[0] + normal[1] * v0[1] + normal[2] * v0[2]),
+            flags: 0,
+            _p1: 0.0,
+            _p2: 0.0,
+        };
+        let floor = [
+            tri([60.0, -125.0, 0.0], [70.0, -125.0, 0.0], [70.0, -115.0, 0.0], [0.0, 0.0, 1.0]),
+            tri([60.0, -125.0, 0.0], [70.0, -115.0, 0.0], [60.0, -115.0, 0.0], [0.0, 0.0, 1.0]),
+            // 4 close vertical walls at x=64.4, x=65.6, y=-120.6, y=-119.4
+            tri([65.6, -121.0, 0.0], [65.6, -119.0, 0.0], [65.6, -119.0, 3.0], [-1.0, 0.0, 0.0]),
+            tri([65.6, -121.0, 0.0], [65.6, -119.0, 3.0], [65.6, -121.0, 3.0], [-1.0, 0.0, 0.0]),
+            tri([64.4, -119.0, 0.0], [64.4, -121.0, 0.0], [64.4, -121.0, 3.0], [1.0, 0.0, 0.0]),
+            tri([64.4, -119.0, 0.0], [64.4, -121.0, 3.0], [64.4, -119.0, 3.0], [1.0, 0.0, 0.0]),
+            tri([64.0, -119.4, 0.0], [66.0, -119.4, 0.0], [66.0, -119.4, 3.0], [0.0, -1.0, 0.0]),
+            tri([64.0, -119.4, 0.0], [66.0, -119.4, 3.0], [64.0, -119.4, 3.0], [0.0, -1.0, 0.0]),
+            tri([66.0, -120.6, 0.0], [64.0, -120.6, 0.0], [64.0, -120.6, 3.0], [0.0, 1.0, 0.0]),
+            tri([66.0, -120.6, 0.0], [64.0, -120.6, 3.0], [66.0, -120.6, 3.0], [0.0, 1.0, 0.0]),
+        ];
+        let tight_col = CollisionWorld::from_flat(&floor);
+        w.bipeds[0].pos = [65.0, -120.0, 0.04];
+        assert!(w.drop_carried_flag(0, Some(tight_col)));
+        assert!(w.mp_objective.flags[1].dropper_must_reenter);
+        for _ in 0..90 {
+            w.step_mp_objective(MAX_BIPEDS, u64::MAX, Some(tight_col));
+        }
+        assert_eq!(
+            w.mp_objective.flags[1].state, FLAG_DROPPED,
+            "Cramped drop must NEVER auto-repick up while dropper hasn't stepped clear!"
+        );
+
+        // 7. Online CTF team armor color parity (Team 0 = Red `0`, Team 1 = Blue `1` — NOT `1` / `2`!)
+        extern crate std;
+        if let Ok(packs_dir) = std::env::var("HALO_TEST_PACKS") {
+            let bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+            let props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+            if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bsp_p), std::fs::read(&props_p)) {
+                let mut mw = World::new([68.0, -120.0, 2.2], 0.0);
+                let rules = halo_net::lobby::Rules {
+                    map: halo_net::lobby::Map::BloodGulch,
+                    mode: MpMode::CaptureTheFlag,
+                    variant: pack_format::campaign::MpVariant::Classic,
+                    score_limit: 3,
+                    bots: halo_net::lobby::Bots::Off,
+                };
+                let duel = multiplayer::Duel::from_map_arena(
+                    &mut mw,
+                    rules,
+                    4,
+                    0,
+                    0b0000_1100u8, // seats 0,1 Red; seats 2,3 Blue
+                    &bsp_bytes,
+                    &props_bytes,
+                )
+                .expect("Online CTF Duel init");
+                assert_eq!(duel.world().mp_config.team1_color, 0, "Online CTF team1_color must be RED (0)");
+                assert_eq!(duel.world().mp_config.team2_color, 1, "Online CTF team2_color must be BLUE (1)");
+                assert_eq!(duel.world().bipeds[0].armor_color, 0, "Online Red seat must wear RED (0) armor");
+                assert_eq!(duel.world().bipeds[2].armor_color, 1, "Online Blue seat must wear BLUE (1) armor");
+                assert_eq!(duel.world().mp_objective.flags[0].state, FLAG_AT_BASE);
             }
         }
     }

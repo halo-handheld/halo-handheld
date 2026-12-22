@@ -23,6 +23,26 @@ use pack_format::campaign::{
 /// Campaign development continues unlocked on the `campaign-dev` branch.
 pub const CAMPAIGN_LOCKED: bool = true;
 
+/// Tilted pulsing title-screen splash banner shown beside the `HALO HANDHELD` logo.
+pub const MAIN_MENU_SPLASH_TEXT: &str = "Open Multiplayer Beta!";
+
+/// Compute the main-menu splash animation `(bounce_01, glint_pos)` for 30 Hz `frame_idx`.
+/// - `bounce_01` in `[0.0, 1.0]`: Minecraft-style rhythmic bounce (`1 - |sin(w*t)|`, crisp pop at peak).
+/// - `glint_pos` in `[-0.35, 1.35]`: periodic left-to-right metallic sheen sweep across the letters.
+pub fn splash_pulse_state(frame_idx: u32) -> (f32, f32) {
+    let t = (frame_idx as f32) * (1.0 / 30.0);
+    let (s, _) = halo_sim::sim_sin_cos(t * 4.4);
+    let bounce = (1.0 - s.abs()).clamp(0.0, 1.0);
+    // 108-frame (~3.6s) glint cycle: active sweep during first 45 frames, quiet rest for the remainder
+    let cycle = (frame_idx % 108) as f32;
+    let glint = if cycle < 45.0 {
+        -0.30 + (cycle / 45.0) * 1.60
+    } else {
+        -1.0
+    };
+    (bounce, glint)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfilePage { Options, Stats, Armor }
 
@@ -467,12 +487,27 @@ impl MenuState {
 
         let rows = self.row_count().max(1);
         let in_profile_stats = self.screen == MenuScreen::PlayerProfile && self.profile_page == ProfilePage::Stats;
+        let skip_row = |row: usize| {
+            self.screen == MenuScreen::MultiplayerSetup
+                && ((!self.mp_config.mode.is_team() && matches!(row, 5..=8))
+                    || (self.mp_config.mode == MpMode::CaptureTheFlag && matches!(row, 7..=8)))
+        };
         if !in_profile_stats {
             if (pressed & btn::UP) != 0 {
-                self.cursor = if self.cursor == 0 { rows - 1 } else { self.cursor - 1 };
+                for _ in 0..rows {
+                    self.cursor = if self.cursor == 0 { rows - 1 } else { self.cursor - 1 };
+                    if !skip_row(self.cursor) {
+                        break;
+                    }
+                }
                 self.last_sfx = MenuSfx::Cursor;
             } else if (pressed & btn::DOWN) != 0 {
-                self.cursor = (self.cursor + 1) % rows;
+                for _ in 0..rows {
+                    self.cursor = (self.cursor + 1) % rows;
+                    if !skip_row(self.cursor) {
+                        break;
+                    }
+                }
                 self.last_sfx = MenuSfx::Cursor;
             }
         }
@@ -738,6 +773,12 @@ impl MenuState {
                             };
                             if (self.installed_missions_mask & (1u16 << mid)) != 0 {
                                 self.pending_mission_id = mid;
+                                if !self.mp_config.mode.is_team() {
+                                    self.mp_config.team1_color = self.profile.ffa_color;
+                                } else if self.mp_config.mode == MpMode::CaptureTheFlag {
+                                    self.mp_config.team1_color = 0; // Red
+                                    self.mp_config.team2_color = 1; // Blue
+                                }
                                 self.screen = MenuScreen::MultiplayerSetup;
                                 self.cursor = 9; // Highlight START MATCH while all options above are directly editable!
                                 self.last_sfx = MenuSfx::Forward;
@@ -763,6 +804,7 @@ impl MenuState {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
                     match self.cursor {
                         0 if delta != 0 || confirm => {
+                            let was_team = self.mp_config.mode.is_team();
                             self.mp_config.mode = if delta < 0 {
                                 self.mp_config.mode.prev()
                             } else {
@@ -773,6 +815,10 @@ impl MenuState {
                             }
                             if !self.mp_config.mode.is_team() {
                                 self.mp_config.team1_color = self.profile.ffa_color;
+                            } else if self.mp_config.mode == MpMode::CaptureTheFlag || !was_team {
+                                // Restore Red (0) vs Blue (1) when entering CTF or leaving FFA/KotH so profile FFA color never leaks!
+                                self.mp_config.team1_color = 0;
+                                self.mp_config.team2_color = 1;
                             }
                             self.last_sfx = MenuSfx::Cursor;
                         }
@@ -798,23 +844,32 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         4 if delta != 0 => {
-                            self.mp_config.team1_bots = (self.mp_config.team1_bots as i32 + delta).clamp(0, 8) as u8;
+                            if !self.mp_config.mode.is_team() {
+                                let total = (self.mp_config.team1_bots as i32
+                                    + self.mp_config.team2_bots as i32
+                                    + delta)
+                                    .clamp(0, 16) as u8;
+                                self.mp_config.team1_bots = total.div_ceil(2);
+                                self.mp_config.team2_bots = total / 2;
+                            } else {
+                                self.mp_config.team1_bots = (self.mp_config.team1_bots as i32 + delta).clamp(0, 8) as u8;
+                            }
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        5 if delta != 0 => {
+                        5 if self.mp_config.mode.is_team() && delta != 0 => {
                             self.mp_config.team2_bots = (self.mp_config.team2_bots as i32 + delta).clamp(0, 8) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        6 if delta != 0 || confirm => {
+                        6 if self.mp_config.mode.is_team() && (delta != 0 || confirm) => {
                             self.mp_config.player_team ^= 1;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        7 if delta != 0 || confirm => {
+                        7 if self.mp_config.mode == MpMode::TeamSlayer && (delta != 0 || confirm) => {
                             let step = if delta < 0 { -1 } else { 1 };
                             self.mp_config.team1_color = ((self.mp_config.team1_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        8 if delta != 0 || confirm => {
+                        8 if self.mp_config.mode == MpMode::TeamSlayer && (delta != 0 || confirm) => {
                             let step = if delta < 0 { -1 } else { 1 };
                             self.mp_config.team2_color = ((self.mp_config.team2_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.last_sfx = MenuSfx::Cursor;
@@ -1314,5 +1369,90 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::CIRCLE, false);
         assert_eq!(m.screen, MenuScreen::MultiplayerHome);
         assert_eq!(m.cursor, 4);
+    }
+
+    #[test]
+    fn multiplayer_setup_disables_team_rows_in_ffa() {
+        let mut cfg = ControlsConfig::default_config();
+        let mut m = MenuState::new(MenuScreen::MultiplayerSetup, 0xFFFF, false);
+        m.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        m.mp_config.player_team = 0;
+        m.mp_config.team1_color = 1;
+        m.mp_config.team2_color = 2;
+
+        // Single FFA BOTS counter (row 4) splits total evenly across both spawn halves (0..=16)
+        m.mp_config.team1_bots = 3;
+        m.mp_config.team2_bots = 4;
+        m.cursor = 4;
+        tap(&mut m, &mut cfg, btn::RIGHT, false);
+        assert_eq!(m.mp_config.team1_bots + m.mp_config.team2_bots, 8);
+        assert_eq!((m.mp_config.team1_bots, m.mp_config.team2_bots), (4, 4));
+        tap(&mut m, &mut cfg, btn::LEFT, false);
+        assert_eq!(m.mp_config.team1_bots + m.mp_config.team2_bots, 7);
+        assert_eq!((m.mp_config.team1_bots, m.mp_config.team2_bots), (4, 3));
+
+        // DOWN from row 4 (FFA BOTS) skips row 5 and disabled team rows 6..=8 straight to 9 (START MATCH)
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, 9);
+        // UP from row 9 skips 8..=5 straight back to 4
+        tap(&mut m, &mut cfg, btn::UP, false);
+        assert_eq!(m.cursor, 4);
+
+        // Even if cursor is forced onto row 5 or a team row in FFA, edits are ignored
+        for row in 5..=8 {
+            m.cursor = row;
+            tap(&mut m, &mut cfg, btn::RIGHT, false);
+            tap(&mut m, &mut cfg, btn::CROSS, false);
+        }
+        assert_eq!((m.mp_config.team1_bots, m.mp_config.team2_bots, m.mp_config.player_team, m.mp_config.team1_color, m.mp_config.team2_color), (4, 3, 0, 1, 2));
+
+        // Team Slayer re-enables rows 5..=8 for navigation and editing
+        m.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        m.cursor = 4;
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, 5);
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, 6);
+        tap(&mut m, &mut cfg, btn::RIGHT, false);
+        assert_eq!(m.mp_config.player_team, 1);
+
+        // Switching from a White FFA profile into Capture the Flag restores Red (0) vs Blue (1)
+        // and locks rows 7..=8 so CTF players can never accidentally spawn White!
+        m.profile.ffa_color = 7; // White
+        m.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        m.mp_config.team1_color = 7;
+        m.cursor = 0;
+        tap(&mut m, &mut cfg, btn::LEFT, false); // SlayerFfa -> KingOfTheHill (still FFA -> White)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::KingOfTheHill);
+        assert_eq!(m.mp_config.team1_color, 7);
+        tap(&mut m, &mut cfg, btn::LEFT, false); // KingOfTheHill -> CaptureTheFlag (forces Red/Blue!)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::CaptureTheFlag);
+        assert_eq!((m.mp_config.team1_color, m.mp_config.team2_color), (0, 1));
+        m.cursor = 6;
+        tap(&mut m, &mut cfg, btn::DOWN, false); // Skips locked CTF team-color rows 7..=8 -> 9 (START MATCH)
+        assert_eq!(m.cursor, 9);
+    }
+
+    #[test]
+    fn splash_pulse_state_is_finite_and_bounded() {
+        assert_eq!(MAIN_MENU_SPLASH_TEXT, "Open Multiplayer Beta!");
+        let mut saw_low = false;
+        let mut saw_high = false;
+        let mut saw_glint = false;
+        for f in 0..240u32 {
+            let (bounce, glint) = splash_pulse_state(f);
+            assert!(bounce.is_finite() && (0.0..=1.0).contains(&bounce));
+            assert!(glint.is_finite());
+            if bounce < 0.15 {
+                saw_low = true;
+            }
+            if bounce > 0.85 {
+                saw_high = true;
+            }
+            if (0.0..=1.0).contains(&glint) {
+                saw_glint = true;
+            }
+        }
+        assert!(saw_low && saw_high && saw_glint);
     }
 }

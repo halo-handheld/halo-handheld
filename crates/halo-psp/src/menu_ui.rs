@@ -4,7 +4,7 @@
 //! authentic Bungie `ui.map` bitmaps (`halo_logo`, `difficulty_options[0..4]`, `sp_levels[0..10]`,
 //! `list_item_bkd`) and Bungie `ui\large_ui` / `ui\small_ui` anti-aliased fonts.
 
-use crate::font::{draw_rect, draw_text_large, draw_text_small, measure_text};
+use crate::font::{draw_rect, draw_text_large, draw_text_small, draw_text_splash, measure_text};
 use crate::ui_assets::{self, draw_ui_sprite};
 use core::fmt::Write;
 use halo_menu::{MenuScreen, MenuState, CONTROLS_ROW_COUNT, REMAPPABLE_ACTIONS};
@@ -24,6 +24,7 @@ const COL_HALO_HEADER: u32 = 0xFFFF_E490;   // pale ice-cyan header text
 const COL_HALO_SEL_TEXT: u32 = 0xFFFF_FFFF; // pure white active item
 const COL_HALO_TEXT: u32 = 0xFFE8_C088;     // Halo light-blue normal item
 const COL_HALO_MUTED: u32 = 0xFFD0_9860;    // muted blue-grey subtitle/footer
+const COL_HALO_DISABLED: u32 = 0x8078_7470; // dimmed gray for unavailable options
 const COL_HALO_GOLD: u32 = 0xFF60_E8FF;     // status / highlight amber-gold
 
 unsafe fn begin_2d() {
@@ -115,6 +116,7 @@ pub unsafe fn draw_menu(
     menu: &MenuState,
     controls: &ControlsConfig,
     mission_ticks: u32,
+    frame_idx: u32,
     objective: &str,
 ) {
     if !menu.is_open() {
@@ -148,11 +150,13 @@ pub unsafe fn draw_menu(
                 draw_halo_panel(48, 16, 432, 62);
                 draw_text_large(146, 28, COL_HALO_HEADER, "HALO HANDHELD");
             }
+            // Minecraft-inspired tilted pulsing Halo splash banner tucked beside the logo corner
+            draw_text_splash(388.0, 72.0, halo_menu::MAIN_MENU_SPLASH_TEXT, frame_idx);
 
-            // Authentic lower-left translucent blue menu list (leaves right half open to admire Ringworld!)
-            draw_halo_panel(20, 104, 290, 242);
-            let sy = 112 + (menu.cursor as i16) * 20;
-            draw_selection_bar(26, sy - 2, 284, sy + 17);
+            // Centered translucent Halo cobalt-blue glass menu list directly beneath the logo
+            draw_halo_panel(82, 98, 398, 231);
+            let sy = 105 + (menu.cursor as i16) * 20;
+            draw_selection_bar(88, sy - 2, 392, sy + 17);
 
             let items = [
                 if menu.campaign_locked { "CAMPAIGN (LOCKED)" } else { "CAMPAIGN" },
@@ -169,7 +173,7 @@ pub unsafe fn draw_menu(
                 "EXIT",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 113 + (i as i16) * 20;
+                let y = 106 + (i as i16) * 20;
                 let locked_row = menu.campaign_locked && matches!(i, 0 | 1 | 4);
                 let col = if locked_row {
                     COL_HALO_MUTED
@@ -178,7 +182,7 @@ pub unsafe fn draw_menu(
                 } else {
                     COL_HALO_TEXT
                 };
-                draw_text_large(36, y, col, label);
+                draw_text_large(96, y, col, label);
             }
 
             // Subtle bottom-right version stamp + status / footer bar over space
@@ -586,18 +590,25 @@ pub unsafe fn draw_menu(
             let _ = write!(hdr, "MAP: {}", pm.title);
             draw_text_small(38, 48, COL_HALO_GOLD, hdr.as_str());
 
-            let sy = 63 + (menu.cursor as i16) * 15;
+            let is_ctf = cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag;
+            let c1_idx = if is_ctf { 0 } else { (cfg.team1_color as usize) % MP_COLOR_COUNT };
+            let c2_idx = if is_ctf { 1 } else { (cfg.team2_color as usize) % MP_COLOR_COUNT };
+            let is_ffa = !cfg.mode.is_team();
+            let row_y = |i: usize| -> i16 {
+                let vis = if is_ffa && i > 5 { i - 1 } else { i };
+                63 + (vis as i16) * 15
+            };
+
+            let sy = row_y(menu.cursor);
             draw_selection_bar(34, sy - 2, 446, sy + 12);
 
-            let c1_idx = (cfg.team1_color as usize) % MP_COLOR_COUNT;
-            let c2_idx = (cfg.team2_color as usize) % MP_COLOR_COUNT;
-            let is_ffa = !cfg.mode.is_team();
-
-            // Color preview swatches on rows 7 & 8
-            begin_2d();
-            draw_rect(352, 63 + 7 * 15 + 1, 368, 63 + 7 * 15 + 10, MP_COLOR_ABGR[c1_idx]);
-            draw_rect(352, 63 + 8 * 15 + 1, 368, 63 + 8 * 15 + 10, MP_COLOR_ABGR[c2_idx]);
-            end_2d();
+            // Color preview swatches on rows 7 & 8 (only shown for team modes)
+            if !is_ffa {
+                begin_2d();
+                draw_rect(352, row_y(7) + 1, 368, row_y(7) + 10, MP_COLOR_ABGR[c1_idx]);
+                draw_rect(352, row_y(8) + 1, 368, row_y(8) + 10, MP_COLOR_ABGR[c2_idx]);
+                end_2d();
+            }
 
             let mut r0 = StackBuf::<44>::new();
             let _ = write!(r0, "GAME MODE:      < {} >", cfg.mode.name());
@@ -608,24 +619,32 @@ pub unsafe fn draw_menu(
             let mut r3 = StackBuf::<40>::new();
             let _ = write!(r3, "BOT SKILL:      < {} >", menu.selected_difficulty.name());
             let mut r4 = StackBuf::<44>::new();
-            if is_ffa {
-                let _ = write!(r4, "FFA BOTS A:     < {} >", cfg.team1_bots);
-            } else {
-                let _ = write!(r4, "TEAM 1 BOTS:    < {} >", cfg.team1_bots);
-            }
             let mut r5 = StackBuf::<44>::new();
             if is_ffa {
-                let _ = write!(r5, "FFA BOTS B:     < {} >", cfg.team2_bots);
+                let total_bots = cfg.team1_bots.saturating_add(cfg.team2_bots).min(16);
+                let _ = write!(r4, "FFA BOTS:       < {} >", total_bots);
             } else {
+                let _ = write!(r4, "TEAM 1 BOTS:    < {} >", cfg.team1_bots);
                 let _ = write!(r5, "TEAM 2 BOTS:    < {} >", cfg.team2_bots);
             }
             let mut r6 = StackBuf::<44>::new();
-            let yt = if cfg.player_team == 0 { MP_COLOR_NAMES[c1_idx] } else { MP_COLOR_NAMES[c2_idx] };
-            let _ = write!(r6, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
             let mut r7 = StackBuf::<40>::new();
-            let _ = write!(r7, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
             let mut r8 = StackBuf::<40>::new();
-            let _ = write!(r8, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
+            if is_ffa {
+                let _ = write!(r6, "YOUR TEAM:      N/A (FFA)");
+                let _ = write!(r7, "TEAM 1 COLOR:   N/A (FFA)");
+                let _ = write!(r8, "TEAM 2 COLOR:   N/A (FFA)");
+            } else if is_ctf {
+                let yt = if cfg.player_team == 0 { "RED TEAM" } else { "BLUE TEAM" };
+                let _ = write!(r6, "YOUR TEAM:      < {} >", yt);
+                let _ = write!(r7, "TEAM 1 COLOR:   RED (CTF)");
+                let _ = write!(r8, "TEAM 2 COLOR:   BLUE (CTF)");
+            } else {
+                let yt = if cfg.player_team == 0 { MP_COLOR_NAMES[c1_idx] } else { MP_COLOR_NAMES[c2_idx] };
+                let _ = write!(r6, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
+                let _ = write!(r7, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
+                let _ = write!(r8, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
+            }
 
             let labels = [
                 r0.as_str(),
@@ -641,8 +660,14 @@ pub unsafe fn draw_menu(
                 "BACK",
             ];
             for (i, txt) in labels.iter().enumerate() {
-                let y = 63 + (i as i16) * 15;
-                let col = if i == menu.cursor {
+                if is_ffa && i == 5 {
+                    continue;
+                }
+                let y = row_y(i);
+                let disabled = (is_ffa && matches!(i, 6..=8)) || (is_ctf && matches!(i, 7..=8));
+                let col = if disabled {
+                    COL_HALO_DISABLED
+                } else if i == menu.cursor {
                     COL_HALO_SEL_TEXT
                 } else if i == 9 {
                     COL_HALO_GOLD
@@ -652,7 +677,9 @@ pub unsafe fn draw_menu(
                 draw_text_small(44, y, col, txt);
             }
             // Live-tinted Halo CE slanted MP gametype badge preview in bottom-right panel corner
-            let preview_color = if is_ffa || cfg.player_team == 0 {
+            let preview_color = if is_ctf {
+                if cfg.player_team == 0 { 0 } else { 1 }
+            } else if is_ffa || cfg.player_team == 0 {
                 cfg.team1_color
             } else {
                 cfg.team2_color
