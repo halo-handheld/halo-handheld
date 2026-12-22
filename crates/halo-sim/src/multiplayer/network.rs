@@ -1532,6 +1532,7 @@ impl NetworkDuel<'_> {
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
         w.tick_count = tick;
+        w.step_blood_decals();
         self.sync_local_zoom();
     }
 
@@ -1905,6 +1906,7 @@ impl NetworkDuel<'_> {
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
         w.tick_count = tick;
+        w.step_blood_decals();
         self.sync_local_zoom();
     }
 }

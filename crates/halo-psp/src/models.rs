@@ -245,6 +245,8 @@ impl CachedBipedPose {
 }
 
 static mut BIPED_POSE_CACHE: [CachedBipedPose; 32] = [CachedBipedPose::EMPTY; 32];
+/// Visual-only 30 FPS smoother for 3rd-person melee swings over 15 Hz online snapshots: `(last_cd, smooth_cd)`.
+static mut BIPED_MELEE_VIS: [(u8, f32); 64] = [(0, 0.0); 64];
 
 #[derive(Clone, Copy)]
 struct BipedRunMeta {
@@ -1480,6 +1482,33 @@ fn q_from_axis_z(angle: f32) -> [f32; 4] {
 fn q_from_axis_y(angle: f32) -> [f32; 4] {
     let (s, c) = psp_math::sin_cos_approx(angle * 0.5);
     [0.0, s, 0.0, c]
+}
+
+#[inline]
+fn q_from_axis_x(angle: f32) -> [f32; 4] {
+    let (s, c) = psp_math::sin_cos_approx(angle * 0.5);
+    [s, 0.0, 0.0, c]
+}
+
+/// Rigidly rotate a skeletal subtree around a model-space joint pivot node (preserves exact bone lengths).
+#[inline]
+fn rotate_nodes_around_pivot(
+    anim_g: &mut [RigidPose; MAX_SKEL_NODES],
+    indices: &[usize],
+    pivot_idx: usize,
+    q: [f32; 4],
+) {
+    let pivot = anim_g[pivot_idx].pos;
+    for &un in indices {
+        let rel = [
+            anim_g[un].pos[0] - pivot[0],
+            anim_g[un].pos[1] - pivot[1],
+            anim_g[un].pos[2] - pivot[2],
+        ];
+        let rpos = q_rot(q, rel);
+        anim_g[un].pos = [pivot[0] + rpos[0], pivot[1] + rpos[1], pivot[2] + rpos[2]];
+        anim_g[un].rot = q_mul(q, anim_g[un].rot);
+    }
 }
 
 /// Retail Halo CE `mode` weapon hand node index + local marker pose (`pos`, `q_conj(rot)`),
@@ -4364,7 +4393,22 @@ impl SharedAssets {
                             f0
                         };
                         let has_cyborg_pitch = ncnt == 19 && b.health > 0.0 && seated_info.is_none() && bpitch.abs() > 0.01;
-                        let cache_eligible = !do_interp && !has_cyborg_pitch;
+                        let has_cyborg_melee = ncnt == 19 && b.health > 0.0 && seated_info.is_none() && b.melee_cooldown > 0;
+                        let melee_vis = &mut (&mut *(&raw mut BIPED_MELEE_VIS))[i & 63];
+                        let smooth_melee_cd = if has_cyborg_melee {
+                            if b.melee_cooldown != melee_vis.0 {
+                                melee_vis.0 = b.melee_cooldown;
+                                melee_vis.1 = b.melee_cooldown as f32;
+                            } else {
+                                // Smooth 30 FPS glide between 15 Hz online snapshots without mutating sim state!
+                                melee_vis.1 = (melee_vis.1 - 0.5).max((b.melee_cooldown as f32) - 1.0).max(0.0);
+                            }
+                            melee_vis.1
+                        } else {
+                            *melee_vis = (0, 0.0);
+                            0.0
+                        };
+                        let cache_eligible = !do_interp && !has_cyborg_pitch && !has_cyborg_melee;
                         let cache_key: u64 = if cache_eligible {
                             1u64
                                 | ((key_mid as u64) << 1)
@@ -4427,35 +4471,110 @@ impl SharedAssets {
                                     gb[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
                                 }
                             }
-                            // Authentic 3P vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
-                            // Pitch upper torso (`spine1`=6), shoulders/arms/hands (`7,10,13..=18`), and neck/head (`9,12`)
-                            // around `spine1` so other players clearly see looking up/down AND the held weapon follows!
-                            if has_cyborg_pitch {
-                                let aim_p = bpitch.clamp(-1.15, 1.15);
-                                let q_torso = q_from_axis_y(-aim_p * 0.72);
-                                let piv_t = anim_g[6].pos;
+                            // Authentic 3P melee swing & vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
+                            // Applies upper-body melee twist/lunge + arm/weapon bash first, then vertical aim pitch around
+                            // `spine1`, so other players clearly see rifle-butt, pistol-whip, and CTF flag swings in MP!
+                            if has_cyborg_melee || has_cyborg_pitch {
                                 const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
-                                for &un in &UPPER_NODES {
-                                    let rel = [
-                                        anim_g[un].pos[0] - piv_t[0],
-                                        anim_g[un].pos[1] - piv_t[1],
-                                        anim_g[un].pos[2] - piv_t[2],
-                                    ];
-                                    let rpos = q_rot(q_torso, rel);
-                                    anim_g[un].pos = [piv_t[0] + rpos[0], piv_t[1] + rpos[1], piv_t[2] + rpos[2]];
-                                    anim_g[un].rot = q_mul(q_torso, anim_g[un].rot);
+                                if has_cyborg_melee {
+                                    let is_flag_melee = world.mp_objective.is_carrying_flag(i).is_some()
+                                        || b.melee_cooldown > 20;
+                                    let total_ticks = if is_flag_melee {
+                                        halo_sim::FLAG_MELEE_COOLDOWN_TICKS as f32
+                                    } else {
+                                        20.0f32
+                                    };
+                                    let u = ((total_ticks - smooth_melee_cd) / total_ticks).clamp(0.0, 1.0);
+                                    let peak = if is_flag_melee { 0.20f32 } else { 0.28f32 };
+                                    let wind_end = peak * 0.45;
+                                    let (wind, strike) = if u < wind_end {
+                                        let s = u / wind_end;
+                                        (s * (2.0 - s), 0.0f32)
+                                    } else if u < peak {
+                                        let s = (u - wind_end) / (peak - wind_end);
+                                        (1.0 - s, s * s * (3.0 - 2.0 * s))
+                                    } else {
+                                        let rem = (1.0 - (u - peak) / (1.0 - peak)).clamp(0.0, 1.0);
+                                        (0.0f32, rem * rem)
+                                    };
+                                    let wkind = if is_mp {
+                                        b.weapons[(b.active_weapon as usize).min(1)].kind as u8
+                                    } else {
+                                        world.ai[i].weapon_kind
+                                    };
+                                    let one_handed = !is_flag_melee && matches!(wkind, 1 | 3 | 7);
+
+                                    // 1. Upper torso twist & forward lunge around `spine1` (node 6), head counter-tracks target!
+                                    let torso_yaw = if is_flag_melee {
+                                        -0.52 * wind + 0.78 * strike
+                                    } else {
+                                        -0.40 * wind + 0.62 * strike
+                                    };
+                                    let torso_lean = if is_flag_melee {
+                                        -0.14 * wind + 0.36 * strike
+                                    } else {
+                                        -0.10 * wind + 0.26 * strike
+                                    };
+                                    let q_mtorso = q_mul(q_from_axis_z(torso_yaw), q_from_axis_y(torso_lean));
+                                    rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_mtorso);
+                                    let q_mhead = q_mul(
+                                        q_from_axis_z(-torso_yaw * 0.68),
+                                        q_from_axis_y(-torso_lean * 0.55),
+                                    );
+                                    rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_mhead);
+
+                                    // 2. Right shoulder/arm/hand swing (carries the held 3P weapon via `hand_local` on node 18!)
+                                    let r_yaw = if is_flag_melee {
+                                        -0.45 * wind + 0.65 * strike
+                                    } else if one_handed {
+                                        -0.52 * wind + 0.78 * strike
+                                    } else {
+                                        -0.35 * wind + 0.55 * strike
+                                    };
+                                    let r_pitch = if is_flag_melee {
+                                        -0.55 * wind + 0.58 * strike
+                                    } else {
+                                        -0.22 * wind + 0.18 * strike
+                                    };
+                                    let r_roll = if is_flag_melee {
+                                        0.15 * wind - 0.35 * strike
+                                    } else {
+                                        0.28 * wind - 0.65 * strike
+                                    };
+                                    let q_rarm = q_mul(
+                                        q_from_axis_z(r_yaw),
+                                        q_mul(q_from_axis_y(r_pitch), q_from_axis_x(r_roll)),
+                                    );
+                                    rotate_nodes_around_pivot(&mut anim_g, &[10, 14, 16, 18], 10, q_rarm);
+
+                                    // 3. Forearm & weapon whip snap around right elbow (node 16)
+                                    let re_yaw = -0.25 * wind + 0.42 * strike;
+                                    let re_pitch = if is_flag_melee {
+                                        -0.30 * wind + 0.35 * strike
+                                    } else {
+                                        -0.12 * wind + 0.14 * strike
+                                    };
+                                    let q_relbow = q_mul(q_from_axis_z(re_yaw), q_from_axis_y(re_pitch));
+                                    rotate_nodes_around_pivot(&mut anim_g, &[16, 18], 16, q_relbow);
+
+                                    // 4. Left arm brace (2-handed rifle/flag) or counter-balance (1-handed pistol whip)
+                                    let (l_yaw, l_pitch) = if one_handed {
+                                        (0.20 * wind - 0.32 * strike, 0.08 * strike)
+                                    } else if is_flag_melee {
+                                        (-0.28 * wind + 0.46 * strike, -0.45 * wind + 0.48 * strike)
+                                    } else {
+                                        (-0.26 * wind + 0.40 * strike, -0.14 * wind + 0.16 * strike)
+                                    };
+                                    let q_larm = q_mul(q_from_axis_z(l_yaw), q_from_axis_y(l_pitch));
+                                    rotate_nodes_around_pivot(&mut anim_g, &[7, 13, 15, 17], 7, q_larm);
                                 }
-                                // Extra subtle head tilt so the helmet tracks vertical look naturally
-                                let q_head = q_from_axis_y(-aim_p * 0.28);
-                                let piv_n = anim_g[9].pos;
-                                let hrel = [
-                                    anim_g[12].pos[0] - piv_n[0],
-                                    anim_g[12].pos[1] - piv_n[1],
-                                    anim_g[12].pos[2] - piv_n[2],
-                                ];
-                                let hrpos = q_rot(q_head, hrel);
-                                anim_g[12].pos = [piv_n[0] + hrpos[0], piv_n[1] + hrpos[1], piv_n[2] + hrpos[2]];
-                                anim_g[12].rot = q_mul(q_head, anim_g[12].rot);
+                                if has_cyborg_pitch {
+                                    let aim_p = bpitch.clamp(-1.15, 1.15);
+                                    let q_torso = q_from_axis_y(-aim_p * 0.72);
+                                    rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_torso);
+                                    let q_head = q_from_axis_y(-aim_p * 0.28);
+                                    rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_head);
+                                }
                                 for &un in &UPPER_NODES {
                                     let delta = pose_mul(anim_g[un], bind_inv[un]);
                                     gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
@@ -5594,11 +5713,21 @@ impl SharedAssets {
         // V7-1: Ejecting brass shell casings & rising muzzle gunsmoke wisps!
         tris += step_and_draw_weapon_vfx(world, cam_pos, cam_fwd, cam_right, cam_up, fog_abgr);
 
-        // 4. V4 Persistent Halo CE Textured Organic Blood Splatters (Human Crimson / Covenant Blue-Violet) & Charred Blast Scorches!
+        // 4. V4 Halo CE Textured Organic Blood Splatters (Human Crimson / Covenant Blue-Violet) & Charred Blast Scorches
+        //    with smooth 5s retail `decals.c`-style alpha decay before disappearing (20s blood, 30s scorch)!
+        let now_tick = world.tick_count;
+        let decal_life = |kind: u8| -> u32 {
+            if kind == halo_sim::DECAL_SCORCH {
+                halo_sim::SCORCH_DECAL_LIFETIME_TICKS
+            } else {
+                halo_sim::BLOOD_DECAL_LIFETIME_TICKS
+            }
+        };
         let mut blood_cnt = 0usize;
         let mut scorch_cnt = 0usize;
         for d in &world.blood_decals {
             if !d.active { continue; }
+            if now_tick.wrapping_sub(d.spawn_tick) >= decal_life(d.kind) { continue; }
             let dx = d.pos[0] - cam_pos[0];
             let dy = d.pos[1] - cam_pos[1];
             let dz = d.pos[2] - cam_pos[2];
@@ -5645,6 +5774,11 @@ impl SharedAssets {
                     if !d.active || (d.kind == halo_sim::DECAL_SCORCH) != pass_scorch {
                         continue;
                     }
+                    let life = decal_life(d.kind);
+                    let age = now_tick.wrapping_sub(d.spawn_tick);
+                    if age >= life {
+                        continue;
+                    }
                     let dx = d.pos[0] - cam_pos[0];
                     let dy = d.pos[1] - cam_pos[1];
                     let dz = d.pos[2] - cam_pos[2];
@@ -5669,11 +5803,19 @@ impl SharedAssets {
                     let vx = (-u0[0] * sa + v0[0] * ca) * r;
                     let vy = (-u0[1] * sa + v0[1] * ca) * r;
                     let vz = (-u0[2] * sa + v0[2] * ca) * r;
-                    let col = match d.kind {
+                    let base_col = match d.kind {
                         halo_sim::DECAL_BLOOD_ALIEN => 0xF4F0_4896u32, // Vivid glowing Covenant blue-violet blood!
                         halo_sim::DECAL_SCORCH => 0xDC14_1312u32,      // Soft charred soot grenade/rocket crater!
                         _ => 0xF414_16B4u32,                           // Rich crimson Human/Spartan blood splatter!
                     };
+                    let rem = life - age;
+                    let fade = if rem < halo_sim::BLOOD_DECAL_FADE_TICKS {
+                        (rem as f32) / (halo_sim::BLOOD_DECAL_FADE_TICKS as f32)
+                    } else {
+                        1.0
+                    };
+                    let alpha = ((((base_col >> 24) & 0xFF) as f32) * fade) as u32;
+                    let col = (alpha.min(255) << 24) | (base_col & 0x00FF_FFFF);
                     let cx = d.pos[0] + n[0] * 0.022;
                     let cy = d.pos[1] + n[1] * 0.022;
                     let cz = d.pos[2] + n[2] * 0.022;

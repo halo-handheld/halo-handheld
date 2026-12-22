@@ -3027,3 +3027,106 @@ fn alpha200_online_mp_vs_bot_mp_deep_parity() {
     let mv_dodge = bduel.sample_bot_movement(1, &[], &mut cache, 4);
     assert!(mv_dodge.jump, "Online backfill bot must evade & jump perpendicular from speeding hostile vehicle!");
 }
+
+#[test]
+fn online_remote_melee_and_blood_decal_expiration_parity() {
+    use halo_net::play::{self, Movement, Packet};
+    use pack_format::campaign::{MpMode, MpVariant, SlayerStart};
+
+    let tris = [
+        collision::make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+        collision::make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+    ];
+    let col = CollisionWorld::from_flat(&tris);
+    let rules = Rules {
+        map: Map::BattleCreek,
+        mode: MpMode::CaptureTheFlag,
+        variant: MpVariant::Classic,
+        score_limit: 3,
+        bots: Bots::Off,
+    };
+    let starts = [
+        SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
+        SlayerStart { position: [4.0, 0.0, 0.05], facing: core::f32::consts::PI },
+    ];
+
+    // 1. Online wire parity: both standard melee (20 ticks) AND CTF Flag melee (30 ticks) must survive
+    //    real `Packet::encode`/`Packet::decode` wire framing and appear on the OTHER player's replica!
+    let mut sw = World::new([0.0; 3], 0.0);
+    let srv = Duel::start_rows_inner(&mut sw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw = World::new([0.0; 3], 0.0);
+    let cduel = Duel::start_rows_inner(&mut cw, rules, 2, 1, 0b10, true, starts.into_iter(), col).unwrap();
+    let ticket_host = LoadTicket { session: 42, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Host, rules };
+    let ticket_b = LoadTicket { session: 42, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules };
+    let mut client_b = PreparedDuel { duel: cduel, ticket: ticket_b }.into_network();
+    client_b.enable_dedicated_starts();
+
+    // Seat 0 triggers standard weapon melee -> client B (seat 1) must see seat 0's `melee_cooldown == 20`!
+    srv.world.bipeds[0].melee_cooldown = 20;
+    let pkt1 = Packet {
+        start: 1,
+        tick: 10,
+        body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
+    };
+    let mut wire = [0u8; 1200];
+    let b1 = pkt1.encode(ticket_host, &mut wire).expect("standard melee ArenaSnapshot must encode");
+    let dec1 = Packet::decode(ticket_b, b1).expect("standard melee ArenaSnapshot must decode");
+    client_b.receive(1000, dec1);
+    assert_eq!(
+        client_b.world().bipeds[0].melee_cooldown,
+        20,
+        "Remote observer must receive standard melee_cooldown=20 for 3P melee animation!"
+    );
+
+    // Seat 0 triggers CTF Flag melee (30 ticks) AND takes real health damage so client B spawns blood organically!
+    srv.world.bipeds[0].melee_cooldown = crate::FLAG_MELEE_COOLDOWN_TICKS;
+    srv.world.bipeds[0].shield = 0.0;
+    srv.world.bipeds[0].health = 18.0;
+    let pkt2 = Packet {
+        start: 1,
+        tick: 12,
+        body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
+    };
+    let b2 = pkt2.encode(ticket_host, &mut wire).expect("CTF flag melee ArenaSnapshot must encode");
+    let dec2 = Packet::decode(ticket_b, b2).expect("CTF flag melee ArenaSnapshot (cd=30) must decode without dropping!");
+    let _ = client_b.step(1033, Movement::default());
+    client_b.receive(1066, dec2);
+    assert_eq!(
+        client_b.world().bipeds[0].melee_cooldown,
+        crate::FLAG_MELEE_COOLDOWN_TICKS,
+        "Remote observer must receive CTF flag melee_cooldown=30 for 3P flag melee animation!"
+    );
+    assert!(
+        client_b.world().blood_decals.iter().any(|d| d.active),
+        "Online client must spawn blood splatter on remote health damage"
+    );
+
+    // 2. Blood decal expiration parity: stains stay visible before 20s (<600 ticks) and disappear cleanly at 20s (>=600 ticks)
+    //    in BOTH Local Practice (`World::step`) AND Online Multiplayer (`restore_arena`)!
+    let mut lw = World::new([0.0, 0.0, 0.05], 0.0);
+    lw.spawn_blood_splatter([0.0, 0.0, 0.45], false, true, col);
+    assert!(lw.blood_decals.iter().any(|d| d.active), "Fresh blood splatter must be active");
+    lw.tick_count = crate::BLOOD_DECAL_LIFETIME_TICKS - 2;
+    lw.tick_controls_world(ControlValues::default(), col);
+    assert!(lw.blood_decals.iter().any(|d| d.active), "Blood splatter must remain visible just before 20s expiry");
+    lw.tick_controls_world(ControlValues::default(), col);
+    lw.tick_controls_world(ControlValues::default(), col);
+    assert!(
+        lw.blood_decals.iter().all(|d| !d.active),
+        "Blood splatter must expire cleanly after BLOOD_DECAL_LIFETIME_TICKS (20s) in Local Practice!"
+    );
+
+    // Online client blood expiration via `ArenaSnapshot` tick progression:
+    let expire_tick = 12 + crate::BLOOD_DECAL_LIFETIME_TICKS;
+    let pkt3 = Packet {
+        start: 1,
+        tick: expire_tick,
+        body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
+    };
+    let _ = client_b.step(1100, Movement::default());
+    client_b.receive(1133, pkt3);
+    assert!(
+        client_b.world().blood_decals.iter().all(|d| !d.active),
+        "Blood splatter must expire cleanly after BLOOD_DECAL_LIFETIME_TICKS (20s) on Online Multiplayer clients!"
+    );
+}

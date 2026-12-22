@@ -73,7 +73,13 @@ impl VisualBolt {
         vel: [0.0; 3],
     };
 }
-pub const MAX_BLOOD_DECALS: usize = 48; // Persistent ground blood & scorch stains
+pub const MAX_BLOOD_DECALS: usize = 48; // Ground blood & scorch stains (fade out cleanly over time)
+/// Blood stain decal total lifetime at 30 Hz (20.0s) before disappearing cleanly.
+pub const BLOOD_DECAL_LIFETIME_TICKS: u32 = 600;
+/// Final smooth alpha fade-out window for blood & scorch decals at 30 Hz (5.0s, matching `decals.c` decay).
+pub const BLOOD_DECAL_FADE_TICKS: u32 = 150;
+/// Explosion scorch crater lifetime at 30 Hz (30.0s) before fading out cleanly.
+pub const SCORCH_DECAL_LIFETIME_TICKS: u32 = 900;
 pub const DECAL_BULLET: u8 = 0;
 pub const DECAL_BLOOD_RED: u8 = 1;
 pub const DECAL_BLOOD_ALIEN: u8 = 2;
@@ -1600,6 +1606,26 @@ impl World {
             angle: ang,
             spawn_tick: self.tick_count,
         };
+    }
+
+    /// Expire ground blood stains (`BLOOD_DECAL_LIFETIME_TICKS` = 20s) and blast scorches
+    /// (`SCORCH_DECAL_LIFETIME_TICKS` = 30s) once their lifetime elapses (called in both offline
+    /// `World::step` and online client snapshot restore so decals clean up identically everywhere).
+    pub fn step_blood_decals(&mut self) {
+        let now = self.tick_count;
+        for d in &mut self.blood_decals {
+            if !d.active {
+                continue;
+            }
+            let life = if d.kind == DECAL_SCORCH {
+                SCORCH_DECAL_LIFETIME_TICKS
+            } else {
+                BLOOD_DECAL_LIFETIME_TICKS
+            };
+            if now.wrapping_sub(d.spawn_tick) >= life {
+                d.active = false;
+            }
+        }
     }
 
     /// Spawn authentic Halo CE blood mist particles + ground blood stain decals
@@ -5921,6 +5947,7 @@ impl World {
         }
 
         self.step_particles();
+        self.step_blood_decals();
         // Phase 10D: Step animated doors/machines, dynamic door collision, and pickups/weapon swap!
         self.step_machines();
         self.resolve_door_collisions(col);

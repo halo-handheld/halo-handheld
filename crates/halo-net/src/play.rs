@@ -431,7 +431,7 @@ impl RemotePlayer {
         };
         if !valid_kind(p.active_weapon_kind)
             || !valid_kind(p.shots.last_kind & 0x0F)
-            || p.melee_cooldown > 20
+            || p.melee_cooldown > 30
             || p.throw_anim_ticks > 15
             || p.reload_timer > 125
             || p.fire_anim_ticks > 14
@@ -729,7 +729,7 @@ impl Player {
             pickup: PickupView::read(&src[81..89]),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !63 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 20 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
+        if src[40] & !63 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 30 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
             || !p.valid_equipment()
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS

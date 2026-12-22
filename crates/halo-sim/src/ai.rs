@@ -3692,6 +3692,8 @@ impl World {
                     if carrying_flag {
                         self.bipeds[idx].melee_cooldown = crate::FLAG_MELEE_COOLDOWN_TICKS;
                         self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, my_eye, 0.90);
+                    } else {
+                        self.bipeds[idx].melee_cooldown = 20;
                     }
                     let dmg = if carrying_flag {
                         crate::FLAG_MELEE_DAMAGE
