@@ -1942,9 +1942,10 @@ unsafe fn psp_main_inner() {
                 let mut link_alive = true;
                 if let mp_session::DuelSession::Playing { duel, ticket, controls } = &mut duel_session {
                     let mv = if menu.is_open() || duel.phase() != halo_sim::multiplayer::PlayPhase::Playing {
+                        duel.update_local_zoom(false, false, false, false);
                         halo_sim::multiplayer::Movement::default()
                     } else {
-                        mp_session::DuelSession::sample_movement(controls, &controls_cfg, pad_tick)
+                        mp_session::DuelSession::sample_movement(controls, &controls_cfg, pad_tick, duel)
                     };
                     link_alive = multiplayer.tick_game(&mut menu, now_ms, duel, mv);
                     if link_alive {
@@ -2018,7 +2019,11 @@ unsafe fn psp_main_inner() {
                                 dw.tick_count,
                                 voice_stress,
                             );
-                            audio::silence_vehicle_engine();
+                            if duel.phase() == halo_sim::multiplayer::PlayPhase::Playing {
+                                audio::update_vehicle_engine(dw, pl.eye_pos(), listener_right);
+                            } else {
+                                audio::silence_vehicle_engine();
+                            }
                         }
                     }
                 }

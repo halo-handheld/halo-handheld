@@ -142,6 +142,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         return state;
     }
     let in_veh = world.biped_vehicle(world.player_index);
+    let handheld_seat = world.seat_allows_handheld_weapons(world.player_index);
     let is_mp_dead = is_mp && p.health <= 0.0;
 
     // Authentic Halo CE M6D Pistol (and M41 SPNKr) 2x circular scope mask rendered BEFORE the
@@ -150,7 +151,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     let circular_2x_scope = !is_mp_dead
         && (p.scoped || p.zoom_level > 0)
         && !world.fp_weapon.unarmed
-        && in_veh.is_none()
+        && handheld_seat
         && w.kind != WeaponKind::SniperRifle;
     if circular_2x_scope {
         draw_circular_scope_mask(240.0, 136.0, 94.0, 0x8406_0404, 0xF800_0000);
@@ -627,9 +628,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // -----------------------------------------------------------------
         let cx = 240i16;
         let cy = 136i16;
-        let ret_col = if let Some((vi, _)) = in_veh {
+        let ret_col = if let Some((vi, seat)) = in_veh {
             let v = &world.vehicles[vi];
-            if v.kind == halo_sim::vehicle::VehicleKind::Scorpion && v.boost_cooldown > 0 {
+            if v.kind == halo_sim::vehicle::VehicleKind::Scorpion
+                && seat == halo_sim::vehicle::SeatRole::Driver
+                && v.boost_cooldown > 0
+            {
                 HALO_AMBER // 90mm tank cannon reloading indicator
             } else if world.aim_assist_active || world.last_shot_hit {
                 HALO_RED_ALERT
@@ -641,9 +645,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         } else {
             HALO_CYAN_BRIGHT
         };
-        let (ret_id, r_half) = if let Some((vi, _seat)) = in_veh {
-            if world.vehicles[vi].model_id() == 7 {
-                (HudSpriteId::ReticleBanshee, 20i16)
+        let (ret_id, r_half) = if !handheld_seat {
+            if let Some((vi, _seat)) = in_veh {
+                if world.vehicles[vi].model_id() == 7 {
+                    (HudSpriteId::ReticleBanshee, 20i16)
+                } else {
+                    (HudSpriteId::ReticleWarthog, 20i16)
+                }
             } else {
                 (HudSpriteId::ReticleWarthog, 20i16)
             }

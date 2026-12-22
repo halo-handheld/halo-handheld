@@ -1907,19 +1907,27 @@ impl World {
         if is_mp {
             let cause = if is_suicide {
                 KILL_CAUSE_UNKNOWN
+            } else if (victim_hit_flags & halo_net::play::KILL_FLAG_SPLATTER) != 0 {
+                KILL_CAUSE_SPLATTER
             } else if (victim_hit_flags & halo_net::play::KILL_FLAG_STICKY) != 0 {
                 KILL_CAUSE_GRENADE
-            } else if let Some((_vi, seat)) = self.biped_vehicle(killer_idx) {
-                match seat {
-                    vehicle::SeatRole::Gunner => KILL_CAUSE_TURRET,
-                    vehicle::SeatRole::Passenger => {
+            } else if let Some((vi, seat)) = self.biped_vehicle(killer_idx) {
+                match (self.vehicles[vi].kind, seat) {
+                    (vehicle::VehicleKind::Warthog, vehicle::SeatRole::Gunner) => KILL_CAUSE_TURRET,
+                    (vehicle::VehicleKind::Scorpion, vehicle::SeatRole::Driver) => KILL_CAUSE_ROCKET,
+                    (vehicle::VehicleKind::Banshee | vehicle::VehicleKind::Ghost, vehicle::SeatRole::Driver) => {
+                        KILL_CAUSE_TURRET
+                    }
+                    (_, vehicle::SeatRole::Passenger)
+                    | (vehicle::VehicleKind::Scorpion, vehicle::SeatRole::Gunner) => {
                         let kb = &self.bipeds[killer_idx];
                         kb.weapons[(kb.active_weapon as usize).min(1)].kind as u8
                     }
-                    vehicle::SeatRole::Driver => {
+                    (_, vehicle::SeatRole::Driver) => {
                         kill_flags |= halo_net::play::KILL_FLAG_SPLATTER;
                         KILL_CAUSE_SPLATTER
                     }
+                    _ => KILL_CAUSE_TURRET,
                 }
             } else if self.bipeds[killer_idx].melee_cooldown >= 14 {
                 KILL_CAUSE_MELEE
@@ -2965,6 +2973,50 @@ impl World {
             self.player_grenade(pi, cv, eye, col, true);
 
             if cv.melee || (carrying_flag && cv.fire) { self.player_melee(pi, eye, aim_dir, col); }
+        } else if self.bipeds[pi].active && player_in_vehicle {
+            self.death_cam_ticks = 0;
+            if self.seat_allows_handheld_weapons(pi) {
+                // Warthog passengers and Scorpion tread riders can aim, scope, shoot, and throw grenades!
+                let unarmed = self.fp_weapon.unarmed;
+                let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
+                {
+                    let b = &mut self.bipeds[pi];
+                    b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+                    if unarmed || carrying_flag {
+                        b.scoped = false;
+                        b.zoom_level = 0;
+                    } else if cv.scope_zoom {
+                        match b.weapons[b.active_weapon as usize].kind {
+                            WeaponKind::SniperRifle => {
+                                b.zoom_level = (b.zoom_level + 1) % 3;
+                                b.scoped = b.zoom_level > 0;
+                            }
+                            WeaponKind::Pistol | WeaponKind::RocketLauncher => {
+                                b.zoom_level = if b.zoom_level == 0 { 1 } else { 0 };
+                                b.scoped = b.zoom_level > 0;
+                            }
+                            _ => {
+                                b.zoom_level = 0;
+                                b.scoped = false;
+                            }
+                        }
+                    }
+                }
+                let eye = self.bipeds[pi].eye_pos();
+                let (sy, cy) = sim_sin_cos(self.bipeds[pi].yaw);
+                let mut ranged_cv = cv;
+                ranged_cv.reload = false;
+                if carrying_flag {
+                    ranged_cv.fire = false;
+                }
+                let _ = self.player_ranged(pi, ranged_cv, col, (sy, cy), None, multiplayer::Targets::default());
+                self.player_grenade(pi, cv, eye, col, true);
+            } else {
+                let b = &mut self.bipeds[pi];
+                b.scoped = false;
+                b.zoom_level = 0;
+                b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+            }
         }
 
         self.integrate_world(col, Some(cv), [false; halo_net::play::MAX_PLAYERS], None, multiplayer::BulletTargets::default());
@@ -12011,7 +12063,7 @@ mod tier2_opence_parity_tests {
         let active_bots = (1..MAX_BIPEDS).filter(|&i| w.bipeds[i].active).count();
         assert_eq!(active_bots, 5, "Must respawn exact bot count with no leaked bots");
         let active_veh = w.vehicles.iter().filter(|v| v.active).count();
-        assert_eq!(active_veh, 4, "Must respawn exact 4 Blood Gulch vehicles cleanly");
+        assert_eq!(active_veh, 8, "Must respawn exact 8 Blood Gulch vehicles cleanly (2 Warthogs, 2 Ghosts, 2 Scorpions, 2 Banshees)");
         assert!(w.blood_decals.iter().all(|d| !d.active), "Blood decals must clear between rounds");
 
         // Next tick clears the one-shot restart flag

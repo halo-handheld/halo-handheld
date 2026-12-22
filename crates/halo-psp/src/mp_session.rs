@@ -245,12 +245,29 @@ impl DuelSession {
         }
     }
 
-    /// Translate raw PSP input using local bindings, look sensitivity, and invert-Y
-    /// into portable 6-byte `Movement` without clipping high sensitivities.
-    pub fn sample_movement(controls: &mut BindingTable, cfg: &ControlsConfig, pad: InputTick) -> Movement {
+    /// Translate raw PSP input using local bindings, look sensitivity, optical scope zoom,
+    /// and invert-Y into portable 6-byte `Movement` without clipping high sensitivities.
+    pub fn sample_movement(
+        controls: &mut BindingTable,
+        cfg: &ControlsConfig,
+        pad: InputTick,
+        duel: &mut NetworkDuel<'_>,
+    ) -> Movement {
         let mut cv = controls.update(pad);
         if cfg.invert_y {
             cv.look_pitch = -cv.look_pitch;
+        }
+        duel.update_local_zoom(cv.scope_zoom, cv.melee, cv.reload, cv.change_weapon);
+        if duel.scales_zoom_in_movement() {
+            let zscale = match duel.local_zoom_level() {
+                2 => 0.011 / 0.068,
+                1 => 0.030 / 0.068,
+                _ => 1.0,
+            };
+            if zscale < 1.0 {
+                cv.look_yaw *= zscale;
+                cv.look_pitch *= zscale;
+            }
         }
         let mut m = Movement::from(cv);
         m.sensitivity = cfg.sensitivity.clamp(1, 10);

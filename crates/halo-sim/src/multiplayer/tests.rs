@@ -2188,3 +2188,280 @@ fn pre_beta_high_rtt_and_packet_loss_combat_pickups_and_vehicles_parity() {
     );
     assert_eq!(srv.world.wall_crossings, 0, "Zero wall crossings during high-RTT combat");
 }
+
+#[test]
+fn online_vs_offline_scope_zoom_prediction_and_vehicle_passenger_parity() {
+    use halo_net::lobby::{LoadTicket, Map, Rules, Seat};
+    use halo_net::play::{self, Driver};
+    use crate::vehicle::{SeatRole, VehicleKind};
+
+    let tris = floor();
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    rules.mode = pack_format::campaign::MpMode::CaptureTheFlag;
+    rules.score_limit = 3;
+    let ticket_srv = LoadTicket {
+        session: 401, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules, digest: 0x4141,
+    };
+    let ticket_cli = LoadTicket { seat: Seat::Guest, ..ticket_srv };
+
+    let mut w_srv = World::new([0.0; 3], 0.0);
+    let mut w_cli = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(
+        &mut w_srv, rules, 3, 0, 0b010, true,
+        [at(-10.0), at(0.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let cli_duel = Duel::start_rows_inner(
+        &mut w_cli, rules, 3, 0, 0b010, true,
+        [at(-10.0), at(0.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let mut client = PreparedDuel { duel: cli_duel, ticket: ticket_cli }.into_network();
+    client.enable_dedicated_starts();
+
+    // Give seat 0 a Sniper Rifle (primary) + Assault Rifle (secondary).
+    srv.world.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
+    srv.world.bipeds[0].weapons[1] = crate::WeaponSlot { kind: crate::WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 180 };
+    srv.world.bipeds[0].active_weapon = 0;
+
+    // Deliver initial snapshot to put client into PlayPhase::Playing at tick 0.
+    let body0 = srv.arena_snapshot_body(0, None, [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    client.receive(1000, play::Packet { start: 1, tick: 0, body: body0 });
+    assert_eq!(client.phase(), PlayPhase::Playing);
+    assert!(client.scales_zoom_in_movement());
+
+    // 1. Sniper optical zoom cycles 0 -> 1 (2x) -> 2 (10x) -> 0 (1x) cleanly on online client!
+    client.update_local_zoom(true, false, false, false);
+    assert_eq!(client.local_zoom_level(), 1);
+    assert!(client.world().player().scoped && client.world().player().zoom_level == 1);
+    client.update_local_zoom(true, false, false, false);
+    assert_eq!(client.local_zoom_level(), 2);
+    assert!(client.world().player().scoped && client.world().player().zoom_level == 2);
+
+    // 2. Prediction parity while scoped at 10x: pre-scaled guest Movement must NOT double-scale!
+    let mut history = ShotHistory::default();
+    let base_yaw = srv.world.bipeds[0].yaw;
+    let raw_yaw = 0.80f32;
+    let scaled_cv = ControlValues { look_yaw: raw_yaw * (0.011 / 0.068), ..ControlValues::default() };
+    let mut mv_zoom = play::Movement::from(scaled_cv);
+    mv_zoom.sensitivity = 5;
+    let _ = client.step(1033, mv_zoom);
+    let pred_yaw = client.presentation_seat(0, 1033).yaw;
+    let mut z_inputs = [play::Movement::default(); MAX_PLAYERS];
+    z_inputs[0] = mv_zoom;
+    srv.advance_arena_with_history(0, &z_inputs, 0b111, &mut history, [0; MAX_PLAYERS]).unwrap();
+    let srv_yaw = srv.world.bipeds[0].yaw;
+    assert!(
+        (pred_yaw - srv_yaw).abs() < 1e-4 && (srv_yaw - base_yaw).abs() > 0.005,
+        "10x zoomed guest prediction ({pred_yaw}) must match authoritative server ({srv_yaw}) with zero double-scaling!"
+    );
+
+    // Cycle 2 -> 0, then verify swap / melee / reload descope cleanly.
+    client.update_local_zoom(true, false, false, false);
+    assert_eq!(client.local_zoom_level(), 0);
+    client.update_local_zoom(true, false, false, false);
+    assert_eq!(client.local_zoom_level(), 1);
+    client.update_local_zoom(false, true, false, false);
+    assert_eq!(client.local_zoom_level(), 0, "Melee must descope online");
+    assert!(!client.world().player().scoped);
+
+    // 3. Scorpion Left Tread (`SeatRole::Gunner`) must allow handheld firing, grenades, AND CTF flag carry!
+    let si = srv.world.vehicles.iter().position(|v| v.active && v.kind == VehicleKind::Scorpion).unwrap();
+    srv.world.vehicles[si].pos = [0.0, 0.0, 0.1];
+    srv.world.bipeds[2].pos = [0.0, 0.0, 0.1];
+    assert!(srv.world.enter_nearest_vehicle(2)); // Driver
+    srv.world.bipeds[0].pos = [0.5, 0.5, 0.1];
+    assert!(srv.world.enter_nearest_vehicle(0)); // Left Tread (SeatRole::Gunner)
+    assert_eq!(srv.world.biped_vehicle(0), Some((si, SeatRole::Gunner)));
+    assert!(srv.world.seat_allows_handheld_weapons(0), "Scorpion Left Tread must allow handheld weapons & flag carry");
+
+    // Seat 0 fires Sniper Rifle from Scorpion Left Tread online!
+    let ammo_before = srv.world.bipeds[0].weapons[0].mag_ammo;
+    let mut inputs = [play::Movement::default(); MAX_PLAYERS];
+    inputs[0].fire = true;
+    srv.advance_arena_with_history(1, &inputs, 0b111, &mut history, [0; MAX_PLAYERS]).unwrap();
+    assert_eq!(
+        srv.world.bipeds[0].weapons[0].mag_ammo,
+        ammo_before - 1,
+        "Scorpion Left Tread passenger must fire handheld weapon online!"
+    );
+
+    // Seat 0 carries Blue flag on Scorpion Left Tread without dropping it!
+    srv.world.mp_objective.flags[1].state = halo_net::play::objective::FLAG_CARRIED;
+    srv.world.mp_objective.flags[1].carrier = 0;
+    srv.advance_arena_with_history(2, &[play::Movement::default(); MAX_PLAYERS], 0b111, &mut history, [0; MAX_PLAYERS]).unwrap();
+    assert_eq!(
+        srv.world.mp_objective.is_carrying_flag(0),
+        Some(1),
+        "Scorpion Left Tread passenger must keep carrying CTF flag (parity with Right Tread & Warthog Passenger)!"
+    );
+
+    // 4. Offline Local Practice parity: player in Warthog Passenger or Scorpion Tread can scope & fire!
+    let mut w_off = World::new([0.0, 0.0, 0.0], 0.0);
+    w_off.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 48 };
+    w_off.bipeds[0].active_weapon = 0;
+    let wi = w_off.spawn_vehicle(VehicleKind::Warthog, [0.0, 0.0, 0.0], 0.0).unwrap();
+    w_off.vehicles[wi].seats[2] = 0; // Seat player in Warthog Passenger
+    assert_eq!(w_off.biped_vehicle(0), Some((wi, SeatRole::Passenger)));
+    let col_empty = CollisionWorld::EMPTY;
+    w_off.tick_controls_world(ControlValues { scope_zoom: true, ..ControlValues::default() }, col_empty);
+    assert_eq!(w_off.bipeds[0].zoom_level, 1, "Offline Warthog Passenger must be able to 2x scope Pistol!");
+    w_off.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col_empty);
+    assert_eq!(w_off.bipeds[0].weapons[0].mag_ammo, 11, "Offline Warthog Passenger must be able to fire handheld weapon!");
+}
+
+#[test]
+fn online_vs_offline_vehicle_kills_camo_bots_hud_timers_teleport_and_koth_mvp_parity() {
+    extern crate std;
+    use halo_net::lobby::{LoadTicket, Map, Rules, Seat};
+    use halo_net::play::{self, Driver};
+    use crate::vehicle::{SeatRole, VehicleKind};
+
+    let tris = floor();
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    rules.mode = pack_format::campaign::MpMode::KingOfTheHill;
+    rules.score_limit = 60;
+    let ticket_srv = LoadTicket {
+        session: 402, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules, digest: 0x4242,
+    };
+    let ticket_cli = LoadTicket { seat: Seat::Guest, ..ticket_srv };
+
+    let mut w_srv = World::new([0.0; 3], 0.0);
+    let mut w_cli = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(
+        &mut w_srv, rules, 3, 0, 0, true,
+        [at(-10.0), at(0.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let cli_duel = Duel::start_rows_inner(
+        &mut w_cli, rules, 3, 0, 0, true,
+        [at(-10.0), at(0.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+
+    // Register a teleporter pair on both server & client worlds (mirrors Blood Gulch / Chill Out).
+    let tp = crate::Teleporter {
+        active: true,
+        from_pos: [-10.0, 0.0, 0.0],
+        from_yaw: 0.0,
+        to_pos: [12.0, 0.0, 0.0],
+        to_yaw: 0.0,
+    };
+    srv.world.teleporters[0] = tp;
+    srv.world.teleporter_count = 1;
+    cli_duel.world.teleporters[0] = tp;
+    cli_duel.world.teleporter_count = 1;
+    let mut client = PreparedDuel { duel: cli_duel, ticket: ticket_cli }.into_network();
+    client.enable_dedicated_starts();
+
+    // 1. Backfill bot Active Camo stealth parity (`sample_bot_movement`)
+    srv.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+    srv.world.bipeds[0].yaw = 0.0;
+    srv.world.bipeds[1].pos = [12.0, 0.0, 0.0];
+    srv.world.bipeds[1].active_camo_ticks = 900;
+    srv.world.bipeds[1].fire_anim_ticks = 0;
+    srv.world.bipeds[2].health = 0.0; // hide seat 2 so seat 1 is sole enemy
+    let mut nav_cache = -1i16;
+    let mv_cloaked = srv.sample_bot_movement(0, &[], &mut nav_cache, 4);
+    assert!(!mv_cloaked.fire, "Backfill bot must NOT shoot cloaked enemy at 12 wu!");
+    srv.world.bipeds[1].fire_anim_ticks = 4;
+    let mv_firing = srv.sample_bot_movement(0, &[], &mut nav_cache, 4);
+    assert!(mv_firing.fire, "Backfill bot must engage cloaked enemy once they fire!");
+    srv.world.bipeds[1].active_camo_ticks = 0;
+    srv.world.bipeds[2].health = 75.0;
+
+    // 2. Scorpion 90mm cannon kill must credit KILL_CAUSE_ROCKET (NOT SPLATTER!), while roadkill credits SPLATTER!
+    let si = srv.world.vehicles.iter().position(|v| v.active && v.kind == VehicleKind::Scorpion).unwrap();
+    let bi = srv.world.vehicles.iter().position(|v| v.active && v.kind == VehicleKind::Banshee).unwrap();
+    srv.world.vehicles[si].pos = [-4.0, -6.0, 0.1];
+    srv.world.vehicles[bi].pos = [4.0, -6.0, 0.3];
+    srv.world.bipeds[1].pos = [-4.0, -6.0, 0.1];
+    assert!(srv.world.enter_nearest_vehicle(1)); // Seat 1 drives Scorpion
+    srv.world.bipeds[2].pos = [4.0, -6.0, 0.3];
+    assert!(srv.world.enter_nearest_vehicle(2)); // Seat 2 pilots Banshee
+    assert_eq!(srv.world.biped_vehicle(1), Some((si, SeatRole::Driver)));
+    assert_eq!(srv.world.biped_vehicle(2), Some((bi, SeatRole::Driver)));
+
+    // Simulate a 90mm shell kill by seat 1 (no KILL_FLAG_SPLATTER) -> KILL_CAUSE_ROCKET, splatter_kills stays 0!
+    let col_empty = CollisionWorld::EMPTY;
+    srv.world.bipeds[0].pos = [2.0, -6.0, 0.0];
+    srv.world.bipeds[0].shield = 0.0;
+    srv.world.bipeds[0].health = 0.0;
+    srv.world.bipeds[0].last_hit_flags = 0;
+    srv.world.record_kill_and_blood(1, 0, col_empty);
+    assert_eq!(srv.world.bipeds[1].splatter_kills, 0, "Scorpion 90mm kill must NOT increment splatter_kills!");
+    assert_eq!(srv.world.mp_kill_feed[0].cause, crate::KILL_CAUSE_ROCKET, "Scorpion 90mm kill must show ROCKET, not SPLATTER!");
+
+    // Restore seat 0, now test genuine roadkill splatter flag -> KILL_CAUSE_SPLATTER + splatter_kills == 1!
+    srv.world.bipeds[0].health = 0.0;
+    srv.world.bipeds[0].last_hit_flags = play::KILL_FLAG_SPLATTER;
+    srv.world.record_kill_and_blood(1, 0, col_empty);
+    assert_eq!(srv.world.bipeds[1].splatter_kills, 1, "Genuine splatter must increment splatter_kills");
+    assert_eq!(srv.world.mp_kill_feed[0].cause, crate::KILL_CAUSE_SPLATTER);
+    srv.world.bipeds[0].health = 75.0;
+    srv.world.bipeds[0].shield = 75.0;
+    srv.world.bipeds[0].pos = [0.0, 4.0, 0.0];
+    srv.world.bipeds[0].active_camo_ticks = 1350;
+
+    // 3. Online client replica sync: Scorpion [90MM RELOADING], Banshee FuelRodFire + [FUEL ROD...],
+    //    Active Camo 30 Hz drain rate (2 ticks per 15 Hz snap), and Teleporter blue flash + SFX!
+    let b0 = srv.arena_snapshot_body(0, None, [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    client.receive(1000, play::Packet { start: 1, tick: 0, body: b0 });
+    assert_eq!(client.world().bipeds[0].active_camo_ticks, 1350);
+
+    // Tick 0 & 1: Scorpion fires 90mm, Banshee fires Fuel Rod, and Seat 0 steps onto teleporter!
+    let mut history = ShotHistory::default();
+    srv.world.bipeds[0].pos = [-10.0, 0.0, 0.0];
+    let mut inputs = [play::Movement::default(); MAX_PLAYERS];
+    inputs[1].fire = true;          // Scorpion 90mm
+    inputs[2].throw_grenade = true; // Banshee Fuel Rod
+    srv.advance_arena_with_history(0, &inputs, 0b111, &mut history, [0; MAX_PLAYERS]).unwrap();
+    srv.advance_arena_with_history(1, &[play::Movement::default(); MAX_PLAYERS], 0b111, &mut history, [0; MAX_PLAYERS]).unwrap();
+
+    let b2 = srv.arena_snapshot_body(0, Some(1), [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    client.receive(1066, play::Packet { start: 1, tick: 2, body: b2 });
+
+    assert_eq!(
+        client.world().bipeds[0].active_camo_ticks, 1348,
+        "Active Camo client HUD bar must drain by 2 ticks per 15 Hz snapshot (30 Hz real-time parity!)"
+    );
+    assert!(
+        client.world().vehicles[si].boost_cooldown >= 100,
+        "Scorpion 90mm shot must populate client boost_cooldown for [RELOADING] HUD + amber reticle (got {})",
+        client.world().vehicles[si].boost_cooldown
+    );
+    assert!(
+        client.world().vehicles[bi].boost_cooldown >= 40,
+        "Banshee Fuel Rod shot must populate client boost_cooldown for [FUEL ROD...] HUD (got {})",
+        client.world().vehicles[bi].boost_cooldown
+    );
+    let audio_ids: std::vec::Vec<_> = client.world().audio_queue.slice().iter().map(|e| e.sound_id).collect();
+    assert!(
+        audio_ids.contains(&pack_format::SoundId::FuelRodFire),
+        "Banshee Fuel Rod shot must emit FuelRodFire audio on online client! Got {:?}",
+        audio_ids
+    );
+    assert_eq!(
+        client.world().teleport_flash_ticks, 26,
+        "Local teleporter warp must trigger 26-tick cyan screen flash on online client!"
+    );
+    assert!(
+        audio_ids.contains(&pack_format::SoundId::TeleporterActivate),
+        "Local teleporter warp must emit TeleporterActivate audio on online client! Got {:?}",
+        audio_ids
+    );
+
+    // 4. KotH MVP Accolade parity: highest hill_seconds wins ACCOLADE_MVP over higher kills!
+    srv.world.bipeds[0].kills = 12;
+    srv.world.bipeds[1].kills = 3;
+    srv.world.mp_objective.hill_seconds[0] = 5;
+    srv.world.mp_objective.hill_seconds[1] = 45;
+    let accolades = srv.compute_accolades(1);
+    assert_eq!(
+        accolades[1],
+        halo_net::lobby::ACCOLADE_MVP,
+        "In King of the Hill, top hill_seconds (45s) must win ACCOLADE_MVP over higher slayer kills!"
+    );
+}

@@ -189,6 +189,7 @@ pub struct NetworkDuel<'a> {
     last_effect: Option<u16>,
     particle_frames: u8,
     pred: PredActions,
+    local_zoom_level: u8,
     stats: NetStats,
 }
 
@@ -223,6 +224,7 @@ impl<'a> PreparedDuel<'a> {
             lead_floor: LEAD, clean_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             pred: PredActions::default(),
+            local_zoom_level: 0,
             stats: NetStats { lead_min: u8::MAX, ..NetStats::default() },
             result: None, arena_result: None, result_acked: false, last_result_tx: None,
         }
@@ -493,10 +495,11 @@ impl Driver for NetworkDuel<'_> {
                     }
                 }
                 self.duel.items.restore(self.duel.world, &pickups);
-                self.flights.restore_arena(self.duel.world, tick, &projectiles);
                 self.duel.world.restore_arena_vehicles(&vehicles);
+                self.flights.restore_arena(self.duel.world, tick, &projectiles);
                 self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
                 self.duel.world.apply_wire_objective(first, objective);
+                self.sync_local_zoom();
                 for event in effects.unseen(&mut self.last_effect) {
                     self.duel.world.replay_impact(event);
                 }
@@ -543,12 +546,16 @@ impl Driver for NetworkDuel<'_> {
             let glass_len = self.duel.world.broken_glass_count as usize;
             let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
             let w = &mut *self.duel.world;
+            w.teleport_flash_ticks = w.teleport_flash_ticks.saturating_sub(1);
             w.step_reticle_hover_name(col);
             let local = if w.bipeds[w.player_index].health > 0. {
                 w.step_local_viewmodel();
                 local
             } else {
                 self.pred.reset_actions();
+                self.local_zoom_level = 0;
+                w.bipeds[w.player_index].zoom_level = 0;
+                w.bipeds[w.player_index].scoped = false;
                 Movement::default()
             };
             if self.arena_mode && self.dedicated {
@@ -667,6 +674,67 @@ impl NetworkDuel<'_> {
         s
     }
 
+    /// Current client-side optical zoom stage (`0` = 1x, `1` = 2x, `2` = 10x).
+    pub fn local_zoom_level(&self) -> u8 {
+        self.local_zoom_level
+    }
+
+    /// Guest/dedicated clients pre-scale `Movement` look axes by Halo's zoom ratio
+    /// because the authoritative server holds `zoom_level = 0`. Local Host applies
+    /// `zoom_level` directly inside `Biped::apply_look`.
+    pub fn scales_zoom_in_movement(&self) -> bool {
+        self.ticket.seat == Seat::Guest
+    }
+
+    /// Apply local `[SELECT]` scope toggle and Offline-identical descope rules
+    /// (death, weapon swap, reload, melee, flag carry, non-scopeable weapon, or
+    /// Driver/LAAG vehicle seat) directly to the local player's `Biped` for FOV,
+    /// FP weapon hiding, HUD scope vignette, and long-range hover nametags.
+    pub fn update_local_zoom(&mut self, toggle: bool, melee: bool, reload: bool, swap: bool) {
+        let lseat = self.local_seat();
+        let w = &mut *self.duel.world;
+        if self.phase != PlayPhase::Playing || lseat >= w.bipeds.len() {
+            self.local_zoom_level = 0;
+            if lseat < w.bipeds.len() {
+                w.bipeds[lseat].zoom_level = 0;
+                w.bipeds[lseat].scoped = false;
+            }
+            return;
+        }
+        let carrying_flag = w.mp_objective.is_carrying_flag(lseat).is_some();
+        let can_scope = w.bipeds[lseat].active
+            && w.bipeds[lseat].health > 0.0
+            && !w.fp_weapon.unarmed
+            && !carrying_flag
+            && w.seat_allows_handheld_weapons(lseat);
+        if !can_scope || melee || reload || swap {
+            self.local_zoom_level = 0;
+            w.bipeds[lseat].zoom_level = 0;
+            w.bipeds[lseat].scoped = false;
+            return;
+        }
+        let b = &mut w.bipeds[lseat];
+        let kind = b.weapons[(b.active_weapon as usize).min(1)].kind;
+        let max_zoom: u8 = match kind {
+            crate::WeaponKind::SniperRifle => 2,
+            crate::WeaponKind::Pistol | crate::WeaponKind::RocketLauncher => 1,
+            _ => 0,
+        };
+        if max_zoom == 0 {
+            self.local_zoom_level = 0;
+        } else if toggle {
+            self.local_zoom_level = (self.local_zoom_level + 1) % (max_zoom + 1);
+        } else if self.local_zoom_level > max_zoom {
+            self.local_zoom_level = 0;
+        }
+        b.zoom_level = self.local_zoom_level;
+        b.scoped = self.local_zoom_level > 0;
+    }
+
+    fn sync_local_zoom(&mut self) {
+        self.update_local_zoom(false, false, false, false);
+    }
+
     /// Immediate zero-latency local visual/audio feedback for dedicated arena combat actions
     /// (fire, grenade throw, melee, weapon swap, reload, grenade switch).
     /// Authoritative damage, ammo, cooldowns, and spawns remain 100% server-controlled;
@@ -677,11 +745,9 @@ impl NetworkDuel<'_> {
         if lseat >= w.bipeds.len() || w.bipeds[lseat].health <= 0. || w.fp_weapon.unarmed {
             return;
         }
-        // Drivers and LAAG gunners do not fire/reload/swap handheld weapons.
-        if matches!(
-            w.biped_vehicle(lseat),
-            Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
-        ) {
+        // Drivers and Warthog LAAG gunners do not fire/reload/swap handheld weapons;
+        // Warthog passengers and Scorpion left/right tread riders do!
+        if !w.seat_allows_handheld_weapons(lseat) {
             return;
         }
         let b = w.bipeds[lseat];
@@ -1072,16 +1138,31 @@ impl NetworkDuel<'_> {
             let mut kflags = if is_suicide { 0 } else { killer_flags[k_idx] };
             let cause = if is_suicide {
                 crate::KILL_CAUSE_UNKNOWN
+            } else if (kflags & halo_net::play::KILL_FLAG_SPLATTER) != 0 {
+                crate::KILL_CAUSE_SPLATTER
             } else if (kflags & halo_net::play::KILL_FLAG_STICKY) != 0 {
                 crate::KILL_CAUSE_GRENADE
-            } else if let Some((_vi, seat)) = w.biped_vehicle(k_idx) {
-                match seat {
-                    crate::vehicle::SeatRole::Gunner => crate::KILL_CAUSE_TURRET,
-                    crate::vehicle::SeatRole::Passenger => killer_weapon[k_idx],
-                    crate::vehicle::SeatRole::Driver => {
+            } else if let Some((vi, seat)) = w.biped_vehicle(k_idx) {
+                match (w.vehicles[vi].kind, seat) {
+                    (crate::vehicle::VehicleKind::Warthog, crate::vehicle::SeatRole::Gunner) => {
+                        crate::KILL_CAUSE_TURRET
+                    }
+                    (crate::vehicle::VehicleKind::Scorpion, crate::vehicle::SeatRole::Driver) => {
+                        crate::KILL_CAUSE_ROCKET
+                    }
+                    (
+                        crate::vehicle::VehicleKind::Banshee | crate::vehicle::VehicleKind::Ghost,
+                        crate::vehicle::SeatRole::Driver,
+                    ) => crate::KILL_CAUSE_TURRET,
+                    (_, crate::vehicle::SeatRole::Passenger)
+                    | (crate::vehicle::VehicleKind::Scorpion, crate::vehicle::SeatRole::Gunner) => {
+                        killer_weapon[k_idx]
+                    }
+                    (_, crate::vehicle::SeatRole::Driver) => {
                         kflags |= halo_net::play::KILL_FLAG_SPLATTER;
                         crate::KILL_CAUSE_SPLATTER
                     }
+                    _ => crate::KILL_CAUSE_TURRET,
                 }
             } else if killer_melee[k_idx] || w.bipeds[k_idx].melee_cooldown >= 14 {
                 crate::KILL_CAUSE_MELEE
@@ -1197,12 +1278,18 @@ impl NetworkDuel<'_> {
         let glass = w.broken_glass;
         let glass_len = w.broken_glass_count as usize;
         let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
+        let camo_step = tick.wrapping_sub(w.tick_count).clamp(1, 4) as u16;
+        let mut teleports = [(false, [0.0f32; 3], [0.0f32; 3]); 2];
         for (i, p) in players.into_iter().enumerate() {
             let previous = self.duel.humans[i].shots;
             let b = &mut w.bipeds[i];
+            let prev_pos = b.pos;
             let (hp, shield) = (b.health, b.shield);
             let old = b.weapons[b.active_weapon as usize].kind;
             let respawned = p.health > 0. && (hp <= 0. || b.deaths != p.deaths);
+            if !first && !respawned && hp > 0.0 && p.health > 0.0 {
+                teleports[i] = (true, prev_pos, p.position);
+            }
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
@@ -1228,14 +1315,19 @@ impl NetworkDuel<'_> {
                 local_hit_now |= hit;
                 if respawned || p.health <= 0. {
                     self.pending = Movement::default();
+                    self.local_zoom_level = 0;
                     if respawned {
                         w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
                         w.last_damage_ticks = 0;
                     }
                 } else {
-                    if current != old { w.fp_weapon.on_weapon_swap(old, current); }
+                    if current != old {
+                        self.local_zoom_level = 0;
+                        w.fp_weapon.on_weapon_swap(old, current);
+                    }
                     if fired && current == shot_kind { w.fp_weapon.on_fire(current); }
                     if reloading {
+                        self.local_zoom_level = 0;
                         if current == crate::WeaponKind::Shotgun {
                             if p.reload_timer <= 12 {
                                 w.fp_weapon.on_shotgun_shell();
@@ -1271,7 +1363,11 @@ impl NetworkDuel<'_> {
             b.shield_depleted_ticks = p.shield_depleted_ticks;
             b.active_camo_ticks = if p.camo_active {
                 if i == w.player_index {
-                    if b.active_camo_ticks > 1 { b.active_camo_ticks.saturating_sub(1).max(1) } else { 1350 }
+                    if b.active_camo_ticks > 1 {
+                        b.active_camo_ticks.saturating_sub(camo_step).max(1)
+                    } else {
+                        1350
+                    }
                 } else {
                     120
                 }
@@ -1358,6 +1454,11 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
         }
+        for (i, &(check, prev_pos, new_pos)) in teleports.iter().enumerate() {
+            if check {
+                detect_client_teleport(w, i, prev_pos, new_pos);
+            }
+        }
         if incoming { incoming_hit_from(w, 1 - w.player_index); }
         let local_seat = w.player_index;
         Self::emit_snapshot_kill_feed(
@@ -1385,6 +1486,7 @@ impl NetworkDuel<'_> {
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
         w.tick_count = tick;
+        self.sync_local_zoom();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1422,6 +1524,8 @@ impl NetworkDuel<'_> {
         let glass = w.broken_glass;
         let glass_len = w.broken_glass_count as usize;
         let col = self.duel.col.with_broken_glass(&glass[..glass_len]);
+        let camo_step = tick.wrapping_sub(w.tick_count).clamp(1, 4) as u16;
+        let mut teleports = [(false, [0.0f32; 3], [0.0f32; 3]); MAX_PLAYERS];
         for i in 0..player_count {
             let active = (active_mask & (1 << i)) != 0;
             let p = if i == local_seat {
@@ -1441,9 +1545,13 @@ impl NetworkDuel<'_> {
                 continue;
             }
             b.active = true;
+            let prev_pos = b.pos;
             let (hp, shield) = (b.health, b.shield);
             let old = b.weapons[b.active_weapon as usize].kind;
             let respawned = p.health > 0. && (hp <= 0. || b.deaths != p.deaths);
+            if !first && !respawned && hp > 0.0 && p.health > 0.0 {
+                teleports[i] = (true, prev_pos, p.position);
+            }
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
@@ -1493,12 +1601,14 @@ impl NetworkDuel<'_> {
                 if respawned || p.health <= 0. {
                     self.pending = Movement::default();
                     self.pred.reset_actions();
+                    self.local_zoom_level = 0;
                     if respawned {
                         w.fp_weapon = crate::fp_weapon::FpWeaponController::new(current);
                         w.last_damage_ticks = 0;
                     }
                 } else {
                     if current != old {
+                        self.local_zoom_level = 0;
                         if self.pred.unacked_swap.is_some_and(|(slot, _)| slot == p.inventory.active) {
                             self.pred.unacked_swap = None;
                         } else {
@@ -1518,6 +1628,7 @@ impl NetworkDuel<'_> {
                         }
                     }
                     if reloading {
+                        self.local_zoom_level = 0;
                         if current == crate::WeaponKind::Shotgun {
                             if p.reload_timer <= 12 {
                                 // Shell-by-shell insert loop: always restart 12f shell clip & play SFX!
@@ -1584,7 +1695,11 @@ impl NetworkDuel<'_> {
             b.shield_depleted_ticks = p.shield_depleted_ticks;
             b.active_camo_ticks = if p.camo_active {
                 if i == w.player_index {
-                    if b.active_camo_ticks > 1 { b.active_camo_ticks.saturating_sub(1).max(1) } else { 1350 }
+                    if b.active_camo_ticks > 1 {
+                        b.active_camo_ticks.saturating_sub(camo_step).max(1)
+                    } else {
+                        1350
+                    }
                 } else {
                     120
                 }
@@ -1678,6 +1793,11 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
         }
+        for (i, &(check, prev_pos, new_pos)) in teleports[..player_count].iter().enumerate() {
+            if check {
+                detect_client_teleport(w, i, prev_pos, new_pos);
+            }
+        }
         // Only point directional indicator when the local player actually took damage.
         if (local.health < local_prev_hp || local.shield < local_prev_sh) && local.respawn.is_none() {
             if let Some(attacker) = incoming_attacker {
@@ -1716,6 +1836,58 @@ impl NetworkDuel<'_> {
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
         w.tick_count = tick;
+        self.sync_local_zoom();
+    }
+}
+
+/// Detect when a live biped warped through a map teleporter between consecutive 15 Hz
+/// snapshots and play the matching local 2D cyan flash + audio / remote 3D audio + FX.
+fn detect_client_teleport(w: &mut World, seat: usize, prev_pos: [f32; 3], new_pos: [f32; 3]) {
+    let tc = (w.teleporter_count as usize).min(crate::MAX_TELEPORTERS);
+    if tc == 0 || w.biped_vehicle(seat).is_some() {
+        return;
+    }
+    let dx = new_pos[0] - prev_pos[0];
+    let dy = new_pos[1] - prev_pos[1];
+    let dz = new_pos[2] - prev_pos[2];
+    if dx * dx + dy * dy + dz * dz < 5.5 * 5.5 {
+        return;
+    }
+    for ti in 0..tc {
+        let tp = w.teleporters[ti];
+        if !tp.active {
+            continue;
+        }
+        let ex = new_pos[0] - tp.to_pos[0];
+        let ey = new_pos[1] - tp.to_pos[1];
+        let ez = new_pos[2] - tp.to_pos[2];
+        if ex * ex + ey * ey <= 2.4 * 2.4 && ez.abs() <= 2.4 {
+            if seat == w.player_index {
+                w.teleport_flash_ticks = 26;
+                w.audio_queue.push_2d(pack_format::SoundId::TeleporterActivate, 0.95);
+            } else {
+                w.audio_queue.push_3d(pack_format::SoundId::TeleporterActivate, new_pos, 0.80);
+            }
+            for k in 0..6 {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = crate::sim_sin_cos(ang);
+                w.spawn_particle(
+                    [tp.from_pos[0], tp.from_pos[1], tp.from_pos[2] + 0.5],
+                    [ca * 1.6, sa * 1.6, 1.3],
+                    0xE858_FF58,
+                    0.14,
+                    12,
+                );
+                w.spawn_particle(
+                    [new_pos[0], new_pos[1], new_pos[2] + 0.5],
+                    [ca * 1.8, sa * 1.8, 1.5],
+                    0xF078_FF78,
+                    0.16,
+                    14,
+                );
+            }
+            break;
+        }
     }
 }
 
@@ -1759,6 +1931,10 @@ impl NetworkDuel<'_> {
         let pending = self.next_input.wrapping_sub(base);
         if pending > self.lead + SLACK { return p; }
         let mut b = *self.duel.player_seat(seat_idx);
+        // `self.history` look axes are already pre-scaled by the local zoom ratio on guests,
+        // matching the authoritative server (`zoom_level = 0`, look_scale = 0.068).
+        b.zoom_level = 0;
+        b.scoped = false;
         let w = self.world();
         let in_veh = w.biped_vehicle(seat_idx);
         let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);

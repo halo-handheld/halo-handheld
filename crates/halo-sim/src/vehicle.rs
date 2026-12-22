@@ -595,6 +595,18 @@ impl World {
         None
     }
 
+    /// True when `bi` can aim, fire, scope, throw grenades, or carry a CTF flag
+    /// (on foot, Warthog passenger, or Scorpion left/right tread passenger).
+    /// False for any Driver seat and for the Warthog rear LAAG turret Gunner.
+    pub fn seat_allows_handheld_weapons(&self, bi: usize) -> bool {
+        match self.biped_vehicle(bi) {
+            None => true,
+            Some((_, SeatRole::Passenger)) => true,
+            Some((vi, SeatRole::Gunner)) => self.vehicles[vi].kind == VehicleKind::Scorpion,
+            Some((_, SeatRole::Driver)) => false,
+        }
+    }
+
     /// Index of nearest flipped Warthog within `2.75 wu` of biped `bi` ("Press [Use] to flip Warthog").
     pub fn near_flippable_warthog(&self, bi: usize) -> Option<usize> {
         if bi >= MAX_BIPEDS || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
@@ -1376,7 +1388,10 @@ impl World {
             ARENA_VEHICLES, EMPTY_SEAT, KIND_BANSHEE, KIND_GHOST, KIND_SCORPION,
         };
         for i in 0..ARENA_VEHICLES {
-            let prev_firing = self.vehicles[i].active && self.vehicles[i].fire_cooldown > 0;
+            let prev_active = self.vehicles[i].active;
+            let prev_kind = self.vehicles[i].kind;
+            let prev_firing = prev_active && self.vehicles[i].fire_cooldown > 0;
+            let prev_boost = if prev_active { self.vehicles[i].boost_cooldown } else { 0 };
             let Some(sv) = snap.0[i] else {
                 self.vehicles[i] = Vehicle::EMPTY;
                 continue;
@@ -1423,6 +1438,11 @@ impl World {
             v.engine_rpm = sv.engine_rpm as f32 / 255.0;
             v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
             v.fire_cooldown = if sv.firing { 2 } else { 0 };
+            v.boost_cooldown = if prev_active && prev_kind == kind {
+                prev_boost.saturating_sub(2)
+            } else {
+                0
+            };
             v.on_ground = kind != VehicleKind::Banshee || sv.pos[2] < 1.2;
 
             if sv.firing && !prev_firing {
@@ -1433,6 +1453,7 @@ impl World {
                         self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
                     }
                     VehicleKind::Scorpion => {
+                        v.boost_cooldown = 105; // 3.5s 90mm tank cannon reload indicator on client HUD
                         let pivot = v.local_to_world([-0.70, 0.0, 1.25]);
                         self.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, pivot, 0.98);
                         self.spawn_particle(pivot, [0.0, 0.0, 0.25], 0xF058_B8FF, 0.28, 8);
@@ -2193,6 +2214,7 @@ impl World {
                     self.bipeds[bi].apply_damage(160.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
                         let killer = drv.unwrap_or(self.player_index);
+                        self.bipeds[bi].last_hit_flags |= halo_net::play::KILL_FLAG_SPLATTER;
                         self.launch_explosive_death(bi, hog_c, 0.85, 1.15);
                         self.record_kill_and_blood(killer, bi, col);
                         self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, hog_c, 0.90);
@@ -2361,6 +2383,7 @@ impl World {
                     self.bipeds[bi].apply_damage(150.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
                         let killer = drv.unwrap_or(self.player_index);
+                        self.bipeds[bi].last_hit_flags |= halo_net::play::KILL_FLAG_SPLATTER;
                         self.record_kill_and_blood(killer, bi, col);
                     }
                     self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.4], 0xFF40_40FF, 0.08, 8);
@@ -2564,6 +2587,7 @@ impl World {
                     self.bipeds[bi].apply_damage(160.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
                         let killer = drv.unwrap_or(self.player_index);
+                        self.bipeds[bi].last_hit_flags |= halo_net::play::KILL_FLAG_SPLATTER;
                         self.launch_explosive_death(bi, v.pos, 0.85, 1.15);
                         self.record_kill_and_blood(killer, bi, col);
                         self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.90);
@@ -2791,6 +2815,7 @@ impl World {
                     self.bipeds[bi].apply_damage(200.0);
                     if was_alive && self.bipeds[bi].health <= 0.0 {
                         let killer = drv.unwrap_or(self.player_index);
+                        self.bipeds[bi].last_hit_flags |= halo_net::play::KILL_FLAG_SPLATTER;
                         self.launch_explosive_death(bi, v.pos, 0.65, 0.90);
                         self.record_kill_and_blood(killer, bi, col);
                         self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.95);

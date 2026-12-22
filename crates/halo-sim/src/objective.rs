@@ -479,10 +479,7 @@ impl World {
                     && (active_mask & (1u64 << ci)) != 0
                     && self.bipeds[ci].active
                     && self.bipeds[ci].health > 0.0;
-                let driving_or_gunning = matches!(
-                    self.biped_vehicle(ci),
-                    Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
-                );
+                let driving_or_gunning = !self.seat_allows_handheld_weapons(ci);
                 if !alive || driving_or_gunning {
                     self.drop_carried_flag(ci, col);
                 } else {
@@ -520,10 +517,7 @@ impl World {
             let team = (b.team as usize).min(1);
             let enemy_ft = 1 - team;
             let pos = b.pos;
-            let in_driver_gunner = matches!(
-                self.biped_vehicle(bi),
-                Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
-            );
+            let in_driver_gunner = !self.seat_allows_handheld_weapons(bi);
 
             // 2a. Touch own DROPPED flag -> instant return to base!
             if self.mp_objective.flags[team].state == FLAG_DROPPED {

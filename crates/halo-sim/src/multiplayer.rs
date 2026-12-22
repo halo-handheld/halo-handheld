@@ -942,6 +942,11 @@ impl<'a> Duel<'a> {
             let dy = them.pos[1] - me.pos[1];
             let dz = them.pos[2] - me.pos[2];
             let d2 = dx * dx + dy * dy + dz * dz;
+            // Respect Active Camo stealth identically to Offline bots: cloaked targets
+            // stay hidden beyond close bump range (`3.5 wu`) unless actively firing.
+            if them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 && d2 > 3.5 * 3.5 {
+                continue;
+            }
             let vis = collision::has_line_of_sight(me.eye_pos(), them.eye_pos(), col);
             let better = match best_target {
                 None => true,
@@ -1105,16 +1110,31 @@ impl<'a> Duel<'a> {
         if n == 0 {
             return out;
         }
-        // 1. MVP: top kills (tie-break fewest deaths, then winner seat)
+        // 1. MVP: top objective score in KotH (`hill_seconds`), else top kills (tie-break fewest deaths)
+        let is_koth = self.world.mp_config.mode == MpMode::KingOfTheHill;
         let mut mvp = (winner as usize).min(n - 1);
         for i in 0..n {
             let a = &self.world.bipeds[i];
             let b = &self.world.bipeds[mvp];
-            if a.kills > b.kills || (a.kills == b.kills && a.deaths < b.deaths) {
+            let better = if is_koth {
+                let ah = self.world.mp_objective.hill_seconds[i];
+                let bh = self.world.mp_objective.hill_seconds[mvp];
+                ah > bh
+                    || (ah == bh && a.kills > b.kills)
+                    || (ah == bh && a.kills == b.kills && a.deaths < b.deaths)
+            } else {
+                a.kills > b.kills || (a.kills == b.kills && a.deaths < b.deaths)
+            };
+            if better {
                 mvp = i;
             }
         }
-        if self.world.bipeds[mvp].kills > 0 {
+        let mvp_earned = if is_koth {
+            self.world.mp_objective.hill_seconds[mvp] > 0 || self.world.bipeds[mvp].kills > 0
+        } else {
+            self.world.bipeds[mvp].kills > 0
+        };
+        if mvp_earned {
             out[mvp] = ACCOLADE_MVP;
         }
         // 2. Specialty awards for remaining seats (never overwrite MVP)
@@ -1196,6 +1216,7 @@ impl<'a> Duel<'a> {
         w.last_shot_hit = false;
         w.aim_assist_active = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
+        w.teleport_flash_ticks = w.teleport_flash_ticks.saturating_sub(1);
         let mut facing = [(0.0f32, 0.0f32); MAX_PLAYERS];
         let mut fire_flags = [false; MAX_PLAYERS];
         let mut use_flags = [false; MAX_PLAYERS];
@@ -1265,14 +1286,13 @@ impl<'a> Duel<'a> {
                 b.grenade_cd = b.grenade_cd.saturating_sub(1);
                 continue;
             }
-            // Drivers & LAAG gunners control vehicle weapons only; Warthog passengers can shoot & throw grenades!
-            if matches!(
-                in_veh,
-                Some((_, crate::vehicle::SeatRole::Driver | crate::vehicle::SeatRole::Gunner))
-            ) {
-                b.grenade_cd = b.grenade_cd.saturating_sub(1);
+            // Drivers & Warthog LAAG gunners control vehicle weapons only;
+            // Warthog passengers and Scorpion left/right tread riders can shoot & throw grenades!
+            if !w.seat_allows_handheld_weapons(i) {
+                w.bipeds[i].grenade_cd = w.bipeds[i].grenade_cd.saturating_sub(1);
                 continue;
             }
+            let b = &mut w.bipeds[i];
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
             let carrying_flag = w.mp_objective.is_carrying_flag(i).is_some();

@@ -170,13 +170,30 @@ impl History {
                 || (matches!(kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
                     && f.remaining <= p.fuse_ticks
                     && (0..3).all(|k| (p.pos[k] - f.position[k]).abs() < 2.5));
-            if adjacent && p.active && p.kind == kind && p.owner_biped == owner && same_flight {
+            let is_existing = adjacent && p.active && p.kind == kind && p.owner_biped == owner && same_flight;
+            if is_existing {
                 self.0[i] = Some(p.pos);
             }
             *p = Projectile {
                 active: true, kind, owner_biped: owner, pos: f.position, vel: f.velocity,
                 fuse_ticks: f.remaining, ..Projectile::EMPTY
             };
+            // Sync Banshee secondary Fuel Rod 3D audio + 1.5s HUD recharge bar on online clients.
+            if !is_existing && kind == ProjectileKind::FuelRod && f.remaining >= 110 {
+                let owner_idx = owner as usize;
+                if owner_idx == w.player_index {
+                    w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
+                } else {
+                    w.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, f.position, 0.96);
+                }
+                if owner_idx < crate::MAX_BIPEDS {
+                    if let Some((vi, crate::vehicle::SeatRole::Driver)) = w.biped_vehicle(owner_idx) {
+                        if w.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee {
+                            w.vehicles[vi].boost_cooldown = 45;
+                        }
+                    }
+                }
+            }
         }
     }
 
