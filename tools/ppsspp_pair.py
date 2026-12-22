@@ -46,7 +46,7 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         source = Path(installed) / 'packs'
         packs = games[0] / 'packs'
         shutil.copytree(source / 'ui', packs / 'ui', dirs_exist_ok=True)
-        for code in ('beavercreek', 'bloodgulch', 'hangemhigh', 'chillout'):
+        for code in ('beavercreek', 'bloodgulch', 'hangemhigh', 'chillout', 'wizard', 'damnation'):
             shutil.copytree(source / code, packs / code, dirs_exist_ok=True)
             cook(argparse.Namespace(map=code, bsp=0, props=False, shared=True,
                                     scripts=False, all=False), games[0])
@@ -438,7 +438,7 @@ def directory_check(args, repo, source, stick, emulator):
     game = stick / 'PSP/GAME/HALO'
     game.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / 'EBOOT.PBP', game)
-    maps = ['beavercreek', 'bloodgulch', 'hangemhigh', 'chillout']
+    maps = ['beavercreek', 'bloodgulch', 'hangemhigh', 'chillout', 'wizard', 'damnation']
     for code in ['ui', *maps]:
         shutil.copytree(source / 'packs' / code, game / 'packs' / code, dirs_exist_ok=True)
     for file in ('relay.txt', 'server.txt', 'favorites.txt', 'mp_trace.txt'):

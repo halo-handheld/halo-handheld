@@ -71,7 +71,7 @@ pub(super) const FILES: [&str; 3] = ["bsp0.hpak", "shared.hpak", "props.hpak"];
 pub(super) fn install(root: Option<PathBuf>) {
     card(|c| {
         *c = Card::default();
-        for code in ["beavercreek", "bloodgulch", "hangemhigh", "chillout"] {
+        for code in ["beavercreek", "bloodgulch", "hangemhigh", "chillout", "wizard", "damnation"] {
             for file in FILES {
                 let name = format!("{code}/{file}");
                 let data = if let Some(path) = &root {

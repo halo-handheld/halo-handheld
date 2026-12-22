@@ -863,6 +863,8 @@ impl Arena {
                         Map::BloodGulch => "BLOOD GULCH",
                         Map::HangEmHigh => "HANG EM HIGH",
                         Map::ChillOut => "CHILL OUT",
+                        Map::Wizard => "WIZARD",
+                        Map::Damnation => "DAMNATION",
                     };
                     let text = format!("{occupied}/{} {map_str}", self.max_players);
                     let mut label = [0u8; 16];
@@ -2189,7 +2191,7 @@ mod tests {
             advertiser: None,
             socket,
             manifest: Manifest {
-                maps: Maps::new(123, 0, 0, 0),
+                maps: Maps::new(123, 0, 0, 0, 0, 0),
                 simulation: SIMULATION_REVISION,
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::DEFAULT,

@@ -1105,6 +1105,12 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
     if mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
         return world.spawn_chillout_bots();
     }
+    if mission_id == pack_format::campaign::WIZARD_MISSION_ID {
+        return world.spawn_wizard_bots();
+    }
+    if mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+        return world.spawn_damnation_bots();
+    }
     let mut loaded_encounters = 0usize;
     let _m = mission_by_id(mission_id);
     if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
@@ -1196,14 +1202,36 @@ unsafe fn psp_main_inner() {
         overlay::Profiler::new(ptr)
     };
 
-    // Boot map selection flags: `map_chillout.flag`, `map_hangemhigh.flag`, `map_bloodgulch.flag`, `map_a30.flag`, else `a10`.
-    let prefer_co = file_exists_z(b"map_chillout.flag\0");
-    let prefer_hh = !prefer_co && file_exists_z(b"map_hangemhigh.flag\0");
-    let prefer_bc = !prefer_co && !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
-    let prefer_bg = !prefer_co && !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
-    let prefer_b30 = !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
-    let prefer_a30 = !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"map_a30.flag\0");
-    let pack_loaded = if prefer_co {
+    // Boot map selection flags: `map_damnation.flag`, `map_wizard.flag`, `map_chillout.flag`, `map_hangemhigh.flag`, `map_bloodgulch.flag`, `map_a30.flag`, else `a10`.
+    let prefer_dm = file_exists_z(b"map_damnation.flag\0");
+    let prefer_wz = !prefer_dm && file_exists_z(b"map_wizard.flag\0");
+    let prefer_co = !prefer_dm && !prefer_wz && file_exists_z(b"map_chillout.flag\0");
+    let prefer_hh = !prefer_dm && !prefer_wz && !prefer_co && file_exists_z(b"map_hangemhigh.flag\0");
+    let prefer_bc = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
+    let prefer_bg = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
+    let prefer_b30 = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
+    let prefer_a30 = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"map_a30.flag\0");
+    let pack_loaded = if prefer_dm {
+        try_load_file(
+            &[
+                b"packs/damnation/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
+        .map(|(n, idx)| (n, if idx == 0 { 15 } else { 0 }))
+    } else if prefer_wz {
+        try_load_file(
+            &[
+                b"packs/wizard/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
+        .map(|(n, idx)| (n, if idx == 0 { 14 } else { 0 }))
+    } else if prefer_co {
         try_load_file(
             &[
                 b"packs/chillout/bsp0.hpak\0",
@@ -1283,6 +1311,8 @@ unsafe fn psp_main_inner() {
         Some((n, 11)) => (Some(n), "BC"),
         Some((n, 12)) => (Some(n), "HH"),
         Some((n, 13)) => (Some(n), "CO"),
+        Some((n, 14)) => (Some(n), "WZ"),
+        Some((n, 15)) => (Some(n), "DM"),
         Some((n, _)) => (Some(n), "B30"),
         None => (None, "NONE"),
     };
@@ -1316,7 +1346,11 @@ unsafe fn psp_main_inner() {
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
-        let sh_paths: &[&[u8]] = if map_tag == "CO" {
+        let sh_paths: &[&[u8]] = if map_tag == "DM" {
+            &[b"packs/damnation/shared.hpak\0", b"packs/a10/shared.hpak\0"]
+        } else if map_tag == "WZ" {
+            &[b"packs/wizard/shared.hpak\0", b"packs/a10/shared.hpak\0"]
+        } else if map_tag == "CO" {
             &[b"packs/chillout/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "HH" {
             &[b"packs/hangemhigh/shared.hpak\0", b"packs/a10/shared.hpak\0"]
@@ -1452,7 +1486,11 @@ unsafe fn psp_main_inner() {
     // Optional video burst flag (`record_video.flag` triggers 36-frame 15 fps capture to perf/vid_NNN.ppm)
     let record_video = paths::app_file_exists("record_video.flag");
     let voice_stress = paths::app_file_exists("voice_stress.flag");
-    let mut active_mission_id: u8 = if map_tag == "CO" {
+    let mut active_mission_id: u8 = if map_tag == "DM" {
+        pack_format::campaign::DAMNATION_MISSION_ID
+    } else if map_tag == "WZ" {
+        pack_format::campaign::WIZARD_MISSION_ID
+    } else if map_tag == "CO" {
         pack_format::campaign::CHILL_OUT_MISSION_ID
     } else if map_tag == "HH" {
         pack_format::campaign::HANG_EM_HIGH_MISSION_ID
@@ -1525,7 +1563,7 @@ unsafe fn psp_main_inner() {
     let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"checkpoint-v2.bin\0");
-    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co;
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm;
     if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let _ = world.spawn_bloodgulch_bots();
@@ -1538,6 +1576,12 @@ unsafe fn psp_main_inner() {
     } else if active_mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::CHILL_OUT_MISSION_ID;
         let _ = world.spawn_chillout_bots();
+    } else if active_mission_id == pack_format::campaign::WIZARD_MISSION_ID {
+        world.script_vm.mission_id = pack_format::campaign::WIZARD_MISSION_ID;
+        let _ = world.spawn_wizard_bots();
+    } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+        world.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
+        let _ = world.spawn_damnation_bots();
     }
     let start_screen = if test_menu_flag || !automated_run {
         MenuScreen::MainMenu
@@ -1790,6 +1834,8 @@ unsafe fn psp_main_inner() {
                 b"packs/bloodgulch/shared.hpak\0",
                 b"packs/hangemhigh/shared.hpak\0",
                 b"packs/chillout/shared.hpak\0",
+                b"packs/wizard/shared.hpak\0",
+                b"packs/damnation/shared.hpak\0",
             ];
             if let Some((n, _)) = try_load_file(preview_paths, slice) {
                 shared_ptr = shared_buf_ptr as *const u8;
@@ -2108,6 +2154,8 @@ unsafe fn psp_main_inner() {
                         halo_net::lobby::Map::BloodGulch => 4096 * 1024,
                         halo_net::lobby::Map::HangEmHigh => 3200 * 1024,
                         halo_net::lobby::Map::ChillOut => 3200 * 1024,
+                        halo_net::lobby::Map::Wizard => 2560 * 1024,
+                        halo_net::lobby::Map::Damnation => 3200 * 1024,
                     };
                     let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
                     if drained && !shared_buf_ptr.is_null() && prop_slab_opt.is_some() {
@@ -2827,7 +2875,7 @@ unsafe fn psp_main_inner() {
                 tile_is_far = [false; 256];
                 active_mission_id = m.id;
                 menu.active_mission_id = m.id;
-                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", _ => "MAP" };
+                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", 14 => "WZ", 15 => "DM", _ => "MAP" };
                 local_mp_countdown_ticks = if !campaign && !harness_mode { 90 } else { 0 };
                 last_local_cd_sec = 0;
                 trace_step("LOAD_DONE");
@@ -4403,6 +4451,12 @@ unsafe fn psp_main_inner() {
                 } else if active_mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
                     // Chill Out: iconic purple-lavender Covenant interior uplighting + crisp silver-pink highlights
                     ([0.20, -0.26, 0.945], [0.84, 0.74, 0.92], [0.94, 0.86, 1.00], [0.30, 0.22, 0.36], 0.36)
+                } else if active_mission_id == pack_format::campaign::WIZARD_MISSION_ID {
+                    // Wizard: warm Forerunner sandstone oculus daylight + cool shadow bounce
+                    ([0.24, -0.22, 0.945], [0.92, 0.88, 0.80], [0.98, 0.95, 0.88], [0.24, 0.26, 0.34], 0.36)
+                } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+                    // Damnation: moody Covenant hydro-processing teal-indigo interior lighting
+                    ([0.22, -0.28, 0.934], [0.76, 0.82, 0.96], [0.88, 0.94, 1.00], [0.22, 0.28, 0.38], 0.35)
                 } else {
                     // Pillar of Autumn (`a10`) / b30 underground Forerunner interiors: crisp overhead ceiling lamps
                     ([0.18, -0.25, 0.951], [0.80, 0.84, 0.90], [0.90, 0.94, 1.00], [0.24, 0.28, 0.34], 0.34)

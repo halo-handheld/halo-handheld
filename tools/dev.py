@@ -227,6 +227,10 @@ def cmd_capture(args):
         flags.append("map_hangemhigh.flag")
     elif args.map == "chillout":
         flags.append("map_chillout.flag")
+    elif args.map == "wizard":
+        flags.append("map_wizard.flag")
+    elif args.map == "damnation":
+        flags.append("map_damnation.flag")
     elif args.map == "menu":
         flags.append("test_menu.flag")
     if args.flags:
@@ -407,7 +411,7 @@ def main():
     sub.add_parser("probe").set_defaults(fn=cmd_probe)
     server = sub.add_parser("server", help="Authoritative LAN Slayer server")
     server.add_argument("--bind", default="127.0.0.1:27400")
-    server.add_argument("--map", default="beavercreek", choices=["beavercreek", "bloodgulch", "hangemhigh", "chillout"])
+    server.add_argument("--map", default="beavercreek", choices=["beavercreek", "bloodgulch", "hangemhigh", "chillout", "wizard", "damnation"])
     server.add_argument("--limit", type=int, default=15, choices=[15, 25, 50])
     server.add_argument("--packs", default="target/ppsspp-pair/host/PSP/GAME/HALO/packs")
     server.add_argument("--build-only", action="store_true")
@@ -418,7 +422,7 @@ def main():
     server.set_defaults(fn=cmd_server)
     pair = sub.add_parser("pair", help="Isolated PPSSPP multiplayer test (pair, LAN Ad Hoc, or dedicated UDP relay)")
     pair.add_argument("action", choices=["prepare", "build", "probe", "run", "check", "keyboard-check", "armor-check", "recovery-check", "directory-check", "lan", "online", "relay-check", "server-check", "crossing-build", "crossing-check", "finish-check", "finish-clip", "dedicated", "server-lan"])
-    pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh","chillout"])
+    pair.add_argument("--map", default="beavercreek", choices=["beavercreek","bloodgulch","hangemhigh","chillout","wizard","damnation"])
     pair.add_argument("--ip", default=None, help="Override Mac LAN IP for `pair lan`/`pair online` (auto-detected if omitted)")
     pair.add_argument("--port", type=int, default=27400, help="UDP relay port for `pair online` (default: 27400)")
     pair.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("P1", "P2"),
@@ -458,7 +462,7 @@ def main():
     sub.add_parser("clean-ppsspp").set_defaults(fn=lambda _: clean_ppsspp())
     sub.add_parser("sync-psp").set_defaults(fn=cmd_sync_psp)
     p_har = sub.add_parser("harness", help="Run scripted gameplay harness + ffmpeg 2s splicer + Halo CE parity audit")
-    p_har.add_argument("map", choices=["a10", "a30", "b30", "bloodgulch", "beavercreek", "hangemhigh", "chillout"])
+    p_har.add_argument("map", choices=["a10", "a30", "b30", "bloodgulch", "beavercreek", "hangemhigh", "chillout", "wizard", "damnation"])
     p_har.add_argument("--scenario", choices=["full", "move", "combat", "cutscene"], default="full")
     p_har.add_argument("--duration", type=int, default=9)
     p_har.add_argument("--splice", type=float, default=None)

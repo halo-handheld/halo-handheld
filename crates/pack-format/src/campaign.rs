@@ -10,7 +10,9 @@ pub const BLOOD_GULCH_MISSION_ID: u8 = 10;
 pub const BATTLE_CREEK_MISSION_ID: u8 = 11;
 pub const HANG_EM_HIGH_MISSION_ID: u8 = 12;
 pub const CHILL_OUT_MISSION_ID: u8 = 13;
-pub const CAMPAIGN_MISSION_COUNT: usize = 14;
+pub const WIZARD_MISSION_ID: u8 = 14;
+pub const DAMNATION_MISSION_ID: u8 = 15;
+pub const CAMPAIGN_MISSION_COUNT: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -265,6 +267,40 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         default_view: ViewConfig::COVENANT_INTERIOR,
         next_mission_id: None,
     },
+    MissionDef {
+        id: 14,
+        code: "wizard",
+        title: "WIZARD",
+        subtitle: "ROUND AND ROUND AND ROUND",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE FOUR TELEPORTERS",
+            "HOLD THE UPPER CORNERS & OVERSHIELD",
+            "DOMINATE WIZARD SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: false,
+        has_vehicles: false,
+        default_view: ViewConfig::COVENANT_INTERIOR,
+        next_mission_id: None,
+    },
+    MissionDef {
+        id: 15,
+        code: "damnation",
+        title: "DAMNATION",
+        subtitle: "COVENANT HYDRO-PROCESSING CENTER",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE TOP BASE & TELEPORTER",
+            "HOLD THE CENTRAL HYDRO BRIDGE",
+            "DOMINATE DAMNATION SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: false,
+        has_vehicles: false,
+        default_view: ViewConfig::COVENANT_INTERIOR,
+        next_mission_id: None,
+    },
 ];
 
 pub const fn mission_by_id(id: u8) -> &'static MissionDef {
@@ -485,6 +521,8 @@ impl MpMatchConfig {
             || mission_id == BATTLE_CREEK_MISSION_ID
             || mission_id == HANG_EM_HIGH_MISSION_ID
             || mission_id == CHILL_OUT_MISSION_ID
+            || mission_id == WIZARD_MISSION_ID
+            || mission_id == DAMNATION_MISSION_ID
     }
 }
 

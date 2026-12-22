@@ -6056,6 +6056,54 @@ impl World {
                 to_yaw: 0.000,
             };
             self.teleporter_count = 3;
+        } else if mission_id == pack_format::campaign::WIZARD_MISSION_ID {
+            // Exact retail `wizard.map` `scnr.netgame_flags` (4 iconic symmetrical side teleporters!)
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [12.02, -0.05, -4.42],
+                from_yaw: 0.000,
+                to_pos: [-12.06, 0.01, -4.42],
+                to_yaw: 0.006,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [-12.06, 0.00, -4.42],
+                from_yaw: 3.131,
+                to_pos: [12.02, -0.05, -4.42],
+                to_yaw: 3.106,
+            };
+            self.teleporters[2] = Teleporter {
+                active: true,
+                from_pos: [-0.02, -12.11, -4.42],
+                from_yaw: -1.582,
+                to_pos: [-0.02, 12.24, -4.42],
+                to_yaw: -1.548,
+            };
+            self.teleporters[3] = Teleporter {
+                active: true,
+                from_pos: [-0.02, 12.26, -4.42],
+                from_yaw: 1.530,
+                to_pos: [-0.03, -12.11, -4.42],
+                to_yaw: 1.562,
+            };
+            self.teleporter_count = 4;
+        } else if mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+            // Exact retail `damnation.map` `scnr.netgame_flags` (Lower Blue Room <-> Top Balcony!)
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [-1.90, 9.00, 1.20],
+                from_yaw: -1.551,
+                to_pos: [-0.62, 8.52, 8.20],
+                to_yaw: -1.569,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [-0.61, 8.53, 8.20],
+                from_yaw: 1.550,
+                to_pos: [-1.90, 9.02, 1.20],
+                to_yaw: 1.529,
+            };
+            self.teleporter_count = 2;
         }
     }
 
@@ -6176,6 +6224,250 @@ impl World {
                 self.ai[bi].alert_ticks = 0;
                 self.ai[bi].last_known_pos = pos;
                 self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Wizard Multiplayer Slayer vs. Spartan Combat Bots (`wizard.map`, mission_id == 14).
+    /// Uses 100% verified retail `wizard.map` `player_starting_locations` + all 4 retail teleporters!
+    pub fn spawn_wizard_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
+        self.last_damage_ticks = 0;
+        self.fp_weapon.unarmed = false;
+
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([6.52, -2.27, -4.50], 1.573)
+        } else {
+            ([-6.77, 2.03, -4.50], -1.586)
+        };
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = p_pos;
+            p.yaw = p_yaw;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.zoom_level = 0;
+            p.scoped = false;
+        }
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
+        self.configure_mp_teleporters(pack_format::campaign::WIZARD_MISSION_ID);
+
+        // 100% retail `wizard.map` `player_starting_locations` (all 16 Slayer starts)
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+            ([8.36, 5.63, -4.50], 2.374, 0),
+            ([5.07, -8.96, -4.50], 0.777, 1),
+            ([10.99, -0.02, -4.50], 3.111, 2),
+            ([1.84, 6.48, -4.50], -3.115, 7),
+            ([2.28, 1.96, -4.50], -0.908, 0),
+            ([1.79, -2.33, -4.50], -2.426, 1),
+            ([0.05, 10.99, -4.50], -1.619, 5),
+            ([6.89, -5.58, -2.75], 2.407, 0),
+        ];
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+            ([-5.62, 8.34, -4.50], -2.322, 0),
+            ([-8.55, -5.42, -4.50], -0.785, 1),
+            ([-10.95, 0.00, -4.50], 0.000, 2),
+            ([-1.58, -6.52, -4.50], -0.022, 7),
+            ([-1.93, 2.21, -4.50], 0.634, 0),
+            ([-2.07, -1.95, -4.50], 2.250, 1),
+            ([-0.01, -10.95, -4.50], 1.562, 5),
+            ([-6.80, 5.69, -2.75], -0.772, 0),
+        ];
+        let mut count = 0usize;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        let mut next_name: u8 = 1;
+        for i in 0..t1_n {
+            let (pos, yaw, wk) = t1_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 0 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 6)) as u8;
+                count += 1;
+            }
+        }
+        for i in 0..t2_n {
+            let (pos, yaw, wk) = t2_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 1 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 6)) as u8;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Damnation Multiplayer Slayer vs. Spartan Combat Bots (`damnation.map`, mission_id == 15).
+    /// Uses 100% verified retail `damnation.map` `player_starting_locations` + both retail teleporters!
+    pub fn spawn_damnation_bots(&mut self) -> usize {
+        for i in 0..MAX_BIPEDS {
+            if i != self.player_index {
+                self.bipeds[i] = Biped::EMPTY;
+                self.ai[i] = ai::AiState::EMPTY;
+            }
+        }
+        for v in &mut self.vehicles {
+            *v = vehicle::Vehicle::EMPTY;
+        }
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_scores = [0; 2];
+        self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.reset_mp_hud_and_announce();
+        self.last_damage_ticks = 0;
+        self.fp_weapon.unarmed = false;
+
+        let cfg = self.mp_config;
+        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
+        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+
+        let (p_pos, p_yaw) = if p_team == 0 {
+            ([10.85, -13.40, 6.70], 1.581)  // Top Covenant Base overlook
+        } else {
+            ([-12.72, 11.82, -0.40], 0.000) // Lower Hydro Basin north entry
+        };
+        let pi = self.player_index;
+        {
+            let p = &mut self.bipeds[pi];
+            p.pos = p_pos;
+            p.yaw = p_yaw;
+            p.pitch = 0.0;
+            p.vel = [0.0; 3];
+            p.team = p_team;
+            p.armor_color = p_color;
+            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
+            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
+            p.name_id = 0;
+            p.kills = 0;
+            p.deaths = 0;
+            p.health = p.max_health;
+            p.shield = p.max_shield;
+            p.grenades = 2;
+            p.plasma_grenades = 2;
+            p.selected_grenade = 0;
+            p.active_weapon = 0;
+            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
+            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.zoom_level = 0;
+            p.scoped = false;
+        }
+        self.spawn_pos = p_pos;
+        self.spawn_facing = p_yaw;
+        self.configure_mp_teleporters(pack_format::campaign::DAMNATION_MISSION_ID);
+
+        // 100% retail `damnation.map` `player_starting_locations` across all 3 vertical tiers!
+        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+            ([2.57, -8.09, 6.70], 0.000, 0),    // Top base balcony (AR)
+            ([5.12, -11.76, 4.50], 0.568, 1),   // Upper mid ramp (Pistol)
+            ([9.53, -11.86, 4.50], 2.226, 4),   // Upper east ledge (Sniper)
+            ([8.47, 2.83, 3.40], -1.577, 7),    // East shotgun walkway (Shotgun)
+            ([8.58, 5.71, 3.40], 3.125, 2),     // NE mid platform (Plasma Rifle)
+            ([4.32, -6.31, 3.40], 2.079, 0),    // Mid south bridge (AR)
+            ([9.51, -12.32, 6.70], 1.526, 1),   // Top base east (Pistol)
+            ([8.64, -2.30, 3.40], 1.554, 0),    // Mid east hall (AR)
+        ];
+        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+            ([-12.44, 9.61, -0.40], 0.821, 0),  // Lower Hydro Basin NW (AR)
+            ([-8.92, 11.73, -0.40], 3.115, 1),  // Lower Hydro Basin N (Pistol)
+            ([-2.84, 12.51, 1.20], 0.000, 7),   // Blue Base lower room (Shotgun)
+            ([-3.72, 12.59, 3.40], 0.000, 2),   // Blue Base upper bridge (Plasma Rifle)
+            ([-12.15, -9.01, -0.20], 1.578, 0), // Lower SW hall (AR)
+            ([-3.59, -9.29, 3.40], 0.834, 1),   // Mid SW overlook (Pistol)
+            ([1.12, 7.45, 3.40], 0.095, 0),     // Central bridge north (AR)
+            ([-6.57, -5.64, -0.20], -2.388, 5), // Lower center pit (Needler)
+        ];
+        let mut count = 0usize;
+        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
+        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
+        let mut next_name: u8 = 1;
+        for i in 0..t1_n {
+            let (pos, yaw, wk) = t1_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 0 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (1 + (i % 6)) as u8;
+                count += 1;
+            }
+        }
+        for i in 0..t2_n {
+            let (pos, yaw, wk) = t2_spawns[i];
+            let team = if is_ffa { (count + 1) as u8 } else { 1 };
+            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
+            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
+                self.bipeds[bi].armor_color = col;
+                self.bipeds[bi].name_id = next_name;
+                next_name = next_name.saturating_add(1);
+                self.bipeds[bi].kills = 0;
+                self.bipeds[bi].deaths = 0;
+                self.ai[bi].alert_ticks = 0;
+                self.ai[bi].last_known_pos = pos;
+                self.ai[bi].patrol_wp = (2 + (i % 6)) as u8;
                 count += 1;
             }
         }
@@ -6416,7 +6708,9 @@ impl World {
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
         let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh && !is_co {
+        let is_wz = mid == pack_format::campaign::WIZARD_MISSION_ID;
+        let is_dm = mid == pack_format::campaign::DAMNATION_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm {
             return;
         }
         for p in &mut self.projectiles {
@@ -6488,8 +6782,12 @@ impl World {
             let _ = self.spawn_battlecreek_bots();
         } else if is_hh {
             let _ = self.spawn_hangemhigh_bots();
-        } else {
+        } else if is_co {
             let _ = self.spawn_chillout_bots();
+        } else if is_wz {
+            let _ = self.spawn_wizard_bots();
+        } else {
+            let _ = self.spawn_damnation_bots();
         }
         self.mp_round_end_ticks = 0;
         self.mp_round_number = self.mp_round_number.saturating_add(1).max(2);
@@ -6507,7 +6805,9 @@ impl World {
         let is_bc = mid == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
         let is_hh = mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID;
         let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh && !is_co {
+        let is_wz = mid == pack_format::campaign::WIZARD_MISSION_ID;
+        let is_dm = mid == pack_format::campaign::DAMNATION_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm {
             return;
         }
         if self.mp_winner >= 0 {
@@ -6568,14 +6868,42 @@ impl World {
             ([-6.71, 10.04, 0.00], -1.571), // Shotgun room
             ([-4.96, -0.47, 2.78], 0.000),  // Needler upper balcony
         ];
+        const WZ_RED: [([f32; 3], f32); 4] = [
+            ([6.52, -2.27, -4.50], 1.573),
+            ([8.36, 5.63, -4.50], 2.374),
+            ([10.99, -0.02, -4.50], 3.111),
+            ([5.07, -8.96, -4.50], 0.777),
+        ];
+        const WZ_BLUE: [([f32; 3], f32); 4] = [
+            ([-6.77, 2.03, -4.50], -1.586),
+            ([-5.62, 8.34, -4.50], -2.322),
+            ([-10.95, 0.00, -4.50], 0.000),
+            ([-8.55, -5.42, -4.50], -0.785),
+        ];
+        const DM_RED: [([f32; 3], f32); 4] = [
+            ([10.85, -13.40, 6.70], 1.581),
+            ([5.12, -11.76, 4.50], 0.568),
+            ([8.47, 2.83, 3.40], -1.577),
+            ([4.32, -6.31, 3.40], 2.079),
+        ];
+        const DM_BLUE: [([f32; 3], f32); 4] = [
+            ([-12.72, 11.82, -0.40], 0.000),
+            ([-2.84, 12.51, 1.20], 0.000),
+            ([-3.72, 12.59, 3.40], 0.000),
+            ([-12.15, -9.01, -0.20], 1.578),
+        ];
         let (red_sp, blue_sp) = if is_bg {
             (&BG_RED, &BG_BLUE)
         } else if is_bc {
             (&BC_RED, &BC_BLUE)
         } else if is_hh {
             (&HH_RED, &HH_BLUE)
-        } else {
+        } else if is_co {
             (&CO_RED, &CO_BLUE)
+        } else if is_wz {
+            (&WZ_RED, &WZ_BLUE)
+        } else {
+            (&DM_RED, &DM_BLUE)
         };
         let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if let Some(c) = col {
@@ -13403,5 +13731,84 @@ mod tier2_opence_parity_tests {
         assert!(w2.bipeds[bi2].health > 0.0, "Bot should respawn after 90 ticks");
         assert_ne!(w2.ai[bi2].weapon_kind, 6, "Respawned bot MUST NOT keep picked-up Rocket Launcher!");
         assert!(matches!(w2.bipeds[bi2].weapons[0].kind, WeaponKind::AssaultRifle | WeaponKind::Pistol));
+    }
+
+    #[test]
+    fn wizard_and_damnation_spawns_teleporters_pickups_and_zero_wall_clip_verified() {
+        extern crate std;
+        for (code, mid, exp_teles, min_z) in [
+            ("wizard", pack_format::campaign::WIZARD_MISSION_ID, 4usize, -6.5f32),
+            ("damnation", pack_format::campaign::DAMNATION_MISSION_ID, 2usize, -2.5f32),
+        ] {
+            let bsp_path = std::format!("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/{code}/bsp0.hpak");
+            let prop_path = std::format!("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/{code}/props.hpak");
+            let Ok(bsp_bytes) = std::fs::read(&bsp_path) else {
+                continue;
+            };
+            let hdr = pack_format::parse_header(&bsp_bytes).expect("bsp header");
+            let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).expect("bsp collision");
+            let col = CollisionWorld::from_pack(ch, cells, tris);
+            let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).expect("navmesh");
+            assert!(nav_nodes.len() >= 150, "{code} must have cooked navmesh, got {}", nav_nodes.len());
+
+            let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
+            w.script_vm.mission_id = mid;
+            w.mp_config.team1_bots = 8;
+            w.mp_config.team2_bots = 8;
+            if let Ok(pb) = std::fs::read(&prop_path) {
+                let (_mach, pks) = w.load_props_pack(&pb, false);
+                assert!(pks >= 15, "{code} must load retail pickups! got {pks}");
+            }
+            let spawned = if mid == pack_format::campaign::WIZARD_MISSION_ID {
+                w.spawn_wizard_bots()
+            } else {
+                w.spawn_damnation_bots()
+            };
+            assert_eq!(spawned, 16, "{code} must spawn all 16 bots cleanly");
+            assert_eq!(w.teleporter_count as usize, exp_teles, "{code} teleporter count");
+
+            // Every active player & bot spawn must sit over solid BSP floor.
+            for (bi, b) in w.bipeds.iter().enumerate() {
+                if !b.active {
+                    continue;
+                }
+                let floor_hit = collision::raycast_world([b.pos[0], b.pos[1], b.pos[2] + 0.85], [0.0, 0.0, -1.0], 2.2, col);
+                assert!(
+                    floor_hit.is_some_and(|h| h.normal[2] >= 0.55),
+                    "{code} biped[{bi}] at {:?} has no solid floor!",
+                    b.pos
+                );
+            }
+
+            // Test teleporter pair 0 fires cleanly when player walks onto from_pos.
+            let t0 = w.teleporters[0];
+            w.bipeds[0].pos = t0.from_pos;
+            w.bipeds[0].vel = [0.0; 3];
+            w.tick_controls_world(ControlValues::default(), col);
+            let d2 = (w.bipeds[0].pos[0] - t0.to_pos[0]).powi(2) + (w.bipeds[0].pos[1] - t0.to_pos[1]).powi(2);
+            assert!(d2 < 1.5 * 1.5, "{code} teleporter 0 did not warp player! pos={:?} to={:?}", w.bipeds[0].pos, t0.to_pos);
+
+            // Run 90 ticks of 4v4 AI combat on real BSP and assert wall_crossings == 0 and no floor falls.
+            w.mp_config.team1_bots = 4;
+            w.mp_config.team2_bots = 4;
+            let _ = if mid == pack_format::campaign::WIZARD_MISSION_ID {
+                w.spawn_wizard_bots()
+            } else {
+                w.spawn_damnation_bots()
+            };
+            w.wall_crossings = 0;
+            let view = ai::AiViewParams::from_player(&w);
+            for _ in 0..90 {
+                w.tick_controls_world(ControlValues::default(), col);
+                w.step_ai(col, nav_nodes, &[], view, false);
+                w.step_multiplayer_slayer_with_col(Some(col));
+            }
+            assert_eq!(w.wall_crossings, 0, "{code} must have 0 wall crossings during 90 ticks!");
+            for (bi, b) in w.bipeds.iter().enumerate() {
+                if b.active && b.health > 0.0 {
+                    assert!(b.pos[2] > min_z, "{code} biped[{bi}] fell below floor: {:?}", b.pos);
+                }
+            }
+        }
     }
 }

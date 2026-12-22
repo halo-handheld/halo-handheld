@@ -837,6 +837,30 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
             [1.79, 1.35, 0.00],   // Lower Center floor
         ];
         Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::WIZARD_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [6.52, -2.27, -4.50],  // East ring
+            [1.84, 6.48, -4.50],   // North ring
+            [-6.77, 2.03, -4.50],  // West ring
+            [-1.58, -6.52, -4.50], // South ring
+            [6.89, -5.58, -2.75],  // SE upper balcony
+            [-6.80, 5.69, -2.75],  // NW upper balcony
+            [2.28, 1.96, -4.50],   // Center NE pillar
+            [-2.07, -1.95, -4.50], // Center SW pillar
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [10.85, -13.40, 6.70], // Top Covenant Base
+            [5.12, -11.76, 4.50],  // Upper Mid Ramp
+            [8.47, 2.83, 3.40],    // East Shotgun Walkway
+            [1.12, 7.45, 3.40],    // Central Bridge North
+            [-3.72, 12.59, 3.40],  // Blue Base Upper
+            [-2.84, 12.51, 1.20],  // Blue Base Lower Teleporter
+            [-12.44, 9.61, -0.40], // Hydro Basin NW
+            [-6.57, -5.64, -0.20], // Lower Center Basin
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
     } else {
         None
     }
@@ -2321,8 +2345,13 @@ impl World {
                                     }
                                     if score_d2 < best_ed2 {
                                         best_ed2 = score_d2;
-                                        let tight_indoor = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID
-                                            || self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+                                        let tight_indoor = matches!(
+                                            self.script_vm.mission_id,
+                                            pack_format::campaign::CHILL_OUT_MISSION_ID
+                                                | pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                                                | pack_format::campaign::WIZARD_MISSION_ID
+                                                | pack_format::campaign::DAMNATION_MISSION_ID
+                                        );
                                         let flank = if role == 1 && !tight_indoor { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
                                         hunt_pt = Some([ob.pos[0] + flank, ob.pos[1] - flank * 0.6, ob.pos[2]]);
                                     }
@@ -2602,7 +2631,12 @@ impl World {
                     continue;
                 }
                 let dz = pk.pos[2] - my_pos[2];
-                let is_chill_pk = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID;
+                let is_chill_pk = matches!(
+                    self.script_vm.mission_id,
+                    pack_format::campaign::CHILL_OUT_MISSION_ID
+                        | pack_format::campaign::WIZARD_MISSION_ID
+                        | pack_format::campaign::DAMNATION_MISSION_ID
+                );
                 let max_pk_dz = if is_chill_pk { 0.55 } else { 1.8 };
                 if dz.abs() > max_pk_dz {
                     continue;
@@ -2771,7 +2805,12 @@ impl World {
                     let od2 = ox * ox + oy * oy;
                     let in_bc_choke = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
                         && (my_pos[0] > 19.0 || my_pos[0] < 9.0);
-                    let is_chill_out = self.script_vm.mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID;
+                    let is_chill_out = matches!(
+                        self.script_vm.mission_id,
+                        pack_format::campaign::CHILL_OUT_MISSION_ID
+                            | pack_format::campaign::WIZARD_MISSION_ID
+                            | pack_format::campaign::DAMNATION_MISSION_ID
+                    );
                     let (sep_r, sep_w) = if in_bc_choke {
                         // Tight corridor/doorway spacing so teammates file smoothly through Battle Creek base entrances!
                         (0.55f32, 0.28f32)

@@ -353,7 +353,7 @@ impl MenuState {
             MenuScreen::DedicatedServer => 3,
             MenuScreen::PlayerProfile => self.profile_page.fields().len(),
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
-            MenuScreen::MultiplayerSelect => 5,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, BACK
+            MenuScreen::MultiplayerSelect => 7,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
@@ -727,12 +727,14 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     match self.cursor {
-                        0 | 1 | 2 | 3 => {
+                        0..=5 => {
                             let mid = match self.cursor {
                                 0 => pack_format::campaign::BLOOD_GULCH_MISSION_ID,
                                 1 => pack_format::campaign::BATTLE_CREEK_MISSION_ID,
                                 2 => pack_format::campaign::HANG_EM_HIGH_MISSION_ID,
-                                _ => pack_format::campaign::CHILL_OUT_MISSION_ID,
+                                3 => pack_format::campaign::CHILL_OUT_MISSION_ID,
+                                4 => pack_format::campaign::WIZARD_MISSION_ID,
+                                _ => pack_format::campaign::DAMNATION_MISSION_ID,
                             };
                             if (self.installed_missions_mask & (1u16 << mid)) != 0 {
                                 self.pending_mission_id = mid;

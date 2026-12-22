@@ -63,6 +63,8 @@ fn map_name(r: Rules) -> &'static str {
         super::Map::BloodGulch => "BLOOD GULCH",
         super::Map::HangEmHigh => "HANG 'EM HIGH",
         super::Map::ChillOut => "CHILL OUT",
+        super::Map::Wizard => "WIZARD",
+        super::Map::Damnation => "DAMNATION",
     }
 }
 
@@ -478,6 +480,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
                         Some(super::Map::BloodGulch) => "VOTE < GULCH >",
                         Some(super::Map::HangEmHigh) => "VOTE < HANGEM >",
                         Some(super::Map::ChillOut) => "VOTE < CHILL >",
+                        Some(super::Map::Wizard) => "VOTE < WIZARD >",
+                        Some(super::Map::Damnation) => "VOTE < DAMN >",
                         None => "VOTE MAP",
                     }
                 } else {
@@ -691,6 +695,8 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
         super::Map::BattleCreek => "CANYON",
         super::Map::HangEmHigh => "CATWALKS",
         super::Map::ChillOut => "TELEPORTERS",
+        super::Map::Wizard => "4 TELEPORTERS",
+        super::Map::Damnation => "MULTI-TIER",
     };
     draw(Text(324, 176, Muted, tag));
 }

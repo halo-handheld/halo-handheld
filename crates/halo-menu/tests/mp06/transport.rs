@@ -15,7 +15,7 @@ const REMOTE: Endpoint = Endpoint { mac: [8; 6], port: PORT };
 const OTHER: Endpoint = Endpoint { mac: [6; 6], port: PORT };
 const CONTENT: Manifest = Manifest {
     simulation: 7,
-    maps: Maps::new(11, 10, 12, 13),
+    maps: Maps::new(11, 10, 12, 13, 14, 15),
     capabilities: Capabilities::ALL,
     profile: pack_format::campaign::PlayerProfile::DEFAULT,
 };

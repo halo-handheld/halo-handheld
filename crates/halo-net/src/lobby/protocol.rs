@@ -150,9 +150,11 @@ impl Packet {
                 data[8..12].copy_from_slice(&m.maps[Map::BloodGulch].to_le_bytes());
                 data[12..16].copy_from_slice(&m.maps[Map::HangEmHigh].to_le_bytes());
                 data[16..20].copy_from_slice(&m.maps[Map::ChillOut].to_le_bytes());
-                data[20] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
-                data[21..38].copy_from_slice(&m.profile.to_wire());
-                (1, 38)
+                data[20..24].copy_from_slice(&m.maps[Map::Wizard].to_le_bytes());
+                data[24..28].copy_from_slice(&m.maps[Map::Damnation].to_le_bytes());
+                data[28] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
+                data[29..46].copy_from_slice(&m.profile.to_wire());
+                (1, 46)
             }
             Message::Offer(r) => {
                 data[..5].copy_from_slice(&write_rules(r)?);
@@ -296,13 +298,13 @@ impl Packet {
         // Every indexed read below follows an exact header or payload size check.
         let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
         let message = match (bytes[5], data.len()) {
-            (1, 38) => {
-                if data[20] & !3 != 0 { return Err(Error::Fields); }
-                let profile = PlayerProfile::from_wire(&data[21..38]).ok_or(Error::Fields)?;
+            (1, 46) => {
+                if data[28] & !3 != 0 { return Err(Error::Fields); }
+                let profile = PlayerProfile::from_wire(&data[29..46]).ok_or(Error::Fields)?;
                 Message::Hello(Manifest {
                     simulation: word(24),
-                    maps: Maps::new(word(28), word(32), word(36), word(40)),
-                    capabilities: Capabilities { team_slayer: data[20] & 1 != 0, bots: data[20] & 2 != 0 },
+                    maps: Maps::new(word(28), word(32), word(36), word(40), word(44), word(48)),
+                    capabilities: Capabilities { team_slayer: data[28] & 1 != 0, bots: data[28] & 2 != 0 },
                     profile,
                 })
             }

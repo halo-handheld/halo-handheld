@@ -39,7 +39,7 @@ use pack_format::campaign::PlayerProfile;
 
 const GAME: Manifest = Manifest {
     simulation: 7,
-    maps: Maps::new(11, 10, 12, 13),
+    maps: Maps::new(11, 10, 12, 13, 14, 15),
     capabilities: Capabilities::ALL,
     profile: PlayerProfile::DEFAULT,
 };
@@ -52,7 +52,7 @@ fn portable_different_address_types_handshake_ready_and_cancel() {
     let client = Loopback { remote: 147u16, rx: b, tx: a };
     let guest_prof = PlayerProfile::from_str_with_color("NOBLE SIX", 5);
     let limited = Manifest {
-        maps: Maps::new(11, 98, 0, 0),
+        maps: Maps::new(11, 98, 0, 0, 0, 0),
         capabilities: Capabilities::DUEL,
         profile: guest_prof,
         ..GAME
@@ -93,7 +93,7 @@ fn portable_v1_manifest_and_map_wire_ids_stay_stable() {
     let mut buf = [0; MAX_PACKET];
     let packet = Packet { attempt: 5, sequence: 1, session: 0, revision: 0, message: Message::Hello(GAME) };
     let encoded = packet.encode(&mut buf).unwrap();
-    assert_eq!(&encoded[24..45], &[7,0,0,0, 11,0,0,0, 10,0,0,0, 12,0,0,0, 13,0,0,0, 3]);
+    assert_eq!(&encoded[24..53], &[7,0,0,0, 11,0,0,0, 10,0,0,0, 12,0,0,0, 13,0,0,0, 14,0,0,0, 15,0,0,0, 3]);
     assert_eq!(Packet::decode(encoded), Ok(packet));
     let offer = Packet { session: 1, revision: 1, message: Message::Offer(Rules::DUEL), ..packet };
     assert_eq!(&offer.encode(&mut buf).unwrap()[24..], &[11, 0, 15, 0, 0]);
@@ -102,6 +102,8 @@ fn portable_v1_manifest_and_map_wire_ids_stay_stable() {
     assert_eq!(Map::from_id(10), Some(Map::BloodGulch));
     assert_eq!(Map::from_id(12), Some(Map::HangEmHigh));
     assert_eq!(Map::from_id(13), Some(Map::ChillOut));
+    assert_eq!(Map::from_id(14), Some(Map::Wizard));
+    assert_eq!(Map::from_id(15), Some(Map::Damnation));
 }
 
 #[test]
@@ -110,7 +112,7 @@ fn portable_negotiation_is_symmetric_and_rejects_unknown_simulations() {
     assert_eq!(GAME.shared(other), other.shared(GAME));
     assert_eq!(GAME.check(other, Rules::DUEL), Err(Refusal::Simulation));
     assert_eq!(GAME.shared(other).simulation, 0);
-    let absent = Manifest { maps: Maps::new(0, 10, 0, 0), ..GAME };
+    let absent = Manifest { maps: Maps::new(0, 10, 0, 0, 0, 0), ..GAME };
     assert_eq!(GAME.check(absent, Rules::DUEL), Err(Refusal::Map));
     assert_eq!(GAME.shared(absent).available(), Map::BloodGulch.mask());
 }

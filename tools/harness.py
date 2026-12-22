@@ -61,9 +61,11 @@ MAP_FLAGS = {
     "beavercreek": ["map_beavercreek.flag"],
     "hangemhigh": ["map_hangemhigh.flag"],
     "chillout": ["map_chillout.flag"],
+    "wizard": ["map_wizard.flag"],
+    "damnation": ["map_damnation.flag"],
 }
 OUTDOOR_MAPS = {"a30", "b30", "bloodgulch", "beavercreek", "hangemhigh"}
-COMBAT_MAPS = {"a30", "b30", "bloodgulch", "beavercreek", "hangemhigh", "chillout"}
+COMBAT_MAPS = {"a30", "b30", "bloodgulch", "beavercreek", "hangemhigh", "chillout", "wizard", "damnation"}
 
 
 def find_ffmpeg():

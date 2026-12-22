@@ -185,8 +185,8 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [x] **Post-Match MVP Accolades** — Unique carnage badges (`MVP`, `SHARPSHOOTER`, `DEMOLITION`, `ASSASSIN`, `ROADKILL`, `UNSTOPPABLE`, `SURVIVOR`, `PACIFIST`) displayed on the Post-Game Carnage Report.
 
 ##### Wave 2 · Maps & Mode Variety
-- [ ] **New Map — Wizard (`wizard.map`)** — 5th multiplayer map (tight symmetrical arena + 4 corner teleporters) across Local Practice, Ad Hoc, Online Server Browser, Map Voting, and Setup Wizard.
-- [ ] **New Map — Damnation (`damnation.map`)** — 6th multiplayer map (multi-tier Covenant shrine, expands rotation from 4 → 6 maps).
+- [x] **New Map — Wizard (`wizard.map`)** — 5th multiplayer map (tight symmetrical arena + 4 corner teleporters) across Local Practice, Ad Hoc, Online Server Browser, Map Voting, and Setup Wizard.
+- [x] **New Map — Damnation (`damnation.map`)** — 6th multiplayer map (multi-tier Covenant shrine, expands rotation from 4 → 6 maps).
 - [ ] **Preset Slayer Variants** — `SHOTTY SNIPERS`, `ROCKETS`, `PISTOLS ONLY`, `SWAT` (server-side loadout presets + lobby/browser tags).
 
 ##### Wave 3 · Objective Modes

@@ -509,24 +509,27 @@ pub unsafe fn draw_menu(
         MenuScreen::MultiplayerSelect => {
             use pack_format::campaign::{
                 MpMatchConfig, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID,
-                CHILL_OUT_MISSION_ID, HANG_EM_HIGH_MISSION_ID,
+                CHILL_OUT_MISSION_ID, DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID,
+                WIZARD_MISSION_ID,
             };
             draw_screen_header("LOCAL PRACTICE");
 
-            // Left panel: clean map list (no parenthetical metadata)
+            // Left panel: clean 6-map list + BACK (25px pitch fits all 7 cleanly inside 46..238)
             draw_halo_panel(16, 46, 222, 238);
-            let sy = 62 + (menu.cursor as i16) * 28;
-            draw_selection_bar(22, sy - 3, 216, sy + 20);
+            let sy = 56 + (menu.cursor as i16) * 25;
+            draw_selection_bar(22, sy - 3, 216, sy + 18);
 
             let items = [
                 "BLOOD GULCH",
                 "BATTLE CREEK",
                 "HANG 'EM HIGH",
                 "CHILL OUT",
+                "WIZARD",
+                "DAMNATION",
                 "BACK",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 64 + (i as i16) * 28;
+                let y = 58 + (i as i16) * 25;
                 let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
                 draw_text_large(30, y, col, label);
             }
@@ -538,6 +541,8 @@ pub unsafe fn draw_menu(
                 1 => BATTLE_CREEK_MISSION_ID,
                 2 => HANG_EM_HIGH_MISSION_ID,
                 3 => CHILL_OUT_MISSION_ID,
+                4 => WIZARD_MISSION_ID,
+                5 => DAMNATION_MISSION_ID,
                 _ if MpMatchConfig::is_mp_mission(menu.pending_mission_id) => {
                     menu.pending_mission_id
                 }
@@ -551,6 +556,8 @@ pub unsafe fn draw_menu(
                 BLOOD_GULCH_MISSION_ID => "4-16 PLAYERS  |  VEHICLES",
                 BATTLE_CREEK_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
                 CHILL_OUT_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
+                WIZARD_MISSION_ID => "2-8 PLAYERS  |  4 TELEPORTERS",
+                DAMNATION_MISSION_ID => "4-8 PLAYERS  |  MULTI-TIER",
                 _ => "4-16 PLAYERS  |  MULTI-TIER",
             };
             draw_text_small(242, 214, COL_HALO_MUTED, detail);
