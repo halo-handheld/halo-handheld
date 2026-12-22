@@ -1758,7 +1758,12 @@ impl<'a> Duel<'a> {
         let w = &mut *self.world;
         let h = &mut self.humans[i];
         if w.bipeds[i].health > 0.0 { return; }
+        let was_in_veh = w.biped_vehicle(i).is_some();
         w.clear_biped_vehicle_seats(i);
+        if was_in_veh {
+            w.bipeds[i].on_ground = false;
+            w.clamp_biped_above_floor(i, self.col);
+        }
         let mode_cur = w.mp_config.mode;
         let my_tm = seat_team(mode_cur, i, self.team_mask);
         let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];

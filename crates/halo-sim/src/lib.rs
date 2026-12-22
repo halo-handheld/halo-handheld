@@ -15929,4 +15929,174 @@ mod tier2_opence_parity_tests {
             }
         }
     }
+
+    #[test]
+    fn bloodgulch_player_death_never_falls_through_floor_explosions_hillsides_and_vehicles() {
+        extern crate std;
+        let packs_dir = std::env::var("HALO_TEST_PACKS")
+            .unwrap_or_else(|_| "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs".into());
+        let bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+        let props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+        let Ok(bsp_bytes) = std::fs::read(&bsp_p) else { return };
+        let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+        let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+        let col = CollisionWorld::from_pack(ch, cells, tris);
+
+        // 1. High-speed downward death-flying drops (`vz = -12.5 wu/s`, dz = -0.42 wu/tick > PLAYER_RADIUS)
+        //    across 12 canyon floor, hillside, and base-roof sites on Blood Gulch -> ZERO floor tunneling!
+        let test_xy: [[f32; 2]; 12] = [
+            [68.0, -120.0], [74.0, -130.0], [60.0, -108.0], [84.2, -144.0],
+            [54.0, -96.0],  [81.0, -112.0], [56.0, -124.0], [95.0, -157.5],
+            [43.9, -80.7],  [78.5, -135.5], [49.5, -90.0],  [65.0, -115.0],
+        ];
+        for (si, &[x, y]) in test_xy.iter().enumerate() {
+            let floor_hit = collision::raycast_world([x, y, 25.0], [0.0, 0.0, -1.0], 40.0, col)
+                .expect("Blood Gulch site must have floor");
+            let gz = floor_hit.point[2];
+
+            // 1a. Fast downward death-flying impact (`vel[2] = -12.5`) starting right above floor
+            let mut w = World::new([x, y, gz + 0.12], 0.0);
+            w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            w.bipeds[0].health = 0.0;
+            w.bipeds[0].shield = 0.0;
+            w.bipeds[0].death_flying = true;
+            w.bipeds[0].on_ground = false;
+            w.bipeds[0].vel = [4.5, -2.5, -12.5];
+            for _ in 0..80 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            let p = w.bipeds[0].pos;
+            let end_floor = collision::raycast_world([p[0], p[1], p[2] + 25.0], [0.0, 0.0, -1.0], 40.0, col)
+                .map(|h| h.point[2])
+                .unwrap_or(gz);
+            assert!(
+                p[2] >= end_floor - 0.25 && p[2] > -4.0,
+                "Site {si} fast downward death fell through Blood Gulch floor! pos={p:?} end_floor={end_floor}"
+            );
+
+            // 1b. Feet slightly embedded beneath terrain (`gz - 0.10`, e.g. from tilted vehicle seat / slope seam)
+            //     must be rescued UP onto the floor, NEVER shoved downward through the floor!
+            let mut we = World::new([x, y, gz - 0.10], 0.0);
+            we.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            we.bipeds[0].health = 0.0;
+            we.bipeds[0].shield = 0.0;
+            we.bipeds[0].on_ground = false;
+            we.bipeds[0].vel = [0.0, 0.0, -1.5];
+            for _ in 0..30 {
+                we.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(
+                we.bipeds[0].pos[2] >= gz - 0.15 && we.bipeds[0].on_ground,
+                "Site {si} slightly embedded corpse was pushed through floor instead of rescued! pos={:?} gz={gz}",
+                we.bipeds[0].pos
+            );
+        }
+
+        // 2. Explosive launch sideways into steep Blood Gulch hillsides + rocket blast underfoot
+        for &(x, y, bx, by) in &[
+            (74.0f32, -130.0f32, 72.0f32, -129.0f32),
+            (81.0, -112.0, 79.5, -112.0),
+            (56.0, -124.0, 58.0, -124.0),
+        ] {
+            let gz = collision::raycast_world([x, y, 25.0], [0.0, 0.0, -1.0], 40.0, col).unwrap().point[2];
+            let mut w = World::new([x, y, gz + 0.05], 0.0);
+            w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            w.bipeds[0].health = 0.0;
+            w.bipeds[0].shield = 0.0;
+            w.launch_explosive_death(0, [bx, by, gz + 0.2], 1.0, 1.45);
+            for _ in 0..85 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            let p = w.bipeds[0].pos;
+            assert!(
+                p[2] > -3.0 && w.bipeds[0].on_ground,
+                "Explosive hillside death fell through floor! pos={p:?} og={}",
+                w.bipeds[0].on_ground
+            );
+        }
+
+        // 3. Dying inside Ghost, Warthog, Banshee, and Scorpion (both sniped out of seat AND detonated)
+        //    plus hillside vehicle exit -> ZERO floor falls!
+        for kind in [
+            vehicle::VehicleKind::Ghost,
+            vehicle::VehicleKind::Warthog,
+            vehicle::VehicleKind::Banshee,
+            vehicle::VehicleKind::Scorpion,
+        ] {
+            let gz = collision::raycast_world([74.0, -130.0, 25.0], [0.0, 0.0, -1.0], 40.0, col).unwrap().point[2];
+            let mut w = World::new([74.0, -130.0, gz + 0.05], 0.0);
+            w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            let vi = w.spawn_vehicle(kind, [74.0, -130.0, gz - 0.08], 0.5).unwrap();
+            w.vehicles[vi].seats[0] = 0;
+            w.bipeds[0].pos = [74.0, -130.0, gz - 0.12]; // Simulates tilted seat dipping below terrain!
+            w.bipeds[0].health = 0.0;
+            w.bipeds[0].shield = 0.0;
+            for _ in 0..60 {
+                w.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(
+                w.biped_vehicle(0).is_none(),
+                "Dead driver in {kind:?} must be ejected cleanly in Local Practice!"
+            );
+            assert!(
+                w.bipeds[0].pos[2] >= gz - 0.25 && w.bipeds[0].pos[2] > -3.0,
+                "Dead driver in tilted {kind:?} fell through floor! pos={:?} gz={gz}",
+                w.bipeds[0].pos
+            );
+
+            // Detonating occupied vehicle on slope
+            let mut wd = World::new([74.0, -130.0, gz + 0.05], 0.0);
+            wd.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            let dvi = wd.spawn_vehicle(kind, [74.0, -130.0, gz - 0.05], 0.5).unwrap();
+            wd.vehicles[dvi].seats[0] = 0;
+            wd.bipeds[0].pos = [74.0, -130.0, gz - 0.10];
+            wd.detonate_vehicle(dvi, MAX_BIPEDS, col);
+            for _ in 0..85 {
+                wd.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(
+                wd.bipeds[0].pos[2] > -3.0,
+                "Detonated {kind:?} occupant fell through floor! pos={:?}",
+                wd.bipeds[0].pos
+            );
+        }
+
+        // 4. Online Blood Gulch Duel: dying in a tilted vehicle + explosive launch never falls through floor!
+        if let Ok(props_bytes) = std::fs::read(&props_p) {
+            let mut mw = World::new([68.0, -120.0, 2.0], 0.0);
+            let rules = halo_net::lobby::Rules {
+                map: halo_net::lobby::Map::BloodGulch,
+                mode: pack_format::campaign::MpMode::TeamSlayer,
+                variant: pack_format::campaign::MpVariant::Classic,
+                score_limit: 25,
+                bots: halo_net::lobby::Bots::Off,
+            };
+            let mut duel = multiplayer::Duel::from_map_arena(&mut mw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes)
+                .expect("Online Blood Gulch Duel");
+            let gz = collision::raycast_world([68.0, -120.0, 25.0], [0.0, 0.0, -1.0], 40.0, col).unwrap().point[2];
+            {
+                let w = duel.world_mut();
+                w.bipeds[0].pos = [68.0, -120.0, gz + 0.10];
+                w.bipeds[0].health = 0.0;
+                w.bipeds[0].shield = 0.0;
+                w.bipeds[0].death_flying = true;
+                w.bipeds[0].on_ground = false;
+                w.bipeds[0].vel = [5.0, -3.0, -13.0];
+            }
+            for _ in 0..85 {
+                let tick = duel.world().tick_count;
+                duel.advance(multiplayer::Frame {
+                    tick,
+                    host: multiplayer::Movement::default(),
+                    guest: multiplayer::Movement::default(),
+                })
+                .expect("arena tick");
+                assert!(
+                    duel.world().bipeds[0].pos[2] > -3.0,
+                    "Online Blood Gulch corpse fell through floor! pos={:?}",
+                    duel.world().bipeds[0].pos
+                );
+            }
+        }
+    }
 }

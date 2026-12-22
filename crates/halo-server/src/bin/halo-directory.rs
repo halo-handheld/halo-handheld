@@ -528,14 +528,14 @@ mod tests {
     #[test]
     fn github_releases_parser_and_version_query_reply() {
         let sample = r#"[
-            {"tag_name":"alpha-v1.3.0","draft":true,"prerelease":true},
-            {"tag_name":"alpha-v1.2.0","draft":false,"prerelease":true},
-            {"tag_name":"alpha-v1.1.0","draft":false,"prerelease":true}
+            {"tag_name":"alpha-v9.3.0","draft":true,"prerelease":true},
+            {"tag_name":"alpha-v9.2.0","draft":false,"prerelease":true},
+            {"tag_name":"alpha-v9.1.0","draft":false,"prerelease":true}
         ]"#;
         let parsed = parse_github_releases_json(sample).unwrap();
         assert_eq!(
             parsed,
-            GameVersion { phase: ReleasePhase::Alpha, major: 1, minor: 2, patch: 0 }
+            GameVersion { phase: ReleasePhase::Alpha, major: 9, minor: 2, patch: 0 }
         );
         let tracker = ReleaseTracker::new(parsed, None, None);
         let mut r = Registry::with_config(None, tracker);

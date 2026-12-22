@@ -721,6 +721,7 @@ impl World {
                     self.bipeds[oi].shield = 0.0;
                     self.bipeds[oi].health = 0.0;
                     self.bipeds[oi].last_hit_flags = 0;
+                    self.clamp_biped_above_floor(oi, col);
                     self.launch_explosive_death(oi, blast_pos, 1.0, 1.35);
                     self.emit_damage_audio(oi, ps, ph);
                     self.record_kill_and_blood(killer, oi, col);
@@ -793,6 +794,24 @@ impl World {
         let owner_team = if killer < MAX_BIPEDS { self.bipeds[killer].team } else { TEAM_HUMAN };
         self.emit_sound(blast_pos, 56.0, owner_team);
         self.spawn_vehicle_explosion_fx(blast_pos, kind);
+    }
+
+    /// Lift a biped cleanly above walkable BSP terrain if their position dipped beneath a slope/floor
+    /// (e.g. dying while seated in a tilted/flipped Ghost, Warthog, Banshee, or Scorpion on Blood Gulch).
+    pub(crate) fn clamp_biped_above_floor(&mut self, bi: usize, col: CollisionWorld<'_>) {
+        if bi >= MAX_BIPEDS || col.tris.is_empty() {
+            return;
+        }
+        let p = self.bipeds[bi].pos;
+        // Probe down from +1.05 wu (well below interior roofs/ceilings) to catch terrain up to +0.95 wu above `p[2]`.
+        if let Some(hit) = crate::collision::raycast_world([p[0], p[1], p[2] + 1.05], [0.0, 0.0, -1.0], 1.35, col.without_props()) {
+            if hit.normal[2] >= 0.55 && hit.point[2] > p[2] && hit.point[2] <= p[2] + 0.98 {
+                self.bipeds[bi].pos[2] = hit.point[2] + 0.03;
+                if self.bipeds[bi].vel[2] < 0.0 {
+                    self.bipeds[bi].vel[2] = 0.0;
+                }
+            }
+        }
     }
 
     /// Remove biped `bi` from any vehicle seat without teleporting (used on death/disconnect).
@@ -1015,6 +1034,12 @@ impl World {
 
     /// Exit current vehicle cleanly to its horizontal left side (`1.4 wu` offset, safe even if tilted/flipped).
     pub fn exit_vehicle(&mut self, bi: usize) -> bool {
+        self.exit_vehicle_with_col(bi, CollisionWorld::EMPTY)
+    }
+
+    /// Collision-aware vehicle exit: tests Left, Right, Rear, and Roof exit candidates so exiting on a
+    /// steep Blood Gulch hillside or beside a base wall NEVER embeds the player underneath terrain or behind a wall!
+    pub fn exit_vehicle_with_col(&mut self, bi: usize, col: CollisionWorld<'_>) -> bool {
         let Some((vi, seat)) = self.biped_vehicle(bi) else {
             return false;
         };
@@ -1030,8 +1055,34 @@ impl World {
         let (sy, cy) = sim_sin_cos(vyaw);
         let side_dist = if vkind == VehicleKind::Scorpion { 1.95f32 } else { 1.40f32 };
         let safe_z = com[2].max(vpos[2]) + 0.25;
-        self.bipeds[bi].pos = [com[0] - sy * side_dist, com[1] + cy * side_dist, safe_z];
+        let candidates = [
+            [com[0] - sy * side_dist, com[1] + cy * side_dist, safe_z], // Left side (retail default)
+            [com[0] + sy * side_dist, com[1] - cy * side_dist, safe_z], // Right side fallback
+            [com[0] - cy * side_dist, com[1] - sy * side_dist, safe_z], // Rear fallback
+            [com[0], com[1], safe_z + 0.85],                            // Above hull fallback
+        ];
+        let mut chosen = candidates[0];
+        if !col.tris.is_empty() {
+            let bsp_only = col.without_props();
+            let origin_check = [com[0], com[1], safe_z];
+            for &cand in &candidates {
+                if crate::collision::check_wall_segment(origin_check, cand, bsp_only).is_some() {
+                    continue;
+                }
+                let mut pos = cand;
+                if let Some(fh) = crate::collision::raycast_world([pos[0], pos[1], pos[2] + 1.35], [0.0, 0.0, -1.0], 2.20, bsp_only) {
+                    if fh.normal[2] >= 0.55 && fh.point[2] > pos[2] && fh.point[2] <= pos[2] + 1.25 {
+                        pos[2] = fh.point[2] + 0.05;
+                    }
+                }
+                chosen = pos;
+                break;
+            }
+        }
+        self.bipeds[bi].pos = chosen;
         self.bipeds[bi].vel = [vvel[0] * 0.3, vvel[1] * 0.3, 0.55];
+        self.bipeds[bi].on_ground = false;
+        self.clamp_biped_above_floor(bi, col);
         true
     }
 
@@ -1063,7 +1114,7 @@ impl World {
         let in_veh = self.biped_vehicle(pi);
         if cv.use_action || cv.reload {
             if in_veh.is_some() {
-                self.exit_vehicle(pi);
+                self.exit_vehicle_with_col(pi, col);
             } else if let Some(fvi) = self.near_flippable_warthog(pi) {
                 self.start_flip_warthog(pi, fvi);
             } else if self.enter_nearest_vehicle(pi) {
@@ -1071,6 +1122,28 @@ impl World {
             }
         } else if cv.change_weapon && in_veh.is_some() {
             self.cycle_vehicle_seat(pi);
+        }
+
+        // Eject dead/invalid occupants from ALL active vehicles (Warthog, Ghost, Banshee, Scorpion)
+        // and clamp their corpse cleanly above terrain so tilted/flipped vehicle deaths never drop under the floor!
+        for vi in 0..MAX_VEHICLES {
+            if !self.vehicles[vi].active {
+                continue;
+            }
+            for s in 0..3 {
+                let occ = self.vehicles[vi].seats[s];
+                if occ >= 0 {
+                    let oi = occ as usize;
+                    if oi >= MAX_BIPEDS || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                        self.vehicles[vi].seats[s] = -1;
+                        self.vehicles[vi].at_rest = false;
+                        if oi < MAX_BIPEDS && self.bipeds[oi].active {
+                            self.bipeds[oi].on_ground = false;
+                            self.clamp_biped_above_floor(oi, col);
+                        }
+                    }
+                }
+            }
         }
 
         // Step 6.13: Allied Marines/teammates near an actively driven Warthog board the Gunner seat,
@@ -1082,16 +1155,6 @@ impl World {
             }
             let drv = self.vehicles[vi].seats[0];
             let gun = self.vehicles[vi].seats[1];
-            // Check dead/invalid occupants in any seat and eject immediately!
-            for s in 0..3 {
-                let occ = self.vehicles[vi].seats[s];
-                if occ >= 0 {
-                    let oi = occ as usize;
-                    if oi >= MAX_BIPEDS || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
-                        self.vehicles[vi].seats[s] = -1;
-                    }
-                }
-            }
             if self.vehicles[vi].ai_board_cd > 0 {
                 self.vehicles[vi].ai_board_cd -= 1;
             }
@@ -1189,7 +1252,7 @@ impl World {
             // Dismount Passenger AI if driver leaves/dies so passengers never sit stranded in empty Warthogs!
             let pass = self.vehicles[vi].seats[2];
             if pass >= 0 && pass != pi as i16 && self.vehicles[vi].seats[0] < 0 {
-                self.exit_vehicle(pass as usize);
+                self.exit_vehicle_with_col(pass as usize, col);
             }
             // Authentic Halo CE AI gunner dismount: never get stuck in a parked Warthog turret!
             if gun >= 0 && gun != pi as i16 {
@@ -1231,7 +1294,7 @@ impl World {
                     && self.bipeds[gi].shield <= 12.0;
                 if mp_gunner_bail || self.vehicles[vi].gunner_idle_ticks >= limit {
                     self.vehicles[vi].gunner_idle_ticks = 0;
-                    self.exit_vehicle(gi);
+                    self.exit_vehicle_with_col(gi, col);
                 }
             }
         }
@@ -1254,7 +1317,7 @@ impl World {
                 for s in 0..3 {
                     let occ = self.vehicles[vi].seats[s];
                     if occ >= 0 && (occ as usize) < MAX_BIPEDS {
-                        self.exit_vehicle(occ as usize);
+                        self.exit_vehicle_with_col(occ as usize, col);
                     }
                 }
                 self.vehicles[vi].active = false;
@@ -1502,6 +1565,10 @@ impl World {
                     {
                         self.vehicles[vi].seats[s] = -1;
                         self.vehicles[vi].at_rest = false;
+                        if oi < count && self.bipeds[oi].active {
+                            self.bipeds[oi].on_ground = false;
+                            self.clamp_biped_above_floor(oi, col);
+                        }
                     }
                 }
             }
@@ -1516,7 +1583,7 @@ impl World {
             let in_veh = self.biped_vehicle(i);
             if cv.use_action || cv.reload {
                 if in_veh.is_some() {
-                    self.exit_vehicle(i);
+                    self.exit_vehicle_with_col(i, col);
                     consumed_use[i] = true;
                 } else if let Some(fvi) = self.near_flippable_warthog(i) {
                     self.start_flip_warthog(i, fvi);
@@ -1556,7 +1623,7 @@ impl World {
                 for s in 0..3 {
                     let occ = self.vehicles[vi].seats[s];
                     if occ >= 0 && (occ as usize) < MAX_BIPEDS {
-                        self.exit_vehicle(occ as usize);
+                        self.exit_vehicle_with_col(occ as usize, col);
                     }
                 }
                 self.vehicles[vi].active = false;
@@ -2586,12 +2653,12 @@ impl World {
             for s in 0..3 {
                 let occ = self.vehicles[vi].seats[s];
                 if occ >= 0 && (occ as usize) < MAX_BIPEDS {
-                    self.exit_vehicle(occ as usize);
+                    self.exit_vehicle_with_col(occ as usize, col);
                 }
             }
         } else if ai_wants_exit {
             if let Some(di) = ai_drv {
-                self.exit_vehicle(di);
+                self.exit_vehicle_with_col(di, col);
                 self.vehicles[vi].ai_drive_ticks = 0;
                 self.vehicles[vi].ai_board_cd = 600; // 20s before any AI considers driving this Warthog again!
             }

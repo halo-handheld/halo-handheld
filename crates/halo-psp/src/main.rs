@@ -3272,11 +3272,20 @@ unsafe fn psp_main_inner() {
             let want_d = if player.death_flying { 2.85f32 } else { 2.20f32 };
             let dist = if !col_world.tris.is_empty() {
                 raycast_world(pivot, udir, want_d, col_world)
-                    .map_or(want_d, |h| (h.t - 0.48).max(0.45))
+                    .map_or(want_d, |h| (h.t - 0.18).clamp(0.05, h.t * 0.85))
             } else {
                 want_d
             };
-            [pivot[0] + udir[0] * dist, pivot[1] + udir[1] * dist, pivot[2] + udir[2] * dist]
+            let mut dcam = [pivot[0] + udir[0] * dist, pivot[1] + udir[1] * dist, pivot[2] + udir[2] * dist];
+            // Never let the death camera clip underneath a Blood Gulch hillside or sloped floor!
+            if !col_world.tris.is_empty() {
+                if let Some(fh) = raycast_world([dcam[0], dcam[1], dcam[2] + 0.90], [0.0, 0.0, -1.0], 1.15, col_world.without_props()) {
+                    if fh.normal[2] >= 0.55 && dcam[2] < fh.point[2] + 0.20 {
+                        dcam[2] = fh.point[2] + 0.20;
+                    }
+                }
+            }
+            dcam
         } else if let Some((vi, _seat)) = player_in_veh {
             let v = &world.vehicles[vi];
             let vspd = psp_math::sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);

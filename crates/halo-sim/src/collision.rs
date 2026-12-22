@@ -200,12 +200,24 @@ pub fn resolve_biped_collision(
                 let dist_sq = dot(diff, diff);
                 if dist_sq < r2 && dist_sq > 1e-10 {
                     let dist = sqrtf_approx(dist_sq);
-                    let pen = radius - dist;
+                    let up_n = if tri.normal[2] < 0.0 {
+                        [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
+                    } else {
+                        tri.normal
+                    };
+                    // Feet sphere on a walkable floor/slope triangle while standing or falling:
+                    // NEVER shove the biped DOWN through a single-sided floor triangle!
+                    let is_feet = z_off <= radius + 1e-3;
+                    let (n, pen) = if is_feet && up_n[2] >= 0.55 && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
+                        let signed_up = dot(sub(center, tri.v0), up_n);
+                        (up_n, (radius - signed_up).clamp(0.0, radius * 2.0))
+                    } else {
+                        (scale(diff, 1.0 / dist), radius - dist)
+                    };
                     if pen <= 1e-5 {
-                        if (diff[2] / dist) >= 0.65 { on_ground = true; }
+                        if n[2] >= 0.65 { on_ground = true; }
                         continue;
                     }
-                    let n = scale(diff, 1.0 / dist);
                     // Push out along contact normal
                     pos[0] += n[0] * pen;
                     pos[1] += n[1] * pen;
@@ -402,6 +414,7 @@ pub fn sweep_and_resolve_biped_world(
     world: CollisionWorld<'_>,
 ) -> (SlideResult, bool) {
     let mut blocked = false;
+    let mut floor_swept = false;
     if !world.tris.is_empty() {
         let dx = next_pos[0] - prev_pos[0];
         let dy = next_pos[1] - prev_pos[1];
@@ -473,12 +486,73 @@ pub fn sweep_and_resolve_biped_world(
                 }
             }
         }
+
+        // Swept 3D floor anti-tunneling guard: prevents fast falling bipeds, explosive `death_flying`
+        // corpses, and high-speed diagonal hillside impacts from tunneling through thin single-sided
+        // terrain/floor triangles in a single 30 Hz tick!
+        let sdx = next_pos[0] - prev_pos[0];
+        let sdy = next_pos[1] - prev_pos[1];
+        let sdz = next_pos[2] - prev_pos[2];
+        let sxy2 = sdx * sdx + sdy * sdy;
+        if sdz < -0.02 || sxy2 > (radius * 0.45) * (radius * 0.45) {
+            let orig = [prev_pos[0], prev_pos[1], prev_pos[2] + radius];
+            let dest = [next_pos[0], next_pos[1], next_pos[2]];
+            let seg = [dest[0] - orig[0], dest[1] - orig[1], dest[2] - orig[2]];
+            let seg_len = sqrtf_approx(seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2]);
+            if seg_len > 1e-4 && seg_len < 6.0 {
+                let sdir = [seg[0] / seg_len, seg[1] / seg_len, seg[2] / seg_len];
+                if let Some(fhit) = raycast_world(orig, sdir, seg_len, world) {
+                    if fhit.normal[2] >= 0.55 && fhit.t < seg_len {
+                        if sdz < -0.10 {
+                            // Steep downward impact: stop cleanly right on top of the crossed floor!
+                            next_pos[0] = fhit.point[0];
+                            next_pos[1] = fhit.point[1];
+                            next_pos[2] = fhit.point[2] + 0.005;
+                            if vel[2] < 0.0 {
+                                vel[2] = 0.0;
+                            }
+                            floor_swept = true;
+                        } else if fhit.point[2] <= prev_pos[2] + 0.45 {
+                            // Shallow descent or fast horizontal impact into a rising slope/hillside:
+                            // preserve XY motion and lift feet cleanly onto the terrain surface at `next_pos[0..2]`!
+                            let top_z = prev_pos[2].max(fhit.point[2]) + radius + 0.35;
+                            if let Some(dh) = raycast_world(
+                                [next_pos[0], next_pos[1], top_z],
+                                [0.0, 0.0, -1.0],
+                                (top_z - next_pos[2]) + 0.25,
+                                world,
+                            ) {
+                                if dh.normal[2] >= 0.55 && dh.point[2] > next_pos[2] && dh.point[2] <= prev_pos[2] + 0.65 {
+                                    next_pos[2] = dh.point[2] + 0.005;
+                                    if vel[2] < 0.0 {
+                                        vel[2] = 0.0;
+                                    }
+                                    floor_swept = true;
+                                }
+                            } else {
+                                next_pos[0] = fhit.point[0];
+                                next_pos[1] = fhit.point[1];
+                                next_pos[2] = fhit.point[2] + 0.005;
+                                if vel[2] < 0.0 {
+                                    vel[2] = 0.0;
+                                }
+                                floor_swept = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut res = resolve_biped_collision_world(next_pos, vel, radius, height, passes.max(1), world);
+    if floor_swept && res.vel[2] <= 0.05 {
+        res.on_ground = true;
+    }
 
     // Final airtight anti-tunneling verification against static BSP walls:
-    // If multi-pass pushout in an acute corner still crossed a solid wall, reject horizontal crossing cleanly!
+    // If multi-pass pushout in an acute corner still crossed a solid wall, reject horizontal crossing cleanly
+    // AND re-clamp Z above the floor at `prev_pos[0..2]` so reverting XY on a hillside never embeds below terrain!
     if !world.tris.is_empty() {
         let fdx = res.pos[0] - prev_pos[0];
         let fdy = res.pos[1] - prev_pos[1];
@@ -489,6 +563,19 @@ pub fn sweep_and_resolve_biped_world(
                 res.pos[1] = prev_pos[1];
                 res.vel[0] = 0.0;
                 res.vel[1] = 0.0;
+                if res.pos[2] < prev_pos[2] {
+                    let probe_z = prev_pos[2] + radius;
+                    let probe_len = (probe_z - res.pos[2]) + 0.08;
+                    if let Some(fh) = raycast_world([prev_pos[0], prev_pos[1], probe_z], [0.0, 0.0, -1.0], probe_len, world) {
+                        if fh.normal[2] >= 0.55 && fh.point[2] > res.pos[2] {
+                            res.pos[2] = fh.point[2];
+                            if res.vel[2] < 0.0 {
+                                res.vel[2] = 0.0;
+                            }
+                            res.on_ground = true;
+                        }
+                    }
+                }
                 blocked = true;
             }
         }
@@ -584,12 +671,24 @@ pub fn resolve_biped_collision_world(
                         let dist_sq = dot(diff, diff);
                         if dist_sq < r2 && dist_sq > 1e-10 {
                             let dist = sqrtf_approx(dist_sq);
-                            let pen = radius - dist;
+                            let up_n = if tri.normal[2] < 0.0 {
+                                [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
+                            } else {
+                                tri.normal
+                            };
+                            // Feet sphere on a walkable floor/slope triangle while standing or falling:
+                            // NEVER shove the biped DOWN through a single-sided floor triangle!
+                            let is_feet = z_off <= radius + 1e-3;
+                            let (n, pen) = if is_feet && up_n[2] >= 0.55 && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
+                                let signed_up = dot(sub(center, tri.v0), up_n);
+                                (up_n, (radius - signed_up).clamp(0.0, radius * 2.0))
+                            } else {
+                                (scale(diff, 1.0 / dist), radius - dist)
+                            };
                             if pen <= 1e-5 {
-                                if (diff[2] / dist) >= 0.65 { on_ground = true; }
+                                if n[2] >= 0.65 { on_ground = true; }
                                 continue;
                             }
-                            let n = scale(diff, 1.0 / dist);
                             pos[0] += n[0] * pen;
                             pos[1] += n[1] * pen;
                             pos[2] += n[2] * pen;
