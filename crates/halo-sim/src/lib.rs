@@ -3482,13 +3482,19 @@ impl World {
                             self.spawn_particle(muzzle, [-shot_dir[0] * 0.6, -shot_dir[1] * 0.6, 0.45], 0xA8D4_D4D4, 0.16, 12);
                         }
                         Err(wh) => {
-                            // Fired point-blank into a wall/rock: spawn just in front of impact with 1-tick fuse so it detonates on this side!
+                            // Fired point-blank into a floor/wall/rock: spawn cleanly on the shooter's side
+                            // of the impact plane with `fuse_ticks = 0` so it detonates immediately on this
+                            // tick instead of ever tunneling behind the surface!
+                            let mut sn = wh.normal;
+                            if sn[0] * shot_dir[0] + sn[1] * shot_dir[1] + sn[2] * shot_dir[2] > 0.0 {
+                                sn = [-sn[0], -sn[1], -sn[2]];
+                            }
                             let mp = [
-                                wh.point[0] - shot_dir[0] * 0.06,
-                                wh.point[1] - shot_dir[1] * 0.06,
-                                wh.point[2] - shot_dir[2] * 0.06,
+                                wh.point[0] + sn[0] * 0.08,
+                                wh.point[1] + sn[1] * 0.08,
+                                wh.point[2] + sn[2] * 0.08,
                             ];
-                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, mp, rvel, 1);
+                            let _ = self.spawn_projectile(ProjectileKind::Rocket, pi as u16, mp, rvel, 0);
                         }
                     }
                     self.hs_vm.add_explosion_shake(0.28);
@@ -8645,14 +8651,22 @@ impl World {
     ) -> Result<[f32; 3], RayHit> {
         let len = sqrtf_approx(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).max(1e-5);
         let ndir = [dir[0] / len, dir[1] / len, dir[2] / len];
-        if let Some(hit) = self.raycast_all(origin, ndir, offset + 0.04, col) {
-            return Err(hit);
-        }
-        Ok([
+        let target = [
             origin[0] + ndir[0] * offset,
             origin[1] + ndir[1] * offset,
             origin[2] + ndir[2] * offset - z_drop,
-        ])
+        ];
+        // Raycast along the exact `origin -> target` segment (including `z_drop`) so aiming steeply
+        // down at feet or stairs can NEVER spawn a rocket/projectile underneath the floor mesh!
+        let dx = target[0] - origin[0];
+        let dy = target[1] - origin[1];
+        let dz = target[2] - origin[2];
+        let dlen = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(1e-5);
+        let seg_dir = [dx / dlen, dy / dlen, dz / dlen];
+        if let Some(hit) = self.raycast_all(origin, seg_dir, dlen + 0.04, col) {
+            return Err(hit);
+        }
+        Ok(target)
     }
 
     fn resolve_door_collisions(&mut self, col: CollisionWorld<'_>) {
@@ -12529,6 +12543,36 @@ mod tier2_opence_parity_tests {
             "Rocket kill arc height must stay within retail Halo CE (~1.1 wu), got peak_z={r_peak_z:.2}"
         );
         assert!(!wr.bipeds[0].death_flying && wr.bipeds[0].on_ground, "Rocket corpse must settle cleanly!");
+
+        // Regression test: firing a Rocket Launcher steeply down at feet (`pitch = -1.15..-1.38`)
+        // must ALWAYS detonate on the floor (never spawn underneath the terrain via `z_drop`!) and
+        // launch the Spartan within the calibrated retail Halo CE distance/height bounds.
+        for &pitch in &[-1.15f32, -1.20, -1.25, -1.38] {
+            let mut wd = World::new([0.0, 0.0, 0.0], 0.0);
+            wd.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            wd.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 8 };
+            wd.bipeds[0].active_weapon = 0;
+            wd.bipeds[0].pitch = pitch;
+            let mut fire = ControlValues::default();
+            fire.fire = true;
+            wd.tick_controls_world(fire, col);
+            for _ in 0..8 {
+                wd.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(
+                wd.bipeds[0].health <= 0.0,
+                "Steep downward Rocket shot at pitch={pitch:.2} must detonate on the floor and kill shooter (never tunnel underground!)"
+            );
+            for _ in 0..64 {
+                wd.tick_controls_world(ControlValues::default(), col);
+            }
+            let d = sqrtf_approx(wd.bipeds[0].pos[0] * wd.bipeds[0].pos[0] + wd.bipeds[0].pos[1] * wd.bipeds[0].pos[1]);
+            assert!(
+                d <= 5.4 && wd.bipeds[0].pos[2] >= -0.05,
+                "Downward Rocket blast at pitch={pitch:.2} must stay grounded & bounded, got pos={:?} dist={d:.2}",
+                wd.bipeds[0].pos
+            );
+        }
     }
 
     #[test]
