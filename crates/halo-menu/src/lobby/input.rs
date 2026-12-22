@@ -20,7 +20,7 @@ pub enum Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Ready, Team, Vote, Chat, Kick, Bots, Rules, Start, Leave,
-    Map, Mode, Variant, Score, Count, Difficulty, Apply, Back, Stay,
+    Map, Mode, Variant, Score, FriendlyFire, Count, Difficulty, Apply, Back, Stay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,11 +150,13 @@ impl Controller {
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Carnage | Page::Chat | Page::Kick => &[Back],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode.is_team()) {
-                (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Apply, Back],
-                (Seat::Host, _, true) => &[Map, Mode, Variant, Score, Bots, Difficulty, Apply, Back],
+                (Seat::Host, super::Bots::Off, true) => &[Map, Mode, Variant, Score, FriendlyFire, Bots, Apply, Back],
+                (Seat::Host, super::Bots::Off, false) => &[Map, Mode, Variant, Score, Bots, Apply, Back],
+                (Seat::Host, _, true) => &[Map, Mode, Variant, Score, FriendlyFire, Bots, Difficulty, Apply, Back],
                 (Seat::Host, _, false) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Apply, Back],
-                (Seat::Guest, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Back],
-                (Seat::Guest, _, true) => &[Map, Mode, Variant, Score, Bots, Difficulty, Back],
+                (Seat::Guest, super::Bots::Off, true) => &[Map, Mode, Variant, Score, FriendlyFire, Bots, Back],
+                (Seat::Guest, super::Bots::Off, false) => &[Map, Mode, Variant, Score, Bots, Back],
+                (Seat::Guest, _, true) => &[Map, Mode, Variant, Score, FriendlyFire, Bots, Difficulty, Back],
                 (Seat::Guest, _, false) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Back],
             },
         }
@@ -379,7 +381,7 @@ impl Controller {
         if !cross && horizontal == 0 { return Effect::None; }
         // A held direction may scroll or cycle values, but never flip Bots/Team
         // repeatedly, especially on the room page where it invalidates Ready.
-        if matches!(row, Row::Bots | Row::Team) && !cross && horizontal & !held == 0 {
+        if matches!(row, Row::Bots | Row::Team | Row::FriendlyFire) && !cross && horizontal & !held == 0 {
             return Effect::None;
         }
         match row {
@@ -441,7 +443,7 @@ impl Controller {
                 self.room_page(Row::Rules);
                 effect
             }
-            Row::Map | Row::Mode | Row::Variant | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
+            Row::Map | Row::Mode | Row::Variant | Row::Score | Row::FriendlyFire | Row::Bots | Row::Count | Row::Difficulty => {
                 if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
                 let mut next = self.draft;
                 let left = !cross && horizontal == btn::LEFT;
@@ -514,6 +516,9 @@ fn adjust(rules: &mut Rules, row: Row, left: bool) {
             let limits = rules.mode.score_limits();
             let i = limits.iter().position(|&n| n == rules.score_limit).unwrap_or(0);
             rules.score_limit = limits[(i + if left { 2 } else { 1 }) % 3];
+        }
+        Row::FriendlyFire => {
+            rules.friendly_fire = !rules.friendly_fire;
         }
         Row::Bots => rules.bots = toggle_bots(rules.bots),
         Row::Count => {

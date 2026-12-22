@@ -1928,6 +1928,31 @@ impl World {
         }
     }
 
+    /// True when `attacker_idx` and `victim_idx` are different bipeds on the same team in a team
+    /// multiplayer match with Friendly Fire OFF (`!self.mp_config.friendly_fire`).
+    /// Self-damage (`attacker_idx == victim_idx`) and FFA / Campaign modes are never blocked here.
+    #[inline]
+    pub fn is_blocked_friendly_fire(&self, attacker_idx: usize, victim_idx: usize) -> bool {
+        if attacker_idx == victim_idx || attacker_idx >= MAX_BIPEDS || victim_idx >= MAX_BIPEDS {
+            return false;
+        }
+        if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
+            return false;
+        }
+        if !self.mp_config.mode.is_team() || self.mp_config.friendly_fire {
+            return false;
+        }
+        self.bipeds[attacker_idx].team == self.bipeds[victim_idx].team
+    }
+
+    /// True when team multiplayer Friendly Fire is explicitly enabled (`mp_config.friendly_fire`).
+    #[inline]
+    pub fn allows_mp_friendly_fire(&self) -> bool {
+        pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+            && self.mp_config.mode.is_team()
+            && self.mp_config.friendly_fire
+    }
+
     /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, ground blood pool,
     /// AND authentic OpenCE campaign squad reactions (Hunter bond-brother rage, Elite-death Grunt panic, squad alert)!
     pub fn record_kill_and_blood(&mut self, killer_idx: usize, victim_idx: usize, col: CollisionWorld<'_>) {
@@ -1996,7 +2021,7 @@ impl World {
                 ttl_ticks: 180,
             };
             self.push_kill_feed(entry);
-            if !is_suicide && killer_idx == self.player_index {
+            if !is_suicide && killer_idx == self.player_index && self.bipeds[killer_idx].team != victim_team {
                 self.trigger_hitmarker_kind(HITMARKER_KILL);
             }
             if victim_idx == self.player_index {
@@ -3569,7 +3594,7 @@ impl World {
                         let wt = wh.map(|h| h.t).unwrap_or(spec.range_wu);
                         let mut p_hit: Option<(usize, f32)> = None;
                         for (ti, tb) in self.bipeds.iter().enumerate() {
-                            if ti == pi || !tb.active || tb.health <= 0.0 {
+                            if ti == pi || !tb.active || tb.health <= 0.0 || self.is_blocked_friendly_fire(pi, ti) {
                                 continue;
                             }
                             let pose = targets.pose(ti, tb);
@@ -3663,7 +3688,7 @@ impl World {
                 // so short Grunts, tall Hunters, and enemies backed up against rocks/walls always register cleanly!
                 let mut hit_biped: Option<(usize, f32)> = None;
                 for (ti, tb) in self.bipeds.iter().enumerate() {
-                    if ti == pi || !tb.active || tb.health <= 0.0 {
+                    if ti == pi || !tb.active || tb.health <= 0.0 || self.is_blocked_friendly_fire(pi, ti) {
                         continue;
                     }
                     let pose = targets.pose(ti, tb);
@@ -4013,9 +4038,10 @@ impl World {
         let scan_reach = if is_flag_melee { 1.22 } else { 1.38 };
         let hit_reach = if is_flag_melee { 1.22 } else { 1.20 };
 
+        let allow_ff = self.allows_mp_friendly_fire();
         let mut best_m: Option<(usize, f32, [f32; 3], f32)> = None;
         for (ti, tb) in self.bipeds.iter().enumerate() {
-            if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team {
+            if ti == pi || !tb.active || tb.health <= 0.0 || (tb.team == player_team && !allow_ff) {
                 continue;
             }
             let tc = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.45];
@@ -4686,7 +4712,7 @@ impl World {
                 if supercombine {
                     let blast_r = 3.5f32;
                     for ti in 0..MAX_BIPEDS {
-                        if !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 {
+                        if !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, ti) {
                             continue;
                         }
                         let dx = self.bipeds[ti].pos[0] - npos[0];
@@ -4798,7 +4824,7 @@ impl World {
                 let sb_y_lo = p.pos[1].min(sb_end_y) - 0.65;
                 let sb_y_hi = p.pos[1].max(sb_end_y) + 0.65;
                 for (bi, tb) in self.bipeds.iter().enumerate() {
-                    if bi == owner_idx || !tb.active || tb.health <= 0.0 {
+                    if bi == owner_idx || !tb.active || tb.health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
                         continue;
                     }
                     let pose = bullets.pose(owner_idx, bi, tb);
@@ -4989,7 +5015,7 @@ impl World {
                             if step_len > 1e-4 {
                                 let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
                                 for bi in 0..MAX_BIPEDS {
-                                    if bi == owner_idx || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                                    if bi == owner_idx || !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
                                         continue;
                                     }
                                     let tc = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42];
@@ -5190,7 +5216,7 @@ impl World {
                     let (core_r, blast_r) = if is_plasma { (0.50f32, 2.00f32) } else { (0.50f32, 2.50f32) };
                     let base_dmg = 155.0f32;
                     for bi in 0..MAX_BIPEDS {
-                        if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                        if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
                             continue;
                         }
                         let dx = self.bipeds[bi].pos[0] - p.pos[0];
@@ -5438,8 +5464,9 @@ impl World {
                     let pb_x_hi = p.pos[0].max(pb_end_x) + 0.65;
                     let pb_y_lo = p.pos[1].min(pb_end_y) - 0.65;
                     let pb_y_hi = p.pos[1].max(pb_end_y) + 0.65;
+                    let allow_proj_ff = self.allows_mp_friendly_fire();
                     for (bi, tb) in self.bipeds.iter().enumerate() {
-                        if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
+                        if bi == owner_idx || !tb.active || tb.health <= 0.0 || (tb.team == owner_team && !allow_proj_ff) {
                             continue;
                         }
                         if owner_veh.is_some()
@@ -5563,7 +5590,7 @@ impl World {
                         let blast_r = 4.20f32;
                         let core_r = 1.45f32;
                         for bi in 0..MAX_BIPEDS {
-                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
                                 continue;
                             }
                             let bp = self.bipeds[bi].pos;
@@ -5664,7 +5691,7 @@ impl World {
                         let blast_r = 2.65f32;
                         let max_player_dmg = 56.0 * self.enemy_damage_multiplier();
                         for bi in 0..MAX_BIPEDS {
-                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
                                 continue;
                             }
                             let bp = self.bipeds[bi].pos;
@@ -15245,6 +15272,7 @@ mod tier2_opence_parity_tests {
                     variant: pack_format::campaign::MpVariant::Classic,
                     score_limit: 25,
                     bots: halo_net::lobby::Bots::Off,
+                    friendly_fire: false,
                 };
                 // team_mask bit=1 => Blue team (seats 2..=5), bit=0 => Red team (seats 0..=1)
                 let team_mask = 0b0011_1100u8;
@@ -15539,6 +15567,7 @@ mod tier2_opence_parity_tests {
                     variant: pack_format::campaign::MpVariant::Classic,
                     score_limit: 3,
                     bots: halo_net::lobby::Bots::Off,
+                    friendly_fire: false,
                 };
                 // Seats 0,1 = Red (team 0); Seats 2,3 = Blue (team 1)
                 let team_mask = 0b0000_1100u8;
@@ -15755,6 +15784,7 @@ mod tier2_opence_parity_tests {
                     variant: pack_format::campaign::MpVariant::Classic,
                     score_limit: 3,
                     bots: halo_net::lobby::Bots::Off,
+                    friendly_fire: false,
                 };
                 let duel = multiplayer::Duel::from_map_arena(
                     &mut mw,
@@ -16058,6 +16088,7 @@ mod tier2_opence_parity_tests {
                     variant: pack_format::campaign::MpVariant::Classic,
                     score_limit: 25,
                     bots: halo_net::lobby::Bots::Off,
+                    friendly_fire: false,
                 };
                 // 6 seats: seats 0,1,2 Red (team_mask bit=0); seats 3,4,5 Blue (team_mask bit=1)
                 let team_mask = 0b0011_1000u8;
@@ -16220,6 +16251,7 @@ mod tier2_opence_parity_tests {
                 variant: pack_format::campaign::MpVariant::Classic,
                 score_limit: 25,
                 bots: halo_net::lobby::Bots::Off,
+                friendly_fire: false,
             };
             let mut duel = multiplayer::Duel::from_map_arena(&mut mw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes)
                 .expect("Online Blood Gulch Duel");

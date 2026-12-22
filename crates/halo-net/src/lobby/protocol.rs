@@ -113,7 +113,7 @@ fn write_rules(r: Rules) -> Result<[u8; 5], Error> {
         MpMode::KingOfTheHill => 3u8,
         MpMode::CrazyKing => 4u8,
     };
-    let mode_byte = mode_id | ((r.variant as u8) << 4);
+    let mode_byte = mode_id | ((r.variant as u8) << 4) | ((r.friendly_fire as u8) << 7);
     Ok([r.map as u8, mode_byte, r.score_limit as u8, count, difficulty])
 }
 
@@ -126,7 +126,8 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
         4 => MpMode::CrazyKing,
         _ => return Err(Error::Rules),
     };
-    let variant = MpVariant::from_u8(bytes[1] >> 4).ok_or(Error::Rules)?;
+    let variant = MpVariant::from_u8((bytes[1] >> 4) & 0x07).ok_or(Error::Rules)?;
+    let friendly_fire = (bytes[1] & 0x80) != 0;
     let bots = match (bytes[3], bytes[4]) {
         (0, 0) => Bots::Off,
         (1, d @ 0..=3) => Bots::One(Difficulty::from_u8(d)),
@@ -139,6 +140,7 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
         variant,
         score_limit: bytes[2] as u16,
         bots,
+        friendly_fire,
     };
     if !rules.valid() { return Err(Error::Rules); }
     Ok(rules)

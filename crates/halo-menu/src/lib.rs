@@ -374,7 +374,7 @@ impl MenuState {
             MenuScreen::PlayerProfile => self.profile_page.fields().len(),
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 7,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, BACK
-            MenuScreen::MultiplayerSetup => 11,                      // Mode, Variant, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
+            MenuScreen::MultiplayerSetup => 12,                      // Mode, Variant, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Friendly Fire, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
                 if MpMatchConfig::is_mp_mission(self.active_mission_id) {
@@ -489,7 +489,7 @@ impl MenuState {
         let in_profile_stats = self.screen == MenuScreen::PlayerProfile && self.profile_page == ProfilePage::Stats;
         let skip_row = |row: usize| {
             self.screen == MenuScreen::MultiplayerSetup
-                && ((!self.mp_config.mode.is_team() && matches!(row, 5..=8))
+                && ((!self.mp_config.mode.is_team() && matches!(row, 5..=9))
                     || (self.mp_config.mode == MpMode::CaptureTheFlag && matches!(row, 7..=8)))
         };
         if !in_profile_stats {
@@ -780,7 +780,7 @@ impl MenuState {
                                     self.mp_config.team2_color = 1; // Blue
                                 }
                                 self.screen = MenuScreen::MultiplayerSetup;
-                                self.cursor = 9; // Highlight START MATCH while all options above are directly editable!
+                                self.cursor = 10; // Highlight START MATCH while all options above are directly editable!
                                 self.last_sfx = MenuSfx::Forward;
                             } else {
                                 self.set_status("MAP PACK NOT INSTALLED");
@@ -874,12 +874,16 @@ impl MenuState {
                             self.mp_config.team2_color = ((self.mp_config.team2_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        9 if confirm => {
+                        9 if self.mp_config.mode.is_team() && (delta != 0 || confirm) => {
+                            self.mp_config.friendly_fire = !self.mp_config.friendly_fire;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        10 if confirm => {
                             self.screen = MenuScreen::None;
                             self.last_sfx = MenuSfx::Forward;
                             return MenuAction::StartMission(self.pending_mission_id, self.selected_difficulty);
                         }
-                        10 if confirm => {
+                        11 if confirm => {
                             self.screen = MenuScreen::MultiplayerSelect;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Back;
@@ -1391,22 +1395,26 @@ mod phase9_menu_tests {
         assert_eq!(m.mp_config.team1_bots + m.mp_config.team2_bots, 7);
         assert_eq!((m.mp_config.team1_bots, m.mp_config.team2_bots), (4, 3));
 
-        // DOWN from row 4 (FFA BOTS) skips row 5 and disabled team rows 6..=8 straight to 9 (START MATCH)
+        // DOWN from row 4 (FFA BOTS) skips row 5 and disabled team rows 6..=9 straight to 10 (START MATCH)
         tap(&mut m, &mut cfg, btn::DOWN, false);
-        assert_eq!(m.cursor, 9);
-        // UP from row 9 skips 8..=5 straight back to 4
+        assert_eq!(m.cursor, 10);
+        // UP from row 10 skips 9..=5 straight back to 4
         tap(&mut m, &mut cfg, btn::UP, false);
         assert_eq!(m.cursor, 4);
 
-        // Even if cursor is forced onto row 5 or a team row in FFA, edits are ignored
-        for row in 5..=8 {
+        // Even if cursor is forced onto row 5 or a team row (including Friendly Fire) in FFA, edits are ignored
+        m.mp_config.friendly_fire = false;
+        for row in 5..=9 {
             m.cursor = row;
             tap(&mut m, &mut cfg, btn::RIGHT, false);
             tap(&mut m, &mut cfg, btn::CROSS, false);
         }
-        assert_eq!((m.mp_config.team1_bots, m.mp_config.team2_bots, m.mp_config.player_team, m.mp_config.team1_color, m.mp_config.team2_color), (4, 3, 0, 1, 2));
+        assert_eq!(
+            (m.mp_config.team1_bots, m.mp_config.team2_bots, m.mp_config.player_team, m.mp_config.team1_color, m.mp_config.team2_color, m.mp_config.friendly_fire),
+            (4, 3, 0, 1, 2, false)
+        );
 
-        // Team Slayer re-enables rows 5..=8 for navigation and editing
+        // Team Slayer re-enables rows 5..=9 (including Friendly Fire) for navigation and editing
         m.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
         m.cursor = 4;
         tap(&mut m, &mut cfg, btn::DOWN, false);
@@ -1415,9 +1423,14 @@ mod phase9_menu_tests {
         assert_eq!(m.cursor, 6);
         tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(m.mp_config.player_team, 1);
+        m.cursor = 9;
+        tap(&mut m, &mut cfg, btn::RIGHT, false);
+        assert!(m.mp_config.friendly_fire, "Friendly Fire must toggle ON in Team Slayer");
+        tap(&mut m, &mut cfg, btn::LEFT, false);
+        assert!(!m.mp_config.friendly_fire, "Friendly Fire must toggle back OFF");
 
         // Switching from a White FFA profile into Capture the Flag restores Red (0) vs Blue (1)
-        // and locks rows 7..=8 so CTF players can never accidentally spawn White!
+        // and locks rows 7..=8 while keeping row 9 (FRIENDLY FIRE) editable!
         m.profile.ffa_color = 7; // White
         m.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
         m.mp_config.score_limit = 25;
@@ -1436,8 +1449,12 @@ mod phase9_menu_tests {
         assert_eq!(m.mp_config.score_limit, 3);
         assert_eq!((m.mp_config.team1_color, m.mp_config.team2_color), (0, 1));
         m.cursor = 6;
-        tap(&mut m, &mut cfg, btn::DOWN, false); // Skips locked CTF team-color rows 7..=8 -> 9 (START MATCH)
+        tap(&mut m, &mut cfg, btn::DOWN, false); // Skips locked CTF team-color rows 7..=8 -> 9 (FRIENDLY FIRE)
         assert_eq!(m.cursor, 9);
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert!(m.mp_config.friendly_fire, "Friendly Fire must toggle ON in CTF");
+        tap(&mut m, &mut cfg, btn::DOWN, false); // 9 -> 10 (START MATCH)
+        assert_eq!(m.cursor, 10);
     }
 
     #[test]

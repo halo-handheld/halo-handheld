@@ -1697,8 +1697,16 @@ fn run() -> Result<(), String> {
             cfg.bot_backfill = true;
             continue;
         }
+        if k == "--friendly-fire" {
+            cfg.rules.friendly_fire = true;
+            continue;
+        }
+        if k == "--no-friendly-fire" {
+            cfg.rules.friendly_fire = false;
+            continue;
+        }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -1899,13 +1907,14 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let mut ver_buf = [0u8; 20];
     let mut gver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} ver={} sim={} min_ver={} digest={:08x}",
+        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} ff={} ver={} sim={} min_ver={} digest={:08x}",
         rules.map,
         rules.mode,
         playlist,
         rules.score_limit,
         countdown_secs,
         bot_backfill,
+        if rules.friendly_fire { "on" } else { "off" },
         GAME_VERSION.format_str(&mut gver_buf),
         simulation,
         required_version.format_str(&mut ver_buf),

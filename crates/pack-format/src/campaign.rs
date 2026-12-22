@@ -702,6 +702,9 @@ pub struct MpMatchConfig {
     /// Local player's selected visor tint (`0` = Gold default, `1..6` = Silver/Cyan/Crimson/Emerald/Cobalt).
     pub player_visor: u8,
     pub player_armor: Armor,
+    /// When `true` in team multiplayer modes (Team Slayer, Capture the Flag), teammates can damage
+    /// and betray each other; when `false` (default), friendly fire is disabled.
+    pub friendly_fire: bool,
 }
 
 impl MpMatchConfig {
@@ -717,6 +720,7 @@ impl MpMatchConfig {
         player_helmet: 0,
         player_visor: 0,
         player_armor: Armor::STOCK,
+        friendly_fire: false,
     };
 
     pub fn is_mp_mission(mission_id: u8) -> bool {

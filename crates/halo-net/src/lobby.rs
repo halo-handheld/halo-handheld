@@ -400,6 +400,7 @@ pub struct Rules {
     pub variant: MpVariant,
     pub score_limit: u16,
     pub bots: Bots,
+    pub friendly_fire: bool,
 }
 
 impl Rules {
@@ -409,6 +410,7 @@ impl Rules {
         variant: MpVariant::Classic,
         score_limit: 15,
         bots: Bots::Off,
+        friendly_fire: false,
     };
 
     pub fn valid(self) -> bool {

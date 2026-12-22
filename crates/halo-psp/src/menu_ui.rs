@@ -588,7 +588,7 @@ pub unsafe fn draw_menu(
 
             let mut hdr = StackBuf::<48>::new();
             let _ = write!(hdr, "MAP: {}", pm.title);
-            draw_text_small(38, 48, COL_HALO_GOLD, hdr.as_str());
+            draw_text_small(38, 47, COL_HALO_GOLD, hdr.as_str());
 
             let is_ctf = cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag;
             let c1_idx = if is_ctf { 0 } else { (cfg.team1_color as usize) % MP_COLOR_COUNT };
@@ -596,11 +596,11 @@ pub unsafe fn draw_menu(
             let is_ffa = !cfg.mode.is_team();
             let row_y = |i: usize| -> i16 {
                 let vis = if is_ffa && i > 5 { i - 1 } else { i };
-                63 + (vis as i16) * 15
+                63 + (vis as i16) * 14
             };
 
             let sy = row_y(menu.cursor);
-            draw_selection_bar(34, sy - 2, 446, sy + 12);
+            draw_selection_bar(34, sy - 2, 446, sy + 11);
 
             // Color preview swatches on rows 7 & 8 (only shown for team modes)
             if !is_ffa {
@@ -630,20 +630,24 @@ pub unsafe fn draw_menu(
             let mut r6 = StackBuf::<44>::new();
             let mut r7 = StackBuf::<40>::new();
             let mut r8 = StackBuf::<40>::new();
+            let mut r9 = StackBuf::<40>::new();
             if is_ffa {
                 let _ = write!(r6, "YOUR TEAM:      N/A (FFA)");
                 let _ = write!(r7, "TEAM 1 COLOR:   N/A (FFA)");
                 let _ = write!(r8, "TEAM 2 COLOR:   N/A (FFA)");
+                let _ = write!(r9, "FRIENDLY FIRE:  N/A (FFA)");
             } else if is_ctf {
                 let yt = if cfg.player_team == 0 { "RED TEAM" } else { "BLUE TEAM" };
                 let _ = write!(r6, "YOUR TEAM:      < {} >", yt);
                 let _ = write!(r7, "TEAM 1 COLOR:   RED (CTF)");
                 let _ = write!(r8, "TEAM 2 COLOR:   BLUE (CTF)");
+                let _ = write!(r9, "FRIENDLY FIRE:  < {} >", if cfg.friendly_fire { "ON" } else { "OFF" });
             } else {
                 let yt = if cfg.player_team == 0 { MP_COLOR_NAMES[c1_idx] } else { MP_COLOR_NAMES[c2_idx] };
                 let _ = write!(r6, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
                 let _ = write!(r7, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
                 let _ = write!(r8, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
+                let _ = write!(r9, "FRIENDLY FIRE:  < {} >", if cfg.friendly_fire { "ON" } else { "OFF" });
             }
 
             let labels = [
@@ -656,6 +660,7 @@ pub unsafe fn draw_menu(
                 r6.as_str(),
                 r7.as_str(),
                 r8.as_str(),
+                r9.as_str(),
                 "START MATCH",
                 "BACK",
             ];
@@ -664,12 +669,12 @@ pub unsafe fn draw_menu(
                     continue;
                 }
                 let y = row_y(i);
-                let disabled = (is_ffa && matches!(i, 6..=8)) || (is_ctf && matches!(i, 7..=8));
+                let disabled = (is_ffa && matches!(i, 6..=9)) || (is_ctf && matches!(i, 7..=8));
                 let col = if disabled {
                     COL_HALO_DISABLED
                 } else if i == menu.cursor {
                     COL_HALO_SEL_TEXT
-                } else if i == 9 {
+                } else if i == 10 {
                     COL_HALO_GOLD
                 } else {
                     COL_HALO_TEXT

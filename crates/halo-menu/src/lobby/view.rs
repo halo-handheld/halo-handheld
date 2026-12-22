@@ -299,7 +299,16 @@ fn draw_lobby_top_bar(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut
     draw(Header(if dedicated { "SERVER LOBBY" } else { "AD HOC LOBBY" }));
     draw(Panel(20, 41, 460, 63));
     draw(Text(30, 44, Selected, map_name(r)));
-    draw(Column(175, 44, 118, Ink::Header, mode_summary(r)));
+    let mut mbuf = [0u8; 24];
+    let mode_txt = if r.mode.is_team() && r.friendly_fire {
+        let mut n = 0usize;
+        push_utf8_prefix(&mut mbuf, &mut n, mode_summary(r), 18);
+        push_utf8_prefix(&mut mbuf, &mut n, " (FF)", 24);
+        core::str::from_utf8(&mbuf[..n]).unwrap_or(mode_summary(r))
+    } else {
+        mode_summary(r)
+    };
+    draw(Column(175, 44, 118, Ink::Header, mode_txt));
     draw(Text(296, 44, Ink::Header, target(r)));
     if let Some(ar) = room.arena_roster() {
         let mut cbuf = [0u8; 8];
@@ -728,13 +737,15 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
 fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Header("MATCH RULES"));
     draw(Panel(20, 44, 308, 200));
+    let step: i16 = if c.rows().len() > 8 { 15 } else { 16 };
     for (i, row) in c.rows().iter().copied().enumerate() {
-        let y = 48 + i as i16 * 16;
+        let y = 48 + i as i16 * step;
         let (label, value) = match row {
             Row::Map => ("MAP", map_name(r)),
             Row::Mode => ("MODE", mode(r)),
             Row::Variant => ("VARIANT", r.variant.name()),
             Row::Score => ("SCORE LIMIT", target(r)),
+            Row::FriendlyFire => ("FRIENDLY FIRE", if r.friendly_fire { "ON" } else { "OFF" }),
             Row::Bots => ("BOTS", if r.bots == Bots::Off { "OFF" } else { "ON" }),
             Row::Count => ("BOT COUNT", if matches!(r.bots, Bots::One(_)) { "1" } else { "2" }),
             Row::Difficulty => ("BOT DIFFICULTY", bot_level(r.bots)),
@@ -743,7 +754,7 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
             _ => continue,
         };
         let selected = row == c.focused();
-        if selected { draw(Focus(26, y - 1, 302, y + 14)); }
+        if selected { draw(Focus(26, y - 1, 302, y + step - 2)); }
         draw(Text(34, y, if selected { Selected } else { Label }, label));
         if !value.is_empty() { draw(Column(176, y, 124, Gold, value)); }
     }

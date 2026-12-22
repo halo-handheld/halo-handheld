@@ -641,8 +641,8 @@ impl World {
         if !v.active || !v.kind.is_destructible() || v.health <= 0.0 {
             return false;
         }
-        // In Team MP modes, prevent friendly-fire griefing on a teammate-occupied vehicle.
-        if self.mp_config.mode.is_team() && attacker < MAX_BIPEDS {
+        // In Team MP modes with Friendly Fire OFF, prevent friendly-fire griefing on a teammate-occupied vehicle.
+        if self.mp_config.mode.is_team() && !self.mp_config.friendly_fire && attacker < MAX_BIPEDS {
             let ateam = self.bipeds[attacker].team;
             let ally_inside = v.seats.iter().any(|&s| {
                 s >= 0
@@ -742,7 +742,7 @@ impl World {
             _ => 170.0f32,
         };
         for bi in 0..MAX_BIPEDS {
-            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(killer, bi) {
                 continue;
             }
             let bp = self.bipeds[bi].pos;
@@ -2666,7 +2666,7 @@ impl World {
                     continue;
                 }
                 if let Some(dt) = drv_team {
-                    if self.bipeds[bi].team == dt {
+                    if self.bipeds[bi].team == dt && !self.allows_mp_friendly_fire() {
                         continue;
                     }
                 }
@@ -2907,7 +2907,7 @@ impl World {
                     continue;
                 }
                 if let Some(dt) = drv_team {
-                    if self.bipeds[bi].team == dt {
+                    if self.bipeds[bi].team == dt && !self.allows_mp_friendly_fire() {
                         continue;
                     }
                 }
@@ -3120,7 +3120,7 @@ impl World {
                     continue;
                 }
                 if let Some(dt) = drv_team {
-                    if self.bipeds[bi].team == dt {
+                    if self.bipeds[bi].team == dt && !self.allows_mp_friendly_fire() {
                         continue;
                     }
                 }
@@ -3348,7 +3348,7 @@ impl World {
                     continue;
                 }
                 if let Some(dt) = drv_team {
-                    if self.bipeds[bi].team == dt {
+                    if self.bipeds[bi].team == dt && !self.allows_mp_friendly_fire() {
                         continue;
                     }
                 }

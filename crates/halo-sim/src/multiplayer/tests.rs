@@ -2656,6 +2656,7 @@ fn alpha200_online_vs_offline_and_singleplayer_parity_audit() {
             variant: pack_format::campaign::MpVariant::Classic,
             score_limit: 25,
             bots: Bots::Off,
+            friendly_fire: false,
         };
         let srv = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
         let cduel = Duel::from_map_arena(&mut cw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
@@ -2717,6 +2718,7 @@ fn alpha200_online_vs_offline_and_singleplayer_parity_audit() {
             variant: pack_format::campaign::MpVariant::Classic,
             score_limit: 25,
             bots: Bots::Off,
+            friendly_fire: false,
         };
         let mut duel = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
         duel.set_seat_bot(0, true);
@@ -2741,6 +2743,7 @@ fn alpha200_online_vs_offline_and_singleplayer_parity_audit() {
             variant: pack_format::campaign::MpVariant::Classic,
             score_limit: 25,
             bots: Bots::Off,
+            friendly_fire: false,
         };
         let mut duel = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
         duel.set_seat_bot(0, true);
@@ -2783,6 +2786,7 @@ fn alpha200_online_mp_vs_bot_mp_deep_parity() {
         variant: MpVariant::Classic,
         score_limit: 3,
         bots: Bots::Off,
+        friendly_fire: false,
     };
     let bases = crate::objective::ctf_flag_bases(Map::BloodGulch as u8);
     let c_duel = Duel::start_rows_inner(
@@ -2958,6 +2962,7 @@ fn alpha200_online_mp_vs_bot_mp_deep_parity() {
         variant: MpVariant::ShottySnipers,
         score_limit: 25,
         bots: Bots::Off,
+        friendly_fire: false,
     };
     let mut bw = World::new([0.0; 3], 0.0);
     let mut bduel = Duel::start_rows_inner(
@@ -3044,6 +3049,7 @@ fn online_remote_melee_and_blood_decal_expiration_parity() {
         variant: MpVariant::Classic,
         score_limit: 3,
         bots: Bots::Off,
+        friendly_fire: false,
     };
     let starts = [
         SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
@@ -3129,4 +3135,102 @@ fn online_remote_melee_and_blood_decal_expiration_parity() {
         client_b.world().blood_decals.iter().all(|d| !d.active),
         "Blood splatter must expire cleanly after BLOOD_DECAL_LIFETIME_TICKS (20s) on Online Multiplayer clients!"
     );
+}
+
+#[test]
+fn friendly_fire_toggle_local_and_online_parity() {
+    use pack_format::campaign::{MpMode, MpVariant, SlayerStart, BLOOD_GULCH_MISSION_ID};
+
+    let tris = [
+        collision::make_collision_tri([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0]),
+        collision::make_collision_tri([-30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]),
+    ];
+    let col = CollisionWorld::from_flat(&tris);
+
+    let make_team_world = |friendly_fire: bool| {
+        let mut w = World::new([0.0, 0.0, 0.05], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::TeamSlayer;
+        w.mp_config.friendly_fire = friendly_fire;
+        w.bipeds[0].team = 0;
+        // Teammate directly in front at 1.0 wu (within gunfire, melee, grenade, rocket, and splatter reach)
+        let ally = w
+            .spawn_ai_actor(crate::ai::ACTOR_SPARTAN_BOT, 0, 0, [1.0, 0.0, 0.05], 0.0, 0, 0)
+            .unwrap();
+        w.ai[ally].enabled = false;
+        w.bipeds[ally].vel = [0.0; 3];
+        // Enemy off to the side so match stays active
+        let enemy = w
+            .spawn_ai_actor(crate::ai::ACTOR_SPARTAN_BOT, 1, 0, [0.0, 12.0, 0.05], 0.0, 0, 0)
+            .unwrap();
+        w.ai[enemy].enabled = false;
+        (w, ally)
+    };
+
+    // 1. Friendly Fire OFF (`false`): rifle fire, shotgun, melee, frag grenade, rocket splash, and Warthog splatter
+    //    must deal ZERO damage to teammates!
+    let (mut w_off, ally) = make_team_world(false);
+    let init_sh = w_off.bipeds[ally].shield;
+    let init_hp = w_off.bipeds[ally].health;
+    // Hitscan Assault Rifle + Pistol
+    w_off.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 48 };
+    w_off.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+    assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Pistol must not hurt teammate");
+    // Shotgun
+    w_off.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::Shotgun, mag_ammo: 12, reserve_ammo: 24 };
+    w_off.bipeds[0].fire_cooldown = 0;
+    w_off.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+    assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Shotgun must not hurt teammate");
+    // Melee
+    w_off.bipeds[0].melee_cooldown = 0;
+    w_off.tick_controls_world(ControlValues { melee: true, ..Default::default() }, col);
+    assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Melee must not hurt teammate");
+    // Frag Grenade detonation right at teammate's feet
+    let _ = w_off.spawn_projectile(crate::ProjectileKind::FragGrenade, 0, [1.0, 0.0, 0.15], [0.0; 3], 1);
+    for _ in 0..3 {
+        w_off.tick_controls_world(ControlValues::default(), col);
+    }
+    assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Grenade blast must not hurt teammate");
+    // Rocket detonation right beside teammate
+    let _ = w_off.spawn_projectile(crate::ProjectileKind::Rocket, 0, [1.1, 0.0, 0.35], [14.5, 0.0, 0.0], 0);
+    w_off.tick_controls_world(ControlValues::default(), col);
+    assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Rocket blast must not hurt teammate");
+
+    // 2. Friendly Fire ON (`true`): gunfire, melee, and rocket blast MUST damage & kill teammates,
+    //    and betrayals must NEVER award kills or team score!
+    let (mut w_on, ally_on) = make_team_world(true);
+    w_on.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 48 };
+    w_on.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
+    assert!(w_on.bipeds[ally_on].shield < init_sh, "FF ON: Pistol must damage teammate!");
+    let sh_after_shot = w_on.bipeds[ally_on].shield;
+    w_on.bipeds[0].melee_cooldown = 0;
+    w_on.tick_controls_world(ControlValues { melee: true, ..Default::default() }, col);
+    assert!(
+        w_on.bipeds[ally_on].shield < sh_after_shot || w_on.bipeds[ally_on].health < init_hp,
+        "FF ON: Melee must damage teammate!"
+    );
+    // Rocket kill on teammate -> betrayal kills ally, awards ZERO kills & ZERO team points!
+    let _ = w_on.spawn_projectile(crate::ProjectileKind::Rocket, 0, [1.1, 0.0, 0.35], [14.5, 0.0, 0.0], 0);
+    w_on.tick_controls_world(ControlValues::default(), col);
+    assert!(w_on.bipeds[ally_on].health <= 0.0, "FF ON: Rocket blast must kill teammate!");
+    assert_eq!(w_on.bipeds[0].kills, 0, "Betrayal must NEVER award kills!");
+    assert_eq!(w_on.mp_scores[0], 0, "Betrayal must NEVER award team score!");
+
+    // 3. Dedicated Online Multiplayer `Rules.friendly_fire` propagates into `Duel.world.mp_config.friendly_fire`!
+    let starts = [
+        SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
+        SlayerStart { position: [4.0, 0.0, 0.05], facing: 0.0 },
+        SlayerStart { position: [12.0, 0.0, 0.05], facing: core::f32::consts::PI },
+    ];
+    let rules_ff = Rules {
+        map: Map::BloodGulch,
+        mode: MpMode::TeamSlayer,
+        variant: MpVariant::Classic,
+        score_limit: 25,
+        bots: Bots::Off,
+        friendly_fire: true,
+    };
+    let mut dw = World::new([0.0; 3], 0.0);
+    let duel = Duel::start_rows_inner(&mut dw, rules_ff, 3, 0, 0b100, true, starts.into_iter(), col).unwrap();
+    assert!(duel.world.mp_config.friendly_fire, "Online Duel must propagate Rules.friendly_fire=true into World::mp_config!");
 }

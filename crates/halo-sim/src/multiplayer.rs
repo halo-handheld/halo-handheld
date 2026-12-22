@@ -743,6 +743,7 @@ impl<'a> Duel<'a> {
             player_team: seat_team(rules.mode, local_seat, team_mask),
             team1_color: if rules.mode.is_team() { 0 } else { default_colors[0] },
             team2_color: if rules.mode.is_team() { 1 } else { default_colors[1] },
+            friendly_fire: rules.friendly_fire,
             ..MpMatchConfig::DEFAULT
         };
         world.init_mp_objective();

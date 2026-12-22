@@ -53,6 +53,10 @@ fn golden_bytes_round_trip_and_reject_every_truncation() {
         mode: MpMode::TeamSlayer, score_limit: 50,
         bots: Bots::Two(Difficulty::Legendary), ..Rules::DUEL
     };
+    let teams_ff = Rules {
+        mode: MpMode::CaptureTheFlag, variant: MpVariant::Swat, score_limit: 5,
+        bots: Bots::Off, friendly_fire: true, ..Rules::DUEL
+    };
     let classic_koth = Rules {
         mode: MpMode::KingOfTheHill, score_limit: 120,
         bots: Bots::Off, ..Rules::DUEL
@@ -63,7 +67,7 @@ fn golden_bytes_round_trip_and_reject_every_truncation() {
     };
     for message in [
         Message::Hello(BUILD), Message::Offer(Rules::DUEL), Message::Offer(teams),
-        Message::Offer(classic_koth), Message::Offer(crazy_king),
+        Message::Offer(teams_ff), Message::Offer(classic_koth), Message::Offer(crazy_king),
         Message::Accept, Message::Ready(false), Message::Leave,
         Message::State {
             rules: teams,
