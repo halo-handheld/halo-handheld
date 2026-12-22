@@ -273,16 +273,11 @@ fn draw_chat_panel(
 
     let my_prof = room.profile(c.seat());
     let my_name = my_prof.as_str();
-    let mut drawn = 0usize;
-    for msg in room.chat_log().iter().flatten() {
+    for (drawn, msg) in room.chat_log().iter().flatten().enumerate() {
         let y = 197 + (drawn as i16) * 15;
         let is_me = msg.sender_str() == my_name;
         let sender_ink = if is_me { Gold } else { Ink::Header };
         draw(ChatLine(30, y, 420, sender_ink, msg.sender_str(), msg.text_str()));
-        drawn += 1;
-    }
-    if drawn == 0 {
-        draw(Text(30, 210, Muted, "NO MESSAGES YET - PRESS [SQUARE] TO CHAT"));
     }
 }
 
