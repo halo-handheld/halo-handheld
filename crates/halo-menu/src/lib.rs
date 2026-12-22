@@ -23,6 +23,29 @@ use pack_format::campaign::{
 /// Campaign development continues unlocked on the `campaign-dev` branch.
 pub const CAMPAIGN_LOCKED: bool = true;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilePage { Options, Stats, Armor }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileField {
+    Callsign, Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Chest,
+    Secondary, Detail, Stats, Save, Customize,
+}
+
+impl ProfilePage {
+    pub fn fields(self) -> &'static [ProfileField] {
+        use ProfileField::*;
+        match self {
+            Self::Options => &[Callsign, Stats, Customize],
+            Self::Stats => &[],
+            Self::Armor if pack_format::campaign::CUSTOM_CHESTS_ENABLED =>
+                &[Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Chest, Secondary, Detail, Save],
+            Self::Armor =>
+                &[Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Secondary, Detail, Save],
+        }
+    }
+}
+
 /// Preset Quick Chat callouts under `Start → Quick Chat` (Phase 6).
 pub const QUICK_CHAT_MESSAGES: [&str; 6] = [
     "NEED BACKUP",
@@ -167,7 +190,7 @@ pub struct MenuState {
     pub profile_dirty: bool,
     pub career: pack_format::campaign::CareerStats,
     pub career_dirty: bool,
-    pub profile_show_stats: bool,
+    pub profile_page: ProfilePage,
     pub has_checkpoint: bool,
     pub campaign_locked: bool,
     pub awaiting_remap: Option<Action>,
@@ -207,7 +230,7 @@ impl MenuState {
             profile_dirty: false,
             career: pack_format::campaign::CareerStats::ZERO,
             career_dirty: false,
-            profile_show_stats: false,
+            profile_page: ProfilePage::Options,
             has_checkpoint,
             campaign_locked: CAMPAIGN_LOCKED,
             awaiting_remap: None,
@@ -226,6 +249,7 @@ impl MenuState {
         self.profile = profile;
         self.mp_config.player_helmet = profile.helmet;
         self.mp_config.player_visor = profile.visor_color;
+        self.mp_config.player_armor = profile.armor;
     }
 
     pub fn lobby(&self) -> Option<&lobby::Lobby> {
@@ -327,7 +351,7 @@ impl MenuState {
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
             MenuScreen::DedicatedServer => 3,
-            MenuScreen::PlayerProfile => 6,
+            MenuScreen::PlayerProfile => self.profile_page.fields().len(),
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 5,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, BACK
             MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
@@ -442,12 +466,15 @@ impl MenuState {
         }
 
         let rows = self.row_count().max(1);
-        if (pressed & btn::UP) != 0 {
-            self.cursor = if self.cursor == 0 { rows - 1 } else { self.cursor - 1 };
-            self.last_sfx = MenuSfx::Cursor;
-        } else if (pressed & btn::DOWN) != 0 {
-            self.cursor = (self.cursor + 1) % rows;
-            self.last_sfx = MenuSfx::Cursor;
+        let in_profile_stats = self.screen == MenuScreen::PlayerProfile && self.profile_page == ProfilePage::Stats;
+        if !in_profile_stats {
+            if (pressed & btn::UP) != 0 {
+                self.cursor = if self.cursor == 0 { rows - 1 } else { self.cursor - 1 };
+                self.last_sfx = MenuSfx::Cursor;
+            } else if (pressed & btn::DOWN) != 0 {
+                self.cursor = (self.cursor + 1) % rows;
+                self.last_sfx = MenuSfx::Cursor;
+            }
         }
 
         let confirm = (pressed & (btn::CROSS | btn::START | btn::R)) != 0;
@@ -567,7 +594,7 @@ impl MenuState {
                 } else if confirm && self.cursor == 4 {
                     self.screen = MenuScreen::PlayerProfile;
                     self.cursor = 0;
-                    self.profile_show_stats = false;
+                    self.profile_page = ProfilePage::Options;
                     self.last_sfx = MenuSfx::Forward;
                 } else if pressed & btn::CROSS != 0 {
                     match self.cursor {
@@ -585,29 +612,38 @@ impl MenuState {
                 }
             }
             MenuScreen::PlayerProfile => {
-                if (pressed & btn::SQUARE) != 0 {
-                    self.profile_show_stats = !self.profile_show_stats;
-                    self.last_sfx = MenuSfx::Cursor;
-                } else if back {
-                    if self.profile_show_stats {
-                        self.profile_show_stats = false;
+                use ProfileField::*;
+                let field = self.profile_page.fields().get(self.cursor).copied();
+                if self.profile_page == ProfilePage::Stats {
+                    if back || confirm {
+                        self.profile_page = ProfilePage::Options;
                         self.last_sfx = MenuSfx::Back;
+                    }
+                } else if back || (confirm && field == Some(Save)) {
+                    if self.profile_page == ProfilePage::Armor {
+                        self.profile_page = ProfilePage::Options;
+                        self.cursor = 2;
+                        self.set_status("");
                     } else {
                         self.screen = MenuScreen::MultiplayerHome;
                         self.cursor = 4;
-                        self.last_sfx = MenuSfx::Back;
                     }
-                } else if confirm && self.cursor == 5 && !self.profile_show_stats {
-                    self.screen = MenuScreen::MultiplayerHome;
-                    self.cursor = 4;
                     self.last_sfx = MenuSfx::Back;
-                } else if !self.profile_show_stats {
+                } else if confirm && field == Some(Stats) {
+                    self.profile_page = ProfilePage::Stats;
+                    self.last_sfx = MenuSfx::Forward;
+                } else if confirm && field == Some(Customize) {
+                    self.profile_page = ProfilePage::Armor;
+                    self.cursor = 0;
+                    self.set_status("");
+                    self.last_sfx = MenuSfx::Forward;
+                } else if let Some(field) = field {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
-                    match self.cursor {
-                        0 if confirm => {
+                    match field {
+                        Callsign if confirm => {
                             self.request_text(TextField::PlayerName);
                         }
-                        0 if (pressed & btn::TRIANGLE) != 0 => {
+                        Callsign if (pressed & btn::TRIANGLE) != 0 => {
                             let cur = self.profile.as_str();
                             let pi = PROFILE_NAME_PRESETS
                                 .iter()
@@ -618,13 +654,14 @@ impl MenuState {
                                 self.profile.ffa_color,
                             )
                             .with_helmet(self.profile.helmet)
-                            .with_visor(self.profile.visor_color);
+                            .with_visor(self.profile.visor_color)
+                            .with_armor(self.profile.armor);
                             self.set_profile(next);
                             self.profile_dirty = true;
                             self.set_status("PRESET NAME APPLIED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        1 if delta != 0 || confirm => {
+                        Primary if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let c = ((self.profile.ffa_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.profile.ffa_color = c;
@@ -635,7 +672,7 @@ impl MenuState {
                             self.set_status("FFA COLOR UPDATED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        2 if delta != 0 || confirm => {
+                        Helmet if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let hcnt = pack_format::campaign::HELMET_COUNT as i32;
                             let h = ((self.profile.helmet as i32) + step).rem_euclid(hcnt) as u8;
@@ -645,7 +682,7 @@ impl MenuState {
                             self.set_status("HELMET UPDATED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        3 if delta != 0 || confirm => {
+                        Visor if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let vcnt = pack_format::campaign::VISOR_COLOR_COUNT as i32;
                             let v = ((self.profile.visor_color as i32) + step).rem_euclid(vcnt) as u8;
@@ -655,12 +692,28 @@ impl MenuState {
                             self.set_status("VISOR COLOR UPDATED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        4 if delta != 0 || confirm => {
+                        Emblem if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let cnt = pack_format::campaign::PROFILE_EMBLEM_NAMES.len() as i32;
                             self.emblem = ((self.emblem as i32) + step).rem_euclid(cnt) as u8;
                             self.profile_dirty = true;
                             self.set_status("EMBLEM UPDATED");
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        LeftPad | RightPad | Chest | Secondary | Detail if delta != 0 || confirm => {
+                            use pack_format::campaign::{CHESTS, SHOULDERS};
+                            let a = &mut self.profile.armor;
+                            let (slot, count) = match field {
+                                LeftPad => (&mut a.left, SHOULDERS.len()),
+                                RightPad => (&mut a.right, SHOULDERS.len()),
+                                Chest => (&mut a.chest, CHESTS.len()),
+                                Secondary => (&mut a.secondary, MP_COLOR_COUNT + 1),
+                                _ => (&mut a.detail, MP_COLOR_COUNT + 1),
+                            };
+                            *slot = (*slot as i32 + if delta < 0 { -1 } else { 1 }).rem_euclid(count as i32) as u8;
+                            self.mp_config.player_armor = *a;
+                            self.profile_dirty = true;
+                            self.set_status("ARMOR UPDATED");
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         _ => {}
@@ -1216,5 +1269,33 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::DOWN, false);
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::MainMenu);
+    }
+
+    #[test]
+    fn player_profile_stats_row_replaces_square_shortcut() {
+        let mut cfg = ControlsConfig::default_config();
+        let mut m = MenuState::new(MenuScreen::PlayerProfile, 0xFFFF, false);
+        assert_eq!(m.row_count(), 3);
+        tap(&mut m, &mut cfg, btn::SQUARE, false);
+        assert_eq!(m.profile_page, ProfilePage::Options);
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        for exit in [btn::CROSS, btn::CIRCLE] {
+            tap(&mut m, &mut cfg, btn::CROSS, false);
+            assert_eq!(m.profile_page, ProfilePage::Stats);
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+            assert_eq!(m.cursor, 1);
+            tap(&mut m, &mut cfg, exit, false);
+            assert_eq!(m.profile_page, ProfilePage::Options);
+        }
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.profile_page, ProfilePage::Armor);
+        assert_eq!(m.cursor, 0);
+        tap(&mut m, &mut cfg, btn::UP, false);
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!((m.profile_page, m.cursor), (ProfilePage::Options, 2));
+        tap(&mut m, &mut cfg, btn::CIRCLE, false);
+        assert_eq!(m.screen, MenuScreen::MultiplayerHome);
+        assert_eq!(m.cursor, 4);
     }
 }

@@ -326,6 +326,7 @@ impl<'a> DuelLoad<'a> {
         if let Some(r) = roster {
             duel.set_arena_armor_colors(core::array::from_fn(|i| r.slots[i].ffa_color));
             duel.set_arena_helmets(core::array::from_fn(|i| r.slots[i].helmet));
+            duel.set_armor_parts(core::array::from_fn(|i| r.slots[i].armor));
             duel.set_arena_visors(core::array::from_fn(|i| r.slots[i].visor_color));
         } else {
             duel.set_armor_colors([
@@ -336,6 +337,10 @@ impl<'a> DuelLoad<'a> {
                 room.profile(Seat::Host).helmet,
                 room.profile(Seat::Guest).helmet,
             ]);
+            let mut parts = [pack_format::campaign::Armor::STOCK; MAX_PLAYERS];
+            parts[0] = room.profile(Seat::Host).armor;
+            parts[1] = room.profile(Seat::Guest).armor;
+            duel.set_armor_parts(parts);
             duel.set_visors([
                 room.profile(Seat::Host).visor_color,
                 room.profile(Seat::Guest).visor_color,
@@ -372,6 +377,7 @@ pub struct Duel<'a> {
     armor_colors: [u8; MAX_PLAYERS],
     helmets: [u8; MAX_PLAYERS],
     visors: [u8; MAX_PLAYERS],
+    parts: [pack_format::campaign::Armor; MAX_PLAYERS],
     server_seed: Option<u32>,
     starts: Starts,
     items: items::Items,
@@ -533,7 +539,8 @@ impl<'a> Duel<'a> {
             world, col, player_count, active_mask, team_mask, bot_mask: 0, arena_mode,
             humans, starts, items,
             footsteps: [0; MAX_PLAYERS], server_seed: None,
-            armor_colors: default_colors, helmets: [0; MAX_PLAYERS], visors: [0; MAX_PLAYERS], effects: Default::default(),
+            armor_colors: default_colors, helmets: [0; MAX_PLAYERS], visors: [0; MAX_PLAYERS],
+            parts: [pack_format::campaign::Armor::STOCK; MAX_PLAYERS], effects: Default::default(),
         })
     }
 
@@ -600,6 +607,7 @@ impl<'a> Duel<'a> {
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
             self.world.bipeds[i] = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[index]);
+            self.world.bipeds[i].armor_parts = self.parts[i];
             self.world.bipeds[i].visor_color = self.visors[i];
             self.humans[i].next_start = index + 1;
         }
@@ -627,6 +635,7 @@ impl<'a> Duel<'a> {
             let team = seat_team(mode, i, self.team_mask);
             let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
             let mut b = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[idx]);
+            b.armor_parts = self.parts[i];
             b.visor_color = self.visors[i];
             if (self.active_mask & (1 << i)) == 0 {
                 b.active = false;
@@ -710,7 +719,7 @@ impl<'a> Duel<'a> {
     }
 
     /// Spawn a Join-in-Progress human cleanly into `seat` (either an open slot or taking over a bot).
-    pub fn spawn_jip_seat(&mut self, seat: usize, team: u8, armor_color: u8, helmet: u8) -> bool {
+    pub fn spawn_jip_seat(&mut self, seat: usize, team: u8, profile: pack_format::campaign::PlayerProfile) -> bool {
         if seat >= MAX_PLAYERS || self.starts.len == 0 {
             return false;
         }
@@ -746,12 +755,15 @@ impl<'a> Duel<'a> {
         } else {
             self.team_mask &= !(1 << seat);
         }
-        self.armor_colors[seat] = armor_color % cap;
-        self.helmets[seat] = helmet % hcap;
+        self.armor_colors[seat] = profile.ffa_color % cap;
+        self.helmets[seat] = profile.helmet % hcap;
+        self.parts[seat] = profile.armor;
+        self.visors[seat] = profile.visor_color;
         let mode = self.world.mp_config.mode;
         let seat_tm = seat_team(mode, seat, self.team_mask);
         let color = seat_armor_color(mode, seat, self.team_mask, &self.armor_colors);
         self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.helmets[seat], self.starts.entries[idx]);
+        self.world.bipeds[seat].armor_parts = self.parts[seat];
         self.world.bipeds[seat].visor_color = self.visors[seat];
         self.humans[seat] = Human {
             next_start: idx + 1,
@@ -907,6 +919,13 @@ impl<'a> Duel<'a> {
         self.visors[1] = visors[1] % cap;
         self.world.bipeds[0].visor_color = self.visors[0];
         self.world.bipeds[1].visor_color = self.visors[1];
+    }
+
+    pub fn set_armor_parts(&mut self, parts: [pack_format::campaign::Armor; MAX_PLAYERS]) {
+        self.parts = parts;
+        for (i, a) in parts.into_iter().enumerate().take(self.player_count) {
+            self.world.bipeds[i].armor_parts = a;
+        }
     }
 
     pub fn set_arena_visors(&mut self, visors: [u8; MAX_PLAYERS]) {
@@ -1216,6 +1235,7 @@ impl<'a> Duel<'a> {
         let team = seat_team(mode, i, self.team_mask);
         let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
         *b = spawn_seat(i, team, color, self.helmets[i], start);
+        b.armor_parts = self.parts[i];
         b.visor_color = self.visors[i];
         b.kills = kills;
         b.deaths = h.deaths;

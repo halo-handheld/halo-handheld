@@ -147,7 +147,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
 
     let all_maps = BOTH | (1 << HANG) | (1 << CHILL);
     let mut m = home(all_maps);
-    // Navigate to PLAYER PROFILE (index 4) and enter it
+    // Navigate to PLAYER OPTIONS (index 4) and enter it
     for _ in 0..4 { tap(&mut m, DOWN); }
     tap(&mut m, CROSS);
     assert_eq!(m.screen, MenuScreen::PlayerProfile);
@@ -157,23 +157,37 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert_eq!(m.profile.as_str(), "MASTER CHIEF");
     assert!(m.profile_dirty);
 
-    // Edit FFA color (row 1): Red -> Blue -> Green
-    tap(&mut m, DOWN);
+    // Enter Customize Armor and change the primary color.
+    tap(&mut m, UP);
+    tap(&mut m, CROSS);
+    assert_eq!(m.profile_page, halo_menu::ProfilePage::Armor);
     tap(&mut m, RIGHT);
     tap(&mut m, RIGHT);
     assert_eq!(m.profile.ffa_color, 2);
 
-    // Edit Helmet (row 2): Mark V -> Mark VI -> Recon
+    // Edit Helmet (row 1): Mark V -> Mark VI -> Recon
     tap(&mut m, DOWN);
     tap(&mut m, RIGHT);
     tap(&mut m, RIGHT);
     assert_eq!(m.profile.helmet, 2);
     assert_eq!(m.mp_config.player_helmet, 2);
-    tap(&mut m, UP);
+    // A saved chest must stay dormant while changing the neighboring colors.
+    let saved = pack_format::campaign::Armor { chest: 9, ..pack_format::campaign::Armor::STOCK };
+    m.set_profile(m.profile.with_armor(saved));
+    assert_eq!(m.profile.armor.visible_chest(), 0);
+    assert_eq!(m.row_count(), 9);
+    for button in [DOWN, DOWN, DOWN, LEFT, DOWN, RIGHT, DOWN, RIGHT, DOWN, LEFT] {
+        tap(&mut m, button);
+    }
+    let armor = pack_format::campaign::Armor { left: 8, right: 1, chest: 9, secondary: 1, detail: 8 };
+    assert_eq!(m.profile.armor, armor);
+    assert_eq!(m.mp_config.player_armor, armor);
+    tap(&mut m, CIRCLE);
+    assert_eq!(m.cursor, 2);
 
     // The keyboard owns all buttons until it returns a value or cancels.
     m.profile_dirty = false;
-    tap(&mut m, UP);
+    tap(&mut m, DOWN);
     tap(&mut m, CROSS);
     assert_eq!(m.text_request(), Some(TextField::PlayerName));
     assert_eq!(TextField::PlayerName.value(&m, &mut [0; 15]), "MASTER CHIEF");
@@ -197,6 +211,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     m.finish_text(Some("player_1-abc"));
     assert_eq!(m.text_request(), None);
     assert_eq!(m.profile.as_str(), "PLAYER_1-ABC");
+    assert_eq!(m.profile.armor, armor);
     assert_eq!(m.profile.ffa_color, 2);
     assert_eq!(m.profile.helmet, 2);
     assert!(m.profile_dirty);

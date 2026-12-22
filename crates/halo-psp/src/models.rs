@@ -238,6 +238,7 @@ struct BipedRunMeta {
     camo_alpha: u8,
     helmet: u8,
     visor_color: u8,
+    armor: pack_format::campaign::Armor,
     head_mat: ScePspFMatrix4,
 }
 
@@ -251,11 +252,34 @@ impl BipedRunMeta {
         camo_alpha: 0,
         helmet: 0,
         visor_color: 0,
+        armor: pack_format::campaign::Armor::STOCK,
         head_mat: IDENT_PSP_MAT,
     };
 }
 
 static mut BIPED_RUN_META: [BipedRunMeta; MAX_BIPED_RUN] = [BipedRunMeta::EMPTY; MAX_BIPED_RUN];
+
+// Rigid bind-space overlays use the same normalized bone deltas as the skinned body.
+unsafe fn draw_body_armor(
+    armor: pack_format::campaign::Armor, clut: u8, model: &ScePspFMatrix4,
+    bones: &[ScePspFMatrix4], center: [f32; 3], inv: [f32; 3],
+    camo: u8, tex_changes: &mut u32,
+) -> u32 {
+    if armor.left | armor.right | armor.visible_chest() == 0 { return 0; }
+    let matrix = |m: &ScePspFMatrix4| Mat4 {
+        cols: [m.x, m.y, m.z, m.w].map(|c| [c.x, c.y, c.z, c.w]),
+    };
+    let fit = Mat4::from_translation(Vec3::new(
+        -center[0]*inv[0], -center[1]*inv[1], (0.54-center[2])*inv[2],
+    )).mul(&Mat4::from_scale(Vec3::new(0.285*inv[0], 0.285*inv[1], 0.285*inv[2])));
+    let mut tris = 0;
+    for (node, part, base) in [(6, armor.visible_chest(), 26), (13, armor.left, 10), (14, armor.right, 18)] {
+        if part == 0 { continue; }
+        let mat = mat4_to_psp_m(matrix(model).mul(&matrix(&bones[node])).mul(&fit));
+        tris += crate::helmets::draw_piece(base + part, clut, 0, armor, &mat, camo, tex_changes);
+    }
+    tris
+}
 
 #[inline]
 fn mat4_to_psp_m(m: Mat4) -> ScePspFMatrix4 {
@@ -3073,7 +3097,7 @@ impl SharedAssets {
             let run_mats = &mut *(&raw mut BIPED_RUN_MATS);
             let run_meta = &mut *(&raw mut BIPED_RUN_META);
             let mut any_shield = false;
-            let mut any_custom_helmet = false;
+            let mut any_custom_armor = false;
 
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
@@ -3230,8 +3254,13 @@ impl SharedAssets {
                 } else {
                     0
                 };
-                if custom_helmet > 0 {
-                    any_custom_helmet = true;
+                let armor = if is_mp && key_mid == 14 && ncnt > 14 {
+                    b.armor_parts
+                } else {
+                    pack_format::campaign::Armor::STOCK
+                };
+                if custom_helmet > 0 || armor.left | armor.right | armor.visible_chest() != 0 {
+                    any_custom_armor = true;
                 }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
@@ -3242,6 +3271,7 @@ impl SharedAssets {
                     camo_alpha,
                     helmet: custom_helmet,
                     visor_color: b.visor_color,
+                    armor,
                     head_mat: IDENT_PSP_MAT,
                 };
 
@@ -3634,14 +3664,17 @@ impl SharedAssets {
             }
             sys::sceGuDisable(GuState::Blend);
 
-            if any_custom_helmet {
+            if any_custom_armor {
                 for slot in 0..run_len {
                     let rm = run_meta[slot];
+                    tris += draw_body_armor(rm.armor, key_clut, &run_mats[slot], &run_bones[slot],
+                        m.center, inv_m_scale, rm.camo_alpha, tex_changes);
                     if rm.helmet > 0 {
-                        tris += crate::helmets::draw_helmet(
+                        tris += crate::helmets::draw_piece(
                             rm.helmet,
                             key_clut,
                             rm.visor_color,
+                            rm.armor,
                             &rm.head_mat,
                             rm.camo_alpha,
                             tex_changes,
@@ -4957,6 +4990,8 @@ impl SharedAssets {
         armor_color: u8,
         helmet: u8,
         visor_color: u8,
+        armor: pack_format::campaign::Armor,
+        close: bool,
         yaw: f32,
         phase: f32,
         tex_changes: &mut u32,
@@ -5021,7 +5056,8 @@ impl SharedAssets {
                     let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
                     for n in 0..ncnt {
                         let bn = &nodes[n];
-                        let al = if n < c_ncnt && p0_base + n < poses.len() && p1_base + n < poses.len() {
+                        // In the close-up, keep arms clear of the chest and shoulders.
+                        let al = if !close && n < c_ncnt && p0_base + n < poses.len() && p1_base + n < poses.len() {
                             let p0 = &poses[p0_base + n];
                             let p1 = &poses[p1_base + n];
                             let q0 = q_conj([
@@ -5069,10 +5105,11 @@ impl SharedAssets {
         }
 
         // Frame the 3D Spartan cleanly inside the right-hand Profile preview stage (304..460, 66..184).
-        sys::sceGuScissor(304, 66, 460, 184);
         sys::sceGuDepthMask(0);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(sys::ClearBuffer::DEPTH_BUFFER_BIT);
+        sys::sceGuEnable(GuState::ScissorTest);
+        sys::sceGuScissor(304, 68, 460, 182);
         sys::sceGuViewport(2048 - 240 + 382, 2048 - 136 + 125, 156, 118);
 
         sys::sceGuEnable(GuState::DepthTest);
@@ -5096,8 +5133,8 @@ impl SharedAssets {
         // Build the exact right-handed look-at matrix directly (matching `main.rs:3227`).
         sys::sceGumMatrixMode(MatrixMode::View);
         sys::sceGumPushMatrix();
-        let cam_pos = [1.28f32, 0.0, 0.38];
-        let target = [0.0f32, 0.0, 0.35];
+        let cam_pos = if close { [0.61, 0.0, 0.59] } else { [1.28f32, 0.0, 0.38] };
+        let target = [0.0f32, 0.0, if close { 0.56 } else { 0.35 }];
         let fx = target[0] - cam_pos[0];
         let fy = target[1] - cam_pos[1];
         let fz = target[2] - cam_pos[2];
@@ -5235,6 +5272,9 @@ impl SharedAssets {
             sys::sceGuDisable(GuState::Lighting);
             sys::sceGuLightMode(LightMode::SingleColor);
         }
+        if ncnt > 14 {
+            tris += draw_body_armor(armor, team_clut, &psp_mat, &bone_mats, m.center, inv_m_scale, 0, tex_changes);
+        }
         if use_custom_helmet {
             let h_ext = crate::helmets::helmet_extent();
             let h_mat = mat4_to_psp_m(
@@ -5242,7 +5282,7 @@ impl SharedAssets {
                     .mul(&pose_to_mat4(head_local))
                     .mul(&Mat4::from_scale(Vec3::new(h_ext, h_ext, h_ext))),
             );
-            tris += crate::helmets::draw_helmet(helmet, team_clut, visor_color, &h_mat, 0, tex_changes);
+            tris += crate::helmets::draw_piece(helmet, team_clut, visor_color, armor, &h_mat, 0, tex_changes);
         }
         sys::sceGuDisable(GuState::Light0);
         sys::sceGuDisable(GuState::Light1);

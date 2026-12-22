@@ -627,6 +627,10 @@ impl NetworkDuel<'_> {
         self.duel.set_arena_helmets(helmets);
     }
 
+    pub fn set_armor_parts(&mut self, parts: [pack_format::campaign::Armor; MAX_PLAYERS]) {
+        self.duel.set_armor_parts(parts);
+    }
+
     pub fn set_arena_visors(&mut self, visors: [u8; MAX_PLAYERS]) {
         self.duel.set_arena_visors(visors);
     }
@@ -1590,6 +1594,8 @@ impl NetworkDuel<'_> {
             b.team = seat_team(mode, i, team_mask);
             b.armor_color = seat_armor_color(mode, i, team_mask, &self.duel.armor_colors);
             b.helmet = self.duel.helmets[i];
+            b.armor_parts = self.duel.parts[i];
+            b.visor_color = self.duel.visors[i];
             self.duel.humans[i] = Human {
                 coyote: p.coyote,
                 jump_buffer: p.jump_buffer,

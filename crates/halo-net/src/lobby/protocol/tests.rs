@@ -256,7 +256,8 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     roster.in_progress = true;
     for i in 0..6 {
         let label = [b'P', b'1' + i as u8];
-        roster.slots[i] = PlayerProfile::from_bytes(&label, i as u8).with_helmet((i as u8 + 1) % 8);
+        roster.slots[i] = PlayerProfile::from_bytes(&label, i as u8).with_helmet((i as u8 + 5) % 11)
+            .with_armor(pack_format::campaign::Armor { left: i as u8, right: 8, chest: 9, secondary: 1, detail: 8 });
     }
     let pkt = Packet {
         session: 7,
@@ -273,7 +274,7 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut buf = [0u8; MAX_PACKET];
     let wire = pkt.encode(&mut buf).unwrap();
     let len = wire.len();
-    assert_eq!(len, 24 + 109);
+    assert_eq!(len, 24 + 127);
     assert_eq!(Packet::decode(wire), Ok(pkt));
     for n in 0..len {
         assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));

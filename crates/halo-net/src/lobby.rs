@@ -16,7 +16,8 @@ use pack_format::campaign::{
 
 /// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
 /// live per-player ping, and versioned compatibility rejection.
-pub const SIMULATION_REVISION: u32 = 17;
+/// Revision 18 carries modular armor in hello, state and six-seat rosters.
+pub const SIMULATION_REVISION: u32 = 18;
 
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;

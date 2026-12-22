@@ -98,7 +98,7 @@ fn home(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         ("SERVER BROWSER", if menu.server.browser.enabled { "BROWSE LIVE SERVERS OR JOIN BY IP" } else { "JOIN A SERVER BY IP ADDRESS" }),
         (if relay {"HOST RELAY"} else {"HOST AD HOC"}, if live { "OPEN A TWO PLAYER ROOM" } else { "SET UP A LOBBY - RADIO OFFLINE" }),
         (if relay {"JOIN RELAY"} else {"JOIN AD HOC"}, if live { "FIND A ROOM AND CHOOSE A HOST" } else { "JOIN UNAVAILABLE - NETWORKING PENDING" }),
-        ("PLAYER PROFILE", "SET YOUR CALLSIGN AND DEFAULT FFA ARMOR COLOR"),
+        ("PLAYER OPTIONS", "EDIT CALLSIGN, VIEW STATS OR CUSTOMIZE ARMOR"),
         ("BACK", "RETURN TO MAIN MENU"),
     ];
     for (i, (label, _)) in choices.iter().enumerate() {

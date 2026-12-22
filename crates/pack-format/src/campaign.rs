@@ -459,10 +459,11 @@ pub struct MpMatchConfig {
     pub team1_color: u8,
     /// Team 2 armor color index (`0..8`, default `1` = Blue).
     pub team2_color: u8,
-    /// Local player's selected helmet (`0` = Mark V, `1..=7` = custom Halo 3-inspired).
+    /// Local player's selected helmet (`0` = Mark V, `1..=10` = custom Halo 3-inspired).
     pub player_helmet: u8,
     /// Local player's selected visor tint (`0` = Gold default, `1..6` = Silver/Cyan/Crimson/Emerald/Cobalt).
     pub player_visor: u8,
+    pub player_armor: Armor,
 }
 
 impl MpMatchConfig {
@@ -476,6 +477,7 @@ impl MpMatchConfig {
         team2_color: 1, // Blue
         player_helmet: 0,
         player_visor: 0,
+        player_armor: Armor::STOCK,
     };
 
     pub fn is_mp_mission(mission_id: u8) -> bool {
@@ -510,8 +512,8 @@ pub const MP_BOT_NAMES: [&str; 17] = [
 pub const PROFILE_NAME_MAX: usize = 12;
 /// Magic header for `ms0:/PSP/GAME/HALO/PROFILE.BIN`.
 pub const PROFILE_FILE_MAGIC: [u8; 4] = *b"HPRF";
-pub const PROFILE_FILE_VERSION: u8 = 1;
-pub const PROFILE_FILE_SIZE: usize = 24;
+pub const PROFILE_FILE_VERSION: u8 = 2;
+pub const PROFILE_FILE_SIZE: usize = 27;
 
 /// Preset Spartan callsigns cycled with Triangle in the Player Profile editor.
 pub const PROFILE_NAME_PRESETS: [&str; 8] = [
@@ -525,8 +527,8 @@ pub const PROFILE_NAME_PRESETS: [&str; 8] = [
     "CABOOSE",
 ];
 
-/// 8 selectable Spartan helmets (`0 = Stock Halo CE Mark V`, `1..=7 = custom Halo 3-inspired`).
-pub const HELMET_COUNT: usize = 8;
+/// 11 selectable Spartan helmets (`0 = Stock Halo CE Mark V`, `1..=10 = custom Halo 3-inspired`).
+pub const HELMET_COUNT: usize = 11;
 pub const PROFILE_HELMET_NAMES: [&str; HELMET_COUNT] = [
     "MARK V",
     "MARK VI",
@@ -536,7 +538,55 @@ pub const PROFILE_HELMET_NAMES: [&str; HELMET_COUNT] = [
     "CQB",
     "SECURITY",
     "SCOUT",
+    "EOD",
+    "HAYABUSA",
+    "ROGUE",
 ];
+
+pub const SHOULDERS: [&str; 9] = [
+    "STOCK", "MARK VI", "CQB", "EVA", "EOD", "SCOUT", "HAYABUSA", "RECON", "SECURITY",
+];
+// Presentation switch only. Preserve saved and networked IDs across builds.
+pub const CUSTOM_CHESTS_ENABLED: bool = false;
+pub const CHESTS: [&str; 10] = [
+    "STOCK", "MARK VI", "CQB", "EVA", "EOD", "SCOUT", "HAYABUSA", "RECON", "KATANA", "BUNGIE",
+];
+
+/// Slot IDs follow the wearer. Zero paint follows primary, including team changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Armor {
+    pub left: u8,
+    pub right: u8,
+    pub chest: u8,
+    pub secondary: u8,
+    pub detail: u8,
+}
+
+impl Armor {
+    pub const fn visible_chest(self) -> u8 {
+        if CUSTOM_CHESTS_ENABLED { self.chest } else { 0 }
+    }
+
+    pub const STOCK: Self = Self { left: 0, right: 0, chest: 0, secondary: 0, detail: 0 };
+
+    pub fn valid(self) -> bool {
+        (self.left as usize) < SHOULDERS.len() && (self.right as usize) < SHOULDERS.len()
+            && (self.chest as usize) < CHESTS.len() && self.secondary as usize <= MP_COLOR_COUNT
+            && self.detail as usize <= MP_COLOR_COUNT
+    }
+
+    fn packed(self) -> [u8; 3] {
+        if !self.valid() { return [0; 3]; }
+        [self.left | self.right << 4, self.chest, self.secondary | self.detail << 4]
+    }
+
+    fn unpack(bytes: &[u8]) -> Option<Self> {
+        let &[arms, chest, colors] = bytes else { return None };
+        let a = Self { left: arms & 15, right: arms >> 4, chest,
+            secondary: colors & 15, detail: colors >> 4 };
+        a.valid().then_some(a)
+    }
+}
 
 /// 6 selectable Spartan visor tints (`0 = Gold` classic Halo CE default).
 pub const VISOR_COLOR_COUNT: usize = 6;
@@ -640,10 +690,11 @@ pub struct PlayerProfile {
     pub name: [u8; PROFILE_NAME_MAX],
     pub name_len: u8,
     pub ffa_color: u8,
-    /// Spartan helmet ID (`0 = Stock CE Mark V`, `1..=7 = custom Halo 3-inspired`).
+    /// Spartan helmet ID (`0 = Stock CE Mark V`, `1..=10 = custom Halo 3-inspired`).
     pub helmet: u8,
     /// Spartan visor tint (`0 = Gold`, `1..=5 = Silver/Cyan/Crimson/Emerald/Cobalt`).
     pub visor_color: u8,
+    pub armor: Armor,
 }
 
 impl PlayerProfile {
@@ -653,6 +704,7 @@ impl PlayerProfile {
         ffa_color: 0, // Red
         helmet: 0,    // Mark V
         visor_color: 0,
+        armor: Armor::STOCK,
     };
 
     pub const GUEST_DEFAULT: Self = Self {
@@ -661,6 +713,7 @@ impl PlayerProfile {
         ffa_color: 1, // Blue
         helmet: 0,    // Mark V
         visor_color: 0,
+        armor: Armor::STOCK,
     };
 
     /// Return a copy of this profile with a sanitized helmet index (`0..HELMET_COUNT`).
@@ -672,6 +725,11 @@ impl PlayerProfile {
     /// Return a copy of this profile with a sanitized visor color index (`0..VISOR_COLOR_COUNT`).
     pub const fn with_visor(mut self, visor: u8) -> Self {
         self.visor_color = visor % (VISOR_COLOR_COUNT as u8);
+        self
+    }
+
+    pub fn with_armor(mut self, armor: Armor) -> Self {
+        self.armor = if armor.valid() { armor } else { Armor::STOCK };
         self
     }
 
@@ -742,7 +800,7 @@ impl PlayerProfile {
         if n == 0 {
             return Self { ffa_color: color, ..Self::DEFAULT };
         }
-        Self { name: cleaned, name_len: n as u8, ffa_color: color, helmet: 0, visor_color: 0 }
+        Self { name: cleaned, name_len: n as u8, ffa_color: color, helmet: 0, visor_color: 0, armor: Armor::STOCK }
     }
 
     pub fn from_str_with_color(s: &str, ffa_color: u8) -> Self {
@@ -754,23 +812,25 @@ impl PlayerProfile {
         core::str::from_utf8(&self.name[..len]).unwrap_or("SPARTAN")
     }
 
-    /// Fixed 14-byte wire layout: 12 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)`
+    /// Fixed 17-byte wire layout: 12 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)`
     /// + `(helmet & 0x0F) | ((visor_color & 0x0F) << 4)`.
-    pub fn to_wire(self) -> [u8; 14] {
-        let mut out = [0u8; 14];
+    /// followed by three packed armor bytes.
+    pub fn to_wire(self) -> [u8; 17] {
+        let mut out = [0u8; 17];
         let len = (self.name_len as usize).min(PROFILE_NAME_MAX);
         out[..len].copy_from_slice(&self.name[..len]);
         let color = self.ffa_color % (MP_COLOR_COUNT as u8);
         out[12] = (color & 0x0F) | ((len as u8) << 4);
         let helmet = self.helmet % (HELMET_COUNT as u8);
         let visor = self.visor_color % (VISOR_COLOR_COUNT as u8);
+        out[14..].copy_from_slice(&self.armor.packed());
         out[13] = (helmet & 0x0F) | ((visor & 0x0F) << 4);
         out
     }
 
     /// Strict wire decoder: rejects invalid length, color, helmet, visor, trailing garbage, or invalid UTF-8/chars.
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 14 {
+        if bytes.len() != 17 {
             return None;
         }
         let packed = bytes[13];
@@ -779,7 +839,8 @@ impl PlayerProfile {
         if helmet as usize >= HELMET_COUNT || visor as usize >= VISOR_COLOR_COUNT {
             return None;
         }
-        Self::from_wire_v1(&bytes[..13]).map(|p| p.with_helmet(helmet).with_visor(visor))
+        let armor = Armor::unpack(&bytes[14..])?;
+        Self::from_wire_v1(&bytes[..13]).map(|p| p.with_helmet(helmet).with_visor(visor).with_armor(armor))
     }
 
     fn from_wire_v1(bytes: &[u8]) -> Option<Self> {
@@ -806,16 +867,15 @@ impl PlayerProfile {
         }
         let mut name = [0u8; PROFILE_NAME_MAX];
         name[..len].copy_from_slice(&bytes[..len]);
-        Some(Self { name, name_len: len as u8, ffa_color: color, helmet: 0, visor_color: 0 })
+        Some(Self { name, name_len: len as u8, ffa_color: color, helmet: 0, visor_color: 0, armor: Armor::STOCK })
     }
 
-    /// Encode to a 24-byte checksummed `PROFILE.BIN` file (backward-compatible with reserved bytes).
+    /// Encode to a 27-byte checksummed `PROFILE.BIN` file (backward-compatible with reserved bytes).
     pub fn encode_file(self) -> [u8; PROFILE_FILE_SIZE] {
         self.encode_file_with_emblem(0)
     }
 
-    /// Encode profile (name, color, helmet) + optional emblem ID (`0..8`) into `PROFILE.BIN`.
-    /// Byte 18 stores `emblem`, byte 19 stores `helmet` (previously reserved `0`, 100% backwards-compatible!).
+    /// V2 retains the v1 prefix through emblem and helmet/visor, then adds three armor bytes before the checksum.
     pub fn encode_file_with_emblem(self, emblem: u8) -> [u8; PROFILE_FILE_SIZE] {
         let mut out = [0u8; PROFILE_FILE_SIZE];
         out[0..4].copy_from_slice(&PROFILE_FILE_MAGIC);
@@ -824,30 +884,29 @@ impl PlayerProfile {
         out[5..18].copy_from_slice(&wire[..13]);
         out[18] = emblem % (PROFILE_EMBLEM_NAMES.len() as u8);
         out[19] = wire[13];
-        let crc = fnv1a_32(&out[0..20]);
-        out[20..24].copy_from_slice(&crc.to_le_bytes());
+        out[20..23].copy_from_slice(&wire[14..]);
+        let crc = fnv1a_32(&out[..23]);
+        out[23..27].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
-    /// Decode and validate a 24-byte `PROFILE.BIN` file.
+    /// Decode and validate a legacy or current `PROFILE.BIN` file.
     pub fn decode_file(bytes: &[u8]) -> Option<Self> {
         Self::decode_file_with_emblem(bytes).map(|(p, _)| p)
     }
 
-    /// Decode a 24-byte `PROFILE.BIN` file, returning `(profile, emblem)`.
+    /// Decode a v1 or v2 `PROFILE.BIN` file, returning `(profile, emblem)`.
     /// Existing files saved before emblems/helmets have reserved bytes `18 == 0`, `19 == 0`.
     pub fn decode_file_with_emblem(bytes: &[u8]) -> Option<(Self, u8)> {
-        if bytes.len() < PROFILE_FILE_SIZE {
-            return None;
-        }
-        if bytes[0..4] != PROFILE_FILE_MAGIC || bytes[4] != PROFILE_FILE_VERSION {
-            return None;
-        }
-        let expected = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        if fnv1a_32(&bytes[0..20]) != expected {
-            return None;
-        }
+        if bytes.get(..4)? != PROFILE_FILE_MAGIC { return None; }
+        let end = match (*bytes.get(4)?, bytes.len()) {
+            (1, 24) => 20,
+            (PROFILE_FILE_VERSION, PROFILE_FILE_SIZE) => 23,
+            _ => return None,
+        };
+        if fnv1a_32(&bytes[..end]).to_le_bytes() != bytes[end..] { return None; }
         let mut profile = Self::from_wire_v1(&bytes[5..18])?;
+        if end == 23 { profile.armor = Armor::unpack(&bytes[20..23])?; }
         let packed = bytes[19];
         profile.helmet = (packed & 0x0F) % (HELMET_COUNT as u8);
         profile.visor_color = (packed >> 4) % (VISOR_COLOR_COUNT as u8);
@@ -1053,14 +1112,14 @@ mod profile_tests {
             assert_eq!(PlayerProfile::decode_file(&f), Some(prof));
         }
 
-        // Helmet + visor selection round-trip cleanly through wire (14B) & PROFILE.BIN (byte 19).
+        // Helmet + visor selection round-trip cleanly through wire (17B) & PROFILE.BIN (byte 19).
         for h in 0..(HELMET_COUNT as u8) {
             let v = h % (VISOR_COLOR_COUNT as u8);
             let prof = PlayerProfile::from_bytes(b"NOBLE SIX", 3).with_helmet(h).with_visor(v);
             assert_eq!(prof.helmet, h);
             assert_eq!(prof.visor_color, v);
             let w = prof.to_wire();
-            assert_eq!(w.len(), 14);
+            assert_eq!(w.len(), 17);
             assert_eq!(PlayerProfile::from_wire(&w), Some(prof));
             let f = prof.encode_file_with_emblem(4);
             assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((prof, 4)));
@@ -1071,6 +1130,27 @@ mod profile_tests {
         assert_eq!(PlayerProfile::from_wire(&bad_w), None);
         bad_w[13] = (VISOR_COLOR_COUNT as u8) << 4;
         assert_eq!(PlayerProfile::from_wire(&bad_w), None);
+    }
+
+    #[test]
+    fn mixed_armor_persists_and_old_profiles_default_to_stock() {
+        let a = Armor { left: 8, right: 3, chest: 9, secondary: 8, detail: 4 };
+        let p = PlayerProfile::DEFAULT.with_helmet(10).with_visor(3).with_armor(a);
+        let f = p.encode_file_with_emblem(2);
+        assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((p, 2)));
+        assert!(PlayerProfile::decode_file(&f[..24]).is_none());
+        let mut old = [0; 24];
+        old[..20].copy_from_slice(&f[..20]);
+        old[4] = 1;
+        old[19] = 0x32;
+        let hash = fnv1a_32(&old[..20]);
+        old[20..].copy_from_slice(&hash.to_le_bytes());
+        assert_eq!(PlayerProfile::decode_file_with_emblem(&old), Some((PlayerProfile::DEFAULT.with_helmet(2).with_visor(3), 2)));
+        for i in 14..17 {
+            let mut wire = p.to_wire();
+            wire[i] = 255;
+            assert!(PlayerProfile::from_wire(&wire).is_none());
+        }
     }
 
     #[test]

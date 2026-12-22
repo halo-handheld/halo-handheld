@@ -77,9 +77,9 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         (game / 'mp_trace.txt').unlink(missing_ok=True)
         dedicated_pair(args, repo, [stick], emulator)
         return
-    if args.action == 'keyboard-check':
+    if args.action in ('keyboard-check', 'armor-check'):
         check_temp()
-        stick = root / 'keyboard'
+        stick = root / ('armor-test' if args.action == 'armor-check' else 'keyboard')
         game = stick / 'PSP/GAME/HALO'
         game.mkdir(parents=True, exist_ok=True)
         shutil.copy2(games[0] / 'EBOOT.PBP', game)
@@ -92,6 +92,11 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         profile.unlink(missing_ok=True)
         endpoint.write_text('127.0.0.2:27400\n0\n')
         launch(args, [stick], emulator, dedicated=True)
+        if args.action == 'armor-check':
+            data = profile.read_bytes() if profile.exists() else b''
+            if len(data) != 27 or data[19:23] != bytes([9, 0x18, 0, 0x28]):
+                raise SystemExit(f'Unexpected armor selection {data.hex()}')
+            return
         if not profile.exists() or profile.read_bytes()[5:11] != b'HOST1\0':
             raise SystemExit('Keyboard did not commit the edited player name.')
         if endpoint.read_text().splitlines() != ['127.0.0.1:27401', '0']:
@@ -646,6 +651,20 @@ def check(args, sticks, sockets, prefix=''):
 
     time.sleep(3)
     snap('boot')
+    if args.action == 'armor-check':
+        tap(0, 'cross', 'up', 'up', 'cross')
+        time.sleep(2)  # Wait for PPSSPP's startup notification to clear.
+        snap('options')
+        tap(0, 'up', 'cross')
+        snap('stock')
+        tap(0, 'down', 'left', 'left', 'down', 'down', 'down', 'left')
+        snap('shoulder')
+        tap(0, 'down', 'right', 'down', 'left', 'down', 'right', 'right')
+        snap('armor')
+        tap(0, 'down', 'cross', 'up', 'cross')
+        snap('stats')
+        tap(0, 'circle', 'circle')
+        return
     if args.action == 'directory-check':
         game = sticks[0] / 'PSP/GAME/HALO'
         trace = game / 'mp_trace.txt'

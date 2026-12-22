@@ -710,7 +710,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
     assert_eq!(c0.world().mp_notice_seat, 1);
 
     // Player 3 Joins-in-Progress mid-match! Should take over bot seat 1 cleanly!
-    let jip_seat = round.join_in_progress(ht2, 4, 2, now).unwrap();
+    let jip_seat = round.join_in_progress(ht2, pack_format::campaign::PlayerProfile::from_bytes(b"JIP", 4).with_helmet(2), now).unwrap();
     assert_eq!(jip_seat, 1);
     assert_eq!(round.bot_mask(), 0);
     assert_eq!(round.human_count(), 2);

@@ -1,7 +1,7 @@
 //! Custom Halo 3-inspired Spartan helmets (`HLM1` pack baked by `tools/bake_helmets.py`).
 //!
 //! Embedded in 16-byte aligned static `.rodata` (zero `ms0:` file handles, zero mid-frame
-//! VRAM writes, zero mutable shared vertex buffers — 100% safe on real PSP-3000 hardware!).
+//! VRAM writes, zero mutable shared vertex buffers).
 //!
 //! Helmet IDs match `pack_format::campaign::PROFILE_HELMET_NAMES`:
 //! - `0` = Stock Halo CE Mark V (rendered directly from `shared.hpak` `Cyborg`)
@@ -12,6 +12,7 @@
 //! - `5` = CQB
 //! - `6` = Security
 //! - `7` = Scout
+//! - `8..=10` = EOD, Hayabusa and Rogue, baked with the body parts by tools/armor/bake.py
 
 use core::ffi::c_void;
 use core::ptr;
@@ -167,22 +168,52 @@ pub fn helmet_extent() -> f32 {
     parse_header().map_or(0.125, |h| h.extent)
 }
 
-/// Draw custom helmet `helmet_id` (`1..=7`) with `team_clut` (`0` = campaign olive, `1..=8` = MP color),
+#[repr(align(16))]
+struct ArmorBlob([u8; include_bytes!("../assets/armor.bin").len()]);
+static PIECES: ArmorBlob = ArmorBlob(*include_bytes!("../assets/armor.bin"));
+
+// tools/armor/bake.py writes four GE vertex spans per piece in material order.
+fn piece_ranges(index: usize) -> Option<[(usize, usize); 4]> {
+    let b = &PIECES.0;
+    if index >= 28 { return None; }
+    let mut spans = [(0, 0); 4];
+    for (channel, span) in spans.iter_mut().enumerate() {
+        let i = index * 32 + channel * 8;
+        let off = read_u32(b, i) as usize;
+        let count = read_u32(b, i + 4) as usize;
+        if off % 16 != 0 || count % 3 != 0 || count > b.len().checked_sub(off)? / 16 {
+            return None;
+        }
+        *span = (off, count);
+    }
+    Some(spans)
+}
+
+/// Draw a helmet (1–10), shoulder (11–26) or chest (27–35) with `team_clut` (`0` = campaign olive, `1..=8` = MP color),
 /// rigidly positioned at `model_mat` (already scaled by `helmet_extent()`).
 ///
 /// Leaves GE texture binding dirty — callers MUST reset `bound_tex = u16::MAX` afterward.
 /// Strictly restores blend, depth mask, lighting, and texture wrap state (`real-hw-gotchas.md` §1c).
-pub unsafe fn draw_helmet(
+pub unsafe fn draw_piece(
     helmet_id: u8,
     team_clut: u8,
     visor_color: u8,
+    armor: pack_format::campaign::Armor,
     model_mat: &ScePspFMatrix4,
     camo_alpha: u8,
     tex_changes: &mut u32,
 ) -> u32 {
     let Some(hdr) = parse_header() else { return 0 };
-    let Some(ent) = parse_entry(hdr, helmet_id) else { return 0 };
+
     let base = HELMETS_BIN.0.as_ptr();
+    let (vertices, [primary, secondary, detail, visor]) = if helmet_id < 8 {
+        let Some(ent) = parse_entry(hdr, helmet_id) else { return 0 };
+        (base, [(ent.armor_v_off, ent.armor_v_cnt), (0, 0), (0, 0),
+            (ent.visor_v_off, ent.visor_v_cnt)])
+    } else {
+        let Some(spans) = piece_ranges((helmet_id - 8) as usize) else { return 0 };
+        (PIECES.0.as_ptr(), spans)
+    };
     let clut_i = (team_clut as usize).min(ARMOR_CLUT_COUNT - 1);
     let visor_i = (visor_color as usize) % VISOR_COLOR_COUNT;
     if visor_i > 0 {
@@ -222,12 +253,14 @@ pub unsafe fn draw_helmet(
     let mut tris = 0u32;
 
     // 1. Armor shell + charcoal rubber trim + cyan accent lights
-    if ent.armor_v_cnt >= 3 {
+    for ((offset, count), color) in [(primary, 0), (secondary, armor.secondary), (detail, armor.detail)] {
+        if count < 3 { continue; }
+        let tint = if color == 0 { clut_i } else { (color as usize).min(ARMOR_CLUT_COUNT - 1) };
         sys::sceGuEnable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SeparateSpecularColor);
         sys::sceGuSpecular(13.0);
         sys::sceGuModelColor(0x0000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x00A8_A8A8);
-        let armor_clut_ptr = base.add(hdr.armor_cluts_off + clut_i * CLUT_BYTES) as *const c_void;
+        let armor_clut_ptr = base.add(hdr.armor_cluts_off + tint * CLUT_BYTES) as *const c_void;
         let armor_tex_ptr = base.add(hdr.armor_tex_off) as *const c_void;
         sys::sceGuClutLoad(32, armor_clut_ptr);
         sys::sceGuTexImage(MipmapLevel::None, 128, 128, 128, armor_tex_ptr);
@@ -235,16 +268,16 @@ pub unsafe fn draw_helmet(
         sys::sceGuDrawArray(
             GuPrimitive::Triangles,
             VertexType::from_bits_truncate(vtype_bits),
-            ent.armor_v_cnt as i32,
+            count as i32,
             ptr::null_mut(),
-            base.add(ent.armor_v_off) as *const c_void,
+            vertices.add(offset) as *const c_void,
         );
-        tris += (ent.armor_v_cnt / 3) as u32;
+        tris += (count / 3) as u32;
     }
 
     // 2. Metallic polarized gold visor — exact Cyborg material (`spec=13.0`, `0x00A8A8A8`)
     // so visor warmth & smoothness match Stock Halo CE Mark V 1:1 without washing out!
-    if ent.visor_v_cnt >= 3 {
+    if visor.1 >= 3 {
         sys::sceGuEnable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SeparateSpecularColor);
         sys::sceGuSpecular(13.0);
@@ -262,11 +295,11 @@ pub unsafe fn draw_helmet(
         sys::sceGuDrawArray(
             GuPrimitive::Triangles,
             VertexType::from_bits_truncate(vtype_bits),
-            ent.visor_v_cnt as i32,
+            visor.1 as i32,
             ptr::null_mut(),
-            base.add(ent.visor_v_off) as *const c_void,
+            vertices.add(visor.0) as *const c_void,
         );
-        tris += (ent.visor_v_cnt / 3) as u32;
+        tris += (visor.1 / 3) as u32;
     }
 
     // Strictly restore neutral GE state before returning (`real-hw-gotchas.md` §1c).

@@ -151,8 +151,8 @@ impl Packet {
                 data[12..16].copy_from_slice(&m.maps[Map::HangEmHigh].to_le_bytes());
                 data[16..20].copy_from_slice(&m.maps[Map::ChillOut].to_le_bytes());
                 data[20] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
-                data[21..35].copy_from_slice(&m.profile.to_wire());
-                (1, 35)
+                data[21..38].copy_from_slice(&m.profile.to_wire());
+                (1, 38)
             }
             Message::Offer(r) => {
                 data[..5].copy_from_slice(&write_rules(r)?);
@@ -162,9 +162,9 @@ impl Packet {
             Message::State { rules, host_ready, guest_ready, host_profile, guest_profile } => {
                 data[..5].copy_from_slice(&write_rules(rules)?);
                 data[5] = host_ready as u8 | ((guest_ready as u8) << 1);
-                data[6..20].copy_from_slice(&host_profile.to_wire());
-                data[20..34].copy_from_slice(&guest_profile.to_wire());
-                (4, 34)
+                data[6..23].copy_from_slice(&host_profile.to_wire());
+                data[23..40].copy_from_slice(&guest_profile.to_wire());
+                (4, 40)
             }
             Message::Ready(ready) => { data[0] = ready as u8; (5, 1) }
             Message::Leave => (6, 0),
@@ -202,15 +202,15 @@ impl Packet {
                 data[10] = roster.team_mask;
                 data[11] = roster.last_winner;
                 for (i, prof) in roster.slots.iter().enumerate() {
-                    let off = 12 + i * 14;
-                    data[off..off + 14].copy_from_slice(&prof.to_wire());
+                    let off = 12 + i * 17;
+                    data[off..off + 17].copy_from_slice(&prof.to_wire());
                 }
                 for (i, &k) in roster.last_kills.iter().enumerate() {
-                    let off = 96 + i * 2;
+                    let off = 114 + i * 2;
                     data[off..off + 2].copy_from_slice(&k.to_le_bytes());
                 }
-                data[108] = (roster.countdown_secs & 0x7F) | ((roster.in_progress as u8) << 7);
-                (10, 109)
+                data[126] = (roster.countdown_secs & 0x7F) | ((roster.in_progress as u8) << 7);
+                (10, 127)
             }
             Message::RejectVersion { required, revision } => {
                 data[..4].copy_from_slice(&required.to_wire());
@@ -296,9 +296,9 @@ impl Packet {
         // Every indexed read below follows an exact header or payload size check.
         let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
         let message = match (bytes[5], data.len()) {
-            (1, 35) => {
+            (1, 38) => {
                 if data[20] & !3 != 0 { return Err(Error::Fields); }
-                let profile = PlayerProfile::from_wire(&data[21..35]).ok_or(Error::Fields)?;
+                let profile = PlayerProfile::from_wire(&data[21..38]).ok_or(Error::Fields)?;
                 Message::Hello(Manifest {
                     simulation: word(24),
                     maps: Maps::new(word(28), word(32), word(36), word(40)),
@@ -308,10 +308,10 @@ impl Packet {
             }
             (2, 5) => Message::Offer(read_rules(data)?),
             (3, 0) => Message::Accept,
-            (4, 34) => {
+            (4, 40) => {
                 if data[5] & !3 != 0 { return Err(Error::Fields); }
-                let host_profile = PlayerProfile::from_wire(&data[6..20]).ok_or(Error::Fields)?;
-                let guest_profile = PlayerProfile::from_wire(&data[20..34]).ok_or(Error::Fields)?;
+                let host_profile = PlayerProfile::from_wire(&data[6..23]).ok_or(Error::Fields)?;
+                let guest_profile = PlayerProfile::from_wire(&data[23..40]).ok_or(Error::Fields)?;
                 Message::State {
                     rules: read_rules(data)?,
                     host_ready: data[5] & 1 != 0,
@@ -349,16 +349,16 @@ impl Packet {
                     _ => return Err(Error::Fields),
                 },
             },
-            (10, 109) => {
+            (10, 127) => {
                 if data[5] & !3 != 0 { return Err(Error::Fields); }
                 let mut slots = [PlayerProfile::DEFAULT; MAX_ARENA_PLAYERS];
                 for (i, slot) in slots.iter_mut().enumerate() {
-                    let off = 12 + i * 14;
-                    *slot = PlayerProfile::from_wire(&data[off..off + 14]).ok_or(Error::Fields)?;
+                    let off = 12 + i * 17;
+                    *slot = PlayerProfile::from_wire(&data[off..off + 17]).ok_or(Error::Fields)?;
                 }
                 let mut last_kills = [0u16; MAX_ARENA_PLAYERS];
                 for (i, k) in last_kills.iter_mut().enumerate() {
-                    let off = 96 + i * 2;
+                    let off = 114 + i * 2;
                     *k = u16::from_le_bytes([data[off], data[off + 1]]);
                 }
                 let roster = ArenaRoster {
@@ -370,8 +370,8 @@ impl Packet {
                     slots,
                     last_winner: data[11],
                     last_kills,
-                    countdown_secs: data[108] & 0x7F,
-                    in_progress: (data[108] & 0x80) != 0,
+                    countdown_secs: data[126] & 0x7F,
+                    in_progress: (data[126] & 0x80) != 0,
                 };
                 if !roster.valid() { return Err(Error::Fields); }
                 Message::Roster {
