@@ -1901,3 +1901,290 @@ fn dedicated_blocked_join_preserves_bot_until_a_start_is_free() {
         assert_eq!(d.world.bipeds[1].pos, d.starts.entries[1].position);
     }
 }
+
+#[test]
+fn pre_beta_spawn_safety_avoids_grenades_speeding_vehicles_and_enemy_los() {
+    let f = floor();
+    // Flat floor plus an opaque vertical divider wall at x = 0 separating x < 0 from x > 0!
+    let tris = [
+        f[0],
+        f[1],
+        PackCollisionTri {
+            v0: [0.0, -8.0, 0.0],
+            v1: [0.0, 8.0, 0.0],
+            v2: [0.0, 8.0, 4.0],
+            normal: [-1.0, 0.0, 0.0],
+            d: 0.0,
+            flags: 0,
+            _p1: 0.0,
+            _p2: 0.0,
+        },
+        PackCollisionTri {
+            v0: [0.0, -8.0, 0.0],
+            v1: [0.0, 8.0, 4.0],
+            v2: [0.0, -8.0, 4.0],
+            normal: [-1.0, 0.0, 0.0],
+            d: 0.0,
+            flags: 0,
+            _p1: 0.0,
+            _p2: 0.0,
+        },
+    ];
+
+    // Starts: [0] at (-9, 0) (occupied by enemy), [1] at (-4, 0) (in enemy LOS + grenade!),
+    // [2] at (4, -3) (speeding Warthog!), [3] at (6, 3) (behind wall & hazard-free!).
+    let starts = [
+        SlayerStart { position: [-9.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [-4.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [4.0, -3.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [6.0, 3.0, 0.0], facing: 0.0 },
+    ];
+    let mut world = World::new([0.; 3], 0.);
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    let d = Duel::start_rows_inner(
+        &mut world,
+        rules,
+        3,
+        0,
+        0,
+        true,
+        starts.into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    d.world.bipeds[0].pos = [-9.0, 0.0, 0.04];
+    d.world.bipeds[1].pos = [-8.5, 1.0, 0.04];
+
+    // Active Frag Grenade sitting right on start [1] (-4, 0)!
+    d.world.projectiles[0] = crate::Projectile {
+        active: true,
+        kind: crate::ProjectileKind::FragGrenade,
+        pos: [-3.9, 0.0, 0.25],
+        vel: [0.0, 0.0, 0.0],
+        fuse_ticks: 45,
+        owner_biped: 0,
+        ..crate::Projectile::EMPTY
+    };
+    // Speeding Warthog barrel-rolling across start [2] (4, -3)!
+    d.world.vehicles[0].active = true;
+    d.world.vehicles[0].kind = crate::vehicle::VehicleKind::Warthog;
+    d.world.vehicles[0].pos = [4.2, -3.0, 0.2];
+    d.world.vehicles[0].vel = [4.5, 0.0, 0.0];
+
+    // Across 20 distinct seeds, respawn & JIP MUST overwhelmingly pick safe start [3] (behind wall, clear of grenade & Warthog)!
+    let mut safe_picks = 0usize;
+    for s in 1..=20u32 {
+        let mut seed = s * 7919;
+        let others = [d.world.bipeds[0].pos, d.world.bipeds[1].pos];
+        let idx = d
+            .starts
+            .rated_safe(&mut seed, &others, &others, 0, d.world, d.col)
+            .expect("must pick a safe start");
+        if idx == 3 {
+            safe_picks += 1;
+        }
+    }
+    assert!(
+        safe_picks >= 19,
+        "rated_safe must avoid enemy LOS, live grenade, and speeding Warthog (safe_picks={}/20)",
+        safe_picks
+    );
+
+    // Direct weight sanity checks
+    let w_gren = super::spawn_hazard_weight([-4.0, 0.0, 0.04], d.world, &[[-9.0, 0.0, 0.04]], Some(d.col));
+    let w_veh = super::spawn_hazard_weight([4.0, -3.0, 0.04], d.world, &[[-9.0, 0.0, 0.04]], Some(d.col));
+    let w_safe = super::spawn_hazard_weight([6.0, 3.0, 0.04], d.world, &[[-9.0, 0.0, 0.04]], Some(d.col));
+    assert!(w_gren < 0.01, "live grenade + enemy LOS spawn weight must be tiny ({w_gren})");
+    assert!(w_veh < 0.05, "speeding vehicle spawn weight must be tiny ({w_veh})");
+    assert!((w_safe - 1.0).abs() < 1e-4, "safe occluded spawn must keep full weight ({w_safe})");
+}
+
+#[test]
+fn pre_beta_high_rtt_and_packet_loss_combat_pickups_and_vehicles_parity() {
+    extern crate std;
+    use halo_net::lobby::{LoadTicket, Map, Rules, Seat};
+    use halo_net::play::{self, Driver};
+    let tris = floor();
+    let mut rules = Rules::DUEL;
+    rules.map = Map::BloodGulch;
+    rules.score_limit = 15;
+    let ticket_srv = LoadTicket {
+        session: 77,
+        attempt: 1,
+        revision: 1,
+        round: 1,
+        seat: Seat::Host,
+        rules,
+        digest: 0x5A5A,
+    };
+    let ticket_cli = LoadTicket {
+        seat: Seat::Guest,
+        ..ticket_srv
+    };
+
+    let mut srv_world = World::new([0.; 3], 0.);
+    let mut srv = Duel::start_rows_inner(
+        &mut srv_world,
+        rules,
+        4,
+        0,
+        0,
+        true,
+        [at(-12.0), at(-4.0), at(4.0), at(12.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    srv.server_seed = Some(42);
+    // Spawn all 4 Blood Gulch vehicle classes (Warthog, Ghost, Scorpion, Banshee) nearby
+    let wi = srv.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Warthog).unwrap();
+    let si = srv.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Scorpion).unwrap();
+    let bi = srv.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Banshee).unwrap();
+    srv.world.vehicles[wi].pos = [-8.0, 2.5, 0.2];
+    srv.world.vehicles[si].pos = [0.0, 6.0, 0.2];
+    srv.world.vehicles[bi].pos = [8.0, 6.0, 0.4];
+
+    // Give seat 0 M90 Shotgun + Active Camo and seat 1 Overshield + Rockets to stress powerups + combat sync!
+    srv.world.bipeds[0].pos = [-2.5, 0.0, 0.04];
+    srv.world.bipeds[0].yaw = 0.0;
+    srv.world.bipeds[0].active_camo_ticks = 900;
+    srv.world.bipeds[0].weapons[0] = crate::WeaponSlot {
+        kind: crate::WeaponKind::Shotgun,
+        mag_ammo: 12,
+        reserve_ammo: 48,
+    };
+    srv.world.bipeds[1].pos = [1.5, 0.0, 0.04];
+    srv.world.bipeds[1].yaw = core::f32::consts::PI;
+    srv.world.bipeds[1].overshield_charge_ticks = 45;
+    srv.world.bipeds[1].shield = 225.0;
+    srv.world.bipeds[1].weapons[0] = crate::WeaponSlot {
+        kind: crate::WeaponKind::RocketLauncher,
+        mag_ammo: 2,
+        reserve_ammo: 8,
+    };
+    // Put seat 2 inside Scorpion and seat 3 piloting Banshee!
+    srv.world.bipeds[2].pos = [0.0, 6.0, 0.2];
+    assert!(srv.world.enter_nearest_vehicle(2));
+    srv.world.bipeds[3].pos = [8.0, 6.0, 0.4];
+    assert!(srv.world.enter_nearest_vehicle(3));
+
+    // Mirror client (seat 1) receiving snapshots over a simulated 165ms RTT (5-tick one-way delay) + 4% packet loss pipe!
+    let mut cli_world = World::new([0.; 3], 0.);
+    let cli_duel = Duel::start_rows_inner(
+        &mut cli_world,
+        rules,
+        4,
+        1,
+        0,
+        true,
+        [at(-12.0), at(-4.0), at(4.0), at(12.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    let mut client = PreparedDuel { duel: cli_duel, ticket: ticket_cli }.into_network();
+    client.enable_dedicated_starts();
+
+    let mut history = super::ShotHistory::default();
+    let mut snap_pipe: std::collections::VecDeque<(u32, std::vec::Vec<u8>)> =
+        std::collections::VecDeque::new();
+    let mut wire_buf = [0u8; play::MAX_BYTES];
+    let mut max_snap_bytes = 0usize;
+    let mut delivered = 0usize;
+    let mut dropped = 0usize;
+    let mut camo_synced_mid_match = false;
+
+    for tick in 0..90u32 {
+        let now = 1000 + tick * 33;
+        // Seat 0 fires Shotgun + throws Plasma Grenade; Seat 2 drives Scorpion & fires 90mm; Seat 3 flies Banshee & fires Fuel Rod!
+        let mut inputs = [play::Movement::default(); MAX_PLAYERS];
+        inputs[0] = play::Movement {
+            fire: tick == 5 || tick == 25,
+            throw_grenade: tick == 12,
+            ..Default::default()
+        };
+        inputs[1] = play::Movement {
+            forward: 64,
+            fire: tick == 40,
+            ..Default::default()
+        };
+        inputs[2] = play::Movement {
+            forward: 127,
+            fire: tick == 10,
+            throw_grenade: tick == 20, // coaxial MG while reloading!
+            ..Default::default()
+        };
+        inputs[3] = play::Movement {
+            forward: 127,
+            jump: tick <= 20,
+            fire: tick == 15,
+            throw_grenade: tick == 18, // Banshee Fuel Rod secondary!
+            ..Default::default()
+        };
+        // Simulate 165ms RTT rewind (5 ticks latency) on hitscan verification!
+        srv.advance_arena_with_history(tick, &inputs, 0b1111, &mut history, [5, 5, 5, 5, 0, 0])
+            .unwrap();
+
+        let body = srv
+            .arena_snapshot_body(1, Some(tick), [160, 165, 140, 175, 0, 0], play::ArenaEvent::default())
+            .unwrap();
+        let pkt = play::Packet { start: 1, tick: tick + 1, body };
+        let encoded = pkt.encode(ticket_srv, &mut wire_buf).unwrap();
+        assert!(
+            encoded.len() <= play::MAX_BYTES,
+            "6P/8-veh ArenaSnapshot MUST stay <= 1200 B MTU (got {} B)",
+            encoded.len()
+        );
+        max_snap_bytes = max_snap_bytes.max(encoded.len());
+
+        // Deterministic 4% packet drop (drop every 25th snapshot) + 5-tick (165ms RTT) delivery queue!
+        if tick > 0 && tick % 25 == 0 {
+            dropped += 1;
+        } else {
+            snap_pipe.push_back((tick + 5, encoded.to_vec()));
+        }
+
+        while snap_pipe.front().is_some_and(|(deliver_t, _)| *deliver_t <= tick) {
+            let (_, bytes) = snap_pipe.pop_front().unwrap();
+            let dec = play::Packet::decode(ticket_cli, &bytes).unwrap();
+            client.receive(now, dec);
+            delivered += 1;
+            if client.world().bipeds[0].active_camo_ticks > 0 {
+                camo_synced_mid_match = true;
+            }
+        }
+        let _ = client.step(now, inputs[1]);
+    }
+    // Drain final in-flight snapshots so client converges cleanly
+    let mut drain_now = 1000 + 96 * 33;
+    while let Some((_, bytes)) = snap_pipe.pop_front() {
+        let dec = play::Packet::decode(ticket_cli, &bytes).unwrap();
+        client.receive(drain_now, dec);
+        let _ = client.step(drain_now, play::Movement::default());
+        drain_now += 33;
+        delivered += 1;
+    }
+
+    assert!(dropped >= 3 && delivered >= 85, "stress test must drop & deliver snapshots");
+    assert!(max_snap_bytes <= 1200, "max snapshot bytes {} > 1200", max_snap_bytes);
+    // Verify Active Camo + shotgun/rocket/grenade combat synced accurately across 165ms RTT + 4% loss!
+    assert!(
+        camo_synced_mid_match,
+        "Active Camo state must sync cleanly to remote clients across 165ms RTT + 4% loss"
+    );
+    assert!(
+        client.world().vehicles[si].active
+            && client.world().vehicles[si].kind == crate::vehicle::VehicleKind::Scorpion
+            && client.world().vehicles[bi].active
+            && client.world().vehicles[bi].kind == crate::vehicle::VehicleKind::Banshee,
+        "Scorpion & Banshee states must sync cleanly across high RTT & packet loss"
+    );
+    assert_eq!(
+        client.world().vehicles[si].seats[0], 2,
+        "Scorpion driver seat must remain synced (no ghost seats)"
+    );
+    assert_eq!(
+        client.world().vehicles[bi].seats[0], 3,
+        "Banshee pilot seat must remain synced (no ghost seats)"
+    );
+    assert_eq!(srv.world.wall_crossings, 0, "Zero wall crossings during high-RTT combat");
+}

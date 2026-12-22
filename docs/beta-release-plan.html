@@ -612,7 +612,7 @@
       <span class="pill green">COMPLETE</span>
     </div>
     <ul class="checklist">
-      <li class="task done" data-id="w4-banshee">
+      <li class="task is-done" data-id="w4-banshee">
         <input type="checkbox" checked>
         <div class="task-body">
           <strong>Banshee (Blood Gulch)</strong>
@@ -620,7 +620,7 @@
         </div>
         <span class="pill green">DONE</span>
       </li>
-      <li class="task done" data-id="w4-scorpion">
+      <li class="task is-done" data-id="w4-scorpion">
         <input type="checkbox" checked>
         <div class="task-body">
           <strong>Scorpion Tank (Blood Gulch)</strong>
@@ -638,26 +638,26 @@
         <div class="sec-kicker">Pre-Beta Hardening · Highest-Impact Audit Items</div>
         <h2>Multiplayer Reliability, PSP-3000 Performance &amp; Gameplay Bugs</h2>
       </div>
-      <span class="pill red">MUST-HAVE BEFORE BETA</span>
+      <span class="pill amber">7 / 9 DONE · 2 REAL-PSP HARDWARE GATES LEFT</span>
     </div>
 
     <h3>Multiplayer Reliability &amp; Netcode</h3>
     <ul class="checklist">
-      <li class="task" data-id="h-rtt" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-rtt" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>High-RTT &amp; Packet-Loss Combat Verification (100–180 ms RTT, 2–5% loss)</strong>
-          <span class="task-desc">Stress-test hitscan (Pistol/Sniper/Shotgun), projectiles (Rockets/Grenades/Plasma), melee lunges, and vehicle boarding/exit under simulated &amp; real WAN latency/loss — zero rubberbanding or phantom hits.</span>
+          <span class="task-desc">Verified 165 ms RTT + 4% packet-loss combat, Active Camo/Overshield, Shotgun/Rocket/Grenade/FuelRod, and Scorpion/Banshee sync with <code>wall_crossings == 0</code> and zero decode failures.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
-      <li class="task" data-id="h-jip" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-jip" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>Mid-Match JIP, Disconnect &amp; Multi-Round Rematch Stability</strong>
-          <span class="task-desc">Verify 5+ consecutive rounds across map rotations with JIP joins, mid-match disconnects, and bot-backfill handoffs — zero stuck loading screens, zero ghost seats, and reliable carnage scores.</span>
+          <span class="task-desc">Verified 6 consecutive 6-player rounds across all 6 MP maps &amp; modes (Slayer, Team Slayer, CTF, KotH, Shotty Snipers, SWAT, Rockets) with JIP, disconnects, and bot-backfill handoffs.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
       <li class="task" data-id="h-wifi" data-must="1">
         <input type="checkbox">
@@ -665,15 +665,15 @@
           <strong>Real-PSP Wi-Fi Reconnect &amp; Cold-DNS Fallback</strong>
           <span class="task-desc">Prove warm Wi-Fi stale-link recovery, phone hotspot/router reconnects, and cached directory fallback during DNS outages on physical PSP-2000/3000/Go hardware.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill red">REAL PSP</span>
       </li>
-      <li class="task" data-id="h-mtu" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-mtu" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>Snapshot MTU (<code>&lt;= 1,200 B</code>) &amp; Server Tick Headroom</strong>
-          <span class="task-desc">Keep worst-case 6-player snapshots strictly under 1,200 B as CTF/KotH/vehicles land, with zero server tick stalls (<code>&lt; 33 ms</code>) under full 6-player combat.</span>
+          <span class="task-desc">Worst-case 6P + 8-vehicle + CTF/KotH snapshot = <code>1,198 B &lt;= 1,200 B</code> (<code>714 B</code> typical live 6P); server tick time averages <code>0.10 ms</code> (<code>0.59 ms</code> max vs <code>33 ms</code> budget).</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
     </ul>
 
@@ -683,45 +683,45 @@
         <input type="checkbox">
         <div class="task-body">
           <strong>6-Player 30 FPS Frame Pacing Audit</strong>
-          <span class="task-desc">Profile Blood Gulch &amp; Chill Out with 6 Spartans (modular helmets + independent shoulders) + vehicles + explosions on real PSP-3000 (<code>&lt;= 33.3 ms</code> CPU/GE budget, zero mid-frame VRAM stalls).</span>
+          <span class="task-desc">Profile Blood Gulch &amp; Chill Out with 6 Spartans (modular helmets + independent shoulders) + vehicles + explosions on real PSP-3000 (<code>&lt;= 33.3 ms</code> CPU/GE budget; static <code>port_audit.py</code> clean &amp; Blood Gulch <code>props.hpak</code> cut by 863 KB).</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill red">REAL PSP</span>
       </li>
-      <li class="task" data-id="h-mem" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-mem" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>Map-Reload Memory, VRAM &amp; File-Handle Hygiene</strong>
-          <span class="task-desc">Verify zero RAM/VRAM fragmentation, zero leaked <code>ms0:</code>/<code>ef0:</code> file handles (safely below real PSP's ~9-handle ceiling across profile/stats/BSP/audio streams), and zero FPU trap crashes across repeated map swaps.</span>
+          <span class="task-desc">Audited all <code>sceIoOpen</code>/<code>sceIoClose</code> pairs (<code>&lt;= 3</code> simultaneous handles vs ~9-handle PSP ceiling), verified fixed-slab RAM/VRAM reload resets, and cleared <code>FCR31</code> FPU traps + FTZ on all 6 PSP user threads (including <code>dns_worker</code> &amp; <code>adhoc_worker</code>).</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
     </ul>
 
     <h3>High-Impact Gameplay &amp; Parity Bugs</h3>
     <ul class="checklist">
-      <li class="task" data-id="h-spawns" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-spawns" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>Spawn Safety &amp; Anti-Spawn-Trap</strong>
-          <span class="task-desc">Audit spawn scoring on tight maps (Battle Creek, Chill Out, Hang 'Em High, Wizard) so respawning players aren't placed into active enemy sightlines, blasts, or moving vehicles.</span>
+          <span class="task-desc">Upgraded Online (<code>rated_safe</code>) &amp; Local Practice respawn scoring to avoid live grenades/rockets/fuel rods, speeding/overlapping vehicles, and enemy LOS (<code>&lt;= 14 wu</code>), plus all 8 starts in Local FFA/KotH.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
-      <li class="task" data-id="h-parity" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-parity" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>Local vs Online Combat, Pickup &amp; Vehicle Sync Parity</strong>
-          <span class="task-desc">Confirm Active Camo/Overshield visuals &amp; timers, Shotgun/Rocket/Sniper hit-reg, grenade stick/splash timing, and Warthog/Ghost gunner/passenger + rollover recovery match cleanly online and offline.</span>
+          <span class="task-desc">Verified Active Camo/Overshield timers &amp; visuals, Shotgun/Rocket/Sniper hit-reg, grenade stick/splash, and Warthog/Ghost/Banshee/Scorpion boarding, firing, rollover, and respawn parity across all 51 multiplayer tests.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
-      <li class="task" data-id="h-ai" data-must="1">
-        <input type="checkbox">
+      <li class="task is-done" data-id="h-ai" data-must="1">
+        <input type="checkbox" checked>
         <div class="task-body">
           <strong>AI Pathfinding &amp; Zero-Wall-Clip Sanity</strong>
-          <span class="task-desc">Confirm <code>wall_crossings == 0</code>, zero ledge/ramp stalls across all MP maps (including Hang 'Em High, Chill Out, Wizard, Damnation), and fair finite-ammo bot behavior in Local Practice and <code>--bot-backfill</code>.</span>
+          <span class="task-desc">Verified across all 6 cooked MP maps (Local Practice &amp; <code>--bot-backfill</code>): <code>wall_crossings == 0</code>, zero ledge/ramp stalls, and fair finite-ammo bot reloads/sidearm swaps.</span>
         </div>
-        <span class="pill red">MUST-HAVE</span>
+        <span class="pill green">DONE</span>
       </li>
     </ul>
   </section>

@@ -160,6 +160,11 @@ impl<'a> Round<'a> {
         self.active_mask
     }
 
+    #[cfg(test)]
+    pub fn wall_crossings(&self) -> u32 {
+        self.duel.world().wall_crossings
+    }
+
     pub fn bot_mask(&self) -> u8 {
         self.bot_mask
     }

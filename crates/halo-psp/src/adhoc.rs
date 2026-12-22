@@ -356,6 +356,8 @@ mod async_open {
     }
 
     unsafe extern "C" fn worker_entry(_args: usize, _argp: *mut c_void) -> i32 {
+        #[cfg(target_os = "psp")]
+        crate::clear_fpu_traps();
         let req = *(&raw const REQ);
         let outcome = (|| -> Result<Stack> {
             let mut stack = Stack::open()?;

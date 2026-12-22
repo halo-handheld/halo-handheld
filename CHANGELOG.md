@@ -15,6 +15,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 *Target next cut: `ALPHA 1.2.0` (`SIMULATION_REVISION = 18`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
 
 ### Bug fixes:
+- Fixed MIPS FPU `FCR31` trap safety on PSP networking worker threads (`dns_worker` in `inet/dns.rs` and `worker_entry` in `adhoc.rs` now clear FPU trap enables and enable Flush-to-Zero at thread entry alongside main, stream, and audio threads — preventing hardware power-offs on physical PSP-3000 units).
 - Fixed unmanned Ghosts on Blood Gulch slowly levitating upward when idle (`step_ghost` was raycasting against its own collider via `raycast_all` instead of `raycast_world`).
 - Fixed duplicate immobile static scenery copies of retail `scnr.vehicles` appearing and colliding alongside live drivable vehicles on Blood Gulch (skips static `scnr.vehicles` during MP map cooking, collision, and prop rendering — also cutting `bloodgulch/props.hpak` by `863 KB`).
 - Fixed Local Practice scoreboard incorrectly displaying the online `PING` column and renaming bot #1 (`SARGE`) to `PLAYER 2` due to `ARENA_PLAYER_COUNT` initializing to `2`.
@@ -39,6 +40,8 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Added hot-reloadable `--banlist <path>` IP blocklist support to `halo-server` (supports IPv4/IPv6, blank lines, and `#` comments; reloads automatically without restarting lobbies and immediately kicks newly banned connected clients).
 
 ### Improvements:
+- Hardened respawn & Join-in-Progress anti-spawn-trap scoring across Online Dedicated and Local Practice (`rated_safe` + `spawn_hazard_weight`): avoids active explosive projectiles (`FragGrenade`, `PlasmaGrenade`, `Rocket`, `FuelRod`), speeding/overlapping vehicles, and direct enemy line-of-sight on tight arenas (plus uses all 8 starts in Local Practice FFA/KotH).
+- Added comprehensive Pre-Beta automated verification suite covering 165 ms RTT + 4% packet-loss combat/powerup/vehicle sync, 6-map × 6-player JIP/disconnect/bot-backfill rotation with MTU (`<= 1,200 B`) & tick-headroom (`~0.10 ms` avg, `< 0.6 ms` max vs `33 ms`) assertions, and all-6-map AI pathfinding (`wall_crossings == 0`, zero stalls, fair finite Rocket ammo).
 - Added a 3-second pre-match countdown (`MATCH STARTS IN 3..2..1`) to Local Practice matching Online Multiplayer — freezes both the player and AI bots at spawn until `GO!` while playing the authentic Halo CE respawn countdown and spawn sounds.
 - Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds).
 - Updated `README.md` and `docs/HOW_TO_BUILD.md` for the simplified `--cook-only` + prebuilt `EBOOT.PBP` setup flow, Chill Out map requirement, PSP-2000/3000 (`ms0:`), PSP Go (`ef0:`), CategoryLite, and `--banlist` flag.

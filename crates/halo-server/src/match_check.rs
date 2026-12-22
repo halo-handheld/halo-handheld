@@ -808,3 +808,181 @@ fn dedicated_crossing_lane() {
     assert_eq!(players[1].deaths, 0);
     assert_eq!(d.world().wall_crossings, 0);
 }
+
+#[test]
+fn pre_beta_six_map_multi_round_jip_disconnect_bot_backfill_mtu_and_tick_headroom() {
+    use halo_net::lobby::{LoadTicket, Map, Rules, Seat};
+    use halo_sim::multiplayer::Duel;
+    use pack_format::campaign::{MpMode, MpVariant, PlayerProfile};
+    use std::time::Instant;
+
+    let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+        return;
+    };
+    // 6 consecutive rounds across ALL 6 MP maps, ALL 4 game modes (Slayer, Team Slayer, CTF, KotH),
+    // and preset Slayer variants (Shotty Snipers, SWAT, Rockets) with 6-player backfill, JIP, and disconnects!
+    let schedule: [(&str, Map, MpMode, MpVariant, u8); 6] = [
+        ("beavercreek", Map::BattleCreek, MpMode::SlayerFfa, MpVariant::Classic, 0),
+        ("bloodgulch", Map::BloodGulch, MpMode::CaptureTheFlag, MpVariant::Classic, 0b0010_1010),
+        ("hangemhigh", Map::HangEmHigh, MpMode::KingOfTheHill, MpVariant::Classic, 0),
+        ("chillout", Map::ChillOut, MpMode::TeamSlayer, MpVariant::ShottySnipers, 0b0010_1010),
+        ("wizard", Map::Wizard, MpMode::SlayerFfa, MpVariant::Swat, 0),
+        ("damnation", Map::Damnation, MpMode::TeamSlayer, MpVariant::Rockets, 0b0010_1010),
+    ];
+
+    let mut max_snap_bytes = 0usize;
+    let mut max_tick_us = 0u128;
+    let mut total_ticks = 0u64;
+    let mut total_tick_us = 0u128;
+    let mut buf = [0u8; play::MAX_BYTES];
+
+    for (round_idx, (code, map, mode, variant, team_mask)) in schedule.iter().enumerate() {
+        let bsp = std::fs::read(format!("{packs}/{code}/bsp0.hpak")).unwrap();
+        let shared = std::fs::read(format!("{packs}/{code}/shared.hpak")).unwrap();
+        let props = std::fs::read(format!("{packs}/{code}/props.hpak")).unwrap();
+        let mut check = slayer::MapCheck::new(*map as u8, &bsp, &shared, &props).unwrap();
+        let digest = loop {
+            if let Some(d) = check.step() {
+                break d;
+            }
+        };
+        let (base, _) = slayer::split(*map as u8, &bsp).unwrap();
+        let hdr = pack_format::validate_bsp(base).unwrap();
+        let (_, nav, _) = pack_format::pack_pathfinding(base, hdr).unwrap();
+        let mut rules = Rules::DUEL;
+        rules.map = *map;
+        rules.mode = *mode;
+        rules.variant = *variant;
+        rules.score_limit = match mode {
+            MpMode::CaptureTheFlag => 3,
+            MpMode::KingOfTheHill => 60,
+            _ => 15,
+        };
+        assert!(rules.valid(), "Rules for {code} must be valid");
+
+        let mut world = World::new([0.; 3], 0.);
+        // Start with 5 humans + 1 JIP slot -> expands to full 6-player match (and seat 2 drops -> bot backfill)!
+        let mut duel = Duel::from_map_arena(&mut world, rules, 5, 0, *team_mask & 0x1F, &bsp, &props).unwrap();
+        // Put realistic load on Blood Gulch: seat 3 in Scorpion, seat 4 in Banshee!
+        if *map == Map::BloodGulch {
+            let si = duel.world().vehicles.iter().position(|v| v.active && v.kind == halo_sim::vehicle::VehicleKind::Scorpion).unwrap();
+            let bi = duel.world().vehicles.iter().position(|v| v.active && v.kind == halo_sim::vehicle::VehicleKind::Banshee).unwrap();
+            duel.world_mut().bipeds[3].pos = duel.world().vehicles[si].pos;
+            assert!(duel.world_mut().enter_nearest_vehicle(3));
+            duel.world_mut().bipeds[4].pos = duel.world().vehicles[bi].pos;
+            assert!(duel.world_mut().enter_nearest_vehicle(4));
+        }
+
+        let mut tickets = [None; MAX_PLAYERS];
+        for s in 0..5 {
+            tickets[s] = Some(LoadTicket {
+                session: (round_idx as u32 + 1) * 100 + s as u32,
+                attempt: 1,
+                revision: 1,
+                round: round_idx as u32 + 1,
+                seat: Seat::Host,
+                rules,
+                digest,
+            });
+        }
+        let mut round = Round::new(duel, nav, 6, 5, *team_mask & 0x1F, true, tickets, 900 + round_idx as u32);
+        let mut now = 1000u32;
+
+        // Complete countdown cleanly, echoing each seat's `Body::Ack` so all 5 humans arm cleanly!
+        for _ in 0..=play::COUNTDOWN_TICKS + 1 {
+            now += 33;
+            if let Step::Send(beacons) = round.step(now) {
+                for s in 0..5 {
+                    if let (Some(pkt), Some(tkt)) = (beacons[s], tickets[s]) {
+                        let gt = LoadTicket { seat: Seat::Guest, ..tkt };
+                        let ack = play::Packet { start: pkt.start, tick: pkt.tick, body: play::Body::Ack };
+                        let aw = ack.encode(gt, &mut buf).unwrap();
+                        let _ = round.receive(s, aw, now + 20);
+                    }
+                }
+            }
+        }
+        assert!(round.accepts_jip(), "{code} must accept JIP once playing");
+
+        // Run 60 active 6-player ticks with mid-match JIP to 6 players, mid-match disconnect (seat 2 -> bot backfill),
+        // second JIP reclaiming bot seat 2, and snapshot decode + MTU + server tick-time checks!
+        for tick in 0..60u32 {
+            now += 33;
+            if tick == 10 {
+                let jip6 = LoadTicket {
+                    session: (round_idx as u32 + 1) * 100 + 98,
+                    attempt: 1,
+                    revision: 1,
+                    round: round_idx as u32 + 1,
+                    seat: Seat::Host,
+                    rules,
+                    digest,
+                };
+                let prof = PlayerProfile::from_bytes(b"SIX", (round_idx as u8) % 8).with_helmet(2);
+                let seat6 = round.join_in_progress(jip6, prof, now).expect("JIP to 6th seat must succeed");
+                assert_eq!(seat6, 5);
+                tickets[seat6] = Some(jip6);
+            }
+            if tick == 20 {
+                assert!(round.drop_seat(2), "{code}: mid-match disconnect must succeed");
+                assert_ne!(round.bot_mask() & (1 << 2), 0, "{code}: dropped seat must backfill as bot");
+            }
+            if tick == 40 {
+                let jip_ticket = LoadTicket {
+                    session: (round_idx as u32 + 1) * 100 + 99,
+                    attempt: 1,
+                    revision: 1,
+                    round: round_idx as u32 + 1,
+                    seat: Seat::Host,
+                    rules,
+                    digest,
+                };
+                let prof = PlayerProfile::from_bytes(b"BETA", (round_idx as u8) % 8).with_helmet(3);
+                let jip_seat = round.join_in_progress(jip_ticket, prof, now).expect("JIP into bot seat must succeed");
+                assert_eq!(jip_seat, 2);
+                tickets[jip_seat] = Some(jip_ticket);
+                assert_eq!(round.bot_mask() & (1 << jip_seat), 0, "{code}: JIP must clear bot flag");
+            }
+
+            let t0 = Instant::now();
+            let step = round.step(now);
+            let elapsed_us = t0.elapsed().as_micros();
+            max_tick_us = max_tick_us.max(elapsed_us);
+            total_tick_us += elapsed_us;
+            total_ticks += 1;
+
+            if let Step::Send(snaps) = step {
+                for s in 0..6 {
+                    if let (Some(pkt), Some(tkt)) = (snaps[s], tickets[s]) {
+                        let wire = pkt.encode(tkt, &mut buf).unwrap();
+                        // Also prove EVERY single server snapshot decodes cleanly on the client side!
+                        let gt = LoadTicket { seat: Seat::Guest, ..tkt };
+                        let _dec = play::Packet::decode(gt, wire)
+                            .unwrap_or_else(|| panic!("{code} tick={tick} seat={s} snapshot failed Packet::decode!"));
+                        assert!(
+                            wire.len() <= play::MAX_BYTES,
+                            "{code} ({mode:?}/{variant:?}) 6P snapshot {} B exceeded 1200 B MTU!",
+                            wire.len()
+                        );
+                        max_snap_bytes = max_snap_bytes.max(wire.len());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            round.wall_crossings(),
+            0,
+            "{code}: server bots & players must have wall_crossings == 0"
+        );
+    }
+
+    let avg_tick_us = total_tick_us / total_ticks.max(1) as u128;
+    eprintln!(
+        "[pre-beta-server] 6 maps x 6P OK: max_snap={max_snap_bytes} B (<=1200 B), avg_tick={avg_tick_us} us, max_tick={max_tick_us} us (<33000 us)"
+    );
+    assert!(max_snap_bytes <= 1200);
+    assert!(
+        max_tick_us < 33_000,
+        "Server tick headroom violated: max_tick={max_tick_us} us >= 33,000 us!"
+    );
+}

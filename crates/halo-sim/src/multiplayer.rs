@@ -198,6 +198,52 @@ impl Starts {
         best
     }
 
+    /// Anti-spawn-trap scorer: combines Blam! distance rating with active explosive projectiles,
+    /// speeding/overlapping vehicles, and direct hostile line-of-sight penalties (`<= 14 wu`).
+    /// Preserves exact `None` behavior when every start is physically occupied (`min_d <= 2 wu`).
+    fn rated_safe(
+        &self,
+        seed: &mut u32,
+        all_others: &[[f32; 3]],
+        hostiles: &[[f32; 3]],
+        used_mask: u32,
+        world: &World,
+        col: CollisionWorld<'_>,
+    ) -> Option<usize> {
+        let mut best = None;
+        let mut high = 0.0f32;
+        for (i, start) in self.entries[..self.len].iter().enumerate() {
+            let mut rating = 1.0f32;
+            if !all_others.is_empty() {
+                let [a, b, c] = start.position;
+                let mut min_d = f32::INFINITY;
+                for &[x, y, z] in all_others {
+                    let (dx, dy, dz) = (x - a, y - b, z - c);
+                    let d = crate::sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                rating = ((min_d - 2.) / 3.).clamp(0., 1.);
+            }
+            let roll = crate::blam_real_seed_random(seed);
+            if i < 32 && (used_mask & (1u32 << i)) != 0 {
+                continue;
+            }
+            if rating <= 0.0 {
+                continue;
+            }
+            let hazard = spawn_hazard_weight(start.position, world, hostiles, Some(col));
+            let eff = rating * hazard;
+            let score = eff * eff * roll;
+            if score > high {
+                high = score;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
     fn rated(&self, seed: &mut u32, other: Option<[f32; 3]>) -> Option<usize> {
         let arr = other.map(|p| [p]);
         let slice: &[[f32; 3]] = match &arr {
@@ -242,6 +288,70 @@ impl Starts {
         }
         best
     }
+}
+
+/// Anti-spawn-trap hazard multiplier in `(0.002..=1.0]` shared by Online Arena & Local Practice.
+/// Penalizes spawns near live explosive projectiles (grenades/rockets/fuel rods), speeding or
+/// overlapping vehicles, and direct unobstructed enemy line-of-sight (`<= 14 wu`).
+pub(crate) fn spawn_hazard_weight(
+    pos: [f32; 3],
+    world: &World,
+    hostiles: &[[f32; 3]],
+    col: Option<CollisionWorld<'_>>,
+) -> f32 {
+    let mut weight = 1.0f32;
+    for proj in &world.projectiles {
+        if !proj.active {
+            continue;
+        }
+        if !matches!(
+            proj.kind,
+            crate::ProjectileKind::FragGrenade
+                | crate::ProjectileKind::PlasmaGrenade
+                | crate::ProjectileKind::Rocket
+                | crate::ProjectileKind::FuelRod
+        ) {
+            continue;
+        }
+        let dx = proj.pos[0] - pos[0];
+        let dy = proj.pos[1] - pos[1];
+        let dz = proj.pos[2] - pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < 2.2 * 2.2 {
+            weight *= 0.005;
+        } else if d2 < 4.5 * 4.5 {
+            weight *= 0.04;
+        }
+    }
+    for v in &world.vehicles {
+        if !v.active {
+            continue;
+        }
+        let dx = v.pos[0] - pos[0];
+        let dy = v.pos[1] - pos[1];
+        let dz = v.pos[2] - pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let moving = v.speed_wu() > 1.2;
+        if d2 < 2.4 * 2.4 || (moving && d2 < 5.2 * 5.2) {
+            weight *= 0.04;
+        }
+    }
+    if let Some(c) = col {
+        let spawn_eye = [pos[0], pos[1], pos[2] + 0.62];
+        for &e in hostiles {
+            let dx = e[0] - pos[0];
+            let dy = e[1] - pos[1];
+            let dz = e[2] - pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= 14.0 * 14.0 {
+                let enemy_eye = [e[0], e[1], e[2] + 0.62];
+                if collision::has_line_of_sight(enemy_eye, spawn_eye, c) {
+                    weight *= 0.22;
+                }
+            }
+        }
+    }
+    weight.max(0.002)
 }
 
 /// This view deliberately exposes no simulation step. Loader completion
@@ -728,22 +838,37 @@ impl<'a> Duel<'a> {
         if seat >= MAX_PLAYERS || self.starts.len == 0 {
             return false;
         }
-        let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
-        let mut enemy_cnt = 0usize;
+        let mode = self.world.mp_config.mode;
+        let mut others = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut other_cnt = 0usize;
+        let mut hostiles = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut hostile_cnt = 0usize;
+        let seat_tm_preview = if mode.is_team() { team & 1 } else { seat as u8 };
         for j in 0..self.player_count {
             if j == seat || (self.active_mask & (1 << j)) == 0 {
                 continue;
             }
             let ob = &self.world.bipeds[j];
             if ob.active && ob.health > 0.0 {
-                enemies[enemy_cnt] = ob.pos;
-                enemy_cnt += 1;
+                others[other_cnt] = ob.pos;
+                other_cnt += 1;
+                if !mode.is_team() || ob.team != seat_tm_preview {
+                    hostiles[hostile_cnt] = ob.pos;
+                    hostile_cnt += 1;
+                }
             }
         }
         // Select before replacing a bot or expanding the roster. A failed join
         // must leave both the incumbent and the next spawn roll untouched.
         let mut seed = self.server_seed.unwrap_or(1);
-        let Some(idx) = self.starts.rated_multi(&mut seed, &enemies[..enemy_cnt], 0) else {
+        let Some(idx) = self.starts.rated_safe(
+            &mut seed,
+            &others[..other_cnt],
+            &hostiles[..hostile_cnt],
+            0,
+            self.world,
+            self.col,
+        ) else {
             return false;
         };
         if self.server_seed.is_some() {
@@ -1216,8 +1341,12 @@ impl<'a> Duel<'a> {
         let h = &mut self.humans[i];
         if w.bipeds[i].health > 0.0 { return; }
         w.clear_biped_vehicle_seats(i);
+        let mode_cur = w.mp_config.mode;
+        let my_tm = seat_team(mode_cur, i, self.team_mask);
         let mut enemies = [[0.0f32; 3]; MAX_PLAYERS];
         let mut enemy_cnt = 0usize;
+        let mut hostiles = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut hostile_cnt = 0usize;
         for j in 0..n {
             if j == i || (self.active_mask & (1 << j)) == 0 {
                 continue;
@@ -1226,6 +1355,10 @@ impl<'a> Duel<'a> {
             if ob.active && ob.health > 0.0 {
                 enemies[enemy_cnt] = ob.pos;
                 enemy_cnt += 1;
+                if !mode_cur.is_team() || ob.team != my_tm {
+                    hostiles[hostile_cnt] = ob.pos;
+                    hostile_cnt += 1;
+                }
             }
         }
         let occupied = (enemy_cnt > 0).then_some(enemies[0]);
@@ -1255,15 +1388,14 @@ impl<'a> Duel<'a> {
         }
         if remaining != 0 { return; }
         let chosen = if let Some(seed) = self.server_seed.as_mut() {
-            if n == 2 {
-                self.starts.rated(seed, occupied).map(|idx| (idx, self.starts.entries[idx]))
-            } else {
-                self.starts.rated_multi(seed, &enemies[..enemy_cnt], 0).map(|idx| (idx, self.starts.entries[idx]))
-            }
+            self.starts
+                .rated_safe(seed, &enemies[..enemy_cnt], &hostiles[..hostile_cnt], 0, w, self.col)
+                .map(|idx| (idx, self.starts.entries[idx]))
         } else {
             self.starts.pick(h.next_start, occupied)
         };
         let Some((index, start)) = chosen else { return };
+        let b = &mut w.bipeds[i];
         let kills = b.kills;
         let best_spree = b.best_spree;
         let headshot_kills = b.headshot_kills;

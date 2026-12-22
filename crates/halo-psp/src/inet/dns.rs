@@ -45,6 +45,7 @@ pub fn last_rc() -> i32 {
 }
 
 extern "C" fn dns_worker(_args: usize, _argp: *mut c_void) -> i32 {
+    crate::clear_fpu_traps();
     let my_gen = LAUNCH_GEN.load(Ordering::Acquire);
     let mut rid: i32 = -1;
     let mut addr = sys::in_addr(0);

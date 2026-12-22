@@ -7080,6 +7080,60 @@ impl World {
             sp
         };
 
+        let all_sp: [([f32; 3], f32); 8] = [
+            red_sp[0], red_sp[1], red_sp[2], red_sp[3],
+            blue_sp[0], blue_sp[1], blue_sp[2], blue_sp[3],
+        ];
+        let is_team_mode = self.mp_config.mode.is_team();
+        let pick_safe_local_spawn = |world: &World, who: usize, team: u8| -> ([f32; 3], f32) {
+            let candidates: &[([f32; 3], f32)] = if !is_team_mode {
+                &all_sp
+            } else if (team & 1) == 1 {
+                &blue_sp[..]
+            } else {
+                &red_sp[..]
+            };
+            let mut others = [[0.0f32; 3]; MAX_BIPEDS];
+            let mut other_cnt = 0usize;
+            let mut hostiles = [[0.0f32; 3]; MAX_BIPEDS];
+            let mut hostile_cnt = 0usize;
+            for j in 0..MAX_BIPEDS {
+                if j == who || !world.bipeds[j].active || world.bipeds[j].health <= 0.0 {
+                    continue;
+                }
+                others[other_cnt] = world.bipeds[j].pos;
+                other_cnt += 1;
+                if !is_team_mode || world.bipeds[j].team != team {
+                    hostiles[hostile_cnt] = world.bipeds[j].pos;
+                    hostile_cnt += 1;
+                }
+            }
+            let mut best_i = (world.tick_count as usize + who) % candidates.len();
+            let mut best_score = -1.0f32;
+            for (ci, &(raw_sp, _)) in candidates.iter().enumerate() {
+                let sp = snap_spawn(raw_sp, candidates[0].0);
+                let mut min_d = f32::INFINITY;
+                for &o in &others[..other_cnt] {
+                    let dx = o[0] - sp[0];
+                    let dy = o[1] - sp[1];
+                    let dz = o[2] - sp[2];
+                    let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                let dist_r = if other_cnt == 0 { 1.0 } else { ((min_d - 2.0) / 4.0).clamp(0.02, 1.0) };
+                let haz = multiplayer::spawn_hazard_weight(sp, world, &hostiles[..hostile_cnt], col);
+                let tie = (((world.tick_count as usize + who * 3 + ci * 5) % 11) as f32) * 0.0005;
+                let score = dist_r * haz + tie;
+                if score > best_score {
+                    best_score = score;
+                    best_i = ci;
+                }
+            }
+            candidates[best_i]
+        };
+
         let pi = self.player_index;
         if self.bipeds[pi].health <= 0.0 && self.death_cam_ticks == 1 {
             self.mp_deaths = self.mp_deaths.saturating_add(1);
@@ -7093,8 +7147,7 @@ impl World {
                 }
             }
             let pteam = self.bipeds[pi].team;
-            let sidx = (self.tick_count as usize) % 4;
-            let (raw_sp, syaw) = if pteam == 1 { blue_sp[sidx] } else { red_sp[sidx] };
+            let (raw_sp, syaw) = pick_safe_local_spawn(self, pi, pteam);
             let sp = snap_spawn(raw_sp, self.spawn_pos);
             let p = &mut self.bipeds[pi];
             p.pos = sp;
@@ -7155,12 +7208,7 @@ impl World {
                 self.mp_bot_respawn[bi] -= 1;
                 if self.mp_bot_respawn[bi] == 0 {
                     let team = self.bipeds[bi].team;
-                    let idx = ((self.tick_count as usize) + bi) % 4;
-                    let (raw_sp, yaw) = if (team & 1) == 0 {
-                        red_sp[idx]
-                    } else {
-                        blue_sp[idx]
-                    };
+                    let (raw_sp, yaw) = pick_safe_local_spawn(self, bi, team);
                     let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0].0 } else { blue_sp[0].0 });
                     let b = &mut self.bipeds[bi];
                     b.active = true;
@@ -10604,7 +10652,11 @@ mod tier2_opence_parity_tests {
         assert_eq!(spawned, 7, "Expected 3 Red allies + 4 Blue enemies (4v4 default)");
         assert!(!w.fp_weapon.unarmed);
         assert_eq!(w.player().weapons[0].mag_ammo, 60);
-        assert_eq!(w.vehicles.iter().filter(|v| v.active).count(), 4, "Expected 2 Warthogs + 2 Ghosts");
+        assert_eq!(
+            w.vehicles.iter().filter(|v| v.active).count(),
+            8,
+            "Expected 2 Warthogs + 2 Ghosts + 2 Scorpions + 2 Banshees"
+        );
 
         let blue_idx = w.bipeds.iter().position(|b| b.active && !b.is_player && b.team == 1 && b.model_id == 14).expect("blue bot");
         w.bipeds[blue_idx].health = 0.0;
@@ -14254,5 +14306,114 @@ mod tier2_opence_parity_tests {
         assert_eq!(client.vehicles[ban_i].kind, VehicleKind::Banshee);
         assert!((client.vehicles[scorp_i].turret_yaw - w.vehicles[scorp_i].turret_yaw).abs() < 0.05);
         assert!((client.vehicles[ban_i].pitch - w.vehicles[ban_i].pitch).abs() < 0.05);
+    }
+
+    #[test]
+    fn pre_beta_all_six_mp_maps_ai_pathfinding_zero_wall_clip_and_finite_ammo() {
+        extern crate std;
+        let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+            return;
+        };
+        let maps: [(&str, u8); 6] = [
+            ("bloodgulch", 10),
+            ("beavercreek", 11),
+            ("hangemhigh", 12),
+            ("chillout", 13),
+            ("wizard", 14),
+            ("damnation", 15),
+        ];
+        for (code, mid) in maps {
+            let bsp = std::fs::read(std::format!("{packs}/{code}/bsp0.hpak")).unwrap();
+            let props = std::fs::read(std::format!("{packs}/{code}/props.hpak")).unwrap();
+            let hdr = pack_format::validate_bsp(&bsp).unwrap();
+            let (ch, cells, tris) = pack_format::pack_collision(&bsp, hdr).unwrap();
+            let col = CollisionWorld::from_pack(ch, cells, tris).with_props(&props, 1);
+            let (_, nav_nodes, _) = pack_format::pack_pathfinding(&bsp, hdr).expect("cooked navmesh");
+            assert!(nav_nodes.len() >= 100, "{code} must have a cooked navmesh");
+
+            let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
+            w.script_vm.mission_id = mid;
+            w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+            w.mp_config.variant = pack_format::campaign::MpVariant::Classic;
+            w.mp_config.team1_bots = 2;
+            w.mp_config.team2_bots = 3;
+            w.mp_config.score_limit = 50;
+            let (_m, _p) = w.load_props_pack(&props, false);
+            match mid {
+                10 => { w.spawn_bloodgulch_bots(); }
+                11 => { w.spawn_battlecreek_bots(); }
+                12 => { w.spawn_hangemhigh_bots(); }
+                13 => { w.spawn_chillout_bots(); }
+                14 => { w.spawn_wizard_bots(); }
+                15 => { w.spawn_damnation_bots(); }
+                _ => unreachable!(),
+            }
+            // Give bot #1 a Rocket Launcher with 2 shells & 0 reserve to verify finite ammo + sidearm swap!
+            let rocket_bot = (1..MAX_BIPEDS)
+                .find(|&bi| w.bipeds[bi].active && w.ai[bi].enabled)
+                .expect("map must spawn active MP bots");
+            w.bipeds[rocket_bot].weapons[0] = WeaponSlot {
+                kind: WeaponKind::RocketLauncher,
+                mag_ammo: 2,
+                reserve_ammo: 0,
+            };
+            w.bipeds[rocket_bot].weapons[1] = WeaponSlot {
+                kind: WeaponKind::AssaultRifle,
+                mag_ammo: 60,
+                reserve_ammo: 300,
+            };
+            w.bipeds[rocket_bot].active_weapon = 0;
+            w.ai[rocket_bot].weapon_kind = 5;
+
+            let mut start_pos = [[0.0f32; 3]; MAX_BIPEDS];
+            let mut max_disp = [0.0f32; MAX_BIPEDS];
+            for bi in 0..MAX_BIPEDS {
+                start_pos[bi] = w.bipeds[bi].pos;
+            }
+            let mut rockets_fired_by_bot = 0u32;
+            let mut seen_rockets = 0usize;
+            let view = ai::AiViewParams::from_player(&w);
+
+            for _ in 0..450 {
+                w.tick_controls_world(ControlValues::default(), col);
+                w.step_ai(col, nav_nodes, &[], view, false);
+                w.step_multiplayer_slayer_with_col(Some(col));
+                let cur_rockets = w
+                    .projectiles
+                    .iter()
+                    .filter(|p| p.active && p.kind == ProjectileKind::Rocket && p.owner_biped as usize == rocket_bot)
+                    .count();
+                if cur_rockets > seen_rockets {
+                    rockets_fired_by_bot += (cur_rockets - seen_rockets) as u32;
+                }
+                seen_rockets = cur_rockets;
+                for bi in 1..MAX_BIPEDS {
+                    if w.bipeds[bi].active && w.bipeds[bi].health > 0.0 {
+                        let dx = w.bipeds[bi].pos[0] - start_pos[bi][0];
+                        let dy = w.bipeds[bi].pos[1] - start_pos[bi][1];
+                        let d = sqrtf_approx(dx * dx + dy * dy);
+                        if d > max_disp[bi] {
+                            max_disp[bi] = d;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                w.wall_crossings, 0,
+                "{code}: AI bot pathfinding MUST have wall_crossings == 0 (got {})",
+                w.wall_crossings
+            );
+            let moving_bots = (1..MAX_BIPEDS)
+                .filter(|&bi| w.bipeds[bi].active && max_disp[bi] > 2.0)
+                .count();
+            assert!(
+                moving_bots >= 4,
+                "{code}: at least 4/5 bots must actively roam >2.0 wu without stalling (moving={moving_bots})"
+            );
+            assert!(
+                rockets_fired_by_bot <= 2,
+                "{code}: Rocket bot with 2 shells + 0 reserve must NEVER fire >2 rockets (fired={rockets_fired_by_bot})"
+            );
+        }
     }
 }
