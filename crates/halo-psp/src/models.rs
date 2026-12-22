@@ -5496,6 +5496,55 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
                 continue;
             }
 
+            // When dropped away from base, draw a pulsing ground beacon ring around the upright pole
+            // so defenders (touch-return) and attackers (re-grab) can immediately spot the drop point!
+            if f.state == halo_net::play::objective::FLAG_DROPPED {
+                let pulse_hi = ((world.tick_count / 8) & 1) == 0;
+                let drop_ring_col = if ft == 0 {
+                    if pulse_hi { 0xB038_48FFu32 } else { 0x6020_28C8u32 }
+                } else if pulse_hi {
+                    0xB0FF_B038u32
+                } else {
+                    0x60C8_7820u32
+                };
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuDepthMask(1);
+                let ring_ptr = sys::sceGuGetMemory((SEGS * 6 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+                if !ring_ptr.is_null() {
+                    let r_in = 0.42f32;
+                    let r_out = 0.78f32;
+                    let z = f.pos[2] + 0.05;
+                    for s in 0..SEGS {
+                        let a0 = (s as f32) * (core::f32::consts::TAU / SEGS as f32);
+                        let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SEGS as f32);
+                        let (s0, c0) = halo_sim::sim_sin_cos(a0);
+                        let (s1, c1) = halo_sim::sim_sin_cos(a1);
+                        let i0 = ObjVert { color: drop_ring_col, x: f.pos[0] + c0 * r_in, y: f.pos[1] + s0 * r_in, z };
+                        let o0 = ObjVert { color: drop_ring_col, x: f.pos[0] + c0 * r_out, y: f.pos[1] + s0 * r_out, z };
+                        let i1 = ObjVert { color: drop_ring_col, x: f.pos[0] + c1 * r_in, y: f.pos[1] + s1 * r_in, z };
+                        let o1 = ObjVert { color: drop_ring_col, x: f.pos[0] + c1 * r_out, y: f.pos[1] + s1 * r_out, z };
+                        let o = s * 6;
+                        *ring_ptr.add(o) = i0;
+                        *ring_ptr.add(o + 1) = o0;
+                        *ring_ptr.add(o + 2) = o1;
+                        *ring_ptr.add(o + 3) = i0;
+                        *ring_ptr.add(o + 4) = o1;
+                        *ring_ptr.add(o + 5) = i1;
+                    }
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        (SEGS * 6) as i32,
+                        ptr::null_mut(),
+                        ring_ptr as *const c_void,
+                    );
+                    tris += (SEGS * 2) as u32;
+                }
+                sys::sceGuDepthMask(0);
+                sys::sceGuDisable(GuState::Blend);
+            }
+
             let mut fp = f.pos;
             let mut dir_x = 1.0f32;
             let mut dir_y = 0.0f32;

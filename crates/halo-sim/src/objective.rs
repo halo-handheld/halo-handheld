@@ -296,18 +296,36 @@ impl World {
         let fti = ft as usize;
         let mut p = self.bipeds[biped_idx].pos;
         if let Some(c) = col {
-            if let Some(hit) = collision::raycast_world([p[0], p[1], p[2] + 0.85], [0.0, 0.0, -1.0], 4.0, c) {
+            if let Some(hit) = collision::raycast_world([p[0], p[1], p[2] + 0.85], [0.0, 0.0, -1.0], 24.0, c) {
                 if hit.normal[2] >= 0.45 {
                     p[2] = hit.point[2] + 0.04;
                 }
             }
         }
+        // If carrier died falling out of bounds / kill-void, immediately return the flag to its stand.
+        if p[2] < -12.0 {
+            let base = self.mp_objective.flags[fti].base_pos;
+            self.mp_objective.flags[fti] = SimFlag::at_base(base);
+            self.mp_objective.set_banner(if fti == 0 {
+                OBJ_BANNER_RED_RETURNED
+            } else {
+                OBJ_BANNER_BLUE_RETURNED
+            });
+            self.queue_announcer(if fti == 0 {
+                SoundId::AnnFlagReturnedRed
+            } else {
+                SoundId::AnnFlagReturnedBlue
+            });
+            return true;
+        }
+        let alive_now = self.bipeds[biped_idx].active && self.bipeds[biped_idx].health > 0.0;
         let f = &mut self.mp_objective.flags[fti];
         f.state = FLAG_DROPPED;
         f.carrier = u8::MAX;
         f.reset_ticks = CTF_DROP_RESET_TICKS;
         f.pos = p;
-        f.drop_grace_ticks = 22; // ~0.73s grace so manual weapon-swap juggle doesn't immediately re-grab
+        // ~0.73s grace only on manual alive drop/juggle; dead drop has zero grace delay.
+        f.drop_grace_ticks = if alive_now { 22 } else { 0 };
         f.last_dropper = biped_idx as u8;
         self.mp_objective.set_banner(if fti == 0 {
             OBJ_BANNER_RED_DROPPED
@@ -523,8 +541,8 @@ impl World {
             let pos = b.pos;
             let in_driver_gunner = !self.seat_allows_handheld_weapons(bi);
 
-            // 2a. Touch own DROPPED flag -> instant return to base!
-            if self.mp_objective.flags[team].state == FLAG_DROPPED {
+            // 2a. Touch own DROPPED flag on foot -> instant return to base (standard Halo CE CTF)!
+            if self.mp_objective.flags[team].state == FLAG_DROPPED && self.biped_vehicle(bi).is_none() {
                 let fp = self.mp_objective.flags[team].pos;
                 let (dx, dy) = (pos[0] - fp[0], pos[1] - fp[1]);
                 let dxy = sqrtf_approx(dx * dx + dy * dy);

@@ -1192,17 +1192,25 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
                 }
                 pack_format::campaign::MpMode::CaptureTheFlag => {
-                    let tag = |st: u8| match st {
-                        halo_net::play::objective::FLAG_CARRIED => "TAKEN",
-                        halo_net::play::objective::FLAG_DROPPED => "DROP",
-                        _ => "BASE",
-                    };
+                    let mut t0 = StackBuf::<16>::new();
+                    let mut t1 = StackBuf::<16>::new();
+                    for (idx, dst) in [(0usize, &mut t0), (1usize, &mut t1)] {
+                        let fl = world.mp_objective.flags[idx];
+                        match fl.state {
+                            halo_net::play::objective::FLAG_CARRIED => { let _ = write!(dst, "TAKEN"); }
+                            halo_net::play::objective::FLAG_DROPPED => {
+                                let rem = ((fl.reset_ticks as u32) + 29) / 30;
+                                let _ = write!(dst, "DROP {}s", rem.max(1));
+                            }
+                            _ => { let _ = write!(dst, "BASE"); }
+                        }
+                    }
                     let _ = write!(
                         &mut sbuf,
                         "CTF  RED {} [{}] - [{}] {} BLUE  (TO {})",
                         world.mp_objective.ctf_scores[0],
-                        tag(world.mp_objective.flags[0].state),
-                        tag(world.mp_objective.flags[1].state),
+                        t0.as_str(),
+                        t1.as_str(),
                         world.mp_objective.ctf_scores[1],
                         cfg.score_limit
                     );
