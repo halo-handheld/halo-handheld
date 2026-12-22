@@ -427,7 +427,13 @@ pub unsafe fn draw_menu(
                 let name = menu.profile.as_str();
                 let a = menu.profile.armor;
                 let accent = |id: u8| if id == 0 { "MATCH" } else { MP_COLOR_NAMES[(id - 1) as usize % MP_COLOR_COUNT] };
-                let (top, step) = if options { (72, 40) } else { (54, 18) };
+                let (top, step) = if options {
+                    (72, 40)
+                } else if menu.row_count() > 9 {
+                    (54, 16) // Leave room for status text when chest accessories are enabled.
+                } else {
+                    (54, 18)
+                };
                 let y = top + step * menu.cursor as i16;
                 draw_selection_bar(22, y - 1, 284, y + if options { 22 } else { 16 });
                 for (row, &field) in menu.profile_page.fields().iter().enumerate() {

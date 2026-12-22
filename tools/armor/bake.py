@@ -25,9 +25,17 @@ for slot, names in slots:
         obj.hide_set(False)
         head = slot == 'Helmet'
         chest = slot == 'Chest'
-        target = 550 if head else (390 if chest else 142)
-        if name == 'Katana':
-            target += 105
+        target = 550 if head else 142
+        if chest:
+            # Each slot owns only its accessory. Never bake the torso into a slot.
+            assert obj.get('attachment_only'), name
+            target = {'Katana': 260, 'Bungie': 280}.get(name, 140)
+            if name not in ('Katana', 'Bungie'):
+                # Front fittings must stay within the stock breastplate.
+                assert all(abs(v.co.x) < .31 and -.48 < v.co.y < -.04
+                           and .68 < v.co.z < 1.06 for v in obj.data.vertices), name
+            elif name == 'Katana':
+                assert all(v.co.y > 0 for v in obj.data.vertices), name
         obj.data.calc_loop_triangles()
         mod = obj.modifiers.new('Handheld', 'DECIMATE')
         mod.ratio = min(1, target / len(obj.data.loop_triangles))
@@ -55,7 +63,7 @@ for slot, names in slots:
                     pos = ((z-1.515)*.168+.0365, -y*.168+.0115, x*.168)
                     norm = (c,-b,a)
                 else:
-                    # Overlay the stock chest plate and deltoids. Store bind
+                    # Attach to the stock torso and upper arms. Store bind
                     # space relative to z=.54, in a .285-unit half cube.
                     px = -y*.196 + (.018 if y<0 else -.025) if chest else -y*.19-.009
                     py = x*(.171 if chest else .182)

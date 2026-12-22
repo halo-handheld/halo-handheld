@@ -179,15 +179,15 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     tap(&mut m, RIGHT);
     assert_eq!(m.profile.helmet, 2);
     assert_eq!(m.mp_config.player_helmet, 2);
-    // A saved chest must stay dormant while changing the neighboring colors.
+    // Restore a saved attachment, then change it independently of both colors.
     let saved = pack_format::campaign::Armor { chest: 9, ..pack_format::campaign::Armor::STOCK };
     m.set_profile(m.profile.with_armor(saved));
-    assert_eq!(m.profile.armor.visible_chest(), 0);
-    assert_eq!(m.row_count(), 9);
-    for button in [DOWN, DOWN, DOWN, LEFT, DOWN, RIGHT, DOWN, RIGHT, DOWN, LEFT] {
+    assert_eq!(m.profile.armor.visible_chest(), 9);
+    assert_eq!(m.row_count(), 10);
+    for button in [DOWN, DOWN, DOWN, LEFT, DOWN, RIGHT, DOWN, LEFT, DOWN, RIGHT, DOWN, LEFT] {
         tap(&mut m, button);
     }
-    let armor = pack_format::campaign::Armor { left: 8, right: 1, chest: 9, secondary: 1, detail: 8 };
+    let armor = pack_format::campaign::Armor { left: 8, right: 1, chest: 8, secondary: 1, detail: 8 };
     assert_eq!(m.profile.armor, armor);
     assert_eq!(m.mp_config.player_armor, armor);
     tap(&mut m, CIRCLE);

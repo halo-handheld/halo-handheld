@@ -94,7 +94,7 @@ def pair(args, repo, installed, emulator, check_temp, build, cook, probe):
         launch(args, [stick], emulator, dedicated=True)
         if args.action == 'armor-check':
             data = profile.read_bytes() if profile.exists() else b''
-            if len(data) != 27 or data[19:23] != bytes([9, 0x18, 0, 0x28]):
+            if len(data) != 27 or data[19:23] != bytes([9, 0x18, 2, 0x28]):
                 raise SystemExit(f'Unexpected armor selection {data.hex()}')
             return
         if not profile.exists() or profile.read_bytes()[5:11] != b'HOST1\0':
@@ -659,7 +659,9 @@ def check(args, sticks, sockets, prefix=''):
         snap('stock')
         tap(0, 'down', 'left', 'left', 'down', 'down', 'down', 'left')
         snap('shoulder')
-        tap(0, 'down', 'right', 'down', 'left', 'down', 'right', 'right')
+        tap(0, 'down', 'right', 'down', 'right', 'right')
+        snap('chest')
+        tap(0, 'down', 'left', 'down', 'right', 'right')
         snap('armor')
         tap(0, 'down', 'cross', 'up', 'cross')
         snap('stats')

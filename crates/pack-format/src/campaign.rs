@@ -771,7 +771,7 @@ pub const SHOULDERS: [&str; 9] = [
     "STOCK", "MARK VI", "CQB", "EVA", "EOD", "SCOUT", "HAYABUSA", "RECON", "SECURITY",
 ];
 // Presentation switch only. Preserve saved and networked IDs across builds.
-pub const CUSTOM_CHESTS_ENABLED: bool = false;
+pub const CUSTOM_CHESTS_ENABLED: bool = true;
 pub const CHESTS: [&str; 10] = [
     "STOCK", "MARK VI", "CQB", "EVA", "EOD", "SCOUT", "HAYABUSA", "RECON", "KATANA", "BUNGIE",
 ];
