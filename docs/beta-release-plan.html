@@ -1,0 +1,887 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Halo Handheld (PSP) — BETA 1.0.0 Master Release Plan</title>
+<style>
+  :root {
+    --bg: #070d16;
+    --bg-panel: rgba(13, 25, 42, 0.88);
+    --bg-card: rgba(16, 32, 54, 0.78);
+    --border: rgba(108, 194, 245, 0.28);
+    --border-bright: #6cc2f5;
+    --cyan: #8ce0ff;
+    --cyan-dim: #5d9ec4;
+    --gold: #ffd46a;
+    --green: #6df29c;
+    --amber: #ffb85c;
+    --red: #ff7b7b;
+    --text: #e6f2fb;
+    --muted: #8ea9c0;
+    --mono: "SFMono-Regular", Menlo, Consolas, monospace;
+    --sans: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font: 15px/1.6 var(--sans);
+    color: var(--text);
+    background:
+      radial-gradient(1200px 600px at 80% -10%, rgba(72, 168, 235, 0.18), transparent 60%),
+      radial-gradient(900px 500px at 10% 20%, rgba(255, 212, 106, 0.08), transparent 55%),
+      linear-gradient(180deg, #060b14 0%, #091321 50%, #060c15 100%);
+    min-height: 100vh;
+  }
+  .grid-overlay {
+    position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background-image:
+      linear-gradient(rgba(140, 224, 255, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(140, 224, 255, 0.03) 1px, transparent 1px);
+    background-size: 36px 36px;
+  }
+  .wrap {
+    position: relative; z-index: 1;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 28px 20px 80px;
+  }
+
+  /* Header */
+  header {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--border-bright);
+    border-radius: 10px;
+    padding: 28px 30px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+    margin-bottom: 24px;
+  }
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    font: 600 11px/1.4 var(--mono);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 14px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(140, 224, 255, 0.08);
+    font: 600 11px/1 var(--mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .pill.gold { color: var(--gold); border-color: rgba(255, 212, 106, 0.45); background: rgba(255, 212, 106, 0.10); }
+  .pill.green { color: var(--green); border-color: rgba(109, 242, 156, 0.45); background: rgba(109, 242, 156, 0.10); }
+  .pill.amber { color: var(--amber); border-color: rgba(255, 184, 92, 0.45); background: rgba(255, 184, 92, 0.10); }
+  .pill.red { color: var(--red); border-color: rgba(255, 123, 123, 0.45); background: rgba(255, 123, 123, 0.10); }
+
+  h1 {
+    margin: 0 0 8px;
+    font-size: clamp(1.9rem, 3.6vw, 2.8rem);
+    letter-spacing: 0.02em;
+    line-height: 1.1;
+    color: #fff;
+  }
+  .subtitle {
+    margin: 0 0 20px;
+    color: var(--muted);
+    max-width: 78ch;
+  }
+
+  /* Summary Metrics */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-top: 18px;
+  }
+  .stat {
+    background: rgba(8, 17, 30, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .stat-label {
+    font: 600 11px/1.3 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+  }
+  .stat-val {
+    font: 700 24px/1.2 var(--mono);
+    color: var(--cyan);
+    margin-top: 4px;
+  }
+  .stat-val.gold { color: var(--gold); }
+  .stat-val.green { color: var(--green); }
+  .progress-wrap {
+    margin-top: 16px;
+    background: rgba(6, 13, 24, 0.9);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    height: 12px;
+    overflow: hidden;
+  }
+  .progress-bar {
+    height: 100%;
+    background: linear-gradient(90deg, #3da9f5, #8ce0ff, #6df29c);
+    width: 0%;
+    transition: width 0.25s ease;
+  }
+
+  /* Navigation & Filters */
+  .controls {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    margin-bottom: 22px;
+    padding: 12px 16px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    position: sticky; top: 10px; z-index: 20;
+    backdrop-filter: blur(10px);
+  }
+  .nav-links { display: flex; flex-wrap: wrap; gap: 8px; }
+  .nav-links a {
+    color: var(--cyan);
+    text-decoration: none;
+    font: 600 12px/1 var(--mono);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  .nav-links a:hover {
+    border-color: var(--border);
+    background: rgba(140, 224, 255, 0.08);
+    color: #fff;
+  }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .filter-btn {
+    cursor: pointer;
+    background: rgba(8, 17, 30, 0.85);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font: 600 11px/1 var(--mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    transition: all 0.15s ease;
+  }
+  .filter-btn:hover { color: #fff; border-color: var(--cyan); }
+  .filter-btn.active {
+    background: rgba(108, 194, 245, 0.22);
+    color: #fff;
+    border-color: var(--border-bright);
+  }
+
+  /* Sections */
+  section {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 24px 26px;
+    margin-bottom: 22px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+  .sec-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 10px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+  }
+  .sec-kicker {
+    font: 700 11px/1 var(--mono);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 4px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 1.45rem;
+    color: #fff;
+    letter-spacing: 0.01em;
+  }
+  h3 {
+    margin: 18px 0 10px;
+    font: 700 12px/1.3 var(--mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--cyan);
+  }
+
+  /* Showcase Grid (Maps / Modes / Vehicles) */
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+  }
+  .card.done { border-left: 3px solid var(--green); }
+  .card.planned { border-left: 3px solid var(--gold); }
+  .card-title {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-weight: 700; color: #fff; margin-bottom: 6px;
+  }
+  .card p { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.48; }
+
+  /* Checklist */
+  .checklist {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+  }
+  .task {
+    display: grid;
+    grid-template-columns: 22px 1fr auto;
+    gap: 12px;
+    align-items: start;
+    padding: 11px 14px;
+    border-radius: 8px;
+    background: rgba(8, 17, 30, 0.72);
+    border: 1px solid rgba(108, 194, 245, 0.16);
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .task:hover { border-color: rgba(108, 194, 245, 0.42); }
+  .task.is-done {
+    background: rgba(16, 42, 34, 0.32);
+    border-color: rgba(109, 242, 156, 0.24);
+  }
+  .task input[type="checkbox"] {
+    width: 17px; height: 17px;
+    margin-top: 3px;
+    accent-color: #6df29c;
+    cursor: pointer;
+  }
+  .task-body strong { color: #fff; }
+  .task.is-done .task-body strong { color: var(--green); }
+  .task-desc { display: block; color: var(--muted); font-size: 13.5px; margin-top: 2px; }
+  .task code {
+    font: 12px/1.2 var(--mono);
+    background: rgba(140, 224, 255, 0.10);
+    border: 1px solid rgba(140, 224, 255, 0.22);
+    color: var(--cyan);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .hidden { display: none !important; }
+
+  /* Sequence Timeline */
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+    margin-top: 12px;
+  }
+  .step {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--cyan);
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .step.gold { border-top-color: var(--gold); }
+  .step.green { border-top-color: var(--green); }
+  .step-num {
+    font: 700 11px/1 var(--mono);
+    letter-spacing: 0.12em;
+    color: var(--gold);
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+  .step h4 { margin: 0 0 6px; font-size: 16px; color: #fff; }
+  .step p { margin: 0; font-size: 13.5px; color: var(--muted); }
+
+  footer {
+    text-align: center;
+    font: 12px/1.6 var(--mono);
+    color: var(--muted);
+    margin-top: 28px;
+  }
+  .reset-link {
+    background: none; border: none; color: var(--cyan-dim); cursor: pointer;
+    font: 11px var(--mono); text-decoration: underline; margin-left: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="grid-overlay"></div>
+<div class="wrap">
+
+  <header>
+    <div class="topbar">
+      <span>HALO HANDHELD · NATIVE RUST PSP-2000/3000/GO PORT</span>
+      <span class="pill gold">LOCAL BUILD: ALPHA 1.2.0 (REV 18)</span>
+    </div>
+    <h1>BETA 1.0.0 Master Release Plan</h1>
+    <p class="subtitle">
+      Complete roadmap for transitioning Halo Handheld from Closed Alpha to Public Multiplayer Beta —
+      covering Maps, Game Modes, Heavy Vehicles, Quality of Life, Armor &amp; Juice, Real PSP-3000 Performance,
+      Multiplayer Netcode Reliability, and Public Launch Gates.
+    </p>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label">Overall Readiness</div>
+        <div class="stat-val green" id="stat-pct">0%</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Items Completed</div>
+        <div class="stat-val" id="stat-done">0 / 0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Multiplayer Maps</div>
+        <div class="stat-val gold">4 &rarr; 6</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Target Frame Budget</div>
+        <div class="stat-val">30 FPS / 64 MB</div>
+      </div>
+    </div>
+    <div class="progress-wrap" aria-label="Release checklist progress">
+      <div class="progress-bar" id="progress-bar"></div>
+    </div>
+  </header>
+
+  <nav class="controls">
+    <div class="nav-links">
+      <a href="#maps-modes">Maps &amp; Modes</a>
+      <a href="#wave1">Wave 1</a>
+      <a href="#wave2">Wave 2</a>
+      <a href="#wave3">Wave 3</a>
+      <a href="#wave4">Wave 4</a>
+      <a href="#hardening">Reliability &amp; Perf</a>
+      <a href="#gates">Launch Gates</a>
+    </div>
+    <div class="filters">
+      <button class="filter-btn active" data-filter="all">All</button>
+      <button class="filter-btn" data-filter="todo">Remaining</button>
+      <button class="filter-btn" data-filter="done">Done</button>
+      <button class="filter-btn" data-filter="must">Must-Have</button>
+      <button class="reset-link" id="reset-checks" title="Reset local browser checkbox overrides">Reset overrides</button>
+    </div>
+  </nav>
+
+  <!-- SNAPSHOT OF MAPS, MODES & VEHICLES -->
+  <section id="maps-modes">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Content Matrix</div>
+        <h2>Maps, Modes &amp; Vehicles Lineup for BETA 1.0.0</h2>
+      </div>
+      <span class="pill">4 LIVE · 2 PLANNED</span>
+    </div>
+
+    <h3>Multiplayer Maps (4 Live &rarr; 6 Target)</h3>
+    <div class="card-grid">
+      <div class="card done">
+        <div class="card-title">Blood Gulch <span class="pill green">LIVE</span></div>
+        <p>Open canyon arena with Warthogs, Ghosts, Sniper &amp; Rockets. Planned host for CTF, Banshee, and Scorpion Tank.</p>
+      </div>
+      <div class="card done">
+        <div class="card-title">Battle Creek <span class="pill green">LIVE</span></div>
+        <p>Classic symmetrical canyon with twin bases, teleporters, central bridge, and Active Camo/Overshield.</p>
+      </div>
+      <div class="card done">
+        <div class="card-title">Hang 'Em High <span class="pill green">LIVE</span></div>
+        <p>Vertical multi-tier arena built for M6D Pistol, Sniper, Shotgun, and Rockets.</p>
+      </div>
+      <div class="card done">
+        <div class="card-title">Chill Out <span class="pill green">LIVE</span></div>
+        <p>Tight Covenant interior with 3 one-way teleporters, 25 Slayer spawns, 28 pickups, and multi-tier AI pathing.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">Wizard <span class="pill gold">WAVE 2</span></div>
+        <p>Tight 4-corner symmetrical teleporter arena — fast 2–6 player FFA/Team Slayer &amp; Shotty/Pistols chaos.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">Damnation <span class="pill gold">WAVE 2</span></div>
+        <p>Iconic multi-level Covenant shrine expanding map rotation from 4 to 6 maps.</p>
+      </div>
+    </div>
+
+    <h3>Game Modes &amp; Heavy Vehicles</h3>
+    <div class="card-grid">
+      <div class="card done">
+        <div class="card-title">Slayer &amp; Team Slayer <span class="pill green">LIVE</span></div>
+        <p>2–6 player FFA &amp; 3v3 Team Slayer across Online Dedicated, Ad Hoc 1v1, and Local Practice with bots.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">Slayer Variants <span class="pill gold">WAVE 2</span></div>
+        <p>Preset playlists: <strong>Shotty Snipers</strong>, <strong>Rockets</strong>, <strong>Pistols Only</strong>, and <strong>SWAT</strong>.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">Capture the Flag <span class="pill gold">WAVE 3</span></div>
+        <p>Blood Gulch team CTF with flag pickup, drop/reset timers, carrier HUD/waypoints, and Halo CE announcer.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">King of the Hill <span class="pill gold">WAVE 3</span></div>
+        <p>Uncontested &amp; contested hill control with moving hill rotations and authentic Halo CE announcer callouts.</p>
+      </div>
+      <div class="card done">
+        <div class="card-title">Warthog &amp; Ghost <span class="pill green">LIVE</span></div>
+        <p>Authoritative Blood Gulch vehicles with turret gunner, passenger seats, boost/plasma, and compact network sync.</p>
+      </div>
+      <div class="card planned">
+        <div class="card-title">Banshee &amp; Scorpion <span class="pill gold">WAVE 4</span></div>
+        <p>Blood Gulch heavy sandbox: 3D Banshee flight (plasma + fuel rod) and Scorpion Tank (90mm + coaxial MG + treads).</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- WAVE 1 -->
+  <section id="wave1">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Wave 1 · ALPHA 1.2.0 (Staged Locally &amp; Live on Test Server)</div>
+        <h2>Quality of Life, Addiction / Juice &amp; Modular Armor</h2>
+      </div>
+      <span class="pill green">COMPLETE — IN PLAYTEST</span>
+    </div>
+
+    <h3>Quality of Life</h3>
+    <ul class="checklist">
+      <li class="task is-done" data-id="w1-quickjoin" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Quick Join</strong>
+          <span class="task-desc">One-button join (<code>[L]</code> in Server Browser &amp; <code>[SQUARE]</code> on Multiplayer Home) into the busiest open compatible server with an installed map.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-votekick" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Vote-to-Kick</strong>
+          <span class="task-desc">Majority lobby vote (<code>&gt;= active/2 + 1</code>, 3+ players) with live server chat notices and 60s rejoin cooldown, complementing <code>--banlist</code>.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-quickchat">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Expanded Lobby Quick-Chat + Scrollbar UI</strong>
+          <span class="task-desc">14 quick-chat presets (up from 8) in a scrollable 2-column composer with a browser-style vertical scrollbar (also added to Server Browser).</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-localcd">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Local Practice 3-2-1 Countdown &amp; Bot Finite-Ammo Fix</strong>
+          <span class="task-desc">Matches Online pre-match countdown with frozen spawns, and fixes AI bots to use finite ammo, real reloads (3.7s rockets), clean respawn loadouts, and proper Shotgun pickups.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+    </ul>
+
+    <h3>Addiction / Juice, Armor &amp; Authentic Halo CE Audio</h3>
+    <ul class="checklist">
+      <li class="task is-done" data-id="w1-hitmarkers">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>3-Tier Hitmarkers + Authentic Halo CE Audio</strong>
+          <span class="task-desc">Hit, shield-break, and crimson double-spoke kill reticle ticks using retail Halo CE SFX, plus retail Halo CE <code>countdown_for_respawn</code> &amp; <code>player_respawn</code> audio.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-medals">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>5 New Multiplayer Medals</strong>
+          <span class="task-desc"><code>FIRST STRIKE</code>, <code>HEADSHOT</code>, <code>STICKY</code>, <code>BACKSMACK</code>, and <code>SPLATTER</code> with 18&times;18 HUD badges, banners, and Halo CE chime across Local &amp; Online MP.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-armor">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Player Options, Modular Armor &amp; Visor Color Picker</strong>
+          <span class="task-desc">Reorganized Player Options (Callsign, Player Stats, Customize Armor): 11 helmets, independent left/right slim shoulder pads, 2 accent colors, 6 polarized visor tints, zoomed 3D preview, and full multiplayer wire sync.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-career">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Career Stats (<code>STATS.BIN</code>)</strong>
+          <span class="task-desc">Locally persisted Kills, Deaths, K/D Ratio, Wins, Matches, Best Spree, Favorite Weapon, and per-weapon kill breakdown in Player Stats.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="w1-mvp">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Post-Match MVP Accolades</strong>
+          <span class="task-desc">Server-computed unique carnage awards (<code>MVP</code>, <code>SHARPSHOOTER</code>, <code>DEMOLITION</code>, <code>ASSASSIN</code>, <code>ROADKILL</code>, <code>UNSTOPPABLE</code>, <code>SURVIVOR</code>, <code>PACIFIST</code>).</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+    </ul>
+  </section>
+
+  <!-- WAVE 2 -->
+  <section id="wave2">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Wave 2 · Content Expansion</div>
+        <h2>New Maps &amp; Preset Slayer Variants</h2>
+      </div>
+      <span class="pill gold">PLANNED</span>
+    </div>
+    <ul class="checklist">
+      <li class="task" data-id="w2-wizard">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>New Map — Wizard (<code>wizard.map</code>)</strong>
+          <span class="task-desc">5th MP map (symmetrical arena + 4 corner teleporters, retail spawns/pickups/thumbnail, navmesh, Local/Online/Voting/Setup Wizard support).</span>
+        </div>
+        <span class="pill gold">WAVE 2</span>
+      </li>
+      <li class="task" data-id="w2-damnation">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>New Map — Damnation (<code>damnation.map</code>)</strong>
+          <span class="task-desc">6th MP map (multi-tier Covenant shrine, expanding map rotation from 4 &rarr; 6 maps with vertical ramp/teleporter AI navigation).</span>
+        </div>
+        <span class="pill gold">WAVE 2</span>
+      </li>
+      <li class="task" data-id="w2-variants">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Preset Slayer Variants</strong>
+          <span class="task-desc"><code>SHOTTY SNIPERS</code>, <code>ROCKETS</code>, <code>PISTOLS ONLY</code>, and <code>SWAT</code> with server-side starting loadouts, weapon-pickup rules, and Server Browser / Lobby playlist labels.</span>
+        </div>
+        <span class="pill gold">WAVE 2</span>
+      </li>
+    </ul>
+  </section>
+
+  <!-- WAVE 3 -->
+  <section id="wave3">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Wave 3 · Objective Modes</div>
+        <h2>Capture the Flag &amp; King of the Hill</h2>
+      </div>
+      <span class="pill gold">PLANNED</span>
+    </div>
+    <ul class="checklist">
+      <li class="task" data-id="w3-ctf">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Capture the Flag (Blood Gulch)</strong>
+          <span class="task-desc">Red/Blue base flags, pickup, melee-carry, drop &amp; return timers, 3D carrier/flag waypoints, team capture scoring, and authentic Halo CE CTF announcer callouts.</span>
+        </div>
+        <span class="pill gold">WAVE 3</span>
+      </li>
+      <li class="task" data-id="w3-koth">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>King of the Hill</strong>
+          <span class="task-desc">Uncontested scoring, contested hill pause, moving hill zones across MP maps, HUD hill timer/marker, and authentic Halo CE KotH announcer audio.</span>
+        </div>
+        <span class="pill gold">WAVE 3</span>
+      </li>
+    </ul>
+  </section>
+
+  <!-- WAVE 4 -->
+  <section id="wave4">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Wave 4 · Blood Gulch Heavy Sandbox</div>
+        <h2>Banshee &amp; Scorpion Tank</h2>
+      </div>
+      <span class="pill gold">PLANNED</span>
+    </div>
+    <ul class="checklist">
+      <li class="task" data-id="w4-banshee">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Banshee (Blood Gulch)</strong>
+          <span class="task-desc">Authoritative 3D flight physics, dual plasma cannons + fuel rod secondary, pitch/roll/hover PSP bindings, anti-ceiling clamp, and <code>&lt;= 1,200 B</code> network sync.</span>
+        </div>
+        <span class="pill gold">WAVE 4</span>
+      </li>
+      <li class="task" data-id="w4-scorpion">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Scorpion Tank (Blood Gulch)</strong>
+          <span class="task-desc">Authoritative tread drive, independent turret yaw/pitch, 90mm main shell + coaxial MG, side passenger tread seats, and compact network sync.</span>
+        </div>
+        <span class="pill gold">WAVE 4</span>
+      </li>
+    </ul>
+  </section>
+
+  <!-- PRE-BETA RELIABILITY, PERFORMANCE & GAMEPLAY HARDENING -->
+  <section id="hardening">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Pre-Beta Hardening · Highest-Impact Audit Items</div>
+        <h2>Multiplayer Reliability, PSP-3000 Performance &amp; Gameplay Bugs</h2>
+      </div>
+      <span class="pill red">MUST-HAVE BEFORE BETA</span>
+    </div>
+
+    <h3>Multiplayer Reliability &amp; Netcode</h3>
+    <ul class="checklist">
+      <li class="task" data-id="h-rtt" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>High-RTT &amp; Packet-Loss Combat Verification (100–180 ms RTT, 2–5% loss)</strong>
+          <span class="task-desc">Stress-test hitscan (Pistol/Sniper/Shotgun), projectiles (Rockets/Grenades/Plasma), melee lunges, and vehicle boarding/exit under simulated &amp; real WAN latency/loss — zero rubberbanding or phantom hits.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-jip" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Mid-Match JIP, Disconnect &amp; Multi-Round Rematch Stability</strong>
+          <span class="task-desc">Verify 5+ consecutive rounds across map rotations with JIP joins, mid-match disconnects, and bot-backfill handoffs — zero stuck loading screens, zero ghost seats, and reliable carnage scores.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-wifi" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Real-PSP Wi-Fi Reconnect &amp; Cold-DNS Fallback</strong>
+          <span class="task-desc">Prove warm Wi-Fi stale-link recovery, phone hotspot/router reconnects, and cached directory fallback during DNS outages on physical PSP-2000/3000/Go hardware.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-mtu" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Snapshot MTU (<code>&lt;= 1,200 B</code>) &amp; Server Tick Headroom</strong>
+          <span class="task-desc">Keep worst-case 6-player snapshots strictly under 1,200 B as CTF/KotH/vehicles land, with zero server tick stalls (<code>&lt; 33 ms</code>) under full 6-player combat.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+    </ul>
+
+    <h3>Real PSP-3000 Performance &amp; Hardware Safety</h3>
+    <ul class="checklist">
+      <li class="task" data-id="h-fps" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>6-Player 30 FPS Frame Pacing Audit</strong>
+          <span class="task-desc">Profile Blood Gulch &amp; Chill Out with 6 Spartans (modular helmets + independent shoulders) + vehicles + explosions on real PSP-3000 (<code>&lt;= 33.3 ms</code> CPU/GE budget, zero mid-frame VRAM stalls).</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-mem" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Map-Reload Memory, VRAM &amp; File-Handle Hygiene</strong>
+          <span class="task-desc">Verify zero RAM/VRAM fragmentation, zero leaked <code>ms0:</code>/<code>ef0:</code> file handles (safely below real PSP's ~9-handle ceiling across profile/stats/BSP/audio streams), and zero FPU trap crashes across repeated map swaps.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+    </ul>
+
+    <h3>High-Impact Gameplay &amp; Parity Bugs</h3>
+    <ul class="checklist">
+      <li class="task" data-id="h-spawns" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Spawn Safety &amp; Anti-Spawn-Trap</strong>
+          <span class="task-desc">Audit spawn scoring on tight maps (Battle Creek, Chill Out, Hang 'Em High, Wizard) so respawning players aren't placed into active enemy sightlines, blasts, or moving vehicles.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-parity" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Local vs Online Combat, Pickup &amp; Vehicle Sync Parity</strong>
+          <span class="task-desc">Confirm Active Camo/Overshield visuals &amp; timers, Shotgun/Rocket/Sniper hit-reg, grenade stick/splash timing, and Warthog/Ghost gunner/passenger + rollover recovery match cleanly online and offline.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="h-ai" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>AI Pathfinding &amp; Zero-Wall-Clip Sanity</strong>
+          <span class="task-desc">Confirm <code>wall_crossings == 0</code>, zero ledge/ramp stalls across all MP maps (including Hang 'Em High, Chill Out, Wizard, Damnation), and fair finite-ammo bot behavior in Local Practice and <code>--bot-backfill</code>.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+    </ul>
+  </section>
+
+  <!-- PUBLIC LAUNCH GATES -->
+  <section id="gates">
+    <div class="sec-head">
+      <div>
+        <div class="sec-kicker">Go / No-Go Checklist</div>
+        <h2>Public Beta (<code>BETA 1.0.0</code>) Launch Gates</h2>
+      </div>
+      <span class="pill amber">4 DONE · 3 REMAINING</span>
+    </div>
+
+    <ul class="checklist">
+      <li class="task is-done" data-id="g-legal" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Public Repo &amp; Legal Hygiene Audit</strong>
+          <span class="task-desc">Verified zero retail Halo <code>.map</code>/<code>.hpak</code>/<code>.hbnk</code> assets and zero leaked secrets/tokens across git history; refreshed public README and build docs.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="g-abuse" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Public-Lobby Anti-Abuse</strong>
+          <span class="task-desc">2-second per-client lobby chat spam throttle, hot-reloadable <code>--banlist</code> IP blocklist, per-IP UDP control rate-limiting, and in-lobby Vote-to-Kick.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="g-dns" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Stable Directory Hostname &amp; Map Rotations</strong>
+          <span class="task-desc">Verified live directory domain discovery, local fallback cache, and Chill Out across all regional server rotations.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task is-done" data-id="g-setup" data-must="1">
+        <input type="checkbox" checked>
+        <div class="task-body">
+          <strong>Simplified No-<code>cargo-psp</code> / No-<code>PSPDEV</code> Setup Flow</strong>
+          <span class="task-desc">End-to-end tested CLI &amp; GUI <code>--cook-only</code> + prebuilt <code>EBOOT.PBP</code> flow for legal user-owned Xbox maps across PSP-2000/3000, PSP Go, CategoryLite, and PPSSPP.</span>
+        </div>
+        <span class="pill green">DONE</span>
+      </li>
+      <li class="task" data-id="g-120" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Playtest, Tag &amp; Deploy <code>ALPHA 1.2.0</code></strong>
+          <span class="task-desc">Finish testing on the live <code>ALPHA 1.2.0 TEST</code> lobby, then publish <code>alpha-v1.2.0</code> and roll out revision 18 to all regional servers.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="g-soak" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Real-PSP Multi-Round &amp; 48–72h Soak Test (<code>MP-3A.06</code>)</strong>
+          <span class="task-desc">5+ consecutive rounds across map rotations on physical PSPs over separate networks + clean 48–72h dedicated server uptime with zero crashes or restarts.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+      <li class="task" data-id="g-public" data-must="1">
+        <input type="checkbox">
+        <div class="task-body">
+          <strong>Flip Repository Public &amp; Cut <code>BETA 1.0.0</code></strong>
+          <span class="task-desc">Switch repository visibility to public, cut <code>beta-v1.0.0</code>, push tags for the official GitHub Release &amp; Discord announcement, and open public lobbies.</span>
+        </div>
+        <span class="pill red">MUST-HAVE</span>
+      </li>
+    </ul>
+
+    <h3>Rollout Sequence</h3>
+    <div class="timeline">
+      <div class="step green">
+        <div class="step-num">Stage 1 · Now</div>
+        <h4>Verify &amp; Ship ALPHA 1.2.0</h4>
+        <p>Playtest Wave 1 QoL, Juice, Modular Armor, and finite-ammo bots on the live <code>ALPHA 1.2.0 TEST</code> server, then tag &amp; roll out rev 18.</p>
+      </div>
+      <div class="step gold">
+        <div class="step-num">Stage 2 · Content + Hardening</div>
+        <h4>Waves 2–4 &amp; Real-PSP Soak</h4>
+        <p>Land Wizard, Damnation, Slayer Variants, CTF/KotH, and Banshee/Scorpion while closing all Reliability, 30 FPS PSP-3000, and Gameplay Parity gates.</p>
+      </div>
+      <div class="step">
+        <div class="step-num">Stage 3 · Public Launch</div>
+        <h4>Cut BETA 1.0.0</h4>
+        <p>Flip the repo public, publish the official <code>beta-v1.0.0</code> release with prebuilt <code>EBOOT.PBP</code> + simplified map cooker, and open servers publicly.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    Halo Handheld (PSP) · BETA 1.0.0 Master Release Plan · Checkboxes save locally in your browser via <code>localStorage</code>
+  </footer>
+</div>
+
+<script>
+(function () {
+  const KEY = "halo_handheld_beta_plan_v1";
+  const tasks = Array.from(document.querySelectorAll(".task"));
+  const saved = JSON.parse(localStorage.getItem(KEY) || "{}");
+
+  function syncTask(li, checked) {
+    const cb = li.querySelector('input[type="checkbox"]');
+    cb.checked = checked;
+    li.classList.toggle("is-done", checked);
+  }
+
+  tasks.forEach(li => {
+    const id = li.dataset.id;
+    const cb = li.querySelector('input[type="checkbox"]');
+    if (id && Object.prototype.hasOwnProperty.call(saved, id)) {
+      syncTask(li, !!saved[id]);
+    }
+    cb.addEventListener("change", () => {
+      syncTask(li, cb.checked);
+      if (id) {
+        saved[id] = cb.checked;
+        localStorage.setItem(KEY, JSON.stringify(saved));
+      }
+      updateStats();
+      applyFilter(activeFilter);
+    });
+  });
+
+  function updateStats() {
+    const total = tasks.length;
+    const done = tasks.filter(t => t.classList.contains("is-done")).length;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    document.getElementById("stat-pct").textContent = pct + "%";
+    document.getElementById("stat-done").textContent = done + " / " + total;
+    document.getElementById("progress-bar").style.width = pct + "%";
+  }
+
+  let activeFilter = "all";
+  const buttons = Array.from(document.querySelectorAll(".filter-btn"));
+  function applyFilter(mode) {
+    activeFilter = mode;
+    buttons.forEach(b => b.classList.toggle("active", b.dataset.filter === mode));
+    tasks.forEach(li => {
+      const isDone = li.classList.contains("is-done");
+      const isMust = li.dataset.must === "1";
+      let show = true;
+      if (mode === "todo") show = !isDone;
+      else if (mode === "done") show = isDone;
+      else if (mode === "must") show = isMust;
+      li.classList.toggle("hidden", !show);
+    });
+  }
+
+  buttons.forEach(b => b.addEventListener("click", () => applyFilter(b.dataset.filter)));
+  document.getElementById("reset-checks").addEventListener("click", () => {
+    localStorage.removeItem(KEY);
+    location.reload();
+  });
+
+  updateStats();
+})();
+</script>
+</body>
+</html>
