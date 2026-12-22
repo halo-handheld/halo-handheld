@@ -686,14 +686,59 @@ fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Exact retail Halo CE `a30.map` `actr.maximum_vision_distance` (`40.0 wu` = ~122 m outdoors across
 /// Marines, Crewmen, Elites, Grunts, Jackals, and Spartans; `55.0 wu` for Sniper marksmen).
-/// Desirability tier for MP bots choosing floor weapon pickups (`Rocket > Sniper > PR/Needler > AR/Pistol`).
+/// Desirability tier for MP bots choosing floor weapon pickups (`Rocket/Sniper > Shotgun > PR/Needler > AR/Pistol`).
 #[inline]
 fn mp_weapon_tier(wk: u8) -> u8 {
     match wk {
         6 => 4, // Rocket Launcher (top power weapon)
         4 => 4, // Sniper Rifle (top power weapon)
+        7 => 3, // M90 Shotgun (CQB power weapon)
         2 | 5 => 2, // Plasma Rifle / Needler
         _ => 1, // AR / Pistol / Plasma Pistol
+    }
+}
+
+#[inline]
+fn ai_weapon_kind_to_enum(wk: u8) -> crate::WeaponKind {
+    match wk {
+        1 => crate::WeaponKind::Pistol,
+        2 => crate::WeaponKind::PlasmaRifle,
+        3 => crate::WeaponKind::PlasmaPistol,
+        4 => crate::WeaponKind::SniperRifle,
+        5 => crate::WeaponKind::Needler,
+        6 => crate::WeaponKind::RocketLauncher,
+        7 => crate::WeaponKind::Shotgun,
+        _ => crate::WeaponKind::AssaultRifle,
+    }
+}
+
+#[inline]
+fn weapon_enum_to_ai_kind(k: crate::WeaponKind) -> u8 {
+    match k {
+        crate::WeaponKind::AssaultRifle => 0,
+        crate::WeaponKind::Pistol => 1,
+        crate::WeaponKind::PlasmaRifle => 2,
+        crate::WeaponKind::PlasmaPistol => 3,
+        crate::WeaponKind::SniperRifle => 4,
+        crate::WeaponKind::Needler => 5,
+        crate::WeaponKind::RocketLauncher => 6,
+        crate::WeaponKind::Shotgun => 7,
+    }
+}
+
+#[inline]
+fn default_mp_bot_slot(wk: u8) -> crate::WeaponSlot {
+    let kind = ai_weapon_kind_to_enum(wk);
+    match kind {
+        crate::WeaponKind::Pistol => crate::WeaponSlot { kind, mag_ammo: 12, reserve_ammo: 108 },
+        crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol => {
+            crate::WeaponSlot { kind, mag_ammo: 100, reserve_ammo: 0 }
+        }
+        crate::WeaponKind::SniperRifle => crate::WeaponSlot { kind, mag_ammo: 4, reserve_ammo: 8 },
+        crate::WeaponKind::Needler => crate::WeaponSlot { kind, mag_ammo: 20, reserve_ammo: 40 },
+        crate::WeaponKind::RocketLauncher => crate::WeaponSlot { kind, mag_ammo: 2, reserve_ammo: 4 },
+        crate::WeaponKind::Shotgun => crate::WeaponSlot { kind, mag_ammo: 12, reserve_ammo: 24 },
+        crate::WeaponKind::AssaultRifle => crate::WeaponSlot { kind, mag_ammo: 60, reserve_ammo: 300 },
     }
 }
 
@@ -963,6 +1008,15 @@ impl World {
             b.max_shield *= shield_scale;
         }
         b.anim_phase = (idx as f32) * 0.7;
+        if actor_kind == ACTOR_SPARTAN_BOT {
+            b.weapons[0] = default_mp_bot_slot(weapon_kind);
+            b.weapons[1] = if weapon_kind == 1 {
+                default_mp_bot_slot(0)
+            } else {
+                default_mp_bot_slot(1)
+            };
+            b.active_weapon = 0;
+        }
 
         let mut ai = AiState::EMPTY;
         ai.enabled = true;
@@ -2584,29 +2638,24 @@ impl World {
             if let Some(gi) = grab_idx {
                 let pk = self.pickups[gi];
                 if pk.is_weapon {
-                    let new_wk = pk.subtype.min(6);
+                    let new_wk = pk.subtype.min(7);
+                    // Preserve a usable non-power sidearm in weapons[1] so the bot falls back cleanly when
+                    // a power weapon (Rocket Launcher, Sniper, Shotgun) runs out of finite ammo!
+                    let prev_w0 = self.bipeds[idx].weapons[0];
+                    if matches!(prev_w0.kind, crate::WeaponKind::AssaultRifle | crate::WeaponKind::Pistol)
+                        && (prev_w0.mag_ammo > 0 || prev_w0.reserve_ammo > 0)
+                    {
+                        self.bipeds[idx].weapons[1] = prev_w0;
+                    }
                     self.ai[idx].weapon_kind = new_wk;
-                    let wenum = match new_wk {
-                        1 => crate::WeaponKind::Pistol,
-                        2 => crate::WeaponKind::PlasmaRifle,
-                        3 => crate::WeaponKind::PlasmaPistol,
-                        4 => crate::WeaponKind::SniperRifle,
-                        5 => crate::WeaponKind::Needler,
-                        6 => crate::WeaponKind::RocketLauncher,
-                        7 => crate::WeaponKind::Shotgun,
-                        _ => crate::WeaponKind::AssaultRifle,
-                    };
-                    let mag = match wenum {
-                        crate::WeaponKind::Pistol => 12,
-                        crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol => 100,
-                        crate::WeaponKind::SniperRifle => 4,
-                        crate::WeaponKind::Needler => 20,
-                        crate::WeaponKind::RocketLauncher => 2,
-                        crate::WeaponKind::Shotgun => 12,
-                        crate::WeaponKind::AssaultRifle => 60,
-                    };
-                    self.bipeds[idx].weapons[0] = crate::WeaponSlot { kind: wenum, mag_ammo: mag, reserve_ammo: mag * 2 };
+                    let mut slot = default_mp_bot_slot(new_wk);
+                    if pk.ammo_loaded > 0 || pk.ammo_reserve > 0 {
+                        slot.mag_ammo = pk.ammo_loaded;
+                        slot.reserve_ammo = pk.ammo_reserve;
+                    }
+                    self.bipeds[idx].weapons[0] = slot;
                     self.bipeds[idx].active_weapon = 0;
+                    self.ai[idx].burst_rem = 0;
                     self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, pk.pos, 0.55);
                 } else if pk.subtype == 1 {
                     self.bipeds[idx].shield = (my_max_shield * 2.0).max(150.0);
@@ -2855,7 +2904,8 @@ impl World {
             // - Campaign AI (`!is_mp_bot`): retail Bungie Halo CE `a10`/`a30`/`b30` `actv` cadences!
             let (burst_len, shot_interval, base_pause_cd, bolt_speed, base_spread, species_lead) = if is_mp_bot {
                 let (bl, si, bp, bs, sp) = match weapon_kind {
-                    6 => (1u8, 28u8, 86u8, 13.5f32, 0.085f32), // AI M41 SPNKr Rocket Launcher!
+                    6 => (1u8, 30u8, 86u8, 12.0f32, 0.085f32), // AI M41 SPNKr Rocket Launcher (12 wu/s retail, single shot)
+                    7 => (1u8, 28u8, 42u8, 34.0f32, 0.145f32), // AI M90 Shotgun (single pump blast)
                     4 => (1u8, 22u8, 78u8, 46.0f32, 0.105f32),
                     5 => (3u8, 6u8, 74u8, 12.0f32, 0.200f32),
                     2 => (3u8, 6u8, 58u8, if vs_player { 13.5f32 } else { 14.5f32 }, if vs_player { 0.175f32 } else { 0.210f32 }),
@@ -3217,6 +3267,7 @@ impl World {
                     2 | 3 => 36.0f32, // Plasma Rifle & Pistol
                     5 => 20.0f32,     // Retail Needler `.proj maximum_range = 20.0 wu`
                     6 => 80.0f32,     // M41 SPNKr Rocket Launcher
+                    7 => 12.0f32,     // M90 Shotgun CQB envelope
                     4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
                     _ => 36.0f32,
                 };
@@ -3275,9 +3326,9 @@ impl World {
                             }
                         }
                     } else if is_mp_bot {
-                        // Balanced brisk MP Bot-vs-Bot duel tuning (paced cadence for Sniper bots)!
-                        if weapon_kind == 4 {
-                            (0.28f32, 0.65f32, 0u8)
+                        // Balanced brisk MP Bot-vs-Bot duel tuning (never rapid-fire Sniper/Rocket/Shotgun!).
+                        if matches!(weapon_kind, 4 | 6 | 7) {
+                            (0.28f32, if weapon_kind == 6 { 0.92f32 } else { 0.65f32 }, 0u8)
                         } else {
                             (0.24f32, 0.36f32, 3u8)
                         }
@@ -3290,6 +3341,40 @@ impl World {
                             (0.85f32, 0.92f32, 0u8)
                         }
                     };
+                    // Never add rapid extra_burst shots or compress cooldowns on single-shot power weapons!
+                    let extra_burst = if matches!(weapon_kind, 4 | 6 | 7) { 0u8 } else { extra_burst };
+                    let pause_mul = if weapon_kind == 6 { pause_mul.max(0.85) } else { pause_mul };
+                    // MP bots MUST obey real finite magazine + reserve ammo + reload times (no infinite rockets!).
+                    if is_mp_bot {
+                        let w0 = self.bipeds[idx].weapons[0];
+                        if w0.mag_ammo == 0 {
+                            if w0.reserve_ammo > 0 {
+                                let spec = self.bipeds[idx].current_weapon_spec();
+                                let load = w0.reserve_ammo.min(spec.mag_size);
+                                self.bipeds[idx].weapons[0].mag_ammo = load;
+                                self.bipeds[idx].weapons[0].reserve_ammo -= load;
+                                self.ai[idx].fire_cd = spec.reload_ticks.min(255) as u8;
+                                self.ai[idx].burst_rem = 0;
+                                self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, my_eye, 0.55);
+                            } else {
+                                // Out of ammo on current weapon (e.g., all 6 rockets spent) -> fall back to sidearm!
+                                let mut backup = self.bipeds[idx].weapons[1];
+                                if !matches!(backup.kind, crate::WeaponKind::AssaultRifle | crate::WeaponKind::Pistol)
+                                    || (backup.mag_ammo == 0 && backup.reserve_ammo == 0)
+                                {
+                                    backup = default_mp_bot_slot(1); // Fallback M6D Pistol sidearm
+                                }
+                                self.bipeds[idx].weapons[0] = backup;
+                                self.bipeds[idx].weapons[1] = default_mp_bot_slot(0);
+                                self.bipeds[idx].active_weapon = 0;
+                                self.ai[idx].weapon_kind = weapon_enum_to_ai_kind(backup.kind);
+                                self.ai[idx].fire_cd = 20;
+                                self.ai[idx].burst_rem = 0;
+                                self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, my_eye, 0.5);
+                            }
+                            return;
+                        }
+                    }
                     // OpenCE `actor_combat.c:1259-1281`: playfighting AI skirmishes widen error 2x & shorten bursts 0.6x!
                     let playfight_ai = !vs_player && !is_mp_bot && self.bipeds[idx].playfight;
                     if playfight_ai {
@@ -3299,6 +3384,13 @@ impl World {
                     if self.ai[idx].burst_rem == 0 {
                         let raw_b = burst_len.saturating_add(extra_burst);
                         self.ai[idx].burst_rem = if playfight_ai { ((raw_b as f32) * 0.6).max(1.0) as u8 } else { raw_b };
+                    }
+
+                    // Do not fire Rocket Launcher at self-kill point-blank range (and never fire fake bullets from it!).
+                    if weapon_kind == 6 && dist <= 4.2 {
+                        self.ai[idx].fire_cd = 12;
+                        self.ai[idx].burst_rem = 0;
+                        return;
                     }
 
                     let spread = base_spread * spread_mul;
@@ -3328,7 +3420,7 @@ impl World {
                     let rlen = sqrtf_approx(raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).max(1e-4);
                     let dir = [raw_dir[0] / rlen, raw_dir[1] / rlen, raw_dir[2] / rlen];
 
-                    let pkind = if weapon_kind == 6 && dist > 5.5 {
+                    let pkind = if weapon_kind == 6 {
                         ProjectileKind::Rocket
                     } else if weapon_kind == 5 {
                         ProjectileKind::Needle
@@ -3341,7 +3433,19 @@ impl World {
                     let life_ticks: u16 = ((max_weapon_fire_wu / bolt_speed.max(1.0)) * 30.0).clamp(12.0, 150.0) as u16;
                     let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
                         Ok(m) => {
-                            let _ = self.spawn_projectile(pkind, idx as u16, m, pvel, life_ticks);
+                            if weapon_kind == 7 {
+                                // M90 Shotgun: tight 5-pellet CQB spread
+                                for _ in 0..5 {
+                                    let px = dir[0] + (self.next_rand_f32() - 0.5) * 0.14;
+                                    let py = dir[1] + (self.next_rand_f32() - 0.5) * 0.14;
+                                    let pz = dir[2] + (self.next_rand_f32() - 0.5) * 0.10;
+                                    let pl = sqrtf_approx(px * px + py * py + pz * pz).max(1e-4);
+                                    let pv = [px / pl * bolt_speed, py / pl * bolt_speed, pz / pl * bolt_speed];
+                                    let _ = self.spawn_projectile(ProjectileKind::Bullet, idx as u16, m, pv, life_ticks);
+                                }
+                            } else {
+                                let _ = self.spawn_projectile(pkind, idx as u16, m, pvel, life_ticks);
+                            }
                             m
                         }
                         Err(wh) => {
@@ -3376,7 +3480,8 @@ impl World {
                     }
                     self.bipeds[idx].fire_anim_ticks = 8;
                     let asid = match weapon_kind {
-                        6 if pkind == ProjectileKind::Rocket => pack_format::SoundId::RocketFire,
+                        6 => pack_format::SoundId::RocketFire,
+                        7 => pack_format::SoundId::ShotgunFire,
                         4 => pack_format::SoundId::SniperFire,
                         5 => pack_format::SoundId::NeedlerFire,
                         2 => pack_format::SoundId::PlasmaRifleFire,
@@ -3400,6 +3505,39 @@ impl World {
                     } else {
                         shot_interval
                     };
+
+                    // Deduct authentic magazine/battery ammo for MP bots; enforce real reload delay & sidearm fallback!
+                    if is_mp_bot {
+                        let cost = if matches!(weapon_kind, 2 | 3) { 3u16 } else { 1u16 };
+                        let w0 = &mut self.bipeds[idx].weapons[0];
+                        w0.mag_ammo = w0.mag_ammo.saturating_sub(cost);
+                        if w0.mag_ammo == 0 {
+                            let w0_copy = *w0;
+                            if w0_copy.reserve_ammo > 0 {
+                                let spec = self.bipeds[idx].current_weapon_spec();
+                                let load = w0_copy.reserve_ammo.min(spec.mag_size);
+                                self.bipeds[idx].weapons[0].mag_ammo = load;
+                                self.bipeds[idx].weapons[0].reserve_ammo -= load;
+                                self.ai[idx].fire_cd = spec.reload_ticks.min(255) as u8;
+                                self.ai[idx].burst_rem = 0;
+                                self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, muzzle, 0.55);
+                            } else {
+                                // Magazine & reserve completely dry -> swap back to backup AR/Pistol!
+                                let mut backup = self.bipeds[idx].weapons[1];
+                                if !matches!(backup.kind, crate::WeaponKind::AssaultRifle | crate::WeaponKind::Pistol)
+                                    || (backup.mag_ammo == 0 && backup.reserve_ammo == 0)
+                                {
+                                    backup = default_mp_bot_slot(1);
+                                }
+                                self.bipeds[idx].weapons[0] = backup;
+                                self.bipeds[idx].weapons[1] = default_mp_bot_slot(0);
+                                self.bipeds[idx].active_weapon = 0;
+                                self.ai[idx].weapon_kind = weapon_enum_to_ai_kind(backup.kind);
+                                self.ai[idx].fire_cd = 20;
+                                self.ai[idx].burst_rem = 0;
+                            }
+                        }
+                    }
                 }
             }
         }

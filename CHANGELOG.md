@@ -12,12 +12,14 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*Target next cut: `ALPHA 1.2.0` (`SIMULATION_REVISION = 17`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
+*Target next cut: `ALPHA 1.2.0` (`SIMULATION_REVISION = 18`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
 
 ### Bug fixes:
+- Fixed AI bots having infinite ammo and rapid-firing Rocket Launchers: MP bots now consume finite magazine & reserve ammo, obey real Halo CE reload times (3.7s after every 2 rockets), swap back to their Assault Rifle/Pistol sidearm once power weapons run empty, reset to standard starting weapons on respawn, and no longer convert picked-up M90 Shotguns (`subtype 7`) into Rocket Launchers (`subtype 6`).
 - Fixed Player Profile swatch & compact stats caption spacing so color swatches and the Spartan Preview stats line sit cleanly inside their panel borders.
 
 ### New features:
+- Multiplayer profiles now support independent shoulders, chest plates, three additional helmets and two accent colors. The preview zooms in while editing armor. Existing profiles keep their original gear. Clients and servers need matching revision 18 builds.
 - **Quick Join:** Added one-button Quick Join (`[L]` in Server Browser and `[SQUARE]` on Multiplayer Home) that automatically joins the busiest open compatible server with an installed map.
 - **Vote-to-Kick:** Added majority lobby Vote-to-Kick (`>= active/2 + 1`, requiring 3+ players) with live `[SERVER]` chat notifications and a 60-second IP rejoin cooldown (`Message::VoteKick`, wire tag `18`).
 - **Expanded Lobby Quick-Chat:** Expanded lobby quick-chat presets from 8 to 14 (`READY UP!`, `GG!`, `NICE SHOT!`, `REMATCH?`, `WAIT 1 MIN`, `SWITCH TEAMS?`, `FLAG!`, `ONE MORE!`, `HOLD ON`, `GOOD LUCK!`, `CHANGE MAP?`, `GULCH NEXT?`, `WATCH OUT!`, `THANKS!`) with a scrollable 2-column picker.

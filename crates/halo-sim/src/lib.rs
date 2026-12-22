@@ -494,6 +494,7 @@ pub struct Biped {
     pub helmet: u8,
     /// Per-biped Spartan visor tint (`0` = Gold, `1..=5` = Silver/Cyan/Crimson/Emerald/Cobalt).
     pub visor_color: u8,
+    pub armor_parts: pack_format::campaign::Armor,
     /// Flags describing the most recent incoming hit on this biped (`halo_net::play::KILL_FLAG_*`).
     pub last_hit_flags: u8,
     /// Flags describing the most recent kill scored by this biped (`halo_net::play::KILL_FLAG_*`).
@@ -598,6 +599,7 @@ impl Biped {
         armor_color: 0,
         helmet: 0,
         visor_color: 0,
+        armor_parts: pack_format::campaign::Armor::STOCK,
         last_hit_flags: 0,
         last_kill_flags: 0,
         current_spree: 0,
@@ -5645,6 +5647,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
             p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
@@ -5766,6 +5769,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
             p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
@@ -5908,6 +5912,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
             p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
@@ -6097,6 +6102,7 @@ impl World {
             p.team = p_team;
             p.armor_color = p_color;
             p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
+            p.armor_parts = cfg.player_armor;
             p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
             p.name_id = 0;
             p.kills = 0;
@@ -6680,12 +6686,30 @@ impl World {
                     b.yaw = yaw;
                     b.health = b.max_health.max(75.0);
                     b.shield = b.max_shield.max(75.0);
+                    b.overshield_charge_ticks = 0;
+                    b.active_camo_ticks = 0;
                     b.death_ticks = 0;
                     b.anim_clip = 0;
                     b.anim_phase = 0.0;
                     b.grenades = 2;
+                    // Reset bot weapons on respawn to standard AR + Pistol loadout (never keep picked-up power weapons across lives!).
+                    let spawn_wk: u8 = if (bi & 1) == 0 { 0 } else { 1 };
+                    b.weapons[0] = if spawn_wk == 1 {
+                        WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 }
+                    } else {
+                        WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 300 }
+                    };
+                    b.weapons[1] = if spawn_wk == 1 {
+                        WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 300 }
+                    } else {
+                        WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 }
+                    };
+                    b.active_weapon = 0;
                     b.wake();
                     self.ai[bi].enabled = true;
+                    self.ai[bi].weapon_kind = spawn_wk;
+                    self.ai[bi].burst_rem = 0;
+                    self.ai[bi].fire_cd = 18;
                     self.ai[bi].home_pos = sp;
                     self.ai[bi].last_known_pos = sp;
                     self.ai[bi].target_idx = -1;
@@ -13293,5 +13317,91 @@ mod tier2_opence_parity_tests {
         assert_eq!(w.decals[1].spawn_tick, 100);
         assert!(w.decals[1].radius >= 0.11);
         assert_ne!(w.decals[0].angle, w.decals[1].angle, "Distinct decals should get distinct deterministic angles");
+    }
+
+    #[test]
+    fn mp_bot_finite_rocket_ammo_reload_shotgun_and_respawn_reset() {
+        let floor = [
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, -40.0, 0.0], [40.0, 40.0, 0.0]),
+            make_collision_tri([-40.0, -40.0, 0.0], [40.0, 40.0, 0.0], [-40.0, 40.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        w.difficulty = pack_format::campaign::Difficulty::Heroic;
+        // Give player huge HP so we can count exact rockets fired by the bot.
+        w.bipeds[0].health = 99999.0;
+        w.bipeds[0].max_health = 99999.0;
+        w.bipeds[0].shield = 99999.0;
+        w.bipeds[0].max_shield = 99999.0;
+
+        // 1. Spawn a Spartan Bot with a Rocket Launcher (2 loaded + 4 reserve = 6 rockets total).
+        let bi = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 6, [12.0, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
+        assert_eq!(w.bipeds[bi].weapons[0].kind, WeaponKind::RocketLauncher);
+        assert_eq!(w.bipeds[bi].weapons[0].mag_ammo, 2);
+        assert_eq!(w.bipeds[bi].weapons[0].reserve_ammo, 4);
+        w.ai[bi].react_ticks = 0;
+        w.ai[bi].fire_cd = 0;
+
+        let mut rockets_spawned = 0usize;
+        let mut prev_proj = [false; MAX_PROJECTILES];
+        let mut saw_reload_delay = false;
+        for _ in 0..900 {
+            w.bipeds[bi].pos = [12.0, 0.0, 0.0];
+            w.bipeds[bi].vel = [0.0; 3];
+            w.bipeds[bi].yaw = core::f32::consts::PI;
+            w.bipeds[0].pos = [0.0, 0.0, 0.0];
+            let av = ai::AiViewParams::from_player(&w);
+            let _ = w.step_ai(col, &[], &[], av, true);
+            for pi in 0..MAX_PROJECTILES {
+                let active_r = w.projectiles[pi].active && w.projectiles[pi].kind == ProjectileKind::Rocket;
+                if active_r && !prev_proj[pi] {
+                    rockets_spawned += 1;
+                    if rockets_spawned == 2 && w.ai[bi].fire_cd >= 100 {
+                        saw_reload_delay = true;
+                    }
+                }
+                prev_proj[pi] = active_r;
+            }
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert_eq!(rockets_spawned, 6, "MP bot with 2+4 Rocket Launcher MUST fire at most 6 rockets, got {}", rockets_spawned);
+        assert!(saw_reload_delay, "MP bot MUST wait the ~111-tick reload after firing 2 rockets!");
+        assert_ne!(w.ai[bi].weapon_kind, 6, "MP bot MUST swap back to sidearm after spending all 6 rockets!");
+        assert!(
+            matches!(w.bipeds[bi].weapons[0].kind, WeaponKind::AssaultRifle | WeaponKind::Pistol),
+            "MP bot sidearm fallback must be AR or Pistol, got {:?}",
+            w.bipeds[bi].weapons[0].kind
+        );
+
+        // 2. Picking up an M90 Shotgun (subtype 7) MUST equip Shotgun (7), NEVER Rocket Launcher (6)!
+        let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+        w2.script_vm.mission_id = pack_format::campaign::CHILL_OUT_MISSION_ID;
+        let bi2 = w2.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 0, [6.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+        w2.pickups[0] = props::SimPickup {
+            active: true,
+            is_weapon: true,
+            subtype: 7, // M90 Shotgun
+            pos: [6.2, 0.0, 0.0],
+            spawn_pos: [6.2, 0.0, 0.0],
+            ammo_loaded: 12,
+            ammo_reserve: 24,
+            ..props::SimPickup::EMPTY
+        };
+        let av2 = ai::AiViewParams::from_player(&w2);
+        let _ = w2.step_ai(col, &[], &[], av2, true);
+        assert_eq!(w2.ai[bi2].weapon_kind, 7, "Shotgun pickup MUST set weapon_kind=7, NOT clamp to Rocket Launcher (6)!");
+        assert_eq!(w2.bipeds[bi2].weapons[0].kind, WeaponKind::Shotgun);
+
+        // 3. Dead Rocket Launcher bot MUST respawn with standard AR/Pistol (NOT Rocket Launcher!).
+        w2.ai[bi2].weapon_kind = 6;
+        w2.bipeds[bi2].weapons[0] = WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 4 };
+        w2.bipeds[bi2].health = 0.0;
+        for _ in 0..95 {
+            w2.step_multiplayer_slayer();
+        }
+        assert!(w2.bipeds[bi2].health > 0.0, "Bot should respawn after 90 ticks");
+        assert_ne!(w2.ai[bi2].weapon_kind, 6, "Respawned bot MUST NOT keep picked-up Rocket Launcher!");
+        assert!(matches!(w2.bipeds[bi2].weapons[0].kind, WeaponKind::AssaultRifle | WeaponKind::Pistol));
     }
 }
