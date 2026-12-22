@@ -1403,6 +1403,8 @@ impl<'a> Duel<'a> {
             if action.hit {
                 h.shots.hits = h.shots.hits.wrapping_add(1);
                 if i != w.player_index { incoming_hit_from(w, i); }
+            } else if action.veh_hit {
+                h.shots.hits = h.shots.hits.wrapping_add(1);
             }
             if w.mp_winner < 0 {
                 let can_throw = projectiles::has_grenade_capacity_for(w, arena);

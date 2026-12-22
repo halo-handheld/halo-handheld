@@ -23,6 +23,34 @@ pub enum VehicleKind {
     Scorpion = 5,
 }
 
+impl VehicleKind {
+    /// Retail Halo CE vehicle hull+shield vitality (fits `ArenaVehicle::health` `u8 * 2.0 <= 510` with zero wire changes):
+    /// - `Banshee`: `150.0` (exact retail Xbox `a30`/`b30`/`b40` `vehicles\banshee\banshee.coll`: `100` body + `50` shield)
+    /// - `Ghost`: `230.0` (exact retail Xbox `b30`/`b40` `vehicles\ghost\ghost.coll`: `160` body + `70` shield)
+    /// - `Warthog`: `320.0` (1 direct Rocket / 2 close Grenades / sustained fire; near-miss rocket splash flips at smoking HP)
+    /// - `Scorpion`: `480.0` (2 direct Rockets / 2 Scorpion 90mm shells / 2 Plasma Grenades)
+    #[inline]
+    pub const fn max_health(self) -> f32 {
+        match self {
+            VehicleKind::Banshee => 150.0,
+            VehicleKind::Ghost => 230.0,
+            VehicleKind::Warthog => 320.0,
+            VehicleKind::Scorpion => 480.0,
+            VehicleKind::Pelican | VehicleKind::CovenantDropship => 600.0,
+        }
+    }
+
+    /// True for playable combat vehicles that can be damaged, catch fire, and catastrophically explode.
+    /// Scripted campaign dropships (`Pelican`, `CovenantDropship`) stay indestructible so missions never softlock.
+    #[inline]
+    pub const fn is_destructible(self) -> bool {
+        matches!(
+            self,
+            VehicleKind::Warthog | VehicleKind::Ghost | VehicleKind::Banshee | VehicleKind::Scorpion
+        )
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatRole {
@@ -324,6 +352,14 @@ impl Vehicle {
         basis_transform(self.pos, self.forward, l, self.up, local)
     }
 
+    /// Transform a world point into vehicle-local coordinates `(forward, left, up)`.
+    #[inline]
+    pub fn world_to_local(&self, world_pt: [f32; 3]) -> [f32; 3] {
+        let d = [world_pt[0] - self.pos[0], world_pt[1] - self.pos[1], world_pt[2] - self.pos[2]];
+        let l = self.left();
+        [dot3(d, self.forward), dot3(d, l), dot3(d, self.up)]
+    }
+
     /// World-space center of mass (`pos + R * COM_LOCAL` for Warthog).
     #[inline]
     pub fn com_world(&self) -> [f32; 3] {
@@ -462,13 +498,7 @@ impl World {
                 nv.up = [0.0, 0.0, 1.0];
                 nv.turret_yaw = yaw;
                 nv.hover_center = pos;
-                nv.health = match kind {
-                    VehicleKind::Warthog => 350.0,
-                    VehicleKind::Banshee => 220.0,
-                    VehicleKind::Ghost => 180.0,
-                    VehicleKind::Scorpion => 450.0,
-                    _ => 600.0,
-                };
+                nv.health = kind.max_health();
                 *v = nv;
                 return Ok(i);
             }
@@ -508,14 +538,256 @@ impl World {
         nv.up = [0.0, 0.0, 1.0];
         nv.turret_yaw = yaw;
         nv.hover_center = pos;
-        nv.health = match kind {
-            VehicleKind::Warthog => 350.0,
-            VehicleKind::Banshee => 220.0,
-            VehicleKind::Ghost => 180.0,
-            VehicleKind::Scorpion => 450.0,
-            _ => 600.0,
-        };
+        nv.health = kind.max_health();
         self.vehicles[vi] = nv;
+    }
+
+    /// Visual & audio catastrophic explosion FX for a destroyed vehicle (shared by Offline, Online Host, and Online Guest!).
+    pub fn spawn_vehicle_explosion_fx(&mut self, blast_pos: [f32; 3], kind: VehicleKind) {
+        let heavy = matches!(kind, VehicleKind::Scorpion | VehicleKind::Warthog);
+        let shake_r = if heavy { 18.0f32 } else { 13.0f32 };
+        let shake_pow = if heavy { 2.15f32 } else { 1.55f32 };
+        // Bright white-gold core + fiery orange fireball + dark smoke plume + flying sparks
+        for k in 0..10 {
+            let ang = (k as f32) * (core::f32::consts::TAU / 10.0);
+            let (sa, ca) = sim_sin_cos(ang);
+            let spd = if heavy { 3.6 } else { 2.8 };
+            self.spawn_particle(
+                [blast_pos[0], blast_pos[1], blast_pos[2] + 0.35],
+                [ca * spd, sa * spd, 2.2 + (k % 3) as f32 * 0.75],
+                if (k & 1) == 0 { 0xFF38_98FF } else { 0xFF90_F0FF },
+                if heavy { 0.34 } else { 0.25 },
+                18,
+            );
+            if (k & 1) == 0 {
+                self.spawn_particle(
+                    [blast_pos[0] + ca * 0.35, blast_pos[1] + sa * 0.35, blast_pos[2] + 0.55],
+                    [ca * 1.4, sa * 1.4, 2.6],
+                    0xD034_3438,
+                    if heavy { 0.42 } else { 0.32 },
+                    26,
+                );
+            }
+        }
+        self.spawn_particle(
+            [blast_pos[0], blast_pos[1], blast_pos[2] + 0.45],
+            [0.0, 0.0, 0.9],
+            0xFFFF_F4B8,
+            if heavy { 0.52 } else { 0.38 },
+            10,
+        );
+        self.audio_queue.push_3d(pack_format::SoundId::FragExplode, blast_pos, 1.0);
+        self.audio_queue.push_3d(pack_format::SoundId::RocketFire, blast_pos, 0.85);
+        let pp = self.bipeds[self.player_index].pos;
+        let dx = pp[0] - blast_pos[0];
+        let dy = pp[1] - blast_pos[1];
+        let dz = pp[2] - blast_pos[2];
+        let pd = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+        if pd < shake_r {
+            self.hs_vm.add_explosion_shake((1.0 - pd / shake_r) * shake_pow);
+        }
+    }
+
+    /// Emit rising grey smoke (`< 55%` HP) and critical black smoke + fire sparks (`< 28%` HP) on damaged vehicles.
+    pub fn emit_vehicle_damage_fx(&mut self, vi: usize) {
+        if vi >= MAX_VEHICLES {
+            return;
+        }
+        let v = self.vehicles[vi];
+        if !v.active || !v.kind.is_destructible() {
+            return;
+        }
+        let max_hp = v.kind.max_health().max(1.0);
+        let frac = v.health / max_hp;
+        if frac >= 0.55 {
+            return;
+        }
+        let emit_pos = match v.kind {
+            VehicleKind::Warthog => v.local_to_world([0.55, 0.0, 0.48]),
+            VehicleKind::Scorpion => v.local_to_world([-0.85, 0.0, 0.78]),
+            _ => [v.pos[0], v.pos[1], v.pos[2] + 0.55],
+        };
+        let phase = (self.tick_count as usize).wrapping_add(vi * 5);
+        if frac < 0.28 {
+            if (phase % 3) == 0 {
+                self.spawn_particle(emit_pos, [0.15, -0.10, 1.35], 0xCC22_2226, 0.20, 16);
+                self.spawn_particle(emit_pos, [-0.35, 0.30, 1.85], 0xF028_98FF, 0.11, 8);
+            }
+        } else if (phase % 6) == 0 {
+            self.spawn_particle(emit_pos, [0.10, 0.08, 1.05], 0xA854_545A, 0.16, 15);
+        }
+    }
+
+    /// Apply weapon/explosive hull damage to a playable vehicle; detonates & kills occupants at `<= 0` HP!
+    pub fn damage_vehicle(
+        &mut self,
+        vi: usize,
+        raw_dmg: f32,
+        attacker: usize,
+        hit_pos: [f32; 3],
+        is_explosive: bool,
+        col: CollisionWorld<'_>,
+    ) -> bool {
+        if vi >= MAX_VEHICLES || raw_dmg <= 0.0 {
+            return false;
+        }
+        let v = self.vehicles[vi];
+        if !v.active || !v.kind.is_destructible() || v.health <= 0.0 {
+            return false;
+        }
+        // In Team MP modes, prevent friendly-fire griefing on a teammate-occupied vehicle.
+        if self.mp_config.mode.is_team() && attacker < MAX_BIPEDS {
+            let ateam = self.bipeds[attacker].team;
+            let ally_inside = v.seats.iter().any(|&s| {
+                s >= 0
+                    && (s as usize) < MAX_BIPEDS
+                    && (s as usize) != attacker
+                    && self.bipeds[s as usize].active
+                    && self.bipeds[s as usize].health > 0.0
+                    && self.bipeds[s as usize].team == ateam
+            });
+            if ally_inside {
+                return false;
+            }
+        }
+        // Armor scaling: explosives/rockets/grenades/shells deal full 1.0x damage; small-arms deal scaled hull damage.
+        let armor_scale = if is_explosive {
+            1.0
+        } else {
+            match v.kind {
+                VehicleKind::Scorpion => 0.50,
+                VehicleKind::Warthog => 0.75,
+                VehicleKind::Ghost => 0.90,
+                VehicleKind::Banshee => 1.00,
+                _ => 0.0,
+            }
+        };
+        let eff_dmg = raw_dmg * armor_scale;
+        if eff_dmg <= 0.0 {
+            return false;
+        }
+        self.vehicles[vi].health = (self.vehicles[vi].health - eff_dmg).max(0.0);
+        self.vehicles[vi].at_rest = false;
+
+        // Crisp metallic impact spark & local hitmarker feedback
+        if !is_explosive {
+            self.spawn_particle(hit_pos, [0.0, 0.0, 0.95], 0xFF58_C8FF, 0.075, 7);
+            self.audio_queue.push_3d(pack_format::SoundId::BulletImpact, hit_pos, 0.72);
+        }
+        if attacker == self.player_index {
+            self.last_shot_hit = true;
+            let critical = self.vehicles[vi].health <= 0.0
+                || self.vehicles[vi].health < v.kind.max_health() * 0.28;
+            self.trigger_hitmarker(critical);
+        }
+        if self.vehicles[vi].health <= 0.0 {
+            self.detonate_vehicle(vi, attacker, col);
+            return true;
+        }
+        false
+    }
+
+    /// Catastrophically destroy vehicle `vi`: explode with fireball/scorch/sound, kill seated occupants,
+    /// splash nearby soldiers & chain-damage neighboring vehicles, and arm 20s MP respawn!
+    pub fn detonate_vehicle(&mut self, vi: usize, attacker: usize, col: CollisionWorld<'_>) {
+        if vi >= MAX_VEHICLES || !self.vehicles[vi].active {
+            return;
+        }
+        let v = self.vehicles[vi];
+        let kind = v.kind;
+        let seats = v.seats;
+        let blast_pos = v.com_world();
+        // Mark inactive FIRST so chain-reaction blasts cannot infinitely re-enter this slot!
+        self.vehicles[vi].active = false;
+        self.vehicles[vi].health = 0.0;
+        self.vehicles[vi].seats = [-1; 3];
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        self.vehicles[vi].respawn_ticks = if is_mp { 30 * 20 } else { 0 };
+
+        // 1. Kill all seated occupants & attribute kill cleanly to `attacker`!
+        let killer = if attacker < MAX_BIPEDS { attacker } else { self.player_index };
+        for s in 0..3 {
+            let occ = seats[s];
+            if occ >= 0 && (occ as usize) < MAX_BIPEDS {
+                let oi = occ as usize;
+                if self.bipeds[oi].active && self.bipeds[oi].health > 0.0 {
+                    let ps = self.bipeds[oi].shield;
+                    let ph = self.bipeds[oi].health;
+                    self.bipeds[oi].shield = 0.0;
+                    self.bipeds[oi].health = 0.0;
+                    self.bipeds[oi].last_hit_flags = 0;
+                    self.launch_explosive_death(oi, blast_pos, 1.0, 1.35);
+                    self.emit_damage_audio(oi, ps, ph);
+                    self.record_kill_and_blood(killer, oi, col);
+                }
+            }
+        }
+
+        // 2. Explosion splash damages nearby unseated infantry & triggers chain blast on adjacent vehicles!
+        let blast_r = match kind {
+            VehicleKind::Scorpion => 4.8f32,
+            VehicleKind::Warthog => 4.0f32,
+            _ => 3.4f32,
+        };
+        let peak_dmg = match kind {
+            VehicleKind::Scorpion => 260.0f32,
+            VehicleKind::Warthog => 210.0f32,
+            _ => 170.0f32,
+        };
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 {
+                continue;
+            }
+            let bp = self.bipeds[bi].pos;
+            let dx = bp[0] - blast_pos[0];
+            let dy = bp[1] - blast_pos[1];
+            let dz = (bp[2] + 0.42) - blast_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 >= blast_r * blast_r {
+                continue;
+            }
+            let d = sqrtf_approx(d2);
+            let falloff = (1.0 - d / blast_r).clamp(0.0, 1.0);
+            let ps = self.bipeds[bi].shield;
+            let ph = self.bipeds[bi].health;
+            self.bipeds[bi].apply_damage_ext(peak_dmg * falloff, killer == self.player_index);
+            let inv_d = 1.0 / d.max(0.15);
+            self.bipeds[bi].vel[0] += (dx * inv_d) * 5.2 * falloff;
+            self.bipeds[bi].vel[1] += (dy * inv_d) * 5.2 * falloff;
+            self.bipeds[bi].vel[2] += 2.8 * falloff;
+            self.bipeds[bi].on_ground = false;
+            self.bipeds[bi].wake();
+            if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                self.launch_explosive_death(bi, blast_pos, falloff, 1.25);
+                self.record_kill_and_blood(killer, bi, col);
+            }
+            self.emit_damage_audio(bi, ps, ph);
+        }
+        for ovi in 0..MAX_VEHICLES {
+            if ovi == vi || !self.vehicles[ovi].active {
+                continue;
+            }
+            let ovp = self.vehicles[ovi].com_world();
+            let dx = ovp[0] - blast_pos[0];
+            let dy = ovp[1] - blast_pos[1];
+            let dz = ovp[2] - blast_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let chain_r = blast_r + 1.2;
+            if d2 < chain_r * chain_r {
+                self.vehicles[ovi].apply_explosion_impulse(blast_pos, 7.2, 4.8, chain_r);
+                let d = sqrtf_approx(d2);
+                let falloff = (1.0 - d / chain_r).clamp(0.0, 1.0);
+                self.damage_vehicle(ovi, peak_dmg * 0.75 * falloff, killer, ovp, true, col);
+            }
+        }
+
+        // 3. Fireball, dark smoke, scorch mark, explosion boom, and camera shake!
+        if let Some(sh) = self.raycast_all([blast_pos[0], blast_pos[1], blast_pos[2] + 0.5], [0.0, 0.0, -1.0], 3.2, col) {
+            self.add_blood_or_scorch_decal(sh.point, sh.normal, crate::DECAL_SCORCH, 1.25);
+        }
+        let owner_team = if killer < MAX_BIPEDS { self.bipeds[killer].team } else { TEAM_HUMAN };
+        self.emit_sound(blast_pos, 56.0, owner_team);
+        self.spawn_vehicle_explosion_fx(blast_pos, kind);
     }
 
     /// Remove biped `bi` from any vehicle seat without teleporting (used on death/disconnect).
@@ -960,8 +1232,30 @@ impl World {
 
         for vi in 0..MAX_VEHICLES {
             if !self.vehicles[vi].active {
+                if self.vehicles[vi].respawn_ticks > 0 {
+                    self.vehicles[vi].respawn_ticks -= 1;
+                    if self.vehicles[vi].respawn_ticks == 0 {
+                        self.respawn_vehicle_slot(vi);
+                    }
+                }
                 continue;
             }
+            if self.vehicles[vi].kind.is_destructible() && self.vehicles[vi].health <= 0.0 {
+                self.detonate_vehicle(vi, MAX_BIPEDS, col);
+                continue;
+            }
+            if is_mp && self.vehicles[vi].kind.is_destructible() && self.vehicles[vi].pos[2] < -15.0 {
+                for s in 0..3 {
+                    let occ = self.vehicles[vi].seats[s];
+                    if occ >= 0 && (occ as usize) < MAX_BIPEDS {
+                        self.exit_vehicle(occ as usize);
+                    }
+                }
+                self.vehicles[vi].active = false;
+                self.vehicles[vi].respawn_ticks = 30 * 20;
+                continue;
+            }
+            self.emit_vehicle_damage_fx(vi);
             if self.vehicles[vi].fire_cooldown > 0 {
                 self.vehicles[vi].fire_cooldown -= 1;
             }
@@ -1230,8 +1524,12 @@ impl World {
                 self.vehicles[vi].boost_cooldown -= 1;
             }
 
-            // Void / destruction respawn (20s = 600 ticks).
-            if self.vehicles[vi].pos[2] < -15.0 || self.vehicles[vi].health <= 0.0 {
+            // Destruction explosion & void-fall respawn (20s = 600 ticks).
+            if self.vehicles[vi].kind.is_destructible() && self.vehicles[vi].health <= 0.0 {
+                self.detonate_vehicle(vi, MAX_BIPEDS, col);
+                continue;
+            }
+            if self.vehicles[vi].pos[2] < -15.0 {
                 for s in 0..3 {
                     let occ = self.vehicles[vi].seats[s];
                     if occ >= 0 && (occ as usize) < MAX_BIPEDS {
@@ -1242,6 +1540,7 @@ impl World {
                 self.vehicles[vi].respawn_ticks = 30 * 20;
                 continue;
             }
+            self.emit_vehicle_damage_fx(vi);
 
             // Abandoned away from base respawn (45s = 1350 ticks, classic Halo CE Blood Gulch rule).
             let occupied = self.vehicles[vi].seats.iter().any(|&s| s >= 0);
@@ -1390,9 +1689,14 @@ impl World {
         for i in 0..ARENA_VEHICLES {
             let prev_active = self.vehicles[i].active;
             let prev_kind = self.vehicles[i].kind;
+            let prev_pos = self.vehicles[i].com_world();
             let prev_firing = prev_active && self.vehicles[i].fire_cooldown > 0;
             let prev_boost = if prev_active { self.vehicles[i].boost_cooldown } else { 0 };
             let Some(sv) = snap.0[i] else {
+                if prev_active && prev_kind.is_destructible() && prev_pos[2] > -10.0 {
+                    // Authoritative vehicle was destroyed on the server -> play full fireball/boom/shake on guest!
+                    self.spawn_vehicle_explosion_fx(prev_pos, prev_kind);
+                }
                 self.vehicles[i] = Vehicle::EMPTY;
                 continue;
             };
@@ -1463,6 +1767,7 @@ impl World {
                     }
                 }
             }
+            self.emit_vehicle_damage_fx(i);
         }
         // Keep seated bipeds aligned to their vehicle seat anchors on the replica too.
         for i in 0..ARENA_VEHICLES {
@@ -2297,6 +2602,8 @@ impl World {
             let diff = wrap_angle(want_yaw - v.yaw);
             v.yaw = wrap_angle(v.yaw + diff.clamp(-0.11, 0.11));
             let (sy, cy) = sim_sin_cos(v.yaw);
+            v.forward = [cy, sy, 0.0];
+            v.up = [0.0, 0.0, 1.0];
             let fwd = [cy, sy];
             let right = [sy, -cy];
             let max_spd = 6.4f32;

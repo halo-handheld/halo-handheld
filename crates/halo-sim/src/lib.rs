@@ -1285,6 +1285,7 @@ struct RangedStep {
     assisted: bool,
     fired: bool,
     hit: bool,
+    veh_hit: bool,
 }
 
 impl World {
@@ -3511,14 +3512,17 @@ impl World {
                 } else if wkind == WeaponKind::Shotgun {
                     // Authentic Halo CE M90 Shotgun: 15-pellet 10° cone blast with 1-shot CQB lethality & distance falloff!
                     self.emit_sound(eye, 38.0, TEAM_HUMAN);
+                    let shooter_veh = self.biped_vehicle(pi).map(|(vi, _)| vi);
                     let mut total_dmg = [0.0f32; MAX_BIPEDS];
                     let mut hit_pos = [[0.0f32; 3]; MAX_BIPEDS];
+                    let mut veh_dmg = [0.0f32; vehicle::MAX_VEHICLES];
+                    let mut veh_hit_pos = [[0.0f32; 3]; vehicle::MAX_VEHICLES];
                     let mut surf_fx = 0u8;
                     for _ in 0..15 {
                         let u_r = self.next_rand_f32();
                         let u_a = self.next_rand_f32();
                         let pdir = apply_spread_cone(aim_dir, spec.spread_min_rad, u_r, u_a);
-                        let wh = self.raycast_all(eye, pdir, spec.range_wu, col);
+                        let wh = self.raycast_all_ignoring_vehicle(eye, pdir, spec.range_wu, col, shooter_veh);
                         let wt = wh.map(|h| h.t).unwrap_or(spec.range_wu);
                         let mut p_hit: Option<(usize, f32)> = None;
                         for (ti, tb) in self.bipeds.iter().enumerate() {
@@ -3564,11 +3568,21 @@ impl World {
                             let scale = spec.distance_damage_scale(ht);
                             total_dmg[ti] += spec.damage * scale;
                             hit_pos[ti] = [eye[0] + pdir[0] * ht, eye[1] + pdir[1] * ht, eye[2] + pdir[2] * ht];
+                        } else if let Some((vi, vh)) = self.raycast_vehicle(eye, pdir, wt + 0.02, shooter_veh) {
+                            let scale = spec.distance_damage_scale(vh.t);
+                            veh_dmg[vi] += spec.damage * scale;
+                            veh_hit_pos[vi] = vh.point;
                         } else if let Some(h) = wh {
                             if surf_fx < 3 {
                                 surf_fx += 1;
                                 self.impact(&mut effects, ImpactKind::Surface, h.point, h.normal);
                             }
+                        }
+                    }
+                    for vi in 0..vehicle::MAX_VEHICLES {
+                        if veh_dmg[vi] > 0.0 {
+                            self.damage_vehicle(vi, veh_dmg[vi], pi, veh_hit_pos[vi], false, col);
+                            result.veh_hit = true;
                         }
                     }
                     for ti in 0..MAX_BIPEDS {
@@ -3597,7 +3611,8 @@ impl World {
                 } else {
                 // Retail EMP charged plasma bolt caps at `40.0 wu`; all other weapons cap at retail `spec.range_wu`!
                 let eff_fire_range = if emp_release_fire { 40.0f32.min(spec.range_wu) } else { spec.range_wu };
-                let world_hit = self.raycast_all(eye, shot_dir, eff_fire_range, col);
+                let shooter_veh = self.biped_vehicle(pi).map(|(vi, _)| vi);
+                let world_hit = self.raycast_all_ignoring_vehicle(eye, shot_dir, eff_fire_range, col, shooter_veh);
                 self.emit_sound(eye, 32.0, TEAM_HUMAN);
                 let world_hit_t = world_hit.map(|h| h.t).unwrap_or(eff_fire_range);
 
@@ -3814,7 +3829,25 @@ impl World {
                         }
                     }
                 } else if let Some(wh) = world_hit {
-                    if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
+                    if let Some((vi, vh)) = self.raycast_vehicle(eye, shot_dir, world_hit_t + 0.02, shooter_veh) {
+                        let vdmg = if emp_release_fire {
+                            45.0
+                        } else {
+                            let mult = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                                1.25
+                            } else {
+                                1.0
+                            };
+                            spec.damage * spec.distance_damage_scale(vh.t) * mult
+                        };
+                        self.damage_vehicle(vi, vdmg, pi, vh.point, false, col);
+                        result.veh_hit = true;
+                        if emp_release_fire {
+                            self.impact(&mut effects, ImpactKind::Charged, vh.point, vh.normal);
+                        } else if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
+                            self.impact(&mut effects, ImpactKind::Plasma, vh.point, vh.normal);
+                        }
+                    } else if (wh.flags & pack_format::COL_FLAG_BREAKABLE) != 0 {
                         self.shatter_glass_tri(wh.tri_idx, wh.point, col.tris);
                     } else {
                         self.impact(&mut effects, ImpactKind::Surface, wh.point, wh.normal);
@@ -4054,40 +4087,48 @@ impl World {
             return true;
         }
 
-        if is_flag_melee {
-            // Retail `units.c:9069-9081`: meleeing an adjacent vehicle nudges it and plays contact thud.
-            for v in self.vehicles.iter_mut() {
-                if !v.active {
-                    continue;
-                }
-                let dx = v.pos[0] - eye[0];
-                let dy = v.pos[1] - eye[1];
-                let dz = (v.pos[2] + 0.55) - eye[2];
-                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                if dist <= 2.35 && dz.abs() <= 1.35 {
-                    let inv_d = 1.0 / dist.max(0.05);
-                    if (dx * aim_dir[0] + dy * aim_dir[1] + dz * aim_dir[2]) * inv_d >= 0.45 {
-                        let nudge = match v.kind {
-                            vehicle::VehicleKind::Scorpion => 0.25,
-                            vehicle::VehicleKind::Warthog => 0.75,
-                            _ => 1.15,
-                        };
-                        v.vel[0] += aim_dir[0] * nudge;
-                        v.vel[1] += aim_dir[1] * nudge;
-                        if local {
-                            self.hs_vm.add_explosion_shake(0.10);
-                            self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.78);
-                        } else {
-                            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, v.pos, 0.78);
-                        }
-                        break;
+        // Retail `units.c:9069-9081`: meleeing an adjacent vehicle nudges it, deals light hull damage, and plays thud.
+        let mut melee_hit_veh = false;
+        let my_veh = self.biped_vehicle(pi).map(|(vi, _)| vi);
+        for vi in 0..vehicle::MAX_VEHICLES {
+            if !self.vehicles[vi].active || my_veh == Some(vi) {
+                continue;
+            }
+            let vpos = self.vehicles[vi].pos;
+            let vkind = self.vehicles[vi].kind;
+            let dx = vpos[0] - eye[0];
+            let dy = vpos[1] - eye[1];
+            let dz = (vpos[2] + 0.55) - eye[2];
+            let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+            if dist <= 2.35 && dz.abs() <= 1.35 {
+                let inv_d = 1.0 / dist.max(0.05);
+                if (dx * aim_dir[0] + dy * aim_dir[1] + dz * aim_dir[2]) * inv_d >= 0.45 {
+                    let nudge = match vkind {
+                        vehicle::VehicleKind::Scorpion => 0.25,
+                        vehicle::VehicleKind::Warthog => 0.75,
+                        _ => 1.15,
+                    };
+                    self.vehicles[vi].vel[0] += aim_dir[0] * nudge;
+                    self.vehicles[vi].vel[1] += aim_dir[1] * nudge;
+                    let m_dmg = if is_flag_melee { 32.0 } else { 20.0 };
+                    self.damage_vehicle(vi, m_dmg, pi, [vpos[0], vpos[1], vpos[2] + 0.55], false, col);
+                    if local {
+                        self.hs_vm.add_explosion_shake(0.10);
+                        self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.78);
+                    } else {
+                        self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, vpos, 0.78);
                     }
+                    melee_hit_veh = true;
+                    break;
                 }
             }
-        } else if local {
-            self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.38);
-        } else {
-            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, eye, 0.38);
+        }
+        if !melee_hit_veh {
+            if local {
+                self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.38);
+            } else {
+                self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, eye, 0.38);
+            }
         }
         false
     }
@@ -4168,8 +4209,7 @@ impl World {
         let mut contact = |owner: usize, target: usize| {
             if duel
                 && owner < halo_net::play::MAX_PLAYERS
-                && target < halo_net::play::MAX_PLAYERS
-                && owner != target
+                && (target == usize::MAX || (target < halo_net::play::MAX_PLAYERS && owner != target))
             {
                 contacts[owner] += 1;
             }
@@ -4699,7 +4739,12 @@ impl World {
                     continue;
                 }
                 let dir = [raw_step[0] / step_len, raw_step[1] / step_len, raw_step[2] / step_len];
-                let world_hit = self.raycast_all(p.pos, dir, step_len, col);
+                let owner_veh = if owner_idx < MAX_BIPEDS {
+                    self.biped_vehicle(owner_idx).map(|(vi, _)| vi)
+                } else {
+                    None
+                };
+                let world_hit = self.raycast_all_ignoring_vehicle(p.pos, dir, step_len, col, owner_veh);
                 let max_bt = world_hit.map_or(step_len, |h| h.t);
 
                 let mut hit_b: Option<(usize, f32, bool)> = None;
@@ -4821,7 +4866,12 @@ impl World {
                     }
                     self.projectiles[i].active = false;
                 } else if let Some(wh) = world_hit {
-                    self.impact(&mut effects, ImpactKind::SniperSurface, wh.point, wh.normal);
+                    if let Some((vi, vh)) = self.raycast_vehicle(p.pos, dir, max_bt + 0.04, owner_veh) {
+                        self.damage_vehicle(vi, WEAPON_SNIPER.damage, owner_idx, vh.point, false, col);
+                        contact(owner_idx, usize::MAX);
+                    } else {
+                        self.impact(&mut effects, ImpactKind::SniperSurface, wh.point, wh.normal);
+                    }
                     self.projectiles[i].active = false;
                 } else {
                     p.pos = [p.pos[0] + dir[0] * step_len, p.pos[1] + dir[1] * step_len, p.pos[2] + dir[2] * step_len];
@@ -4842,6 +4892,17 @@ impl World {
                     p.vel = [0.0; 3];
                     if (self.tick_count & 1) == 0 {
                         self.spawn_particle(p.pos, [0.0, 0.0, 0.85], 0xFFFF_D840, 0.075, 6);
+                    }
+                } else if is_plasma && p.stuck_biped <= -10 {
+                    let svi = (-(p.stuck_biped + 10)) as usize;
+                    if svi < vehicle::MAX_VEHICLES && self.vehicles[svi].active {
+                        p.pos = self.vehicles[svi].local_to_world(p.stuck_offset);
+                        p.vel = [0.0; 3];
+                        if (self.tick_count & 1) == 0 {
+                            self.spawn_particle(p.pos, [0.0, 0.0, 0.85], 0xFFFF_D840, 0.075, 6);
+                        }
+                    } else {
+                        p.stuck_biped = -1;
                     }
                 } else if is_plasma && p.stuck_biped == -2 {
                     p.vel = [0.0; 3];
@@ -4942,6 +5003,7 @@ impl World {
                                     } else {
                                         hit.normal
                                     };
+                                    let prev_gpos = p.pos;
                                     p.pos = [
                                         hit.point[0] + n[0] * GREN_R,
                                         hit.point[1] + n[1] * GREN_R,
@@ -4951,11 +5013,25 @@ impl World {
                                     rem_dt *= (1.0 - used).max(0.0);
 
                                     if is_plasma {
-                                        p.stuck_biped = -2;
-                                        p.vel = [0.0; 3];
-                                        p.bounced = true;
-                                        p.fuse_ticks = p.fuse_ticks.min(45);
-                                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hit.point, 0.72);
+                                        if let Some((svi, vh)) = self.raycast_vehicle(prev_gpos, dir, hit.t + 0.04, None) {
+                                            p.stuck_biped = -10 - (svi as i16);
+                                            p.stuck_offset = self.vehicles[svi].world_to_local(vh.point);
+                                            p.pos = vh.point;
+                                            p.vel = [0.0; 3];
+                                            p.bounced = true;
+                                            p.fuse_ticks = p.fuse_ticks.min(45);
+                                            self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, vh.point, 0.92);
+                                            if owner_idx == self.player_index {
+                                                self.last_shot_hit = true;
+                                                self.trigger_hitmarker(false);
+                                            }
+                                        } else {
+                                            p.stuck_biped = -2;
+                                            p.vel = [0.0; 3];
+                                            p.bounced = true;
+                                            p.fuse_ticks = p.fuse_ticks.min(45);
+                                            self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleHit, hit.point, 0.72);
+                                        }
                                         break;
                                     } else {
                                         let vn = (p.vel[0] * n[0] + p.vel[1] * n[1] + p.vel[2] * n[2]).min(0.0);
@@ -5170,9 +5246,31 @@ impl World {
                             }
                         }
                     }
+                    let stuck_vi = if is_plasma && p.stuck_biped <= -10 {
+                        Some((-(p.stuck_biped + 10)) as usize)
+                    } else {
+                        None
+                    };
+                    let veh_blast_r = blast_r * 1.35 + 0.85;
                     for vi in 0..vehicle::MAX_VEHICLES {
                         if !self.vehicles[vi].active { continue; }
                         self.vehicles[vi].apply_explosion_impulse(p.pos, 6.2, 4.4, blast_r * 1.35);
+                        let com = self.vehicles[vi].com_world();
+                        let dx = com[0] - p.pos[0];
+                        let dy = com[1] - p.pos[1];
+                        let dz = com[2] - p.pos[2];
+                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        let direct_veh = stuck_vi == Some(vi);
+                        if direct_veh || d < veh_blast_r {
+                            let falloff = if direct_veh || d <= 1.85 {
+                                1.0
+                            } else {
+                                ((veh_blast_r - d) / (veh_blast_r - 1.85)).clamp(0.0, 1.0)
+                            };
+                            let g_dmg = if is_plasma { 260.0 } else { 195.0 } * falloff;
+                            self.damage_vehicle(vi, g_dmg, owner_idx, p.pos, true, col);
+                            contact(owner_idx, usize::MAX);
+                        }
                     }
                     let sprobe = [p.pos[0], p.pos[1], p.pos[2] + 0.35];
                     if let Some(sh) = self.raycast_all(sprobe, [0.0, 0.0, -1.0], 2.5, col) {
@@ -5280,7 +5378,12 @@ impl World {
                 let mut hit_something = false;
                 if step_len > 1e-5 {
                     let dir = [step[0] / step_len, step[1] / step_len, step[2] / step_len];
-                    let world_hit = self.raycast_all(p.pos, dir, step_len + 0.04, col);
+                    let owner_veh = if owner_idx < MAX_BIPEDS {
+                        self.biped_vehicle(owner_idx).map(|(vi, _)| vi)
+                    } else {
+                        None
+                    };
+                    let world_hit = self.raycast_all_ignoring_vehicle(p.pos, dir, step_len + 0.04, col, owner_veh);
                     let max_bt = world_hit.map_or(step_len + 0.04, |h| h.t);
 
                     // Check opposing bipeds along segment using exact vertical capsule + strict cover occlusion
@@ -5292,11 +5395,6 @@ impl World {
                     let pb_x_hi = p.pos[0].max(pb_end_x) + 0.65;
                     let pb_y_lo = p.pos[1].min(pb_end_y) - 0.65;
                     let pb_y_hi = p.pos[1].max(pb_end_y) + 0.65;
-                    let owner_veh = if owner_idx < MAX_BIPEDS {
-                        self.biped_vehicle(owner_idx).map(|(vi, _)| vi)
-                    } else {
-                        None
-                    };
                     for (bi, tb) in self.bipeds.iter().enumerate() {
                         if bi == owner_idx || !tb.active || tb.health <= 0.0 || tb.team == owner_team {
                             continue;
@@ -5353,20 +5451,27 @@ impl World {
                         }
                     }
 
-                    let mut rocket_veh_hit: Option<[f32; 3]> = None;
+                    let mut rocket_veh_hit: Option<(usize, [f32; 3])> = None;
                     if matches!(p.kind, ProjectileKind::Rocket | ProjectileKind::FuelRod) {
-                        let next_p = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
-                        for v in &self.vehicles {
-                            if !v.active || v.seats.contains(&(p.owner_biped as i16)) {
-                                continue;
+                        if let Some((vi, vh)) = self.raycast_vehicle(p.pos, dir, max_bt + 0.04, owner_veh) {
+                            if vh.t <= max_bt + 0.02 {
+                                rocket_veh_hit = Some((vi, vh.point));
                             }
-                            let vx = next_p[0] - v.pos[0];
-                            let vy = next_p[1] - v.pos[1];
-                            let vz = next_p[2] - (v.pos[2] + 0.55);
-                            let hr = if v.kind == vehicle::VehicleKind::Scorpion { 1.85 } else { 1.55 };
-                            if vx * vx + vy * vy + vz * vz <= hr * hr {
-                                rocket_veh_hit = Some(next_p);
-                                break;
+                        }
+                        if rocket_veh_hit.is_none() && world_hit.is_none() {
+                            let next_p = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
+                            for (vi, v) in self.vehicles.iter().enumerate() {
+                                if !v.active || owner_veh == Some(vi) || v.seats.contains(&(p.owner_biped as i16)) {
+                                    continue;
+                                }
+                                let vx = next_p[0] - v.pos[0];
+                                let vy = next_p[1] - v.pos[1];
+                                let vz = next_p[2] - (v.pos[2] + 0.55);
+                                let hr = if v.kind == vehicle::VehicleKind::Scorpion { 1.85 } else { 1.55 };
+                                if vx * vx + vy * vy + vz * vz <= hr * hr {
+                                    rocket_veh_hit = Some((vi, next_p));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -5374,7 +5479,7 @@ impl World {
                     let rocket_detonate = if p.kind == ProjectileKind::Rocket {
                         if let Some((_bi, ht)) = hit_b {
                             Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
-                        } else if let Some(vp) = rocket_veh_hit {
+                        } else if let Some((_vi, vp)) = rocket_veh_hit {
                             Some(vp)
                         } else if let Some(wh) = world_hit {
                             // Pull detonation origin 0.08 wu off the impact plane along surface normal so
@@ -5396,7 +5501,7 @@ impl World {
                     let fuel_rod_detonate = if p.kind == ProjectileKind::FuelRod {
                         if let Some((_bi, ht)) = hit_b {
                             Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
-                        } else if let Some(vp) = rocket_veh_hit {
+                        } else if let Some((_vi, vp)) = rocket_veh_hit {
                             Some(vp)
                         } else {
                             world_hit.map(|wh| [
@@ -5474,11 +5579,27 @@ impl World {
                             }
                         }
                         let veh_blast_r = 5.4f32;
+                        let direct_vi = rocket_veh_hit.map(|(vi, _)| vi);
                         for vi in 0..vehicle::MAX_VEHICLES {
                             if !self.vehicles[vi].active {
                                 continue;
                             }
                             self.vehicles[vi].apply_explosion_impulse(ep, 8.2, 5.6, veh_blast_r);
+                            let com = self.vehicles[vi].com_world();
+                            let dx = com[0] - ep[0];
+                            let dy = com[1] - ep[1];
+                            let dz = com[2] - ep[2];
+                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            let is_direct = direct_vi == Some(vi);
+                            if is_direct || d < 4.60 {
+                                let falloff = if is_direct || d <= 1.65 {
+                                    1.0
+                                } else {
+                                    ((4.60 - d) / (4.60 - 1.65)).clamp(0.0, 1.0)
+                                };
+                                self.damage_vehicle(vi, 340.0 * falloff, owner_idx, ep, true, col);
+                                contact(owner_idx, usize::MAX);
+                            }
                         }
                         if let Some(sh) = self.raycast_all([ep[0], ep[1], ep[2] + 0.45], [0.0, 0.0, -1.0], 2.8, col) {
                             self.add_blood_or_scorch_decal(sh.point, sh.normal, DECAL_SCORCH, 0.95);
@@ -5548,6 +5669,28 @@ impl World {
                                 if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                                     self.record_kill_and_blood(owner_idx, bi, col);
                                 }
+                            }
+                        }
+                        let direct_vi = rocket_veh_hit.map(|(vi, _)| vi);
+                        for vi in 0..vehicle::MAX_VEHICLES {
+                            if !self.vehicles[vi].active {
+                                continue;
+                            }
+                            self.vehicles[vi].apply_explosion_impulse(ep, 4.5, 2.8, 3.8);
+                            let com = self.vehicles[vi].com_world();
+                            let dx = com[0] - ep[0];
+                            let dy = com[1] - ep[1];
+                            let dz = com[2] - ep[2];
+                            let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                            let is_direct = direct_vi == Some(vi);
+                            if is_direct || d < 3.80 {
+                                let falloff = if is_direct || d <= 1.40 {
+                                    1.0
+                                } else {
+                                    ((3.80 - d) / (3.80 - 1.40)).clamp(0.0, 1.0)
+                                };
+                                self.damage_vehicle(vi, 140.0 * falloff, owner_idx, ep, true, col);
+                                contact(owner_idx, usize::MAX);
                             }
                         }
                         if let Some(sh) = self.raycast_all([ep[0], ep[1], ep[2] + 0.35], [0.0, 0.0, -1.0], 2.0, col) {
@@ -5718,7 +5861,19 @@ impl World {
                         }
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
-                        if p.kind == ProjectileKind::Needle {
+                        if let Some((vi, vh)) = self.raycast_vehicle(p.pos, dir, max_bt + 0.05, owner_veh) {
+                            let v_dmg = match p.kind {
+                                ProjectileKind::OverchargedPlasma => 45.0,
+                                ProjectileKind::Bullet => 12.0,
+                                ProjectileKind::PlasmaBolt => 11.0,
+                                ProjectileKind::Needle => 8.0,
+                                _ => 0.0,
+                            };
+                            if v_dmg > 0.0 {
+                                self.damage_vehicle(vi, v_dmg, owner_idx, vh.point, false, col);
+                                contact(owner_idx, usize::MAX);
+                            }
+                        } else if p.kind == ProjectileKind::Needle {
                             self.impact(&mut effects, ImpactKind::NeedleSurface, wh.point, wh.normal);
                         } else {
                             let is_plasma_p = matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::OverchargedPlasma);
@@ -8634,6 +8789,18 @@ impl World {
         max_t: f32,
         col: CollisionWorld<'_>,
     ) -> Option<RayHit> {
+        self.raycast_all_ignoring_vehicle(origin, dir, max_t, col, None)
+    }
+
+    /// Combined world raycast ignoring one optional vehicle slot (so riders/gunners don't shoot their own hull).
+    pub fn raycast_all_ignoring_vehicle(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+        col: CollisionWorld<'_>,
+        ignore_veh: Option<usize>,
+    ) -> Option<RayHit> {
         let mut best_hit = raycast_world(origin, dir, max_t, col);
         let mut best_t = best_hit.map_or(max_t, |h| h.t);
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
@@ -8669,6 +8836,9 @@ impl World {
             while vm != 0 {
                 let vi = vm.trailing_zeros() as usize;
                 vm &= vm - 1;
+                if ignore_veh == Some(vi) {
+                    continue;
+                }
                 let v = &self.vehicles[vi];
                 const V_QR: f32 = 3.2;
                 if v.pos[0] + V_QR < rx_lo || v.pos[0] - V_QR > rx_hi || v.pos[1] + V_QR < ry_lo || v.pos[1] - V_QR > ry_hi {
@@ -8696,8 +8866,8 @@ impl World {
                 best_hit = Some(h);
             }
         }
-        for v in &self.vehicles {
-            if !v.active {
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if !v.active || ignore_veh == Some(vi) {
                 continue;
             }
             const V_QR: f32 = 3.2;
@@ -8711,6 +8881,29 @@ impl World {
             }
         }
         best_hit
+    }
+
+    /// Raycast strictly against active vehicle OBBs (returning the closest hit vehicle index + `RayHit`).
+    pub fn raycast_vehicle(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+        ignore_veh: Option<usize>,
+    ) -> Option<(usize, RayHit)> {
+        let mut best: Option<(usize, RayHit)> = None;
+        let mut best_t = max_t;
+        for (vi, v) in self.vehicles.iter().enumerate() {
+            if !v.active || ignore_veh == Some(vi) {
+                continue;
+            }
+            let (ctr, half) = v.collider_box();
+            if let Some(h) = raycast_obb(origin, dir, best_t, v.pos, v.yaw, ctr, half) {
+                best_t = h.t;
+                best = Some((vi, h));
+            }
+        }
+        best
     }
 
     /// Fast early-out cover/LOS occlusion across BSP buildings + solid rocks/trees + closed doors + vehicles.
@@ -14995,5 +15188,178 @@ mod tier2_opence_parity_tests {
             assert!(!w.tick_pending_flag_melee(0, col));
         }
         assert_eq!(w.bipeds[enemy].shield, 75.0, "Cancelled flag melee must deal zero damage");
+    }
+
+    #[test]
+    fn all_four_mp_vehicles_take_damage_smoke_explode_kill_occupants_and_respawn() {
+        use pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        use pack_format::SoundId;
+        use vehicle::VehicleKind;
+
+        // 1. Halo CE health parity & destructible flags (fits u8 * 2.0 <= 510 wire field cleanly!)
+        assert_eq!(VehicleKind::Banshee.max_health(), 150.0);
+        assert_eq!(VehicleKind::Ghost.max_health(), 230.0);
+        assert_eq!(VehicleKind::Warthog.max_health(), 320.0);
+        assert_eq!(VehicleKind::Scorpion.max_health(), 480.0);
+        assert!(VehicleKind::Banshee.is_destructible());
+        assert!(VehicleKind::Ghost.is_destructible());
+        assert!(VehicleKind::Warthog.is_destructible());
+        assert!(VehicleKind::Scorpion.is_destructible());
+        assert!(!VehicleKind::Pelican.is_destructible());
+        assert!(!VehicleKind::CovenantDropship.is_destructible());
+
+        let col = CollisionWorld::from_flat(&[]);
+
+        // 2. Small-arms hitscan (M6D Pistol) & Sniper Rifle damage vehicles and trigger damage smoke (<55% HP)
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        let vi_hog = w.spawn_vehicle(VehicleKind::Warthog, [8.0, 0.0, 0.0], 0.0).unwrap();
+        assert_eq!(w.vehicles[vi_hog].health, 320.0);
+        w.bipeds[0].pos = [0.0, 0.0, 0.0];
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = -0.04;
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 60 };
+        w.bipeds[0].active_weapon = 0;
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        assert!(
+            w.vehicles[vi_hog].health < 320.0,
+            "Hitscan Pistol fire must damage Warthog hull, got hp={}",
+            w.vehicles[vi_hog].health
+        );
+        // Sniper ballistic bullet damages vehicle
+        let hp_before_sniper = w.vehicles[vi_hog].health;
+        w.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 24 };
+        w.bipeds[0].fire_cooldown = 0;
+        w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+        for _ in 0..3 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(
+            w.vehicles[vi_hog].health < hp_before_sniper - 30.0,
+            "Sniper bullet must significantly damage Warthog hull (before={}, after={})",
+            hp_before_sniper,
+            w.vehicles[vi_hog].health
+        );
+        // Smoke/sparks emit when hull < 55% HP
+        w.vehicles[vi_hog].health = 80.0; // 25% critical!
+        w.particles = [Particle::EMPTY; MAX_PARTICLES];
+        for _ in 0..6 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(
+            w.particles.iter().any(|pt| pt.active),
+            "Critically damaged vehicle (<28% HP) must emit smoke & fire sparks"
+        );
+
+        // 3. Direct Rocket 1-shots Banshee (150), Ghost (230), Warthog (320) & kills seated occupants with kill credit!
+        for kind in [VehicleKind::Banshee, VehicleKind::Ghost, VehicleKind::Warthog] {
+            let mut rw = World::new([0.0, 0.0, 0.0], 0.0);
+            rw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+            rw.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+            let vi = rw.spawn_vehicle(kind, [10.0, 0.0, 0.0], 0.0).unwrap();
+            let occ = rw.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, 0, [10.0, 0.0, 0.0], 0.0, 0, 0).unwrap();
+            rw.vehicles[vi].seats[0] = occ as i16;
+            rw.bipeds[0].pos = [0.0, 0.0, 0.0];
+            rw.bipeds[0].yaw = 0.0;
+            rw.bipeds[0].pitch = 0.0;
+            let _ = rw.spawn_projectile(ProjectileKind::Rocket, 0, [6.0, 0.0, 0.45], [14.5, 0.0, 0.0], 60);
+            let mut saw_boom = false;
+            for _ in 0..20 {
+                rw.tick_controls_world(ControlValues::default(), col);
+                if rw.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FragExplode) {
+                    saw_boom = true;
+                }
+            }
+            assert!(!rw.vehicles[vi].active, "{:?} must be destroyed by 1 direct Rocket!", kind);
+            assert!(saw_boom, "{:?} destruction must emit explosion audio!", kind);
+            assert!(
+                rw.bipeds[occ].health <= 0.0,
+                "Seated occupant in {:?} must die when the vehicle explodes!",
+                kind
+            );
+            assert!(
+                rw.bipeds[0].kills >= 1,
+                "Attacker must be credited with killing {:?} occupant (kills={})",
+                kind,
+                rw.bipeds[0].kills
+            );
+            assert!(
+                rw.vehicles[vi].respawn_ticks > 0,
+                "Destroyed MP {:?} must arm respawn countdown (got {})",
+                kind,
+                rw.vehicles[vi].respawn_ticks
+            );
+        }
+
+        // 4. Scorpion (480 HP) survives 1 direct Rocket (~140 HP, smoking) and explodes on the 2nd Rocket,
+        //    then respawns cleanly at spawn_pos with full 480 HP after 20s (600 ticks)!
+        let mut sw = World::new([0.0, 0.0, 0.0], 0.0);
+        sw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        sw.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        let vi_tank = sw.spawn_vehicle(VehicleKind::Scorpion, [12.0, 0.0, 0.0], 0.0).unwrap();
+        let _ = sw.spawn_projectile(ProjectileKind::Rocket, 0, [8.0, 0.0, 0.55], [14.5, 0.0, 0.0], 60);
+        for _ in 0..20 {
+            sw.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(sw.vehicles[vi_tank].active, "Scorpion (480 HP) must survive 1 direct Rocket!");
+        assert!(
+            sw.vehicles[vi_tank].health > 100.0 && sw.vehicles[vi_tank].health < 200.0,
+            "Scorpion after 1 direct Rocket should be ~140 HP, got {}",
+            sw.vehicles[vi_tank].health
+        );
+        let _ = sw.spawn_projectile(ProjectileKind::Rocket, 0, [8.0, 0.0, 0.55], [14.5, 0.0, 0.0], 60);
+        for _ in 0..20 {
+            sw.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(!sw.vehicles[vi_tank].active, "Scorpion must explode on the 2nd direct Rocket!");
+        assert!(sw.vehicles[vi_tank].respawn_ticks > 0);
+        // Advance 610 ticks -> Scorpion respawns cleanly at original spawn_pos with full 480 HP!
+        for _ in 0..610 {
+            sw.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(sw.vehicles[vi_tank].active, "Destroyed MP Scorpion must respawn after 20s!");
+        assert_eq!(sw.vehicles[vi_tank].health, 480.0);
+        assert!((sw.vehicles[vi_tank].pos[0] - 12.0).abs() < 0.25);
+
+        // 5. Plasma Grenade sticks to a moving Ghost, rides along with it, and destroys it on detonation!
+        let mut pw = World::new([0.0, 0.0, 0.0], 0.0);
+        pw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let vi_ghost = pw.spawn_vehicle(VehicleKind::Ghost, [6.0, 0.0, 0.36], 0.0).unwrap();
+        let _ = pw.spawn_projectile(ProjectileKind::PlasmaGrenade, 0, [4.2, 0.0, 0.45], [8.0, 0.0, 0.3], 60);
+        let mut stuck_to_ghost = false;
+        for _ in 0..80 {
+            if pw.vehicles[vi_ghost].active {
+                pw.vehicles[vi_ghost].pos[1] += 0.04; // simulate moving vehicle
+            }
+            pw.tick_controls_world(ControlValues::default(), col);
+            if pw.projectiles.iter().any(|pr| pr.active && pr.stuck_biped == -10 - (vi_ghost as i16)) {
+                stuck_to_ghost = true;
+            }
+        }
+        assert!(stuck_to_ghost, "Plasma Grenade must stick onto moving Ghost chassis!");
+        assert!(!pw.vehicles[vi_ghost].active, "Stuck Plasma Grenade (260 dmg) must destroy Ghost (230 HP)!");
+
+        // 6. Campaign Dropships stay indestructible; Online guest restore_arena_vehicles plays explosion FX on destroy!
+        let mut cw = World::new([0.0, 0.0, 0.0], 0.0);
+        let vi_pel = cw.spawn_vehicle(VehicleKind::Pelican, [10.0, 0.0, 2.0], 0.0).unwrap();
+        assert!(!cw.damage_vehicle(vi_pel, 9999.0, 0, [10.0, 0.0, 2.0], true, col));
+        assert!(cw.vehicles[vi_pel].active, "Scripted Pelican dropship must stay indestructible");
+
+        let mut gw = World::new([0.0, 0.0, 0.0], 0.0);
+        gw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let _ = gw.spawn_vehicle(VehicleKind::Warthog, [8.0, 0.0, 0.0], 0.0).unwrap();
+        gw.audio_queue.clear_tick();
+        gw.particles = [Particle::EMPTY; MAX_PARTICLES];
+        gw.restore_arena_vehicles(&halo_net::play::vehicles::ArenaVehicles::default());
+        assert!(!gw.vehicles[0].active);
+        assert!(
+            gw.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FragExplode),
+            "Online guest must hear vehicle explosion when authoritative snapshot destroys a vehicle!"
+        );
+        assert!(
+            gw.particles.iter().any(|pt| pt.active),
+            "Online guest must see fireball/smoke explosion particles when vehicle is destroyed!"
+        );
     }
 }

@@ -983,18 +983,26 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             (_, halo_sim::vehicle::SeatRole::Passenger) => "PASSENGER",
         };
         let kmh = (v.speed_wu() * 3.048 * 3.6) as u32;
+        let hp_pct = ((v.health / v.kind.max_health().max(1.0)) * 100.0).clamp(0.0, 100.0) as u32;
         let mut vline = StackBuf::<48>::new();
         if v.kind == halo_sim::vehicle::VehicleKind::Scorpion && seat == halo_sim::vehicle::SeatRole::Driver {
-            let shell_st = if v.boost_cooldown > 0 { "RELOADING" } else { "90MM READY" };
-            let _ = write!(vline, "{} [{}] {} KM/H", vname, shell_st, kmh);
+            let shell_st = if v.boost_cooldown > 0 { "RELOAD" } else { "90MM OK" };
+            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, shell_st, hp_pct, kmh);
         } else if v.kind == halo_sim::vehicle::VehicleKind::Banshee {
-            let rod_st = if v.boost_cooldown > 0 { "FUEL ROD..." } else { "FUEL ROD OK" };
-            let _ = write!(vline, "{} [{}] {} KM/H", vname, rod_st, kmh);
+            let rod_st = if v.boost_cooldown > 0 { "ROD..." } else { "ROD OK" };
+            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, rod_st, hp_pct, kmh);
         } else {
-            let _ = write!(vline, "{} [{}] {} KM/H", vname, sname, kmh);
+            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, sname, hp_pct, kmh);
         }
+        let vcol = if hp_pct < 28 && ((world.tick_count / 6) & 1) == 0 {
+            HALO_RED_ALERT
+        } else if hp_pct < 55 {
+            HALO_AMBER
+        } else {
+            HALO_CYAN_BRIGHT
+        };
         let vw = ((measure_text(vline.as_str(), false) as f32) * 0.78) as i16;
-        draw_text_hud_compact((470 - vw).max(220), 238, HALO_CYAN_BRIGHT, vline.as_str());
+        draw_text_hud_compact((468 - vw).max(180), 238, vcol, vline.as_str());
     }
 
     // Authentic understated Halo CE floating chapter/objective text (compact 0.78x Bungie font!)
