@@ -2735,10 +2735,14 @@ impl World {
             let (sy, cy) = sim_sin_cos(b.yaw);
             (-cy, -sy)
         };
-        let f = falloff.clamp(0.35, 1.0);
-        let p = power.clamp(0.75, 1.50);
-        let horiz_spd = (3.8 + 2.4 * f) * p;
-        let up_spd = (3.6 + 2.0 * f) * p;
+        // Calibrated to retail Xbox Halo CE `damage.c:1036-1042` (`jpt!.instantaneous_acceleration`
+        // * `cyborg_mp.acceleration_scale = 0.70`, `direction.k += 0.45`):
+        // - Frag / Plasma Grenade (`inst_accel = 4.0`): ~2.0–3.2 wu flight distance, ~0.6–0.85 wu arc height.
+        // - Rocket / Scorpion / Vehicle blast (`inst_accel = 6.0`): ~3.8–4.5 wu flight distance, ~1.1 wu arc height.
+        let f = falloff.clamp(0.20, 1.0);
+        let p = power.clamp(0.75, 1.45);
+        let horiz_spd = (1.65 + 1.55 * f) * p;
+        let up_spd = (1.95 + 1.35 * f) * p;
         b.vel[0] = nx * horiz_spd;
         b.vel[1] = ny * horiz_spd;
         b.vel[2] = up_spd;
@@ -4415,9 +4419,9 @@ impl World {
                             continue;
                         }
                     } else {
-                        // Light air drag during explosive launch so Master Chief soars cleanly across the arena!
-                        b.vel[0] *= 0.992;
-                        b.vel[1] *= 0.992;
+                        // Gentle air drag during explosive launch so corpses follow a tight Halo CE ballistic arc.
+                        b.vel[0] *= 0.985;
+                        b.vel[1] *= 0.985;
                     }
                 } else {
                     if b.on_ground {
@@ -4540,11 +4544,11 @@ impl World {
             }
             if b.health <= 0.0 && b.on_ground {
                 if b.death_flying {
-                    if !b.death_bounced && pre_land_vz < -2.6 && b.death_ticks < 60 {
+                    if !b.death_bounced && pre_land_vz < -2.2 && b.death_ticks < 60 {
                         b.death_bounced = true;
-                        b.vel[0] *= 0.42;
-                        b.vel[1] *= 0.42;
-                        b.vel[2] = (-pre_land_vz * 0.28).clamp(1.15, 2.75);
+                        b.vel[0] *= 0.35;
+                        b.vel[1] *= 0.35;
+                        b.vel[2] = (-pre_land_vz * 0.22).clamp(0.85, 1.85);
                         b.on_ground = false;
                         self.audio_queue.push_3d(pack_format::SoundId::Footstep, b.pos, 0.85);
                     } else {
@@ -12483,8 +12487,14 @@ mod tier2_opence_parity_tests {
         assert!(p.health <= 0.0, "Grenade must kill weakened player");
         assert!(heard_scream, "Explosive kill must emit retail ChiefDeathViolent ('AAARGHHH!!') scream!");
         assert!(saw_airborne_clip, "Flying explosion death must play ANIM_CLIP_AIRBORNE_DEAD (arms-flailing)!");
-        assert!(peak_z >= 1.2, "Explosive kill must launch Master Chief high into the air! peak_z={peak_z:.2}");
-        assert!(horiz_dist >= 2.5, "Explosive kill must launch Master Chief far across the map! dist={horiz_dist:.2}");
+        assert!(
+            (0.45..=1.10).contains(&peak_z),
+            "Frag grenade kill arc height must match retail Halo CE (~0.6-0.9 wu), got peak_z={peak_z:.2}"
+        );
+        assert!(
+            (1.6..=3.6).contains(&horiz_dist),
+            "Frag grenade kill flight distance must match retail Halo CE (~2.0-3.0 wu, not across the map!), got dist={horiz_dist:.2}"
+        );
         assert!(saw_bounced, "Flying body must perform realistic ground-slam skip bounce!");
         assert!(!p.death_flying && p.on_ground, "After flight and bounce, corpse must settle cleanly on ground!");
         assert_eq!(p.anim_clip, pack_format::ANIM_CLIP_DIE, "Landed corpse must transition to landing-dead clip!");
@@ -12495,6 +12505,30 @@ mod tier2_opence_parity_tests {
         }
         assert!((w.bipeds[0].pos[0] - settled_pos[0]).abs() < 1e-4 && (w.bipeds[0].pos[1] - settled_pos[1]).abs() < 1e-4,
             "Settled explosive corpse must stay 100% static without drifting! settled={:?} now={:?} hp={} dcam={} dfly={}", settled_pos, w.bipeds[0].pos, w.bipeds[0].health, w.death_cam_ticks, w.bipeds[0].death_flying);
+
+        // Verify Rocket Launcher kill (inst_accel=6.0 vs Frag 4.0): stronger than grenade, still bounded to retail ~4.1 wu!
+        let mut wr = World::new([0.0, 0.0, 0.0], 0.0);
+        wr.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        wr.bipeds[0].health = 0.0;
+        wr.bipeds[0].shield = 0.0;
+        wr.launch_explosive_death(0, [0.55, 0.0, 0.12], 1.0, 1.35);
+        let mut r_peak_z = 0.0f32;
+        for _ in 0..72 {
+            wr.tick_controls_world(ControlValues::default(), col);
+            if wr.bipeds[0].pos[2] > r_peak_z {
+                r_peak_z = wr.bipeds[0].pos[2];
+            }
+        }
+        let r_dist = sqrtf_approx(wr.bipeds[0].pos[0] * wr.bipeds[0].pos[0] + wr.bipeds[0].pos[1] * wr.bipeds[0].pos[1]);
+        assert!(
+            r_dist > horiz_dist && (3.0..=5.4).contains(&r_dist),
+            "Rocket kill flight distance must exceed Frag ({horiz_dist:.2}) yet stay within retail Halo CE (~4.1 wu), got dist={r_dist:.2} peak_z={r_peak_z:.2}"
+        );
+        assert!(
+            (0.85..=1.55).contains(&r_peak_z),
+            "Rocket kill arc height must stay within retail Halo CE (~1.1 wu), got peak_z={r_peak_z:.2}"
+        );
+        assert!(!wr.bipeds[0].death_flying && wr.bipeds[0].on_ground, "Rocket corpse must settle cleanly!");
     }
 
     #[test]
