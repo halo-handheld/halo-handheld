@@ -37,7 +37,8 @@ const CHAT_COOLDOWN_MS: u32 = 2_000;
 const BANLIST_POLL_MS: u32 = 1_000;
 const KICK_COOLDOWN_MS: u32 = 60_000;
 const DEFAULT_AUTO_START_MS: u32 = 25_000;
-const DEFAULT_LOBBY_AFK_MS: u32 = 60_000;
+// No AFK kick while waiting in the lobby; AFK enforcement runs only once the round begins (`round.rs`).
+const DEFAULT_LOBBY_AFK_MS: u32 = 0;
 
 struct BanList {
     path: Option<PathBuf>,
@@ -201,13 +202,18 @@ struct ActiveVote {
 }
 
 impl ActiveVote {
-    fn new(playlist: &[Map], now: u32) -> Option<Self> {
+    fn new(playlist: &[Map], start_idx: usize, now: u32) -> Option<Self> {
         if playlist.len() < 2 {
             return None;
         }
+        // `MapVoteState` displays up to 3 choices on the 480x272 screen; slide the
+        // window across the full `playlist` starting at `start_idx` so every map
+        // rotates into the vote and option 0 stays the scheduled tie-break map.
         let mut options = [u8::MAX; 3];
-        for (i, &m) in playlist.iter().take(3).enumerate() {
-            options[i] = m as u8;
+        let count = options.len().min(playlist.len());
+        let start = start_idx % playlist.len();
+        for i in 0..count {
+            options[i] = playlist[(start + i) % playlist.len()] as u8;
         }
         Some(Self {
             options,
@@ -1242,7 +1248,7 @@ impl Arena {
                 }
             }
             if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
-                if all_ready && ready_count == joined_count {
+                if all_ready && ready_count == joined_count && self.vote.is_none() {
                     if self.countdown_ms == 0 {
                         launch_now = true;
                         self.countdown_started = None;
@@ -1926,9 +1932,21 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     for slot in 0..arena.max_players {
                         if let Some(c) = arena.clients[slot].as_mut() {
                             let _ = c.lobby.apply_rules(Seat::Host, arena.rules);
+                            if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                                c.reply(&arena.socket, pkt);
+                            }
                         }
                     }
                 }
+                let map_label = match winner {
+                    Map::BattleCreek => "BATTLE CREEK",
+                    Map::BloodGulch => "BLOOD GULCH",
+                    Map::HangEmHigh => "HANG EM HIGH",
+                    Map::ChillOut => "CHILL OUT",
+                    Map::Wizard => "WIZARD",
+                    Map::Damnation => "DAMNATION",
+                };
+                arena.broadcast_system_chat(&format!("NEXT MAP: {map_label}"));
                 println!("Map vote winner -> {winner:?}");
             }
         }
@@ -2130,9 +2148,12 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     for slot in 0..arena.max_players {
                         if let Some(c) = arena.clients[slot].as_mut() {
                             let _ = c.lobby.apply_rules(Seat::Host, arena.rules);
+                            if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
+                                c.reply(&arena.socket, pkt);
+                            }
                         }
                     }
-                    arena.vote = ActiveVote::new(&playlist, now);
+                    arena.vote = ActiveVote::new(&playlist, rotation_idx, now);
                     println!("Map rotation -> {:?} (vote opened for 15s)", arena.rules.map);
                 }
                 arena.countdown_started = None;
@@ -2374,7 +2395,7 @@ mod tests {
         use protocol::Message::*;
         let mut s = arena_with_max(2);
         let addr = SocketAddr::from(([127, 0, 0, 1], 31920));
-        s.vote = ActiveVote::new(&[Map::BattleCreek, Map::BloodGulch], 0);
+        s.vote = ActiveVote::new(&[Map::BattleCreek, Map::BloodGulch], 0, 0);
         for id in 11..15 {
             s.join(id, addr, 0, false);
             let c = s.clients[0].as_mut().unwrap();
@@ -2680,7 +2701,7 @@ mod tests {
         use protocol::Message::*;
         let mut s = arena_with_max(3);
         let playlist = [Map::BattleCreek, Map::BloodGulch, Map::HangEmHigh];
-        s.vote = ActiveVote::new(&playlist, 1000);
+        s.vote = ActiveVote::new(&playlist, 0, 1000);
         let mut sessions = [0u32; 2];
         for i in 0..2 {
             s.join(61 + i as u32, SocketAddr::from(([127, 0, 0, 1], 34000 + i as u16)), 1000, false);
@@ -2701,10 +2722,43 @@ mod tests {
         assert!(s.vote.is_none());
 
         // Tie-break: option 0 vs option 2 -> earliest option (BattleCreek) wins when timer expires.
-        s.vote = ActiveVote::new(&playlist, 2000);
+        s.vote = ActiveVote::new(&playlist, 0, 2000);
         s.vote.as_mut().unwrap().votes[0] = 0;
         s.vote.as_mut().unwrap().votes[1] = 2;
         assert_eq!(s.tick_vote(17_000, false), Some(Map::BattleCreek));
+
+        // 6-map playlists dynamically slide the 3-slot vote window across all maps.
+        let all_six = [
+            Map::BattleCreek,
+            Map::BloodGulch,
+            Map::HangEmHigh,
+            Map::ChillOut,
+            Map::Wizard,
+            Map::Damnation,
+        ];
+        let v3 = ActiveVote::new(&all_six, 3, 3000).unwrap();
+        assert_eq!(v3.options, [Map::ChillOut as u8, Map::Wizard as u8, Map::Damnation as u8]);
+        let v5 = ActiveVote::new(&all_six, 5, 4000).unwrap();
+        assert_eq!(v5.options, [Map::Damnation as u8, Map::BattleCreek as u8, Map::BloodGulch as u8]);
+
+        // Open map vote MUST hold all-ready launch until the vote finishes (never cuts off voting!).
+        s.vote = ActiveVote::new(&playlist, 0, 5000);
+        s.countdown_ms = 0;
+        for i in 0..2 {
+            let c = s.clients[i].as_mut().unwrap();
+            let rev = c.lobby.revision();
+            c.lobby.set_ready(Seat::Guest, rev, true).unwrap();
+        }
+        assert!(s.poll(5050, None).is_none(), "Open map vote must hold match launch even when all ready");
+        assert!(!s.loading, "Load barrier must NOT start while map vote is open");
+        assert!(s.countdown_started.is_none());
+        // Once both players vote, vote locks immediately and next poll starts the load barrier!
+        s.vote.as_mut().unwrap().votes[0] = 2;
+        s.vote.as_mut().unwrap().votes[1] = 2;
+        assert_eq!(s.tick_vote(5100, false), Some(Map::HangEmHigh));
+        assert!(s.vote.is_none());
+        let _ = s.poll(5150, None);
+        assert!(s.loading, "Load barrier must start immediately once map vote closes");
     }
 
     #[test]
@@ -2818,11 +2872,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_lobby_afk_kick_removes_unready_inactive_players_after_60s() {
+    fn lobby_has_no_afk_kick_while_waiting() {
         use protocol::Message::*;
+        assert_eq!(DEFAULT_LOBBY_AFK_MS, 0);
         let mut s = arena_with_max(4);
-        s.auto_start_ms = 0; // Isolate idle-lobby AFK behavior.
-        s.lobby_afk_ms = DEFAULT_LOBBY_AFK_MS;
+        s.auto_start_ms = 0;
         let mut sessions = [0u32; 2];
         for i in 0..2 {
             s.join(
@@ -2838,27 +2892,21 @@ mod tests {
             c.joined = Some(c.lobby.profile(Seat::Guest));
             c.lobby_active_ms = 1010;
         }
-        // Seat 1 readies up; seat 0 never readies or interacts (only sends keepalive Ready(false)).
+        // Seat 1 readies up; seat 0 sits unready past 60s and must stay connected.
         submit(s.clients[1].as_mut().unwrap(), 3, 2000, sessions[1], Ready(true));
         let mut seq = 4u32;
-        for step in 1..=23 {
-            let t = 1010 + step * 2_500; // up to 58_510 (< 61_010)
+        for step in 1..=30 {
+            let t = 1010 + step * 2_500; // up to 76_010 (> 60s)
             submit(s.clients[0].as_mut().unwrap(), seq, t, sessions[0], Ready(false));
             submit(s.clients[1].as_mut().unwrap(), seq, t, sessions[1], Ready(true));
             seq += 1;
             let _ = s.poll(t, None);
-            assert!(s.clients[0].is_some(), "seat 0 should not be kicked before 60s (t={t})");
+            assert!(s.clients[0].is_some(), "unready seat 0 must not be AFK-kicked in lobby (t={t})");
             assert!(s.clients[1].is_some());
         }
-        // At 61_010ms (60s idle since 1010ms), seat 0 is kicked while ready seat 1 stays!
-        submit(s.clients[0].as_mut().unwrap(), seq, 61_000, sessions[0], Ready(false));
-        submit(s.clients[1].as_mut().unwrap(), seq, 61_000, sessions[1], Ready(true));
-        let _ = s.poll(61_010, None);
-        assert!(s.clients[0].is_none(), "unready inactive seat 0 must be kicked at 60s");
-        assert!(s.clients[1].is_some(), "ready seat 1 must remain connected");
         assert!(
             s.clients[1].as_ref().unwrap().lobby.is_ready(Seat::Guest),
-            "ready seat 1 must stay Ready after seat 0 is AFK-kicked"
+            "ready seat 1 must stay Ready"
         );
     }
 

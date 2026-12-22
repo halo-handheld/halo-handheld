@@ -209,6 +209,7 @@ impl Controller {
             || self.vote_open != vote_active
             || self.kick_open != kick_active
         {
+            let prev_focus = self.focused();
             self.arena_mode = is_arena;
             self.team_switch = can_switch;
             self.vote_open = vote_active;
@@ -221,9 +222,18 @@ impl Controller {
                     self.vote_cursor = 0;
                 }
             }
-            let max = self.rows().len();
-            if self.cursor >= max {
-                self.cursor = max.saturating_sub(1);
+            if self.page == Page::Room {
+                let target = if prev_focus == Row::Vote && !vote_active {
+                    Row::Ready
+                } else {
+                    prev_focus
+                };
+                self.cursor = self.rows().iter().position(|&r| r == target).unwrap_or(0);
+            } else {
+                let max = self.rows().len();
+                if self.cursor >= max {
+                    self.cursor = max.saturating_sub(1);
+                }
             }
         }
         if room.take_carnage_pending() && !room.loading() {
@@ -233,7 +243,7 @@ impl Controller {
         if self.page == Page::Carnage {
             let press = self.pad.pressed(input.buttons, input.lx, input.ly, true);
             if press & (btn::CROSS | btn::CIRCLE | btn::START) != 0 {
-                self.room_page(Row::Ready);
+                self.room_page(if self.vote_open { Row::Vote } else { Row::Ready });
                 return Effect::Back;
             }
             return Effect::None;

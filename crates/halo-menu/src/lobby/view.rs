@@ -205,6 +205,41 @@ fn format_countdown<'a>(buf: &'a mut [u8; 24], secs: u8) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("STARTING...")
 }
 
+fn format_map_vote_banner<'a>(buf: &'a mut [u8; 44], vs: super::MapVoteState) -> &'a str {
+    let mut n = 0usize;
+    let push = |dst: &mut [u8; 44], idx: &mut usize, src: &[u8]| {
+        for &b in src {
+            if *idx < dst.len() {
+                dst[*idx] = b;
+                *idx += 1;
+            }
+        }
+    };
+    push(buf, &mut n, b"VOTE ");
+    let s = vs.seconds_left.min(99);
+    if s >= 10 {
+        push(buf, &mut n, &[b'0' + s / 10, b'0' + s % 10]);
+    } else {
+        push(buf, &mut n, &[b'0' + s]);
+    }
+    push(buf, &mut n, b"S:");
+    for i in 0..vs.option_count() {
+        let short = match super::Map::from_id(vs.options[i]) {
+            Some(super::Map::BattleCreek) => b" CREEK:" as &[u8],
+            Some(super::Map::BloodGulch) => b" GULCH:",
+            Some(super::Map::HangEmHigh) => b" HANG:",
+            Some(super::Map::ChillOut) => b" CHILL:",
+            Some(super::Map::Wizard) => b" WIZ:",
+            Some(super::Map::Damnation) => b" DAMN:",
+            None => continue,
+        };
+        push(buf, &mut n, short);
+        let c = vs.counts[i].min(9);
+        push(buf, &mut n, &[b'0' + c]);
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("MAP VOTE OPEN")
+}
+
 fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a str {
     let mut n = 0usize;
     push_utf8_prefix(buf, &mut n, name, 12);
@@ -492,14 +527,21 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             Row::Vote => {
                 if let Some(vs) = room.map_vote() {
                     let idx = c.vote_cursor().min(vs.option_count().saturating_sub(1));
-                    match super::Map::from_id(vs.options[idx]) {
-                        Some(super::Map::BattleCreek) => "VOTE < CREEK >",
-                        Some(super::Map::BloodGulch) => "VOTE < GULCH >",
-                        Some(super::Map::HangEmHigh) => "VOTE < HANGEM >",
-                        Some(super::Map::ChillOut) => "VOTE < CHILL >",
-                        Some(super::Map::Wizard) => "VOTE < WIZARD >",
-                        Some(super::Map::Damnation) => "VOTE < DAMN >",
-                        None => "VOTE MAP",
+                    let picked = vs.my_vote as usize == idx;
+                    match (super::Map::from_id(vs.options[idx]), picked) {
+                        (Some(super::Map::BattleCreek), false) => "VOTE < CREEK >",
+                        (Some(super::Map::BattleCreek), true) => "VOTED < CREEK >",
+                        (Some(super::Map::BloodGulch), false) => "VOTE < GULCH >",
+                        (Some(super::Map::BloodGulch), true) => "VOTED < GULCH >",
+                        (Some(super::Map::HangEmHigh), false) => "VOTE < HANGEM >",
+                        (Some(super::Map::HangEmHigh), true) => "VOTED < HANGEM >",
+                        (Some(super::Map::ChillOut), false) => "VOTE < CHILL >",
+                        (Some(super::Map::ChillOut), true) => "VOTED < CHILL >",
+                        (Some(super::Map::Wizard), false) => "VOTE < WIZARD >",
+                        (Some(super::Map::Wizard), true) => "VOTED < WIZARD >",
+                        (Some(super::Map::Damnation), false) => "VOTE < DAMN >",
+                        (Some(super::Map::Damnation), true) => "VOTED < DAMN >",
+                        (None, _) => "VOTE MAP",
                     }
                 } else {
                     "VOTE MAP"
@@ -768,14 +810,11 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         }
         Page::Room => {
             room(state, c, menu.network.as_ref(), menu.emblem, &mut draw);
+            let mut vbuf = [0u8; 44];
             let mut ubuf = [0u8; 40];
             let update_notice = menu.server.browser.format_update_notice(&mut ubuf).map(|(_, s)| s);
             let reason = if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
-                if vs.my_vote != u8::MAX {
-                    "VOTE RECORDED - WAITING FOR OTHERS"
-                } else {
-                    "MAP VOTE OPEN - PICK NEXT MAP"
-                }
+                format_map_vote_banner(&mut vbuf, vs)
             } else if let Some(ar) = state.arena_roster() {
                 if ar.countdown_secs > 0 {
                     if state.can_start(Seat::Host).is_ok() { "ALL READY - STARTING SOON" }
@@ -1040,6 +1079,74 @@ mod arena_tests {
         // Press CROSS to dismiss back to lobby room.
         menu.update_lobby(InputTick { buttons: halo_sim::controls::btn::CROSS, ..InputTick::default() });
         assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
+    }
+
+    #[test]
+    fn map_vote_carnage_focus_live_tally_and_ready_snap() {
+        use crate::lobby::{CarnageStats, Map, MapVoteState};
+        use halo_sim::controls::btn;
+        use pack_format::InputTick;
+
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.page = NetPage::Room;
+        disp.dedicated = true;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ArenaRoster { count: 2, local_seat: 0, ..ArenaRoster::EMPTY }));
+        room.set_carnage(CarnageStats {
+            round_seq: 1,
+            count: 2,
+            winner: 0,
+            team_mask: 0,
+            kills: [15, 3, 0, 0, 0, 0],
+            deaths: [3, 15, 0, 0, 0, 0],
+            accolades: [crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0, 0],
+        });
+        let vs = MapVoteState {
+            options: [Map::BloodGulch as u8, Map::HangEmHigh as u8, Map::ChillOut as u8],
+            counts: [0, 1, 0],
+            my_vote: u8::MAX,
+            seconds_left: 12,
+        };
+        room.set_map_vote(Some(vs));
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+
+        // Dismiss Carnage -> lands directly on Row::Vote while map vote is open!
+        menu.update_lobby(InputTick::default());
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Carnage);
+        menu.update_lobby(InputTick { buttons: btn::CROSS, ..InputTick::default() });
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Room);
+        assert_eq!(menu.room.as_ref().unwrap().1.focused(), Row::Vote);
+
+        // Browse right to Hang 'Em High and vote -> queues option 1!
+        menu.update_lobby(InputTick::default());
+        menu.update_lobby(InputTick { buttons: btn::RIGHT, ..InputTick::default() });
+        menu.update_lobby(InputTick::default());
+        menu.update_lobby(InputTick { buttons: btn::CROSS, ..InputTick::default() });
+        assert_eq!(menu.room.as_mut().unwrap().0.take_vote_request(), Some(1));
+
+        // Apply server tally with my_vote=1 -> UI displays live countdown/counts and VOTED < HANGEM >!
+        menu.room.as_mut().unwrap().0.set_map_vote(Some(MapVoteState {
+            counts: [0, 2, 0],
+            my_vote: 1,
+            ..vs
+        }));
+        let mut saw_tally = false;
+        let mut saw_voted = false;
+        draw_frontend(&menu, |cmd| match cmd {
+            Draw::Column(_, _, _, _, s) if s == "VOTE 12S: GULCH:0 HANG:2 CHILL:0" => saw_tally = true,
+            Draw::Text(_, _, _, s) if s == "VOTED < HANGEM >" => saw_voted = true,
+            _ => {}
+        });
+        assert!(saw_tally && saw_voted);
+
+        // Vote closes -> Row::Vote disappears and cursor smoothly snaps to Row::Ready!
+        menu.room.as_mut().unwrap().0.set_map_vote(None);
+        menu.update_lobby(InputTick::default());
+        assert_eq!(menu.room.as_ref().unwrap().1.focused(), Row::Ready);
     }
 
     #[test]

@@ -617,6 +617,10 @@ impl<'a> Round<'a> {
             let mut inputs = [Movement::default(); MAX_PLAYERS];
             const AFK_WARN_TICKS: u32 = 30 * 45;
             const AFK_KICK_TICKS: u32 = 30 * 60;
+            // No AFK kick in team bot play or solo human-vs-bots matches.
+            let skip_afk = self.bot_mask != 0
+                && (self.duel.world().mp_config.mode.is_team()
+                    || self.human_mask().count_ones() <= 1);
             for i in 0..self.player_count {
                 if (self.active_mask & (1 << i)) == 0 {
                     continue;
@@ -642,7 +646,7 @@ impl<'a> Round<'a> {
                         || m.change_grenade;
                     #[cfg(test)]
                     let active = active || self.pads.is_some();
-                    if active {
+                    if skip_afk || active {
                         self.idle_ticks[i] = 0;
                         self.afk_warned[i] = false;
                     } else {
@@ -1006,6 +1010,41 @@ mod tests {
             round.duel.world().bipeds[1].shield < initial_shield,
             "210ms RTT hitscan shot with 6-tick rewind must hit moving target"
         );
+    }
+
+    #[test]
+    fn team_bot_play_skips_afk_kick() {
+        let Ok(packs) = std::env::var("HALO_TEST_PACKS") else {
+            return;
+        };
+        let bsp = std::fs::read(format!("{packs}/beavercreek/bsp0.hpak")).unwrap();
+        let props = std::fs::read(format!("{packs}/beavercreek/props.hpak")).unwrap();
+        let rules = halo_net::lobby::Rules {
+            mode: pack_format::campaign::MpMode::TeamSlayer,
+            ..halo_net::lobby::Rules::DUEL
+        };
+        let mut world = halo_sim::World::new([0.; 3], 0.);
+        let duel = Duel::from_map_arena(&mut world, rules, 3, 0, 0b010, &bsp, &props).unwrap();
+        let ticket = |session| LoadTicket {
+            session, attempt: 1, revision: 1, round: 1, digest: 1, rules, seat: Seat::Host,
+        };
+        let mut tickets = [None; MAX_PLAYERS];
+        for i in 0..3 { tickets[i] = Some(ticket(i as u32 + 1)); }
+        // Seat 2 is a bot (`bot_backfill = true` after seat 2 drops).
+        let mut round = Round::new(duel, &[], 6, 3, 0b010, true, tickets, 123);
+        assert!(round.drop_seat(2));
+        assert_ne!(round.bot_mask() & (1 << 2), 0);
+        round.elapsed = COUNTDOWN_TICKS + 1;
+        round.idle_ticks[0] = 30 * 60;
+        round.idle_ticks[1] = 30 * 60;
+        let now = 1000u32;
+        for i in 0..2 {
+            round.last_input[i] = round.duel.world().tick_count;
+        }
+        let _ = round.step(now);
+        assert_eq!(round.active_mask() & 0b011, 0b011, "humans in team bot play must not be AFK-kicked");
+        assert_eq!(round.idle_ticks[0], 0);
+        assert_eq!(round.idle_ticks[1], 0);
     }
 
     #[test]

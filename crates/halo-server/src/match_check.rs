@@ -745,14 +745,31 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
 #[ignore = "requires two live PPSSPP clients via tools/dev.py pair finish-check or crossing-check"]
 fn live_pair() {
     let port: u16 = std::env::var("HALO_PAIR_PORT").unwrap().parse().unwrap();
+    let rotation: Vec<Map> = std::env::var("HALO_PAIR_ROTATION")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|name| {
+                    let code = name.trim();
+                    Map::ALL
+                        .into_iter()
+                        .find(|m| pack_format::campaign::mission_by_id(*m as u8).code == code)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let countdown_secs: u8 = std::env::var("HALO_PAIR_COUNTDOWN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     serve(ServerConfig {
         advertiser: None,
         bind: format!("127.0.0.1:{port}"),
         packs: PathBuf::from("target/ppsspp-pair/host/PSP/GAME/HALO/packs"),
         rules: Rules::DUEL,
-        rotation: Vec::new(),
+        rotation,
         max_players: 2,
-        countdown_secs: 0,
+        countdown_secs,
         bot_backfill: false,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
