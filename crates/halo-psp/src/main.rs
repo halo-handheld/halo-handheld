@@ -2248,6 +2248,11 @@ unsafe fn psp_main_inner() {
                                     loaded_nav_nodes = pack_pathfinding(bsp_bytes, h)
                                         .map_or(0, |(ph, _, _)| ph.node_count as usize);
                                 }
+                                // Real PSP-3000 §1a: drain any in-flight lobby GE list before overwriting shared/BSP VRAM!
+                                if ge_in_flight {
+                                    sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                                    ge_in_flight = false;
+                                }
                                 shared_ptr = shared_buf_ptr;
                                 shared_len = sh_n;
                                 let sh_cap = shared_vram_cap_for_mission(m.id).min(mission_vram_cap);

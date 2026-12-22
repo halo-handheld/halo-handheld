@@ -2498,11 +2498,12 @@ impl SharedAssets {
             }
         }
         // Pre-bake hardware Red/Blue CLUT palettes for Multiplayer Spartan (Cyborg) olive-green armor parts
-        // once at level load (immutable during rendering -> 0 GE DMA hazard, 1-pass draw, 0 flicker).
+        // across BOTH LOD0 and LOD1 once at level load (immutable during rendering -> 0 GE DMA hazard, 1-pass draw, 0 flicker).
         if let Some(models) = shared_models(bytes, hdr) {
             if let Some(cyborg) = models.iter().find(|m| m.model_id == ModelId::Cyborg as u32) {
-                if let Some(parts) = model_parts(bytes, cyborg) {
-                    let mut next_slot = 0usize;
+                let mut next_slot = 0usize;
+                for parts_opt in [model_parts(bytes, cyborg), model_lod1_parts(bytes, cyborg)] {
+                    let Some(parts) = parts_opt else { continue };
                     for part in parts {
                         if part.preset >= SurfacePreset::Additive as u8 {
                             continue;
@@ -2646,22 +2647,41 @@ impl SharedAssets {
             } else if mips > 1 {
                 sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
                 sys::sceGuClutLoad(32, pal_ptr);
-                let mut mw = tx.width as usize;
-                let mut mh = tx.height as usize;
-                let mut off = 0usize;
                 let max_bytes = tx.pixel_bytes as usize;
-                let mut bound_levels = 0usize;
+                let mut valid_levels = 0usize;
+                let mut check_w = tx.width as usize;
+                let mut check_h = tx.height as usize;
+                let mut check_off = 0usize;
+                for _ in 0..mips {
+                    let sz = check_w * check_h;
+                    if check_w < 16 || check_h < 8 || check_off + sz > max_bytes {
+                        break;
+                    }
+                    check_off += sz;
+                    check_w >>= 1;
+                    check_h >>= 1;
+                    valid_levels += 1;
+                }
+                let max_lv = valid_levels.saturating_sub(1) as i32;
+                // Strictly set TexMode/TexLevelMode/TexFilter BEFORE TexImage (matches `bind_bsp_texture`
+                // and real PSP-3000 GE hardware rules when transitioning from Psm4444/Psm5650 passes!).
+                sys::sceGuTexMode(TexturePixelFormat::PsmT8, max_lv, 0, 1);
+                if max_lv > 0 {
+                    sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.6);
+                    sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
+                } else {
+                    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+                }
                 const LEVELS: [MipmapLevel; 4] = [
                     MipmapLevel::None,
                     MipmapLevel::Level1,
                     MipmapLevel::Level2,
                     MipmapLevel::Level3,
                 ];
-                for lv in 0..mips {
-                    let sz = mw * mh;
-                    if mw < 16 || mh < 8 || off + sz > max_bytes {
-                        break;
-                    }
+                let mut mw = tx.width as usize;
+                let mut mh = tx.height as usize;
+                let mut off = 0usize;
+                for lv in 0..valid_levels {
                     sys::sceGuTexImage(
                         LEVELS[lv],
                         mw as i32,
@@ -2669,18 +2689,9 @@ impl SharedAssets {
                         mw as i32,
                         base_ptr.add(off) as *const c_void,
                     );
-                    off += sz;
+                    off += mw * mh;
                     mw >>= 1;
                     mh >>= 1;
-                    bound_levels += 1;
-                }
-                let max_lv = bound_levels.saturating_sub(1) as i32;
-                sys::sceGuTexMode(TexturePixelFormat::PsmT8, max_lv, 0, 1);
-                if max_lv > 0 {
-                    sys::sceGuTexFilter(TextureFilter::LinearMipmapLinear, TextureFilter::Linear);
-                    sys::sceGuTexLevelMode(TextureLevelMode::Auto, -1.6);
-                } else {
-                    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
                 }
             } else {
                 sys::sceGuClutMode(ClutPixelFormat::Psm8888, 0, 0xFF, 0);
@@ -4531,6 +4542,15 @@ impl SharedAssets {
             }
 
             // Part-first draw loop: bind each texture ONCE for the entire squad run!
+            // Defensive GE texture-state barrier (real PSP-3000 §1c): guarantee exact `32.0` UV scale,
+            // Repeat wrap, TextureCoords, Modulate, and neutral white vertex color before every biped run
+            // so no preceding vehicle shadow, env-map, or shield pass can ever wash Spartans flat/grey!
+            sys::sceGuTexMapMode(TextureMapMode::TextureCoords, 0, 0);
+            sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+            sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            sys::sceGuTexScale(32.0, 32.0);
+            sys::sceGuTexOffset(0.0, 0.0);
+            sys::sceGuColor(0xFFFF_FFFF);
             // Flush Projection/View once, then submit each biped directly via `sceGuSetMatrix` + `sceGuDrawArray`
             // (eliminates VFPU GUM stack overhead on every single biped part!).
             sys::sceGumMatrixMode(MatrixMode::Model);
@@ -6240,9 +6260,14 @@ impl SharedAssets {
                 lit_on = false;
             }
             if is_add {
+                // Authentic Halo CE `schi` additive glowing armor LEDs (`light shield` / `light shield generator`):
+                // true One+One additive blend with Z-write off so dark pixels stay 100% transparent in Player Profile too!
                 sys::sceGuEnable(GuState::Blend);
-                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, 0x00FF_FFFF, 0x00FF_FFFF);
+                sys::sceGuDepthMask(1);
             } else {
+                sys::sceGuDepthMask(0);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                 sys::sceGuDisable(GuState::Blend);
             }
             let is_stock_visor = !use_custom_helmet
@@ -6307,6 +6332,9 @@ impl SharedAssets {
             sys::sceGuDisable(GuState::Lighting);
             sys::sceGuLightMode(LightMode::SingleColor);
         }
+        sys::sceGuDepthMask(0);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDisable(GuState::Blend);
         if ncnt > 14 {
             tris += draw_body_armor(armor, team_clut, &psp_mat, &bone_mats, m.center, inv_m_scale, 0, tex_changes);
         }
