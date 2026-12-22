@@ -735,18 +735,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         end_hud_atlas();
     }
 
-    // Draw Active Camouflage timer AFTER `end_hud_atlas()` so `draw_text_hud_compact` never
-    // unbinds the HUD sprite atlas or disables Texture2D/Blend mid-HUD pass!
-    if p.active_camo_ticks > 0 && (!world.hs_vm.loaded || world.hs_vm.hud_show_shield) {
-        let secs = ((p.active_camo_ticks as u32) + 29) / 30;
-        let mut cbuf = StackBuf::<20>::new();
-        let _ = write!(&mut cbuf, "CAMO {}s", secs);
-        let blink_c = p.active_camo_ticks > 90 || ((world.tick_count >> 2) & 1) == 0;
-        if blink_c {
-            draw_text_hud_compact(398, 40, 0xE8F0_F8FF, cbuf.as_str());
-        }
-    }
-
     // ---------------------------------------------------------------------
     // 8. Razor-Sharp Crystal-Clear 2x M6D Pistol Tactical Scope (NO blur, NO box seams!)
     // ---------------------------------------------------------------------
@@ -1897,6 +1885,39 @@ pub unsafe fn draw_duel_overlay(
         sys::sceGuEnable(GuState::CullFace);
         draw_text_hud_compact(172, 30, HALO_AMBER, "CONNECTION SLOW...");
     }
+}
+
+/// Local Practice pre-match 3-2-1 countdown overlay matching Online Multiplayer's `draw_duel_overlay`.
+pub unsafe fn draw_local_countdown_overlay(
+    remaining: u16,
+    profile: &pack_format::campaign::PlayerProfile,
+    cfg: pack_format::campaign::MpMatchConfig,
+) {
+    if remaining == 0 {
+        return;
+    }
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    draw_rect(112, 92, 368, 168, 0xCC3C_1A06);
+    draw_rect(112, 92, 368, 94, HALO_CYAN_BRIGHT);
+    draw_rect(112, 166, 368, 168, HALO_CYAN_BRIGHT);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
+
+    let secs = ((remaining as u32) + 29) / 30;
+    let mut msg = StackBuf::<40>::new();
+    let _ = write!(msg, "MATCH STARTS IN {}", secs.clamp(1, 3));
+    let mw = measure_text(msg.as_str(), false);
+    draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
+
+    let mut sub = StackBuf::<48>::new();
+    let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.mode.name(), cfg.score_limit);
+    let sw = measure_text(sub.as_str(), false);
+    draw_text_hud_compact((480 - sw) / 2, 134, HALO_CYAN_BRIGHT, sub.as_str());
 }
 
 /// Dynamically rewrites cooked Halo CE tutorial button tokens (`[D-Right]`, `[D-Up]`, `[D-Left]`,

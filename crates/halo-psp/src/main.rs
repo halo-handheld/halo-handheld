@@ -919,8 +919,8 @@ fn load_profile_bin() -> (pack_format::campaign::PlayerProfile, u8) {
         if fd.0 >= 0 {
             let n = sys::sceIoRead(fd, raw.as_mut_ptr() as *mut c_void, raw.len() as u32);
             sys::sceIoClose(fd);
-            if n as usize == raw.len() {
-                if let Some((p, emb)) = PlayerProfile::decode_file_with_emblem(&raw) {
+            if n > 0 && n as usize <= raw.len() {
+                if let Some((p, emb)) = PlayerProfile::decode_file_with_emblem(&raw[..n as usize]) {
                     return (p, emb);
                 }
             }
@@ -1567,6 +1567,8 @@ unsafe fn psp_main_inner() {
     let mut duel_session = mp_session::DuelSession::Idle;
     let mut last_duel_phase: Option<halo_sim::multiplayer::PlayPhase> = None;
     let mut last_duel_cd_sec: u32 = 0;
+    let mut local_mp_countdown_ticks: u16 = 0;
+    let mut last_local_cd_sec: u16 = 0;
     let mut last_arena_roster: Option<halo_net::lobby::ArenaRoster> = None;
     menu.active_mission_id = active_mission_id;
     // QA streaming hook: `test_bsp_switch.flag` starts player near `bsp0,1` doorway so live a10a->a10b streaming can be verified!
@@ -1802,6 +1804,10 @@ unsafe fn psp_main_inner() {
                 sys::sceKernelDcacheWritebackAll();
             }
         }
+        if menu.screen == MenuScreen::MainMenu || !duel_session.is_idle() {
+            local_mp_countdown_ticks = 0;
+            last_local_cd_sec = 0;
+        }
         let entered_diff = previous_screen != MenuScreen::DifficultySelect && menu.screen == MenuScreen::DifficultySelect;
         if entered_diff { mark!("DIFFICULTY mid={}", menu.pending_mission_id); }
         if let MenuAction::StartMission(id, diff) = menu_act {
@@ -1946,6 +1952,7 @@ unsafe fn psp_main_inner() {
                                     last_arena_roster = Some(ar);
                                     duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
                                     duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
+                                    duel.set_armor_parts(core::array::from_fn(|i| ar.slots[i].armor));
                                     duel.set_arena_visors(core::array::from_fn(|i| ar.slots[i].visor_color));
                                     hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                                 }
@@ -2223,6 +2230,7 @@ unsafe fn psp_main_inner() {
                             last_arena_roster = Some(ar);
                             duel.set_arena_armor_colors(core::array::from_fn(|i| ar.slots[i].ffa_color));
                             duel.set_arena_helmets(core::array::from_fn(|i| ar.slots[i].helmet));
+                            duel.set_armor_parts(core::array::from_fn(|i| ar.slots[i].armor));
                             duel.set_arena_visors(core::array::from_fn(|i| ar.slots[i].visor_color));
                             hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                         } else {
@@ -2465,7 +2473,8 @@ unsafe fn psp_main_inner() {
         };
         let cutscene_freezes_game = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
         let mp_intermission = world.mp_winner >= 0;
-        let ai_stats = if cutscene_freezes_game || mp_intermission {
+        let mp_countdown = local_mp_countdown_ticks > 0;
+        let ai_stats = if cutscene_freezes_game || mp_intermission || mp_countdown {
             halo_sim::ai::AiStepStats::default()
         } else {
             let sc_bytes = script_loader::loaded_script_bytes();
@@ -2484,7 +2493,18 @@ unsafe fn psp_main_inner() {
             script_loader::loaded_script_bytes(),
             prop_renderer::loaded_prop_placements(),
         );
-        if !cutscene_freezes_game {
+        if mp_countdown {
+            let sec = (local_mp_countdown_ticks + 29) / 30;
+            if sec > 0 && sec != last_local_cd_sec {
+                last_local_cd_sec = sec;
+                audio::play_ui_sfx(4, frame_idx);
+            }
+            local_mp_countdown_ticks -= 1;
+            if local_mp_countdown_ticks == 0 {
+                last_local_cd_sec = 0;
+                audio::play_ui_sfx(5, frame_idx);
+            }
+        } else if !cutscene_freezes_game {
             if !harness_mode && !menu.is_open() && record_input_flag {
                 rec_inp_push(pad_tick);
             }
@@ -2807,12 +2827,16 @@ unsafe fn psp_main_inner() {
                 tile_is_far = [false; 256];
                 active_mission_id = m.id;
                 menu.active_mission_id = m.id;
-                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", _ => "MAP" };
+                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", _ => "MAP" };
+                local_mp_countdown_ticks = if !campaign && !harness_mode { 90 } else { 0 };
+                last_local_cd_sec = 0;
                 trace_step("LOAD_DONE");
                 mission_trace_frames = if TRACE_ENABLED { 3 } else { 0 };
                 None
             };
             if let Some(reason) = failure {
+                local_mp_countdown_ticks = 0;
+                last_local_cd_sec = 0;
                 mark!("LOAD_FAILED mid={} bsp={} reason={}", target_mid, target_bsp, reason);
                 if drained {
                     shared_ptr = ptr::null();
@@ -4679,6 +4703,12 @@ unsafe fn psp_main_inner() {
                     duel.is_arena(),
                     duel.local_seat(),
                 );
+            } else if local_mp_countdown_ticks > 0 {
+                hud::draw_local_countdown_overlay(
+                    local_mp_countdown_ticks,
+                    &menu.profile,
+                    world.mp_config,
+                );
             }
         }
         if !menu.is_open() && select_hold_ticks >= halo_sim::controls::HOLD_TICKS as u16 && world.mp_winner < 0 {
@@ -4696,7 +4726,9 @@ unsafe fn psp_main_inner() {
                     world.script_vm.mission_ticks,
                     if !world.hs_vm.objective_str().is_empty() { world.hs_vm.objective_str() } else { world.script_vm.current_objective_text() },
                 );
-                if menu.screen == MenuScreen::PlayerProfile && !menu.profile_show_stats {
+                if menu.screen == MenuScreen::PlayerProfile && menu.profile_page != halo_menu::ProfilePage::Stats {
+                    use halo_menu::ProfileField::*;
+                    let field = menu.profile_page.fields()[menu.cursor];
                     profile_preview_ticks = profile_preview_ticks.wrapping_add(1);
                     let prev_yaw = 0.35 + (profile_preview_ticks as f32) * 0.024;
                     let prev_phase = (profile_preview_ticks as f32) * (1.0 / 30.0);
@@ -4704,7 +4736,15 @@ unsafe fn psp_main_inner() {
                         menu.profile.ffa_color,
                         menu.profile.helmet,
                         menu.profile.visor_color,
-                        prev_yaw,
+                        menu.profile.armor,
+                        matches!(field, Helmet | Visor | LeftPad | RightPad | Chest | Secondary | Detail),
+                        match field {
+                            LeftPad => -0.86,
+                            RightPad => 0.86,
+                            Chest if menu.profile.armor.chest == 8 => 2.65,
+                            Helmet | Visor | Chest | Secondary | Detail => 0.32,
+                            _ => prev_yaw,
+                        },
                         prev_phase,
                         &mut texture_changes,
                     );

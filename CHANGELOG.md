@@ -19,7 +19,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Fixed Player Profile swatch & compact stats caption spacing so color swatches and the Spartan Preview stats line sit cleanly inside their panel borders.
 
 ### New features:
-- Multiplayer profiles now support independent shoulders, chest plates, three additional helmets and two accent colors. The preview zooms in while editing armor. Existing profiles keep their original gear. Clients and servers need matching revision 18 builds.
+- Player Options groups Callsign, Player Stats and Customize Armor. Multiplayer profiles now support independent slim shoulder pads, three additional helmets and two accent colors. Custom chest plates are disabled. The preview zooms in while editing armor. Existing profiles keep their original gear. Clients and servers need matching revision 18 builds.
 - **Quick Join:** Added one-button Quick Join (`[L]` in Server Browser and `[SQUARE]` on Multiplayer Home) that automatically joins the busiest open compatible server with an installed map.
 - **Vote-to-Kick:** Added majority lobby Vote-to-Kick (`>= active/2 + 1`, requiring 3+ players) with live `[SERVER]` chat notifications and a 60-second IP rejoin cooldown (`Message::VoteKick`, wire tag `18`).
 - **Expanded Lobby Quick-Chat:** Expanded lobby quick-chat presets from 8 to 14 (`READY UP!`, `GG!`, `NICE SHOT!`, `REMATCH?`, `WAIT 1 MIN`, `SWITCH TEAMS?`, `FLAG!`, `ONE MORE!`, `HOLD ON`, `GOOD LUCK!`, `CHANGE MAP?`, `GULCH NEXT?`, `WATCH OUT!`, `THANKS!`) with a scrollable 2-column picker.
@@ -31,6 +31,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Added hot-reloadable `--banlist <path>` IP blocklist support to `halo-server` (supports IPv4/IPv6, blank lines, and `#` comments; reloads automatically without restarting lobbies and immediately kicks newly banned connected clients).
 
 ### Improvements:
+- Added a 3-second pre-match countdown (`MATCH STARTS IN 3..2..1`) to Local Practice matching Online Multiplayer — freezes both the player and AI bots at spawn until `GO!` while playing the authentic Halo CE respawn countdown and spawn sounds.
 - Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds).
 - Updated `README.md` and `docs/HOW_TO_BUILD.md` for the simplified `--cook-only` + prebuilt `EBOOT.PBP` setup flow, Chill Out map requirement, PSP-2000/3000 (`ms0:`), PSP Go (`ef0:`), CategoryLite, and `--banlist` flag.
 - Replaced a live VPS IP literal in `deploy/monitoring/test_halo_metrics_agent.py` with RFC 5737 documentation IP `198.51.100.10`.
