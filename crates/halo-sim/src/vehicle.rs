@@ -133,8 +133,8 @@ const WARTHOG_GROUND_FRICTION: f32 = 0.20;
 const WARTHOG_GROUND_K0: f32 = 0.50;
 const WARTHOG_GROUND_K1: f32 = 0.7071;
 const WARTHOG_AIR_FRICTION: f32 = 0.0030;
-const WARTHOG_MAX_TURN_RAD: f32 = 0.5235988; // 30 deg max 4-wheel counter-steer (tapers gently with speed)
-const WARTHOG_TURN_RATE_TICK: f32 = 0.100; // crisp responsive Halo CE steering feel
+const WARTHOG_MAX_TURN_RAD: f32 = 0.5235988; // 30 deg max 4-wheel counter-steer (tapers smoothly with speed)
+const WARTHOG_TURN_RATE_TICK: f32 = 0.100; // crisp, controllable Halo CE steering on PSP analog nub
 
 struct WarthogMassPoint {
     pos: [f32; 3], // model-origin local space (X=fwd, Y=left, Z=up)
@@ -148,14 +148,14 @@ struct WarthogMassPoint {
 }
 
 /// Exact 15 retail `bloodgulch.map` `warthog.phys` mass points (sum of mass = 5000.0).
-/// Front tires have firmer grip while rear tires stay slightly looser (`fperp = 0.48`) for subtle
-/// classic Halo CE off-road tail-slide feel.
+/// Front tires have planted grip (`fperp = 0.66`) while rear tires stay slightly looser (`0.52`,
+/// dropping to `0.18` on `[X]` handbrake) for controllable Halo CE off-road powerslides.
 const WARTHOG_MASS_POINTS: [WarthogMassPoint; 15] = [
     // [0..4] 4 Powered Tires (front-heavy 612.2 vs rear 306.1, 4-wheel counter-steering!)
-    WarthogMassPoint { pos: [ 0.670,  0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.62, kind: 0, metallic: false }, // FL
-    WarthogMassPoint { pos: [ 0.670, -0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.62, kind: 0, metallic: false }, // FR
-    WarthogMassPoint { pos: [-0.630,  0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.72, fperp: 0.48, kind: 1, metallic: false }, // RL
-    WarthogMassPoint { pos: [-0.630, -0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.72, fperp: 0.48, kind: 1, metallic: false }, // RR
+    WarthogMassPoint { pos: [ 0.670,  0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.66, kind: 0, metallic: false }, // FL
+    WarthogMassPoint { pos: [ 0.670, -0.380, 0.200], radius: 0.260, mass: 612.245, fpar: 1.10, fperp: 0.66, kind: 0, metallic: false }, // FR
+    WarthogMassPoint { pos: [-0.630,  0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.74, fperp: 0.52, kind: 1, metallic: false }, // RL
+    WarthogMassPoint { pos: [-0.630, -0.380, 0.200], radius: 0.260, mass: 306.122, fpar: 0.74, fperp: 0.52, kind: 1, metallic: false }, // RR
     // [4..8] 4 Bumpers (angled off-road approach clearance so hills ride on the 4 tires, while walls/rocks smash solid!)
     WarthogMassPoint { pos: [ 0.848,  0.165, 0.395], radius: 0.260, mass: 204.082, fpar: 1.00, fperp: 1.00, kind: 2, metallic: true  },
     WarthogMassPoint { pos: [ 0.848, -0.165, 0.395], radius: 0.260, mass: 204.082, fpar: 1.00, fperp: 1.00, kind: 2, metallic: true  },
@@ -1695,6 +1695,9 @@ impl World {
             if v.drive_speed < -0.005 {
                 steer_ang = -steer_ang;
             }
+            if steer_ang.abs() < 0.035 {
+                steer_ang *= 0.35;
+            }
             // Speed-sensitive steering: nimble low-speed turns, steady high-speed control (no violent spin-outs)
             let spd_frac = (pre_spd / 6.5).clamp(0.0, 1.0);
             let eff_max_turn = WARTHOG_MAX_TURN_RAD - 0.08 * spd_frac;
@@ -1866,7 +1869,27 @@ impl World {
         if tires_on_ground >= 2 && !flipped_now && v.upending_ticks == 0 {
             let w_roll = dot3(ang_vel, fwd) * 0.88;
             let w_pitch = dot3(ang_vel, left) * 0.84;
-            let w_yaw = dot3(ang_vel, up);
+            // Smart directional yaw stabilization: keeps intentional corners & `[X]` handbrake
+            // powerslides snappy while immediately damping involuntary fishtailing & straight-line wander!
+            let raw_yaw = dot3(ang_vel, up);
+            let counter_spin = is_driven && v.steer_angle.abs() > 0.08 && (raw_yaw * v.steer_angle) < 0.0;
+            let going_straight = !is_driven || v.steer_angle.abs() < 0.14;
+            let yaw_damp = if handbrake && is_driven {
+                1.0
+            } else if counter_spin || going_straight {
+                0.84
+            } else {
+                1.0
+            };
+            let w_yaw = raw_yaw * yaw_damp;
+            // Gentle straight-line side-slip settle when exiting a drift (never fights `[X]` powerslides!)
+            if is_driven && !handbrake && v.steer_angle.abs() < 0.14 {
+                let lat_v = dot3(lin_vel, left);
+                let bleed = lat_v * 0.10;
+                lin_vel[0] -= left[0] * bleed;
+                lin_vel[1] -= left[1] * bleed;
+                lin_vel[2] -= left[2] * bleed;
+            }
             ang_vel = [
                 fwd[0] * w_roll + left[0] * w_pitch + up[0] * w_yaw,
                 fwd[1] * w_roll + left[1] * w_pitch + up[1] * w_yaw,

@@ -128,8 +128,8 @@ unsafe fn set_world_model_material(model_id: u32) {
         14 => (0x00A8_A8A8u32, 13.0f32),
         // Covenant glossy alloy (Elites, Hunters, Ghosts, Banshees, Dropships)
         3 | 7 | 9 | 15 | 16 => (0x00C0_B4CCu32, 15.0f32),
-        // UNSC military steel vehicles (Warthog, Pelican)
-        6 | 8 => (0x008A_9288u32, 11.0f32),
+        // UNSC military steel vehicles (Warthog, Pelican, Scorpion)
+        6 | 8 | 18 => (0x008A_9288u32, 11.0f32),
         // Marines, Grunts, Jackals, Crewmen, Captain, Sgt. Johnson: soft satin sheen (never plastic!)
         _ => (0x0046_4646u32, 6.0f32),
     };
@@ -2043,6 +2043,10 @@ impl SharedAssets {
         let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
         sys::sceGumTranslate(&trans);
         sys::sceGumScale(&scl);
+        // Shared models quantize UVs at 1024 units/tile (`TEXTURE_16BIT` -> `32.0` scale); guarantee it
+        // is always active even if a preceding contact shadow or glow pass temporarily used `1.0`.
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
 
         let mut tris = 0u32;
         let mut depth_masked = false;
@@ -2322,6 +2326,10 @@ impl SharedAssets {
         let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
         sys::sceGumTranslate(&trans);
         sys::sceGumScale(&scl);
+        // Shared models quantize UVs at 1024 units/tile (`TEXTURE_16BIT` -> `32.0` scale); guarantee it
+        // is always active even if a preceding contact shadow or glow pass temporarily used `1.0`.
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
 
         let mut tris = 0u32;
         let mut lit_on = false;
@@ -2504,6 +2512,10 @@ impl SharedAssets {
         let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
         sys::sceGumTranslate(&trans);
         sys::sceGumScale(&scl);
+        // Shared models quantize UVs at 1024 units/tile (`TEXTURE_16BIT` -> `32.0` scale); guarantee it
+        // is always active even if a preceding contact shadow or glow pass temporarily used `1.0`.
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
 
         let mut tris = 0u32;
         for part in parts {
@@ -2906,6 +2918,8 @@ impl SharedAssets {
                     SHADOW_QUAD.as_ptr() as *const c_void,
                 );
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                sys::sceGuTexScale(32.0, 32.0);
+                sys::sceGuTexOffset(0.0, 0.0);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
@@ -4005,6 +4019,8 @@ impl SharedAssets {
                         tris += (wi / 3) as u32;
                     }
                     sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                    sys::sceGuTexScale(32.0, 32.0);
+                    sys::sceGuTexOffset(0.0, 0.0);
                     sys::sceGuDepthMask(0);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                     sys::sceGuDisable(GuState::Blend);
@@ -4055,6 +4071,8 @@ impl SharedAssets {
             }
             if shad_started {
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+                sys::sceGuTexScale(32.0, 32.0);
+                sys::sceGuTexOffset(0.0, 0.0);
                 sys::sceGuDepthMask(0);
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
