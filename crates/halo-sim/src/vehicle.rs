@@ -130,13 +130,14 @@ pub struct Vehicle {
     pub abandoned_ticks: u16,
 }
 
-/// Retail Blood Gulch MP vehicle placements: 2 Warthogs + 2 Ghosts + 2 Scorpions (exact retail Xbox
-/// `bloodgulch.map` `scnr` coordinates) + 2 Banshees (on open retail flank vehicle pads).
+/// Retail Blood Gulch MP vehicle placements: all 8 vehicles placed strictly on exact retail Xbox
+/// `bloodgulch.map` `scnr` open-ground pads (2 Warthogs + 2 Ghosts + 2 Scorpions + 2 Banshees —
+/// every vehicle spawns on open grass beside/behind Red & Blue Base, NEVER on top of base roofs!).
 pub const BLOOD_GULCH_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 8] = [
-    (VehicleKind::Warthog, [88.5, -145.5, 1.06], 2.20),
-    (VehicleKind::Warthog, [49.5, -90.5, 0.34], -0.95),
-    (VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52),
-    (VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54),
+    (VehicleKind::Warthog, [102.31, -144.63, 0.58], 1.90),
+    (VehicleKind::Warthog, [29.14, -90.83, 0.29], -0.85),
+    (VehicleKind::Ghost, [82.22, -153.99, 0.17], 2.01),
+    (VehicleKind::Ghost, [51.11, -89.98, 0.46], -2.11),
     (VehicleKind::Scorpion, [95.46, -174.39, 0.75], 1.61),
     (VehicleKind::Scorpion, [40.38, -63.96, 0.91], -1.61),
     (VehicleKind::Banshee, [104.69, -149.32, 0.35], 1.87),

@@ -239,4 +239,78 @@ fn bloodgulch_real_map_warthog_drives_bounces_and_never_clips() {
     assert!(max_pitch > 0.06, "Blood Gulch terrain must pitch the Warthog chassis naturally! max_pitch={max_pitch:.3}");
     assert!(max_roll < 0.75, "Warthog must lean realistically without rolling uncontrollably! max_roll={max_roll:.3}");
     assert!(air_ticks <= 25, "Warthog must stay planted rather than flying skyward on hills! air_ticks={air_ticks}");
+
+    // Verify ALL 8 Blood Gulch MP vehicles (Warthogs, Ghosts, Scorpions, Banshees) spawn strictly
+    // on open ground — NEVER on top of Red/Blue Base roofs (z >= 1.50) or overlapping each other!
+    let mut vw = World::new([65.0, -118.0, 2.0], 0.0);
+    vw.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+    vw.spawn_bloodgulch_mp_vehicles();
+    for (vi, (kind, sp, _yaw)) in halo_sim::vehicle::BLOOD_GULCH_MP_VEHICLES.iter().enumerate() {
+        let sky_hit = raycast_world([sp[0], sp[1], 12.0], [0.0, 0.0, -1.0], 24.0, col)
+            .expect("Blood Gulch vehicle spawn must have solid ground below");
+        let local_hit = raycast_world([sp[0], sp[1], sp[2] + 0.8], [0.0, 0.0, -1.0], 6.0, col)
+            .expect("Blood Gulch vehicle spawn must hit ground locally");
+        eprintln!(
+            "[BG_VEH {vi}] {kind:?} spawn=({:.2},{:.2},{:.2}) sky_z={:.2} local_z={:.2}",
+            sp[0], sp[1], sp[2], sky_hit.point[2], local_hit.point[2]
+        );
+        assert!(
+            (sky_hit.point[2] - local_hit.point[2]).abs() < 0.08,
+            "Vehicle {vi} ({kind:?}) at {:?} must be under open sky (not under/on roof! sky={:.2} local={:.2})",
+            sp, sky_hit.point[2], local_hit.point[2]
+        );
+        assert!(
+            sky_hit.point[2] < 1.15,
+            "Vehicle {vi} ({kind:?}) at {:?} must spawn on open ground (z<1.15), NOT on a base rooftop (sky_z={:.2})!",
+            sp, sky_hit.point[2]
+        );
+        if *kind == VehicleKind::Ghost {
+            for &(ox, oy) in &[(1.0f32, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let ring_z = raycast_world([sp[0] + ox, sp[1] + oy, 12.0], [0.0, 0.0, -1.0], 24.0, col)
+                    .map(|h| h.point[2])
+                    .unwrap_or(99.0);
+                assert!(
+                    ring_z < 1.15,
+                    "Ghost {vi} perimeter ({:.2},{:.2}) hits high structure/roof z={ring_z:.2}!",
+                    sp[0] + ox, sp[1] + oy
+                );
+            }
+        }
+    }
+    for _ in 0..90 {
+        vw.step_vehicles(ControlValues::default(), col);
+    }
+    for (vi, v) in vw.vehicles.iter().enumerate() {
+        if !v.active {
+            continue;
+        }
+        eprintln!(
+            "[BG_VEH_SETTLED {vi}] {:?} pos=({:.2},{:.2},{:.2}) ground_z={:.2} on_ground={}",
+            v.kind, v.pos[0], v.pos[1], v.pos[2], v.ground_z, v.on_ground
+        );
+        assert!(
+            v.pos[2] < 1.35 && v.pos[2] > -2.0,
+            "Settled Blood Gulch vehicle {vi} ({:?}) must rest on ground (not roof/void), got pos={:?}",
+            v.kind, v.pos
+        );
+        let sp = halo_sim::vehicle::BLOOD_GULCH_MP_VEHICLES[vi].1;
+        let drift = ((v.pos[0] - sp[0]).powi(2) + (v.pos[1] - sp[1]).powi(2)).sqrt();
+        assert!(
+            drift < 1.5,
+            "Parked vehicle {vi} ({:?}) drifted {:.2} wu off spawn {:?}",
+            v.kind, drift, sp
+        );
+    }
+    for i in 0..halo_sim::vehicle::BLOOD_GULCH_MP_VEHICLES.len() {
+        for j in (i + 1)..halo_sim::vehicle::BLOOD_GULCH_MP_VEHICLES.len() {
+            let a = vw.vehicles[i].pos;
+            let b = vw.vehicles[j].pos;
+            let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+            assert!(
+                d >= 3.5,
+                "Blood Gulch vehicles {i} ({:?}) and {j} ({:?}) too close ({d:.2} wu)!",
+                vw.vehicles[i].kind, vw.vehicles[j].kind
+            );
+        }
+    }
 }
