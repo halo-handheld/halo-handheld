@@ -134,7 +134,7 @@ pub struct Info {
     pub map: Map,
     pub players: u8,
     pub capacity: u8,
-    pub team: bool,
+    pub mode: pack_format::campaign::MpMode,
     pub playing: bool,
     pub open: bool,
     pub variant: pack_format::campaign::MpVariant,
@@ -156,15 +156,17 @@ impl Info {
             self.map as u8,
             self.players,
             self.capacity,
-            self.team as u8
+            (self.mode.is_team() as u8)
                 | ((self.playing as u8) << 1)
                 | ((self.open as u8) << 2)
+                | ((self.mode.is_objective() as u8) << 3)
                 | ((self.variant as u8) << 4),
         ]);
         out[21..25].copy_from_slice(&self.minimum.to_wire());
         out[25..29].copy_from_slice(&self.simulation.to_be_bytes());
     }
     fn read(b: &[u8]) -> Option<Self> {
+        use pack_format::campaign::MpMode;
         let variant = pack_format::campaign::MpVariant::from_u8(b.get(20).copied()? >> 4)?;
         if b.len() != INFO
             || !b[..16].iter().all(|c| (32..=126).contains(c))
@@ -172,17 +174,24 @@ impl Info {
             || b[16] as usize >= REGIONS.len()
             || !(2..=6).contains(&b[19])
             || b[18] > b[19]
-            || (b[20] & 0x08) != 0
         {
             return None;
         }
+        let team = b[20] & 1 != 0;
+        let objective = b[20] & 8 != 0;
+        let mode = match (team, objective) {
+            (false, false) => MpMode::SlayerFfa,
+            (true, false) => MpMode::TeamSlayer,
+            (true, true) => MpMode::CaptureTheFlag,
+            (false, true) => MpMode::KingOfTheHill,
+        };
         Some(Self {
             name: b[..16].try_into().ok()?,
             region: b[16],
             map: Map::from_id(b[17])?,
             players: b[18],
             capacity: b[19],
-            team: b[20] & 1 != 0,
+            mode,
             playing: b[20] & 2 != 0,
             open: b[20] & 4 != 0,
             variant,
@@ -345,7 +354,7 @@ mod tests {
             map: Map::BloodGulch,
             players: 2,
             capacity: 6,
-            team: true,
+            mode: pack_format::campaign::MpMode::TeamSlayer,
             variant: MpVariant::Classic,
             playing: true,
             open: true,

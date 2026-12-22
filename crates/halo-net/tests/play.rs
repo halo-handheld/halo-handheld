@@ -432,15 +432,31 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             pickups,
             projectiles,
             vehicles,
+            objective: halo_net::play::objective::ObjectiveState::Ctf {
+                scores: [2, 1],
+                flags: [
+                    halo_net::play::objective::WireFlag {
+                        state: halo_net::play::objective::FLAG_CARRIED,
+                        carrier_or_reset: 3,
+                        pos: [95.69, -159.45, -0.10],
+                    },
+                    halo_net::play::objective::WireFlag {
+                        state: halo_net::play::objective::FLAG_DROPPED,
+                        carrier_or_reset: 22,
+                        pos: [40.25, -79.125, 0.0],
+                    },
+                ],
+            },
             effects,
         },
     };
     let wire = snap.encode(host, &mut buf).unwrap();
-    assert!(wire.len() <= MAX_BYTES, "worst-case 6p+4v snapshot exceeded 1200 B: {}", wire.len());
+    assert!(wire.len() <= MAX_BYTES, "worst-case 6p+4v+ctf snapshot exceeded 1200 B: {}", wire.len());
     let decoded = Packet::decode(guest, wire).expect("valid 6p arena snapshot must decode");
-    let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, vehicles: dec_veh, .. } = decoded.body else {
+    let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, vehicles: dec_veh, objective: dec_obj, .. } = decoded.body else {
         panic!("expected ArenaSnapshot");
     };
+    assert!(matches!(dec_obj, halo_net::play::objective::ObjectiveState::Ctf { scores: [2, 1], .. }));
     assert_eq!((local_seat, player_count, bot_mask), (2, 6, 0b10_0000));
     assert_eq!(pings, [24, 65, 112, 240, 1000, u16::MAX]);
     assert_eq!(event.kind, halo_net::play::ARENA_EVENT_LEFT_BOT);
@@ -522,6 +538,7 @@ fn arena_snapshot_accepts_jip_reused_seat_with_deaths_below_kills() {
             pickups: Pickups::default(),
             projectiles: ArenaProjectiles::default(),
             vehicles: halo_net::play::vehicles::ArenaVehicles::default(),
+            objective: halo_net::play::objective::ObjectiveState::None,
             effects: halo_net::play::effects::Effects::default(),
         },
     };

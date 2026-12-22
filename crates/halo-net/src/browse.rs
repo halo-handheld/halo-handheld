@@ -267,7 +267,7 @@ mod tests {
             map: Map::BattleCreek,
             players: 0,
             capacity: 2,
-            team: false,
+            mode: pack_format::campaign::MpMode::SlayerFfa,
             variant: pack_format::campaign::MpVariant::Classic,
             playing: false,
             open: true,
@@ -346,7 +346,7 @@ mod tests {
         scan.saved = Some(server);
         let open = Info {
             name: *b"FOOTHILLS       ", region: 1, map: Map::BattleCreek,
-            players: 1, capacity: 2, team: false, variant: pack_format::campaign::MpVariant::Classic, playing: false, open: true,
+            players: 1, capacity: 2, mode: pack_format::campaign::MpMode::SlayerFfa, variant: pack_format::campaign::MpVariant::Classic, playing: false, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
         };
         let mut buf = [0; MAX_PACKET];
@@ -390,7 +390,7 @@ mod tests {
             map: Map::BattleCreek,
             players: 1,
             capacity: 6,
-            team: false,
+            mode: pack_format::campaign::MpMode::SlayerFfa,
             variant: pack_format::campaign::MpVariant::Classic,
             playing: false,
             open: true,

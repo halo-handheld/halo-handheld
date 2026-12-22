@@ -2053,13 +2053,13 @@ unsafe fn psp_main_inner() {
                             let pb = &dw.bipeds[local_seat.min(halo_sim::MAX_BIPEDS - 1)];
                             let won = menu.lobby().is_some_and(|r| {
                                 if let Some(cs) = r.carnage() {
-                                    if r.rules().mode == pack_format::campaign::MpMode::TeamSlayer {
+                                    if r.rules().mode.is_team() {
                                         cs.winner == cs.team(local_seat)
                                     } else {
                                         cs.winner as usize == local_seat
                                     }
                                 } else if let Some(ar) = r.arena_roster() {
-                                    if r.rules().mode == pack_format::campaign::MpMode::TeamSlayer {
+                                    if r.rules().mode.is_team() {
                                         ar.last_winner == ar.team(local_seat)
                                     } else {
                                         ar.last_winner as usize == local_seat
@@ -2563,7 +2563,7 @@ unsafe fn psp_main_inner() {
                 && pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
             {
                 let pb = &world.bipeds[world.player_index];
-                let won = if world.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
+                let won = if world.mp_config.mode.is_team() {
                     world.mp_winner as u8 == pb.team
                 } else {
                     world.mp_winner as usize == world.player_index
@@ -4594,6 +4594,13 @@ unsafe fn psp_main_inner() {
                 }
             }
 
+            // Wave 3: 3D CTF Flags + Base Halos & 3D King of the Hill Perimeter Ring
+            if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+                && world.mp_config.mode.is_objective()
+            {
+                triangles_drawn += models::draw_mp_objectives_3d(world);
+            }
+
             // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
             if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active && !world.hs_vm.player_in_cryotube && cam_pos[2] > -2.0 {
                 let sun_dot = sun_dir_world[0] * fwd[0] + sun_dir_world[1] * fwd[1] + sun_dir_world[2] * fwd[2];
@@ -4616,6 +4623,8 @@ unsafe fn psp_main_inner() {
             let tris_before_fp = triangles_drawn;
             if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
+            } else if let Some(carried_ft) = world.mp_objective.is_carrying_flag(world.player_index) {
+                triangles_drawn += models::draw_fp_flag_viewmodel(carried_ft, world.tick_count, player.melee_cooldown);
             } else {
                 static mut FP_LM_SMOOTH: [f32; 3] = [0.75, 0.75, 0.78];
                 if let Some(lm) = fp_lm_sample {

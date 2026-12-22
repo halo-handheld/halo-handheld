@@ -359,7 +359,7 @@ impl Driver for NetworkDuel<'_> {
             }
             (Seat::Guest, phase, Body::ArenaSnapshot {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                pings, event, local, remotes, pickups, projectiles, vehicles, effects,
+                pings, event, local, remotes, pickups, projectiles, vehicles, objective, effects,
             }) => {
                 let jip_first = phase == PlayPhase::Waiting && self.dedicated;
                 let first = jip_first || (matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged);
@@ -432,7 +432,7 @@ impl Driver for NetworkDuel<'_> {
                         }
                     }
                 }
-                if !projectiles.valid() || !vehicles.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
+                if !projectiles.valid() || !vehicles.valid() || !objective.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
                     return;
                 }
                 if !first {
@@ -496,6 +496,7 @@ impl Driver for NetworkDuel<'_> {
                 self.flights.restore_arena(self.duel.world, tick, &projectiles);
                 self.duel.world.restore_arena_vehicles(&vehicles);
                 self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
+                self.duel.world.apply_wire_objective(first, objective);
                 for event in effects.unseen(&mut self.last_effect) {
                     self.duel.world.replay_impact(event);
                 }
@@ -909,14 +910,30 @@ impl NetworkDuel<'_> {
             kills[i] = self.duel.world.bipeds[i].kills;
             deaths[i] = self.duel.world.bipeds[i].deaths;
         }
-        let Some(res) = ArenaRoundResult::from_totals(
-            self.ticket,
-            self.world().tick_count,
-            n as u8,
-            self.arena_team_mask,
-            kills,
-            deaths,
-        ) else {
+        let Some(res) = (if self.ticket.rules.mode.is_objective() {
+            let winner = self.duel.world.mp_winner;
+            if winner >= 0 {
+                ArenaRoundResult::from_objective(
+                    self.ticket,
+                    self.world().tick_count,
+                    n as u8,
+                    winner as u8,
+                    kills,
+                    deaths,
+                )
+            } else {
+                None
+            }
+        } else {
+            ArenaRoundResult::from_totals(
+                self.ticket,
+                self.world().tick_count,
+                n as u8,
+                self.arena_team_mask,
+                kills,
+                deaths,
+            )
+        }) else {
             return false;
         };
         self.duel.world.mp_winner = res.winner as i8;
@@ -1832,6 +1849,7 @@ impl Duel<'_> {
             pickups: self.items.snapshot(self.world()),
             projectiles: projectiles::snapshot_arena(self.world(), self.player_count)?,
             vehicles: self.world().snapshot_arena_vehicles(),
+            objective: self.world().mp_objective.to_wire(self.world().mp_config.mode, self.player_count),
             effects: self.effects,
         })
     }

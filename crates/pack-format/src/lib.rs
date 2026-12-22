@@ -1447,10 +1447,23 @@ pub enum SoundId {
     HitmarkerKill = 67,
     /// Retail Halo CE chime for skill medals without voice lines (`sound\sfx\ui\hill_move`).
     MedalChime = 68,
+    /// Retail Halo CE Jeff Steitzer CTF & King of the Hill announcer lines (`sound\dialog\multiplayer1\*`).
+    AnnCtf = 69,
+    AnnFlagTakenRed = 70,
+    AnnFlagTakenBlue = 71,
+    AnnFlagReturnedRed = 72,
+    AnnFlagReturnedBlue = 73,
+    AnnRedScore = 74,
+    AnnBlueScore = 75,
+    AnnFlagDropped = 76,
+    AnnKoth = 77,
+    AnnHillControlled = 78,
+    AnnHillContested = 79,
+    AnnHillMoved = 80,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 69;
+    pub const COUNT: usize = 81;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1523,6 +1536,18 @@ impl SoundId {
             66 => Some(Self::MatchCountdownEnd),
             67 => Some(Self::HitmarkerKill),
             68 => Some(Self::MedalChime),
+            69 => Some(Self::AnnCtf),
+            70 => Some(Self::AnnFlagTakenRed),
+            71 => Some(Self::AnnFlagTakenBlue),
+            72 => Some(Self::AnnFlagReturnedRed),
+            73 => Some(Self::AnnFlagReturnedBlue),
+            74 => Some(Self::AnnRedScore),
+            75 => Some(Self::AnnBlueScore),
+            76 => Some(Self::AnnFlagDropped),
+            77 => Some(Self::AnnKoth),
+            78 => Some(Self::AnnHillControlled),
+            79 => Some(Self::AnnHillContested),
+            80 => Some(Self::AnnHillMoved),
             _ => None,
         }
     }
@@ -1538,7 +1563,17 @@ impl SoundId {
             | Self::AnnKilltacular
             | Self::AnnKillingSpree
             | Self::AnnRunningRiot
-            | Self::AnnGameOver => SoundClass::Dialogue,
+            | Self::AnnGameOver
+            | Self::AnnCtf
+            | Self::AnnFlagTakenRed
+            | Self::AnnFlagTakenBlue
+            | Self::AnnFlagReturnedRed
+            | Self::AnnFlagReturnedBlue
+            | Self::AnnRedScore
+            | Self::AnnBlueScore
+            | Self::AnnKoth
+            | Self::AnnHillControlled
+            | Self::AnnHillContested => SoundClass::Dialogue,
             Self::MusicLoop => SoundClass::Music,
             Self::AssaultRifleFire
             | Self::AssaultRifleDryFire
@@ -1565,7 +1600,9 @@ impl SoundId {
             | Self::MatchCountdown
             | Self::MatchCountdownEnd
             | Self::HitmarkerKill
-            | Self::MedalChime => SoundClass::UiShield,
+            | Self::MedalChime
+            | Self::AnnFlagDropped
+            | Self::AnnHillMoved => SoundClass::UiShield,
             Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
             Self::WarthogEngine
             | Self::WarthogEnter

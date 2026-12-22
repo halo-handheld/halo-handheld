@@ -14,6 +14,7 @@ mod impacts;
 pub mod motion;
 use halo_net::play::effects::{Effects, Kind as ImpactKind};
 pub mod multiplayer;
+pub mod objective;
 pub mod props;
 pub mod script;
 pub mod vehicle;
@@ -1205,6 +1206,7 @@ pub struct World {
     pub blood_decal_cursor: usize,
     /// Multiplayer Slayer setup, team scores, winner state & bot respawn timers.
     pub mp_config: pack_format::campaign::MpMatchConfig,
+    pub mp_objective: objective::MpObjectiveState,
     pub mp_scores: [u16; 2],
     pub mp_winner: i8,
     pub mp_pings: [u16; halo_net::play::MAX_PLAYERS],
@@ -1335,6 +1337,7 @@ impl World {
             *bd = Decal::EMPTY;
         }
         w.mp_config = pack_format::campaign::MpMatchConfig::DEFAULT;
+        w.mp_objective = objective::MpObjectiveState::EMPTY;
         w.mp_scores = [0; 2];
         w.mp_winner = -1;
         w.mp_pings = [u16::MAX; halo_net::play::MAX_PLAYERS];
@@ -1431,6 +1434,7 @@ impl World {
             blood_decals: [Decal::EMPTY; MAX_BLOOD_DECALS],
             blood_decal_cursor: 0,
             mp_config: pack_format::campaign::MpMatchConfig::DEFAULT,
+            mp_objective: objective::MpObjectiveState::EMPTY,
             mp_scores: [0; 2],
             mp_winner: -1,
             mp_pings: [u16::MAX; halo_net::play::MAX_PLAYERS],
@@ -1769,15 +1773,16 @@ impl World {
         self.announcer_queue = [0; 4];
         self.announcer_q_len = 0;
         self.announcer_cd_ticks = 16;
-        let start_voice = if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
-            pack_format::SoundId::AnnTeamSlayer
-        } else {
-            pack_format::SoundId::AnnSlayer
+        let start_voice = match self.mp_config.mode {
+            pack_format::campaign::MpMode::TeamSlayer => pack_format::SoundId::AnnTeamSlayer,
+            pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
+            pack_format::campaign::MpMode::KingOfTheHill => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
     }
 
-    /// Queue Halo CE's opening match voiceover ("Slayer" or "Team Slayer") for online MP rounds.
+    /// Queue Halo CE's opening match voiceover ("Slayer" / "Team Slayer" / "CTF" / "King of the Hill") for online MP rounds.
     pub fn announce_mp_match_start(&mut self) {
         self.mp_multikill_count = 0;
         self.mp_multikill_timer = 0;
@@ -1786,10 +1791,11 @@ impl World {
         self.announcer_queue = [0; 4];
         self.announcer_q_len = 0;
         self.announcer_cd_ticks = 12;
-        let start_voice = if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
-            pack_format::SoundId::AnnTeamSlayer
-        } else {
-            pack_format::SoundId::AnnSlayer
+        let start_voice = match self.mp_config.mode {
+            pack_format::campaign::MpMode::TeamSlayer => pack_format::SoundId::AnnTeamSlayer,
+            pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
+            pack_format::campaign::MpMode::KingOfTheHill => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
     }
@@ -2029,7 +2035,7 @@ impl World {
                         }
                     }
                 }
-                if is_mp && self.mp_winner < 0 {
+                if is_mp && self.mp_winner < 0 && !self.mp_config.mode.is_objective() {
                     let mut won = false;
                     if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
                         let ts = (killer_team as usize).min(1);
@@ -2902,13 +2908,18 @@ impl World {
                 cv.melee || cv.crouch,
             );
             let unarmed = self.fp_weapon.unarmed;
+            let carrying_flag_before = self.mp_objective.is_carrying_flag(pi).is_some();
+            if carrying_flag_before && cv.change_weapon {
+                self.drop_carried_flag(pi, Some(col));
+            }
+            let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
             let b = &mut self.bipeds[pi];
-            if unarmed {
+            if unarmed || carrying_flag {
                 b.scoped = false;
                 b.zoom_level = 0;
             }
 
-            let swapped_weapons = (cv.change_weapon && !unarmed).then(|| b.change_slot());
+            let swapped_weapons = (cv.change_weapon && !unarmed && !carrying_flag_before).then(|| b.change_slot());
             // Authentic Halo CE multi-stage scope zoom (never available while unarmed in Cryo Bay!):
             // - SRS99C-S2 AM Sniper Rifle: 1x (0) -> 2x (1) -> 10x (2) -> 1x (0)
             // - M6D Pistol: 1x (0) -> 2x (1) -> 1x (0)
@@ -2945,11 +2956,15 @@ impl World {
                 self.fp_weapon.on_weapon_swap(old, new);
             }
             let eye = self.bipeds[pi].eye_pos();
-            let aim_dir = self.player_ranged(pi, cv, col, (sy, cy), None, multiplayer::Targets::default()).aim_dir;
+            let mut ranged_cv = cv;
+            if carrying_flag {
+                ranged_cv.fire = false;
+            }
+            let aim_dir = self.player_ranged(pi, ranged_cv, col, (sy, cy), None, multiplayer::Targets::default()).aim_dir;
 
             self.player_grenade(pi, cv, eye, col, true);
 
-            if cv.melee { self.player_melee(pi, eye, aim_dir, col); }
+            if cv.melee || (carrying_flag && cv.fire) { self.player_melee(pi, eye, aim_dir, col); }
         }
 
         self.integrate_world(col, Some(cv), [false; halo_net::play::MAX_PLAYERS], None, multiplayer::BulletTargets::default());
@@ -3897,7 +3912,8 @@ impl World {
                         _ => 80.0,
                     };
                     let is_backsmack = back_dot > 0.45 && self.ai[ti].actor_kind != ai::ACTOR_HUNTER;
-                    let dmg = if is_backsmack {
+                    let is_flag_bash = self.mp_objective.is_carrying_flag(pi).is_some();
+                    let dmg = if is_backsmack || is_flag_bash {
                         (ps + ph + 25.0).max(250.0)
                     } else {
                         base_dmg
@@ -5711,6 +5727,7 @@ impl World {
             }
         }
         self.apply_mp_variant_pickups();
+        self.init_mp_objective();
     }
 
     /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
@@ -5736,7 +5753,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -5881,7 +5898,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -6024,7 +6041,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -6263,7 +6280,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -6387,7 +6404,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -6510,7 +6527,7 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let cfg = self.mp_config;
-        let is_ffa = cfg.mode == pack_format::campaign::MpMode::SlayerFfa;
+        let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
@@ -6952,6 +6969,10 @@ impl World {
             } else {
                 self.restart_mp_round();
             }
+            return;
+        }
+        self.step_mp_objective(MAX_BIPEDS, u64::MAX, col);
+        if self.mp_winner >= 0 {
             return;
         }
         // 100% retail `bloodgulch.map` & `beavercreek.map` `player_starting_locations` (`(pos, yaw)`)
@@ -14020,5 +14041,105 @@ mod tier2_opence_parity_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave3_ctf_and_koth_full_lifecycle_and_wire_roundtrip() {
+        use pack_format::campaign::{MpMode, BLOOD_GULCH_MISSION_ID};
+        use halo_net::play::objective::{FLAG_AT_BASE, FLAG_CARRIED, FLAG_DROPPED, HILL_CONTESTED, HILL_NEUTRAL};
+
+        // --- 1. Capture the Flag on Blood Gulch ---
+        let mut w = World::new([0.0; 3], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::CaptureTheFlag;
+        w.mp_config.score_limit = 3;
+        w.mp_config.team1_bots = 1;
+        w.mp_config.team2_bots = 1;
+        let _ = w.spawn_bloodgulch_bots();
+        let bases = objective::ctf_flag_bases(BLOOD_GULCH_MISSION_ID);
+        assert_eq!(w.mp_objective.flags[0].state, FLAG_AT_BASE);
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_AT_BASE);
+
+        // Player (team 0 = Red) moves onto Blue flag base -> picks up Blue flag!
+        w.bipeds[0].pos = bases[1];
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_CARRIED);
+        assert_eq!(w.mp_objective.flags[1].carrier, 0);
+        assert_eq!(w.mp_objective.is_carrying_flag(0), Some(1));
+
+        // Carrying flag grants authentic 1-hit lethal flag melee bash against full-shielded enemy!
+        let blue_bot = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
+        w.bipeds[0].pos = [50.0, -100.0, 0.0];
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = 0.0;
+        w.bipeds[blue_bot].pos = [50.9, -100.0, 0.0];
+        w.bipeds[blue_bot].shield = 75.0;
+        w.bipeds[blue_bot].health = 75.0;
+        w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], CollisionWorld::from_flat(&[]));
+        assert!(w.bipeds[blue_bot].health <= 0.0, "CTF flag melee bash must 1-shot kill full-shielded Spartan!");
+
+        // Manual drop -> FLAG_DROPPED, then friendly Blue bot touch -> instant return to base!
+        assert!(w.drop_carried_flag(0, None));
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_DROPPED);
+        w.bipeds[blue_bot].health = 75.0;
+        w.bipeds[blue_bot].pos = w.mp_objective.flags[1].pos;
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_objective.flags[1].state, FLAG_AT_BASE, "Friendly touch must return dropped flag immediately");
+
+        // Capture 3 times -> Red wins CTF!
+        w.bipeds[blue_bot].pos = [10.0, 10.0, 0.0];
+        for cap in 1..=3u16 {
+            w.bipeds[0].pos = bases[1];
+            w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+            assert_eq!(w.mp_objective.flags[1].state, FLAG_CARRIED);
+            w.bipeds[0].pos = bases[0];
+            w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+            assert_eq!(w.mp_objective.ctf_scores[0], cap);
+            assert_eq!(w.mp_objective.flags[1].state, FLAG_AT_BASE);
+        }
+        assert_eq!(w.mp_winner, 0, "Red team must win CTF at 3 captures");
+
+        // Wire round-trip to client replica
+        let wire = w.mp_objective.to_wire(MpMode::CaptureTheFlag, 4);
+        let mut client = World::new([0.0; 3], 0.0);
+        client.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        client.mp_config.mode = MpMode::CaptureTheFlag;
+        client.mp_config.score_limit = 3;
+        client.apply_wire_objective(false, wire);
+        assert_eq!(client.mp_objective.ctf_scores, [3, 0]);
+        assert_eq!(client.mp_winner, 0);
+
+        // --- 2. King of the Hill on Blood Gulch ---
+        let mut k = World::new([0.0; 3], 0.0);
+        k.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        k.mp_config.mode = MpMode::KingOfTheHill;
+        k.mp_config.score_limit = 60;
+        k.mp_config.team1_bots = 1;
+        k.mp_config.team2_bots = 0;
+        let _ = k.spawn_bloodgulch_bots();
+        let (h0, _r0) = k.mp_objective.active_hill(BLOOD_GULCH_MISSION_ID);
+        assert_eq!(k.mp_objective.hill_owner, HILL_NEUTRAL);
+
+        // Sole player stands in hill for 90 ticks (3 seconds) -> +3 hill seconds
+        k.bipeds[0].pos = h0;
+        k.bipeds[1].pos = [0.0, 0.0, 0.0];
+        for _ in 0..90 {
+            k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        }
+        assert_eq!(k.mp_objective.hill_owner, 0);
+        assert_eq!(k.mp_objective.hill_seconds[0], 3);
+
+        // Enemy enters same hill -> CONTESTED, scoring pauses!
+        k.bipeds[1].pos = h0;
+        for _ in 0..60 {
+            k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        }
+        assert_eq!(k.mp_objective.hill_owner, HILL_CONTESTED);
+        assert_eq!(k.mp_objective.hill_seconds[0], 3, "Contested hill must pause scoring");
+
+        // Hill rotation after 1800 ticks advances hill_index!
+        k.mp_objective.hill_move_ticks = 1;
+        k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(k.mp_objective.hill_index, 1, "Hill must rotate cleanly to next retail zone");
     }
 }

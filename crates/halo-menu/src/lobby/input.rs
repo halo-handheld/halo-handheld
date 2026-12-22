@@ -4,7 +4,7 @@
 use super::{Block, Bots, ChatText, Launch, Lobby, Manifest, Rules, Seat, LOBBY_CHAT_PRESETS};
 use crate::MenuPad;
 use halo_sim::controls::btn;
-use pack_format::campaign::{Difficulty, MpMode};
+use pack_format::campaign::Difficulty;
 use pack_format::InputTick;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,13 +149,13 @@ impl Controller {
             },
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Carnage | Page::Chat | Page::Kick => &[Back],
-            Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
+            Page::Rules => match (self.seat, self.draft.bots, self.draft.mode.is_team()) {
                 (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Apply, Back],
-                (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Variant, Score, Bots, Difficulty, Apply, Back],
-                (Seat::Host, _, _) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Apply, Back],
+                (Seat::Host, _, true) => &[Map, Mode, Variant, Score, Bots, Difficulty, Apply, Back],
+                (Seat::Host, _, false) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Apply, Back],
                 (Seat::Guest, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Back],
-                (Seat::Guest, _, MpMode::TeamSlayer) => &[Map, Mode, Variant, Score, Bots, Difficulty, Back],
-                (Seat::Guest, _, _) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Back],
+                (Seat::Guest, _, true) => &[Map, Mode, Variant, Score, Bots, Difficulty, Back],
+                (Seat::Guest, _, false) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Back],
             },
         }
     }
@@ -198,7 +198,7 @@ impl Controller {
     pub fn update(&mut self, room: &mut Lobby, input: InputTick) -> Effect {
         let is_arena = room.arena_roster().is_some();
         let can_switch = self.seat == Seat::Guest
-            && room.rules().mode == MpMode::TeamSlayer
+            && room.rules().mode.is_team()
             && room.arena_roster().is_some_and(|ar| !ar.in_progress);
         let vote_active = self.seat == Seat::Guest
             && room.map_vote().is_some_and(|v| v.seconds_left > 0);
@@ -487,16 +487,21 @@ fn adjust(rules: &mut Rules, row: Row, left: bool) {
             rules.map = rules.map.other();
         }
         Row::Mode => {
-            rules.mode = rules.mode.toggle();
-            if let (MpMode::TeamSlayer, Bots::One(d)) = (rules.mode, rules.bots) {
-                rules.bots = Bots::Two(d);
+            rules.mode = if left { rules.mode.prev() } else { rules.mode.next() };
+            if !rules.mode.valid_score_limit(rules.score_limit) {
+                rules.score_limit = rules.mode.default_score_limit();
+            }
+            if rules.mode.is_team() {
+                if let Bots::One(d) = rules.bots {
+                    rules.bots = Bots::Two(d);
+                }
             }
         }
         Row::Variant => {
             rules.variant = if left { rules.variant.prev() } else { rules.variant.next() };
         }
         Row::Score => {
-            let limits = [15, 25, 50];
+            let limits = rules.mode.score_limits();
             let i = limits.iter().position(|&n| n == rules.score_limit).unwrap_or(0);
             rules.score_limit = limits[(i + if left { 2 } else { 1 }) % 3];
         }

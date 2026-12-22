@@ -2,7 +2,7 @@
 use super::{protocol::Refusal, Bots, Rules};
 use pack_format::campaign::{
     BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
-    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, WIZARD_MISSION_ID, MpMode, PlayerProfile,
+    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, WIZARD_MISSION_ID, PlayerProfile,
 };
 
 /// Public release phase for version stamping and ordered update checks.
@@ -258,7 +258,7 @@ impl Capabilities {
     pub const ALL: Self = Self { team_slayer: true, bots: true };
 
     pub fn supports(self, rules: Rules) -> bool {
-        (rules.mode != MpMode::TeamSlayer || self.team_slayer)
+        (!rules.mode.is_team() || self.team_slayer)
             && (rules.bots == Bots::Off || self.bots)
     }
 }

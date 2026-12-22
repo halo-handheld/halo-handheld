@@ -2360,7 +2360,9 @@ impl World {
                                     }
                                 }
                             }
-                            if let Some(hp) = hunt_pt {
+                            if let Some(obj_pt) = self.mp_objective_bot_goal(idx) {
+                                Some(obj_pt)
+                            } else if let Some(hp) = hunt_pt {
                                 Some(hp)
                             } else if let Some(cp) = mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp) {
                                 if dist_sq_3(my_pos, cp) < 3.5 * 3.5 {

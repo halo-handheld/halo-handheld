@@ -342,7 +342,7 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     for i in 0..7 {
         let info = Info {
             name: *b"WWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
-            players: 5, capacity: 6, team: true, variant: pack_format::campaign::MpVariant::Classic, playing: true, open: true,
+            players: 5, capacity: 6, mode: pack_format::campaign::MpMode::TeamSlayer, variant: pack_format::campaign::MpVariant::Classic, playing: true, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
         };
         let addr = format!("192.168.100.200:{}",65535-i).parse().unwrap();
@@ -401,7 +401,7 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
         map: Map::BattleCreek,
         players: 2,
         capacity: 6,
-        team: false,
+        mode: pack_format::campaign::MpMode::SlayerFfa,
         variant: pack_format::campaign::MpVariant::Classic,
         playing: false,
         open: true,

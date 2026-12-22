@@ -410,19 +410,97 @@ impl Difficulty {
 pub enum MpMode {
     TeamSlayer = 0,
     SlayerFfa = 1,
+    CaptureTheFlag = 2,
+    KingOfTheHill = 3,
 }
 
 impl MpMode {
+    pub const ALL: [Self; 4] = [
+        Self::SlayerFfa,
+        Self::TeamSlayer,
+        Self::CaptureTheFlag,
+        Self::KingOfTheHill,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::TeamSlayer => "TEAM SLAYER",
             Self::SlayerFfa => "SLAYER (FFA)",
+            Self::CaptureTheFlag => "CAPTURE THE FLAG",
+            Self::KingOfTheHill => "KING OF THE HILL",
         }
     }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::TeamSlayer => "TEAM SLAYER",
+            Self::SlayerFfa => "SLAYER",
+            Self::CaptureTheFlag => "CTF",
+            Self::KingOfTheHill => "KING OF HILL",
+        }
+    }
+
+    pub const fn is_team(self) -> bool {
+        matches!(self, Self::TeamSlayer | Self::CaptureTheFlag)
+    }
+
+    pub const fn is_objective(self) -> bool {
+        matches!(self, Self::CaptureTheFlag | Self::KingOfTheHill)
+    }
+
+    pub const fn score_limits(self) -> [u16; 3] {
+        match self {
+            Self::SlayerFfa | Self::TeamSlayer => [15, 25, 50],
+            Self::CaptureTheFlag => [3, 5, 10],
+            Self::KingOfTheHill => [60, 120, 180],
+        }
+    }
+
+    pub const fn default_score_limit(self) -> u16 {
+        match self {
+            Self::SlayerFfa | Self::TeamSlayer => 25,
+            Self::CaptureTheFlag => 3,
+            Self::KingOfTheHill => 60,
+        }
+    }
+
+    pub const fn score_unit(self) -> &'static str {
+        match self {
+            Self::SlayerFfa | Self::TeamSlayer => "KILLS",
+            Self::CaptureTheFlag => "CAPTURES",
+            Self::KingOfTheHill => "SECS",
+        }
+    }
+
+    pub const fn valid_score_limit(self, limit: u16) -> bool {
+        let [a, b, c] = self.score_limits();
+        limit == a || limit == b || limit == c
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SlayerFfa => Self::TeamSlayer,
+            Self::TeamSlayer => Self::CaptureTheFlag,
+            Self::CaptureTheFlag => Self::KingOfTheHill,
+            Self::KingOfTheHill => Self::SlayerFfa,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::SlayerFfa => Self::KingOfTheHill,
+            Self::TeamSlayer => Self::SlayerFfa,
+            Self::CaptureTheFlag => Self::TeamSlayer,
+            Self::KingOfTheHill => Self::CaptureTheFlag,
+        }
+    }
+
     pub const fn toggle(self) -> Self {
         match self {
             Self::TeamSlayer => Self::SlayerFfa,
             Self::SlayerFfa => Self::TeamSlayer,
+            Self::CaptureTheFlag => Self::KingOfTheHill,
+            Self::KingOfTheHill => Self::SlayerFfa,
         }
     }
 
@@ -430,6 +508,8 @@ impl MpMode {
     pub const fn hud_icon(self) -> crate::hud_pack::HudSpriteId {
         match self {
             Self::TeamSlayer | Self::SlayerFfa => crate::hud_pack::HudSpriteId::MpIconSlayer,
+            Self::CaptureTheFlag => crate::hud_pack::HudSpriteId::MpIconCtf,
+            Self::KingOfTheHill => crate::hud_pack::HudSpriteId::MpIconKoth,
         }
     }
 }

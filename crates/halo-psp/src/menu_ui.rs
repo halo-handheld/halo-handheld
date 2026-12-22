@@ -570,7 +570,7 @@ pub unsafe fn draw_menu(
             }
         }
         MenuScreen::MultiplayerSetup => {
-            use pack_format::campaign::{MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES, MpMode};
+            use pack_format::campaign::{MP_COLOR_ABGR, MP_COLOR_COUNT, MP_COLOR_NAMES};
             let pm = mission_by_id(menu.pending_mission_id);
             let cfg = menu.mp_config;
             draw_screen_header("MULTIPLAYER MATCH SETUP");
@@ -585,7 +585,7 @@ pub unsafe fn draw_menu(
 
             let c1_idx = (cfg.team1_color as usize) % MP_COLOR_COUNT;
             let c2_idx = (cfg.team2_color as usize) % MP_COLOR_COUNT;
-            let is_ffa = cfg.mode == MpMode::SlayerFfa;
+            let is_ffa = !cfg.mode.is_team();
 
             // Color preview swatches on rows 7 & 8
             begin_2d();
@@ -593,12 +593,12 @@ pub unsafe fn draw_menu(
             draw_rect(352, 63 + 8 * 15 + 1, 368, 63 + 8 * 15 + 10, MP_COLOR_ABGR[c2_idx]);
             end_2d();
 
-            let mut r0 = StackBuf::<40>::new();
+            let mut r0 = StackBuf::<44>::new();
             let _ = write!(r0, "GAME MODE:      < {} >", cfg.mode.name());
             let mut r1 = StackBuf::<44>::new();
             let _ = write!(r1, "VARIANT:        < {} >", cfg.variant.name());
-            let mut r2 = StackBuf::<40>::new();
-            let _ = write!(r2, "SCORE LIMIT:    < {} KILLS >", cfg.score_limit);
+            let mut r2 = StackBuf::<44>::new();
+            let _ = write!(r2, "SCORE LIMIT:    < {} {} >", cfg.score_limit, cfg.mode.score_unit());
             let mut r3 = StackBuf::<40>::new();
             let _ = write!(r3, "BOT SKILL:      < {} >", menu.selected_difficulty.name());
             let mut r4 = StackBuf::<44>::new();

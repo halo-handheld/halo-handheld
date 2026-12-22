@@ -113,6 +113,18 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::MatchCountdownEnd => (&[r"sound\sfx\ui\player_respawn", r"sound\sfx\ui\countdown_timer_end"], false, false),
         SoundId::HitmarkerKill => (&[r"sound\sfx\ui\forward", r"sound\sfx\ui\pickup_dbl_time"], false, false),
         SoundId::MedalChime => (&[r"sound\sfx\ui\hill_move", r"sound\sfx\ui\pickup_dbl_time", r"sound\sfx\ui\forward"], false, false),
+        SoundId::AnnCtf => (&[r"sound\dialog\multiplayer1\capture_the_flag"], false, false),
+        SoundId::AnnFlagTakenRed => (&[r"sound\dialog\multiplayer1\red_team_has_the_flag"], false, false),
+        SoundId::AnnFlagTakenBlue => (&[r"sound\dialog\multiplayer1\blue_team_has_the_flag"], false, false),
+        SoundId::AnnFlagReturnedRed => (&[r"sound\dialog\multiplayer1\red_team_flag_returned"], false, false),
+        SoundId::AnnFlagReturnedBlue => (&[r"sound\dialog\multiplayer1\blue_team_flag_returned"], false, false),
+        SoundId::AnnRedScore => (&[r"sound\dialog\multiplayer1\red_team_score"], false, false),
+        SoundId::AnnBlueScore => (&[r"sound\dialog\multiplayer1\blue_team_score"], false, false),
+        SoundId::AnnFlagDropped => (&[r"sound\sfx\ui\flag_failure", r"sound\sfx\ui\hill_move"], false, false),
+        SoundId::AnnKoth => (&[r"sound\dialog\multiplayer1\king_of_the_hill"], false, false),
+        SoundId::AnnHillControlled => (&[r"sound\dialog\multiplayer1\hill_controlled"], false, false),
+        SoundId::AnnHillContested => (&[r"sound\dialog\multiplayer1\hill_contested"], false, false),
+        SoundId::AnnHillMoved => (&[r"sound\sfx\ui\hill_move"], false, false),
     }
 }
 

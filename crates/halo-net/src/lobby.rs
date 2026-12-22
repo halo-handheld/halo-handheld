@@ -412,8 +412,8 @@ impl Rules {
     };
 
     pub fn valid(self) -> bool {
-        matches!(self.score_limit, 15 | 25 | 50)
-            && !matches!((self.mode, self.bots), (MpMode::TeamSlayer, Bots::One(_)))
+        self.mode.valid_score_limit(self.score_limit)
+            && !(self.mode.is_team() && matches!(self.bots, Bots::One(_)))
     }
 
     /// The two map spawn pools are separate from human seats. With two bots,

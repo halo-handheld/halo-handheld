@@ -190,8 +190,8 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [x] **Preset Slayer Variants** — `SHOTTY SNIPERS`, `ROCKETS`, `PISTOLS ONLY`, `SWAT` (server-side `--variant` loadout presets, stripped weapon pickups, SWAT zero-shield/zero-radar/1-shot headshot rules, and Local Practice / Lobby / Server Browser labels).
 
 ##### Wave 3 · Objective Modes
-- [ ] **Capture the Flag (Blood Gulch)** — Flag pickup, drop/reset timer, return, carrier HUD/waypoint, team capture scoring, and authentic Halo CE CTF announcer callouts.
-- [ ] **King of the Hill** — Uncontested hill scoring, contested hill state, moving hill rotation, and authentic Halo CE KotH announcer callouts.
+- [x] **Capture the Flag (All 6 MP Maps incl. Blood Gulch)** — Retail Xbox `scnr.netgame_flags` Red/Blue bases, flag pickup, 1-hit flag melee bash, drop/30s auto-return, friendly return, 3D waving flag poles + 1P flag viewmodel, 3D HUD waypoints & carrier prompt, team capture scoring, AI objective pathing, `halo-server --mode ctf`, and authentic Halo CE Jeff Steitzer CTF announcer callouts.
+- [x] **King of the Hill (All 6 MP Maps)** — Retail hill zones across all 6 maps, uncontested scoring, contested pause, 60s moving hill rotations, 3D glowing perimeter hill wall, 3D HUD hill waypoint/ticker/scoreboard, AI hill pathing, `halo-server --mode koth`, and authentic Halo CE Jeff Steitzer KotH announcer callouts.
 
 ##### Wave 4 · Heavy Vehicles (Blood Gulch)
 - [ ] **Banshee (`banshee`)** — Authoritative 3D flight physics, dual plasma cannons + fuel rod secondary, boost/pitch/roll controls, and `<=1,200 B` network sync on Blood Gulch.

@@ -69,7 +69,7 @@ fn map_name(r: Rules) -> &'static str {
 }
 
 fn mode(r: Rules) -> &'static str {
-    if r.mode == MpMode::TeamSlayer { "TEAM SLAYER" } else { "SLAYER" }
+    r.mode.short_name()
 }
 
 fn mode_summary(r: Rules) -> &'static str {
@@ -80,7 +80,17 @@ fn mode_summary(r: Rules) -> &'static str {
 }
 
 fn target(r: Rules) -> &'static str {
-    match r.score_limit { 15 => "FIRST TO 15", 25 => "FIRST TO 25", _ => "FIRST TO 50" }
+    match (r.mode, r.score_limit) {
+        (MpMode::CaptureTheFlag, 3) => "FIRST TO 3",
+        (MpMode::CaptureTheFlag, 5) => "FIRST TO 5",
+        (MpMode::CaptureTheFlag, _) => "FIRST TO 10",
+        (MpMode::KingOfTheHill, 60) => "60 SECONDS",
+        (MpMode::KingOfTheHill, 120) => "120 SECONDS",
+        (MpMode::KingOfTheHill, _) => "180 SECONDS",
+        (_, 15) => "FIRST TO 15",
+        (_, 25) => "FIRST TO 25",
+        _ => "FIRST TO 50",
+    }
 }
 
 fn bot_level(bots: Bots) -> &'static str {
@@ -94,7 +104,7 @@ fn roster(r: Rules) -> &'static str {
     match r.bots {
         Bots::Off => "1V1  /  NO BOTS",
         Bots::One(_) => "2 HUMANS + 1 BOT",
-        Bots::Two(_) if r.mode == MpMode::TeamSlayer => "2V2  /  1 BOT PER SIDE",
+        Bots::Two(_) if r.mode.is_team() => "2V2  /  1 BOT PER SIDE",
         Bots::Two(_) => "2 HUMANS + 2 BOTS",
     }
 }
@@ -227,7 +237,7 @@ fn ready_line(ar: &ArenaRoster, mode: MpMode) -> [u8; 25] {
     let mut line = *b"0/0 READY  RED 0   BLUE 0";
     line[0] += ar.ready_mask.count_ones() as u8;
     line[2] += ar.count;
-    if mode == MpMode::TeamSlayer {
+    if mode.is_team() {
         let blue = ar.team_mask.count_ones() as u8;
         line[15] += ar.count - blue;
         line[24] += blue;
@@ -378,7 +388,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             draw(Text(30, 70, Selected, "MATCH IN PROGRESS - PRESS READY"));
         } else if ar.last_winner != u8::MAX {
             let mut sbuf = [0u8; 32];
-            let line = if r.mode == MpMode::TeamSlayer {
+            let line = if r.mode.is_team() {
                 let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
                 format_score(&mut sbuf, w, ar.last_kills[0], ar.last_kills[1])
             } else {
@@ -398,7 +408,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             if row < ar.count as usize {
                 let prof = ar.slots[row];
                 let mut tbuf = [0u8; 20];
-                let name = if r.mode == MpMode::TeamSlayer {
+                let name = if r.mode.is_team() {
                     format_team_name(&mut tbuf, prof.as_str(), ar.team(row))
                 } else {
                     prof.as_str()
@@ -588,7 +598,7 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
 fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let Some(st) = room.carnage() else { return };
-    let team_mode = r.mode == MpMode::TeamSlayer;
+    let team_mode = r.mode.is_team();
     draw(Header("POST-GAME CARNAGE REPORT"));
     draw(Panel(20, 44, 460, 72));
     let mut bbuf = [0u8; 32];
@@ -774,7 +784,7 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
                     upd
                 } else if ar.in_progress {
                     "PRESS READY TO JOIN MATCH"
-                } else if state.rules().mode == MpMode::TeamSlayer && ar.count >= 2 && !ar.teams_balanced() {
+                } else if state.rules().mode.is_team() && ar.count >= 2 && !ar.teams_balanced() {
                     "BALANCE TEAMS TO START"
                 } else {
                     ""

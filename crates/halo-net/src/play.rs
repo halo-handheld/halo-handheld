@@ -13,9 +13,11 @@ use effects::Effects;
 pub mod pickups;
 pub mod projectiles;
 pub mod vehicles;
+pub mod objective;
 use projectiles::{ArenaProjectiles, Projectiles};
 use pickups::{PickupView, Pickups};
 use vehicles::ArenaVehicles;
+use objective::ObjectiveState;
 const PLAYER: usize = 89;
 pub const REMOTE_PLAYER_BYTES: usize = 48;
 const BASE: usize = 5 + 2 * PLAYER;
@@ -30,6 +32,7 @@ const _: () = assert!(
         + pickups::MAX_BYTES
         + projectiles::ARENA_MAX_BYTES
         + vehicles::MAX_BYTES
+        + objective::MAX_BYTES
         + 16
         <= MAX_BYTES
 );
@@ -528,6 +531,41 @@ impl ArenaRoundResult {
             deaths,
         })
     }
+
+    /// Construct a validated round result for objective modes (CTF / King of the Hill) where
+    /// the authoritative winner is determined by flag captures or hill seconds rather than kills.
+    pub fn from_objective(
+        ticket: LoadTicket,
+        tick: u32,
+        player_count: u8,
+        winner: u8,
+        kills: [u16; MAX_PLAYERS],
+        deaths: [u16; MAX_PLAYERS],
+    ) -> Option<Self> {
+        if !(2..=MAX_PLAYERS as u8).contains(&player_count) {
+            return None;
+        }
+        let n = player_count as usize;
+        if kills[n..].iter().any(|&v| v != 0) || deaths[n..].iter().any(|&v| v != 0) {
+            return None;
+        }
+        let valid_winner = if ticket.rules.mode.is_team() {
+            winner <= 1
+        } else {
+            winner < player_count
+        };
+        if !valid_winner {
+            return None;
+        }
+        Some(Self {
+            round: ticket.round,
+            tick,
+            player_count,
+            winner,
+            kills,
+            deaths,
+        })
+    }
 }
 
 /// Immutable totals from the winning snapshot. These values never represent
@@ -592,6 +630,7 @@ pub enum Body {
         pickups: Pickups,
         projectiles: ArenaProjectiles,
         vehicles: ArenaVehicles,
+        objective: ObjectiveState,
         effects: Effects,
     },
     /// Dedicated 2..=6 player final scoreboard echo from client to server.
@@ -762,7 +801,7 @@ impl Packet {
             }
             Body::ArenaSnapshot {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                pings, event, local, remotes, pickups, projectiles, vehicles, effects,
+                pings, event, local, remotes, pickups, projectiles, vehicles, objective, effects,
             } => {
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
                     return None;
@@ -802,6 +841,7 @@ impl Packet {
                 offset += pickups.write(&mut data[offset..])?;
                 offset += projectiles.write(&mut data[offset..])?;
                 offset += vehicles.write(&mut data[offset..])?;
+                offset += objective.write(&mut data[offset..])?;
                 (8, offset + effects.write(&mut data[offset..]))
             }
             Body::ArenaResultAck { player_count, winner, kills, deaths } => {
@@ -968,10 +1008,11 @@ impl Packet {
                 let (pickups, rest) = Pickups::read_prefix(&data[offset..])?;
                 let (projectiles, rest) = ArenaProjectiles::read_prefix(rest)?;
                 let (vehicles, rest) = ArenaVehicles::read_prefix(rest)?;
+                let (objective, rest) = ObjectiveState::read_prefix(rest)?;
                 let effects = Effects::read(rest)?;
                 Body::ArenaSnapshot {
                     accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
-                    pings, event, local, remotes, pickups, projectiles, vehicles, effects,
+                    pings, event, local, remotes, pickups, projectiles, vehicles, objective, effects,
                 }
             }
             (Seat::Host, 9, 26) => {

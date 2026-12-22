@@ -376,9 +376,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         draw(Text(121, 195, Gold, menu.status_str()));
     } else if let Some(r) = b.selected() {
         let mode_str = match r.info.variant {
-            pack_format::campaign::MpVariant::Classic => {
-                if r.info.team { "TEAM SLAYER" } else { "SLAYER" }
-            }
+            pack_format::campaign::MpVariant::Classic => r.info.mode.short_name(),
             v => v.short_name(),
         };
         draw(Column(121, 195, 118, HeaderInk, mode_str));
@@ -449,7 +447,7 @@ mod tests {
                     map,
                     players,
                     capacity,
-                    team: false,
+                    mode: pack_format::campaign::MpMode::SlayerFfa,
                     variant: pack_format::campaign::MpVariant::Classic,
                     playing: false,
                     open,

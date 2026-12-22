@@ -337,7 +337,7 @@ impl Arena {
     }
 
     fn balanced_team_for_join(&self, exclude_slot: usize) -> u8 {
-        if self.rules.mode != MpMode::TeamSlayer {
+        if !self.rules.mode.is_team() {
             return 0;
         }
         let (red, blue) = self.lobby_team_counts(Some(exclude_slot));
@@ -345,7 +345,7 @@ impl Arena {
     }
 
     fn lobby_teams_balanced(&self) -> bool {
-        if self.rules.mode != MpMode::TeamSlayer {
+        if !self.rules.mode.is_team() {
             return true;
         }
         let (red, blue) = self.lobby_team_counts(None);
@@ -492,7 +492,7 @@ impl Arena {
             if c.lobby.is_ready(Seat::Guest) {
                 roster.ready_mask |= 1 << idx;
             }
-            if self.rules.mode == MpMode::TeamSlayer && c.team == 1 {
+            if self.rules.mode.is_team() && c.team == 1 {
                 roster.team_mask |= 1 << idx;
             }
             if slot == target_slot {
@@ -1051,7 +1051,7 @@ impl Arena {
                             } else if let Some(target_team) = req_team {
                                 if game.is_none()
                                     && !self.loading
-                                    && self.rules.mode == MpMode::TeamSlayer
+                                    && self.rules.mode.is_team()
                                     && target_team <= 1
                                 {
                                     let current_team = self.clients[slot].as_ref().unwrap().team;
@@ -1560,7 +1560,7 @@ impl Arena {
                 if let Some(slot) = self.loading_slots[r] {
                     if let Some(c) = self.clients[slot].as_ref() {
                         self.seat_profiles[r] = c.lobby.profile(Seat::Guest);
-                        if self.rules.mode == MpMode::TeamSlayer && c.team == 1 {
+                        if self.rules.mode.is_team() && c.team == 1 {
                             team_mask |= 1 << r;
                         }
                     }
@@ -1738,8 +1738,13 @@ fn run() -> Result<(), String> {
                 cfg.rules.mode = match v.as_str() {
                     "ffa" | "slayer" => MpMode::SlayerFfa,
                     "team" | "teamslayer" => MpMode::TeamSlayer,
-                    _ => return Err("Mode must be ffa or team".into()),
+                    "ctf" | "flag" => MpMode::CaptureTheFlag,
+                    "koth" | "hill" => MpMode::KingOfTheHill,
+                    _ => return Err("Mode must be ffa, team, ctf, or koth".into()),
                 };
+                if !cfg.rules.mode.valid_score_limit(cfg.rules.score_limit) {
+                    cfg.rules.score_limit = cfg.rules.mode.default_score_limit();
+                }
             }
             "--variant" => {
                 cfg.rules.variant = pack_format::campaign::MpVariant::parse_cli(&v)
@@ -2067,7 +2072,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     accolades: g.accolades(res.winner),
                 };
                 arena.last_carnage = stats.valid().then_some(stats);
-                if rules.mode == MpMode::TeamSlayer {
+                if rules.mode.is_team() {
                     let mut teams = [0u16; MAX_PLAYERS];
                     for r in 0..n {
                         let t = ((tmask >> r) & 1) as usize;

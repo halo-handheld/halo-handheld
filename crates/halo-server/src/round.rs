@@ -210,7 +210,7 @@ impl<'a> Round<'a> {
         if self.bot_backfill {
             return humans >= 1 && self.active_count() >= 2;
         }
-        if self.mode == MpMode::TeamSlayer {
+        if self.mode.is_team() {
             let mut red = 0usize;
             let mut blue = 0usize;
             for i in 0..self.player_count {
@@ -237,12 +237,21 @@ impl<'a> Round<'a> {
         if self.human_count() >= self.max_players {
             return false;
         }
-        // Lock out JIP in the final stretch (within 2 kills of winning) so late joiners
-        // never load directly into a Game Over screen.
-        let lock_at = self.score_limit.saturating_sub(2);
+        // Lock out JIP in the final stretch so late joiners never load directly into Game Over.
+        let lock_margin = if self.mode == MpMode::CaptureTheFlag { 1 } else if self.mode == MpMode::KingOfTheHill { 10 } else { 2 };
+        let lock_at = self.score_limit.saturating_sub(lock_margin);
         if lock_at > 0 {
-            let b = &self.duel.world().bipeds;
-            if self.mode == MpMode::TeamSlayer {
+            let w = self.duel.world();
+            let b = &w.bipeds;
+            if self.mode == MpMode::CaptureTheFlag {
+                if w.mp_objective.ctf_scores[0] >= lock_at || w.mp_objective.ctf_scores[1] >= lock_at {
+                    return false;
+                }
+            } else if self.mode == MpMode::KingOfTheHill {
+                if (0..self.player_count).any(|i| w.mp_objective.hill_seconds[i] >= lock_at) {
+                    return false;
+                }
+            } else if self.mode.is_team() {
                 let mut teams = [0u16; 2];
                 for i in 0..self.player_count {
                     let t = ((self.team_mask >> i) & 1) as usize;
@@ -313,7 +322,7 @@ impl<'a> Round<'a> {
         if !self.accepts_jip() {
             return None;
         }
-        let target_team = if self.mode == MpMode::TeamSlayer {
+        let target_team = if self.mode.is_team() {
             let mut red_h = 0usize;
             let mut blue_h = 0usize;
             for i in 0..self.player_count {
@@ -334,7 +343,7 @@ impl<'a> Round<'a> {
         let seat = (0..self.player_count)
             .find(|&s| {
                 (self.bot_mask & (1 << s)) != 0
-                    && (self.mode != MpMode::TeamSlayer
+                    && (!self.mode.is_team()
                         || ((self.team_mask >> s) & 1) == target_team)
             })
             .or_else(|| (0..self.player_count).find(|&s| (self.bot_mask & (1 << s)) != 0))
@@ -711,14 +720,31 @@ impl<'a> Round<'a> {
                 .flatten()
                 .next()
             {
-                if let Some(res) = ArenaRoundResult::from_totals(
-                    ref_ticket,
-                    tick,
-                    self.player_count as u8,
-                    self.team_mask,
-                    kills,
-                    deaths,
-                ) {
+                let res = if self.mode.is_objective() {
+                    let winner = self.duel.world().mp_winner;
+                    if winner >= 0 {
+                        ArenaRoundResult::from_objective(
+                            ref_ticket,
+                            tick,
+                            self.player_count as u8,
+                            winner as u8,
+                            kills,
+                            deaths,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    ArenaRoundResult::from_totals(
+                        ref_ticket,
+                        tick,
+                        self.player_count as u8,
+                        self.team_mask,
+                        kills,
+                        deaths,
+                    )
+                };
+                if let Some(res) = res {
                     self.result = Some(res);
                 }
             }

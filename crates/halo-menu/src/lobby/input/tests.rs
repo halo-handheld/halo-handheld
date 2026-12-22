@@ -1,6 +1,7 @@
 use super::*;
 use crate::lobby::Map;
 use crate::{MenuScreen, MenuState};
+use pack_format::campaign::MpMode;
 
 fn pad(buttons: u32) -> InputTick {
     InputTick { buttons, lx: 128, ly: 128, _pad: [0; 2] }

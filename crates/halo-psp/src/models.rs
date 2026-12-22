@@ -5300,3 +5300,322 @@ impl SharedAssets {
         tris
     }
 }
+
+/// Wave 3: Render 3D CTF Flags (metallic poles + animated waving Red/Blue cloth pennants + base beacons)
+/// and 3D King of the Hill perimeter rings & vertical light columns in world space.
+/// Strictly restores GU state (`CullFace`, `DepthMask`, `Blend`, `Texture2D`, `Fog`) for real PSP-3000 hardware.
+pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
+    use halo_net::play::objective::{FLAG_CARRIED, HILL_CONTESTED};
+    use pack_format::campaign::MpMode;
+
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct ObjVert {
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    let mode = world.mp_config.mode;
+    if !mode.is_objective() {
+        return 0;
+    }
+
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuEnable(GuState::DepthTest);
+
+    let mut tris = 0u32;
+    let phase = (world.tick_count as f32) * 0.14;
+
+    if mode == MpMode::CaptureTheFlag {
+        // 1. Draw both Red (0) & Blue (1) flags + glowing base rings!
+        let team_cols: [(u32, u32, u32); 2] = [
+            (0xFF28_28F0, 0xFF18_18A8, 0x5824_24E8), // Red: bright cloth, shaded cloth, translucent base halo
+            (0xFFF0_6820, 0xFFA8_4410, 0x58E8_6820), // Blue: bright cloth, shaded cloth, translucent base halo
+        ];
+        for ft in 0..2 {
+            let f = world.mp_objective.flags[ft];
+            let (cloth_hi, cloth_lo, base_halo) = team_cols[ft];
+
+            // Translucent ground capture ring around each team's home flag base
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGuDepthMask(1);
+            const SEGS: usize = 12;
+            let ring_ptr = sys::sceGuGetMemory((SEGS * 6 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+            if !ring_ptr.is_null() {
+                let bp = f.base_pos;
+                let r_in = 0.72f32;
+                let r_out = 0.96f32;
+                for s in 0..SEGS {
+                    let a0 = (s as f32) * (core::f32::consts::TAU / SEGS as f32);
+                    let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SEGS as f32);
+                    let (s0, c0) = halo_sim::sim_sin_cos(a0);
+                    let (s1, c1) = halo_sim::sim_sin_cos(a1);
+                    let z = bp[2] + 0.06;
+                    let i0 = ObjVert { color: base_halo, x: bp[0] + c0 * r_in, y: bp[1] + s0 * r_in, z };
+                    let o0 = ObjVert { color: base_halo, x: bp[0] + c0 * r_out, y: bp[1] + s0 * r_out, z };
+                    let i1 = ObjVert { color: base_halo, x: bp[0] + c1 * r_in, y: bp[1] + s1 * r_in, z };
+                    let o1 = ObjVert { color: base_halo, x: bp[0] + c1 * r_out, y: bp[1] + s1 * r_out, z };
+                    let o = s * 6;
+                    *ring_ptr.add(o) = i0;
+                    *ring_ptr.add(o + 1) = o0;
+                    *ring_ptr.add(o + 2) = o1;
+                    *ring_ptr.add(o + 3) = i0;
+                    *ring_ptr.add(o + 4) = o1;
+                    *ring_ptr.add(o + 5) = i1;
+                }
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    (SEGS * 6) as i32,
+                    ptr::null_mut(),
+                    ring_ptr as *const c_void,
+                );
+                tris += (SEGS * 2) as u32;
+            }
+            sys::sceGuDepthMask(0);
+            sys::sceGuDisable(GuState::Blend);
+
+            // Skip drawing world 3P flag on local player's own head (local carrier sees 1P flag viewmodel!)
+            if f.state == FLAG_CARRIED && f.carrier as usize == world.player_index {
+                continue;
+            }
+
+            let mut fp = f.pos;
+            let mut dir_x = 1.0f32;
+            let mut dir_y = 0.0f32;
+            if f.state == FLAG_CARRIED && (f.carrier as usize) < halo_sim::MAX_BIPEDS {
+                let cb = &world.bipeds[f.carrier as usize];
+                let (sy, cy) = halo_sim::sim_sin_cos(cb.yaw);
+                fp = [cb.pos[0] - cy * 0.22, cb.pos[1] - sy * 0.22, cb.pos[2] + 0.35];
+                dir_x = -cy;
+                dir_y = -sy;
+            }
+            let perp_x = -dir_y;
+            let perp_y = dir_x;
+
+            // Pole (2 crossed quads = 4 tris) + 3-segment waving cloth banner (6 tris) = 10 tris = 30 verts!
+            const FLAG_VERTS: usize = 30;
+            let vptr = sys::sceGuGetMemory((FLAG_VERTS * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+            if !vptr.is_null() {
+                let pole_h = 2.05f32;
+                let pr = 0.032f32;
+                let pole_hi = 0xFFD8_D8D8u32;
+                let pole_lo = 0xFF8A_8A92u32;
+                let mut vi = 0usize;
+                let mut push_quad = |a: ObjVert, b: ObjVert, c: ObjVert, d: ObjVert| {
+                    *vptr.add(vi) = a;
+                    *vptr.add(vi + 1) = b;
+                    *vptr.add(vi + 2) = c;
+                    *vptr.add(vi + 3) = a;
+                    *vptr.add(vi + 4) = c;
+                    *vptr.add(vi + 5) = d;
+                    vi += 6;
+                };
+                // Pole strip A
+                push_quad(
+                    ObjVert { color: pole_lo, x: fp[0] - pr, y: fp[1], z: fp[2] },
+                    ObjVert { color: pole_lo, x: fp[0] + pr, y: fp[1], z: fp[2] },
+                    ObjVert { color: pole_hi, x: fp[0] + pr, y: fp[1], z: fp[2] + pole_h },
+                    ObjVert { color: pole_hi, x: fp[0] - pr, y: fp[1], z: fp[2] + pole_h },
+                );
+                // Pole strip B
+                push_quad(
+                    ObjVert { color: pole_lo, x: fp[0], y: fp[1] - pr, z: fp[2] },
+                    ObjVert { color: pole_lo, x: fp[0], y: fp[1] + pr, z: fp[2] },
+                    ObjVert { color: pole_hi, x: fp[0], y: fp[1] + pr, z: fp[2] + pole_h },
+                    ObjVert { color: pole_hi, x: fp[0], y: fp[1] - pr, z: fp[2] + pole_h },
+                );
+                // 3-segment waving pennant cloth near top of pole
+                let top_z = fp[2] + pole_h - 0.04;
+                let bot_z = fp[2] + pole_h - 0.66;
+                let seg_len = 0.34f32;
+                let mut prev_x = fp[0];
+                let mut prev_y = fp[1];
+                let mut prev_t = top_z;
+                let mut prev_b = bot_z;
+                for seg in 1..=3 {
+                    let frac = (seg as f32) / 3.0;
+                    let (sw, _) = halo_sim::sim_sin_cos(phase + (ft as f32) * 1.7 + (seg as f32) * 1.15);
+                    let flutter = sw * 0.09 * frac;
+                    let nx = fp[0] + dir_x * (seg_len * seg as f32) + perp_x * flutter;
+                    let ny = fp[1] + dir_y * (seg_len * seg as f32) + perp_y * flutter;
+                    let nt = top_z - 0.06 * frac;
+                    let nb = bot_z + 0.14 * frac;
+                    let col = if seg == 2 { cloth_lo } else { cloth_hi };
+                    push_quad(
+                        ObjVert { color: cloth_hi, x: prev_x, y: prev_y, z: prev_b },
+                        ObjVert { color: col, x: nx, y: ny, z: nb },
+                        ObjVert { color: col, x: nx, y: ny, z: nt },
+                        ObjVert { color: cloth_hi, x: prev_x, y: prev_y, z: prev_t },
+                    );
+                    prev_x = nx;
+                    prev_y = ny;
+                    prev_t = nt;
+                    prev_b = nb;
+                }
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    vi as i32,
+                    ptr::null_mut(),
+                    vptr as *const c_void,
+                );
+                tris += (vi / 3) as u32;
+            }
+        }
+    } else if mode == MpMode::KingOfTheHill {
+        // Translucent glowing Halo CE King of the Hill perimeter ring + vertical light wall!
+        let (center, rad) = world.mp_objective.active_hill(world.script_vm.mission_id);
+        let owner = world.mp_objective.hill_owner;
+        let pulse = ((world.tick_count >> 2) & 1) == 0;
+        let (bot_col, top_col) = if owner == HILL_CONTESTED {
+            if pulse { (0x9020_30FFu32, 0x1020_30FFu32) } else { (0x9020_C8FFu32, 0x1020_C8FFu32) }
+        } else if owner >= 0 && owner as usize == world.player_index {
+            (0x9044_F858u32, 0x1044_F858u32) // Emerald green: YOU control the hill!
+        } else if owner >= 0 {
+            (0x9030_38F8u32, 0x1030_38F8u32) // Crimson red: Enemy controls the hill!
+        } else {
+            (0x9028_D4FFu32, 0x1028_D4FFu32) // Halo CE gold: Neutral hill!
+        };
+
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDepthMask(1);
+
+        const SEGS: usize = 16;
+        let wall_h = 1.65f32;
+        let vptr = sys::sceGuGetMemory((SEGS * 6 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+        if !vptr.is_null() {
+            for s in 0..SEGS {
+                let a0 = (s as f32) * (core::f32::consts::TAU / SEGS as f32);
+                let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SEGS as f32);
+                let (s0, c0) = halo_sim::sim_sin_cos(a0);
+                let (s1, c1) = halo_sim::sim_sin_cos(a1);
+                let x0 = center[0] + c0 * rad;
+                let y0 = center[1] + s0 * rad;
+                let x1 = center[0] + c1 * rad;
+                let y1 = center[1] + s1 * rad;
+                let z0 = center[2] - 0.15;
+                let z1 = center[2] + wall_h;
+                let o = s * 6;
+                *vptr.add(o) = ObjVert { color: bot_col, x: x0, y: y0, z: z0 };
+                *vptr.add(o + 1) = ObjVert { color: bot_col, x: x1, y: y1, z: z0 };
+                *vptr.add(o + 2) = ObjVert { color: top_col, x: x1, y: y1, z: z1 };
+                *vptr.add(o + 3) = ObjVert { color: bot_col, x: x0, y: y0, z: z0 };
+                *vptr.add(o + 4) = ObjVert { color: top_col, x: x1, y: y1, z: z1 };
+                *vptr.add(o + 5) = ObjVert { color: top_col, x: x0, y: y0, z: z1 };
+            }
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                (SEGS * 6) as i32,
+                ptr::null_mut(),
+                vptr as *const c_void,
+            );
+            tris += (SEGS * 2) as u32;
+        }
+        sys::sceGuDepthMask(0);
+        sys::sceGuDisable(GuState::Blend);
+    }
+
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Texture2D);
+    tris
+}
+
+/// First-person tilted CTF Flag viewmodel when the local Spartan carries the enemy flag (Halo CE melee-bash swing!).
+pub unsafe fn draw_fp_flag_viewmodel(flag_team: u8, tick: u32, melee_cd: u8) -> u32 {
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct ObjVert {
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGumMatrixMode(MatrixMode::View);
+    sys::sceGumLoadIdentity();
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let (bob_s, _) = halo_sim::sim_sin_cos((tick as f32) * 0.16);
+    let swing = if melee_cd > 10 {
+        ((melee_cd - 10) as f32) * 0.032
+    } else {
+        0.0
+    };
+    let pos = ScePspFVector3 {
+        x: 0.24 - swing * 0.55,
+        y: -0.28 + bob_s * 0.012 + swing * 0.18,
+        z: -0.52 - swing * 0.45,
+    };
+    sys::sceGumTranslate(&pos);
+    sys::sceGumRotateZ(0.20 + swing * 1.1);
+    sys::sceGumRotateX(-0.18 - swing * 0.9);
+
+    let (cloth_hi, cloth_lo) = if flag_team == 0 {
+        (0xFF28_28F0u32, 0xFF18_18A8u32) // Red flag
+    } else {
+        (0xFFF0_6820u32, 0xFFA8_4410u32) // Blue flag
+    };
+    let pole_hi = 0xFFE2_E2E8u32;
+    let pole_lo = 0xFF88_8892u32;
+    let vptr = sys::sceGuGetMemory((18 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+    let mut tris = 0u32;
+    if !vptr.is_null() {
+        let mut vi = 0usize;
+        let mut push_quad = |a: ObjVert, b: ObjVert, c: ObjVert, d: ObjVert| {
+            *vptr.add(vi) = a;
+            *vptr.add(vi + 1) = b;
+            *vptr.add(vi + 2) = c;
+            *vptr.add(vi + 3) = a;
+            *vptr.add(vi + 4) = c;
+            *vptr.add(vi + 5) = d;
+            vi += 6;
+        };
+        // Pole shaft
+        push_quad(
+            ObjVert { color: pole_lo, x: -0.016, y: -0.25, z: 0.0 },
+            ObjVert { color: pole_hi, x: 0.016, y: -0.25, z: 0.0 },
+            ObjVert { color: pole_hi, x: 0.016, y: 0.48, z: 0.0 },
+            ObjVert { color: pole_lo, x: -0.016, y: 0.48, z: 0.0 },
+        );
+        // Flag cloth panel 1 & 2 fluttering to the left of the pole
+        let w1 = bob_s * 0.025;
+        push_quad(
+            ObjVert { color: cloth_hi, x: -0.016, y: 0.14, z: 0.0 },
+            ObjVert { color: cloth_lo, x: -0.18, y: 0.16, z: w1 },
+            ObjVert { color: cloth_lo, x: -0.18, y: 0.45, z: w1 },
+            ObjVert { color: cloth_hi, x: -0.016, y: 0.46, z: 0.0 },
+        );
+        push_quad(
+            ObjVert { color: cloth_lo, x: -0.18, y: 0.16, z: w1 },
+            ObjVert { color: cloth_hi, x: -0.32, y: 0.20, z: -w1 },
+            ObjVert { color: cloth_hi, x: -0.32, y: 0.42, z: -w1 },
+            ObjVert { color: cloth_lo, x: -0.18, y: 0.45, z: w1 },
+        );
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+            vi as i32,
+            ptr::null_mut(),
+            vptr as *const c_void,
+        );
+        tris = (vi / 3) as u32;
+    }
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Texture2D);
+    tris
+}

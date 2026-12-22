@@ -1,5 +1,5 @@
 //! Registration, LAN discovery and direct probes share the bound game port.
-use super::{Arena, MpMode};
+use super::Arena;
 use halo_net::directory::{self as wire, Info, Message::*, MAX_PACKET};
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -102,7 +102,7 @@ impl Arena {
             map: self.rules.map,
             players,
             capacity: self.max_players as u8,
-            team: self.rules.mode == MpMode::TeamSlayer,
+            mode: self.rules.mode,
             variant: self.rules.variant,
             playing,
             open: self.has_open_seat(playing, jip, players as usize),

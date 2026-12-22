@@ -763,8 +763,15 @@ impl MenuState {
                     let delta: i32 = if right { 1 } else if left { -1 } else { 0 };
                     match self.cursor {
                         0 if delta != 0 || confirm => {
-                            self.mp_config.mode = self.mp_config.mode.toggle();
-                            if self.mp_config.mode == MpMode::SlayerFfa {
+                            self.mp_config.mode = if delta < 0 {
+                                self.mp_config.mode.prev()
+                            } else {
+                                self.mp_config.mode.next()
+                            };
+                            if !self.mp_config.mode.valid_score_limit(self.mp_config.score_limit) {
+                                self.mp_config.score_limit = self.mp_config.mode.default_score_limit();
+                            }
+                            if !self.mp_config.mode.is_team() {
                                 self.mp_config.team1_color = self.profile.ffa_color;
                             }
                             self.last_sfx = MenuSfx::Cursor;
@@ -779,8 +786,8 @@ impl MenuState {
                         }
                         2 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
-                            let opts = [15u16, 25, 50];
-                            let cur = opts.iter().position(|&v| v == self.mp_config.score_limit).unwrap_or(1) as i32;
+                            let opts = self.mp_config.mode.score_limits();
+                            let cur = opts.iter().position(|&v| v == self.mp_config.score_limit).unwrap_or(0) as i32;
                             self.mp_config.score_limit = opts[(cur + step).rem_euclid(3) as usize];
                             self.last_sfx = MenuSfx::Cursor;
                         }

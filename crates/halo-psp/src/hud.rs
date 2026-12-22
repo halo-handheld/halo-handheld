@@ -36,7 +36,7 @@ static mut ARENA_PROFILES: [PlayerProfile; 6] = [
     PlayerProfile::DEFAULT,
     PlayerProfile::DEFAULT,
 ];
-static mut ARENA_PLAYER_COUNT: usize = 2;
+static mut ARENA_PLAYER_COUNT: usize = 0;
 
 /// Update the local player's Spartan emblem ID for lobby/scoreboard badges.
 pub fn set_mp_local_emblem(emblem: u8) {
@@ -54,6 +54,8 @@ pub fn set_mp_profiles(local: PlayerProfile, duel: Option<[PlayerProfile; 2]>) {
             arr[0] = dp[0];
             arr[1] = dp[1];
             *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = 2;
+        } else {
+            *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = 0;
         }
     }
 }
@@ -734,6 +736,90 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             }
         }
 
+        // 7b. Wave 3: 3D Projected CTF Flag / Home Base & King of the Hill Objective Waypoints
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+            && world.mp_config.mode.is_objective()
+        {
+            let draw_obj_wp = |pos: [f32; 3], col: u32, min_m_tenths: u32| {
+                let to = [
+                    pos[0] - ctx.cam_pos[0],
+                    pos[1] - ctx.cam_pos[1],
+                    pos[2] - ctx.cam_pos[2],
+                ];
+                let dist_wu = psp_math::sqrtf_approx(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+                let dist_m_tenths = (dist_wu * 3.048 * 10.0) as u32;
+                if dist_m_tenths < min_m_tenths {
+                    return;
+                }
+                let z_cam = to[0] * ctx.fwd[0] + to[1] * ctx.fwd[1] + to[2] * ctx.fwd[2];
+                let x_cam = to[0] * ctx.right[0] + to[1] * ctx.right[1] + to[2] * ctx.right[2];
+                let y_cam = to[0] * ctx.up[0] + to[1] * ctx.up[1] + to[2] * ctx.up[2];
+                let (sx, sy) = if z_cam > 0.45 {
+                    let aspect = 480.0 / 272.0;
+                    let nx = x_cam / (z_cam * ctx.half_tan_y * aspect);
+                    let ny = y_cam / (z_cam * ctx.half_tan_y);
+                    (
+                        (240.0 + nx * 240.0).clamp(24.0, 412.0) as i16,
+                        (136.0 - ny * 136.0).clamp(46.0, 218.0) as i16,
+                    )
+                } else {
+                    // Target is behind camera: clamp cleanly to left/right edge so player knows where to turn.
+                    (if x_cam >= 0.0 { 412i16 } else { 24i16 }, 196i16)
+                };
+                draw_sprite(HudSpriteId::WaypointArrow, sx - 8, sy - 8, sx + 8, sy + 8, col);
+                draw_hud_distance(sx + 9, sy - 3, dist_m_tenths, col);
+            };
+
+            match world.mp_config.mode {
+                pack_format::campaign::MpMode::CaptureTheFlag => {
+                    let my_team = (p.team as usize).min(1);
+                    let enemy_team = 1 - my_team;
+                    let obj = &world.mp_objective;
+                    if obj.is_carrying_flag(world.player_index).is_some() {
+                        // Carrying enemy flag: emerald SCORE waypoint on own home base!
+                        let b = obj.flags[my_team].base_pos;
+                        draw_obj_wp([b[0], b[1], b[2] + 1.35], 0xFF60_FF78, 12);
+                    } else {
+                        // Guide toward enemy flag (or escort teammate carrying it)
+                        let ef = obj.flags[enemy_team];
+                        let ecol = if ef.state == halo_net::play::objective::FLAG_CARRIED {
+                            0xFF70_FF90 // Teammate carrying: emerald escort marker
+                        } else if enemy_team == 0 {
+                            0xFF48_68FF // Red flag target (ABGR)
+                        } else {
+                            0xFFFF_B048 // Blue flag target (ABGR)
+                        };
+                        draw_obj_wp([ef.pos[0], ef.pos[1], ef.pos[2] + 1.35], ecol, 15);
+                    }
+                    // Alert waypoint on own flag whenever stolen or dropped away from base!
+                    let mf = obj.flags[my_team];
+                    if mf.state != halo_net::play::objective::FLAG_AT_BASE {
+                        let alert_col = if ((world.tick_count / 6) & 1) == 0 {
+                            0xFF38_38FF
+                        } else {
+                            0xFF50_E8FF
+                        };
+                        draw_obj_wp([mf.pos[0], mf.pos[1], mf.pos[2] + 1.45], alert_col, 10);
+                    }
+                }
+                pack_format::campaign::MpMode::KingOfTheHill => {
+                    let obj = &world.mp_objective;
+                    let (hpos, _hrad) = obj.active_hill(world.script_vm.mission_id);
+                    let hcol = if obj.hill_owner == world.player_index as i8 {
+                        0xFF58_FF78 // Emerald: You control the hill
+                    } else if obj.hill_owner == halo_net::play::objective::HILL_CONTESTED {
+                        if ((world.tick_count / 5) & 1) == 0 { 0xFF38_38FF } else { 0xFF48_D8FF }
+                    } else if obj.hill_owner >= 0 {
+                        0xFF44_58FF // Crimson-orange: Enemy controls the hill
+                    } else {
+                        0xFF40_E0FF // Halo Gold: Neutral hill
+                    };
+                    draw_obj_wp([hpos[0], hpos[1], hpos[2] + 1.35], hcol, 24);
+                }
+                _ => {}
+            }
+        }
+
         end_hud_atlas();
     }
 
@@ -894,7 +980,16 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             }
             BANNER_OBJECTIVE => {
                 if !world.hs_vm.loaded {
-                    let obj = world.script_vm.current_objective_text();
+                    let obj = if is_mp {
+                        match world.mp_config.mode {
+                            pack_format::campaign::MpMode::CaptureTheFlag => "CAPTURE THE ENEMY FLAG",
+                            pack_format::campaign::MpMode::KingOfTheHill => "CONTROL THE HILL",
+                            pack_format::campaign::MpMode::SlayerFfa => "SLAYER - SCORE KILLS TO WIN",
+                            pack_format::campaign::MpMode::TeamSlayer => world.script_vm.current_objective_text(),
+                        }
+                    } else {
+                        world.script_vm.current_objective_text()
+                    };
                     draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
                 }
             }
@@ -1046,31 +1141,120 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Always-visible sleek MP Team/FFA Score Ticker + Halo CE Death-Cam Quick Leaderboard!
+    // Always-visible sleek MP Team/FFA/CTF/KotH Score Ticker + Objective Callout Banner + Death-Cam Leaderboard!
     if is_mp {
         if !is_mp_dead {
             let cfg = world.mp_config;
-            let mut sbuf = StackBuf::<56>::new();
-            if cfg.mode == pack_format::campaign::MpMode::TeamSlayer {
-                let c1 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team1_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
-                let c2 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team2_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
-                let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
-            } else {
-                let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
+            let mut sbuf = StackBuf::<72>::new();
+            let mut ticker_col = 0xF0FF_EA96u32;
+            match cfg.mode {
+                pack_format::campaign::MpMode::TeamSlayer => {
+                    let c1 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team1_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+                    let c2 = pack_format::campaign::MP_COLOR_NAMES[(cfg.team2_color as usize) % pack_format::campaign::MP_COLOR_COUNT];
+                    let _ = write!(&mut sbuf, "{} {} - {} {}  (TO {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+                }
+                pack_format::campaign::MpMode::CaptureTheFlag => {
+                    let tag = |st: u8| match st {
+                        halo_net::play::objective::FLAG_CARRIED => "TAKEN",
+                        halo_net::play::objective::FLAG_DROPPED => "DROP",
+                        _ => "BASE",
+                    };
+                    let _ = write!(
+                        &mut sbuf,
+                        "CTF  RED {} [{}] - [{}] {} BLUE  (TO {})",
+                        world.mp_objective.ctf_scores[0],
+                        tag(world.mp_objective.flags[0].state),
+                        tag(world.mp_objective.flags[1].state),
+                        world.mp_objective.ctf_scores[1],
+                        cfg.score_limit
+                    );
+                }
+                pack_format::campaign::MpMode::KingOfTheHill => {
+                    let my_s = world.mp_objective.hill_seconds[world.player_index];
+                    let move_s = (world.mp_objective.hill_move_ticks + 29) / 30;
+                    let status = if world.mp_objective.hill_owner == world.player_index as i8 {
+                        ticker_col = 0xFF68_FF88;
+                        "CONTROLLED"
+                    } else if world.mp_objective.hill_owner == halo_net::play::objective::HILL_CONTESTED {
+                        ticker_col = if ((world.tick_count / 6) & 1) == 0 { 0xFF50_58FF } else { 0xFF60_E8FF };
+                        "CONTESTED"
+                    } else if world.mp_objective.hill_owner >= 0 {
+                        ticker_col = 0xFF60_88FF;
+                        "ENEMY HILL"
+                    } else {
+                        "NEUTRAL"
+                    };
+                    let _ = write!(
+                        &mut sbuf,
+                        "HILL {}s/{}s  |  {}  |  MOVE {}s",
+                        my_s, cfg.score_limit, status, move_s
+                    );
+                }
+                pack_format::campaign::MpMode::SlayerFfa => {
+                    let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
+                }
             }
             let stxt = sbuf.as_str();
             let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
-            let sx = (240 - sw / 2).max(142);
+            let sx = (240 - sw / 2).clamp(80, (470 - sw).max(80));
             sys::sceGuDisable(GuState::DepthTest);
             sys::sceGuDisable(GuState::CullFace);
             sys::sceGuDisable(GuState::Texture2D);
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
             draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
+
+            // Flag Carrier Action Hint right above the score ticker
+            let carrying_flag = cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag
+                && world.mp_objective.is_carrying_flag(world.player_index).is_some();
+            let mut fbuf = StackBuf::<64>::new();
+            if carrying_flag {
+                let b_bash = button_name(world.controls.bindings[Action::Fire as usize].primary);
+                let b_drop = button_name(world.controls.bindings[Action::ChangeWeapon as usize].primary);
+                let _ = write!(&mut fbuf, "CARRYING FLAG  -  [{}] BASH   [{}] DROP", b_bash, b_drop);
+                let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
+                let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
+                draw_rect(fx - 6, 236, fx + fw + 6, 250, 0xA818_3810);
+                draw_rect(fx - 6, 236, fx + fw + 6, 237, 0xFF60_FF78);
+            }
+
+            // Centered CTF / KotH Objective Callout Banner (`RED TEAM SCORED!`, `HILL MOVED!`, etc.)
+            let btxt = if world.mp_objective.banner_ticks > 0 {
+                halo_sim::objective::objective_banner_text(world.mp_objective.banner)
+            } else {
+                ""
+            };
+            let mut bx = 240i16;
+            let mut bcol = 0xFF60_EAFFu32;
+            if !btxt.is_empty() {
+                let bw = ((measure_text(btxt, false) as f32) * 0.78) as i16;
+                bx = (240 - bw / 2).clamp(40, (440 - bw).max(40));
+                bcol = match world.mp_objective.banner {
+                    halo_sim::objective::OBJ_BANNER_RED_TAKEN
+                    | halo_sim::objective::OBJ_BANNER_RED_SCORED => 0xFF68_78FF,
+                    halo_sim::objective::OBJ_BANNER_BLUE_TAKEN
+                    | halo_sim::objective::OBJ_BANNER_BLUE_SCORED => 0xFFFF_C868,
+                    halo_sim::objective::OBJ_BANNER_HILL_CONTROLLED => 0xFF70_FF88,
+                    halo_sim::objective::OBJ_BANNER_HILL_CONTESTED => 0xFF58_68FF,
+                    _ => 0xFF60_EAFF,
+                };
+                draw_rect(bx - 10, 42, bx + bw + 10, 57, 0xB832_1808);
+                draw_rect(bx - 10, 42, bx + bw + 10, 43, bcol);
+                draw_rect(bx - 10, 56, bx + bw + 10, 57, bcol);
+            }
+
             sys::sceGuDisable(GuState::Blend);
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
-            draw_text_hud_compact(sx, 256, 0xF0FF_EA96, stxt);
+            draw_text_hud_compact(sx, 256, ticker_col, stxt);
+            if carrying_flag {
+                let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
+                let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
+                draw_text_hud_compact(fx, 239, 0xFF88_FFA0, fbuf.as_str());
+            }
+            if !btxt.is_empty() {
+                draw_text_hud_compact(bx, 45, bcol, btxt);
+            }
         }
 
         // Authentic Halo CE MP Kill Feed ("<Victim> was killed by <Killer>"),
@@ -1491,18 +1675,30 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         return;
     }
 
-    // Sort strictly by kills desc, deaths asc to compute authentic Halo CE competition places (ties share rank!)
+    let cfg = world.mp_config;
+    let is_koth = cfg.mode == MpMode::KingOfTheHill;
+    let score_of = |bi: usize| -> u16 {
+        if is_koth {
+            world.mp_objective.hill_seconds[bi]
+        } else {
+            world.bipeds[bi].kills
+        }
+    };
+
+    // Sort strictly by mode score desc, kills desc, deaths asc to compute authentic Halo CE competition places
     let mut by_score = all;
     for a in 1..cnt {
         let key = by_score[a];
+        let ks = score_of(key);
         let kk = world.bipeds[key].kills;
         let kd = world.bipeds[key].deaths;
         let mut j = a;
         while j > 0 {
             let prev = by_score[j - 1];
+            let ps = score_of(prev);
             let pk = world.bipeds[prev].kills;
             let pd = world.bipeds[prev].deaths;
-            if pk < kk || (pk == kk && pd > kd) {
+            if ps < ks || (ps == ks && (pk < kk || (pk == kk && pd > kd))) {
                 by_score[j] = prev;
                 j -= 1;
             } else {
@@ -1518,7 +1714,7 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
             rank_of[bi] = 1;
         } else {
             let prev = by_score[i - 1];
-            if world.bipeds[bi].kills == world.bipeds[prev].kills {
+            if score_of(bi) == score_of(prev) {
                 rank_of[bi] = rank_of[prev];
             } else {
                 rank_of[bi] = (i + 1) as u8;
@@ -1526,14 +1722,16 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         }
     }
 
-    let cfg = world.mp_config;
     // Left summary line (classic Halo CE: `Red leads Blue 19 to 11`)
     let mut lead = StackBuf::<48>::new();
-    if cfg.mode == MpMode::TeamSlayer {
+    if cfg.mode.is_team() {
         let c0 = TITLE_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
         let c1 = TITLE_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
-        let s0 = world.mp_scores[0];
-        let s1 = world.mp_scores[1];
+        let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
+            (world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1])
+        } else {
+            (world.mp_scores[0], world.mp_scores[1])
+        };
         if s0 > s1 {
             let _ = write!(&mut lead, "{} leads {} {} to {}", c0, c1, s0, s1);
         } else if s1 > s0 {
@@ -1549,16 +1747,25 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
             3 if pr != 13 => "rd",
             _ => "th",
         };
-        let _ = write!(&mut lead, "{}{} place ({} kills)", pr, suf, world.bipeds[world.player_index].kills);
+        if is_koth {
+            let _ = write!(&mut lead, "{}{} place ({}s hill)", pr, suf, world.mp_objective.hill_seconds[world.player_index]);
+        } else {
+            let _ = write!(&mut lead, "{}{} place ({} kills)", pr, suf, world.bipeds[world.player_index].kills);
+        }
     }
     draw_text_hud_compact(18, 92, alpha_hi | 0x00DC_DCD4, lead.as_str());
 
-    // Build display order: Team Slayer groups leading team first then trailing team (exact Halo CE layout!);
-    // FFA lists strictly in overall score order.
+    // Build display order: Team modes group leading team first then trailing team (exact Halo CE layout!);
+    // FFA / KotH lists strictly in overall score order.
     let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
-    if cfg.mode == MpMode::TeamSlayer {
-        let lead_team: u8 = if world.mp_scores[1] > world.mp_scores[0] { 1 } else { 0 };
+    if cfg.mode.is_team() {
+        let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
+            (world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1])
+        } else {
+            (world.mp_scores[0], world.mp_scores[1])
+        };
+        let lead_team: u8 = if s1 > s0 { 1 } else { 0 };
         for pass in 0..2 {
             let want_team = if pass == 0 { lead_team } else { 1 - lead_team };
             for i in 0..cnt {
@@ -1630,7 +1837,11 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
             && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
         let pname = mp_seat_name(bi, is_net_mp, world.player_index, b.name_id);
         let mut sbuf = StackBuf::<8>::new();
-        let _ = write!(&mut sbuf, "{}", b.kills);
+        if is_koth {
+            let _ = write!(&mut sbuf, "{}s", world.mp_objective.hill_seconds[bi]);
+        } else {
+            let _ = write!(&mut sbuf, "{}", b.kills);
+        }
 
         draw_text_hud_compact(x_place, y, row_col, pbuf.as_str());
         draw_text_hud_compact(x_name, y, row_col, pname);
@@ -1676,16 +1887,19 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
             rcnt += 1;
         }
     }
+    let is_koth_sb = world.mp_config.mode == MpMode::KingOfTheHill;
     for a in 1..rcnt {
         let key = rows[a];
+        let ks = if is_koth_sb { world.mp_objective.hill_seconds[key] } else { world.bipeds[key].kills };
         let kk = world.bipeds[key].kills;
         let kd = world.bipeds[key].deaths;
         let mut j = a;
         while j > 0 {
             let prev = rows[j - 1];
+            let ps = if is_koth_sb { world.mp_objective.hill_seconds[prev] } else { world.bipeds[prev].kills };
             let pk = world.bipeds[prev].kills;
             let pd = world.bipeds[prev].deaths;
-            if pk < kk || (pk == kk && pd > kd) {
+            if ps < ks || (ps == ks && (pk < kk || (pk == kk && pd > kd))) {
                 rows[j] = prev;
                 j -= 1;
             } else {
@@ -1727,25 +1941,57 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     let cfg = world.mp_config;
     let is_ad_hoc_duel = is_net_mp;
     let mut hdr = StackBuf::<64>::new();
-    if cfg.mode == MpMode::TeamSlayer {
-        let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
-        let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
-        if world.mp_winner >= 0 {
-            let wname = if world.mp_winner == 0 { c1 } else { c2 };
-            let _ = write!(hdr, "{} TEAM WINS!   {} {} - {} {}", wname, c1, world.mp_scores[0], world.mp_scores[1], c2);
-        } else {
-            let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+    match cfg.mode {
+        MpMode::CaptureTheFlag => {
+            let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
+            let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
+            if world.mp_winner >= 0 {
+                let wname = if world.mp_winner == 0 { c1 } else { c2 };
+                let _ = write!(
+                    hdr,
+                    "{} WINS CTF!   {} {} - {} {}",
+                    wname, c1, world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1], c2
+                );
+            } else {
+                let _ = write!(
+                    hdr,
+                    "CAPTURE THE FLAG   {} {} - {} {}   (TO {})",
+                    c1, world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1], c2, cfg.score_limit
+                );
+            }
         }
-    } else if world.mp_winner >= 0 {
-        let widx = world.mp_winner as usize;
-        let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
-        let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
-    } else if is_ad_hoc_duel && rcnt <= 2 {
-        let _ = write!(hdr, "1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
-    } else if is_ad_hoc_duel {
-        let _ = write!(hdr, "ARENA SLAYER   SCORE LIMIT: {}", cfg.score_limit);
-    } else {
-        let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
+        MpMode::KingOfTheHill => {
+            if world.mp_winner >= 0 {
+                let widx = world.mp_winner as usize;
+                let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
+                let _ = write!(hdr, "KING OF THE HILL: {} WINS ({}s)", wn, world.mp_objective.hill_seconds[widx]);
+            } else {
+                let _ = write!(hdr, "KING OF THE HILL   SCORE LIMIT: {} SECS", cfg.score_limit);
+            }
+        }
+        MpMode::TeamSlayer => {
+            let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
+            let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
+            if world.mp_winner >= 0 {
+                let wname = if world.mp_winner == 0 { c1 } else { c2 };
+                let _ = write!(hdr, "{} TEAM WINS!   {} {} - {} {}", wname, c1, world.mp_scores[0], world.mp_scores[1], c2);
+            } else {
+                let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
+            }
+        }
+        MpMode::SlayerFfa => {
+            if world.mp_winner >= 0 {
+                let widx = world.mp_winner as usize;
+                let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
+                let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
+            } else if is_ad_hoc_duel && rcnt <= 2 {
+                let _ = write!(hdr, "1V1 SLAYER   SCORE LIMIT: {}", cfg.score_limit);
+            } else if is_ad_hoc_duel {
+                let _ = write!(hdr, "ARENA SLAYER   SCORE LIMIT: {}", cfg.score_limit);
+            } else {
+                let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
+            }
+        }
     }
     draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
     let (x_color, x_kills, x_deaths, x_diff) = if is_net_mp {
@@ -1754,10 +2000,10 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         (218i16, 314i16, 364i16, 414i16)
     };
     draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
-    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if cfg.mode == MpMode::TeamSlayer { "TEAM" } else { "COLOR" });
+    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if cfg.mode.is_team() { "TEAM" } else { "COLOR" });
     draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
     draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
-    draw_text_hud_compact(x_diff, 53, HALO_CYAN_BRIGHT, "+/-");
+    draw_text_hud_compact(x_diff, 53, HALO_CYAN_BRIGHT, if is_koth_sb { "HILL" } else { "+/-" });
     if is_net_mp {
         draw_text_hud_compact(392, 53, HALO_CYAN_BRIGHT, "PING");
     }
@@ -1778,10 +2024,15 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let mut db = StackBuf::<8>::new();
         let _ = write!(db, "{}", b.deaths);
         draw_text_hud_compact(x_deaths + 12, y, tcol, db.as_str());
-        let diff = (b.kills as i32) - (b.deaths as i32);
         let mut sb = StackBuf::<8>::new();
-        let _ = write!(sb, "{:+}", diff);
-        let scol = if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol };
+        let scol = if is_koth_sb {
+            let _ = write!(sb, "{}s", world.mp_objective.hill_seconds[bi]);
+            0xFF58_EAFF
+        } else {
+            let diff = (b.kills as i32) - (b.deaths as i32);
+            let _ = write!(sb, "{:+}", diff);
+            if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol }
+        };
         draw_text_hud_compact(x_diff, y, scol, sb.as_str());
         if is_net_mp {
             let is_bot = bi < 6 && (world.mp_bot_mask & (1 << bi)) != 0;

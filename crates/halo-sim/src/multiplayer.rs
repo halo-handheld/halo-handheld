@@ -101,7 +101,7 @@ fn incoming_hit_from(w: &mut World, attacker: usize) {
 }
 
 fn seat_team(mode: MpMode, seat_idx: usize, team_mask: u8) -> u8 {
-    if mode == MpMode::TeamSlayer {
+    if mode.is_team() {
         (team_mask >> seat_idx) & 1
     } else {
         seat_idx as u8
@@ -109,8 +109,8 @@ fn seat_team(mode: MpMode, seat_idx: usize, team_mask: u8) -> u8 {
 }
 
 fn seat_armor_color(mode: MpMode, seat_idx: usize, team_mask: u8, armor_colors: &[u8; MAX_PLAYERS]) -> u8 {
-    if mode == MpMode::TeamSlayer {
-        // Team 0 = Red (1), Team 1 = Blue (2) matching Halo CE Team Slayer colors
+    if mode.is_team() {
+        // Team 0 = Red (1), Team 1 = Blue (2) matching Halo CE Team Slayer & CTF colors
         if ((team_mask >> seat_idx) & 1) == 0 { 1 } else { 2 }
     } else {
         armor_colors[seat_idx]
@@ -513,10 +513,11 @@ impl<'a> Duel<'a> {
             mode: rules.mode, variant: rules.variant, score_limit: rules.score_limit,
             team1_bots: 0, team2_bots: 0,
             player_team: seat_team(rules.mode, local_seat, team_mask),
-            team1_color: if rules.mode == MpMode::TeamSlayer { 1 } else { default_colors[0] },
-            team2_color: if rules.mode == MpMode::TeamSlayer { 2 } else { default_colors[1] },
+            team1_color: if rules.mode.is_team() { 1 } else { default_colors[0] },
+            team2_color: if rules.mode.is_team() { 2 } else { default_colors[1] },
             ..MpMatchConfig::DEFAULT
         };
+        world.init_mp_objective();
         let mut humans = [Human::default(); MAX_PLAYERS];
         for s in 0..player_count {
             let index = indices[s];
@@ -681,7 +682,7 @@ impl<'a> Duel<'a> {
         self.world.player_index = local_seat;
         let mode = self.world.mp_config.mode;
         self.world.mp_config.player_team = seat_team(mode, local_seat, team_mask);
-        if mode == MpMode::TeamSlayer {
+        if mode.is_team() {
             self.world.mp_config.team1_color = 1;
             self.world.mp_config.team2_color = 2;
         } else {
@@ -809,7 +810,7 @@ impl<'a> Duel<'a> {
             if !them.active || them.health <= 0.0 {
                 continue;
             }
-            if mode == MpMode::TeamSlayer && them.team == me.team {
+            if mode.is_team() && them.team == me.team {
                 continue;
             }
             let dx = them.pos[0] - me.pos[0];
@@ -825,16 +826,40 @@ impl<'a> Duel<'a> {
                 best_target = Some((j, d2, vis));
             }
         }
-        let Some((ti, _, visible)) = best_target else {
-            return Movement::default();
-        };
-        let them = &self.world.bipeds[ti];
-        let goal = if visible {
-            them.pos
-        } else if !nav.is_empty() {
-            crate::ai::compute_nav_waypoint_with_doors_col(me.pos, them.pos, nav, &[], cache, col)
+        let obj_goal = self.world.mp_objective_bot_goal(seat);
+        let carrying_flag = self.world.mp_objective.is_carrying_flag(seat).is_some();
+        let (goal, visible, target_pos, can_shoot) = if carrying_flag {
+            if let Some(og) = obj_goal {
+                let g = if !nav.is_empty() {
+                    crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
+                } else {
+                    og
+                };
+                (g, false, og, false)
+            } else {
+                return Movement::default();
+            }
+        } else if let Some((ti, d2, vis)) = best_target {
+            let them = &self.world.bipeds[ti];
+            let chase_obj = !vis || (obj_goal.is_some() && d2 > 14.0 * 14.0);
+            let nav_dst = if chase_obj { obj_goal.unwrap_or(them.pos) } else { them.pos };
+            let g = if vis && !chase_obj {
+                them.pos
+            } else if !nav.is_empty() {
+                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, nav_dst, nav, &[], cache, col)
+            } else {
+                nav_dst
+            };
+            (g, vis, them.pos, vis)
+        } else if let Some(og) = obj_goal {
+            let g = if !nav.is_empty() {
+                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
+            } else {
+                og
+            };
+            (g, false, og, false)
         } else {
-            them.pos
+            return Movement::default();
         };
         let dx = goal[0] - me.pos[0];
         let dy = goal[1] - me.pos[1];
@@ -861,11 +886,11 @@ impl<'a> Duel<'a> {
             pitch: (desired_pitch * 900.0).clamp(-80.0, 80.0) as i8,
             forward: if visible && dist < 2.2 { 0 } else if angle.abs() > 1.1 { 32 } else { 112 },
             right: strafe,
-            jump: (!visible || (them.pos[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
-            fire: visible && fire_burst && angle.abs() < 0.18 && dist < 16.0,
+            jump: (!visible || (target_pos[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
+            fire: can_shoot && fire_burst && angle.abs() < 0.18 && dist < 16.0,
             melee: visible && dist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0,
-            change_weapon: out_of_ammo && tick % 20 == 0,
-            reload: cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,
+            change_weapon: !carrying_flag && out_of_ammo && tick % 20 == 0,
+            reload: !carrying_flag && cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,
             ..Movement::default()
         }
     }
@@ -876,7 +901,7 @@ impl<'a> Duel<'a> {
         let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
         self.armor_colors[0] = colors[0] % cap;
         self.armor_colors[1] = colors[1] % cap;
-        if self.world.mp_config.mode != MpMode::TeamSlayer {
+        if !self.world.mp_config.mode.is_team() {
             self.world.bipeds[0].armor_color = self.armor_colors[0];
             self.world.bipeds[1].armor_color = self.armor_colors[1];
             self.world.mp_config.team1_color = self.armor_colors[0];
@@ -894,7 +919,7 @@ impl<'a> Duel<'a> {
                     seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
             }
         }
-        if mode != MpMode::TeamSlayer {
+        if !mode.is_team() {
             self.world.mp_config.team1_color = self.armor_colors[0];
             self.world.mp_config.team2_color = self.armor_colors[1];
         }
@@ -1076,8 +1101,13 @@ impl<'a> Duel<'a> {
             }
             let h = &mut self.humans[i];
             let cv = cvs[i];
+            let carrying_flag_before = w.mp_objective.is_carrying_flag(i).is_some();
+            if carrying_flag_before && cv.change_weapon {
+                w.drop_carried_flag(i, Some(col));
+            }
+            let b = &mut w.bipeds[i];
             b.apply_look(cv, false);
-            if cv.change_weapon {
+            if cv.change_weapon && !carrying_flag_before {
                 let (old, new) = b.change_slot();
                 if i == w.player_index { w.fp_weapon.on_weapon_swap(old, new); }
             }
@@ -1120,7 +1150,11 @@ impl<'a> Duel<'a> {
             }
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
+            let carrying_flag = w.mp_objective.is_carrying_flag(i).is_some();
             let mut controls = cvs[i];
+            if carrying_flag {
+                controls.fire = false;
+            }
             if controls.fire && !projectiles::has_capacity_for(w, kind, arena) { controls.fire = false; }
             let targets = match kind {
                 crate::WeaponKind::Needler | crate::WeaponKind::RocketLauncher => Targets::default(),
@@ -1141,7 +1175,7 @@ impl<'a> Duel<'a> {
                 let can_throw = projectiles::has_grenade_capacity_for(w, arena);
                 w.player_grenade(i, controls, eye, col, can_throw);
             }
-            if input.melee && in_veh.is_none() && w.mp_winner < 0 {
+            if (input.melee || (carrying_flag && input.fire)) && in_veh.is_none() && w.mp_winner < 0 {
                 let (sy, cy) = facing[i];
                 let (sp, cp) = crate::sim_sin_cos(w.bipeds[i].pitch);
                 w.player_melee(i, eye, [cy * cp, sy * cp, sp], col);
@@ -1164,6 +1198,7 @@ impl<'a> Duel<'a> {
         }
         if w.mp_winner < 0 {
             self.items.step(w, &mut self.humans[..n], &use_flags[..n], col);
+            w.step_mp_objective(n, active_mask as u64, Some(col));
         } else {
             for h in &mut self.humans[..n] { h.pickup.prompt = None; }
             w.pickup_hud.prompt_active = false;
