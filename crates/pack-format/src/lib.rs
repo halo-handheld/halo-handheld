@@ -699,6 +699,8 @@ pub enum ModelId {
     Ghost = 16,
     /// Sergeant Avery Johnson (`marine_armored` permutation `sgt_johnson-100`: cap, face, bare tattooed arms).
     SergeantJohnson = 17,
+    /// M808B Scorpion Main Battle Tank (`vehicles\scorpion\scorpion_mp\scorpion_mp` or `vehicles\scorpion\scorpion`).
+    Scorpion = 18,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).
@@ -785,6 +787,10 @@ pub const PART_FLAG_SKINNED: u32 = 1 << 0;
 /// V5 Hardware Lighting flag: rigid parts store 16-byte `PackLitVertex` and skinned parts store
 /// 24-byte `PackLitSkinnedVertex` (both carrying Bungie's artist-authored `NORMAL_8BIT` normals).
 pub const PART_FLAG_NORMALS: u32 = 1 << 1;
+/// Scorpion independent turret yaw assembly (`frame turret rotator`, `frame turret`).
+pub const PART_FLAG_TURRET: u32 = 1 << 2;
+/// Scorpion independent 90mm cannon + coaxial MG pitch/yaw assembly (`frame aiming gun`, `frame cannon`).
+pub const PART_FLAG_CANNON: u32 = 1 << 3;
 
 pub const ANIM_CLIP_IDLE: u8 = 0;
 pub const ANIM_CLIP_WALK: u8 = 1;
@@ -1460,10 +1466,14 @@ pub enum SoundId {
     AnnHillControlled = 78,
     AnnHillContested = 79,
     AnnHillMoved = 80,
+    /// Retail Halo CE Scorpion 90mm tank cannon boom (`sound\sfx\impulse\impacts\scorpion_projectile`).
+    ScorpionCannon = 81,
+    /// Retail Halo CE Banshee / Hunter Fuel Rod Cannon fire (`sound\sfx\weapons\fuel rod gun\fire`).
+    FuelRodFire = 82,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 81;
+    pub const COUNT: usize = 83;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1548,6 +1558,8 @@ impl SoundId {
             78 => Some(Self::AnnHillControlled),
             79 => Some(Self::AnnHillContested),
             80 => Some(Self::AnnHillMoved),
+            81 => Some(Self::ScorpionCannon),
+            82 => Some(Self::FuelRodFire),
             _ => None,
         }
     }
@@ -1585,6 +1597,8 @@ impl SoundId {
             | Self::WarthogChaingun
             | Self::SniperFire
             | Self::RocketFire
+            | Self::ScorpionCannon
+            | Self::FuelRodFire
             | Self::ShotgunFire
             | Self::ShotgunReload => SoundClass::PlayerWeapon,
             Self::ShieldHit
@@ -1659,7 +1673,8 @@ impl SoundId {
             Self::ShieldHit | Self::ShieldDepleted => (2.5, 22.0),
             Self::FragExplode | Self::NeedlerSupercombine => (6.0, 55.0),
             Self::SniperFire => (5.0, 95.0),
-            Self::RocketFire => (6.0, 85.0),
+            Self::RocketFire | Self::ScorpionCannon => (6.0, 95.0),
+            Self::FuelRodFire => (5.0, 70.0),
             Self::PelicanEngine => (15.0, 75.0),
             Self::BansheeEngine => (5.0, 45.0),
             Self::WarthogEngine | Self::GhostEngine => (5.0, 42.0),

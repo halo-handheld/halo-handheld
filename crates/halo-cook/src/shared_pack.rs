@@ -16,8 +16,8 @@ use pack_format::{
     PackBspSwitch, PackCameraPoint, PackEncounter, PackEncountersHeader, PackFiringPos,
     PackLitSkinnedVertex, PackLitVertex, PackModel, PackModelPart, PackModelTexture,
     PackScriptEntry, PackScriptsHeader, PackSpawnPoint, PackSquad, PackTriggerVolume,
-    SharedPackHeader, PART_FLAG_NORMALS, PART_FLAG_SKINNED, SCRIPT_ACT_AI_PLACE,
-    SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC, SHARED_VERSION,
+    SharedPackHeader, PART_FLAG_CANNON, PART_FLAG_NORMALS, PART_FLAG_SKINNED, PART_FLAG_TURRET,
+    SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC, SHARED_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -101,6 +101,17 @@ pub fn cook_shared_pack(
     encounters: Option<&ScenarioEncounters>,
     scripts: Option<&ScenarioScripts>,
 ) -> (Vec<u8>, SharedCookStats) {
+    cook_shared_pack_with_extra(map, None, encounters, scripts)
+}
+
+/// Cook `shared.hpak` from `map`, optionally extracting cross-map retail models (e.g. Xbox `a30.map`
+/// Banshee when cooking `bloodgulch.map`) from `extra_map`.
+pub fn cook_shared_pack_with_extra(
+    map: &HaloMap,
+    extra_map: Option<&HaloMap>,
+    encounters: Option<&ScenarioEncounters>,
+    scripts: Option<&ScenarioScripts>,
+) -> (Vec<u8>, SharedCookStats) {
     let specs: &[(ModelId, &str, bool, i16)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
         (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
@@ -121,6 +132,8 @@ pub fn cook_shared_pack(
         (ModelId::Ghost, "vehicles\\ghost\\ghost", false, 0),
         // Sergeant Avery Johnson (`sgt_johnson-100`: iconic cap, mustache, face, bare tattooed arms!)
         (ModelId::SergeantJohnson, "characters\\marine_armored\\marine_armored", false, 100),
+        // M808B Scorpion Main Battle Tank (`scorpion_mp` in MP maps, fallback `scorpion` in campaign maps)
+        (ModelId::Scorpion, "vehicles\\scorpion\\scorpion_mp\\scorpion_mp", false, 0),
     ];
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
@@ -130,9 +143,18 @@ pub fn cook_shared_pack(
             ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Crewman | ModelId::Captain
         );
         // V2 Visual Fidelity: upgrade Covenant & Vehicles (Elites, Grunts, Jackals, Hunters, Warthog,
-        // Ghost, Banshee, Pelican, Dropship) from Medium LOD 2 -> High LOD 3 (far crowds still use LOD1!).
+        // Ghost, Banshee, Scorpion, Pelican, Dropship) from Medium LOD 2 -> High LOD 3.
         let lod = if is_fp_weapon || id == ModelId::Cyborg || is_human_npc { 4 } else { 3 };
-        if let Some(m) = map.extract_model_with_lod(path, variant_num, lod) {
+        let mut model = map.extract_model_with_lod(path, variant_num, lod);
+        if model.as_ref().map_or(true, |m| m.triangles.is_empty()) && id == ModelId::Scorpion {
+            model = map.extract_model_with_lod("vehicles\\scorpion\\scorpion", variant_num, lod);
+        }
+        if model.as_ref().map_or(true, |m| m.triangles.is_empty()) && id == ModelId::Banshee {
+            if let Some(em) = extra_map {
+                model = em.extract_model_with_lod(path, variant_num, lod);
+            }
+        }
+        if let Some(m) = model {
             if !m.triangles.is_empty() {
                 extracted.push((id, is_fp_weapon, m));
             }
@@ -281,6 +303,8 @@ pub fn cook_shared_pack(
                                 && !slow_dim.contains("glass")
                                 && !slow_dim.contains("chain"),
                             ModelId::Ghost => slow_dim.contains("ghost") && !slow_dim.contains("seat"),
+                            ModelId::Banshee => slow_dim.contains("banshee"),
+                            ModelId::Scorpion => slow_dim.contains("scorpion") && !slow_dim.contains("tread"),
                             _ => false,
                         };
                     let dim: u16 = if want_hero_256 {
@@ -427,20 +451,40 @@ pub fn cook_shared_pack(
         }
         let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
 
-        // Group triangles by shader, then split each shader group by <= 8 bones (Step 3.3!)
-        let mut by_shader: BTreeMap<usize, Vec<&ModelTriangle>> = BTreeMap::new();
+        // Group triangles by (shader, turret_group), then split each group by <= 8 bones (Step 3.3!).
+        // For `ModelId::Scorpion`, separate hull (`0`), turret (`1`: nodes 7..=8), and 90mm cannon/MG (`2`: nodes 9..=10)
+        // so the PSP renderer can rotate the 3D turret yaw & barrel pitch independently with zero skinning cost!
+        let scorpion_group = |t: &ModelTriangle| -> u8 {
+            if *id != ModelId::Scorpion {
+                return 0;
+            }
+            let n0 = t.verts[0].node0;
+            if n0 == 9 || n0 == 10 {
+                2
+            } else if n0 == 7 || n0 == 8 {
+                1
+            } else {
+                0
+            }
+        };
+        let mut by_shader: BTreeMap<(usize, u8), Vec<&ModelTriangle>> = BTreeMap::new();
         for t in &filtered_tris {
-            by_shader.entry(t.shader_index).or_default().push(t);
+            by_shader.entry((t.shader_index, scorpion_group(t))).or_default().push(t);
         }
 
         let mut parts = Vec::new();
-        for (sh_idx, tris) in by_shader {
+        for ((sh_idx, tgroup), tris) in by_shader {
             let tex_idx = model_tex_maps[mi].get(sh_idx).copied().unwrap_or(u16::MAX);
             let preset = m
                 .shaders
                 .get(sh_idx)
                 .map(|s| map_shader_preset(s.surface_kind) as u8)
                 .unwrap_or(0);
+            let extra_flag = match tgroup {
+                1 => PART_FLAG_TURRET,
+                2 => PART_FLAG_CANNON,
+                _ => 0,
+            };
             let split = split_tris_by_max_bones(&tris, MAX_GE_BONES_PER_PART);
             for (bones_vec, part_tris) in split {
                 align16(&mut buf);
@@ -547,7 +591,7 @@ pub fn cook_shared_pack(
                     bones: bones_arr,
                     vertices_offset: v_off,
                     vertex_count: (part_tris.len() * 3) as u32,
-                    flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS,
+                    flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS | extra_flag,
                     _pad: [0; 2],
                 });
             }
@@ -612,14 +656,19 @@ pub fn cook_shared_pack(
             } else {
                 crate::lod_simplify::simplify_model_triangles(&filtered_tris, 0.25)
             };
-            let mut lod1_by_sh: BTreeMap<usize, Vec<&ModelTriangle>> = BTreeMap::new();
+            let mut lod1_by_sh: BTreeMap<(usize, u8), Vec<&ModelTriangle>> = BTreeMap::new();
             for t in &simp_tris {
-                lod1_by_sh.entry(t.shader_index).or_default().push(t);
+                lod1_by_sh.entry((t.shader_index, scorpion_group(t))).or_default().push(t);
             }
             let mut lod1_parts: Vec<PackModelPart> = Vec::new();
-            for (sh_idx, tris_list) in lod1_by_sh {
+            for ((sh_idx, tgroup), tris_list) in lod1_by_sh {
                 let tex_idx = model_tex_maps[mi].get(sh_idx).copied().unwrap_or(u16::MAX);
                 let preset = m.shaders.get(sh_idx).map(|sh| map_shader_preset(sh.surface_kind) as u8).unwrap_or(0);
+                let l1_extra_flag = match tgroup {
+                    1 => PART_FLAG_TURRET,
+                    2 => PART_FLAG_CANNON,
+                    _ => 0,
+                };
                 let subparts = if is_skinned {
                     split_tris_by_max_bones(&tris_list, MAX_GE_BONES_PER_PART)
                 } else {
@@ -700,7 +749,7 @@ pub fn cook_shared_pack(
                         bones: bones_arr,
                         vertices_offset: v_off,
                         vertex_count: (part_tris.len() * 3) as u32,
-                        flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS,
+                        flags: (if is_skinned { PART_FLAG_SKINNED } else { 0 }) | PART_FLAG_NORMALS | l1_extra_flag,
                         _pad: [0; 2],
                     });
                 }

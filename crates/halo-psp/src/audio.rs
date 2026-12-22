@@ -1219,8 +1219,11 @@ pub fn update_vehicle_engine(
             continue;
         }
         let sid = match v.kind {
-            halo_sim::vehicle::VehicleKind::Warthog => SoundId::WarthogEngine,
+            halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Scorpion => {
+                SoundId::WarthogEngine
+            }
             halo_sim::vehicle::VehicleKind::Ghost => SoundId::GhostEngine,
+            halo_sim::vehicle::VehicleKind::Banshee => SoundId::BansheeEngine,
             _ => continue,
         };
         let (gain, pan) = if player_veh == Some(vi) {
@@ -1248,7 +1251,8 @@ pub fn update_vehicle_engine(
     let (lq, rq) = gain_pan_to_q15(gain.clamp(0.0, 0.96), pan);
     let pitch_f = match sid {
         SoundId::GhostEngine => 0.85 + rpm * 0.55,
-        _ => 0.78 + rpm * 0.72, // Authentic Warthog V8 idle rumble (0.78x) -> redline roar (1.50x)!
+        SoundId::BansheeEngine => 0.80 + rpm * 0.78, // Banshee turbine whine from hover to dive boost!
+        _ => 0.78 + rpm * 0.72, // Authentic Warthog/Scorpion diesel idle rumble -> redline roar!
     };
     let pitch_q8 = ((pitch_f * 256.0) as u32).clamp(180, 410);
     ENGINE_PITCH_Q8.store(pitch_q8, Ordering::Relaxed);

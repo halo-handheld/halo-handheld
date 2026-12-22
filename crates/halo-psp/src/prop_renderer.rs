@@ -1834,6 +1834,7 @@ pub unsafe fn draw_world_props(
 
     // 1. Static & Script-Spawned Scenery/Cutscene placements (rocks, crashed pod, trees, Halo ring, Keyes, Cortana, Marines, Pelicans)
     let in_cinematic = world.hs_vm.camera_control || world.hs_vm.cinematic_active;
+    let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
     let is_space_scale = fog_end > 500.0;
     if PROP_CULL_VALID {
         // 1a. Fast sequential L1-cache scan over 32-byte precomputed static scenery bounds (zero `sim_sin_cos` or cold model chase!)
@@ -1841,7 +1842,7 @@ pub unsafe fn draw_world_props(
         let s_arr = &*(&raw const STATIC_PROP_CULL);
         for ci in 0..s_len {
             let c = &s_arr[ci];
-            if (c.bsp_mask & bsp_bit) == 0 {
+            if (c.bsp_mask & bsp_bit) == 0 || (is_mp && (c.flags & 2) != 0) {
                 continue;
             }
             let dx = c.wc[0] - cam_pos[0];
@@ -2114,6 +2115,9 @@ pub unsafe fn draw_world_props(
             }
         }
         let is_veh_mdl = (md.flags & pack_format::prop_pack::PROP_MODEL_VEHICLE) != 0;
+        if is_mp && is_veh_mdl {
+            continue;
+        }
         let is_hero_mdl = (md.flags & (PROP_MODEL_BIPED | pack_format::prop_pack::PROP_MODEL_VEHICLE | pack_format::prop_pack::PROP_MODEL_AIRCRAFT)) != 0;
         let sid = (pl_idx as u16) & 1023;
         let track_id = if pl_idx < 1024 { (crate::persist::OBJ_BASE_SCENERY + pl_idx) as u16 } else { u16::MAX };

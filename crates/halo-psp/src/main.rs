@@ -3247,12 +3247,13 @@ unsafe fn psp_main_inner() {
             let v = &world.vehicles[vi];
             let vspd = psp_math::sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
             let (chase_dist, chase_up) = match v.model_id() {
-                7 => (4.5f32, 1.3f32),
-                16 => (3.05f32 + (vspd / 6.4).clamp(0.0, 1.0) * 0.35, 1.10f32),
-                _ => (3.75f32 + (vspd / 9.2).clamp(0.0, 1.0) * 0.68, 1.08f32),
+                7 => (4.2f32, 1.35f32),  // Banshee 3D aerial chase cam
+                16 => (3.05f32 + (vspd / 6.4).clamp(0.0, 1.0) * 0.35, 1.10f32), // Ghost hover cam
+                18 => (4.65f32, 1.85f32), // Scorpion M808B wide heavy tank chase cam
+                _ => (3.75f32 + (vspd / 9.2).clamp(0.0, 1.0) * 0.68, 1.08f32), // Warthog
             };
             let vc = v.com_world();
-            let pivot = if v.model_id() == 6 {
+            let pivot = if matches!(v.model_id(), 6 | 18) {
                 [vc[0], vc[1], vc[2] + chase_up]
             } else {
                 [v.pos[0], v.pos[1], v.pos[2] + chase_up]

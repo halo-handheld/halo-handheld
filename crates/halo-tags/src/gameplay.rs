@@ -507,7 +507,9 @@ pub fn extract_placed_objects(map: &HaloMap) -> Vec<ExtractedPlacedObject> {
     // Also extract script-spawned cinematic centerpiece vehicles (e.g. `glory_halo`, `x20_halo`,
     // `scenery_bomber`, `x10_pelican_1/2`) from `scnr.vehicles` (`0x240`, palette `0x24C`, stride `120`)
     // as `not_placed_auto` Scenery so retail HaloScript `(object_create_anew ...)` spawns them!
-    {
+    // Never bake static vehicle props in Multiplayer maps (`map_type == 1`), where `world.vehicles`
+    // owns all drivable MP vehicles (`Warthog`, `Ghost`, `Scorpion`, `Banshee`).
+    if map.header.map_type != 1 {
         let vpal = read_palette(0x24C, false);
         if let (Some(vcnt), Some(vva)) = (r_u32(&map.data, so + 0x240), r_u32(&map.data, so + 0x244)) {
             if vcnt > 0 && vva >= map.magic_delta {

@@ -32,8 +32,9 @@ CAMPAIGN_MAPS = [
     ("b30", []),
 ]
 
-REQUIRED_MAPS_MP = [UI_MAP, *MP_MAPS]
-REQUIRED_MAPS_ALL = [UI_MAP, *MP_MAPS, *(m for m, _ in CAMPAIGN_MAPS)]
+# `a30.map` is also checked in MP mode because Blood Gulch extracts the retail Xbox Banshee from it.
+REQUIRED_MAPS_MP = [UI_MAP, "a30", *MP_MAPS]
+REQUIRED_MAPS_ALL = list(dict.fromkeys([*REQUIRED_MAPS_MP, *(m for m, _ in CAMPAIGN_MAPS)]))
 
 
 def print_header(title: str) -> None:

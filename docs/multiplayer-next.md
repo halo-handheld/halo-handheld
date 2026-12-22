@@ -194,8 +194,8 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [x] **King of the Hill (All 6 MP Maps)** — Retail hill zones across all 6 maps, uncontested scoring, contested pause, 60s moving hill rotations, 3D glowing perimeter hill wall, 3D HUD hill waypoint/ticker/scoreboard, AI hill pathing, `halo-server --mode koth`, and authentic Halo CE Jeff Steitzer KotH announcer callouts.
 
 ##### Wave 4 · Heavy Vehicles (Blood Gulch)
-- [ ] **Banshee (`banshee`)** — Authoritative 3D flight physics, dual plasma cannons + fuel rod secondary, boost/pitch/roll controls, and `<=1,200 B` network sync on Blood Gulch.
-- [ ] **Scorpion Tank (`scorpion`)** — Authoritative tread drive, turret yaw/pitch aiming, main 90mm cannon + coaxial MG, passenger treads, and `<=1,200 B` network sync on Blood Gulch.
+- [x] **Banshee (`banshee`)** — Genuine retail Xbox Banshee (cooked automatically from sibling `a30.map`), authoritative 3D flight physics, hover stall, boost surge, aerodynamic bank roll, twin wingtip plasma cannons + Fuel Rod Mortar secondary (`[L]`), anti-ceiling clamp, and `<= 1,200 B` 8-vehicle network sync on Blood Gulch.
+- [x] **Scorpion Tank (`scorpion`)** — Genuine retail Xbox `scorpion_mp` with 3-pass articulated hull / 360° turret / elevating 90mm cannon, authoritative tread drive, 4-corner terrain conforming, `[R]` 90mm shell (3.5s reload) + `[L]` coaxial 7.62mm MG, 2 passenger tread seats, and `<= 1,200 B` (`1,198 B` worst-case) network sync on Blood Gulch.
 
 #### Pre-Beta Reliability, Performance & Gameplay Hardening (Must-Haves)
 - [ ] **High-RTT & Packet-Loss Combat Verification (100–180 ms RTT, 2–5% loss):** Stress-test hitscan, projectiles, melee, and vehicle boarding/exit (`pair server-check` / `pair crossing-check` + WAN playtest) — zero rubberbanding or phantom hits.

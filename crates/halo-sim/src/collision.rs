@@ -1102,7 +1102,15 @@ fn is_static_solid_prop(pl: &pack_format::prop_pack::PackPropPlacement, m: &pack
         return false;
     }
     match pl.kind {
-        PROP_KIND_SCENERY => true,
+        PROP_KIND_SCENERY => {
+            // Never treat unnamed static vehicle scenery (e.g. legacy MP `props.hpak` `scnr.vehicles`)
+            // as solid boulders — drivable `world.vehicles` own their collision boxes!
+            let is_static_drivable_veh = pl.name_index < 0
+                && (m.flags & PROP_MODEL_VEHICLE) != 0
+                && (m.flags & (PROP_MODEL_CRASH_POD | PROP_MODEL_AIRCRAFT)) == 0
+                && m.radius >= 1.2;
+            !is_static_drivable_veh
+        }
         PROP_KIND_MACHINE => match pl.subtype {
             MACH_SUB_CRYOTUBE | MACH_SUB_SHIELD_PAD => true,
             // Walkable light bridge is flat (scale.z <= 20), whereas vertical beam emitters (177 wu tall) are non-solid!

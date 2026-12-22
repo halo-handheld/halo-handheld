@@ -627,7 +627,16 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // -----------------------------------------------------------------
         let cx = 240i16;
         let cy = 136i16;
-        let ret_col = if world.aim_assist_active || world.last_shot_hit {
+        let ret_col = if let Some((vi, _)) = in_veh {
+            let v = &world.vehicles[vi];
+            if v.kind == halo_sim::vehicle::VehicleKind::Scorpion && v.boost_cooldown > 0 {
+                HALO_AMBER // 90mm tank cannon reloading indicator
+            } else if world.aim_assist_active || world.last_shot_hit {
+                HALO_RED_ALERT
+            } else {
+                HALO_CYAN_BRIGHT
+            }
+        } else if world.aim_assist_active || world.last_shot_hit {
             HALO_RED_ALERT
         } else {
             HALO_CYAN_BRIGHT
@@ -953,18 +962,29 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             halo_sim::vehicle::VehicleKind::Warthog => "WARTHOG",
             halo_sim::vehicle::VehicleKind::Banshee => "BANSHEE",
             halo_sim::vehicle::VehicleKind::Ghost => "GHOST",
+            halo_sim::vehicle::VehicleKind::Scorpion => "SCORPION",
             _ => "VEHICLE",
         };
-        let sname = match seat {
-            halo_sim::vehicle::SeatRole::Driver => "DRIVER",
-            halo_sim::vehicle::SeatRole::Gunner => "GUNNER",
-            halo_sim::vehicle::SeatRole::Passenger => "PASSENGER",
+        let sname = match (v.kind, seat) {
+            (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => "TANKER",
+            (halo_sim::vehicle::VehicleKind::Scorpion, _) => "TREAD",
+            (_, halo_sim::vehicle::SeatRole::Driver) => "DRIVER",
+            (_, halo_sim::vehicle::SeatRole::Gunner) => "GUNNER",
+            (_, halo_sim::vehicle::SeatRole::Passenger) => "PASSENGER",
         };
         let kmh = (v.speed_wu() * 3.048 * 3.6) as u32;
-        let mut vline = StackBuf::<36>::new();
-        let _ = write!(vline, "{} [{}] {} KM/H", vname, sname, kmh);
+        let mut vline = StackBuf::<48>::new();
+        if v.kind == halo_sim::vehicle::VehicleKind::Scorpion && seat == halo_sim::vehicle::SeatRole::Driver {
+            let shell_st = if v.boost_cooldown > 0 { "RELOADING" } else { "90MM READY" };
+            let _ = write!(vline, "{} [{}] {} KM/H", vname, shell_st, kmh);
+        } else if v.kind == halo_sim::vehicle::VehicleKind::Banshee {
+            let rod_st = if v.boost_cooldown > 0 { "FUEL ROD..." } else { "FUEL ROD OK" };
+            let _ = write!(vline, "{} [{}] {} KM/H", vname, rod_st, kmh);
+        } else {
+            let _ = write!(vline, "{} [{}] {} KM/H", vname, sname, kmh);
+        }
         let vw = ((measure_text(vline.as_str(), false) as f32) * 0.78) as i16;
-        draw_text_hud_compact((470 - vw).max(260), 252, HALO_CYAN_BRIGHT, vline.as_str());
+        draw_text_hud_compact((470 - vw).max(220), 238, HALO_CYAN_BRIGHT, vline.as_str());
     }
 
     // Authentic understated Halo CE floating chapter/objective text (compact 0.78x Bungie font!)
@@ -1088,7 +1108,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             let dx = vc[0] - p.pos[0];
             let dy = vc[1] - p.pos[1];
             let dz = vc[2] - p.pos[2];
-            let max_r = if v.is_flipped() { 2.75f32 } else { 2.4f32 };
+            let max_r = if v.is_flipped() {
+                2.75f32
+            } else if v.kind == halo_sim::vehicle::VehicleKind::Scorpion {
+                2.85f32
+            } else {
+                2.4f32
+            };
             if dx * dx + dy * dy + dz * dz <= max_r * max_r {
                 let vact = if v.is_flipped() {
                     "flip Warthog"
@@ -1096,6 +1122,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     match v.kind {
                         halo_sim::vehicle::VehicleKind::Warthog => "drive Warthog",
                         halo_sim::vehicle::VehicleKind::Ghost => "pilot Ghost",
+                        halo_sim::vehicle::VehicleKind::Scorpion => {
+                            if v.seats[0] < 0 { "drive Scorpion" } else { "ride Scorpion tread" }
+                        }
                         _ => "pilot Banshee",
                     }
                 };

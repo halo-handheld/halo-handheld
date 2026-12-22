@@ -1,14 +1,16 @@
 //! Compact authoritative vehicle snapshots for 2..=6 player dedicated arenas (Blood Gulch
-//! Warthogs + Ghosts). Uses 1 byte when no vehicles are active, and at most 113 bytes with
-//! all 4 Blood Gulch vehicles active — keeping 6-player `ArenaSnapshot` strictly <= 1200 B MTU.
+//! Warthogs, Ghosts, Scorpions & Banshees). Uses 1 byte when no vehicles are active, and at most
+//! 225 bytes with all 8 Blood Gulch vehicles active — keeping 6-player `ArenaSnapshot` <= 1200 B MTU.
 use super::{word, MAX_PLAYERS};
 
-pub const ARENA_VEHICLES: usize = 4;
+pub const ARENA_VEHICLES: usize = 8;
 pub const RECORD: usize = 28;
 pub(super) const MAX_BYTES: usize = 1 + RECORD * ARENA_VEHICLES;
 
 pub const KIND_WARTHOG: u8 = 0;
 pub const KIND_GHOST: u8 = 1;
+pub const KIND_BANSHEE: u8 = 2;
+pub const KIND_SCORPION: u8 = 3;
 pub const EMPTY_SEAT: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +65,7 @@ fn valid_seat(seat: u8) -> bool {
 
 impl ArenaVehicle {
     pub fn valid(&self) -> bool {
-        self.kind <= KIND_GHOST
+        self.kind <= KIND_SCORPION
             && self.pos.iter().all(|v| v.is_finite() && v.abs() <= 65536.0)
             && self.vel.iter().all(|v| v.is_finite() && v.abs() <= 512.0)
             && self.yaw.is_finite()
@@ -97,7 +99,8 @@ impl ArenaVehicle {
             | ((self.kind as u16 & 1) << 9)
             | (((self.up[2] < 0.0) as u16) << 10)
             | ((self.firing as u16) << 11)
-            | ((steer_q & 7) << 12);
+            | ((steer_q & 7) << 12)
+            | (((self.kind as u16 >> 1) & 1) << 15);
         dst[24..26].copy_from_slice(&meta.to_le_bytes());
         dst[26] = self.health;
         dst[27] = self.engine_rpm;
@@ -111,9 +114,6 @@ impl ArenaVehicle {
         let float = |i| f32::from_bits(word(src, i));
         let i16_at = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
         let meta = u16::from_le_bytes([src[24], src[25]]);
-        if (meta & 0x8000) != 0 {
-            return None;
-        }
         let steer_raw = ((meta >> 12) & 7) as i8;
         if steer_raw > 6 {
             return None;
@@ -131,8 +131,9 @@ impl ArenaVehicle {
         if (meta & (1 << 10)) != 0 {
             uz = -uz;
         }
+        let kind = (((meta >> 9) & 1) | (((meta >> 15) & 1) << 1)) as u8;
         let v = Self {
-            kind: ((meta >> 9) & 1) as u8,
+            kind,
             pos: [float(0), float(4), float(8)],
             vel: [
                 i16_at(12) as f32 / 64.0,
@@ -183,7 +184,7 @@ impl ArenaVehicles {
 
     pub(super) fn read_prefix(src: &[u8]) -> Option<(Self, &[u8])> {
         let mask = *src.first()?;
-        if (mask >> ARENA_VEHICLES) != 0 {
+        if ((mask as u16) >> ARENA_VEHICLES) != 0 {
             return None;
         }
         let need = 1 + RECORD * (mask.count_ones() as usize);

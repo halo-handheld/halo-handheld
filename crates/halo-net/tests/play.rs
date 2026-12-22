@@ -385,9 +385,9 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     let mut projectiles = ArenaProjectiles::default();
     for i in 0..ARENA_SLOTS {
         projectiles.0[i] = Some(ArenaFlight {
-            kind: ProjKind::Rocket,
+            kind: if i % 3 == 0 { ProjKind::FuelRod } else { ProjKind::Rocket },
             owner_seat: (i % MAX_PLAYERS) as u8,
-            remaining: 200,
+            remaining: if i % 3 == 0 { 110 } else { 200 },
             position: [i as f32, 2.0, 3.0],
             velocity: [5.0, -3.0, 0.0],
         });
@@ -396,8 +396,14 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     effects.record(FxKind::Blast, [1.0, 2.0, 3.0], [0.0; 3]);
     let mut vehicles = halo_net::play::vehicles::ArenaVehicles::default();
     for i in 0..halo_net::play::vehicles::ARENA_VEHICLES {
+        let kind = match i {
+            0 | 1 => halo_net::play::vehicles::KIND_WARTHOG,
+            2 | 3 => halo_net::play::vehicles::KIND_GHOST,
+            4 | 5 => halo_net::play::vehicles::KIND_SCORPION,
+            _ => halo_net::play::vehicles::KIND_BANSHEE,
+        };
         vehicles.0[i] = Some(halo_net::play::vehicles::ArenaVehicle {
-            kind: if i < 2 { halo_net::play::vehicles::KIND_WARTHOG } else { halo_net::play::vehicles::KIND_GHOST },
+            kind,
             pos: [50.0 + i as f32 * 10.0, -100.0, 1.5],
             vel: [4.0, -2.0, 0.5],
             yaw: 1.25 - i as f32 * 0.5,

@@ -66,6 +66,7 @@ pub(super) fn snapshot(w: &World) -> Option<Projectiles> {
                 ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
                 ProjectileKind::Bullet => Kind::Bullet,
                 ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
+                ProjectileKind::FuelRod => Kind::FuelRod,
                 _ => return None,
             },
             owner: *SEATS.get(p.owner_biped as usize)?,
@@ -92,6 +93,7 @@ pub(super) fn snapshot_arena(w: &World, player_count: usize) -> Option<ArenaProj
                 ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
                 ProjectileKind::Bullet => Kind::Bullet,
                 ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
+                ProjectileKind::FuelRod => Kind::FuelRod,
                 _ => return None,
             },
             owner_seat: p.owner_biped as u8,
@@ -123,6 +125,7 @@ impl History {
                 Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
                 Kind::Bullet => ProjectileKind::Bullet,
                 Kind::PlasmaBolt => ProjectileKind::PlasmaBolt,
+                Kind::FuelRod => ProjectileKind::FuelRod,
             };
             let owner = slot(f.owner) as u16;
             // Each supported timer decreases once per tick after launch (frag grenades
@@ -160,6 +163,7 @@ impl History {
                 Kind::PlasmaGrenade => ProjectileKind::PlasmaGrenade,
                 Kind::Bullet => ProjectileKind::Bullet,
                 Kind::PlasmaBolt => ProjectileKind::PlasmaBolt,
+                Kind::FuelRod => ProjectileKind::FuelRod,
             };
             let owner = f.owner_seat as u16;
             let same_flight = p.fuse_ticks.checked_sub(2) == Some(f.remaining)

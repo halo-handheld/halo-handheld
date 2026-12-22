@@ -20,6 +20,7 @@ pub enum VehicleKind {
     Pelican = 2,
     CovenantDropship = 3,
     Ghost = 4,
+    Scorpion = 5,
 }
 
 #[repr(u8)]
@@ -99,12 +100,17 @@ pub struct Vehicle {
     pub abandoned_ticks: u16,
 }
 
-/// Retail Blood Gulch MP vehicle placements: 2 Warthogs + 2 Ghosts (Red & Blue bases).
-pub const BLOOD_GULCH_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 4] = [
+/// Retail Blood Gulch MP vehicle placements: 2 Warthogs + 2 Ghosts + 2 Scorpions (exact retail Xbox
+/// `bloodgulch.map` `scnr` coordinates) + 2 Banshees (on open retail flank vehicle pads).
+pub const BLOOD_GULCH_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 8] = [
     (VehicleKind::Warthog, [88.5, -145.5, 1.06], 2.20),
     (VehicleKind::Warthog, [49.5, -90.5, 0.34], -0.95),
     (VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52),
     (VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54),
+    (VehicleKind::Scorpion, [95.46, -174.39, 0.75], 1.61),
+    (VehicleKind::Scorpion, [40.38, -63.96, 0.91], -1.61),
+    (VehicleKind::Banshee, [104.69, -149.32, 0.35], 1.87),
+    (VehicleKind::Banshee, [26.99, -86.83, 0.55], -0.78),
 ];
 
 /// Retail Xbox `bloodgulch.map` `warthog.phys` + OpenCE `physics.c` constants (30 Hz tick units),
@@ -392,12 +398,13 @@ impl Vehicle {
             VehicleKind::Pelican => 8,
             VehicleKind::CovenantDropship => 9,
             VehicleKind::Ghost => 16,
+            VehicleKind::Scorpion => 18,
         }
     }
 
     pub fn max_seats(&self) -> usize {
         match self.kind {
-            VehicleKind::Warthog => 3,
+            VehicleKind::Warthog | VehicleKind::Scorpion => 3,
             VehicleKind::Banshee | VehicleKind::Ghost => 1,
             VehicleKind::Pelican | VehicleKind::CovenantDropship => 1,
         }
@@ -410,6 +417,7 @@ impl Vehicle {
             VehicleKind::Warthog => ([0.01, 0.0, 0.28], [0.94, 0.48, 0.28]),
             VehicleKind::Banshee => ([-0.16, 0.0, 0.80], [0.89, 1.09, 0.75]),
             VehicleKind::Ghost => ([0.0, 0.0, 0.36], [0.82, 0.72, 0.36]),
+            VehicleKind::Scorpion => ([-0.10, 0.0, 0.56], [1.45, 0.92, 0.56]),
             VehicleKind::Pelican => ([-0.28, 0.0, 1.57], [5.30, 3.84, 1.67]),
             VehicleKind::CovenantDropship => ([0.07, 0.0, 1.94], [4.57, 2.95, 1.73]),
         }
@@ -442,7 +450,7 @@ impl World {
                 nv.active = true;
                 nv.kind = kind;
                 nv.team = match kind {
-                    VehicleKind::Warthog | VehicleKind::Pelican => TEAM_HUMAN,
+                    VehicleKind::Warthog | VehicleKind::Pelican | VehicleKind::Scorpion => TEAM_HUMAN,
                     VehicleKind::Banshee | VehicleKind::CovenantDropship | VehicleKind::Ghost => TEAM_COVENANT,
                 };
                 let (sy0, cy0) = sim_sin_cos(yaw);
@@ -458,6 +466,7 @@ impl World {
                     VehicleKind::Warthog => 350.0,
                     VehicleKind::Banshee => 220.0,
                     VehicleKind::Ghost => 180.0,
+                    VehicleKind::Scorpion => 450.0,
                     _ => 600.0,
                 };
                 *v = nv;
@@ -487,7 +496,7 @@ impl World {
         nv.active = true;
         nv.kind = kind;
         nv.team = match kind {
-            VehicleKind::Warthog | VehicleKind::Pelican => TEAM_HUMAN,
+            VehicleKind::Warthog | VehicleKind::Pelican | VehicleKind::Scorpion => TEAM_HUMAN,
             VehicleKind::Banshee | VehicleKind::CovenantDropship | VehicleKind::Ghost => TEAM_COVENANT,
         };
         let (sy0, cy0) = sim_sin_cos(yaw);
@@ -503,6 +512,7 @@ impl World {
             VehicleKind::Warthog => 350.0,
             VehicleKind::Banshee => 220.0,
             VehicleKind::Ghost => 180.0,
+            VehicleKind::Scorpion => 450.0,
             _ => 600.0,
         };
         self.vehicles[vi] = nv;
@@ -521,7 +531,7 @@ impl World {
         }
     }
 
-    /// World-space seat anchor positions `[Driver, Gunner, Passenger]` for vehicle `v`.
+    /// World-space seat anchor positions `[Driver, Gunner/LeftTread, Passenger/RightTread]` for vehicle `v`.
     pub fn vehicle_seat_positions(v: &Vehicle) -> [[f32; 3]; 3] {
         let vpos = v.pos;
         let vyaw = v.yaw;
@@ -531,6 +541,17 @@ impl World {
                 v.local_to_world([0.18, 0.30, 0.28]),
                 v.local_to_world([-0.68, 0.00, 0.52]),
                 v.local_to_world([0.18, -0.30, 0.28]),
+            ],
+            VehicleKind::Scorpion => [
+                // Driver hatch (exact `frame hatch driver`), Left tread rider, Right tread rider
+                v.local_to_world([0.25, 0.19, 0.64]),
+                v.local_to_world([0.38, 0.72, 0.60]),
+                v.local_to_world([0.38, -0.72, 0.60]),
+            ],
+            VehicleKind::Banshee => [
+                v.local_to_world([-0.18, 0.0, 0.55]),
+                v.local_to_world([-0.18, 0.0, 0.55]),
+                v.local_to_world([-0.18, 0.0, 0.55]),
             ],
             VehicleKind::Ghost => [
                 [vpos[0] - 0.28 * cy, vpos[1] - 0.28 * sy, vpos[2] + 0.28],
@@ -634,14 +655,15 @@ impl World {
             let dx = c[0] - bpos[0];
             let dy = c[1] - bpos[1];
             let dz = c[2] - bpos[2];
-            if dx * dx + dy * dy + dz * dz <= 2.4 * 2.4 {
+            let r_enter = if v.kind == VehicleKind::Scorpion { 2.85f32 } else { 2.4f32 };
+            if dx * dx + dy * dy + dz * dz <= r_enter * r_enter {
                 return true;
             }
         }
         false
     }
 
-    /// Enter the nearest upright active vehicle within `2.4 wu` (~7.3 m) into the first open seat.
+    /// Enter the nearest upright active vehicle within interact radius into the first open seat.
     pub fn enter_nearest_vehicle(&mut self, bi: usize) -> bool {
         if self.biped_vehicle(bi).is_some() {
             return false;
@@ -657,7 +679,8 @@ impl World {
             let dy = c[1] - bpos[1];
             let dz = c[2] - bpos[2];
             let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 <= 2.4 * 2.4 && best.map_or(true, |(_, bd)| d2 < bd) {
+            let r_enter = if v.kind == VehicleKind::Scorpion { 2.85f32 } else { 2.4f32 };
+            if d2 <= r_enter * r_enter && best.map_or(true, |(_, bd)| d2 < bd) {
                 best = Some((vi, d2));
             }
         }
@@ -711,12 +734,13 @@ impl World {
             v.at_rest = false;
             (v.pos, v.com_world(), v.yaw, v.vel, v.kind)
         };
-        if seat == SeatRole::Driver && vkind == VehicleKind::Warthog {
+        if seat == SeatRole::Driver && matches!(vkind, VehicleKind::Warthog | VehicleKind::Scorpion) {
             self.audio_queue.push_3d(pack_format::SoundId::WarthogExit, vpos, 0.85);
         }
         let (sy, cy) = sim_sin_cos(vyaw);
+        let side_dist = if vkind == VehicleKind::Scorpion { 1.95f32 } else { 1.40f32 };
         let safe_z = com[2].max(vpos[2]) + 0.25;
-        self.bipeds[bi].pos = [com[0] - sy * 1.40, com[1] + cy * 1.40, safe_z];
+        self.bipeds[bi].pos = [com[0] - sy * side_dist, com[1] + cy * side_dist, safe_z];
         self.bipeds[bi].vel = [vvel[0] * 0.3, vvel[1] * 0.3, 0.55];
         true
     }
@@ -1082,40 +1106,26 @@ impl World {
                     }
                 }
                 VehicleKind::Banshee => {
-                    self.step_banshee(vi, player_driving, cv, col);
+                    let hdrv = player_driving.then_some(pi);
+                    self.step_banshee(vi, hdrv, cv, true, col);
                 }
                 VehicleKind::Ghost => {
                     let hdrv = player_driving.then_some(pi);
                     self.step_ghost(vi, hdrv, cv, true, col);
+                }
+                VehicleKind::Scorpion => {
+                    let hdrv = player_driving.then_some(pi);
+                    self.step_scorpion(vi, hdrv, cv, true, col);
                 }
                 VehicleKind::Pelican | VehicleKind::CovenantDropship => {
                     self.step_dropship(vi);
                 }
             }
 
-            // Lock seated bipeds to exact Halo CE vehicle seat anchors (full 3D rigid-body basis for Warthog!)
+            // Lock seated bipeds to exact Halo CE vehicle seat anchors (full 3D rigid-body basis!)
             let vcopy = self.vehicles[vi];
-            let vpos = vcopy.pos;
             let vyaw = vcopy.yaw;
-            let (sy, cy) = sim_sin_cos(vyaw);
-            let seat_world: [[f32; 3]; 3] = match kind {
-                VehicleKind::Warthog => [
-                    // Driver (front-left), Gunner (rear turret), Passenger (front-right) in 3D hull space
-                    vcopy.local_to_world([0.18, 0.30, 0.28]),
-                    vcopy.local_to_world([-0.68, 0.00, 0.52]),
-                    vcopy.local_to_world([0.18, -0.30, 0.28]),
-                ],
-                VehicleKind::Ghost => [
-                    [vpos[0] - 0.28 * cy, vpos[1] - 0.28 * sy, vpos[2] + 0.28],
-                    [vpos[0], vpos[1], vpos[2] + 0.28],
-                    [vpos[0], vpos[1], vpos[2] + 0.28],
-                ],
-                _ => [
-                    [vpos[0] + 0.18 * cy - 0.30 * sy, vpos[1] + 0.18 * sy + 0.30 * cy, vpos[2] + 0.28],
-                    [vpos[0] - 0.68 * cy, vpos[1] - 0.68 * sy, vpos[2] + 0.52],
-                    [vpos[0] + 0.18 * cy + 0.30 * sy, vpos[1] + 0.18 * sy - 0.30 * cy, vpos[2] + 0.28],
-                ],
-            };
+            let seat_world = Self::vehicle_seat_positions(&vcopy);
             for s in 0..3 {
                 let bi = self.vehicles[vi].seats[s];
                 if bi >= 0 && (bi as usize) < MAX_BIPEDS {
@@ -1288,6 +1298,12 @@ impl World {
                 VehicleKind::Ghost => {
                     self.step_ghost(vi, driver_seat, driver_cv, allow_proj_fire, col);
                 }
+                VehicleKind::Banshee => {
+                    self.step_banshee(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                }
+                VehicleKind::Scorpion => {
+                    self.step_scorpion(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                }
                 _ => {}
             }
 
@@ -1310,7 +1326,8 @@ impl World {
     /// Pack authoritative vehicles `0..ARENA_VEHICLES` for `Body::ArenaSnapshot`.
     pub fn snapshot_arena_vehicles(&self) -> halo_net::play::vehicles::ArenaVehicles {
         use halo_net::play::vehicles::{
-            ArenaVehicle, ArenaVehicles, ARENA_VEHICLES, EMPTY_SEAT, KIND_GHOST, KIND_WARTHOG,
+            ArenaVehicle, ArenaVehicles, ARENA_VEHICLES, EMPTY_SEAT, KIND_BANSHEE, KIND_GHOST,
+            KIND_SCORPION, KIND_WARTHOG,
         };
         let mut out = ArenaVehicles::default();
         for i in 0..ARENA_VEHICLES {
@@ -1321,6 +1338,8 @@ impl World {
             let kind = match v.kind {
                 VehicleKind::Warthog => KIND_WARTHOG,
                 VehicleKind::Ghost => KIND_GHOST,
+                VehicleKind::Banshee => KIND_BANSHEE,
+                VehicleKind::Scorpion => KIND_SCORPION,
                 _ => continue,
             };
             let seats = v.seats.map(|s| {
@@ -1331,6 +1350,8 @@ impl World {
                 }
             });
             let steer = ((v.steer_angle / WARTHOG_MAX_TURN_RAD) * 3.0).clamp(-3.0, 3.0) as i8;
+            let tpitch = if v.kind == VehicleKind::Banshee { v.pitch } else { v.turret_pitch };
+            let firing = v.fire_cooldown > 0 || (v.kind == VehicleKind::Scorpion && v.boost_cooldown > 96);
             out.0[i] = Some(ArenaVehicle {
                 kind,
                 pos: v.pos,
@@ -1338,11 +1359,11 @@ impl World {
                 yaw: v.yaw,
                 up: v.up,
                 turret_yaw: v.turret_yaw,
-                turret_pitch: v.turret_pitch,
+                turret_pitch: tpitch,
                 seats,
                 health: (v.health * 0.5).clamp(0.0, 255.0) as u8,
                 engine_rpm: (v.engine_rpm * 255.0).clamp(0.0, 255.0) as u8,
-                firing: v.fire_cooldown > 0,
+                firing,
                 steer,
             });
         }
@@ -1351,17 +1372,20 @@ impl World {
 
     /// Apply authoritative `ArenaVehicles` snapshot to a dedicated client replica world.
     pub fn restore_arena_vehicles(&mut self, snap: &halo_net::play::vehicles::ArenaVehicles) {
-        use halo_net::play::vehicles::{ARENA_VEHICLES, EMPTY_SEAT, KIND_GHOST};
+        use halo_net::play::vehicles::{
+            ARENA_VEHICLES, EMPTY_SEAT, KIND_BANSHEE, KIND_GHOST, KIND_SCORPION,
+        };
         for i in 0..ARENA_VEHICLES {
             let prev_firing = self.vehicles[i].active && self.vehicles[i].fire_cooldown > 0;
             let Some(sv) = snap.0[i] else {
                 self.vehicles[i] = Vehicle::EMPTY;
                 continue;
             };
-            let kind = if sv.kind == KIND_GHOST {
-                VehicleKind::Ghost
-            } else {
-                VehicleKind::Warthog
+            let kind = match sv.kind {
+                KIND_GHOST => VehicleKind::Ghost,
+                KIND_BANSHEE => VehicleKind::Banshee,
+                KIND_SCORPION => VehicleKind::Scorpion,
+                _ => VehicleKind::Warthog,
             };
             let (sy, cy) = sim_sin_cos(sv.yaw);
             let up = norm3(sv.up, [0.0, 0.0, 1.0]);
@@ -1380,13 +1404,17 @@ impl World {
             let v = &mut self.vehicles[i];
             v.active = true;
             v.kind = kind;
-            v.team = if kind == VehicleKind::Ghost { TEAM_COVENANT } else { TEAM_HUMAN };
+            v.team = if matches!(kind, VehicleKind::Ghost | VehicleKind::Banshee) {
+                TEAM_COVENANT
+            } else {
+                TEAM_HUMAN
+            };
             v.pos = sv.pos;
             v.vel = sv.vel;
             v.yaw = sv.yaw;
             v.forward = fwd;
             v.up = up;
-            v.pitch = lib_atan2(fwd[2], f_xy);
+            v.pitch = if kind == VehicleKind::Banshee { sv.turret_pitch } else { lib_atan2(fwd[2], f_xy) };
             v.roll = lib_atan2(-left[2], up[2]);
             v.turret_yaw = sv.turret_yaw;
             v.turret_pitch = sv.turret_pitch;
@@ -1395,15 +1423,23 @@ impl World {
             v.engine_rpm = sv.engine_rpm as f32 / 255.0;
             v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
             v.fire_cooldown = if sv.firing { 2 } else { 0 };
-            v.on_ground = true;
+            v.on_ground = kind != VehicleKind::Banshee || sv.pos[2] < 1.2;
 
             if sv.firing && !prev_firing {
-                if kind == VehicleKind::Warthog {
-                    let pivot = v.local_to_world([-0.52, 0.0, 0.85]);
-                    self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, pivot, 0.90);
-                    self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
-                } else {
-                    self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.85);
+                match kind {
+                    VehicleKind::Warthog => {
+                        let pivot = v.local_to_world([-0.52, 0.0, 0.85]);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, pivot, 0.90);
+                        self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
+                    }
+                    VehicleKind::Scorpion => {
+                        let pivot = v.local_to_world([-0.70, 0.0, 1.25]);
+                        self.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, pivot, 0.98);
+                        self.spawn_particle(pivot, [0.0, 0.0, 0.25], 0xF058_B8FF, 0.28, 8);
+                    }
+                    _ => {
+                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.85);
+                    }
                 }
             }
         }
@@ -2269,9 +2305,9 @@ impl World {
         v.pitch += (target_pitch - v.pitch) * 0.18;
         v.roll += (target_roll - v.roll) * 0.18;
 
-        // Smooth hover cushion above terrain (`~0.36 wu` hover height)
+        // Smooth hover cushion above terrain (`~0.36 wu` hover height; use `raycast_world` so Ghost never hits its own hull!)
         let probe = [v.pos[0], v.pos[1], v.pos[2] + 1.2];
-        if let Some(gh) = self.raycast_all(probe, [0.0, 0.0, -1.0], 4.5, col) {
+        if let Some(gh) = raycast_world(probe, [0.0, 0.0, -1.0], 4.5, col) {
             let want_z = gh.point[2] + 0.36;
             let dz = want_z - v.pos[2];
             v.vel[2] = (v.vel[2] + dz * 24.0 * DT) * 0.78;
@@ -2334,44 +2370,115 @@ impl World {
         self.vehicles[vi] = v;
     }
 
+    /// Wave 4: Authoritative Covenant Banshee 3D flight physics (Local Practice + Online Arena):
+    /// camera-steered pitch/yaw, hover stall on reverse stick, `[JUMP]` boost surge, twin wingtip
+    /// plasma cannons (`[R]`), secondary Fuel Rod Mortar (`[L]` / `throw_grenade`), anti-ceiling
+    /// clamp, aerodynamic bank roll, and high-speed splatter.
     fn step_banshee(
         &mut self,
         vi: usize,
-        player_driving: bool,
+        human_driver: Option<usize>,
         cv: ControlValues,
+        allow_proj_fire: bool,
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
-        if player_driving {
-            let want_yaw = self.bipeds[self.player_index].yaw;
-            let want_pitch = self.bipeds[self.player_index].pitch;
-            v.yaw = wrap_angle(v.yaw + wrap_angle(want_yaw - v.yaw).clamp(-0.08, 0.08));
-            v.pitch += (want_pitch - v.pitch) * 0.15;
+        let mut target_roll = 0.0f32;
+        if let Some(di) = human_driver {
+            let want_yaw = self.bipeds[di].yaw;
+            let want_pitch = self.bipeds[di].pitch.clamp(-0.92, 0.92);
+            let ydiff = wrap_angle(want_yaw - v.yaw);
+            v.yaw = wrap_angle(v.yaw + ydiff.clamp(-0.095, 0.095));
+            v.pitch += (want_pitch - v.pitch) * 0.18;
+            target_roll = (-cv.move_right * 0.36 - ydiff.clamp(-0.6, 0.6) * 0.65).clamp(-0.48, 0.48);
 
             let (sy, cy) = sim_sin_cos(v.yaw);
             let (sp, cp) = sim_sin_cos(v.pitch);
             let dir = [cy * cp, sy * cp, sp];
+            let right = [sy, -cy, 0.0];
 
-            let boost = if cv.throw_grenade { 1.45 } else { 1.0 };
-            let thrust = (0.35 + cv.move_forward.max(0.0) * 0.65) * 6.5 * boost;
-            v.vel[0] += (dir[0] * thrust - v.vel[0]) * 0.15;
-            v.vel[1] += (dir[1] * thrust - v.vel[1]) * 0.15;
-            v.vel[2] += (dir[2] * thrust - v.vel[2]) * 0.15;
+            // Halo CE Banshee flight model: forward = sprint flight, neutral = steady forward cruise,
+            // reverse = hover/air-brake stall with gentle sink, jump = boost surge!
+            let boost = if cv.jump { 1.42 } else { 1.0 };
+            let thrust = if cv.move_forward < -0.15 {
+                0.55 // air-brake / stall hover
+            } else {
+                (3.4 + cv.move_forward.max(0.0) * 4.2) * boost
+            };
+            let lateral = cv.move_right * 2.4;
+            let sink_z = if cv.move_forward < -0.15 { -0.45 } else { 0.0 };
+            let want_vx = dir[0] * thrust + right[0] * lateral;
+            let want_vy = dir[1] * thrust + right[1] * lateral;
+            let want_vz = dir[2] * thrust + sink_z;
+            v.vel[0] += (want_vx - v.vel[0]) * 0.16;
+            v.vel[1] += (want_vy - v.vel[1]) * 0.16;
+            v.vel[2] += (want_vz - v.vel[2]) * 0.16;
 
-            // Twin Plasma Cannons on fire!
-            if cv.fire && v.fire_cooldown == 0 {
+            // Soft anti-ceiling clamp on Blood Gulch (keeps Banshee smoothly inside canyon skybox)
+            if v.pos[2] > 20.5 {
+                let over = (v.pos[2] - 20.5).clamp(0.0, 4.0);
+                v.vel[2] -= over * 1.8;
+            }
+            if let Some(ch) = raycast_world([v.pos[0], v.pos[1], v.pos[2] + 0.5], [0.0, 0.0, 1.0], 2.2, col) {
+                if ch.t < 1.6 && v.vel[2] > 0.0 {
+                    v.vel[2] = -0.4;
+                }
+            }
+
+            let spd = v.speed_wu();
+            let target_rpm = (0.30 + (spd / 9.5).clamp(0.0, 1.0) * 0.70).clamp(0.28, 1.0);
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.18;
+            if cv.jump && (self.tick_count & 1) == 0 {
+                let tail = [v.pos[0] - dir[0] * 1.1, v.pos[1] - dir[1] * 1.1, v.pos[2] + 0.35 - dir[2] * 0.8];
+                self.spawn_particle(tail, [-dir[0] * 2.0, -dir[1] * 2.0, 0.1], 0xE0FF_60D8, 0.14, 7);
+            }
+
+            // Primary Fire (`[R]`): Twin rapid-fire wingtip Plasma Cannons!
+            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
-                let m = [v.pos[0] + dir[0] * 0.9, v.pos[1] + dir[1] * 0.9, v.pos[2] + dir[2] * 0.9];
-                if !self.raycast_all_blocked_ignoring_vehicle(v.pos, dir, 0.92, col, Some(vi)) {
+                for side in [-0.52f32, 0.52f32] {
+                    let m = [
+                        v.pos[0] + dir[0] * 1.05 + right[0] * side,
+                        v.pos[1] + dir[1] * 1.05 + right[1] * side,
+                        v.pos[2] + 0.45 + dir[2] * 1.05,
+                    ];
+                    let bpivot = [v.pos[0] + right[0] * side, v.pos[1] + right[1] * side, v.pos[2] + 0.45];
+                    if !self.raycast_all_blocked_ignoring_vehicle(bpivot, dir, 1.08, col, Some(vi)) {
+                        let _ = self.spawn_projectile(
+                            ProjectileKind::PlasmaBolt,
+                            di as u16,
+                            m,
+                            [dir[0] * 15.5, dir[1] * 15.5, dir[2] * 15.5],
+                            45,
+                        );
+                    }
+                    self.spawn_particle(m, [0.0, 0.0, 0.1], 0xFFFF_E040, 0.07, 2);
+                }
+                self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, v.pos, 0.92);
+                self.emit_sound(v.pos, 16.0, self.bipeds[di].team);
+            }
+
+            // Secondary Fire (`[L]` / `throw_grenade`): Authentic Halo CE Banshee Fuel Rod Cannon!
+            if cv.throw_grenade && allow_proj_fire && v.boost_cooldown == 0 {
+                v.boost_cooldown = 45; // 1.5s recharge between emerald plasma mortar bombs
+                let m = [
+                    v.pos[0] + dir[0] * 1.18,
+                    v.pos[1] + dir[1] * 1.18,
+                    v.pos[2] + 0.32 + dir[2] * 1.18,
+                ];
+                let bpivot = [v.pos[0], v.pos[1], v.pos[2] + 0.32];
+                if !self.raycast_all_blocked_ignoring_vehicle(bpivot, dir, 1.20, col, Some(vi)) {
                     let _ = self.spawn_projectile(
-                        ProjectileKind::PlasmaBolt,
-                        self.player_index as u16,
+                        ProjectileKind::FuelRod,
+                        di as u16,
                         m,
-                        [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0],
-                        45,
+                        [dir[0] * 13.5, dir[1] * 13.5, dir[2] * 13.5 + 0.85],
+                        120,
                     );
                 }
-                self.spawn_particle(m, [0.0, 0.0, 0.1], 0xFFFF_E040, 0.055, 2);
+                self.spawn_particle(m, [dir[0] * 1.2, dir[1] * 1.2, 0.3], 0xFF48_FF60, 0.18, 6);
+                self.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, v.pos, 0.96);
+                self.emit_sound(v.pos, 22.0, self.bipeds[di].team);
             }
         } else if v.has_waypoint {
             // Step 6.14: AI Banshee circling overhead patrol!
@@ -2388,21 +2495,40 @@ impl World {
             self.vehicles[vi] = v;
             return;
         } else {
-            // Parked Banshee rests on ground
+            // Parked Banshee settles gently onto ground
             v.vel[0] *= 0.85;
             v.vel[1] *= 0.85;
+            v.pitch *= 0.86;
+            v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
             if !v.on_ground {
                 v.vel[2] += GRAVITY * DT;
             }
         }
+        v.roll += (target_roll - v.roll) * 0.16;
+        // Reconstruct orthonormal basis so `local_to_world` & `ArenaVehicle` sync exact 3D roll/pitch
+        let (sy, cy) = sim_sin_cos(v.yaw);
+        let (sp, cp) = sim_sin_cos(v.pitch);
+        let (sr, cr) = sim_sin_cos(v.roll);
+        v.forward = [cy * cp, sy * cp, sp];
+        let base_left = [-sy, cy, 0.0];
+        let base_up = [-cy * sp, -sy * sp, cp];
+        v.up = norm3(
+            [
+                base_up[0] * cr - base_left[0] * sr,
+                base_up[1] * cr - base_left[1] * sr,
+                base_up[2] * cr - base_left[2] * sr,
+            ],
+            [0.0, 0.0, 1.0],
+        );
+        v.turret_pitch = v.pitch;
 
         let next_pos = [
             v.pos[0] + v.vel[0] * DT,
             v.pos[1] + v.vel[1] * DT,
-            v.pos[2] + v.vel[2] * DT,
+            (v.pos[2] + v.vel[2] * DT).min(23.5),
         ];
         if !col.tris.is_empty() {
-            let res = resolve_biped_collision_world(next_pos, v.vel, 0.75, 0.75, 1, col);
+            let res = resolve_biped_collision_world(next_pos, v.vel, 0.90, 0.95, 2, col);
             v.pos = res.pos;
             v.vel = res.vel;
             v.on_ground = res.on_ground;
@@ -2410,7 +2536,266 @@ impl World {
             v.pos = next_pos;
             if v.pos[2] < 0.0 {
                 v.pos[2] = 0.0;
+                v.vel[2] = 0.0;
                 v.on_ground = true;
+            }
+        }
+
+        // Banshee high-speed swoop splatter! (Never splatters teammates.)
+        let spd = v.speed_wu();
+        if spd > 4.2 {
+            let drv = (v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS)
+                .then_some(v.seats[0] as usize);
+            let drv_team = drv.map(|d| self.bipeds[d].team);
+            for bi in 0..MAX_BIPEDS {
+                if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                    continue;
+                }
+                if let Some(dt) = drv_team {
+                    if self.bipeds[bi].team == dt {
+                        continue;
+                    }
+                }
+                let dx = self.bipeds[bi].pos[0] - v.pos[0];
+                let dy = self.bipeds[bi].pos[1] - v.pos[1];
+                let dz = self.bipeds[bi].pos[2] - v.pos[2];
+                if dx * dx + dy * dy + dz * dz < 1.20 * 1.20 {
+                    let was_alive = self.bipeds[bi].health > 0.0;
+                    self.bipeds[bi].apply_damage(160.0);
+                    if was_alive && self.bipeds[bi].health <= 0.0 {
+                        let killer = drv.unwrap_or(self.player_index);
+                        self.launch_explosive_death(bi, v.pos, 0.85, 1.15);
+                        self.record_kill_and_blood(killer, bi, col);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.90);
+                    }
+                }
+            }
+        }
+        self.vehicles[vi] = v;
+    }
+
+    /// Wave 4: Authoritative M808B Scorpion Main Battle Tank physics (Local Practice + Online Arena):
+    /// heavy tread drive, 4-corner terrain slope conforming, independent turret yaw/pitch slew,
+    /// `[R]` 90mm M512 explosive main shell (3.5s reload), `[L]` coaxial 7.62mm machine gun,
+    /// 2 side tread passenger seats, and heavy armor crush splatter.
+    fn step_scorpion(
+        &mut self,
+        vi: usize,
+        human_driver: Option<usize>,
+        cv: ControlValues,
+        allow_proj_fire: bool,
+        col: CollisionWorld<'_>,
+    ) {
+        let mut v = self.vehicles[vi];
+        if let Some(di) = human_driver {
+            let want_yaw = self.bipeds[di].yaw;
+            let want_pitch = self.bipeds[di].pitch.clamp(-0.24, 0.52);
+
+            // Independent turret slew: weighted Halo CE Scorpion traverse (`±0.095 rad/tick`)!
+            let tdiff = wrap_angle(want_yaw - v.turret_yaw);
+            v.turret_yaw = wrap_angle(v.turret_yaw + tdiff.clamp(-0.095, 0.095));
+            v.turret_pitch += (want_pitch - v.turret_pitch) * 0.22;
+
+            // Authentic Halo CE Scorpion tread steering: left/right stick pivots treads directly,
+            // and moving forward/back smoothly aligns hull toward driver's look direction.
+            let mut yaw_turn = -cv.move_right * 0.052;
+            if cv.move_forward.abs() > 0.15 && cv.move_right.abs() < 0.20 {
+                let hdiff = wrap_angle(want_yaw - v.yaw);
+                yaw_turn += hdiff.clamp(-0.042, 0.042);
+            }
+            v.yaw = wrap_angle(v.yaw + yaw_turn);
+            let (sy, cy) = sim_sin_cos(v.yaw);
+            let max_fwd = if cv.move_forward >= 0.0 { 3.25 } else { 2.10 };
+            let target_spd = cv.move_forward * max_fwd;
+            let cur_fwd = v.vel[0] * cy + v.vel[1] * sy;
+            let new_fwd = cur_fwd + (target_spd - cur_fwd) * 0.14;
+            v.vel[0] = cy * new_fwd;
+            v.vel[1] = sy * new_fwd;
+
+            let spd_norm = (new_fwd.abs() / 3.25).clamp(0.0, 1.0);
+            let target_rpm = (0.22 + spd_norm * 0.65 + yaw_turn.abs() * 3.0).clamp(0.22, 0.95);
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.15;
+
+            // Primary Fire (`[R]`): 90mm M512 Main Tank Shell (105 ticks = 3.5s Halo CE reload)!
+            if cv.fire && allow_proj_fire && v.boost_cooldown == 0 {
+                v.boost_cooldown = 105;
+                let (tsy, tcy) = sim_sin_cos(v.turret_yaw);
+                let (tsp, tcp) = sim_sin_cos(v.turret_pitch);
+                let dir = [tcy * tcp, tsy * tcp, tsp];
+                let pivot = v.local_to_world([-0.70, 0.0, 1.25]);
+                let muzzle = [
+                    pivot[0] + dir[0] * 1.85,
+                    pivot[1] + dir[1] * 1.85,
+                    pivot[2] + dir[2] * 1.85,
+                ];
+                if !self.raycast_all_blocked_ignoring_vehicle(pivot, dir, 1.88, col, Some(vi)) {
+                    let _ = self.spawn_projectile(
+                        ProjectileKind::Rocket,
+                        di as u16,
+                        muzzle,
+                        [dir[0] * 26.0, dir[1] * 26.0, dir[2] * 26.0],
+                        240,
+                    );
+                }
+                self.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, muzzle, 1.0);
+                self.spawn_particle(muzzle, [dir[0] * 2.5, dir[1] * 2.5, 0.55], 0xF058_B8FF, 0.34, 8);
+                self.spawn_particle(muzzle, [dir[0] * 1.2, dir[1] * 1.2, 0.95], 0xB898_A4B0, 0.42, 16);
+                if di == self.player_index {
+                    self.hs_vm.add_explosion_shake(0.32);
+                }
+                self.emit_sound(muzzle, 34.0, self.bipeds[di].team);
+            }
+
+            // Secondary Fire (`[L]` / `throw_grenade`): Coaxial 7.62mm Machine Gun (usable while reloading!)
+            if cv.throw_grenade && allow_proj_fire && v.fire_cooldown == 0 {
+                v.fire_cooldown = 4;
+                let (tsy, tcy) = sim_sin_cos(v.turret_yaw);
+                let (tsp, tcp) = sim_sin_cos(v.turret_pitch);
+                let dir = [tcy * tcp, tsy * tcp, tsp];
+                let tright = [tsy, -tcy, 0.0];
+                let pivot = v.local_to_world([-0.70, 0.0, 1.21]);
+                let muzzle = [
+                    pivot[0] + dir[0] * 1.15 + tright[0] * 0.22,
+                    pivot[1] + dir[1] * 1.15 + tright[1] * 0.22,
+                    pivot[2] + dir[2] * 1.15,
+                ];
+                if !self.raycast_all_blocked_ignoring_vehicle(pivot, dir, 1.18, col, Some(vi)) {
+                    let _ = self.spawn_projectile(
+                        ProjectileKind::Bullet,
+                        di as u16,
+                        muzzle,
+                        [dir[0] * 18.5, dir[1] * 18.5, dir[2] * 18.5],
+                        42,
+                    );
+                }
+                self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, muzzle, 0.88);
+                self.spawn_particle(muzzle, [0.0, 0.0, 0.12], 0xE040_D0FF, 0.06, 2);
+                self.emit_sound(muzzle, 16.0, self.bipeds[di].team);
+            }
+        } else {
+            v.vel[0] *= 0.80;
+            v.vel[1] *= 0.80;
+            v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
+        }
+
+        // 4-corner heavy tread terrain slope conforming & solid ground clamp (never flips casually!)
+        let (sy, cy) = sim_sin_cos(v.yaw);
+        let fwd_xy = [cy, sy, 0.0];
+        let left_xy = [-sy, cy, 0.0];
+        let corners = [
+            [1.05f32, 0.72f32],
+            [1.05, -0.72],
+            [-1.05, 0.72],
+            [-1.05, -0.72],
+        ];
+        let mut hz = [v.pos[2]; 4];
+        let mut hits = 0u8;
+        let mut avg_n = [0.0f32, 0.0, 0.0];
+        for (ci, [lx, ly]) in corners.iter().enumerate() {
+            let px = v.pos[0] + fwd_xy[0] * lx + left_xy[0] * ly;
+            let py = v.pos[1] + fwd_xy[1] * lx + left_xy[1] * ly;
+            if let Some(gh) = raycast_world([px, py, v.pos[2] + 1.6], [0.0, 0.0, -1.0], 3.8, col) {
+                hz[ci] = gh.point[2];
+                avg_n[0] += gh.normal[0];
+                avg_n[1] += gh.normal[1];
+                avg_n[2] += gh.normal[2];
+                hits += 1;
+            }
+        }
+        if hits >= 2 {
+            let target_z = (hz[0] + hz[1] + hz[2] + hz[3]) * 0.25;
+            let dz = target_z - v.pos[2];
+            if dz > -0.85 {
+                v.pos[2] += dz.clamp(-0.18, 0.22);
+                v.vel[2] = 0.0;
+                v.on_ground = true;
+            } else {
+                v.vel[2] += GRAVITY * DT;
+                v.on_ground = false;
+            }
+            let target_up = norm3(
+                [avg_n[0] * 0.55, avg_n[1] * 0.55, avg_n[2].max(0.8)],
+                [0.0, 0.0, 1.0],
+            );
+            v.up = norm3(
+                [
+                    v.up[0] + (target_up[0] - v.up[0]) * 0.16,
+                    v.up[1] + (target_up[1] - v.up[1]) * 0.16,
+                    v.up[2] + (target_up[2] - v.up[2]) * 0.16,
+                ],
+                [0.0, 0.0, 1.0],
+            );
+        } else {
+            v.vel[2] += GRAVITY * DT;
+            v.on_ground = false;
+            v.up = norm3([v.up[0] * 0.92, v.up[1] * 0.92, v.up[2] + 0.08], [0.0, 0.0, 1.0]);
+        }
+        let dot_fu = dot3(fwd_xy, v.up);
+        v.forward = norm3(
+            [
+                fwd_xy[0] - v.up[0] * dot_fu,
+                fwd_xy[1] - v.up[1] * dot_fu,
+                fwd_xy[2] - v.up[2] * dot_fu,
+            ],
+            fwd_xy,
+        );
+        let left = cross3(v.up, v.forward);
+        let f_xy = sqrtf_approx(v.forward[0] * v.forward[0] + v.forward[1] * v.forward[1]).max(1e-4);
+        v.pitch = lib_atan2(v.forward[2], f_xy);
+        v.roll = lib_atan2(-left[2], v.up[2]);
+
+        let next_pos = [
+            v.pos[0] + v.vel[0] * DT,
+            v.pos[1] + v.vel[1] * DT,
+            v.pos[2] + v.vel[2] * DT,
+        ];
+        if !col.tris.is_empty() {
+            let res = resolve_biped_collision_world(next_pos, v.vel, 1.15, 1.15, 2, col);
+            v.pos[0] = res.pos[0];
+            v.pos[1] = res.pos[1];
+            if !v.on_ground {
+                v.pos[2] = res.pos[2];
+                v.vel[2] = res.vel[2];
+            }
+            v.vel[0] = res.vel[0];
+            v.vel[1] = res.vel[1];
+        } else {
+            v.pos = next_pos;
+            if v.pos[2] < 0.0 {
+                v.pos[2] = 0.0;
+                v.vel[2] = 0.0;
+                v.on_ground = true;
+            }
+        }
+
+        // Heavy Scorpion tread crush splatter! (Crushes enemies even at slow rolling speeds > 1.35 wu/s)
+        let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+        if spd > 1.35 {
+            let drv = (v.seats[0] >= 0 && (v.seats[0] as usize) < MAX_BIPEDS)
+                .then_some(v.seats[0] as usize);
+            let drv_team = drv.map(|d| self.bipeds[d].team);
+            for bi in 0..MAX_BIPEDS {
+                if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.biped_vehicle(bi).is_some() {
+                    continue;
+                }
+                if let Some(dt) = drv_team {
+                    if self.bipeds[bi].team == dt {
+                        continue;
+                    }
+                }
+                let dx = self.bipeds[bi].pos[0] - v.pos[0];
+                let dy = self.bipeds[bi].pos[1] - v.pos[1];
+                let dz = self.bipeds[bi].pos[2] - v.pos[2];
+                if dx * dx + dy * dy + dz * dz < 1.55 * 1.55 {
+                    let was_alive = self.bipeds[bi].health > 0.0;
+                    self.bipeds[bi].apply_damage(200.0);
+                    if was_alive && self.bipeds[bi].health <= 0.0 {
+                        let killer = drv.unwrap_or(self.player_index);
+                        self.launch_explosive_death(bi, v.pos, 0.65, 0.90);
+                        self.record_kill_and_blood(killer, bi, col);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.95);
+                    }
+                }
             }
         }
         self.vehicles[vi] = v;

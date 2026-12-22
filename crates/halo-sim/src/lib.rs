@@ -5176,16 +5176,17 @@ impl World {
                     }
 
                     let mut rocket_veh_hit: Option<[f32; 3]> = None;
-                    if p.kind == ProjectileKind::Rocket {
+                    if matches!(p.kind, ProjectileKind::Rocket | ProjectileKind::FuelRod) {
                         let next_p = [p.pos[0] + step[0], p.pos[1] + step[1], p.pos[2] + step[2]];
                         for v in &self.vehicles {
-                            if !v.active {
+                            if !v.active || v.seats.contains(&(p.owner_biped as i16)) {
                                 continue;
                             }
                             let vx = next_p[0] - v.pos[0];
                             let vy = next_p[1] - v.pos[1];
                             let vz = next_p[2] - (v.pos[2] + 0.55);
-                            if vx * vx + vy * vy + vz * vz <= 1.55 * 1.55 {
+                            let hr = if v.kind == vehicle::VehicleKind::Scorpion { 1.85 } else { 1.55 };
+                            if vx * vx + vy * vy + vz * vz <= hr * hr {
                                 rocket_veh_hit = Some(next_p);
                                 break;
                             }
@@ -5217,6 +5218,8 @@ impl World {
                     let fuel_rod_detonate = if p.kind == ProjectileKind::FuelRod {
                         if let Some((_bi, ht)) = hit_b {
                             Some([p.pos[0] + dir[0] * ht, p.pos[1] + dir[1] * ht, p.pos[2] + dir[2] * ht])
+                        } else if let Some(vp) = rocket_veh_hit {
+                            Some(vp)
                         } else {
                             world_hit.map(|wh| [
                                 wh.point[0] + wh.normal[0] * 0.08,
@@ -5831,11 +5834,8 @@ impl World {
         };
         self.teleporter_count = 2;
 
-        // 2 Drivable Warthogs + 2 Drivable Ghosts (exact retail Blood Gulch Red Base & Blue Base positions!)
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [88.5, -145.5, 1.06], 2.20);
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Warthog, [49.5, -90.5, 0.34], -0.95);
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [98.70, -156.56, 1.75], -1.52);
-        let _ = self.spawn_vehicle(vehicle::VehicleKind::Ghost, [37.05, -82.16, 1.75], 1.54);
+        // Blood Gulch full vehicle sandbox: 2 Warthogs + 2 Ghosts + 2 Scorpions + 2 Banshees!
+        self.spawn_bloodgulch_mp_vehicles();
 
         let mut count = 0usize;
         let mut next_name: u8 = 1;
@@ -14141,5 +14141,118 @@ mod tier2_opence_parity_tests {
         k.mp_objective.hill_move_ticks = 1;
         k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
         assert_eq!(k.mp_objective.hill_index, 1, "Hill must rotate cleanly to next retail zone");
+    }
+
+    #[test]
+    fn wave4_banshee_and_scorpion_physics_and_arena_sync() {
+        use crate::collision::CollisionWorld;
+        use crate::controls::ControlValues;
+        use crate::vehicle::{SeatRole, VehicleKind};
+        use pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+
+        let empty_col = CollisionWorld::EMPTY;
+        let mut w = World::new([95.0, -172.0, 1.0], 1.61);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.spawn_bloodgulch_mp_vehicles();
+
+        // 1. All 8 Blood Gulch vehicles spawn cleanly (2 Warthogs, 2 Ghosts, 2 Scorpions, 2 Banshees)
+        assert_eq!(w.vehicles.iter().filter(|v| v.active && v.kind == VehicleKind::Warthog).count(), 2);
+        assert_eq!(w.vehicles.iter().filter(|v| v.active && v.kind == VehicleKind::Ghost).count(), 2);
+        assert_eq!(w.vehicles.iter().filter(|v| v.active && v.kind == VehicleKind::Scorpion).count(), 2);
+        assert_eq!(w.vehicles.iter().filter(|v| v.active && v.kind == VehicleKind::Banshee).count(), 2);
+        // Unmanned Ghosts must hover on ground and NEVER self-raycast into outer space!
+        for _ in 0..60 {
+            w.step_vehicles(ControlValues::default(), empty_col);
+        }
+        for v in &w.vehicles {
+            if v.active && v.kind == VehicleKind::Ghost {
+                assert!(v.pos[2] < 2.5, "Unmanned Ghost must not levitate (z={:.2})", v.pos[2]);
+            }
+        }
+
+        // 2. Scorpion Tank: enter, tread drive, independent turret slew, 90mm cannon + coaxial MG, 3 seats!
+        let scorp_i = w.vehicles.iter().position(|v| v.active && v.kind == VehicleKind::Scorpion).unwrap();
+        assert_eq!(w.vehicles[scorp_i].max_seats(), 3);
+        w.bipeds[0].pos = w.vehicles[scorp_i].pos;
+        assert!(w.enter_nearest_vehicle(0), "Player must board Scorpion");
+        assert_eq!(w.biped_vehicle(0), Some((scorp_i, SeatRole::Driver)));
+        let start_pos = w.vehicles[scorp_i].pos;
+        let start_turret = w.vehicles[scorp_i].turret_yaw;
+        w.bipeds[0].yaw = start_turret + 0.90; // Aim turret right independently of hull
+        w.bipeds[0].pitch = 0.25;
+        let mut cv = ControlValues::default();
+        cv.move_forward = 1.0;
+        cv.fire = true;          // [R]: 90mm main tank shell
+        cv.throw_grenade = true; // [L]: coaxial 7.62mm MG
+        for _ in 0..10 {
+            w.step_vehicles(cv, empty_col);
+        }
+        let moved = ((w.vehicles[scorp_i].pos[0] - start_pos[0]).powi(2)
+            + (w.vehicles[scorp_i].pos[1] - start_pos[1]).powi(2))
+            .sqrt();
+        assert!(moved > 0.35, "Scorpion must drive forward on treads (moved={:.2})", moved);
+        assert!(
+            (w.vehicles[scorp_i].turret_yaw - start_turret).abs() > 0.35,
+            "Scorpion turret must slew independently toward look yaw"
+        );
+        assert!(w.vehicles[scorp_i].turret_pitch > 0.12, "Scorpion cannon must elevate");
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::Rocket),
+            "Scorpion [R] must fire 90mm explosive shell"
+        );
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::Bullet),
+            "Scorpion [L] must fire coaxial machine gun"
+        );
+        // Seat cycling inside Scorpion moves between Driver -> Left Tread -> Right Tread
+        assert!(w.cycle_vehicle_seat(0));
+        assert_eq!(w.biped_vehicle(0), Some((scorp_i, SeatRole::Gunner)));
+        assert!(w.exit_vehicle(0));
+
+        // 3. Banshee: enter, 3D climb + boost + twin plasma + Fuel Rod secondary + ceiling clamp!
+        let ban_i = w.vehicles.iter().position(|v| v.active && v.kind == VehicleKind::Banshee).unwrap();
+        w.bipeds[0].pos = w.vehicles[ban_i].pos;
+        assert!(w.enter_nearest_vehicle(0), "Player must board Banshee");
+        w.bipeds[0].pitch = 0.55; // Pitch nose upward to climb!
+        let ban_z0 = w.vehicles[ban_i].pos[2];
+        let mut bcv = ControlValues::default();
+        bcv.move_forward = 1.0;
+        bcv.jump = true;          // Boost surge
+        bcv.fire = true;          // [R] Twin plasma cannons
+        bcv.throw_grenade = true; // [L] Fuel Rod Mortar
+        for _ in 0..25 {
+            w.step_vehicles(bcv, empty_col);
+        }
+        assert!(
+            w.vehicles[ban_i].pos[2] > ban_z0 + 1.5,
+            "Banshee must climb in 3D when pitched up (z0={:.2} -> z={:.2})",
+            ban_z0,
+            w.vehicles[ban_i].pos[2]
+        );
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::PlasmaBolt),
+            "Banshee [R] must fire twin plasma cannons"
+        );
+        assert!(
+            w.projectiles.iter().any(|p| p.active && p.kind == ProjectileKind::FuelRod),
+            "Banshee [L] must fire secondary Fuel Rod Cannon"
+        );
+        // Ceiling clamp keeps Banshee inside canyon skybox
+        w.vehicles[ban_i].pos[2] = 23.4;
+        for _ in 0..10 {
+            w.step_vehicles(bcv, empty_col);
+        }
+        assert!(w.vehicles[ban_i].pos[2] <= 23.51, "Banshee altitude must obey skybox ceiling clamp");
+
+        // 4. Full 8-vehicle ArenaSnapshot wire sync round-trip (Warthogs, Ghosts, Scorpions, Banshees)
+        let snap = w.snapshot_arena_vehicles();
+        assert!(snap.valid());
+        assert_eq!(snap.0.iter().flatten().count(), 8);
+        let mut client = World::new([0.0; 3], 0.0);
+        client.restore_arena_vehicles(&snap);
+        assert_eq!(client.vehicles[scorp_i].kind, VehicleKind::Scorpion);
+        assert_eq!(client.vehicles[ban_i].kind, VehicleKind::Banshee);
+        assert!((client.vehicles[scorp_i].turret_yaw - w.vehicles[scorp_i].turret_yaw).abs() < 0.05);
+        assert!((client.vehicles[ban_i].pitch - w.vehicles[ban_i].pitch).abs() < 0.05);
     }
 }

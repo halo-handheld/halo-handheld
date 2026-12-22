@@ -17,6 +17,7 @@ pub enum Kind {
     PlasmaGrenade,
     Bullet,
     PlasmaBolt,
+    FuelRod,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +40,7 @@ impl Flight {
             Kind::PlasmaGrenade => (self.remaining <= 120, 32.),
             Kind::Bullet => (self.remaining <= 60, 48.),
             Kind::PlasmaBolt => (self.remaining <= 60, 48.),
+            Kind::FuelRod => (self.remaining <= 150, 32.),
         };
         timer && self.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
             && self.velocity.iter().all(|v| v.is_finite() && v.abs() <= speed)
@@ -67,6 +69,7 @@ impl Projectiles {
                 Kind::PlasmaGrenade => 4,
                 Kind::Bullet => 5,
                 Kind::PlasmaBolt => 6,
+                Kind::FuelRod => 7,
             };
             let flags = kind | ((f.owner == Seat::Guest) as u16) << 3 | f.remaining << 4;
             row[..2].copy_from_slice(&flags.to_le_bytes());
@@ -98,6 +101,7 @@ impl Projectiles {
                 4 => Kind::PlasmaGrenade,
                 5 => Kind::Bullet,
                 6 => Kind::PlasmaBolt,
+                7 => Kind::FuelRod,
                 _ => return None,
             };
             let value = |i| f32::from_bits(super::word(row, i));
@@ -114,9 +118,10 @@ impl Projectiles {
 }
 
 /// Multi-player arena in-flight projectiles (2..=6 players, 3-bit owner seat `0..6`).
-/// Uses 16 slots (420 bytes max) so 6-player `ArenaSnapshot` fits 4 vehicles (113 B) + effects <= 1200 B MTU.
-pub const ARENA_SLOTS: usize = 16;
-pub(super) const ARENA_MAX_BYTES: usize = 4 + RECORD * ARENA_SLOTS;
+/// Uses 12 slots with u16 bitmask (314 bytes max) so 6-player `ArenaSnapshot` fits all 8 Blood Gulch
+/// vehicles (225 B) + objective state (20 B) + effects strictly <= 1200 B MTU.
+pub const ARENA_SLOTS: usize = 12;
+pub(super) const ARENA_MAX_BYTES: usize = 2 + RECORD * ARENA_SLOTS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArenaFlight {
@@ -140,6 +145,7 @@ impl ArenaFlight {
             Kind::PlasmaGrenade => (self.remaining <= 120, 32.),
             Kind::Bullet => (self.remaining <= 60, 48.),
             Kind::PlasmaBolt => (self.remaining <= 60, 48.),
+            Kind::FuelRod => (self.remaining <= 150, 32.),
         };
         timer
             && self.position.iter().all(|v| v.is_finite() && v.abs() <= 65536.)
@@ -159,8 +165,8 @@ impl ArenaProjectiles {
         if !self.valid() {
             return None;
         }
-        let mut mask = 0u32;
-        let mut offset = 4;
+        let mut mask = 0u16;
+        let mut offset = 2;
         for (slot, entry) in self.0.iter().enumerate() {
             let Some(f) = entry else { continue };
             mask |= 1 << slot;
@@ -173,6 +179,7 @@ impl ArenaProjectiles {
                 Kind::PlasmaGrenade => 4,
                 Kind::Bullet => 5,
                 Kind::PlasmaBolt => 6,
+                Kind::FuelRod => 7,
             };
             let flags = kind | ((f.owner_seat as u16 & 7) << 3) | (f.remaining << 6);
             row[..2].copy_from_slice(&flags.to_le_bytes());
@@ -182,18 +189,18 @@ impl ArenaProjectiles {
             }
             offset += RECORD;
         }
-        dst.get_mut(..4)?.copy_from_slice(&mask.to_le_bytes());
+        dst.get_mut(..2)?.copy_from_slice(&mask.to_le_bytes());
         Some(offset)
     }
 
     pub(super) fn read_prefix(src: &[u8]) -> Option<(Self, &[u8])> {
-        let mask = u32::from_le_bytes(src.get(..4)?.try_into().ok()?);
+        let mask = u16::from_le_bytes(src.get(..2)?.try_into().ok()?);
         if mask >> ARENA_SLOTS != 0 {
             return None;
         }
-        let (src, rest) = src.split_at_checked(4 + RECORD * mask.count_ones() as usize)?;
+        let (src, rest) = src.split_at_checked(2 + RECORD * mask.count_ones() as usize)?;
         let mut out = Self::default();
-        let mut rows = src[4..].chunks_exact(RECORD);
+        let mut rows = src[2..].chunks_exact(RECORD);
         for (slot, entry) in out.0.iter_mut().enumerate() {
             if mask & (1 << slot) == 0 {
                 continue;
@@ -208,6 +215,7 @@ impl ArenaProjectiles {
                 4 => Kind::PlasmaGrenade,
                 5 => Kind::Bullet,
                 6 => Kind::PlasmaBolt,
+                7 => Kind::FuelRod,
                 _ => return None,
             };
             let owner_seat = ((flags >> 3) & 7) as u8;

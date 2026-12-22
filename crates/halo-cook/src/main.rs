@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_ui, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack_with_extra, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_ui, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -417,8 +417,24 @@ fn main() {
             }
         }
         }
+        // Wave 4: When cooking `bloodgulch.map`, open sibling `a30.map` (fallback `b30`/`b40`/`c40`)
+        // from the user's own Xbox `maps/` folder to cook genuine retail Banshee model + audio!
+        let sibling_banshee_map = if map.header.name.eq_ignore_ascii_case("bloodgulch") {
+            Path::new(&map_path).parent().and_then(|parent| {
+                ["a30.map", "b30.map", "b40.map", "c40.map"]
+                    .iter()
+                    .map(|n| parent.join(n))
+                    .find(|p| p.exists())
+                    .and_then(|p| HaloMap::open(&p).ok())
+            })
+        } else {
+            None
+        };
+        if let Some(ref bm) = sibling_banshee_map {
+            println!("Loaded sibling {}.map for genuine retail Blood Gulch Banshee model & audio", bm.header.name);
+        }
         let sh_stats = if !audio_only {
-            let (sh_buf, sh_stats) = cook_shared_pack(&map, Some(&encounters), Some(&scripts));
+            let (sh_buf, sh_stats) = cook_shared_pack_with_extra(&map, sibling_banshee_map.as_ref(), Some(&encounters), Some(&scripts));
         let sh_path = Path::new(&dir).join("shared.hpak");
         fs::write(&sh_path, &sh_buf).unwrap();
         println!(
@@ -444,7 +460,7 @@ fn main() {
         }
         // Phase 7: Cook mission audio bank (`sounds.hbnk`) + ADPCM stream files (`*.hstr`)
         if !shared_only {
-        let cooked_audio = cook_mission_audio(&map).unwrap_or_else(|e| {
+        let cooked_audio = cook_mission_audio_with_extra(&map, sibling_banshee_map.as_ref()).unwrap_or_else(|e| {
             eprintln!("Audio cook failed: {}", e);
             process::exit(1);
         });

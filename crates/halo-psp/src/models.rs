@@ -1150,18 +1150,26 @@ unsafe fn step_and_draw_weapon_vfx(
                     if !v.active { continue; }
                     let is_hog = v.kind == halo_sim::vehicle::VehicleKind::Warthog;
                     let is_ghost = v.kind == halo_sim::vehicle::VehicleKind::Ghost;
-                    if !is_hog && !is_ghost { continue; }
+                    let is_scorp = v.kind == halo_sim::vehicle::VehicleKind::Scorpion;
+                    if !is_hog && !is_ghost && !is_scorp { continue; }
                     let dx = v.pos[0] - cam_pos[0];
                     let dy = v.pos[1] - cam_pos[1];
                     let dz = v.pos[2] - cam_pos[2];
                     if dx * dx + dy * dy + dz * dz > 44.0 * 44.0 { continue; }
                     let hspd2 = v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1];
-                    if hspd2 < 1.8 * 1.8 { continue; }
-                    if is_hog && !v.on_ground { continue; }
+                    let min_spd = if is_scorp { 1.1 } else { 1.8 };
+                    if hspd2 < min_spd * min_spd { continue; }
+                    if (is_hog || is_scorp) && !v.on_ground { continue; }
                     let in_water = water_z.is_some_and(|wz| v.pos[2] <= wz + 0.12);
-                    let side = if (world.tick_count & 2) == 0 { 0.56f32 } else { -0.56f32 };
+                    let side = if (world.tick_count & 2) == 0 {
+                        if is_scorp { 0.78f32 } else { 0.56f32 }
+                    } else if is_scorp {
+                        -0.78f32
+                    } else {
+                        -0.56f32
+                    };
                     let vl = v.left();
-                    let back = if is_hog { 0.92f32 } else { 0.55f32 };
+                    let back = if is_scorp { 1.25f32 } else if is_hog { 0.92f32 } else { 0.55f32 };
                     let p0 = [
                         v.pos[0] - v.forward[0] * back + vl[0] * side,
                         v.pos[1] - v.forward[1] * back + vl[1] * side,
@@ -1740,8 +1748,8 @@ impl SharedAssets {
             for m in models {
                 let tier: u8 = match m.model_id {
                     3 | 4 | 5 | 11 | 14 => 0,
-                    6 | 15 | 16 => 1,
-                    2 | 7 | 8 | 9 | 10 | 12 | 13 | 17 => 2,
+                    6 | 7 | 15 | 16 | 18 => 1,
+                    2 | 8 | 9 | 10 | 12 | 13 | 17 => 2,
                     0 | 1 => if skip_legacy_fp { 255 } else { 3 },
                     _ => 2,
                 };
@@ -2001,10 +2009,28 @@ impl SharedAssets {
         bound_tex: &mut u16,
         tex_changes: &mut u32,
     ) -> u32 {
+        self.draw_model_filtered(model, false, None, bound_tex, tex_changes)
+    }
+
+    /// Draw a rigid `PackModel` (LOD0 or LOD1), optionally filtering parts by Scorpion
+    /// `PART_FLAG_TURRET | PART_FLAG_CANNON` bits so hull, turret, and 90mm cannon articulate independently.
+    pub unsafe fn draw_model_filtered(
+        &self,
+        model: &PackModel,
+        use_lod1: bool,
+        want_turret_bits: Option<u32>,
+        bound_tex: &mut u16,
+        tex_changes: &mut u32,
+    ) -> u32 {
         let Some(bytes) = self.bytes() else { return 0 };
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
-        let Some(parts) = model_parts(bytes, model) else { return 0 };
+        let parts = if use_lod1 {
+            model_lod1_parts(bytes, model)
+        } else {
+            model_parts(bytes, model)
+        };
+        let Some(parts) = parts else { return 0 };
 
         let trans = ScePspFVector3 { x: model.center[0], y: model.center[1], z: model.center[2] };
         let scl = ScePspFVector3 { x: model.scale[0], y: model.scale[1], z: model.scale[2] };
@@ -2015,7 +2041,13 @@ impl SharedAssets {
         let mut depth_masked = false;
         let mut cull_disabled = false;
         let mut lit_on = false;
+        let tmask = pack_format::PART_FLAG_TURRET | pack_format::PART_FLAG_CANNON;
         for part in parts {
+            if let Some(want) = want_turret_bits {
+                if (part.flags & tmask) != want {
+                    continue;
+                }
+            }
             let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
             let want_lit = has_normals && part.preset < SurfacePreset::Additive as u8;
             if want_lit && !lit_on {
@@ -2647,14 +2679,21 @@ impl SharedAssets {
         let banshee_m = self.find_model(ModelId::Banshee);
         let pelican_m = self.find_model(ModelId::Pelican);
         let spirit_m = self.find_model(ModelId::CovenantDropship);
+        let scorpion_m = self.find_model(ModelId::Scorpion);
 
-        // 0. Phase 6: Draw active vehicles (Warthog, Banshee, Pelican, Covenant Dropship) + blob shadows!
+        // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
         let mut veh_env_used = false;
         for (vi, v) in world.vehicles.iter().enumerate() {
             if !v.active {
                 continue;
             }
-            let r_cull = if v.model_id() == 8 || v.model_id() == 9 { 4.0 } else { 2.0 };
+            let r_cull = if v.model_id() == 8 || v.model_id() == 9 {
+                4.0
+            } else if v.model_id() == 18 {
+                2.8
+            } else {
+                2.0
+            };
             let vc = v.com_world();
             let vmin = [vc[0] - r_cull, vc[1] - r_cull, vc[2] - 1.35];
             let vmax = [vc[0] + r_cull, vc[1] + r_cull, vc[2] + r_cull];
@@ -2687,6 +2726,7 @@ impl SharedAssets {
                 7 => banshee_m,
                 8 => pelican_m,
                 16 => ghost_m,
+                18 => scorpion_m,
                 _ => spirit_m,
             };
             if let Some(m) = vmodel {
@@ -2709,7 +2749,60 @@ impl SharedAssets {
                 if vi < 32 {
                     crate::persist::mark_drawn(crate::persist::OBJ_BASE_VEHICLE + vi, vlod);
                 }
-                if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                if v.kind == halo_sim::vehicle::VehicleKind::Scorpion {
+                    // Wave 4 M808B Scorpion Tank: 3-pass articulated rigid draw (hull + 360° turret + elevating 90mm cannon)!
+                    let vl = v.left();
+                    let m_tank = Mat4 {
+                        cols: [
+                            [v.forward[0], v.forward[1], v.forward[2], 0.0],
+                            [vl[0], vl[1], vl[2], 0.0],
+                            [v.up[0], v.up[1], v.up[2], 0.0],
+                            [v.pos[0], v.pos[1], v.pos[2], 1.0],
+                        ],
+                    };
+                    let psp_m = mat4_to_psp_m(m_tank);
+                    let use_l1 = vlod > 0 && m.lod1_part_count > 0;
+                    // Pass 1: Heavy armored hull, hatches, and 4 treads
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    tris += self.draw_model_filtered(m, use_l1, Some(0), &mut bound_tex, tex_changes);
+                    // Pass 2: Independent 360-deg turret rotating around exact retail `frame turret rotator` pivot
+                    let mut rel_ty = v.turret_yaw - v.yaw;
+                    while rel_ty > core::f32::consts::PI { rel_ty -= core::f32::consts::TAU; }
+                    while rel_ty < -core::f32::consts::PI { rel_ty += core::f32::consts::TAU; }
+                    let piv_t = ScePspFVector3 { x: -0.721, y: 0.0, z: 0.752 };
+                    let piv_t_inv = ScePspFVector3 { x: 0.721, y: 0.0, z: -0.752 };
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGumTranslate(&piv_t);
+                    sys::sceGumRotateZ(rel_ty);
+                    sys::sceGumTranslate(&piv_t_inv);
+                    tris += self.draw_model_filtered(
+                        m,
+                        use_l1,
+                        Some(pack_format::PART_FLAG_TURRET),
+                        &mut bound_tex,
+                        tex_changes,
+                    );
+                    // Pass 3: Independent 90mm cannon + coaxial MG pitching around retail `frame turret` pivot
+                    let piv_g = ScePspFVector3 { x: -0.701, y: 0.0, z: 1.251 };
+                    let piv_g_inv = ScePspFVector3 { x: 0.701, y: 0.0, z: -1.251 };
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGumTranslate(&piv_t);
+                    sys::sceGumRotateZ(rel_ty);
+                    sys::sceGumTranslate(&piv_t_inv);
+                    sys::sceGumTranslate(&piv_g);
+                    sys::sceGumRotateY(-v.turret_pitch);
+                    sys::sceGumTranslate(&piv_g_inv);
+                    tris += self.draw_model_filtered(
+                        m,
+                        use_l1,
+                        Some(pack_format::PART_FLAG_CANNON),
+                        &mut bound_tex,
+                        tex_changes,
+                    );
+                } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
                     let vl = v.left();
                     if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
                         tris += self.draw_model_clipped_basis(
@@ -2765,8 +2858,10 @@ impl SharedAssets {
                     }
                 }
 
-                // V4 Soft Gaussian alpha-textured contact shadow underneath vehicle (skip past 55 wu or while Warthog is airborne!)
-                if vd2 <= 55.0 * 55.0 && (v.kind != halo_sim::vehicle::VehicleKind::Warthog || v.on_ground) {
+                // V4 Soft Gaussian alpha-textured contact shadow underneath vehicle (skip past 55 wu or while Warthog/Banshee is airborne!)
+                if vd2 <= 55.0 * 55.0
+                    && (!matches!(v.kind, halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Banshee) || v.on_ground)
+                {
                 ensure_shield_plasma_textures();
                 sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuDisable(GuState::CullFace);
@@ -2789,7 +2884,11 @@ impl SharedAssets {
                     v.pos[2] + 0.02
                 };
                 let spos = ScePspFVector3 { x: vc[0], y: vc[1], z: sz };
-                let sscl = ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 };
+                let sscl = if v.kind == halo_sim::vehicle::VehicleKind::Scorpion {
+                    ScePspFVector3 { x: 4.1, y: 3.4, z: 1.0 }
+                } else {
+                    ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 }
+                };
                 sys::sceGumTranslate(&spos);
                 sys::sceGumScale(&sscl);
                 sys::sceGumDrawArray(
@@ -3132,18 +3231,25 @@ impl SharedAssets {
                     (bpos[2], byaw)
                 };
 
-                // Exact VFPU `Mat4`: Warthog riders inherit full 3D `(forward, left, up)` hull roll/pitch!
+                // Exact VFPU `Mat4`: Warthog, Scorpion & Banshee riders inherit full 3D `(forward, left, up)` hull roll/pitch!
                 let mut mw = if let Some((vi, seat)) = seated_info {
                     let v = &world.vehicles[vi];
-                    if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                    if matches!(
+                        v.kind,
+                        halo_sim::vehicle::VehicleKind::Warthog
+                            | halo_sim::vehicle::VehicleKind::Scorpion
+                            | halo_sim::vehicle::VehicleKind::Banshee
+                    ) {
                         let vl = v.left();
-                        let drop = match seat {
-                            halo_sim::vehicle::SeatRole::Gunner => 0.12f32,
-                            _ => 0.18f32,
+                        let (drop, fwd_shift, lean_y) = match (v.kind, seat) {
+                            (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => (0.42f32, 0.0f32, 0.14f32),
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => (0.12f32, 0.0f32, 0.14f32),
+                            (halo_sim::vehicle::VehicleKind::Banshee, _) => (0.04f32, -0.22f32, 1.05f32),
+                            _ => (0.18f32, 0.0f32, 0.14f32),
                         };
-                        let sx = bpos[0] - v.up[0] * drop;
-                        let sy = bpos[1] - v.up[1] * drop;
-                        let sz = bpos[2] - v.up[2] * drop;
+                        let sx = bpos[0] + v.forward[0] * fwd_shift - v.up[0] * drop;
+                        let sy = bpos[1] + v.forward[1] * fwd_shift - v.up[1] * drop;
+                        let sz = bpos[2] + v.forward[2] * fwd_shift - v.up[2] * drop;
                         let mut m_seat = Mat4 {
                             cols: [
                                 [v.forward[0], v.forward[1], v.forward[2], 0.0],
@@ -3152,10 +3258,12 @@ impl SharedAssets {
                                 [sx, sy, sz, 1.0],
                             ],
                         };
-                        if seat == halo_sim::vehicle::SeatRole::Gunner {
+                        if v.kind == halo_sim::vehicle::VehicleKind::Warthog
+                            && seat == halo_sim::vehicle::SeatRole::Gunner
+                        {
                             m_seat = m_seat.mul(&Mat4::from_rotation_z(v.turret_yaw - v.yaw));
                         }
-                        m_seat.mul(&Mat4::from_rotation_y(0.14))
+                        m_seat.mul(&Mat4::from_rotation_y(lean_y))
                     } else {
                         Mat4::from_translation(Vec3::new(bpos[0], bpos[1], draw_z))
                             .mul(&Mat4::from_rotation_z(draw_yaw))

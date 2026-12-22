@@ -125,6 +125,8 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::AnnHillControlled => (&[r"sound\dialog\multiplayer1\hill_controlled"], false, false),
         SoundId::AnnHillContested => (&[r"sound\dialog\multiplayer1\hill_contested"], false, false),
         SoundId::AnnHillMoved => (&[r"sound\sfx\ui\hill_move"], false, false),
+        SoundId::ScorpionCannon => (&[r"sound\sfx\impulse\impacts\scorpion_projectile", r"sound\sfx\weapons\rocket launcher\fire"], false, false),
+        SoundId::FuelRodFire => (&[r"sound\sfx\weapons\fuel rod gun\fire", r"sound\sfx\weapons\plasma rifle\chargefire"], false, false),
     }
 }
 
@@ -271,9 +273,18 @@ pub fn stream_filename_for(id: SoundId) -> String {
     }
 }
 
-/// Cook `sounds.hbnk` + `*.hstr` stream files for a mission map (`a10` / `a30`).
+/// Cook `sounds.hbnk` + `*.hstr` stream files for a mission map (`a10` / `a30` / MP).
 /// Enforces Step 7.9 (all streams > `length_limit_ms`) and Step 7.11 (bank + stream bufs <= 5,120 KB).
 pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
+    cook_mission_audio_with_extra(map, None)
+}
+
+/// Cook mission audio with optional sibling `extra_map` (e.g. Xbox `a30.map` Banshee engine + Fuel Rod
+/// sound tags when cooking `bloodgulch.map`).
+pub fn cook_mission_audio_with_extra(
+    map: &HaloMap,
+    extra_map: Option<&HaloMap>,
+) -> Result<CookedAudioMission, String> {
     let length_limit_ms = DEFAULT_STREAM_LENGTH_LIMIT_MS;
     let has_subtitles = has_dialogue_subtitles(map);
 
@@ -290,6 +301,14 @@ pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
             if let Some(s) = extract_sound_by_name(map, q, chain_all) {
                 extracted = Some(s);
                 break;
+            }
+            if matches!(id, SoundId::BansheeEngine | SoundId::FuelRodFire) {
+                if let Some(em) = extra_map {
+                    if let Some(s) = extract_sound_by_name(em, q, chain_all) {
+                        extracted = Some(s);
+                        break;
+                    }
+                }
             }
         }
         let Some(snd) = extracted else {
