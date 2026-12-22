@@ -243,29 +243,37 @@ pub struct AiStepStats {
     pub grenades_thrown: usize,
 }
 
-/// Step 4.4: Find nearest walkable surface node to `pos` (returns `-1` if `nav_nodes` is empty).
+/// Step 4.4: Find nearest connected walkable surface node to `pos` (returns `-1` if `nav_nodes` is empty).
+/// Skips `neighbor_count == 0` isolated wall-trim/pillar-cap polygons unless no connected node exists.
 pub fn find_nearest_nav_node(pos: [f32; 3], nav_nodes: &[PackNavNode]) -> i16 {
     if nav_nodes.is_empty() {
         return -1;
     }
     let mut best_idx: i16 = -1;
     let mut best_d2 = f32::MAX;
+    let mut fallback_idx: i16 = -1;
+    let mut fallback_d2 = f32::MAX;
     for (i, n) in nav_nodes.iter().enumerate() {
         let dx = n.centroid[0] - pos[0];
         let dy = n.centroid[1] - pos[1];
         let dz = (n.centroid[2] - pos[2]) * 3.0; // strongly prefer same floor level
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_idx = i as i16;
+        if n.neighbor_count > 0 {
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = i as i16;
+            }
+        } else if d2 < fallback_d2 {
+            fallback_d2 = d2;
+            fallback_idx = i as i16;
         }
     }
-    best_idx
+    if best_idx >= 0 { best_idx } else { fallback_idx }
 }
 
-/// Wall-aware nearest nav node lookup: collects the 4 closest walkable nodes and returns the
-/// closest one NOT separated from `pos` by a solid BSP wall (prevents bots under a ramp from
-/// snapping onto a ramp node behind a wall overhead!).
+/// Wall-aware nearest nav node lookup: collects the 6 closest connected walkable nodes
+/// (`neighbor_count > 0`, never snapping onto isolated decorative wall-trim polygons!) and returns
+/// the closest one NOT separated from `pos` by a solid BSP wall.
 fn find_nearest_nav_node_col(pos: [f32; 3], nav_nodes: &[PackNavNode], bsp_col: CollisionWorld<'_>) -> i16 {
     if nav_nodes.is_empty() {
         return -1;
@@ -273,16 +281,19 @@ fn find_nearest_nav_node_col(pos: [f32; 3], nav_nodes: &[PackNavNode], bsp_col: 
     if bsp_col.tris.is_empty() {
         return find_nearest_nav_node(pos, nav_nodes);
     }
-    let mut top: [(i16, f32); 4] = [(-1, f32::MAX); 4];
+    let mut top: [(i16, f32); 6] = [(-1, f32::MAX); 6];
     for (i, n) in nav_nodes.iter().enumerate() {
+        if n.neighbor_count == 0 {
+            continue;
+        }
         let dx = n.centroid[0] - pos[0];
         let dy = n.centroid[1] - pos[1];
         let dz = (n.centroid[2] - pos[2]) * 3.5;
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 < top[3].1 {
-            for slot in 0..4 {
+        if d2 < top[5].1 {
+            for slot in 0..6 {
                 if d2 < top[slot].1 {
-                    let mut k = 3;
+                    let mut k = 5;
                     while k > slot {
                         top[k] = top[k - 1];
                         k -= 1;
@@ -298,17 +309,17 @@ fn find_nearest_nav_node_col(pos: [f32; 3], nav_nodes: &[PackNavNode], bsp_col: 
             break;
         }
         let nc = nav_nodes[cand as usize].centroid;
-        if (nc[2] - pos[2]).abs() < 1.10
+        if (nc[2] - pos[2]).abs() < 1.25
             && crate::collision::check_wall_segment(pos, nc, bsp_col).is_none()
         {
             return cand;
         }
     }
-    top[0].0
+    if top[0].0 >= 0 { top[0].0 } else { find_nearest_nav_node(pos, nav_nodes) }
 }
 
-/// Tier 1: Zero-alloc 96-sector stack A* pathfinder over the coarsened walkable sector graph
-/// with dynamic locked-door avoidance (routes 50+ meters around Pillar of Autumn bulkheads & stairs).
+/// Tier 1: Zero-alloc stack A* pathfinder over the walkable sector graph
+/// with dynamic locked-door avoidance, multi-tier ramp traversal, and teleporter routing.
 pub fn compute_nav_waypoint(
     from_pos: [f32; 3],
     goal_pos: [f32; 3],
@@ -325,7 +336,7 @@ pub fn compute_nav_waypoint_with_doors(
     machines: &[crate::props::SimMachine],
     cached_node: &mut i16,
 ) -> [f32; 3] {
-    compute_nav_waypoint_with_doors_col(from_pos, goal_pos, nav_nodes, machines, cached_node, CollisionWorld::EMPTY)
+    compute_nav_waypoint_full(from_pos, goal_pos, nav_nodes, machines, &[], cached_node, CollisionWorld::EMPTY)
 }
 
 pub fn compute_nav_waypoint_with_doors_col(
@@ -336,13 +347,25 @@ pub fn compute_nav_waypoint_with_doors_col(
     cached_node: &mut i16,
     col: CollisionWorld<'_>,
 ) -> [f32; 3] {
+    compute_nav_waypoint_full(from_pos, goal_pos, nav_nodes, machines, &[], cached_node, col)
+}
+
+pub fn compute_nav_waypoint_full(
+    from_pos: [f32; 3],
+    goal_pos: [f32; 3],
+    nav_nodes: &[PackNavNode],
+    machines: &[crate::props::SimMachine],
+    teleporters: &[crate::Teleporter],
+    cached_node: &mut i16,
+    col: CollisionWorld<'_>,
+) -> [f32; 3] {
     if nav_nodes.is_empty() {
         return goal_pos;
     }
     let bsp_col = col.without_props();
     let direct_d2 = dist_sq_3(from_pos, goal_pos);
     // Only take the direct straight-line shortcut if on the SAME floor (`|dz| < 0.55`) AND no solid BSP wall separates them!
-    // (Prevents Battle Creek/Chill Out bots directly above/below a ceiling slab from walking in circles over the target!)
+    // (Prevents Battle Creek/Chill Out/Damnation bots directly above/below a ceiling slab from walking in circles over the target!)
     if direct_d2 < 2.25
         && (from_pos[2] - goal_pos[2]).abs() < 0.55
         && crate::collision::check_wall_segment(from_pos, goal_pos, bsp_col).is_none()
@@ -350,7 +373,7 @@ pub fn compute_nav_waypoint_with_doors_col(
         return goal_pos;
     }
 
-    let start = if *cached_node >= 0 && (*cached_node as usize) < nav_nodes.len() {
+    let start = if *cached_node >= 0 && (*cached_node as usize) < nav_nodes.len() && nav_nodes[*cached_node as usize].neighbor_count > 0 {
         let ci = *cached_node as usize;
         let c = nav_nodes[ci].centroid;
         let mut best_i = ci;
@@ -363,9 +386,9 @@ pub fn compute_nav_waypoint_with_doors_col(
             let mut improved = false;
             for k in 0..ncnt {
                 let nb = nav_nodes[cur].neighbors[k] as usize;
-                if nb < nav_nodes.len() {
+                if nb < nav_nodes.len() && nav_nodes[nb].neighbor_count > 0 {
                     let nc = nav_nodes[nb].centroid;
-                    if (nc[2] - from_pos[2]).abs() < 1.10 {
+                    if (nc[2] - from_pos[2]).abs() < 1.25 {
                         let nd2 = dist_sq_3(nc, from_pos);
                         if nd2 < best_d2 {
                             best_d2 = nd2;
@@ -380,7 +403,7 @@ pub fn compute_nav_waypoint_with_doors_col(
             }
         }
         let cached_clear = best_d2 < 49.0
-            && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 1.10
+            && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 1.25
             && (bsp_col.tris.is_empty()
                 || crate::collision::check_wall_segment(from_pos, nav_nodes[best_i].centroid, bsp_col).is_none());
         if cached_clear {
@@ -399,19 +422,35 @@ pub fn compute_nav_waypoint_with_doors_col(
         n as usize
     };
 
+    // Map active MP teleporters onto nearest connected navmesh `(from_node, to_node, tp_idx)` portals
+    // so bots naturally use teleporters on Damnation, Chill Out, Wizard, Battle Creek, and Blood Gulch!
+    let mut tp_links: [(u16, u16, u8); 4] = [(u16::MAX, u16::MAX, 0); 4];
+    let mut tp_link_cnt = 0usize;
+    for (ti, tp) in teleporters.iter().enumerate() {
+        if !tp.active || tp_link_cnt >= 4 {
+            continue;
+        }
+        let fn_i = find_nearest_nav_node(tp.from_pos, nav_nodes);
+        let tn_i = find_nearest_nav_node(tp.to_pos, nav_nodes);
+        if fn_i >= 0 && tn_i >= 0 && fn_i != tn_i {
+            tp_links[tp_link_cnt] = (fn_i as u16, tn_i as u16, ti as u8);
+            tp_link_cnt += 1;
+        }
+    }
+
     #[inline]
     fn nav_h(a: [f32; 3], b: [f32; 3]) -> f32 {
         let dx = a[0] - b[0];
         let dy = a[1] - b[1];
-        let dz = (a[2] - b[2]) * 3.0;
+        let dz = (a[2] - b[2]) * 2.6;
         sqrtf_approx(dx * dx + dy * dy + dz * dz)
     }
 
-    const MAX_ASTAR: usize = 192;
+    const MAX_ASTAR: usize = 384;
     let mut node_id = [u16::MAX; MAX_ASTAR];
     let mut g_cost = [f32::MAX; MAX_ASTAR];
     let mut f_cost = [f32::MAX; MAX_ASTAR];
-    let mut parent = [0u8; MAX_ASTAR];
+    let mut parent = [0u16; MAX_ASTAR];
     let mut closed = [false; MAX_ASTAR];
     let mut count = 1usize;
 
@@ -423,6 +462,8 @@ pub fn compute_nav_waypoint_with_doors_col(
 
     let mut best_slot = 0usize;
     let mut best_h = h0;
+    let compact_mp = nav_nodes.len() <= 1024;
+    let has_col = !bsp_col.tris.is_empty();
 
     for _iter in 0..MAX_ASTAR {
         let mut cur_slot = usize::MAX;
@@ -449,25 +490,28 @@ pub fn compute_nav_waypoint_with_doors_col(
             break;
         }
 
-        // Collect outgoing neighbors; for compact indoor/MP navmeshes (`<= 512` nodes), also
-        // recover reverse edges when `cur_n` hit the 4-neighbor pack cap (e.g. Chill Out node 38 -> 99).
-        let mut adj = [u16::MAX; 8];
+        // Collect outgoing neighbors as `(node_idx, edge_kind)`:
+        // kind 0 = normal graph edge, kind 1 = teleporter portal, kind 2 = seam/drop bridge.
+        let mut adj: [(u16, u8); 10] = [(u16::MAX, 0); 10];
         let mut adj_len = 0usize;
         let ncnt = (nav_nodes[cur_n].neighbor_count as usize).min(4);
         for k in 0..ncnt {
             let nb = nav_nodes[cur_n].neighbors[k];
             if nb != u16::MAX && (nb as usize) < nav_nodes.len() {
-                adj[adj_len] = nb;
+                adj[adj_len] = (nb, 0);
                 adj_len += 1;
             }
         }
-        if nav_nodes.len() <= 512 && ncnt >= 4 {
+        // Recover reverse edges on compact indoor/MP navmeshes (`<= 1024` nodes: Damnation 745,
+        // Battle Creek 639, Hang 'Em High 509, Wizard 331, Chill Out 297) whenever `cur_n` hit
+        // the 4-neighbor pack cap (e.g. Damnation node 43 <-> 262, Chill Out node 38 <-> 99) or is a leaf!
+        if compact_mp && (ncnt >= 4 || ncnt <= 1) {
             let cur_u16 = cur_n as u16;
             for (ri, rn) in nav_nodes.iter().enumerate() {
-                if adj_len >= adj.len() {
+                if adj_len >= 8 {
                     break;
                 }
-                if ri == cur_n {
+                if ri == cur_n || rn.neighbor_count == 0 {
                     continue;
                 }
                 let rnc = (rn.neighbor_count as usize).min(4);
@@ -480,31 +524,128 @@ pub fn compute_nav_waypoint_with_doors_col(
                 }
                 if points_here {
                     let ri_u16 = ri as u16;
-                    if !adj[..adj_len].contains(&ri_u16) {
-                        adj[adj_len] = ri_u16;
+                    if !adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
+                        adj[adj_len] = (ri_u16, 0);
                         adj_len += 1;
                     }
                 }
             }
         }
+        // Runtime seam & balcony drop-off bridging on boundary/dead-end nodes of compact MP maps
+        // (connects Hang 'Em High center trench 0.75 wu seam, Damnation BlueUpper bridge/drop-down,
+        // and Wizard upper corner balcony drops cleanly with zero re-cook required!).
+        if compact_mp && adj_len <= 2 && adj_len < 8 {
+            let mut best_seam: Option<(u16, f32)> = None;
+            let mut best_drop: Option<(u16, f32)> = None;
+            for (ri, rn) in nav_nodes.iter().enumerate() {
+                if ri == cur_n || rn.neighbor_count == 0 {
+                    continue;
+                }
+                let ri_u16 = ri as u16;
+                if adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
+                    continue;
+                }
+                let rdx = rn.centroid[0] - cur_c[0];
+                let rdy = rn.centroid[1] - cur_c[1];
+                let dxy2 = rdx * rdx + rdy * rdy;
+                if dxy2 > 2.75 * 2.75 {
+                    continue;
+                }
+                let dz = rn.centroid[2] - cur_c[2];
+                if dz.abs() <= 0.45 {
+                    if best_seam.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                        let clear = !has_col
+                            || (crate::collision::check_wall_segment(cur_c, rn.centroid, bsp_col).is_none()
+                                && crate::collision::raycast_world(
+                                    [
+                                        (cur_c[0] + rn.centroid[0]) * 0.5,
+                                        (cur_c[1] + rn.centroid[1]) * 0.5,
+                                        (cur_c[2] + rn.centroid[2]) * 0.5 + 0.55,
+                                    ],
+                                    [0.0, 0.0, -1.0],
+                                    1.25,
+                                    bsp_col,
+                                )
+                                .is_some_and(|h| h.normal[2] >= 0.45));
+                        if clear {
+                            best_seam = Some((ri_u16, dxy2));
+                        }
+                    }
+                } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
+                    if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                        let clear = !has_col
+                            || (crate::collision::check_wall_segment(
+                                cur_c,
+                                [rn.centroid[0], rn.centroid[1], cur_c[2]],
+                                bsp_col,
+                            )
+                            .is_none()
+                                && crate::collision::raycast_world(
+                                    [rn.centroid[0], rn.centroid[1], rn.centroid[2] + 0.55],
+                                    [0.0, 0.0, -1.0],
+                                    1.25,
+                                    bsp_col,
+                                )
+                                .is_some_and(|h| h.normal[2] >= 0.45));
+                        if clear {
+                            best_drop = Some((ri_u16, dxy2));
+                        }
+                    }
+                }
+            }
+            if let Some((si, _)) = best_seam {
+                if adj_len < 8 {
+                    adj[adj_len] = (si, 2);
+                    adj_len += 1;
+                }
+            }
+            if let Some((di, _)) = best_drop {
+                if adj_len < 8 {
+                    adj[adj_len] = (di, 2);
+                    adj_len += 1;
+                }
+            }
+        }
+        // Teleporter portal edges: if `cur_n` is at/adjacent to an active teleporter pad, allow warping to `to_node`!
+        for &(fn_u16, tn_u16, ti) in &tp_links[..tp_link_cnt] {
+            if adj_len >= adj.len() {
+                break;
+            }
+            let tp_from = teleporters[ti as usize].from_pos;
+            let at_pad = cur_n as u16 == fn_u16
+                || ((cur_c[2] - tp_from[2]).abs() <= 0.75 && dist_sq_3(cur_c, tp_from) <= 1.85 * 1.85);
+            if at_pad && !adj[..adj_len].iter().any(|&(id, _)| id == tn_u16) {
+                adj[adj_len] = (tn_u16, 1);
+                adj_len += 1;
+            }
+        }
 
         for k in 0..adj_len {
-            let nb = adj[k];
+            let (nb, edge_kind) = adj[k];
             let nb_c = nav_nodes[nb as usize].centroid;
-            let step_dz = nb_c[2] - cur_c[2];
-            let step_dxy = sqrtf_approx(
-                (nb_c[0] - cur_c[0]) * (nb_c[0] - cur_c[0])
-                    + (nb_c[1] - cur_c[1]) * (nb_c[1] - cur_c[1]),
-            );
-            // Allow gentle walkable ramps (e.g. Chill Out NE ramp dz=+0.79 over dxy=2.0..3.3 wu)
-            // and safe 1-story drop-offs (e.g. Battle Creek base roof -> creek dz=-1.35) while blocking steep climbs!
-            if step_dz > 0.90 || (step_dz > 0.55 && step_dz > step_dxy * 0.62) || step_dz < -1.65 {
-                continue;
-            }
-            let mut step_cost = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
-            if step_dz > 0.35 && step_dz > step_dxy * 0.50 {
-                step_cost += 6.0;
-            }
+            let mut step_cost = if edge_kind == 1 {
+                1.8f32 // Teleporter instant warp
+            } else {
+                let step_dz = nb_c[2] - cur_c[2];
+                let step_dxy = sqrtf_approx(
+                    (nb_c[0] - cur_c[0]) * (nb_c[0] - cur_c[0])
+                        + (nb_c[1] - cur_c[1]) * (nb_c[1] - cur_c[1]),
+                );
+                // Authentic Halo CE walkable slope filter:
+                // Allows long sloped ramp polygons (Damnation dz=+1.05..+1.25 slope 0.41..0.66,
+                // Hang 'Em High Blue ramps dz=+0.94..+1.46 slope 0.35..0.47, Chill Out NE ramp dz=+0.79)
+                // and safe 1-story balcony drop-offs (down to -2.45 wu) while blocking steep vertical walls!
+                if step_dz > 1.65 || (step_dz > 0.45 && step_dz > step_dxy * 0.72) || step_dz < -2.45 {
+                    continue;
+                }
+                let mut sc = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
+                if step_dz > 0.45 && step_dz > step_dxy * 0.68 {
+                    sc += 2.5;
+                } else if edge_kind == 2 && step_dz < -1.0 {
+                    sc += 2.2; // Slight preference for ramps over balcony jumps when close in distance
+                }
+                sc
+            };
             for m in machines {
                 if m.is_blocking() && m.is_locked() {
                     let dx = nb_c[0] - m.pos[0];
@@ -528,7 +669,7 @@ pub fn compute_nav_waypoint_with_doors_col(
                 if !closed[existing] && cand_g < g_cost[existing] {
                     g_cost[existing] = cand_g;
                     f_cost[existing] = cand_g + nav_h(nb_c, goal_pos);
-                    parent[existing] = cur_slot as u8;
+                    parent[existing] = cur_slot as u16;
                 }
             } else if count < MAX_ASTAR {
                 let s = count;
@@ -536,7 +677,7 @@ pub fn compute_nav_waypoint_with_doors_col(
                 node_id[s] = nb;
                 g_cost[s] = cand_g;
                 f_cost[s] = cand_g + nav_h(nb_c, goal_pos);
-                parent[s] = cur_slot as u8;
+                parent[s] = cur_slot as u16;
             }
         }
     }
@@ -565,16 +706,40 @@ pub fn compute_nav_waypoint_with_doors_col(
         rev_path.swap(i, plen - 1 - i);
     }
 
+    // If the immediate next hop crosses a teleporter portal, steer straight onto the teleporter pad!
+    for &(fn_u16, tn_u16, ti) in &tp_links[..tp_link_cnt] {
+        let tp_from = teleporters[ti as usize].from_pos;
+        let p0_c = nav_nodes[rev_path[0] as usize].centroid;
+        let p0_at_pad = rev_path[0] == fn_u16
+            || ((p0_c[2] - tp_from[2]).abs() <= 0.75 && dist_sq_3(p0_c, tp_from) <= 1.85 * 1.85);
+        if p0_at_pad && rev_path[1] == tn_u16 {
+            return tp_from;
+        }
+    }
+
     // Wall- and floor-safe string-pulling lookahead:
     // prevents infinite 2-tick ping-pong when `from_pos` drifts closer to a 1-neighbor side-sliver
     // polygon (e.g. Chill Out nodes 192 <-> 2 -> 56, 57 <-> 6 -> 33) where `path[1]` is behind us,
-    // while NEVER cutting across an ascending ramp's side wall!
+    // while NEVER cutting across an ascending ramp's side wall or skipping a teleporter pad!
     let mut chosen_k = 1usize;
     let max_look = (plen - 1).min(3);
     if max_look >= 2 {
         let bsp_col = col.without_props();
         let has_col = !bsp_col.tris.is_empty();
         for k in (2..=max_look).rev() {
+            // Never string-pull across a teleporter jump!
+            let mut crosses_tp = false;
+            for mi in 0..k {
+                let a = nav_nodes[rev_path[mi] as usize].centroid;
+                let b = nav_nodes[rev_path[mi + 1] as usize].centroid;
+                if dist_sq_3(a, b) > 6.5 * 6.5 {
+                    crosses_tp = true;
+                    break;
+                }
+            }
+            if crosses_tp {
+                continue;
+            }
             let cand_n = rev_path[k] as usize;
             let cand_c = nav_nodes[cand_n].centroid;
             let d2 = dist_sq_3(from_pos, cand_c);
@@ -820,7 +985,7 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
         const PTS: [[f32; 3]; 8] = [
             [14.54, 9.36, -3.36],   // Red Base upper balcony
             [16.08, 3.30, -3.47],   // North catwalk (Plasma Rifle)
-            [20.97, -1.03, -4.45],  // Center Sniper Platform
+            [19.84, 3.29, -3.47],   // North catwalk center (reachable!)
             [15.98, -7.18, -3.47],  // Center Overshield Catwalk
             [15.34, -10.06, -5.58], // Rocket Launcher Balcony
             [12.98, -2.53, -7.95],  // West main floor pillars
@@ -886,6 +1051,17 @@ fn route_battlecreek_waypoint(my_pos: [f32; 3], goal: [f32; 3]) -> [f32; 3] {
     let goal_in_blue = goal[0] < 6.4 && goal[1] >= 9.8 && goal[1] <= 17.6;
 
     if in_red_base && !goal_in_red {
+        // Lower ground floor of Red Base (`z < -0.75`): Halo CE Battle Creek is 180-deg point-symmetric —
+        // Red Base's lower front doorway is exclusively on the NORTH side at Y=16.25 (X=21.5..19.2)!
+        if my_pos[2] < -0.75 {
+            if my_pos[0] > 22.60 && my_pos[1] < 15.6 {
+                return [22.35, my_pos[1].clamp(10.55, 16.25), -1.35];
+            }
+            if my_pos[0] > 21.4 && (my_pos[1] - 16.25).abs() > 0.45 {
+                return [22.35, 16.25, -1.35];
+            }
+            return [19.20, 16.25, -1.35];
+        }
         // Behind/beside interior baffle wall (X > 22.55): finish clearing the baffle corner before turning to Y=13.75!
         if my_pos[0] > 22.55 {
             let side_y = if my_pos[1] >= 13.75 { 17.05 } else { 10.65 };
@@ -907,6 +1083,17 @@ fn route_battlecreek_waypoint(my_pos: [f32; 3], goal: [f32; 3]) -> [f32; 3] {
         return [22.36, 13.75, -0.18];
     }
     if in_blue_base && !goal_in_blue {
+        // Lower ground floor of Blue Base (`z < -0.75`): 180-deg rotation of Red Base —
+        // Blue Base's lower front doorway is exclusively on the SOUTH side at Y=11.25 (X=6.6..8.8)!
+        if my_pos[2] < -0.75 {
+            if my_pos[0] < 5.50 && my_pos[1] > 11.9 {
+                return [5.72, my_pos[1].clamp(11.25, 17.05), -1.35];
+            }
+            if my_pos[0] < 6.7 && (my_pos[1] - 11.25).abs() > 0.45 {
+                return [5.72, 11.25, -1.35];
+            }
+            return [8.80, 11.25, -1.35];
+        }
         // Behind/beside interior baffle wall (X < 5.55): finish clearing the baffle corner before turning to Y=13.79!
         if my_pos[0] < 5.55 {
             let side_y = if my_pos[1] >= 13.79 { 17.05 } else { 10.65 };
@@ -2975,7 +3162,8 @@ impl World {
                     if self.ai[idx].stuck_ticks >= 12 {
                         nav_node = -1;
                     }
-                    compute_nav_waypoint_with_doors_col(my_pos, gp, nav_nodes, &self.machines, &mut nav_node, col)
+                    let tps = &self.teleporters[..(self.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
+                    compute_nav_waypoint_full(my_pos, gp, nav_nodes, &self.machines, tps, &mut nav_node, col)
                 } else {
                     self.ai[idx].next_waypoint
                 }
@@ -3105,10 +3293,12 @@ impl World {
                     self.ai[idx].stuck_ticks = 0;
                 }
                 let in_bc_door_zone = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                    && my_pos[2] >= -0.75
                     && my_pos[1] >= 12.6
                     && my_pos[1] <= 14.9
                     && ((my_pos[0] >= 20.7 && my_pos[0] <= 22.7) || (my_pos[0] >= 5.4 && my_pos[0] <= 7.1));
                 let in_bc_door_tunnel = in_bc_door_zone
+                    && self.ai[idx].stuck_ticks < 24
                     && my_pos[1] >= 13.2
                     && my_pos[1] <= 14.35
                     && ((my_pos[0] >= 20.7 && my_pos[0] <= 22.25) || (my_pos[0] >= 5.85 && my_pos[0] <= 7.0));
@@ -3160,6 +3350,8 @@ impl World {
                         self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
                         if is_mp_bot && self.ai[idx].stuck_ticks >= 18 {
                             self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                            self.ai[idx].has_waypoint = false;
+                            self.ai[idx].nav_node = -1;
                         }
                     }
                     let side = self.ai[idx].strafe_dir as f32;
@@ -3167,18 +3359,75 @@ impl World {
                     let ty = dx * side;
                     dx = dx * 0.25 + tx * 1.35;
                     dy = dy * 0.25 + ty * 1.35;
-                    if actor_kind != ACTOR_HUNTER && self.bipeds[idx].on_ground && self.ai[idx].stuck_ticks >= 9 {
+                    // Jump once at tick 9 WITHOUT zeroing `stuck_ticks` so tick 12 (`nav_node = -1`)
+                    // and tick 18 (`patrol_wp += 1`) actually fire if the bot is blocked on a rail/curb!
+                    if actor_kind != ACTOR_HUNTER
+                        && self.bipeds[idx].on_ground
+                        && (self.ai[idx].stuck_ticks == 9 || self.ai[idx].stuck_ticks == 22)
+                    {
                         self.bipeds[idx].vel[2] = 2.65;
                         self.bipeds[idx].on_ground = false;
+                    }
+                    if self.ai[idx].stuck_ticks >= 26 {
                         self.ai[idx].stuck_ticks = 0;
                     }
                 }
 
                 let fl = sqrtf_approx(dx * dx + dy * dy).max(1e-4);
-                let nx = dx / fl;
-                let ny = dy / fl;
+                let mut nx = dx / fl;
+                let mut ny = dy / fl;
+                // Bottomless-chasm / lethal cliff guard: before stepping forward on foot, if there is NO wall
+                // ahead, verify solid walkable floor exists within 4.65 wu below `my_pos[2]` at 0.85 wu ahead.
+                // Prevents bots from walking off Damnation's bottomless hydro chasm while NEVER blocking
+                // ascending ramps, low curbs, walls, or safe 1-story tactical drop-downs!
+                if self.bipeds[idx].on_ground && !self.bipeds[idx].on_ladder && !in_bc_door_tunnel && !col.tris.is_empty() {
+                    let bsp_only = col.without_props();
+                    let is_abyss_step = |ux: f32, uy: f32| -> bool {
+                        let px = my_pos[0] + ux * 0.85;
+                        let py = my_pos[1] + uy * 0.85;
+                        if crate::collision::check_wall_segment(my_pos, [px, py, my_pos[2]], bsp_only).is_some() {
+                            return false; // Solid wall/curb/ramp side — not a bottomless chasm!
+                        }
+                        crate::collision::raycast_world(
+                            [px, py, my_pos[2] + 1.35],
+                            [0.0, 0.0, -1.0],
+                            6.00,
+                            bsp_only,
+                        )
+                        .is_none()
+                    };
+                    if is_abyss_step(nx, ny) {
+                        let cands = [
+                            (-ny, nx),
+                            (ny, -nx),
+                            (-nx * 0.7 - ny * 0.7, -ny * 0.7 + nx * 0.7),
+                            (-nx * 0.7 + ny * 0.7, -ny * 0.7 - nx * 0.7),
+                            (-nx, -ny),
+                        ];
+                        let mut found = false;
+                        for &(cx, cy) in &cands {
+                            if !is_abyss_step(cx, cy) {
+                                nx = cx;
+                                ny = cy;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            nx = -nx;
+                            ny = -ny;
+                            spd *= 0.45;
+                        }
+                        self.ai[idx].nav_node = -1;
+                        self.ai[idx].has_waypoint = false;
+                    }
+                }
                 self.bipeds[idx].vel[0] = nx * spd;
                 self.bipeds[idx].vel[1] = ny * spd;
+                if self.bipeds[idx].on_ladder {
+                    // Actively climb/descend ladders instead of hovering motionless with gravity disabled!
+                    self.bipeds[idx].vel[2] = if waypoint[2] >= my_pos[2] - 0.15 { 1.95 } else { -1.65 };
+                }
                 self.bipeds[idx].wake();
 
                 if new_behavior == AiBehavior::Flee && prev_behavior != AiBehavior::Flee {

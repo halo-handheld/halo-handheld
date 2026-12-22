@@ -1092,6 +1092,18 @@ fn rollback_prev_checkpoint(buf: &mut [u8], want_mid: u8) -> Option<(u8, u16, bo
     Some((meta.map_id, meta.active_bsp, true))
 }
 
+unsafe fn mp_match_entropy(extra: u32) -> u32 {
+    let mut rtc: u64 = 0;
+    let _ = sys::sceRtcGetCurrentTick(&mut rtc);
+    let unix = sys::sceKernelLibcTime(core::ptr::null_mut()) as u32;
+    let up = sys::sceKernelGetSystemTimeLow();
+    (rtc as u32)
+        ^ ((rtc >> 32) as u32).wrapping_mul(0x9E37_79B9)
+        ^ unix.wrapping_mul(0x85EB_CA6B)
+        ^ up.wrapping_mul(0xC2B2_AE35)
+        ^ extra.wrapping_mul(0x27D4_EB2D)
+}
+
 fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai_stress_mode: bool) -> usize {
     if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         return world.spawn_bloodgulch_bots();
@@ -1568,6 +1580,9 @@ unsafe fn psp_main_inner() {
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"checkpoint-v2.bin\0");
     let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm;
+    if pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id) && input_file_len == 0 {
+        world.seed_mp_rng(mp_match_entropy(active_mission_id as u32));
+    }
     if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
         let _ = world.spawn_bloodgulch_bots();
@@ -2864,6 +2879,9 @@ unsafe fn psp_main_inner() {
                     menu.selected_difficulty = world.difficulty;
                     loaded_encounters = shared_encounters(sh, hdr).map_or(0, |e| e.0.len());
                 } else {
+                    if !campaign {
+                        world.seed_mp_rng(mp_match_entropy(frame_idx));
+                    }
                     loaded_encounters = spawn_mission_entities(world, m.id, sh, false);
                 }
                 apply_controls_to_world(world, &controls_cfg);

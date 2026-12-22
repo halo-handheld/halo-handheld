@@ -117,6 +117,20 @@ fn seat_armor_color(mode: MpMode, seat_idx: usize, team_mask: u8, armor_colors: 
     }
 }
 
+/// Retail Halo CE base-proximity team-side classification (`game_engine_ctf.c:548-557`):
+/// `0` = Red Base side (`dist_sq(pos, red_base) <= dist_sq(pos, blue_base)`), `1` = Blue Base side.
+#[inline]
+pub(crate) fn spawn_team_side(mission_id: u8, pos: [f32; 3]) -> u8 {
+    let bases = crate::objective::ctf_flag_bases(mission_id);
+    let dr = (pos[0] - bases[0][0]) * (pos[0] - bases[0][0])
+        + (pos[1] - bases[0][1]) * (pos[1] - bases[0][1])
+        + (pos[2] - bases[0][2]) * (pos[2] - bases[0][2]);
+    let db = (pos[0] - bases[1][0]) * (pos[0] - bases[1][0])
+        + (pos[1] - bases[1][1]) * (pos[1] - bases[1][1])
+        + (pos[2] - bases[1][2]) * (pos[2] - bases[1][2]);
+    if dr <= db { 0 } else { 1 }
+}
+
 fn spawn_seat(seat_idx: usize, team: u8, armor_color: u8, helmet: u8, start: SlayerStart) -> Biped {
     let mut b = Biped::human(start.position, start.facing);
     b.on_ground = true;
@@ -166,10 +180,18 @@ impl Starts {
 
     // players.c find_best_starting_location_index and game_engine.c
     // game_engine_get_distance_rating_for_spawn for 0..=5 living opponents.
-    // Bit-exact match with single-opponent rating when `others.len() <= 1`.
-    fn rated_multi(&self, seed: &mut u32, others: &[[f32; 3]], used_mask: u32) -> Option<usize> {
-        let mut best = None;
-        let mut high = 0.0f32;
+    // Bit-exact match with single-opponent rating when `others.len() <= 1` and `team_filter == None`.
+    fn rated_multi_team(
+        &self,
+        seed: &mut u32,
+        others: &[[f32; 3]],
+        used_mask: u32,
+        team_filter: Option<(u8, u8)>,
+    ) -> Option<usize> {
+        let mut best_team = None;
+        let mut high_team = 0.0f32;
+        let mut best_any = None;
+        let mut high_any = 0.0f32;
         for (i, start) in self.entries[..self.len].iter().enumerate() {
             let mut rating = 1.0f32;
             if !others.is_empty() {
@@ -190,17 +212,28 @@ impl Starts {
             }
             // Compare squared scores to avoid a second square root per row.
             let score = rating * rating * roll;
-            if score > high {
-                high = score;
-                best = Some(i);
+            if score > high_any {
+                high_any = score;
+                best_any = Some(i);
+            }
+            if let Some((mid, want_team)) = team_filter {
+                if spawn_team_side(mid, start.position) == (want_team & 1) && score > high_team {
+                    high_team = score;
+                    best_team = Some(i);
+                }
             }
         }
-        best
+        if team_filter.is_some() {
+            best_team.or(best_any)
+        } else {
+            best_any
+        }
     }
 
     /// Anti-spawn-trap scorer: combines Blam! distance rating with active explosive projectiles,
     /// speeding/overlapping vehicles, and direct hostile line-of-sight penalties (`<= 14 wu`).
-    /// Preserves exact `None` behavior when every start is physically occupied (`min_d <= 2 wu`).
+    /// When `team_filter = Some((mission_id, team))`, strictly prefers spawns on that team's side
+    /// (Red = 0, Blue = 1) and falls back to the full pool only if every team-side spawn is occupied.
     fn rated_safe(
         &self,
         seed: &mut u32,
@@ -209,9 +242,12 @@ impl Starts {
         used_mask: u32,
         world: &World,
         col: CollisionWorld<'_>,
+        team_filter: Option<(u8, u8)>,
     ) -> Option<usize> {
-        let mut best = None;
-        let mut high = 0.0f32;
+        let mut best_team = None;
+        let mut high_team = 0.0f32;
+        let mut best_any = None;
+        let mut high_any = 0.0f32;
         for (i, start) in self.entries[..self.len].iter().enumerate() {
             let mut rating = 1.0f32;
             if !all_others.is_empty() {
@@ -236,12 +272,22 @@ impl Starts {
             let hazard = spawn_hazard_weight(start.position, world, hostiles, Some(col));
             let eff = rating * hazard;
             let score = eff * eff * roll;
-            if score > high {
-                high = score;
-                best = Some(i);
+            if score > high_any {
+                high_any = score;
+                best_any = Some(i);
+            }
+            if let Some((mid, want_team)) = team_filter {
+                if spawn_team_side(mid, start.position) == (want_team & 1) && score > high_team {
+                    high_team = score;
+                    best_team = Some(i);
+                }
             }
         }
-        best
+        if team_filter.is_some() {
+            best_team.or(best_any)
+        } else {
+            best_any
+        }
     }
 
     fn rated(&self, seed: &mut u32, other: Option<[f32; 3]>) -> Option<usize> {
@@ -268,25 +314,60 @@ impl Starts {
     }
 
     fn pick(&self, cursor: usize, other: Option<[f32; 3]>) -> Option<(usize, SlayerStart)> {
-        // game_engine_get_distance_rating_for_spawn, one FFA opponent.
+        self.pick_team(cursor, other, None)
+    }
+
+    fn pick_team(
+        &self,
+        cursor: usize,
+        other: Option<[f32; 3]>,
+        team_filter: Option<(u8, u8)>,
+    ) -> Option<(usize, SlayerStart)> {
+        // game_engine_get_distance_rating_for_spawn, one opponent.
         // Rating is zero through 2 units and rises to full at 5. Squared
         // distances preserve this ordering. Ties follow rotating scenario order.
-        let mut best = None;
-        let mut best_d2 = 4.0;
+        let mut best_team = None;
+        let mut best_team_d2 = 4.0;
+        let mut best_any = None;
+        let mut best_any_d2 = 4.0;
         for offset in 0..self.len {
             let i = (cursor + offset) % self.len;
             let start = self.entries[i];
-            let Some([x, y, z]) = other else { return Some((i, start)) };
+            let on_team = team_filter.map_or(true, |(mid, wt)| {
+                spawn_team_side(mid, start.position) == (wt & 1)
+            });
+            let Some([x, y, z]) = other else {
+                if on_team {
+                    return Some((i, start));
+                }
+                if best_any.is_none() {
+                    best_any = Some((i, start));
+                }
+                continue;
+            };
             let [a, b, c] = start.position;
             let (dx, dy, dz) = (x - a, y - b, z - c);
             let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 > best_d2 {
-                best = Some((i, start));
-                if d2 >= 25.0 { break; }
-                best_d2 = d2;
+            if d2 > best_any_d2 {
+                best_any = Some((i, start));
+                best_any_d2 = d2;
+                if team_filter.is_none() && d2 >= 25.0 {
+                    break;
+                }
+            }
+            if on_team && d2 > best_team_d2 {
+                best_team = Some((i, start));
+                best_team_d2 = d2;
+                if d2 >= 25.0 {
+                    break;
+                }
             }
         }
-        best
+        if team_filter.is_some() {
+            best_team.or(best_any)
+        } else {
+            best_any
+        }
     }
 }
 
@@ -580,38 +661,75 @@ impl<'a> Duel<'a> {
         if starts.len < player_count {
             return Err(DuelError::NoSpawnPair);
         }
-        let items = items::Items::read(col.prop_bytes, rules.map as u8, rules.variant)?;
-        let (i0, i1) = (0..starts.len).find_map(|i| {
-            starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
-        }).ok_or(DuelError::NoSpawnPair)?;
+        let map_id = rules.map as u8;
+        let items = items::Items::read(col.prop_bytes, map_id, rules.variant)?;
         let mut indices = [0usize; MAX_PLAYERS];
-        indices[0] = i0;
-        indices[1] = i1;
-        let mut used_mask: u32 = (1u32 << i0) | (1u32 << i1);
-        for s in 2..player_count {
-            // Pick an unused start maximizing minimum distance to already-placed spawns.
-            let mut best = None;
-            let mut best_min_d2 = -1.0f32;
-            for cand in 0..starts.len {
-                if cand < 32 && (used_mask & (1u32 << cand)) != 0 {
-                    continue;
+        let mut used_mask: u32 = 0;
+        if rules.mode.is_team() {
+            for s in 0..player_count {
+                let st = seat_team(rules.mode, s, team_mask);
+                let mut best_team = None;
+                let mut best_team_d2 = -1.0f32;
+                let mut best_any = None;
+                let mut best_any_d2 = -1.0f32;
+                for cand in 0..starts.len {
+                    if cand < 32 && (used_mask & (1u32 << cand)) != 0 {
+                        continue;
+                    }
+                    let p = starts.entries[cand].position;
+                    let mut min_d2 = f32::INFINITY;
+                    for &prev in &indices[..s] {
+                        let q = starts.entries[prev].position;
+                        let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < min_d2 { min_d2 = d2; }
+                    }
+                    if s == 0 { min_d2 = 1.0; }
+                    if min_d2 > best_any_d2 {
+                        best_any_d2 = min_d2;
+                        best_any = Some(cand);
+                    }
+                    if spawn_team_side(map_id, p) == (st & 1) && min_d2 > best_team_d2 {
+                        best_team_d2 = min_d2;
+                        best_team = Some(cand);
+                    }
                 }
-                let p = starts.entries[cand].position;
-                let mut min_d2 = f32::INFINITY;
-                for &prev in &indices[..s] {
-                    let q = starts.entries[prev].position;
-                    let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < min_d2 { min_d2 = d2; }
-                }
-                if min_d2 > best_min_d2 {
-                    best_min_d2 = min_d2;
-                    best = Some(cand);
-                }
+                let picked = best_team.or(best_any).ok_or(DuelError::NoSpawnPair)?;
+                indices[s] = picked;
+                if picked < 32 { used_mask |= 1u32 << picked; }
             }
-            let picked = best.ok_or(DuelError::NoSpawnPair)?;
-            indices[s] = picked;
-            if picked < 32 { used_mask |= 1u32 << picked; }
+        } else {
+            let (i0, i1) = (0..starts.len).find_map(|i| {
+                starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
+            }).ok_or(DuelError::NoSpawnPair)?;
+            indices[0] = i0;
+            indices[1] = i1;
+            used_mask = (1u32 << i0) | (1u32 << i1);
+            for s in 2..player_count {
+                // Pick an unused start maximizing minimum distance to already-placed spawns.
+                let mut best = None;
+                let mut best_min_d2 = -1.0f32;
+                for cand in 0..starts.len {
+                    if cand < 32 && (used_mask & (1u32 << cand)) != 0 {
+                        continue;
+                    }
+                    let p = starts.entries[cand].position;
+                    let mut min_d2 = f32::INFINITY;
+                    for &prev in &indices[..s] {
+                        let q = starts.entries[prev].position;
+                        let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < min_d2 { min_d2 = d2; }
+                    }
+                    if min_d2 > best_min_d2 {
+                        best_min_d2 = min_d2;
+                        best = Some(cand);
+                    }
+                }
+                let picked = best.ok_or(DuelError::NoSpawnPair)?;
+                indices[s] = picked;
+                if picked < 32 { used_mask |= 1u32 << picked; }
+            }
         }
         let initial = starts.entries[indices[local_seat]];
         world.reset_in_place(initial.position, initial.facing);
@@ -661,17 +779,35 @@ impl<'a> Duel<'a> {
     pub fn dedicated_starts(&mut self, mut seed: u32) -> [usize; 2] {
         let initial = [self.humans[0].next_start - 1, self.humans[1].next_start - 1];
         if self.world.tick_count != 0 { return initial; }
-        let pair = self.starts.rated(&mut seed, None).and_then(|a| {
-            let b = self.starts.rated(&mut seed, Some(self.starts.entries[a].position))?;
-            Some([a, b])
-        }).unwrap_or(initial);
+        let mode = self.world.mp_config.mode;
+        let mid = self.world.script_vm.mission_id;
+        let pair = if mode.is_team() {
+            let t0 = seat_team(mode, 0, self.team_mask);
+            let t1 = seat_team(mode, 1, self.team_mask);
+            self.starts.rated_multi_team(&mut seed, &[], 0, Some((mid, t0))).and_then(|a| {
+                let mask = if a < 32 { 1u32 << a } else { 0 };
+                let b = self.starts.rated_multi_team(
+                    &mut seed,
+                    &[self.starts.entries[a].position],
+                    mask,
+                    Some((mid, t1)),
+                )?;
+                Some([a, b])
+            }).unwrap_or(initial)
+        } else {
+            self.starts.rated(&mut seed, None).and_then(|a| {
+                let b = self.starts.rated(&mut seed, Some(self.starts.entries[a].position))?;
+                Some([a, b])
+            }).unwrap_or(initial)
+        };
         self.server_seed = Some(seed);
         self.apply_starts(pair);
         pair
     }
 
     /// Pick `player_count` well-separated Slayer starts on a dedicated arena server.
-    /// For `player_count == 2`, matches `dedicated_starts(seed)` bit-for-bit.
+    /// In Team Slayer & CTF, strictly spawns Red seats on Red side and Blue seats on Blue side.
+    /// In FFA / KotH, spreads all seats across the entire map (`player_count == 2` matches `dedicated_starts` bit-exact).
     pub fn dedicated_arena_starts(&mut self, mut seed: u32) -> [u8; MAX_PLAYERS] {
         let mut out = [0u8; MAX_PLAYERS];
         for i in 0..self.player_count {
@@ -686,12 +822,15 @@ impl<'a> Duel<'a> {
             out[1] = pair[1] as u8;
             return out;
         }
+        let mode = self.world.mp_config.mode;
+        let mid = self.world.script_vm.mission_id;
         let mut positions = [[0.0f32; 3]; MAX_PLAYERS];
         let mut used_mask = 0u32;
         let mut picked = [0usize; MAX_PLAYERS];
         let mut ok = true;
         for i in 0..self.player_count {
-            let Some(idx) = self.starts.rated_multi(&mut seed, &positions[..i], used_mask) else {
+            let tf = mode.is_team().then(|| (mid, seat_team(mode, i, self.team_mask)));
+            let Some(idx) = self.starts.rated_multi_team(&mut seed, &positions[..i], used_mask, tf) else {
                 ok = false;
                 break;
             };
@@ -861,6 +1000,7 @@ impl<'a> Duel<'a> {
         // Select before replacing a bot or expanding the roster. A failed join
         // must leave both the incumbent and the next spawn roll untouched.
         let mut seed = self.server_seed.unwrap_or(1);
+        let jip_tf = mode.is_team().then(|| (self.world.script_vm.mission_id, seat_tm_preview));
         let Some(idx) = self.starts.rated_safe(
             &mut seed,
             &others[..other_cnt],
@@ -868,6 +1008,7 @@ impl<'a> Duel<'a> {
             0,
             self.world,
             self.col,
+            jip_tf,
         ) else {
             return false;
         };
@@ -1077,6 +1218,7 @@ impl<'a> Duel<'a> {
         let flag_blocker = carrying_flag
             .then(|| best_target.filter(|&(_, _, d2, vis)| vis && d2 < 1.35 * 1.35))
             .flatten();
+        let tps = &self.world.teleporters[..(self.world.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
         let mut support_fighting_threat = false;
         let (move_goal, visible, aim_pos, can_shoot) = if let Some((ti, _, _, _)) = flag_blocker {
             let them = &self.world.bipeds[ti];
@@ -1084,7 +1226,7 @@ impl<'a> Duel<'a> {
         } else if carrying_flag || obj_plan.role == BotObjectiveRole::CtfReturnDropped {
             let og = obj_plan.goal;
             let g = if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
+                crate::ai::compute_nav_waypoint_full(me.pos, og, nav, &[], tps, cache, col)
             } else {
                 og
             };
@@ -1123,7 +1265,7 @@ impl<'a> Duel<'a> {
             let g = if vis && !push_obj {
                 them.pos
             } else if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, nav_dst, nav, &[], cache, col)
+                crate::ai::compute_nav_waypoint_full(me.pos, nav_dst, nav, &[], tps, cache, col)
             } else {
                 nav_dst
             };
@@ -1131,7 +1273,7 @@ impl<'a> Duel<'a> {
         } else if obj_active {
             let og = obj_plan.goal;
             let g = if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
+                crate::ai::compute_nav_waypoint_full(me.pos, og, nav, &[], tps, cache, col)
             } else {
                 og
             };
@@ -1663,12 +1805,13 @@ impl<'a> Duel<'a> {
             }
         }
         if remaining != 0 { return; }
+        let respawn_tf = mode_cur.is_team().then(|| (w.script_vm.mission_id, my_tm));
         let chosen = if let Some(seed) = self.server_seed.as_mut() {
             self.starts
-                .rated_safe(seed, &enemies[..enemy_cnt], &hostiles[..hostile_cnt], 0, w, self.col)
+                .rated_safe(seed, &enemies[..enemy_cnt], &hostiles[..hostile_cnt], 0, w, self.col, respawn_tf)
                 .map(|idx| (idx, self.starts.entries[idx]))
         } else {
-            self.starts.pick(h.next_start, occupied)
+            self.starts.pick_team(h.next_start, occupied, respawn_tf)
         };
         let Some((index, start)) = chosen else { return };
         let b = &mut w.bipeds[i];

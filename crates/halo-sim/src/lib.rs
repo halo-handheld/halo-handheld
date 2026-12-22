@@ -6073,35 +6073,41 @@ impl World {
         self.init_mp_objective();
     }
 
-    /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
-    /// Honors `self.mp_config` (Team Slayer / FFA, configurable bot counts per team, custom team armor colors)
-    /// and spawns drivable retail Blood Gulch Warthogs AND Ghosts!
-    pub fn spawn_bloodgulch_bots(&mut self) -> usize {
-        for i in 0..MAX_BIPEDS {
-            if i != self.player_index {
-                self.bipeds[i] = Biped::EMPTY;
-                self.ai[i] = ai::AiState::EMPTY;
-            }
+    /// Mix external entropy (e.g. PSP hardware microsecond clock + frame counter)
+    /// into `self.rng_state` before a Local Practice match or rematch so spawns
+    /// vary cleanly from match to match.
+    pub fn seed_mp_rng(&mut self, entropy: u32) {
+        let mut s = self.rng_state ^ entropy.wrapping_mul(0x9E37_79B9);
+        s ^= s >> 16;
+        s = s.wrapping_mul(0x85EB_CA6B);
+        s ^= s >> 13;
+        s = s.wrapping_mul(0xC2B2_AE35);
+        s ^= s >> 16;
+        if s == 0 {
+            s = 0x1357_9BDF;
         }
-        for v in &mut self.vehicles {
-            *v = vehicle::Vehicle::EMPTY;
-        }
-        self.mp_kills = 0;
-        self.mp_deaths = 0;
-        self.mp_scores = [0; 2];
-        self.mp_winner = -1;
-        self.mp_round_end_ticks = 0;
-        self.mp_bot_respawn = [0; MAX_BIPEDS];
-        self.reset_mp_hud_and_announce();
-        self.fp_weapon.unarmed = false;
+        self.rng_state = s;
+    }
 
-        let cfg = self.mp_config;
-        let is_ffa = !cfg.mode.is_team();
-        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
-        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
+    #[inline]
+    fn next_mp_rand(&mut self) -> u32 {
+        let hi = blam_seed_random(&mut self.rng_state) as u32;
+        let lo = blam_seed_random(&mut self.rng_state) as u32;
+        (hi << 16) | lo
+    }
 
-        // Mirror-symmetric Red & Blue Blood Gulch formations + identical weapon mix [AR, Pistol, Sniper, PR, AR, Pistol, PR, AR]!
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+    /// Unified, retail-verified `(Red-side, Blue-side)` multiplayer spawn pools
+    /// `(position, yaw, bot_weapon_kind)` for all 6 MP maps.
+    /// Every Red entry is strictly on Red Base's side (`spawn_team_side == 0`),
+    /// every Blue entry is strictly on Blue Base's side (`spawn_team_side == 1`),
+    /// and every pool has >= 9 distinct solid-floor points (supports Player + up to 8 bots per team).
+    pub(crate) fn mp_map_spawn_pools(
+        mission_id: u8,
+    ) -> (&'static [([f32; 3], f32, u8)], &'static [([f32; 3], f32, u8)]) {
+        const BG_RED: [([f32; 3], f32, u8); 10] = [
+            ([95.0, -157.5, 1.75], 2.15, 0),
+            ([98.49, -157.64, 1.78], 2.15, 0),
+            ([91.89, -157.78, 1.75], 2.15, 1),
             ([84.2, -144.0, 0.50], 2.15, 0),
             ([78.5, -135.5, 0.61], 2.15, 1),
             ([89.0, -150.0, 0.97], 2.15, 4),
@@ -6109,193 +6115,21 @@ impl World {
             ([91.8, -152.0, 0.50], 2.15, 0),
             ([82.0, -151.0, 0.50], 2.05, 1),
             ([98.5, -147.0, 0.50], 2.25, 2),
-            ([98.49, -157.64, 1.78], 2.15, 0),
         ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+        const BG_BLUE: [([f32; 3], f32, u8); 10] = [
+            ([50.0, -96.5, 0.50], -1.00, 0),
+            ([43.91, -80.68, 1.78], -1.05, 0),
+            ([41.54, -82.79, 1.75], -1.00, 1),
+            ([38.13, -82.84, 1.75], -1.00, 2),
             ([54.0, -96.0, 0.50], -0.95, 0),
             ([60.5, -108.0, 2.26], -0.95, 1),
             ([49.5, -90.0, 0.50], -1.00, 4),
             ([56.0, -102.0, 0.50], -0.95, 2),
             ([46.5, -88.0, 0.50], -0.95, 0),
-            ([50.0, -96.5, 0.50], -1.00, 1),
-            ([39.59, -89.48, 0.50], -0.87, 2),
-            ([43.91, -80.68, 1.78], -1.05, 0),
+            ([39.59, -89.48, 0.50], -0.87, 1),
         ];
-
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([95.0, -157.5, 1.75], 2.15)
-        } else {
-            ([44.5, -84.0, 1.75], -1.00)
-        };
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = p_pos;
-            p.yaw = p_yaw;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = p_team;
-            p.armor_color = p_color;
-            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
-            p.armor_parts = cfg.player_armor;
-            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
-            p.name_id = 0;
-            p.kills = 0;
-            p.deaths = 0;
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 2;
-            p.plasma_grenades = 2;
-            p.selected_grenade = 0;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
-            p.zoom_level = 0;
-            p.scoped = false;
-        }
-        self.spawn_pos = p_pos;
-        self.spawn_facing = p_yaw;
-
-        // Exact retail `bloodgulch.map` `scnr.netgame_flags` teleporters (Red & Blue rooftop arches -> mid-canyon exit pads)!
-        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
-        self.teleporters[0] = Teleporter {
-            active: true,
-            from_pos: [95.58, -155.45, 1.81],
-            from_yaw: 1.587,
-            to_pos: [82.83, -114.53, 0.70],
-            to_yaw: 3.092,
-        };
-        self.teleporters[1] = Teleporter {
-            active: true,
-            from_pos: [40.06, -82.92, 1.81],
-            from_yaw: -1.577,
-            to_pos: [43.80, -126.23, 0.24],
-            to_yaw: -0.163,
-        };
-        self.teleporter_count = 2;
-
-        // Blood Gulch full vehicle sandbox: 2 Warthogs + 2 Ghosts + 2 Scorpions + 2 Banshees!
-        self.spawn_bloodgulch_mp_vehicles();
-
-        let mut count = 0usize;
-        let mut next_name: u8 = 1;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
-        for i in 0..t1_n {
-            let (pos, yaw, weap) = t1_spawns[i];
-            let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
-            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.wrapping_add(1);
-                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        for i in 0..t2_n {
-            let (pos, yaw, weap) = t2_spawns[i];
-            let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
-            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.wrapping_add(1);
-                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(true);
-        count
-    }
-
-    /// Battle Creek Multiplayer Slayer vs. Spartan Combat Bots (`beavercreek.map`, mission_id == 11).
-    /// Honors `self.mp_config` (Team Slayer / FFA, bot counts, team colors).
-    pub fn spawn_battlecreek_bots(&mut self) -> usize {
-        for i in 0..MAX_BIPEDS {
-            if i != self.player_index {
-                self.bipeds[i] = Biped::EMPTY;
-                self.ai[i] = ai::AiState::EMPTY;
-            }
-        }
-        for v in &mut self.vehicles {
-            *v = vehicle::Vehicle::EMPTY;
-        }
-        self.mp_kills = 0;
-        self.mp_deaths = 0;
-        self.mp_scores = [0; 2];
-        self.mp_winner = -1;
-        self.mp_round_end_ticks = 0;
-        self.mp_bot_respawn = [0; MAX_BIPEDS];
-        self.reset_mp_hud_and_announce();
-        self.last_damage_ticks = 0;
-        self.fp_weapon.unarmed = false;
-
-        let cfg = self.mp_config;
-        let is_ffa = !cfg.mode.is_team();
-        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
-        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
-
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([22.50, 13.71, -0.18], core::f32::consts::PI)
-        } else {
-            ([6.70, 15.43, -0.18], 0.0)
-        };
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = p_pos;
-            p.yaw = p_yaw;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = p_team;
-            p.armor_color = p_color;
-            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
-            p.armor_parts = cfg.player_armor;
-            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
-            p.name_id = 0;
-            p.kills = 0;
-            p.deaths = 0;
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 2;
-            p.plasma_grenades = 2;
-            p.selected_grenade = 0;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
-            p.zoom_level = 0;
-            p.scoped = false;
-        }
-        self.spawn_pos = p_pos;
-        self.spawn_facing = p_yaw;
-
-        // Exact retail `beavercreek.map` `scnr.netgame_flags` bidirectional rear-base teleporters!
-        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
-        self.teleporters[0] = Teleporter {
-            active: true,
-            from_pos: [31.24, 13.81, -0.22],
-            from_yaw: core::f32::consts::PI,
-            to_pos: [-3.12, 13.68, -0.22],
-            to_yaw: 0.0,
-        };
-        self.teleporters[1] = Teleporter {
-            active: true,
-            from_pos: [-3.09, 13.68, -0.22],
-            from_yaw: 0.0,
-            to_pos: [31.27, 13.81, -0.22],
-            to_yaw: core::f32::consts::PI,
-        };
-        self.teleporter_count = 2;
-
-        // 100% retail `beavercreek.map` `player_starting_locations` verified wall-free against `bsp0.hpak`!
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
+        const BC_RED: [([f32; 3], f32, u8); 9] = [
+            ([22.50, 13.71, -0.17], core::f32::consts::PI, 0),
             ([22.41, 16.84, -0.17], -1.56, 0),
             ([22.36, 10.67, -0.17], 1.55, 1),
             ([29.92, 16.89, -0.17], 3.13, 2),
@@ -6305,7 +6139,7 @@ impl World {
             ([22.14, 20.37, -0.17], -1.56, 2),
             ([24.83, 10.47, -0.17], 1.63, 0),
         ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
+        const BC_BLUE: [([f32; 3], f32, u8); 9] = [
             ([6.70, 15.43, -0.17], 0.00, 0),
             ([3.03, 10.55, -0.10], 1.63, 1),
             ([3.04, 17.07, -0.10], -1.52, 2),
@@ -6314,53 +6148,119 @@ impl World {
             ([-2.09, 16.87, -0.10], 0.00, 0),
             ([2.35, 19.38, -0.17], 1.57, 2),
             ([1.97, 9.50, -0.17], -1.52, 0),
+            ([7.21, 7.15, -0.17], 1.569, 1),
         ];
-        let mut count = 0usize;
-        let mut next_name: u8 = 1;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
-        for i in 0..t1_n {
-            let (pos, yaw, weap) = t1_spawns[i];
-            let bteam = if is_ffa { (count as u8) + 1 } else { 0 };
-            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.wrapping_add(1);
-                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team1_color };
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
-                count += 1;
-            }
+        const HH_RED: [([f32; 3], f32, u8); 9] = [
+            ([14.54, 9.36, -3.36], -1.09, 0),
+            ([13.92, 10.98, -3.36], -1.09, 0),
+            ([16.05, 8.08, -3.36], -1.64, 1),
+            ([16.96, 8.11, -3.36], -1.53, 4),
+            ([22.92, 11.58, -7.01], -1.58, 2),
+            ([26.06, 11.57, -7.01], -1.57, 0),
+            ([6.83, 9.56, -6.43], -1.57, 1),
+            ([6.79, 3.06, -6.43], 0.00, 5),
+            ([10.84, 2.19, -7.95], -1.03, 0),
+        ];
+        const HH_BLUE: [([f32; 3], f32, u8); 9] = [
+            ([28.53, -14.10, -2.79], 2.16, 0),
+            ([27.87, -15.56, -2.79], 2.19, 0),
+            ([30.62, -11.87, -3.91], 1.61, 1),
+            ([31.30, -15.61, -1.87], 2.28, 4),
+            ([27.90, -13.04, -3.91], 2.02, 2),
+            ([21.86, -19.46, -7.01], 1.58, 0),
+            ([18.90, -19.51, -7.01], 1.57, 1),
+            ([32.49, -12.97, -3.91], 1.66, 5),
+            ([31.10, -7.02, -7.95], 2.27, 0),
+        ];
+        const CO_RED: [([f32; 3], f32, u8); 9] = [
+            ([6.46, 1.23, 2.38], -0.785, 0),
+            ([5.84, -3.57, 2.38], 1.306, 0),
+            ([10.87, -4.46, 2.38], 2.401, 1),
+            ([9.93, 1.26, 3.54], 1.514, 4),
+            ([10.02, 5.19, 3.54], -1.571, 2),
+            ([8.92, 0.35, 0.00], -2.356, 0),
+            ([10.51, 5.21, 0.00], 2.569, 7),
+            ([-0.58, -3.78, 0.00], 0.785, 1),
+            ([1.76, 1.81, 0.00], -1.571, 5),
+        ];
+        const CO_BLUE: [([f32; 3], f32, u8); 10] = [
+            ([-1.79, 12.55, 0.75], -0.785, 0),
+            ([0.44, 12.59, 0.75], -1.575, 0),
+            ([3.86, 12.40, 0.75], 3.104, 1),
+            ([5.83, 12.58, 1.95], -1.596, 2),
+            ([-6.71, 10.04, 0.00], -1.571, 7),
+            ([-3.57, 6.34, 0.00], -3.142, 0),
+            ([-4.96, -0.47, 2.78], 0.000, 5),
+            ([-1.83, 5.35, 0.75], 1.472, 1),
+            ([-4.99, 2.09, 1.22], 1.571, 0),
+            ([-1.83, 4.08, 0.75], 0.000, 1),
+        ];
+        // Retail Wizard: Red Flag is NW [-9.25, +9.33], Blue Flag is SE [+9.18, -9.18].
+        const WZ_RED: [([f32; 3], f32, u8); 9] = [
+            ([-5.62, 8.34, -4.50], -2.322, 0),
+            ([-6.77, 2.03, -4.50], -1.586, 1),
+            ([0.05, 10.99, -4.50], -1.619, 5),
+            ([-10.95, 0.00, -4.50], 0.000, 2),
+            ([1.84, 6.48, -4.50], -3.115, 7),
+            ([-1.93, 2.21, -4.50], 0.634, 0),
+            ([-8.55, -5.42, -4.50], -0.785, 1),
+            ([-6.80, 5.69, -2.75], -0.772, 0),
+            ([-5.69, 6.80, -2.75], -0.785, 4),
+        ];
+        const WZ_BLUE: [([f32; 3], f32, u8); 9] = [
+            ([5.07, -8.96, -4.50], 0.777, 0),
+            ([6.52, -2.27, -4.50], 1.573, 1),
+            ([-0.01, -10.95, -4.50], 1.562, 5),
+            ([10.99, -0.02, -4.50], 3.111, 2),
+            ([-1.58, -6.52, -4.50], -0.022, 7),
+            ([1.79, -2.33, -4.50], -2.426, 0),
+            ([8.36, 5.63, -4.50], 2.374, 1),
+            ([2.28, 1.96, -4.50], -0.908, 0),
+            ([6.89, -5.58, -2.75], 2.407, 4),
+        ];
+        // Retail Damnation: Red Base is South/Top [9.69, -13.34, 6.80], Blue Base is North/Hydro [-12.18, 14.98, -0.20].
+        const DM_RED: [([f32; 3], f32, u8); 10] = [
+            ([10.85, -13.40, 6.70], 1.581, 0),
+            ([9.51, -12.32, 6.70], 1.526, 1),
+            ([2.57, -8.09, 6.70], 0.000, 0),
+            ([4.19, -8.21, 6.70], -3.135, 2),
+            ([9.53, -11.86, 4.50], 2.226, 4),
+            ([5.12, -11.76, 4.50], 0.568, 1),
+            ([11.24, -7.46, 4.50], -2.371, 7),
+            ([5.55, -7.41, 4.50], -0.773, 0),
+            ([4.32, -6.31, 3.40], 2.079, 5),
+            ([8.64, -2.30, 3.40], 1.554, 0),
+        ];
+        const DM_BLUE: [([f32; 3], f32, u8); 10] = [
+            ([-12.72, 11.82, -0.40], 0.000, 0),
+            ([-12.44, 9.61, -0.40], 0.821, 1),
+            ([-8.92, 11.73, -0.40], 3.115, 0),
+            ([-2.84, 12.51, 1.20], 0.000, 7),
+            ([-3.72, 12.59, 3.40], 0.000, 2),
+            ([-7.80, 7.90, 3.40], 0.000, 4),
+            ([3.42, 15.11, 3.40], -1.666, 1),
+            ([-2.33, 7.48, 3.40], 0.000, 0),
+            ([-0.11, 5.95, 1.20], 0.000, 5),
+            ([1.12, 7.45, 3.40], 0.095, 0),
+        ];
+        match mission_id {
+            pack_format::campaign::BLOOD_GULCH_MISSION_ID => (&BG_RED, &BG_BLUE),
+            pack_format::campaign::BATTLE_CREEK_MISSION_ID => (&BC_RED, &BC_BLUE),
+            pack_format::campaign::HANG_EM_HIGH_MISSION_ID => (&HH_RED, &HH_BLUE),
+            pack_format::campaign::CHILL_OUT_MISSION_ID => (&CO_RED, &CO_BLUE),
+            pack_format::campaign::WIZARD_MISSION_ID => (&WZ_RED, &WZ_BLUE),
+            _ => (&DM_RED, &DM_BLUE),
         }
-        for i in 0..t2_n {
-            let (pos, yaw, weap) = t2_spawns[i];
-            let bteam = if is_ffa { (count as u8) + 1 } else { 1 };
-            if let Ok(bi) = self.spawn_ai_actor(7, bteam, weap, pos, yaw, 0, 0) {
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.wrapping_add(1);
-                self.bipeds[bi].armor_color = if is_ffa { (bteam + 1) % 8 } else { cfg.team2_color };
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(false);
-        count
     }
 
-    /// 30 Hz Slayer Bot Match manager for Blood Gulch (`10`) & Battle Creek (`11`):
-    /// tracks kills/deaths, respawns defeated Spartan bots after 3s (`90` ticks),
-    /// and respawns the player cleanly at their team base after death cam.
-    /// Reset all round state (scores, K/D, bipeds, vehicles, projectiles, blood/decals, pickups) and launch a fresh MP round.
-    /// Hang 'Em High Multiplayer Slayer vs. Spartan Combat Bots (`hangemhigh.map`, mission_id == 12).
-    /// Uses 100% verified retail `hangemhigh.map` `player_starting_locations` across Red Base balcony,
-    /// Blue High Base ledge, upper catwalks, and lower trenches (zero teleporters, retail vertical arena).
-    pub fn spawn_hangemhigh_bots(&mut self) -> usize {
+    /// Unified Local Practice match-start spawner for all 6 MP maps:
+    /// - **Team modes (`TeamSlayer`, `CaptureTheFlag`):** Fisher-Yates shuffles each side's retail pool so
+    ///   Red player & Red bots ALWAYS spawn strictly on Red side and Blue player & Blue bots ALWAYS spawn strictly on Blue side,
+    ///   with varied positions every match.
+    /// - **FFA modes (`SlayerFfa`, `KingOfTheHill`):** Combines ALL retail spawns across the entire map,
+    ///   picks a random start for Player 0, and places every FFA bot via greedy farthest-point spread with
+    ///   randomized tie-breaking so every match starts diverse and well spread out.
+    fn place_mp_match_spawns(&mut self, mission_id: u8) -> usize {
         for i in 0..MAX_BIPEDS {
             if i != self.player_index {
                 self.bipeds[i] = Biped::EMPTY;
@@ -6380,17 +6280,68 @@ impl World {
         self.last_damage_ticks = 0;
         self.fp_weapon.unarmed = false;
 
+        let is_bg = mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let (red_pool, blue_pool) = Self::mp_map_spawn_pools(mission_id);
         let cfg = self.mp_config;
         let is_ffa = !cfg.mode.is_team();
         let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
         let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
 
-        // Retail Red Base upper balcony (`[24]`) vs Blue High Base ledge (`[32]`) overlooking the entire courtyard!
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([14.54, 9.36, -3.36], -1.09)
+        let mut red_ord = [0usize; 12];
+        let mut blue_ord = [0usize; 12];
+        for i in 0..red_pool.len() {
+            red_ord[i] = i;
+        }
+        for i in 0..blue_pool.len() {
+            blue_ord[i] = i;
+        }
+        // Fisher-Yates shuffle both team pools using live `self.rng_state`
+        for i in (1..red_pool.len()).rev() {
+            let j = (self.next_mp_rand() as usize) % (i + 1);
+            red_ord.swap(i, j);
+        }
+        for i in (1..blue_pool.len()).rev() {
+            let j = (self.next_mp_rand() as usize) % (i + 1);
+            blue_ord.swap(i, j);
+        }
+
+        // Unified full-map pool for FFA spread placement
+        let mut all_pool = [([0.0f32; 3], 0.0f32, 0u8); 24];
+        let mut all_len = 0usize;
+        for &e in red_pool {
+            if all_len < all_pool.len() {
+                all_pool[all_len] = e;
+                all_len += 1;
+            }
+        }
+        for &e in blue_pool {
+            if all_len < all_pool.len() {
+                all_pool[all_len] = e;
+                all_len += 1;
+            }
+        }
+        let mut ffa_used = [false; 24];
+        let mut placed_pos = [[0.0f32; 3]; 24];
+        let mut placed_cnt = 0usize;
+
+        let mut red_cursor = 0usize;
+        let mut blue_cursor = 0usize;
+        let (p_pos, p_yaw) = if is_ffa {
+            let pi_slot = (self.next_mp_rand() as usize) % all_len;
+            ffa_used[pi_slot] = true;
+            placed_pos[0] = all_pool[pi_slot].0;
+            placed_cnt = 1;
+            (all_pool[pi_slot].0, all_pool[pi_slot].1)
+        } else if p_team == 0 {
+            let e = red_pool[red_ord[0]];
+            red_cursor = 1;
+            (e.0, e.1)
         } else {
-            ([28.53, -14.10, -2.79], 2.16)
+            let e = blue_pool[blue_ord[0]];
+            blue_cursor = 1;
+            (e.0, e.1)
         };
+
         let pi = self.player_index;
         {
             let p = &mut self.bipeds[pi];
@@ -6413,76 +6364,137 @@ impl World {
             p.selected_grenade = 0;
             p.active_weapon = 0;
             p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+            p.weapons[1] = if is_bg {
+                WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 }
+            } else {
+                WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 }
+            };
             p.zoom_level = 0;
             p.scoped = false;
         }
         self.spawn_pos = p_pos;
         self.spawn_facing = p_yaw;
+        self.configure_mp_teleporters(mission_id);
+        if is_bg {
+            self.spawn_bloodgulch_mp_vehicles();
+        }
 
-        // Retail `hangemhigh.map` has zero teleporters.
-        self.teleporters = [Teleporter::EMPTY; MAX_TELEPORTERS];
-        self.teleporter_count = 0;
-
-        // 100% retail `hangemhigh.map` `player_starting_locations` verified wall-free against `bsp0.hpak`!
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([13.92, 10.98, -3.36], -1.09, 0), // Red upper balcony (AR)
-            ([16.05, 8.08, -3.36], -1.64, 1),  // Red front overlook (Pistol)
-            ([16.96, 8.11, -3.36], -1.53, 4),  // Red sniper ledge (Sniper)
-            ([22.92, 11.58, -7.01], -1.58, 2), // North trench (Plasma Rifle)
-            ([26.06, 11.57, -7.01], -1.57, 0), // NE trench (AR)
-            ([6.83, 9.56, -6.43], -1.57, 1),   // West balcony flank facing south down walkway (Pistol)
-            ([6.79, 3.06, -6.43], 0.00, 5),    // West mid-balcony (Needler)
-            ([10.84, 2.19, -7.95], -1.03, 0),  // NW lower floor (AR)
-        ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([27.87, -15.56, -2.79], 2.19, 0), // Blue High Base deck (AR)
-            ([30.62, -11.87, -3.91], 1.61, 1), // Blue Base front overlook (Pistol)
-            ([31.30, -15.61, -1.87], 2.28, 4), // Blue High Base top sniper perch (Sniper)
-            ([27.90, -13.04, -3.91], 2.02, 2), // Blue mid ledge (Plasma Rifle)
-            ([21.86, -19.46, -7.01], 1.58, 0), // South Blue trench (AR)
-            ([18.90, -19.51, -7.01], 1.57, 1), // South-west trench (Pistol)
-            ([32.49, -12.97, -3.91], 1.66, 5), // Blue Base east terrace facing north (Needler)
-            ([31.10, -7.02, -7.95], 2.27, 0),  // SE lower floor (AR)
-        ];
         let mut count = 0usize;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
         let mut next_name: u8 = 1;
-        for i in 0..t1_n {
-            let (pos, yaw, wk) = t1_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 0 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
-                count += 1;
+        let t1_n = (cfg.team1_bots as usize).min(8);
+        let t2_n = (cfg.team2_bots as usize).min(8);
+
+        if is_ffa {
+            let total_bots = (t1_n + t2_n).min(all_len.saturating_sub(1));
+            for _ in 0..total_bots {
+                // Greedy farthest-point spread across the entire map with randomized top-tier selection
+                let mut best_min_d2 = -1.0f32;
+                let mut cand_min_d2 = [0.0f32; 24];
+                for ci in 0..all_len {
+                    if ffa_used[ci] {
+                        continue;
+                    }
+                    let cp = all_pool[ci].0;
+                    let mut min_d2 = f32::INFINITY;
+                    for &pp in &placed_pos[..placed_cnt] {
+                        let dx = cp[0] - pp[0];
+                        let dy = cp[1] - pp[1];
+                        let dz = cp[2] - pp[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                        }
+                    }
+                    cand_min_d2[ci] = min_d2;
+                    if min_d2 > best_min_d2 {
+                        best_min_d2 = min_d2;
+                    }
+                }
+                let threshold = best_min_d2 * 0.45;
+                let mut top = [0usize; 24];
+                let mut top_n = 0usize;
+                for ci in 0..all_len {
+                    if !ffa_used[ci] && cand_min_d2[ci] >= threshold {
+                        top[top_n] = ci;
+                        top_n += 1;
+                    }
+                }
+                if top_n == 0 {
+                    break;
+                }
+                let chosen = top[(self.next_mp_rand() as usize) % top_n];
+                ffa_used[chosen] = true;
+                let (pos, yaw, wk) = all_pool[chosen];
+                if placed_cnt < placed_pos.len() {
+                    placed_pos[placed_cnt] = pos;
+                    placed_cnt += 1;
+                }
+                let bteam = (count + 1) as u8;
+                let col = ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8;
+                if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, bteam, wk, pos, yaw, 0, 0) {
+                    self.bipeds[bi].armor_color = col;
+                    self.bipeds[bi].name_id = next_name;
+                    next_name = next_name.saturating_add(1);
+                    self.bipeds[bi].kills = 0;
+                    self.bipeds[bi].deaths = 0;
+                    self.ai[bi].alert_ticks = 0;
+                    self.ai[bi].last_known_pos = pos;
+                    self.ai[bi].patrol_wp = (1 + ((self.next_mp_rand() as usize) % 6)) as u8;
+                    count += 1;
+                }
+            }
+        } else {
+            // Team modes: strictly Red side for Team 0, strictly Blue side for Team 1
+            for _ in 0..t1_n {
+                let idx = red_ord[red_cursor % red_pool.len()];
+                red_cursor += 1;
+                let (pos, yaw, wk) = red_pool[idx];
+                if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, wk, pos, yaw, 0, 0) {
+                    self.bipeds[bi].armor_color = cfg.team1_color;
+                    self.bipeds[bi].name_id = next_name;
+                    next_name = next_name.saturating_add(1);
+                    self.bipeds[bi].kills = 0;
+                    self.bipeds[bi].deaths = 0;
+                    self.ai[bi].alert_ticks = 0;
+                    self.ai[bi].last_known_pos = pos;
+                    self.ai[bi].patrol_wp = (1 + ((self.next_mp_rand() as usize) % 6)) as u8;
+                    count += 1;
+                }
+            }
+            for _ in 0..t2_n {
+                let idx = blue_ord[blue_cursor % blue_pool.len()];
+                blue_cursor += 1;
+                let (pos, yaw, wk) = blue_pool[idx];
+                if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, wk, pos, yaw, 0, 0) {
+                    self.bipeds[bi].armor_color = cfg.team2_color;
+                    self.bipeds[bi].name_id = next_name;
+                    next_name = next_name.saturating_add(1);
+                    self.bipeds[bi].kills = 0;
+                    self.bipeds[bi].deaths = 0;
+                    self.ai[bi].alert_ticks = 0;
+                    self.ai[bi].last_known_pos = pos;
+                    self.ai[bi].patrol_wp = (1 + ((self.next_mp_rand() as usize) % 6)) as u8;
+                    count += 1;
+                }
             }
         }
-        for i in 0..t2_n {
-            let (pos, yaw, wk) = t2_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 1 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(false);
+        self.apply_mp_variant_to_all_active(is_bg);
         count
+    }
+
+    /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
+    pub fn spawn_bloodgulch_bots(&mut self) -> usize {
+        self.place_mp_match_spawns(pack_format::campaign::BLOOD_GULCH_MISSION_ID)
+    }
+
+    /// Battle Creek Multiplayer Slayer vs. Spartan Combat Bots (`beavercreek.map`, mission_id == 11).
+    pub fn spawn_battlecreek_bots(&mut self) -> usize {
+        self.place_mp_match_spawns(pack_format::campaign::BATTLE_CREEK_MISSION_ID)
+    }
+
+    /// Hang 'Em High Multiplayer Slayer vs. Spartan Combat Bots (`hangemhigh.map`, mission_id == 12).
+    pub fn spawn_hangemhigh_bots(&mut self) -> usize {
+        self.place_mp_match_spawns(pack_format::campaign::HANG_EM_HIGH_MISSION_ID)
     }
 
     /// Configure retail Halo CE multiplayer teleporters for the active map (`Blood Gulch`, `Battle Creek`, `Chill Out`).
@@ -6598,373 +6610,18 @@ impl World {
     }
 
     /// Chill Out Multiplayer Slayer vs. Spartan Combat Bots (`chillout.map`, mission_id == 13).
-    /// Uses 100% verified retail `chillout.map` `player_starting_locations` + all 3 retail teleporters!
     pub fn spawn_chillout_bots(&mut self) -> usize {
-        for i in 0..MAX_BIPEDS {
-            if i != self.player_index {
-                self.bipeds[i] = Biped::EMPTY;
-                self.ai[i] = ai::AiState::EMPTY;
-            }
-        }
-        for v in &mut self.vehicles {
-            *v = vehicle::Vehicle::EMPTY;
-        }
-        self.mp_kills = 0;
-        self.mp_deaths = 0;
-        self.mp_scores = [0; 2];
-        self.mp_winner = -1;
-        self.mp_round_end_ticks = 0;
-        self.mp_bot_respawn = [0; MAX_BIPEDS];
-        self.reset_mp_hud_and_announce();
-        self.last_damage_ticks = 0;
-        self.fp_weapon.unarmed = false;
-
-        let cfg = self.mp_config;
-        let is_ffa = !cfg.mode.is_team();
-        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
-        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
-
-        // Retail Pink Room overlook (`[0]`) vs North Rocket/Shotgun upper balcony (`[4]`)!
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([6.46, 1.23, 2.38], -0.785)
-        } else {
-            ([-1.79, 12.55, 0.75], -0.785)
-        };
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = p_pos;
-            p.yaw = p_yaw;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = p_team;
-            p.armor_color = p_color;
-            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
-            p.armor_parts = cfg.player_armor;
-            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
-            p.name_id = 0;
-            p.kills = 0;
-            p.deaths = 0;
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 2;
-            p.plasma_grenades = 2;
-            p.selected_grenade = 0;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
-            p.zoom_level = 0;
-            p.scoped = false;
-        }
-        self.spawn_pos = p_pos;
-        self.spawn_facing = p_yaw;
-        self.configure_mp_teleporters(pack_format::campaign::CHILL_OUT_MISSION_ID);
-
-        // 100% retail `chillout.map` `player_starting_locations` across all rooms & tiers!
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([5.84, -3.57, 2.38], 1.306, 0),   // Camo balcony (AR)
-            ([10.87, -4.46, 2.38], 2.401, 1),  // SE balcony (Pistol)
-            ([9.93, 1.26, 3.54], 1.514, 4),    // Top Sniper perch (Sniper)
-            ([10.02, 5.19, 3.54], -1.571, 2),  // Upper East Plasma hall (Plasma Rifle)
-            ([8.92, 0.35, 0.00], -2.356, 0),   // Lower SE room (AR)
-            ([10.51, 5.21, 0.00], 2.569, 7),   // Lower East corridor (Shotgun)
-            ([-0.58, -3.78, 0.00], 0.785, 1),  // Lower South teleporter room (Pistol)
-            ([1.76, 1.81, 0.00], -1.571, 5),   // Lower Center floor (Needler)
-        ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([0.44, 12.59, 0.75], -1.575, 0),  // North Rocket balcony (AR)
-            ([3.86, 12.40, 0.75], 3.104, 1),   // NE walkway (Pistol)
-            ([5.83, 12.58, 1.95], -1.596, 2),  // NE upper ledge (Plasma Rifle)
-            ([-6.71, 10.04, 0.00], -1.571, 7), // Shotgun room lower (Shotgun)
-            ([-3.57, 6.34, 0.00], -3.142, 0),  // West Overshield hall (AR)
-            ([-4.96, -0.47, 2.78], 0.000, 5),  // Needler upper bridge (Needler)
-            ([-1.83, 5.35, 0.75], 1.472, 1),   // Mid-west bridge (Pistol)
-            ([5.97, 7.98, 3.54], -3.123, 0),   // Upper center bridge (AR)
-        ];
-        let mut count = 0usize;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
-        let mut next_name: u8 = 1;
-        for i in 0..t1_n {
-            let (pos, yaw, wk) = t1_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 0 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        for i in 0..t2_n {
-            let (pos, yaw, wk) = t2_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 1 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 5)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(false);
-        count
+        self.place_mp_match_spawns(pack_format::campaign::CHILL_OUT_MISSION_ID)
     }
 
     /// Wizard Multiplayer Slayer vs. Spartan Combat Bots (`wizard.map`, mission_id == 14).
-    /// Uses 100% verified retail `wizard.map` `player_starting_locations` + all 4 retail teleporters!
     pub fn spawn_wizard_bots(&mut self) -> usize {
-        for i in 0..MAX_BIPEDS {
-            if i != self.player_index {
-                self.bipeds[i] = Biped::EMPTY;
-                self.ai[i] = ai::AiState::EMPTY;
-            }
-        }
-        for v in &mut self.vehicles {
-            *v = vehicle::Vehicle::EMPTY;
-        }
-        self.mp_kills = 0;
-        self.mp_deaths = 0;
-        self.mp_scores = [0; 2];
-        self.mp_winner = -1;
-        self.mp_round_end_ticks = 0;
-        self.mp_bot_respawn = [0; MAX_BIPEDS];
-        self.reset_mp_hud_and_announce();
-        self.last_damage_ticks = 0;
-        self.fp_weapon.unarmed = false;
-
-        let cfg = self.mp_config;
-        let is_ffa = !cfg.mode.is_team();
-        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
-        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
-
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([6.52, -2.27, -4.50], 1.573)
-        } else {
-            ([-6.77, 2.03, -4.50], -1.586)
-        };
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = p_pos;
-            p.yaw = p_yaw;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = p_team;
-            p.armor_color = p_color;
-            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
-            p.armor_parts = cfg.player_armor;
-            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
-            p.name_id = 0;
-            p.kills = 0;
-            p.deaths = 0;
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 2;
-            p.plasma_grenades = 2;
-            p.selected_grenade = 0;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
-            p.zoom_level = 0;
-            p.scoped = false;
-        }
-        self.spawn_pos = p_pos;
-        self.spawn_facing = p_yaw;
-        self.configure_mp_teleporters(pack_format::campaign::WIZARD_MISSION_ID);
-
-        // 100% retail `wizard.map` `player_starting_locations` (all 16 Slayer starts)
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([8.36, 5.63, -4.50], 2.374, 0),
-            ([5.07, -8.96, -4.50], 0.777, 1),
-            ([10.99, -0.02, -4.50], 3.111, 2),
-            ([1.84, 6.48, -4.50], -3.115, 7),
-            ([2.28, 1.96, -4.50], -0.908, 0),
-            ([1.79, -2.33, -4.50], -2.426, 1),
-            ([0.05, 10.99, -4.50], -1.619, 5),
-            ([6.89, -5.58, -2.75], 2.407, 0),
-        ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([-5.62, 8.34, -4.50], -2.322, 0),
-            ([-8.55, -5.42, -4.50], -0.785, 1),
-            ([-10.95, 0.00, -4.50], 0.000, 2),
-            ([-1.58, -6.52, -4.50], -0.022, 7),
-            ([-1.93, 2.21, -4.50], 0.634, 0),
-            ([-2.07, -1.95, -4.50], 2.250, 1),
-            ([-0.01, -10.95, -4.50], 1.562, 5),
-            ([-6.80, 5.69, -2.75], -0.772, 0),
-        ];
-        let mut count = 0usize;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
-        let mut next_name: u8 = 1;
-        for i in 0..t1_n {
-            let (pos, yaw, wk) = t1_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 0 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 6)) as u8;
-                count += 1;
-            }
-        }
-        for i in 0..t2_n {
-            let (pos, yaw, wk) = t2_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 1 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 6)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(false);
-        count
+        self.place_mp_match_spawns(pack_format::campaign::WIZARD_MISSION_ID)
     }
 
     /// Damnation Multiplayer Slayer vs. Spartan Combat Bots (`damnation.map`, mission_id == 15).
-    /// Uses 100% verified retail `damnation.map` `player_starting_locations` + both retail teleporters!
     pub fn spawn_damnation_bots(&mut self) -> usize {
-        for i in 0..MAX_BIPEDS {
-            if i != self.player_index {
-                self.bipeds[i] = Biped::EMPTY;
-                self.ai[i] = ai::AiState::EMPTY;
-            }
-        }
-        for v in &mut self.vehicles {
-            *v = vehicle::Vehicle::EMPTY;
-        }
-        self.mp_kills = 0;
-        self.mp_deaths = 0;
-        self.mp_scores = [0; 2];
-        self.mp_winner = -1;
-        self.mp_round_end_ticks = 0;
-        self.mp_bot_respawn = [0; MAX_BIPEDS];
-        self.reset_mp_hud_and_announce();
-        self.last_damage_ticks = 0;
-        self.fp_weapon.unarmed = false;
-
-        let cfg = self.mp_config;
-        let is_ffa = !cfg.mode.is_team();
-        let p_team = if is_ffa { 0 } else { cfg.player_team.min(1) };
-        let p_color = if p_team == 0 { cfg.team1_color } else { cfg.team2_color };
-
-        let (p_pos, p_yaw) = if p_team == 0 {
-            ([10.85, -13.40, 6.70], 1.581)  // Top Covenant Base overlook
-        } else {
-            ([-12.72, 11.82, -0.40], 0.000) // Lower Hydro Basin north entry
-        };
-        let pi = self.player_index;
-        {
-            let p = &mut self.bipeds[pi];
-            p.pos = p_pos;
-            p.yaw = p_yaw;
-            p.pitch = 0.0;
-            p.vel = [0.0; 3];
-            p.team = p_team;
-            p.armor_color = p_color;
-            p.helmet = cfg.player_helmet % (pack_format::campaign::HELMET_COUNT as u8);
-            p.armor_parts = cfg.player_armor;
-            p.visor_color = cfg.player_visor % (pack_format::campaign::VISOR_COLOR_COUNT as u8);
-            p.name_id = 0;
-            p.kills = 0;
-            p.deaths = 0;
-            p.health = p.max_health;
-            p.shield = p.max_shield;
-            p.grenades = 2;
-            p.plasma_grenades = 2;
-            p.selected_grenade = 0;
-            p.active_weapon = 0;
-            p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
-            p.zoom_level = 0;
-            p.scoped = false;
-        }
-        self.spawn_pos = p_pos;
-        self.spawn_facing = p_yaw;
-        self.configure_mp_teleporters(pack_format::campaign::DAMNATION_MISSION_ID);
-
-        // 100% retail `damnation.map` `player_starting_locations` across all 3 vertical tiers!
-        let t1_spawns: [([f32; 3], f32, u8); 8] = [
-            ([2.57, -8.09, 6.70], 0.000, 0),    // Top base balcony (AR)
-            ([5.12, -11.76, 4.50], 0.568, 1),   // Upper mid ramp (Pistol)
-            ([9.53, -11.86, 4.50], 2.226, 4),   // Upper east ledge (Sniper)
-            ([8.47, 2.83, 3.40], -1.577, 7),    // East shotgun walkway (Shotgun)
-            ([8.58, 5.71, 3.40], 3.125, 2),     // NE mid platform (Plasma Rifle)
-            ([4.32, -6.31, 3.40], 2.079, 0),    // Mid south bridge (AR)
-            ([9.51, -12.32, 6.70], 1.526, 1),   // Top base east (Pistol)
-            ([8.64, -2.30, 3.40], 1.554, 0),    // Mid east hall (AR)
-        ];
-        let t2_spawns: [([f32; 3], f32, u8); 8] = [
-            ([-12.44, 9.61, -0.40], 0.821, 0),  // Lower Hydro Basin NW (AR)
-            ([-8.92, 11.73, -0.40], 3.115, 1),  // Lower Hydro Basin N (Pistol)
-            ([-2.84, 12.51, 1.20], 0.000, 7),   // Blue Base lower room (Shotgun)
-            ([-3.72, 12.59, 3.40], 0.000, 2),   // Blue Base upper bridge (Plasma Rifle)
-            ([-12.15, -9.01, -0.20], 1.578, 0), // Lower SW hall (AR)
-            ([-3.59, -9.29, 3.40], 0.834, 1),   // Mid SW overlook (Pistol)
-            ([1.12, 7.45, 3.40], 0.095, 0),     // Central bridge north (AR)
-            ([-6.57, -5.64, -0.20], -2.388, 5), // Lower center pit (Needler)
-        ];
-        let mut count = 0usize;
-        let t1_n = (cfg.team1_bots as usize).min(t1_spawns.len());
-        let t2_n = (cfg.team2_bots as usize).min(t2_spawns.len());
-        let mut next_name: u8 = 1;
-        for i in 0..t1_n {
-            let (pos, yaw, wk) = t1_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 0 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team1_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (1 + (i % 6)) as u8;
-                count += 1;
-            }
-        }
-        for i in 0..t2_n {
-            let (pos, yaw, wk) = t2_spawns[i];
-            let team = if is_ffa { (count + 1) as u8 } else { 1 };
-            let col = if is_ffa { ((count + 1) % pack_format::campaign::MP_COLOR_COUNT) as u8 } else { cfg.team2_color };
-            if let Ok(bi) = self.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, team, wk, pos, yaw, 0, 0) {
-                self.bipeds[bi].armor_color = col;
-                self.bipeds[bi].name_id = next_name;
-                next_name = next_name.saturating_add(1);
-                self.bipeds[bi].kills = 0;
-                self.bipeds[bi].deaths = 0;
-                self.ai[bi].alert_ticks = 0;
-                self.ai[bi].last_known_pos = pos;
-                self.ai[bi].patrol_wp = (2 + (i % 6)) as u8;
-                count += 1;
-            }
-        }
-        self.apply_mp_variant_to_all_active(false);
-        count
+        self.place_mp_match_spawns(pack_format::campaign::DAMNATION_MISSION_ID)
     }
 
     /// Halo 2-style reticle hover player-name tracker:
@@ -7269,6 +6926,11 @@ impl World {
             p.on_ground = true;
         }
         self.fp_weapon.set_unarmed(false, WeaponKind::AssaultRifle);
+        // Mix round + match clock entropy so every rematch produces fresh varied spawns!
+        let round_ent = self.tick_count
+            ^ (self.mp_round_number as u32).wrapping_mul(0x9E37_79B9)
+            ^ (self.mp_kills as u32).wrapping_mul(0x85EB_CA6B);
+        self.seed_mp_rng(round_ent);
 
         if is_bg {
             let _ = self.spawn_bloodgulch_bots();
@@ -7316,93 +6978,8 @@ impl World {
         if self.mp_winner >= 0 {
             return;
         }
-        // 100% retail `bloodgulch.map` & `beavercreek.map` `player_starting_locations` (`(pos, yaw)`)
-        // verified solid, wall-free, AND facing straight down the hallway or out the base entrance (never into a wall)!
-        const BG_RED: [([f32; 3], f32); 4] = [
-            ([95.0, -157.5, 1.75], 2.15),
-            ([98.49, -157.64, 1.75], 2.15),
-            ([91.89, -157.78, 1.75], 2.15),
-            ([99.19, -146.67, 0.48], 2.15),
-        ];
-        const BG_BLUE: [([f32; 3], f32); 4] = [
-            ([43.91, -80.68, 1.75], -1.00),
-            ([41.54, -82.79, 1.75], -1.00),
-            ([38.13, -82.84, 1.75], -1.00),
-            ([39.59, -89.48, 0.48], -1.00),
-        ];
-        const BC_RED: [([f32; 3], f32); 4] = [
-            ([22.50, 13.71, -0.17], core::f32::consts::PI), // Center lobby facing straight out Red Base front entrance!
-            ([22.41, 16.84, -0.17], -1.57),                 // North interior hall facing -Y straight toward the front entrance!
-            ([22.36, 10.67, -0.17], 1.57),                  // South interior hall facing +Y straight toward the front entrance!
-            ([29.92, 16.89, -0.17], 3.13),                  // Rear north canyon path facing -X toward Red Base!
-        ];
-        const BC_BLUE: [([f32; 3], f32); 4] = [
-            ([6.70, 15.43, -0.17], 0.00),                   // Outside Blue Base entrance facing +X across Battle Creek!
-            ([3.03, 10.55, -0.10], 1.57),                   // Rear south room facing +Y down the interior hall!
-            ([3.04, 17.07, -0.10], -1.57),                  // Rear north room facing -Y down the interior hall!
-            ([5.76, 17.05, -0.10], -1.57),                  // North front interior hall facing -Y straight toward Blue Base entrance!
-        ];
-        const HH_RED: [([f32; 3], f32); 4] = [
-            ([14.54, 9.36, -3.36], -1.09),  // Red Base upper balcony overlooking arena
-            ([16.96, 8.11, -3.36], -1.53),  // Red Base front overlook
-            ([22.92, 11.58, -7.01], -1.58), // North trench facing courtyard
-            ([6.83, 9.56, -6.43], -1.57),   // West balcony flank facing south down walkway
-        ];
-        const HH_BLUE: [([f32; 3], f32); 4] = [
-            ([28.53, -14.10, -2.79], 2.16), // Blue High Base upper ledge overlooking arena
-            ([30.62, -11.87, -3.91], 1.61), // Blue Base mid-front deck
-            ([21.86, -19.46, -7.01], 1.58), // South trench facing courtyard
-            ([32.49, -12.97, -3.91], 1.66), // Blue Base east terrace facing north
-        ];
-        const CO_RED: [([f32; 3], f32); 4] = [
-            ([6.46, 1.23, 2.38], -0.785),   // Pink Room upper overlook
-            ([5.84, -3.57, 2.38], 1.306),   // Camo balcony
-            ([9.93, 1.26, 3.54], 1.514),    // Top Sniper balcony
-            ([8.92, 0.35, 0.00], -2.356),   // Lower SE hall
-        ];
-        const CO_BLUE: [([f32; 3], f32); 4] = [
-            ([-1.79, 12.55, 0.75], -0.785), // North upper balcony
-            ([0.44, 12.59, 0.75], -1.575),  // North Rocket overlook
-            ([-6.71, 10.04, 0.00], -1.571), // Shotgun room
-            ([-4.96, -0.47, 2.78], 0.000),  // Needler upper balcony
-        ];
-        const WZ_RED: [([f32; 3], f32); 4] = [
-            ([6.52, -2.27, -4.50], 1.573),
-            ([8.36, 5.63, -4.50], 2.374),
-            ([10.99, -0.02, -4.50], 3.111),
-            ([5.07, -8.96, -4.50], 0.777),
-        ];
-        const WZ_BLUE: [([f32; 3], f32); 4] = [
-            ([-6.77, 2.03, -4.50], -1.586),
-            ([-5.62, 8.34, -4.50], -2.322),
-            ([-10.95, 0.00, -4.50], 0.000),
-            ([-8.55, -5.42, -4.50], -0.785),
-        ];
-        const DM_RED: [([f32; 3], f32); 4] = [
-            ([10.85, -13.40, 6.70], 1.581),
-            ([5.12, -11.76, 4.50], 0.568),
-            ([8.47, 2.83, 3.40], -1.577),
-            ([4.32, -6.31, 3.40], 2.079),
-        ];
-        const DM_BLUE: [([f32; 3], f32); 4] = [
-            ([-12.72, 11.82, -0.40], 0.000),
-            ([-2.84, 12.51, 1.20], 0.000),
-            ([-3.72, 12.59, 3.40], 0.000),
-            ([-12.15, -9.01, -0.20], 1.578),
-        ];
-        let (red_sp, blue_sp) = if is_bg {
-            (&BG_RED, &BG_BLUE)
-        } else if is_bc {
-            (&BC_RED, &BC_BLUE)
-        } else if is_hh {
-            (&HH_RED, &HH_BLUE)
-        } else if is_co {
-            (&CO_RED, &CO_BLUE)
-        } else if is_wz {
-            (&WZ_RED, &WZ_BLUE)
-        } else {
-            (&DM_RED, &DM_BLUE)
-        };
+        // Use the full unified retail-verified Red & Blue pools (9-10 spawns per side, 18-20 across the whole map in FFA!)
+        let (red_pool, blue_pool) = Self::mp_map_spawn_pools(mid);
         let snap_spawn = |mut sp: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if let Some(c) = col {
                 if let Some(hit) = collision::raycast_world([sp[0], sp[1], sp[2] + 0.85], [0.0, 0.0, -1.0], 3.0, c) {
@@ -7421,18 +6998,28 @@ impl World {
             sp
         };
 
-        let all_sp: [([f32; 3], f32); 8] = [
-            red_sp[0], red_sp[1], red_sp[2], red_sp[3],
-            blue_sp[0], blue_sp[1], blue_sp[2], blue_sp[3],
-        ];
+        let mut all_sp = [([0.0f32; 3], 0.0f32, 0u8); 24];
+        let mut all_len = 0usize;
+        for &e in red_pool {
+            if all_len < all_sp.len() {
+                all_sp[all_len] = e;
+                all_len += 1;
+            }
+        }
+        for &e in blue_pool {
+            if all_len < all_sp.len() {
+                all_sp[all_len] = e;
+                all_len += 1;
+            }
+        }
         let is_team_mode = self.mp_config.mode.is_team();
-        let pick_safe_local_spawn = |world: &World, who: usize, team: u8| -> ([f32; 3], f32) {
-            let candidates: &[([f32; 3], f32)] = if !is_team_mode {
-                &all_sp
+        let pick_safe_local_spawn = |world: &mut World, who: usize, team: u8| -> ([f32; 3], f32) {
+            let candidates: &[([f32; 3], f32, u8)] = if !is_team_mode {
+                &all_sp[..all_len]
             } else if (team & 1) == 1 {
-                &blue_sp[..]
+                blue_pool
             } else {
-                &red_sp[..]
+                red_pool
             };
             let mut others = [[0.0f32; 3]; MAX_BIPEDS];
             let mut other_cnt = 0usize;
@@ -7449,9 +7036,9 @@ impl World {
                     hostile_cnt += 1;
                 }
             }
-            let mut best_i = (world.tick_count as usize + who) % candidates.len();
+            let mut scores = [-1.0f32; 24];
             let mut best_score = -1.0f32;
-            for (ci, &(raw_sp, _)) in candidates.iter().enumerate() {
+            for (ci, &(raw_sp, _, _)) in candidates.iter().enumerate() {
                 let sp = snap_spawn(raw_sp, candidates[0].0);
                 let mut min_d = f32::INFINITY;
                 for &o in &others[..other_cnt] {
@@ -7463,16 +7050,30 @@ impl World {
                         min_d = d;
                     }
                 }
-                let dist_r = if other_cnt == 0 { 1.0 } else { ((min_d - 2.0) / 4.0).clamp(0.02, 1.0) };
+                let dist_r = if other_cnt == 0 { 1.0 } else { ((min_d - 2.0) / 5.0).clamp(0.02, 1.0) };
                 let haz = multiplayer::spawn_hazard_weight(sp, world, &hostiles[..hostile_cnt], col);
-                let tie = (((world.tick_count as usize + who * 3 + ci * 5) % 11) as f32) * 0.0005;
-                let score = dist_r * haz + tie;
+                let score = dist_r * haz;
+                scores[ci] = score;
                 if score > best_score {
                     best_score = score;
-                    best_i = ci;
                 }
             }
-            candidates[best_i]
+            // Pick uniformly at random among the safest top-tier spots so respawns never camp one static corner!
+            let threshold = (best_score * 0.88).max(best_score - 0.05);
+            let mut top = [0usize; 24];
+            let mut top_n = 0usize;
+            for ci in 0..candidates.len() {
+                if scores[ci] >= threshold {
+                    top[top_n] = ci;
+                    top_n += 1;
+                }
+            }
+            let best_i = if top_n > 0 {
+                top[(world.next_mp_rand() as usize) % top_n]
+            } else {
+                (world.next_mp_rand() as usize) % candidates.len()
+            };
+            (candidates[best_i].0, candidates[best_i].1)
         };
 
         let pi = self.player_index;
@@ -7489,7 +7090,14 @@ impl World {
             }
             let pteam = self.bipeds[pi].team;
             let (raw_sp, syaw) = pick_safe_local_spawn(self, pi, pteam);
-            let sp = snap_spawn(raw_sp, self.spawn_pos);
+            let p_fb = if !is_team_mode {
+                raw_sp
+            } else if (pteam & 1) == 0 {
+                red_pool[0].0
+            } else {
+                blue_pool[0].0
+            };
+            let sp = snap_spawn(raw_sp, p_fb);
             let p = &mut self.bipeds[pi];
             p.pos = sp;
             p.vel = [0.0; 3];
@@ -7550,7 +7158,14 @@ impl World {
                 if self.mp_bot_respawn[bi] == 0 {
                     let team = self.bipeds[bi].team;
                     let (raw_sp, yaw) = pick_safe_local_spawn(self, bi, team);
-                    let sp = snap_spawn(raw_sp, if (team & 1) == 0 { red_sp[0].0 } else { blue_sp[0].0 });
+                    let b_fb = if !is_team_mode {
+                        raw_sp
+                    } else if (team & 1) == 0 {
+                        red_pool[0].0
+                    } else {
+                        blue_pool[0].0
+                    };
+                    let sp = snap_spawn(raw_sp, b_fb);
                     let b = &mut self.bipeds[bi];
                     b.active = true;
                     b.death_flying = false;
@@ -13390,8 +13005,10 @@ mod tier2_opence_parity_tests {
         let mut blue_exited = [false; MAX_BIPEDS];
         let mut red_ids = std::vec::Vec::new();
         let mut blue_ids = std::vec::Vec::new();
+        let mut red_starts = [[0.0f32; 3]; MAX_BIPEDS];
         for bi in 1..MAX_BIPEDS {
             if w.bipeds[bi].active {
+                red_starts[bi] = w.bipeds[bi].pos;
                 if w.bipeds[bi].team == 0 { red_ids.push(bi); } else { blue_ids.push(bi); }
             }
         }
@@ -13411,7 +13028,11 @@ mod tier2_opence_parity_tests {
             }
         }
         for &bi in &red_ids {
-            assert!(red_exited[bi], "Red teammate bot {} got stuck inside Red Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
+            assert!(
+                red_exited[bi],
+                "Red teammate bot {} got stuck inside Red Base entrance! start={:?} final_pos={:?} beh={:?} patrol={} stuck={}",
+                bi, red_starts[bi], w.bipeds[bi].pos, w.ai[bi].behavior, w.ai[bi].patrol_wp, w.ai[bi].stuck_ticks
+            );
         }
         for &bi in &blue_ids {
             assert!(blue_exited[bi], "Blue bot {} got stuck inside Blue Base entrance! final_pos={:?}", bi, w.bipeds[bi].pos);
@@ -14385,19 +14006,27 @@ mod tier2_opence_parity_tests {
             } else {
                 w.spawn_damnation_bots()
             };
+            let mut bstarts = [[0.0f32; 3]; MAX_BIPEDS];
+            for bi in 0..MAX_BIPEDS {
+                bstarts[bi] = w.bipeds[bi].pos;
+            }
             w.wall_crossings = 0;
             let view = ai::AiViewParams::from_player(&w);
-            for _ in 0..90 {
+            for tick in 0..90 {
                 w.tick_controls_world(ControlValues::default(), col);
                 w.step_ai(col, nav_nodes, &[], view, false);
                 w.step_multiplayer_slayer_with_col(Some(col));
-            }
-            assert_eq!(w.wall_crossings, 0, "{code} must have 0 wall crossings during 90 ticks!");
-            for (bi, b) in w.bipeds.iter().enumerate() {
-                if b.active && b.health > 0.0 {
-                    assert!(b.pos[2] > min_z, "{code} biped[{bi}] fell below floor: {:?}", b.pos);
+                for (bi, b) in w.bipeds.iter().enumerate() {
+                    if b.active && b.health > 0.0 {
+                        assert!(
+                            b.pos[2] > min_z,
+                            "{code} tick={tick} biped[{bi}] fell below floor! start={:?} pos={:?} vel={:?} beh={:?} node={}",
+                            bstarts[bi], b.pos, b.vel, w.ai[bi].behavior, w.ai[bi].nav_node
+                        );
+                    }
                 }
             }
+            assert_eq!(w.wall_crossings, 0, "{code} must have 0 wall crossings during 90 ticks!");
         }
     }
 
@@ -15992,6 +15621,311 @@ mod tier2_opence_parity_tests {
                 assert_eq!(duel.world().bipeds[0].armor_color, 0, "Online Red seat must wear RED (0) armor");
                 assert_eq!(duel.world().bipeds[2].armor_color, 1, "Online Blue seat must wear BLUE (1) armor");
                 assert_eq!(duel.world().mp_objective.flags[0].state, FLAG_AT_BASE);
+            }
+        }
+    }
+
+    #[test]
+    fn mp_pathfinding_damnation_hangemhigh_wizard_chillout_ramps_teleporters_and_navigation() {
+        extern crate std;
+        let packs_dir = std::env::var("HALO_TEST_PACKS")
+            .unwrap_or_else(|_| "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs".into());
+
+        let maps: [(&str, u8, f32); 4] = [
+            ("damnation", pack_format::campaign::DAMNATION_MISSION_ID, -3.0),
+            ("hangemhigh", pack_format::campaign::HANG_EM_HIGH_MISSION_ID, -12.0),
+            ("wizard", pack_format::campaign::WIZARD_MISSION_ID, -7.0),
+            ("chillout", pack_format::campaign::CHILL_OUT_MISSION_ID, -3.0),
+        ];
+
+        for &(code, mid, min_z) in &maps {
+            let bsp_p = std::path::Path::new(&packs_dir).join(code).join("bsp0.hpak");
+            let Ok(bsp_bytes) = std::fs::read(&bsp_p) else {
+                continue;
+            };
+            let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+            let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+            let col = CollisionWorld::from_pack(ch, cells, tris);
+            let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).unwrap();
+
+            let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
+            w.script_vm.mission_id = mid;
+            w.configure_mp_teleporters(mid);
+            let tps = &w.teleporters[..w.teleporter_count as usize];
+
+            // 1. Verify key multi-tier ramp & teleporter routes produce genuine advancing nav waypoints (never stuck at self!)
+            if mid == pack_format::campaign::DAMNATION_MISSION_ID {
+                // Hydro Basin (-0.4) -> Top Covenant Base (6.7) must produce an advancing ramp waypoint
+                let start = [-12.44, 9.61, -0.40];
+                let goal = [10.85, -13.40, 6.70];
+                let mut cn = -1i16;
+                let wp = ai::compute_nav_waypoint_full(start, goal, nav_nodes, &[], tps, &mut cn, col);
+                let step = sqrtf_approx((wp[0] - start[0]).powi(2) + (wp[1] - start[1]).powi(2));
+                assert!(step > 0.35, "Damnation Hydro->TopBase ramp path stalled: start={start:?} wp={wp:?}");
+
+                // Lower Blue Room near teleporter (z=1.20) -> Top Overlook (z=8.20) must route onto teleporter pad!
+                let tp_start = [-2.84, 12.51, 1.20];
+                let tp_goal = [-0.62, 8.52, 8.20];
+                let mut cn_tp = -1i16;
+                let wp_tp = ai::compute_nav_waypoint_full(tp_start, tp_goal, nav_nodes, &[], tps, &mut cn_tp, col);
+                let d_pad = sqrtf_approx((wp_tp[0] - (-1.90)).powi(2) + (wp_tp[1] - 9.00).powi(2));
+                assert!(
+                    d_pad < 4.5,
+                    "Damnation BlueLower->TopOverlook should route toward/onto teleporter pad [-1.90,9.00]: got wp={wp_tp:?}"
+                );
+            } else if mid == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+                // Main floor -> Blue High Base ramp traversal must find a real path (never fail on steep ramp dz!)
+                let start = [27.99, -2.55, -7.95];
+                let goal = [28.53, -14.10, -2.79];
+                let mut cn = -1i16;
+                let wp = ai::compute_nav_waypoint_full(start, goal, nav_nodes, &[], tps, &mut cn, col);
+                let step = sqrtf_approx((wp[0] - start[0]).powi(2) + (wp[1] - start[1]).powi(2));
+                assert!(step > 0.35, "Hang 'Em High Floor->BlueHighBase ramp path stalled: wp={wp:?}");
+            }
+
+            // 2. Run 360 ticks (12 seconds) of live 4v4 AI navigation on real cooked BSP:
+            //    verify wall_crossings == 0, zero floor falls, and active multi-tier movement (no frozen/stuck bots!).
+            w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+            w.mp_config.team1_bots = 4;
+            w.mp_config.team2_bots = 4;
+            w.seed_mp_rng(0xC0DE_0001 + mid as u32);
+            let _ = w.place_mp_match_spawns(mid);
+            let mut start_pos = [[0.0f32; 3]; MAX_BIPEDS];
+            let mut max_disp = [0.0f32; MAX_BIPEDS];
+            let mut max_dz = 0.0f32;
+            for bi in 1..MAX_BIPEDS {
+                if w.bipeds[bi].active {
+                    start_pos[bi] = w.bipeds[bi].pos;
+                }
+            }
+            w.wall_crossings = 0;
+            let view = ai::AiViewParams::from_player(&w);
+            for tick in 0..360 {
+                w.tick_controls_world(ControlValues::default(), col);
+                w.step_ai(col, nav_nodes, &[], view, false);
+                w.step_multiplayer_slayer_with_col(Some(col));
+                for bi in 1..MAX_BIPEDS {
+                    let b = w.bipeds[bi];
+                    if b.active && b.health > 0.0 {
+                        assert!(
+                            b.pos[2] > min_z,
+                            "{code} tick={tick} biped[{bi}] fell below floor! start={:?} pos={:?}",
+                            start_pos[bi],
+                            b.pos
+                        );
+                        let d = sqrtf_approx(
+                            (b.pos[0] - start_pos[bi][0]).powi(2) + (b.pos[1] - start_pos[bi][1]).powi(2),
+                        );
+                        if d > max_disp[bi] {
+                            max_disp[bi] = d;
+                        }
+                        let dz = (b.pos[2] - start_pos[bi][2]).abs();
+                        if dz > max_dz {
+                            max_dz = dz;
+                        }
+                    }
+                }
+            }
+            assert_eq!(w.wall_crossings, 0, "{code} must have 0 wall crossings across 360 ticks!");
+            let mut mobile_bots = 0usize;
+            for bi in 1..MAX_BIPEDS {
+                if w.bipeds[bi].active && max_disp[bi] >= 3.5 {
+                    mobile_bots += 1;
+                }
+            }
+            assert!(
+                mobile_bots >= 7,
+                "{code}: expected >= 7/8 bots actively roaming (>= 3.5 wu disp), got {mobile_bots}/8 (disps={:?})",
+                &max_disp[1..=8]
+            );
+            if mid == pack_format::campaign::DAMNATION_MISSION_ID {
+                assert!(
+                    max_dz >= 1.5,
+                    "Damnation bots must actively traverse multi-tier ramps/elevations (max_dz={max_dz:.2})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mp_spawns_ffa_diverse_spread_and_team_side_adherence_offline_and_online() {
+        extern crate std;
+        let packs_dir = std::env::var("HALO_TEST_PACKS")
+            .unwrap_or_else(|_| "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs".into());
+
+        let maps: [(&str, u8, halo_net::lobby::Map); 6] = [
+            ("bloodgulch", pack_format::campaign::BLOOD_GULCH_MISSION_ID, halo_net::lobby::Map::BloodGulch),
+            ("beavercreek", pack_format::campaign::BATTLE_CREEK_MISSION_ID, halo_net::lobby::Map::BattleCreek),
+            ("hangemhigh", pack_format::campaign::HANG_EM_HIGH_MISSION_ID, halo_net::lobby::Map::HangEmHigh),
+            ("chillout", pack_format::campaign::CHILL_OUT_MISSION_ID, halo_net::lobby::Map::ChillOut),
+            ("wizard", pack_format::campaign::WIZARD_MISSION_ID, halo_net::lobby::Map::Wizard),
+            ("damnation", pack_format::campaign::DAMNATION_MISSION_ID, halo_net::lobby::Map::Damnation),
+        ];
+
+        for &(code, mid, net_map) in &maps {
+            let (red_pool, blue_pool) = World::mp_map_spawn_pools(mid);
+            assert!(red_pool.len() >= 9, "{code} Red pool must have >= 9 starts");
+            assert!(blue_pool.len() >= 9, "{code} Blue pool must have >= 9 starts");
+
+            // 1. Every Red pool entry MUST be strictly on Red side; every Blue entry MUST be strictly on Blue side!
+            for (i, &(pos, _, _)) in red_pool.iter().enumerate() {
+                assert_eq!(
+                    multiplayer::spawn_team_side(mid, pos),
+                    0,
+                    "{code} Red pool[{i}] {:?} is on the WRONG side!",
+                    pos
+                );
+            }
+            for (i, &(pos, _, _)) in blue_pool.iter().enumerate() {
+                assert_eq!(
+                    multiplayer::spawn_team_side(mid, pos),
+                    1,
+                    "{code} Blue pool[{i}] {:?} is on the WRONG side!",
+                    pos
+                );
+            }
+
+            let bsp_p = std::path::Path::new(&packs_dir).join(code).join("bsp0.hpak");
+            let props_p = std::path::Path::new(&packs_dir).join(code).join("props.hpak");
+            let bsp_bytes = std::fs::read(&bsp_p).ok();
+            let props_bytes = std::fs::read(&props_p).ok();
+
+            // 2. Verify every single Red & Blue pool coordinate has solid BSP floor!
+            if let Some(ref bytes) = bsp_bytes {
+                let hdr = pack_format::parse_header(bytes).unwrap();
+                let (ch, cells, tris) = pack_format::pack_collision(bytes, hdr).unwrap();
+                let col = CollisionWorld::from_pack(ch, cells, tris);
+                for (side_name, pool) in [("Red", red_pool), ("Blue", blue_pool)] {
+                    for (i, &(pos, _, _)) in pool.iter().enumerate() {
+                        let hit = collision::raycast_world([pos[0], pos[1], pos[2] + 0.85], [0.0, 0.0, -1.0], 2.5, col);
+                        assert!(
+                            hit.is_some_and(|h| h.normal[2] >= 0.55),
+                            "{code} {side_name} pool[{i}] {:?} has NO solid floor!",
+                            pos
+                        );
+                    }
+                }
+            }
+
+            // 3. Offline FFA: two matches with different seeds vary spawns AND spread across BOTH sides of the map!
+            let mut ffa_a = World::new([0.0; 3], 0.0);
+            ffa_a.script_vm.mission_id = mid;
+            ffa_a.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+            ffa_a.mp_config.team1_bots = 3;
+            ffa_a.mp_config.team2_bots = 3;
+            ffa_a.seed_mp_rng(0x1111_2222 ^ mid as u32);
+            let _ = ffa_a.place_mp_match_spawns(mid);
+
+            let mut ffa_b = World::new([0.0; 3], 0.0);
+            ffa_b.script_vm.mission_id = mid;
+            ffa_b.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+            ffa_b.mp_config.team1_bots = 3;
+            ffa_b.mp_config.team2_bots = 3;
+            ffa_b.seed_mp_rng(0x9999_8888 ^ (mid as u32 * 31));
+            let _ = ffa_b.place_mp_match_spawns(mid);
+
+            let mut diff_slots = 0usize;
+            let mut red_half = 0usize;
+            let mut blue_half = 0usize;
+            for bi in 0..=6 {
+                assert!(ffa_a.bipeds[bi].active);
+                if multiplayer::spawn_team_side(mid, ffa_a.bipeds[bi].pos) == 0 {
+                    red_half += 1;
+                } else {
+                    blue_half += 1;
+                }
+                let pa = ffa_a.bipeds[bi].pos;
+                let pb = ffa_b.bipeds[bi].pos;
+                let d2 = (pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2);
+                if d2 > 0.25 {
+                    diff_slots += 1;
+                }
+            }
+            assert!(
+                diff_slots >= 4,
+                "{code} FFA matches with distinct seeds must vary spawns (diff_slots={diff_slots}/7)"
+            );
+            assert!(
+                red_half >= 2 && blue_half >= 2,
+                "{code} FFA must spread across BOTH halves of the map (red_half={red_half}, blue_half={blue_half})"
+            );
+
+            // 4. Offline Team Slayer & CTF: Match start AND mid-match respawns ALWAYS adhere to Red/Blue sides!
+            for mode in [pack_format::campaign::MpMode::TeamSlayer, pack_format::campaign::MpMode::CaptureTheFlag] {
+                for p_team in [0u8, 1u8] {
+                    let mut tw = World::new([0.0; 3], 0.0);
+                    tw.script_vm.mission_id = mid;
+                    tw.mp_config.mode = mode;
+                    tw.mp_config.player_team = p_team;
+                    tw.mp_config.team1_bots = 4;
+                    tw.mp_config.team2_bots = 4;
+                    tw.seed_mp_rng(0x5555_0000 + (mid as u32) * 17 + p_team as u32);
+                    let _ = tw.place_mp_match_spawns(mid);
+
+                    for bi in 0..MAX_BIPEDS {
+                        if !tw.bipeds[bi].active {
+                            continue;
+                        }
+                        let side = multiplayer::spawn_team_side(mid, tw.bipeds[bi].pos);
+                        assert_eq!(
+                            side, tw.bipeds[bi].team,
+                            "{code} {mode:?} start: biped[{bi}] team={} spawned on side={side} at {:?}",
+                            tw.bipeds[bi].team, tw.bipeds[bi].pos
+                        );
+                    }
+
+                    // Trigger mid-match respawns for Player + all bots and assert 100% side adherence!
+                    tw.bipeds[0].health = 0.0;
+                    tw.death_cam_ticks = 90;
+                    for bi in 1..MAX_BIPEDS {
+                        if tw.bipeds[bi].active {
+                            tw.bipeds[bi].health = 0.0;
+                            tw.mp_bot_respawn[bi] = 1;
+                        }
+                    }
+                    tw.step_multiplayer_slayer_with_col(None);
+                    for bi in 0..MAX_BIPEDS {
+                        if !tw.bipeds[bi].active {
+                            continue;
+                        }
+                        let side = multiplayer::spawn_team_side(mid, tw.bipeds[bi].pos);
+                        assert_eq!(
+                            side, tw.bipeds[bi].team,
+                            "{code} {mode:?} respawn: biped[{bi}] team={} respawned on side={side} at {:?}",
+                            tw.bipeds[bi].team, tw.bipeds[bi].pos
+                        );
+                    }
+                }
+            }
+
+            // 5. Online Team Slayer & CTF (`Duel::dedicated_arena_starts` + `from_map_arena`):
+            //    verify Red seats spawn on Red side and Blue seats spawn on Blue side across multiple seeds!
+            if let (Some(ref bytes), Some(ref pbytes)) = (bsp_bytes, props_bytes) {
+                let mut mw = World::new([0.0; 3], 0.0);
+                let rules = halo_net::lobby::Rules {
+                    map: net_map,
+                    mode: pack_format::campaign::MpMode::TeamSlayer,
+                    variant: pack_format::campaign::MpVariant::Classic,
+                    score_limit: 25,
+                    bots: halo_net::lobby::Bots::Off,
+                };
+                // 6 seats: seats 0,1,2 Red (team_mask bit=0); seats 3,4,5 Blue (team_mask bit=1)
+                let team_mask = 0b0011_1000u8;
+                let mut duel = multiplayer::Duel::from_map_arena(&mut mw, rules, 6, 0, team_mask, bytes, pbytes)
+                    .expect("Online TeamSlayer Duel");
+                let starts_a = duel.dedicated_arena_starts(0xCAFE_0001);
+                let starts_b = duel.dedicated_arena_starts(0xBEEF_9999);
+                assert!(duel.configure_arena(0, 6, 0b0011_1111, team_mask, starts_a, [0; 6]));
+                for seat in 0..6 {
+                    let want_team = if (team_mask & (1 << seat)) != 0 { 1u8 } else { 0u8 };
+                    let pos = duel.world().bipeds[seat].pos;
+                    assert_eq!(
+                        multiplayer::spawn_team_side(mid, pos),
+                        want_team,
+                        "Online {code} seat[{seat}] team={want_team} spawned on wrong side at {pos:?}"
+                    );
+                }
+                assert_ne!(starts_a, starts_b, "Online {code} distinct seeds must vary team starts");
             }
         }
     }

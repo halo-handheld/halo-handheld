@@ -1979,7 +1979,7 @@ fn pre_beta_spawn_safety_avoids_grenades_speeding_vehicles_and_enemy_los() {
         let others = [d.world.bipeds[0].pos, d.world.bipeds[1].pos];
         let idx = d
             .starts
-            .rated_safe(&mut seed, &others, &others, 0, d.world, d.col)
+            .rated_safe(&mut seed, &others, &others, 0, d.world, d.col, None)
             .expect("must pick a safe start");
         if idx == 3 {
             safe_picks += 1;
