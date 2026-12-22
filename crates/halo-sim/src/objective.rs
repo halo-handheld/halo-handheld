@@ -1221,22 +1221,278 @@ impl World {
                     }
                 }
 
-                // 4. Friendly teammate is carrying the enemy flag -> escort them & screen pursuers!
+                // 4. Friendly teammate is carrying the enemy flag -> active squad support!
+                //    Splits teammates into Home Base Sweeper (`CtfDefendHome`), Rearguard Pursuer Interceptor,
+                //    and Vanguard Pointman clearing the lane ahead — never tailgating the carrier!
                 if enemy_flag.state == FLAG_CARRIED && (enemy_flag.carrier as usize) < MAX_BIPEDS {
                     let ai = enemy_flag.carrier as usize;
                     let apos = self.bipeds[ai].pos;
                     let home = my_flag.base_pos;
-                    let esc = [
-                        apos[0] + (home[0] - apos[0]) * 0.25,
-                        apos[1] + (home[1] - apos[1]) * 0.25,
-                        apos[2],
+                    let hdx = home[0] - apos[0];
+                    let hdy = home[1] - apos[1];
+                    let hdist = crate::sqrtf_approx(hdx * hdx + hdy * hdy).max(0.01);
+                    let hnx = hdx / hdist;
+                    let hny = hdy / hdist;
+
+                    // Scan living enemy threats: base campers (`home_threat`), lane blockers ahead
+                    // (`vanguard_threat`), pursuers chasing/shooting the carrier (`pursuer_threat`),
+                    // and nearest enemy anywhere for doorstep/flank overwatch (`nearest_any_enemy`).
+                    let mut home_threat: Option<(usize, f32)> = None;
+                    let mut vanguard_threat: Option<(usize, f32)> = None;
+                    let mut pursuer_threat: Option<(usize, f32)> = None;
+                    let mut nearest_any_enemy: Option<(usize, f32)> = None;
+                    for oi in 0..MAX_BIPEDS {
+                        let ob = &self.bipeds[oi];
+                        if !ob.active || ob.health <= 0.0 || ob.team == me.team {
+                            continue;
+                        }
+                        if ob.active_camo_ticks > 0 && ob.fire_anim_ticks == 0 && ob.hit_flash_ticks == 0 {
+                            continue;
+                        }
+                        let dh = crate::sqrtf_approx(dist_sq_obj(ob.pos, home));
+                        if dh <= 22.0 && home_threat.map_or(true, |(_, bd)| dh < bd) {
+                            home_threat = Some((oi, dh));
+                        }
+                        let rx = ob.pos[0] - apos[0];
+                        let ry = ob.pos[1] - apos[1];
+                        let dc = crate::sqrtf_approx(dist_sq_obj(ob.pos, apos));
+                        if nearest_any_enemy.map_or(true, |(_, bd)| dc < bd) {
+                            nearest_any_enemy = Some((oi, dc));
+                        }
+                        let proj_ahead = rx * hnx + ry * hny;
+                        let perp = (rx * (-hny) + ry * hnx).abs();
+                        // Enemy ahead of the carrier along the path to home base (blocking the capture lane!)
+                        if proj_ahead >= 1.5 && proj_ahead <= hdist + 6.0 && (perp <= 10.5 || dc <= 24.0) {
+                            let vscore = dc + perp * 0.45;
+                            if vanguard_threat.map_or(true, |(_, bs)| vscore < bs) {
+                                vanguard_threat = Some((oi, vscore));
+                            }
+                        }
+                        // Enemy chasing behind or right beside the carrier (strongly prioritize enemies targeting `ai`!)
+                        let targeting_carrier = self.ai[oi].enabled && self.ai[oi].target_idx == ai as i16;
+                        if dc <= 26.0 && (proj_ahead < 4.0 || targeting_carrier) {
+                            let pscore = dc - if targeting_carrier { 8.0 } else { 0.0 };
+                            if pursuer_threat.map_or(true, |(_, bs)| pscore < bs) {
+                                pursuer_threat = Some((oi, pscore));
+                            }
+                        }
+                    }
+
+                    // Count living friendly non-carrier teammates and assign distinct tactical roles:
+                    // - `home_guard_idx` (closest to home base when `n_allies >= 2`)
+                    // - `closest_pursuer_ally` (distinct from `home_guard_idx`, closest to pursuer)
+                    // - `vanguard_lead_idx` (distinct from `home_guard_idx`, farthest ahead toward home base)
+                    let skip_human_allies = self.ai[biped_idx].enabled;
+                    let mut n_allies = 0u32;
+                    let mut closest_home_ally: Option<(usize, f32)> = None;
+                    for fi in 0..MAX_BIPEDS {
+                        if fi == ai {
+                            continue;
+                        }
+                        let fb = &self.bipeds[fi];
+                        if !fb.active || fb.health <= 0.0 || fb.team != me.team {
+                            continue;
+                        }
+                        if skip_human_allies && !self.ai[fi].enabled {
+                            continue;
+                        }
+                        n_allies += 1;
+                        let fd_h = dist_sq_obj(fb.pos, home);
+                        if closest_home_ally.map_or(true, |(_, bd)| fd_h < bd) {
+                            closest_home_ally = Some((fi, fd_h));
+                        }
+                    }
+                    let home_guard_idx = if n_allies >= 2 {
+                        closest_home_ally.map(|(fi, _)| fi)
+                    } else {
+                        None
+                    };
+                    let mut closest_pursuer_ally: Option<(usize, f32)> = None;
+                    let mut vanguard_lead_ally: Option<(usize, f32)> = None;
+                    let p_ref = pursuer_threat.map(|(pi, _)| self.bipeds[pi].pos);
+                    for fi in 0..MAX_BIPEDS {
+                        if fi == ai || home_guard_idx == Some(fi) {
+                            continue;
+                        }
+                        let fb = &self.bipeds[fi];
+                        if !fb.active || fb.health <= 0.0 || fb.team != me.team {
+                            continue;
+                        }
+                        if skip_human_allies && !self.ai[fi].enabled {
+                            continue;
+                        }
+                        if let Some(pp) = p_ref {
+                            let fd_p = dist_sq_obj(fb.pos, pp);
+                            if closest_pursuer_ally.map_or(true, |(_, bd)| fd_p < bd) {
+                                closest_pursuer_ally = Some((fi, fd_p));
+                            }
+                        }
+                        let fahead = (fb.pos[0] - apos[0]) * hnx + (fb.pos[1] - apos[1]) * hny;
+                        if vanguard_lead_ally.map_or(true, |(_, ba)| fahead > ba) {
+                            vanguard_lead_ally = Some((fi, fahead));
+                        }
+                    }
+
+                    // Role A: Home Base Sweeper / Flag Guard (1 teammate when squad has >= 2 support bots)
+                    // Keeps our own flag safe at base and eliminates base campers before the carrier arrives!
+                    if home_guard_idx == Some(biped_idx) {
+                        if let Some((ht, _)) = home_threat {
+                            let htp = self.bipeds[ht].pos;
+                            return BotObjectivePlan {
+                                role: BotObjectiveRole::CtfDefendHome,
+                                goal: htp,
+                                priority_enemy: Some(ht),
+                                commit_to_goal: dist_sq_obj(my_pos, htp) > 12.0 * 12.0,
+                            };
+                        }
+                        if let Some((vt, _)) = vanguard_threat {
+                            let vtp = self.bipeds[vt].pos;
+                            if dist_sq_obj(vtp, home) <= dist_sq_obj(vtp, apos) + 16.0 {
+                                return BotObjectivePlan {
+                                    role: BotObjectiveRole::CtfDefendHome,
+                                    goal: vtp,
+                                    priority_enemy: Some(vt),
+                                    commit_to_goal: dist_sq_obj(my_pos, vtp) > 12.0 * 12.0,
+                                };
+                            }
+                        }
+                        let screen_d = (hdist * 0.24).clamp(4.0, 12.0);
+                        let guard_pt = [home[0] - hnx * screen_d, home[1] - hny * screen_d, home[2]];
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfDefendHome,
+                            goal: guard_pt,
+                            priority_enemy: vanguard_threat.or(pursuer_threat).map(|(ti, _)| ti),
+                            commit_to_goal: dist_sq_obj(my_pos, guard_pt) > 9.0 * 9.0,
+                        };
+                    }
+
+                    // Role B: Rearguard Interceptor (cut off & fight enemies chasing/shooting the carrier!)
+                    let assigned_rearguard = if let Some((pt, _)) = pursuer_threat {
+                        let p_closer_than_v = vanguard_threat.map_or(true, |(_, vs)| {
+                            dist_sq_obj(self.bipeds[pt].pos, apos) <= vs * vs
+                        });
+                        (n_allies >= 3 && closest_pursuer_ally.map(|(fi, _)| fi) == Some(biped_idx))
+                            || vanguard_threat.is_none()
+                            || (n_allies <= 2 && p_closer_than_v)
+                    } else {
+                        false
+                    };
+                    if assigned_rearguard {
+                        if let Some((pt, _)) = pursuer_threat {
+                            let ppos = self.bipeds[pt].pos;
+                            // Step aggressively between pursuer & carrier to screen and engage them directly!
+                            let intercept = [
+                                ppos[0] + (apos[0] - ppos[0]) * 0.25,
+                                ppos[1] + (apos[1] - ppos[1]) * 0.25,
+                                ppos[2],
+                            ];
+                            return BotObjectivePlan {
+                                role: BotObjectiveRole::CtfEscortCarrier,
+                                goal: intercept,
+                                priority_enemy: Some(pt),
+                                commit_to_goal: dist_sq_obj(my_pos, ppos) > 12.0 * 12.0,
+                            };
+                        }
+                    }
+
+                    // Role C: Vanguard Pointman / Path-Clearer (push AHEAD of the carrier to eliminate blockers!)
+                    if let Some((vt, _)) = vanguard_threat {
+                        let vpos = self.bipeds[vt].pos;
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfEscortCarrier,
+                            goal: vpos,
+                            priority_enemy: Some(vt),
+                            commit_to_goal: dist_sq_obj(my_pos, vpos) > 12.0 * 12.0,
+                        };
+                    }
+                    if let Some((ht, _)) = home_threat {
+                        let hpos = self.bipeds[ht].pos;
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfEscortCarrier,
+                            goal: hpos,
+                            priority_enemy: Some(ht),
+                            commit_to_goal: dist_sq_obj(my_pos, hpos) > 12.0 * 12.0,
+                        };
+                    }
+
+                    // Carrier is on home base's doorstep (< 6.5 wu): don't pile onto the flag stand —
+                    // screen outward toward the nearest living enemy so the carrier can score cleanly!
+                    if hdist < 6.5 {
+                        if let Some((ne, _)) = nearest_any_enemy {
+                            let npos = self.bipeds[ne].pos;
+                            let screen_pt = [
+                                apos[0] + (npos[0] - apos[0]) * 0.45,
+                                apos[1] + (npos[1] - apos[1]) * 0.45,
+                                npos[2],
+                            ];
+                            return BotObjectivePlan {
+                                role: BotObjectiveRole::CtfEscortCarrier,
+                                goal: screen_pt,
+                                priority_enemy: Some(ne),
+                                commit_to_goal: dist_sq_obj(my_pos, screen_pt) > 10.0 * 10.0,
+                            };
+                        }
+                    }
+
+                    // Lane is currently clear -> primary escort scouts AHEAD of the carrier toward home base
+                    // (clearing corners ahead without body-blocking doorways); a 2nd escort screens the flank/rear!
+                    let tight_indoor = matches!(
+                        self.script_vm.mission_id,
+                        pack_format::campaign::CHILL_OUT_MISSION_ID
+                            | pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                            | pack_format::campaign::WIZARD_MISSION_ID
+                            | pack_format::campaign::DAMNATION_MISSION_ID
+                    );
+                    let is_secondary_overwatch = n_allies >= 3 && vanguard_lead_ally.map(|(fi, _)| fi) != Some(biped_idx);
+                    if is_secondary_overwatch {
+                        if let Some((ne, nd)) = nearest_any_enemy {
+                            if nd <= 38.0 {
+                                let npos = self.bipeds[ne].pos;
+                                let flank_screen = [
+                                    apos[0] + (npos[0] - apos[0]) * 0.55,
+                                    apos[1] + (npos[1] - apos[1]) * 0.55,
+                                    npos[2],
+                                ];
+                                return BotObjectivePlan {
+                                    role: BotObjectiveRole::CtfEscortCarrier,
+                                    goal: flank_screen,
+                                    priority_enemy: Some(ne),
+                                    commit_to_goal: dist_sq_obj(my_pos, flank_screen) > 11.0 * 11.0,
+                                };
+                            }
+                        }
+                        let lat_sign = if (biped_idx & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                        let flank_pt = if tight_indoor {
+                            [apos[0] + hnx * 3.5, apos[1] + hny * 3.5, apos[2]]
+                        } else {
+                            [
+                                apos[0] + hnx * 2.5 - hny * (6.2 * lat_sign),
+                                apos[1] + hny * 2.5 + hnx * (6.2 * lat_sign),
+                                apos[2],
+                            ]
+                        };
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfEscortCarrier,
+                            goal: flank_pt,
+                            priority_enemy: nearest_any_enemy.map(|(ne, _)| ne),
+                            commit_to_goal: dist_sq_obj(my_pos, flank_pt) > 10.0 * 10.0,
+                        };
+                    }
+
+                    let lead = (hdist * 0.45).clamp(5.0, 12.5).min((hdist - 1.5).max(1.5));
+                    let lat_sign = if (biped_idx & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    let lat = if tight_indoor { 0.0 } else { 2.4 * lat_sign };
+                    let vanguard_pt = [
+                        apos[0] + hnx * lead - hny * lat,
+                        apos[1] + hny * lead + hnx * lat,
+                        apos[2] + (home[2] - apos[2]) * (lead / hdist).clamp(0.0, 1.0),
                     ];
-                    let far = dist_sq_obj(my_pos, apos) > 5.5 * 5.5;
+                    let my_ahead = (my_pos[0] - apos[0]) * hnx + (my_pos[1] - apos[1]) * hny;
                     return BotObjectivePlan {
                         role: BotObjectiveRole::CtfEscortCarrier,
-                        goal: esc,
+                        goal: vanguard_pt,
                         priority_enemy: None,
-                        commit_to_goal: far,
+                        commit_to_goal: my_ahead < 3.5 || dist_sq_obj(my_pos, vanguard_pt) > 11.0 * 11.0,
                     };
                 }
 
@@ -1282,7 +1538,7 @@ impl World {
                         [b[0] + (e[0] - b[0]) * 0.16, b[1] + (e[1] - b[1]) * 0.16, b[2]]
                     };
                     BotObjectivePlan {
-                        role: BotObjectiveRole::CtfAttackFlag,
+                        role: BotObjectiveRole::CtfDefendHome,
                         goal: guard_pt,
                         priority_enemy: threat.map(|(ti, _)| ti),
                         commit_to_goal: dist_sq_obj(my_pos, my_flag.base_pos) > 14.0 * 14.0,
@@ -1349,6 +1605,7 @@ pub enum BotObjectiveRole {
     CtfReturnDropped,
     CtfInterceptCarrier,
     CtfEscortCarrier,
+    CtfDefendHome,
     CtfAttackFlag,
     KothPushHill,
     KothHoldHill,

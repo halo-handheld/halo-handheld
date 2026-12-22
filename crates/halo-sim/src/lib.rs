@@ -15602,4 +15602,208 @@ mod tier2_opence_parity_tests {
             w.vehicles[gi].boost_cooldown
         );
     }
+
+    #[test]
+    fn ctf_ai_supports_flag_carrier_instead_of_tailgating() {
+        use crate::ai::{AiViewParams, ACTOR_SPARTAN_BOT};
+        use crate::collision::CollisionWorld;
+        use crate::objective::BotObjectiveRole;
+        use halo_net::play::objective::FLAG_CARRIED;
+        use pack_format::campaign::{MpMode, BLOOD_GULCH_MISSION_ID};
+
+        // 1. Setup 4v4 Red vs Blue CTF on Blood Gulch: Player 0 (Red human) carries the Blue flag
+        //    at mid canyon `[68, -120, 0.2]` heading toward Red home base `[95.8, -159.4]`.
+        let mut w = World::new([68.0, -120.0, 0.2], -0.95);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::CaptureTheFlag;
+        w.mp_config.team1_bots = 3;
+        w.mp_config.team2_bots = 3;
+        let _ = w.spawn_bloodgulch_bots();
+        w.bipeds[0].team = 0;
+        w.bipeds[0].pos = [68.0, -120.0, 0.2];
+        w.mp_objective.flags[1].state = FLAG_CARRIED;
+        w.mp_objective.flags[1].carrier = 0;
+        let red_home = w.mp_objective.flags[0].base_pos;
+        let hdx = red_home[0] - w.bipeds[0].pos[0];
+        let hdy = red_home[1] - w.bipeds[0].pos[1];
+        let hdist = crate::sqrtf_approx(hdx * hdx + hdy * hdy).max(0.01);
+        let (hnx, hny) = (hdx / hdist, hdy / hdist);
+
+        // Configure 3 Red ally bots (bipeds 1, 2, 3) and 3 Blue enemy bots (bipeds 4, 5, 6) cleanly
+        for bi in 1..=6 {
+            w.bipeds[bi].active = true;
+            w.bipeds[bi].health = 75.0;
+            w.bipeds[bi].shield = 75.0;
+            w.bipeds[bi].max_shield = 75.0;
+            w.bipeds[bi].team = if bi <= 3 { 0 } else { 1 };
+            w.ai[bi].enabled = true;
+            w.ai[bi].actor_kind = ACTOR_SPARTAN_BOT;
+            w.ai[bi].weapon_kind = 0; // AR
+            w.bipeds[bi].weapons[0] = WeaponSlot {
+                kind: WeaponKind::AssaultRifle,
+                mag_ammo: 60,
+                reserve_ammo: 240,
+            };
+            w.bipeds[bi].active_weapon = 0;
+        }
+        for bi in 7..MAX_BIPEDS {
+            w.bipeds[bi].active = false;
+            w.ai[bi].enabled = false;
+        }
+
+        // Red allies:
+        // - biped 1: near Red home base (Home Base Sweeper)
+        // - biped 2: behind/beside carrier (Rearguard Pursuer Interceptor)
+        // - biped 3: slightly ahead of carrier (Vanguard Pointman)
+        w.bipeds[1].pos = [red_home[0] - hnx * 8.0, red_home[1] - hny * 8.0, 0.2];
+        w.bipeds[2].pos = [68.0 - hnx * 4.0, -120.0 - hny * 4.0, 0.2];
+        w.bipeds[3].pos = [68.0 + hnx * 5.0, -120.0 + hny * 5.0, 0.2];
+
+        // Blue enemies:
+        // - biped 4: camping right outside Red base (`home_threat`)
+        // - biped 5: chasing right behind Red player 0 & actively targeting player 0 (`pursuer_threat`)
+        // - biped 6: blocking the capture lane 14 wu ahead of player 0 (`vanguard_threat`)
+        w.bipeds[4].pos = [red_home[0] - hnx * 5.0, red_home[1] - hny * 5.0, 0.2];
+        w.bipeds[5].pos = [68.0 - hnx * 10.0, -120.0 - hny * 10.0, 0.2];
+        w.ai[5].target_idx = 0;
+        w.bipeds[6].pos = [68.0 + hnx * 14.0, -120.0 + hny * 14.0, 0.2];
+
+        // 1a. Verify 3-way squad role split (Home Base Sweeper, Rearguard Interceptor, Vanguard Pointman)
+        let p_home = w.mp_objective_bot_plan(1);
+        let p_rear = w.mp_objective_bot_plan(2);
+        let p_van = w.mp_objective_bot_plan(3);
+        assert_eq!(p_home.role, BotObjectiveRole::CtfDefendHome);
+        assert_eq!(
+            p_home.priority_enemy,
+            Some(4),
+            "Home Base Sweeper must target the enemy camping Red base (got {:?})",
+            p_home
+        );
+        assert_eq!(p_rear.role, BotObjectiveRole::CtfEscortCarrier);
+        assert_eq!(
+            p_rear.priority_enemy,
+            Some(5),
+            "Rearguard ally must intercept the pursuer chasing the carrier (got {:?})",
+            p_rear
+        );
+        assert_eq!(p_van.role, BotObjectiveRole::CtfEscortCarrier);
+        assert_eq!(
+            p_van.priority_enemy,
+            Some(6),
+            "Vanguard Pointman must push ahead to clear the lane blocker (got {:?})",
+            p_van
+        );
+
+        // 1b. Live 90-tick combat check: Red ally bots actively shoot & damage the pursuer and blocker
+        //     instead of passively jogging after Player 0!
+        let init_hp_rear = w.bipeds[5].shield + w.bipeds[5].health;
+        let init_hp_van = w.bipeds[6].shield + w.bipeds[6].health;
+        let empty_col = CollisionWorld::EMPTY;
+        for _ in 0..90 {
+            let v = AiViewParams::from_player(&w);
+            w.step_ai(empty_col, &[], &[], v, false);
+            w.tick_controls_world(crate::controls::ControlValues::default(), empty_col);
+        }
+        let dmg_rear = init_hp_rear - (w.bipeds[5].shield + w.bipeds[5].health);
+        let dmg_van = init_hp_van - (w.bipeds[6].shield + w.bipeds[6].health);
+        assert!(
+            dmg_rear > 5.0 || dmg_van > 5.0,
+            "CTF support bots must actively fire on and damage carrier threats (dmg_pursuer={:.1}, dmg_blocker={:.1})",
+            dmg_rear,
+            dmg_van
+        );
+
+        // 2. Clear-lane check: with all enemies eliminated, primary escort scouts AHEAD toward home base
+        //    (NEVER trailing behind Player 0!) while Home Guard holds forward base screen (`CtfDefendHome`).
+        for ei in 4..=6 {
+            w.bipeds[ei].active = false;
+            w.bipeds[ei].health = 0.0;
+        }
+        for ai_idx in 1..=3 {
+            w.bipeds[ai_idx].active = true;
+            w.bipeds[ai_idx].health = 75.0;
+            w.bipeds[ai_idx].shield = 75.0;
+        }
+        w.bipeds[0].pos = [68.0, -120.0, 0.2];
+        w.bipeds[1].pos = [red_home[0] - hnx * 8.0, red_home[1] - hny * 8.0, 0.2];
+        w.bipeds[2].pos = [68.0 - hnx * 3.0, -120.0 - hny * 3.0, 0.2];
+        w.bipeds[3].pos = [68.0 + hnx * 4.0, -120.0 + hny * 4.0, 0.2];
+        let p_home_clr = w.mp_objective_bot_plan(1);
+        let p_van_clr = w.mp_objective_bot_plan(3);
+        assert_eq!(p_home_clr.role, BotObjectiveRole::CtfDefendHome);
+        assert_eq!(p_van_clr.role, BotObjectiveRole::CtfEscortCarrier);
+        let van_ahead = (p_van_clr.goal[0] - w.bipeds[0].pos[0]) * hnx
+            + (p_van_clr.goal[1] - w.bipeds[0].pos[1]) * hny;
+        assert!(
+            van_ahead >= 4.0,
+            "Clear-lane vanguard escort must scout AHEAD of the flag carrier toward home base (proj_ahead={:.2}, goal={:?})",
+            van_ahead,
+            p_van_clr.goal
+        );
+
+        // 3. Online `--bot-backfill` (`Duel::sample_bot_movement`) parity on real Blood Gulch BSP:
+        //    Human seat 0 (Red) carries Blue flag; Red bot seat 1 must actively aim & fire at Blue pursuer seat 3!
+        extern crate std;
+        if let Ok(packs_dir) = std::env::var("HALO_TEST_PACKS") {
+            let bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+            let props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+            if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bsp_p), std::fs::read(&props_p)) {
+                let mut mw = World::new([68.0, -120.0, 2.2], 0.0);
+                let rules = halo_net::lobby::Rules {
+                    map: halo_net::lobby::Map::BloodGulch,
+                    mode: MpMode::CaptureTheFlag,
+                    variant: pack_format::campaign::MpVariant::Classic,
+                    score_limit: 3,
+                    bots: halo_net::lobby::Bots::Off,
+                };
+                // Seats 0,1 = Red (team 0); Seats 2,3 = Blue (team 1)
+                let team_mask = 0b0000_1100u8;
+                let mut duel = multiplayer::Duel::from_map_arena(
+                    &mut mw,
+                    rules,
+                    4,
+                    0,
+                    team_mask,
+                    &bsp_bytes,
+                    &props_bytes,
+                )
+                .expect("Blood Gulch CTF Duel init");
+                duel.set_seat_bot(1, true);
+                duel.set_seat_bot(2, true);
+                duel.set_seat_bot(3, true);
+                {
+                    let wref = duel.world_mut();
+                    wref.bipeds[0].pos = [68.0, -120.0, 2.2];
+                    wref.bipeds[1].pos = [65.0, -114.0, 2.2]; // Red escort bot nearby
+                    wref.bipeds[1].yaw = core::f32::consts::FRAC_PI_2;
+                    wref.bipeds[2].pos = [40.0, -78.0, 2.2]; // Far Blue bot at Blue base
+                    wref.bipeds[3].pos = [65.0, -106.0, 2.2]; // Blue pursuer chasing Red carrier (8 wu north of Red bot 1)
+                    wref.mp_objective.flags[1].state = FLAG_CARRIED;
+                    wref.mp_objective.flags[1].carrier = 0;
+                    wref.bipeds[1].weapons[0] = WeaponSlot {
+                        kind: WeaponKind::AssaultRifle,
+                        mag_ammo: 60,
+                        reserve_ammo: 240,
+                    };
+                    wref.bipeds[1].active_weapon = 0;
+                }
+                let plan_online = duel.world().mp_objective_bot_plan(1);
+                assert_eq!(plan_online.role, BotObjectiveRole::CtfEscortCarrier);
+                assert_eq!(
+                    plan_online.priority_enemy,
+                    Some(3),
+                    "Online CTF backfill escort must lock onto the pursuer threatening the human carrier"
+                );
+                let mut cache = -1i16;
+                let inp = duel.sample_bot_movement(1, &[], &mut cache, 2);
+                assert!(
+                    inp.fire,
+                    "Online CTF escort bot must actively fire on the visible pursuer (fire={}, yaw={}, fwd={})",
+                    inp.fire,
+                    inp.yaw,
+                    inp.forward
+                );
+            }
+        }
+    }
 }

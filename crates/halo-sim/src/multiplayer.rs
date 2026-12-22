@@ -995,10 +995,22 @@ impl<'a> Duel<'a> {
                 continue;
             }
             let vis = collision::has_line_of_sight(me.eye_pos(), t_pt, col);
-            // Objective target priority: enemy CTF flag carrier or KotH hill holder gets strong priority!
+            // Objective target priority: enemy CTF carrier, carrier pursuers/blockers, base campers, or KotH holder!
             let mut score_d2 = d2;
             if obj_plan.priority_enemy == Some(j) {
-                score_d2 *= 0.20;
+                score_d2 *= 0.16;
+            } else if mode == MpMode::CaptureTheFlag {
+                let eflag = self.world.mp_objective.flags[1 - (me.team as usize).min(1)];
+                if eflag.state == halo_net::play::objective::FLAG_CARRIED
+                    && (eflag.carrier as usize) < crate::MAX_BIPEDS
+                    && eflag.carrier as usize != seat
+                {
+                    let cpos = self.world.bipeds[eflag.carrier as usize].pos;
+                    let (cdx, cdy, cdz) = (them.pos[0] - cpos[0], them.pos[1] - cpos[1], them.pos[2] - cpos[2]);
+                    if cdx * cdx + cdy * cdy + cdz * cdz <= 16.0 * 16.0 {
+                        score_d2 *= 0.32;
+                    }
+                }
             } else if active_hill.is_some_and(|h| h.contains_point(them.pos)) {
                 score_d2 *= 0.35;
             }
@@ -1065,6 +1077,7 @@ impl<'a> Duel<'a> {
         let flag_blocker = carrying_flag
             .then(|| best_target.filter(|&(_, _, d2, vis)| vis && d2 < 1.35 * 1.35))
             .flatten();
+        let mut support_fighting_threat = false;
         let (move_goal, visible, aim_pos, can_shoot) = if let Some((ti, _, _, _)) = flag_blocker {
             let them = &self.world.bipeds[ti];
             (them.pos, true, them.pos, false)
@@ -1096,8 +1109,16 @@ impl<'a> Duel<'a> {
             }
         } else if let Some((ti, _, d2, vis)) = best_target {
             let them = &self.world.bipeds[ti];
-            // In CTF & KotH, keep moving toward objective goal while shooting unless in immediate CQB (< 4.2 wu)!
-            let push_obj = obj_active && (!vis || (obj_plan.commit_to_goal && d2 > 4.2 * 4.2));
+            // In CTF & KotH, keep moving toward objective goal while shooting unless in immediate CQB (< 4.2 wu),
+            // OR when an escort/base-defender spots a threat to our carrier/base (fight & clear them aggressively!).
+            support_fighting_threat = matches!(
+                obj_plan.role,
+                BotObjectiveRole::CtfEscortCarrier | BotObjectiveRole::CtfDefendHome
+            ) && vis
+                && (obj_plan.priority_enemy == Some(ti) || d2 <= 18.0 * 18.0);
+            let push_obj = obj_active
+                && !support_fighting_threat
+                && (!vis || (obj_plan.commit_to_goal && d2 > 4.2 * 4.2));
             let nav_dst = if push_obj { obj_plan.goal } else { them.pos };
             let g = if vis && !push_obj {
                 them.pos
@@ -1181,13 +1202,19 @@ impl<'a> Duel<'a> {
             } else {
                 (0, 0)
             }
-        } else if can_shoot && obj_active && obj_plan.commit_to_goal && mdist > 1.2 {
+        } else if can_shoot && obj_active && obj_plan.commit_to_goal && !support_fighting_threat && mdist > 1.2 {
             // Move-and-shoot toward objective waypoint projected into our aim frame!
             let lf = (mdx * cy + mdy * sy) / mdist;
             let lr = (mdx * sy - mdy * cy) / mdist;
             ((lf * 114.0).clamp(-114.0, 114.0) as i8, (lr * 105.0).clamp(-105.0, 105.0) as i8)
+        } else if !visible
+            && matches!(obj_plan.role, BotObjectiveRole::CtfEscortCarrier | BotObjectiveRole::CtfDefendHome)
+            && mdist < 1.35
+        {
+            // Hold overwatch / base-guard position crisply instead of orbiting the marker!
+            (0, 0)
         } else {
-            let strafe: i8 = if visible && (adist < 8.0 || target_ban_vi.is_some()) {
+            let strafe: i8 = if visible && (adist < 8.0 || support_fighting_threat || target_ban_vi.is_some()) {
                 if ((tick / 35 + seat as u32) & 1) == 0 { 80 } else { -80 }
             } else {
                 0

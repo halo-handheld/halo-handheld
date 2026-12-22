@@ -1623,8 +1623,20 @@ impl World {
                         }
                     }
                     if obj_plan.priority_enemy == Some(ti) {
-                        // Objective focus-fire: prioritize enemy CTF flag carrier or KotH hill holder!
-                        score -= 18.0;
+                        // Objective focus-fire: prioritize enemy CTF carrier, carrier pursuers/blockers, base campers, or KotH holder!
+                        score -= 24.0;
+                    } else if self.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag {
+                        let eflag = self.mp_objective.flags[1 - (my_team as usize).min(1)];
+                        if eflag.state == halo_net::play::objective::FLAG_CARRIED
+                            && (eflag.carrier as usize) < MAX_BIPEDS
+                            && eflag.carrier as usize != idx
+                        {
+                            let cpos = self.bipeds[eflag.carrier as usize].pos;
+                            if dist_sq_3(tb.pos, cpos) <= 16.0 * 16.0 {
+                                // Actively focus-fire ANY enemy pressing our friendly flag carrier!
+                                score -= 14.0;
+                            }
+                        }
                     } else if self.mp_config.mode == pack_format::campaign::MpMode::KingOfTheHill
                         && self.mp_objective.active_hill(self.script_vm.mission_id).contains_point(tb.pos)
                     {
@@ -2091,13 +2103,23 @@ impl World {
         // Jackals cover/cower at <30% gauntlet shield until >=85% recharged (or flee if shattered at close range)!
         let cover_enter_frac = if actor_kind == ACTOR_ELITE { 0.42f32 } else if actor_kind == ACTOR_JACKAL { 0.30f32 } else { 0.26f32 };
         let cover_emerge_frac = if actor_kind == ACTOR_ELITE { 0.90f32 } else if actor_kind == ACTOR_JACKAL { 0.85f32 } else { 0.70f32 };
-        let obj_skip_cover = is_mp_bot
+        let escort_defending_carrier = is_mp_bot
+            && matches!(
+                obj_plan.role,
+                crate::objective::BotObjectiveRole::CtfEscortCarrier
+                    | crate::objective::BotObjectiveRole::CtfDefendHome
+            )
+            && best_seen.is_some_and(|(ti, d, _)| {
+                obj_plan.priority_enemy == Some(ti) && d <= 20.0 && (my_shield > 0.0 || my_health >= my_max_shield * 0.5)
+            });
+        let obj_skip_cover = (is_mp_bot
             && matches!(
                 obj_plan.role,
                 crate::objective::BotObjectiveRole::CtfCarryHome
                     | crate::objective::BotObjectiveRole::CtfReturnDropped
                     | crate::objective::BotObjectiveRole::KothHoldHill
-            );
+            ))
+            || escort_defending_carrier;
         let press_cqb_finish = obj_skip_cover
             || (actor_kind == ACTOR_SPARTAN_BOT
                 && best_seen.map_or(false, |(ti, d, _)| {
@@ -2578,9 +2600,16 @@ impl World {
                                 } else if obj_plan.commit_to_goal
                                     && dist > 3.8
                                     && dist_sq_3(my_pos, obj_plan.goal) > 1.8 * 1.8
+                                    && !(matches!(
+                                        obj_plan.role,
+                                        BotObjectiveRole::CtfEscortCarrier | BotObjectiveRole::CtfDefendHome
+                                    ) && best_seen.is_some_and(|(ti, d, _)| {
+                                        obj_plan.priority_enemy == Some(ti) && d <= 22.0
+                                    }))
                                 {
-                                    // Pushing active KotH hill, rushing enemy flag, or hunting enemy flag carrier:
-                                    // keep advancing toward the objective along navmesh while engaging visible enemies!
+                                    // Pushing active KotH hill, rushing enemy flag, or catching up to vanguard/intercept point:
+                                    // keep advancing along navmesh while engaging visible enemies (but STOP and fight full-on
+                                    // whenever an escort/defender has visual contact on a carrier/base threat!).
                                     obj_commit_nav = true;
                                     Some(obj_plan.goal)
                                 } else {
@@ -2839,8 +2868,13 @@ impl World {
                 let dx = pk.pos[0] - my_pos[0];
                 let dy = pk.pos[1] - my_pos[1];
                 let d2 = dx * dx + dy * dy;
-                let max_pk_d2 = if obj_plan.commit_to_goal {
-                    3.6 * 3.6 // Only grab powerups right along our objective route!
+                let escort_busy = matches!(
+                    obj_plan.role,
+                    crate::objective::BotObjectiveRole::CtfEscortCarrier
+                        | crate::objective::BotObjectiveRole::CtfDefendHome
+                ) && obj_plan.priority_enemy.is_some();
+                let max_pk_d2 = if obj_plan.commit_to_goal || escort_busy {
+                    3.2 * 3.2 // Only grab powerups right along our objective/support route!
                 } else if is_chill_pk {
                     5.5 * 5.5
                 } else {
@@ -2993,6 +3027,21 @@ impl World {
                         sep_y += (vy / vd) * push * 2.2;
                     }
                 }
+                let friendly_carrier_idx: Option<usize> = if is_mp_bot
+                    && self.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag
+                {
+                    let eflag = self.mp_objective.flags[1 - (my_team as usize).min(1)];
+                    if eflag.state == halo_net::play::objective::FLAG_CARRIED
+                        && (eflag.carrier as usize) < MAX_BIPEDS
+                        && eflag.carrier as usize != idx
+                    {
+                        Some(eflag.carrier as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 for oi in 0..MAX_BIPEDS {
                     if oi == idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
                         continue;
@@ -3012,7 +3061,11 @@ impl World {
                             | pack_format::campaign::WIZARD_MISSION_ID
                             | pack_format::campaign::DAMNATION_MISSION_ID
                     );
-                    let (sep_r, sep_w) = if in_bc_choke {
+                    let is_friendly_carrier = friendly_carrier_idx == Some(oi);
+                    let (sep_r, sep_w) = if is_friendly_carrier && !best_seen.is_some_and(|(_, ed, _)| ed < 3.2) {
+                        // Personal-space right-of-way for our CTF flag carrier so teammates never body-block doors or crowd heels!
+                        if in_bc_choke || is_chill_out { (1.85f32, 1.20f32) } else { (2.75f32, 1.55f32) }
+                    } else if in_bc_choke {
                         // Tight corridor/doorway spacing so teammates file smoothly through Battle Creek base entrances!
                         (0.55f32, 0.28f32)
                     } else if is_chill_out && self.bipeds[oi].team == my_team && is_mp_bot {
@@ -3028,6 +3081,18 @@ impl World {
                         let push = (sep_r - od) / sep_r;
                         sep_x += (ox / od) * push * sep_w;
                         sep_y += (oy / od) * push * sep_w;
+                        // Slide laterally out of the carrier's forward path so they sprint past unimpeded!
+                        if is_friendly_carrier && !in_bc_choke {
+                            let cvel = self.bipeds[oi].vel;
+                            let cv_len = sqrtf_approx(cvel[0] * cvel[0] + cvel[1] * cvel[1]);
+                            if cv_len > 0.45 {
+                                let (fx, fy) = (cvel[0] / cv_len, cvel[1] / cv_len);
+                                let side_dot = ox * (-fy) + oy * fx;
+                                let sgn = if side_dot >= 0.0 { 1.0f32 } else { -1.0f32 };
+                                sep_x += (-fy) * sgn * push * 0.85;
+                                sep_y += fx * sgn * push * 0.85;
+                            }
+                        }
                     }
                 }
                 dx = dx / d + sep_x;
@@ -3060,9 +3125,12 @@ impl World {
                         }
                         let op = self.bipeds[oi].pos;
                         let sep2 = (op[0] - my_pos[0]) * (op[0] - my_pos[0]) + (op[1] - my_pos[1]) * (op[1] - my_pos[1]);
-                        if sep2 < 0.90 * 0.90 {
+                        if sep2 < 0.90 * 0.90 || (friendly_carrier_idx == Some(oi) && sep2 < 1.85 * 1.85) {
                             let od2 = (op[0] - door_x) * (op[0] - door_x) + (op[1] - door_y) * (op[1] - door_y);
-                            if od2 + 0.02 < my_d2 || ((od2 - my_d2).abs() <= 0.02 && oi < idx) {
+                            if friendly_carrier_idx == Some(oi)
+                                || od2 + 0.02 < my_d2
+                                || ((od2 - my_d2).abs() <= 0.02 && oi < idx)
+                            {
                                 yield_for_door = true;
                                 break;
                             }
@@ -3130,6 +3198,24 @@ impl World {
                 self.bipeds[idx].vel[0] *= 0.4;
                 self.bipeds[idx].vel[1] *= 0.4;
                 self.ai[idx].stuck_ticks = 0;
+                // When holding an overwatch / home-base screen with no visible threat yet,
+                // face outward toward the enemy flag / approach lane and scan left-right!
+                if is_mp_bot
+                    && best_seen.is_none()
+                    && matches!(
+                        obj_plan.role,
+                        crate::objective::BotObjectiveRole::CtfEscortCarrier
+                            | crate::objective::BotObjectiveRole::CtfDefendHome
+                    )
+                {
+                    let ebase = self.mp_objective.flags[1 - (my_team as usize).min(1)].base_pos;
+                    let base_yaw = lib_atan2(ebase[1] - my_pos[1], ebase[0] - my_pos[0]);
+                    let sweep = sim_sin_cos((self.tick_count as f32) * 0.055 + (idx as f32) * 1.7).0 * 0.85;
+                    let want_yaw = wrap_angle_pi(base_yaw + sweep);
+                    let dyaw = wrap_angle_pi(want_yaw - self.bipeds[idx].yaw);
+                    let max_turn = 0.22 * (dt_scale as f32);
+                    self.bipeds[idx].yaw = wrap_angle_pi(self.bipeds[idx].yaw + dyaw.clamp(-max_turn, max_turn));
+                }
             }
         }
         self.ai[idx].prev_pos = my_pos;
