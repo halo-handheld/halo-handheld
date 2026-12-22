@@ -14468,4 +14468,38 @@ mod tier2_opence_parity_tests {
             );
         }
     }
+
+    #[test]
+    fn all_cooked_sound_banks_fit_psp_audio_bank_cap() {
+        extern crate std;
+        let Some(root) = std::env::var_os("HALO_TEST_PACKS") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let maps = ["beavercreek", "bloodgulch", "hangemhigh", "chillout", "wizard", "damnation"];
+        for code in maps {
+            let p = root.join(code).join("sounds.hbnk");
+            if !p.exists() {
+                continue;
+            }
+            let data = std::fs::read(&p).expect("read sounds.hbnk");
+            assert!(
+                data.len() <= pack_format::SOUND_BANK_MAX_BYTES,
+                "{code}/sounds.hbnk ({} B) exceeds PSP SOUND_BANK_MAX_BYTES ({} B)!",
+                data.len(),
+                pack_format::SOUND_BANK_MAX_BYTES
+            );
+            let (_hdr, entries) = pack_format::parse_sound_bank(&data)
+                .expect("valid HBNK sound bank");
+            assert!(
+                entries.len() >= 60,
+                "{code}/sounds.hbnk must contain all MP weapon/announcer/SFX entries (got {})",
+                entries.len()
+            );
+            assert!(
+                entries.iter().any(|e| e.sound_id == pack_format::SoundId::AssaultRifleFire as u16),
+                "{code}/sounds.hbnk must include AssaultRifleFire"
+            );
+        }
+    }
 }

@@ -1227,11 +1227,11 @@ pub fn update_vehicle_engine(
             _ => continue,
         };
         let (gain, pan) = if player_veh == Some(vi) {
-            // Player inside Warthog/Ghost: rich centered stereo engine roar!
+            // Player inside Warthog/Ghost/Banshee/Scorpion: rich centered stereo engine roar!
             (0.68 + v.engine_rpm * 0.24, 0.0)
         } else {
             let (min_d, max_d) = sid.default_range();
-            let (g, p) = compute_spatial_gain_pan(v.pos, listener_pos, listener_right, min_d, max_d, false, 0.80);
+            let (g, p) = compute_spatial_gain_pan(listener_pos, listener_right, v.pos, min_d, max_d, false, 0.80);
             (g * (0.55 + v.engine_rpm * 0.45), p)
         };
         if gain <= 0.02 {

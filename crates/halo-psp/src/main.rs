@@ -1509,7 +1509,11 @@ unsafe fn psp_main_inner() {
     let mut controls_cfg = load_controls_bin();
     apply_controls_to_world(world, &controls_cfg);
 
-    let audio_bank_cap = 960 * 1024;
+    let audio_bank_cap = if boot_mem.full_40mb {
+        pack_format::SOUND_BANK_MAX_BYTES
+    } else {
+        1408 * 1024
+    };
     let audio_bank_ptr = boot_mem
         .mission_arena
         .alloc_aligned(audio_bank_cap, 16)

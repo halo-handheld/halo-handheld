@@ -1759,6 +1759,10 @@ impl SoundClass {
     }
 }
 
+/// Maximum resident `sounds.hbnk` size guaranteed to fit in the PSP `mission_arena` audio slab (`1.75 MiB`).
+/// Shared between `halo-cook` (hard cap at cook time) and `halo-psp` (`audio_bank_cap`) so a map bank can never silently fail to load.
+pub const SOUND_BANK_MAX_BYTES: usize = 1792 * 1024;
+
 /// Header at offset 0 of `sounds.hbnk` (24 bytes, 4-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

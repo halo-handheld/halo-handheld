@@ -15,6 +15,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 *Target next cut: `ALPHA 1.2.0` (`SIMULATION_REVISION = 18`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
 
 ### Bug fixes:
+- Fixed all 6 multiplayer maps (`bloodgulch`, `beavercreek`, `hangemhigh`, `chillout`, `wizard`, `damnation`) silently failing to load `sounds.hbnk` on PSP/PPSSPP because the Wave 3/4 announcer & heavy-vehicle sound additions grew MP sound banks to `1,148–1,190 KB` while `audio_bank_cap` was still `960 KB` — raised the shared `SOUND_BANK_MAX_BYTES` limit to `1,792 KB` (`1.75 MiB`), enforced it at cook time in `halo-cook`, and fixed scrambled spatial `compute_spatial_gain_pan` arguments for external vehicle engine audio in `audio.rs`.
 - **Online vs Offline Multiplayer Parity Audit (Zero Wire Changes):**
   - Fixed optical weapon scoping (`Pistol 2x`, `Sniper 2x/10x`, `Rocket 2x`) being completely non-functional in Online Multiplayer — `[SELECT]` tap now toggles zoom stages with authentic Halo CE FOV, scope vignette/HUD, FP weapon hide, long-range hover nametags, zero-drift zoomed look prediction on guests, and Offline-identical descope rules (death, swap, reload, melee, flag carry, non-handheld vehicle seat).
   - Fixed vehicle engine audio (`audio::update_vehicle_engine`) being permanently muted during Online Multiplayer matches (Warthog, Ghost, Banshee, and Scorpion engines now roar live online identically to Local Practice).

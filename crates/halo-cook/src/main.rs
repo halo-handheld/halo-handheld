@@ -465,6 +465,15 @@ fn main() {
             process::exit(1);
         });
         let bank_path = Path::new(&dir).join("sounds.hbnk");
+        if cooked_audio.bank_bytes.len() > pack_format::SOUND_BANK_MAX_BYTES {
+            eprintln!(
+                "ERROR: cooked {} ({} B) exceeds PSP SOUND_BANK_MAX_BYTES ({} B) — sound bank would fail to load on PSP!",
+                bank_path.display(),
+                cooked_audio.bank_bytes.len(),
+                pack_format::SOUND_BANK_MAX_BYTES,
+            );
+            process::exit(1);
+        }
         fs::write(&bank_path, &cooked_audio.bank_bytes).unwrap();
         for st in &cooked_audio.streams {
             let sp = Path::new(&dir).join(&st.filename);
