@@ -7139,6 +7139,8 @@ impl World {
             self.respawn_timer = 0;
             self.last_damage_ticks = 0;
             self.pending_death_revert = false;
+            self.audio_queue.shield_low_timer = 0;
+            self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
         }
 
         for bi in 0..MAX_BIPEDS {

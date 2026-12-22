@@ -995,6 +995,7 @@ impl World {
         }
         if let Some((vi, _)) = best {
             let max_s = self.vehicles[vi].max_seats();
+            let carrying_flag = self.mp_objective.is_carrying_flag(bi).is_some();
             let pref: [usize; 3] = if self.vehicles[vi].kind == VehicleKind::Warthog {
                 let v = self.vehicles[vi];
                 let (sy, cy) = sim_sin_cos(v.yaw);
@@ -1002,7 +1003,9 @@ impl World {
                 let ry = bpos[1] - v.pos[1];
                 let fwd_d = rx * cy + ry * sy;
                 let right_d = rx * sy - ry * cy;
-                if v.seats[0] >= 0 && fwd_d < -0.55 {
+                if carrying_flag && v.seats[0] >= 0 && v.seats[2] < 0 {
+                    [2, 0, 1] // Halo CE CTF Warthog run: flag carrier hops straight into Passenger seat!
+                } else if v.seats[0] >= 0 && fwd_d < -0.55 {
                     [1, 0, 2] // Strictly behind rear turret -> Gunner first
                 } else if right_d > 0.35 && v.seats[0] >= 0 {
                     [2, 0, 1] // Right side while driver occupied -> Passenger
@@ -1773,6 +1776,17 @@ impl World {
 
     /// Apply authoritative `ArenaVehicles` snapshot to a dedicated client replica world.
     pub fn restore_arena_vehicles(&mut self, snap: &halo_net::play::vehicles::ArenaVehicles) {
+        self.restore_arena_vehicles_with_col(snap, CollisionWorld::EMPTY);
+    }
+
+    /// Collision-aware `ArenaVehicles` snapshot restore: pins Ghost hover shadows & antigravity glows
+    /// onto real terrain even mid-jump over hills, drives Ghost boost thruster flares/trails from
+    /// wire `engine_rpm`, and plays vehicle enter/exit/fire/explosion audio & VFX identically to offline!
+    pub fn restore_arena_vehicles_with_col(
+        &mut self,
+        snap: &halo_net::play::vehicles::ArenaVehicles,
+        col: CollisionWorld<'_>,
+    ) {
         use halo_net::play::vehicles::{
             ARENA_VEHICLES, EMPTY_SEAT, KIND_BANSHEE, KIND_GHOST, KIND_SCORPION,
         };
@@ -1780,6 +1794,7 @@ impl World {
             let prev_active = self.vehicles[i].active;
             let prev_kind = self.vehicles[i].kind;
             let prev_pos = self.vehicles[i].com_world();
+            let prev_drv = if prev_active { self.vehicles[i].seats[0] } else { -1 };
             let prev_firing = prev_active && self.vehicles[i].fire_cooldown > 0;
             let prev_boost = if prev_active { self.vehicles[i].boost_cooldown } else { 0 };
             let Some(sv) = snap.0[i] else {
@@ -1832,18 +1847,44 @@ impl World {
             v.engine_rpm = sv.engine_rpm as f32 / 255.0;
             v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
             v.fire_cooldown = if sv.firing { 2 } else { 0 };
-            v.boost_cooldown = if prev_active && prev_kind == kind {
+            let ghost_boost = kind == VehicleKind::Ghost && v.seats[0] >= 0 && v.engine_rpm >= 0.90;
+            v.boost_cooldown = if ghost_boost {
+                4
+            } else if prev_active && prev_kind == kind {
                 prev_boost.saturating_sub(2)
             } else {
                 0
             };
+            v.drive_speed = if kind == VehicleKind::Ghost {
+                if ghost_boost {
+                    1.35
+                } else {
+                    (v.speed_wu() / 7.4).clamp(0.0, 1.0)
+                }
+            } else {
+                v.speed_wu()
+            };
             v.on_ground = kind != VehicleKind::Banshee || sv.pos[2] < 1.2;
             v.ground_z = if kind == VehicleKind::Ghost {
                 let occupied = v.seats[0] >= 0;
-                sv.pos[2] - if occupied { 0.56 } else { 0.26 }
+                let fallback_gz = sv.pos[2] - if occupied { 0.56 } else { 0.26 };
+                if !col.tris.is_empty() {
+                    raycast_world([sv.pos[0], sv.pos[1], sv.pos[2] + 0.35], [0.0, 0.0, -1.0], 4.8, col.without_props())
+                        .map_or(fallback_gz, |h| h.point[2])
+                } else {
+                    fallback_gz
+                }
             } else {
                 sv.pos[2]
             };
+            let new_drv = v.seats[0];
+            if prev_active && prev_kind == kind && matches!(kind, VehicleKind::Warthog | VehicleKind::Scorpion) {
+                if prev_drv < 0 && new_drv >= 0 {
+                    self.audio_queue.push_3d(pack_format::SoundId::WarthogEnter, sv.pos, 0.90);
+                } else if prev_drv >= 0 && new_drv < 0 {
+                    self.audio_queue.push_3d(pack_format::SoundId::WarthogExit, sv.pos, 0.85);
+                }
+            }
 
             if sv.firing && !prev_firing {
                 match kind {
@@ -1853,10 +1894,8 @@ impl World {
                         self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
                     }
                     VehicleKind::Scorpion => {
-                        v.boost_cooldown = 105; // 3.5s 90mm tank cannon reload indicator on client HUD
-                        let pivot = v.local_to_world([-0.70, 0.0, 1.25]);
-                        self.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, pivot, 0.98);
-                        self.spawn_particle(pivot, [0.0, 0.0, 0.25], 0xF058_B8FF, 0.28, 8);
+                        // Scorpion 90mm Cannon vs Coaxial 7.62mm MG SFX/reload bar are disambiguated
+                        // cleanly from newly spawned `Rocket` vs `Bullet` projectiles in `projectiles::restore_arena`.
                     }
                     _ => {
                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.85);
@@ -2743,7 +2782,8 @@ impl World {
             let target_rpm = if boosting {
                 1.0
             } else {
-                (0.26 + (spd / 7.4).clamp(0.0, 1.0) * 0.60 + throttle_mag * 0.14).clamp(0.24, 1.0)
+                // Keep normal cruise RPM <= 0.84 so online clients cleanly distinguish boost surge (`>= 0.90`)!
+                (0.26 + (spd / 7.4).clamp(0.0, 1.0) * 0.48 + throttle_mag * 0.10).clamp(0.24, 0.84)
             };
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.22;
             // Nose lifts slightly upward when accelerating/boosting (iconic Halo Ghost hover stance!)
@@ -2879,7 +2919,9 @@ impl World {
                     if was_alive && self.bipeds[bi].health <= 0.0 {
                         let killer = drv.unwrap_or(self.player_index);
                         self.bipeds[bi].last_hit_flags |= halo_net::play::KILL_FLAG_SPLATTER;
+                        self.launch_explosive_death(bi, v.pos, 0.85, 1.15);
                         self.record_kill_and_blood(killer, bi, col);
+                        self.audio_queue.push_3d(pack_format::SoundId::WarthogImpact, v.pos, 0.88);
                     }
                     self.spawn_particle(self.bipeds[bi].pos, [0.0, 0.0, 1.4], 0xFF40_40FF, 0.08, 8);
                 }

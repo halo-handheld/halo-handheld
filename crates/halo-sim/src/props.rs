@@ -175,7 +175,7 @@ pub(crate) fn pickup_sound(queue: &mut crate::audio::AudioQueue, kind: u8) {
     match kind {
         1 => queue.push_2d(SoundId::HealthPackPickup, 0.85),
         2 => queue.push_2d(SoundId::OvershieldPickup, 0.98),
-        4 => queue.push_2d(SoundId::FragThrow, 0.4),
+        4 | 6 => queue.push_2d(SoundId::FragThrow, 0.4),
         7 => queue.push_2d(SoundId::ActiveCamoPickup, 0.95),
         _ => {}
     }

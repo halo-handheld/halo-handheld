@@ -1001,6 +1001,28 @@ impl World {
                         self.mp_winner = 0;
                     } else if self.mp_objective.ctf_scores[1] >= limit {
                         self.mp_winner = 1;
+                    } else if !first {
+                        // Retail Halo CE (`ctf_flag_failure_sound` in `game_engine_ctf.c:635`):
+                        // mirror offline "YOUR FLAG MUST BE AT BASE TO SCORE!" banner + 4s buzzer on online clients!
+                        let pi = self.player_index;
+                        if pi < MAX_BIPEDS && self.bipeds[pi].active && self.bipeds[pi].health > 0.0 {
+                            let my_team = (self.bipeds[pi].team as usize).min(1);
+                            let enemy_ft = 1 - my_team;
+                            if self.mp_objective.flags[enemy_ft].state == FLAG_CARRIED
+                                && self.mp_objective.flags[enemy_ft].carrier as usize == pi
+                                && self.mp_objective.flags[my_team].state != FLAG_AT_BASE
+                                && self.mp_objective.flag_failure_cd == 0
+                            {
+                                let home = self.mp_objective.flags[my_team].base_pos;
+                                let p = self.bipeds[pi].pos;
+                                let (dx, dy) = (p[0] - home[0], p[1] - home[1]);
+                                if dx * dx + dy * dy < 1.85 * 1.85 && (p[2] - home[2]).abs() < 1.80 {
+                                    self.mp_objective.flag_failure_cd = 120;
+                                    self.mp_objective.set_banner(OBJ_BANNER_FLAG_MUST_BE_AT_BASE);
+                                    self.audio_queue.push_2d(SoundId::AnnFlagDropped, 0.88);
+                                }
+                            }
+                        }
                     }
                 }
             }

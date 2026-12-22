@@ -946,6 +946,9 @@ impl<'a> Duel<'a> {
         if seat >= self.player_count {
             return;
         }
+        let glass = self.world.broken_glass;
+        let col = self.col.with_broken_glass(&glass[..self.world.broken_glass_count as usize]);
+        self.world.drop_carried_flag(seat, Some(col));
         self.world.clear_biped_vehicle_seats(seat);
         self.active_mask &= !(1 << seat);
         self.bot_mask &= !(1 << seat);
@@ -1015,6 +1018,10 @@ impl<'a> Duel<'a> {
         if self.server_seed.is_some() {
             self.server_seed = Some(seed);
         }
+        // Drop any carried CTF flag at the outgoing bot/seat's actual position before spawning the JIP human!
+        let glass = self.world.broken_glass;
+        let col = self.col.with_broken_glass(&glass[..self.world.broken_glass_count as usize]);
+        self.world.drop_carried_flag(seat, Some(col));
         self.world.clear_biped_vehicle_seats(seat);
         let cap = pack_format::campaign::MP_COLOR_COUNT as u8;
         let hcap = pack_format::campaign::HELMET_COUNT as u8;
@@ -1215,21 +1222,291 @@ impl<'a> Duel<'a> {
         }
         use crate::objective::BotObjectiveRole;
         let carrying_flag = self.world.mp_objective.is_carrying_flag(seat).is_some();
+        let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
+        let other_w = me.weapons[1 - (me.active_weapon as usize).min(1)];
+        let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
+        let other_has_ammo = other_w.mag_ammo > 0 || other_w.reserve_ammo > 0;
+        let my_tier = crate::ai::mp_weapon_tier(cur_w.kind as u8);
+
+        // 0. Seated vehicle AI parity (Warthog Gunner aims/fires LAAG with Banshee lead; dismounts cleanly
+        //    if driver leaves/dies or is hostile; never hogs empty/non-gunner seats away from humans!).
+        if let Some((vi, role)) = self.world.biped_vehicle(seat) {
+            let v = &self.world.vehicles[vi];
+            let drv = v.seats[0];
+            let allied_driver = drv >= 0
+                && (drv as usize) < self.player_count
+                && (self.active_mask & (1 << drv as usize)) != 0
+                && self.world.bipeds[drv as usize].active
+                && self.world.bipeds[drv as usize].health > 0.0
+                && mode.is_team()
+                && self.world.bipeds[drv as usize].team == me.team;
+            if role == crate::vehicle::SeatRole::Gunner
+                && v.kind == crate::vehicle::VehicleKind::Warthog
+                && allied_driver
+            {
+                if let Some((ti, _, _, vis)) = best_target {
+                    if vis {
+                        let t_veh = self.world.biped_vehicle(ti).map(|(bvi, _)| bvi);
+                        let mut tpos = t_veh.map_or(self.world.bipeds[ti].eye_pos(), |bvi| {
+                            self.world.vehicles[bvi].com_world()
+                        });
+                        let raw_dx = tpos[0] - me.pos[0];
+                        let raw_dy = tpos[1] - me.pos[1];
+                        let raw_dz = tpos[2] - (me.pos[2] + 0.35);
+                        let raw_d = crate::sqrtf_approx(raw_dx * raw_dx + raw_dy * raw_dy + raw_dz * raw_dz).max(0.1);
+                        if let Some(bvi) = t_veh {
+                            let vv = self.world.vehicles[bvi].vel;
+                            let t_lead = (raw_d / 24.0).clamp(0.0, 0.85) * 0.72;
+                            tpos = [tpos[0] + vv[0] * t_lead, tpos[1] + vv[1] * t_lead, tpos[2] + vv[2] * t_lead];
+                        }
+                        let gdx = tpos[0] - me.pos[0];
+                        let gdy = tpos[1] - me.pos[1];
+                        let gdz = tpos[2] - (me.pos[2] + 0.35);
+                        let gdist_xy = crate::sqrtf_approx(gdx * gdx + gdy * gdy).max(0.01);
+                        let mut g_ang = crate::lib_atan2(gdy, gdx) - me.yaw;
+                        while g_ang > core::f32::consts::PI { g_ang -= core::f32::consts::TAU; }
+                        while g_ang < -core::f32::consts::PI { g_ang += core::f32::consts::TAU; }
+                        let g_pitch = crate::lib_atan2(gdz, gdist_xy) - me.pitch;
+                        let max_r = if t_veh.is_some() { 38.0f32 } else { 24.0f32 };
+                        let burst = (tick + seat as u32 * 5) % 24 < 12;
+                        return Movement {
+                            yaw: (g_ang * 850.0).clamp(-96.0, 96.0) as i8,
+                            pitch: (g_pitch * 900.0).clamp(-80.0, 80.0) as i8,
+                            fire: burst && g_ang.abs() < 0.25 && g_pitch.abs() < 0.30 && raw_d < max_r,
+                            ..Movement::default()
+                        };
+                    }
+                }
+                return Movement::default();
+            }
+            return Movement { use_action: true, ..Movement::default() };
+        }
+
         let flag_blocker = carrying_flag
             .then(|| best_target.filter(|&(_, _, d2, vis)| vis && d2 < 1.35 * 1.35))
             .flatten();
         let tps = &self.world.teleporters[..(self.world.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
+        let mission_id = self.world.script_vm.mission_id;
+        let is_bc = mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+        let route_mp_goal = |from: [f32; 3], goal: [f32; 3], cache: &mut i16| -> [f32; 3] {
+            if !nav.is_empty() {
+                crate::ai::compute_nav_waypoint_full(from, goal, nav, &[], tps, cache, col)
+            } else if is_bc {
+                crate::ai::route_battlecreek_waypoint(from, goal)
+            } else {
+                goal
+            }
+        };
+
+        let obj_no_detour = carrying_flag
+            || matches!(
+                obj_plan.role,
+                BotObjectiveRole::CtfCarryHome
+                    | BotObjectiveRole::CtfReturnDropped
+                    | BotObjectiveRole::KothHoldHill
+            );
+        let escort_busy = matches!(
+            obj_plan.role,
+            BotObjectiveRole::CtfEscortCarrier | BotObjectiveRole::CtfDefendHome
+        ) && obj_plan.priority_enemy.is_some();
+
+        // 1. Incoming speeding hostile vehicle evasion (Warthog/Ghost/Scorpion dodge + jump, parity with offline `ai.rs`)
+        let mut dodge_goal: Option<[f32; 3]> = None;
+        let mut dodge_jump = false;
+        for v in &self.world.vehicles {
+            if !v.active
+                || matches!(
+                    v.kind,
+                    crate::vehicle::VehicleKind::Pelican | crate::vehicle::VehicleKind::CovenantDropship
+                )
+            {
+                continue;
+            }
+            let drv = v.seats[0];
+            if drv >= 0
+                && (drv as usize) < self.player_count
+                && mode.is_team()
+                && self.world.bipeds[drv as usize].team == me.team
+            {
+                continue;
+            }
+            let vspd = crate::sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
+            if vspd < 1.8 {
+                continue;
+            }
+            let (rx, ry, rz) = (me.pos[0] - v.pos[0], me.pos[1] - v.pos[1], me.pos[2] - v.pos[2]);
+            let dist = crate::sqrtf_approx(rx * rx + ry * ry);
+            if dist < 0.3 || dist > 13.5 || rz.abs() > 2.4 {
+                continue;
+            }
+            let (vx_u, vy_u) = (v.vel[0] / vspd, v.vel[1] / vspd);
+            let fwd_proj = rx * vx_u + ry * vy_u;
+            let lat_off = rx * (-vy_u) + ry * vx_u;
+            if fwd_proj > -0.4 && lat_off.abs() < 3.0 {
+                let side_sign = if lat_off >= 0.0 { 1.0f32 } else { -1.0f32 };
+                dodge_goal = Some([
+                    me.pos[0] + (-vy_u * side_sign) * 4.5,
+                    me.pos[1] + (vx_u * side_sign) * 4.5,
+                    me.pos[2],
+                ]);
+                dodge_jump = dist < 6.5 && me.on_ground;
+                break;
+            }
+        }
+
+        // 2. Allied human Warthog Gunner boarding on Blood Gulch team modes (parity with offline `ai.rs` 4B)
+        let mut hog_board_goal: Option<[f32; 3]> = None;
+        let mut want_board_hog = false;
+        if !obj_no_detour
+            && dodge_goal.is_none()
+            && mode.is_team()
+            && mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+        {
+            let mut best_hog: Option<([f32; 3], f32)> = None;
+            for v in &self.world.vehicles {
+                if !v.active
+                    || v.kind != crate::vehicle::VehicleKind::Warthog
+                    || v.health < 110.0
+                    || v.is_flipped()
+                    || v.seats[1] >= 0
+                {
+                    continue;
+                }
+                let drv = v.seats[0];
+                if drv >= 0
+                    && (drv as usize) < self.player_count
+                    && (self.bot_mask & (1 << drv as usize)) == 0
+                    && self.world.bipeds[drv as usize].team == me.team
+                {
+                    let (dx, dy, dz) = (v.pos[0] - me.pos[0], v.pos[1] - me.pos[1], v.pos[2] - me.pos[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < 12.5 * 12.5 && best_hog.map_or(true, |(_, bd)| d2 < bd) {
+                        best_hog = Some((v.pos, d2));
+                    }
+                }
+            }
+            if let Some((vp, d2)) = best_hog {
+                hog_board_goal = Some(vp);
+                if d2 <= 2.65 * 2.65 {
+                    want_board_hog = true;
+                }
+            }
+        }
+
+        // 3. Floor Weapon / Overshield / Active Camo / Health Pack seeking & authoritative `[USE]` weapon swap
+        //    (parity with offline `ai.rs` §9 — uses the exact same `Items::step` rules as humans!).
+        let mut want_pickup_use = false;
+        if !carrying_flag && !obj_no_detour && !want_board_hog {
+            if let Some(pid) = self.humans[seat].pickup.prompt {
+                let pk = self.world.pickups[pid as usize];
+                if pk.active && pk.is_weapon {
+                    let pt = crate::ai::mp_weapon_tier(pk.subtype);
+                    let pk_has_ammo = pk.ammo_loaded > 0 || pk.ammo_reserve > 0;
+                    if pk_has_ammo && (pt > my_tier || (out_of_ammo && !other_has_ammo)) {
+                        want_pickup_use = true;
+                    }
+                }
+            }
+        }
+        let mut pickup_goal: Option<[f32; 3]> = None;
+        let enemy_very_close = best_target.is_some_and(|(_, _, d2, vis)| vis && d2 < 5.5 * 5.5);
+        if !carrying_flag
+            && !obj_no_detour
+            && dodge_goal.is_none()
+            && hog_board_goal.is_none()
+            && !enemy_very_close
+            && !want_pickup_use
+        {
+            use pack_format::prop_pack::{
+                EQIP_SUB_ACTIVE_CAMO, EQIP_SUB_HEALTH_PACK, EQIP_SUB_OVERSHIELD,
+            };
+            let is_tight_indoor = matches!(
+                mission_id,
+                pack_format::campaign::CHILL_OUT_MISSION_ID
+                    | pack_format::campaign::WIZARD_MISSION_ID
+                    | pack_format::campaign::DAMNATION_MISSION_ID
+            );
+            let max_pk_dz = if is_tight_indoor { 0.55f32 } else { 1.8f32 };
+            let max_pk_d2 = if obj_plan.commit_to_goal || escort_busy {
+                3.2 * 3.2
+            } else if is_tight_indoor {
+                5.5 * 5.5
+            } else {
+                11.0 * 11.0
+            };
+            let mut best_pk: Option<([f32; 3], f32, u8)> = None;
+            for pid in self.items.ids() {
+                let pk = self.world.pickups[pid];
+                if !pk.active || pk.respawn_ticks > 0 {
+                    continue;
+                }
+                if (pk.pos[2] - me.pos[2]).abs() > max_pk_dz {
+                    continue;
+                }
+                let (dx, dy) = (pk.pos[0] - me.pos[0], pk.pos[1] - me.pos[1]);
+                let d2 = dx * dx + dy * dy;
+                if d2 > max_pk_d2 {
+                    continue;
+                }
+                let prio: u8 = if pk.is_weapon {
+                    if !crate::props::can_swap(me, &pk) || (pk.ammo_loaded == 0 && pk.ammo_reserve == 0) {
+                        0
+                    } else {
+                        let pt = crate::ai::mp_weapon_tier(pk.subtype);
+                        if pt > my_tier {
+                            pt
+                        } else if out_of_ammo && !other_has_ammo {
+                            3
+                        } else {
+                            0
+                        }
+                    }
+                } else if pk.subtype == EQIP_SUB_OVERSHIELD && me.max_shield > 0.0 && me.shield <= me.max_shield + 1.0 {
+                    5
+                } else if pk.subtype == EQIP_SUB_ACTIVE_CAMO && me.active_camo_ticks == 0 {
+                    5
+                } else if pk.subtype == EQIP_SUB_HEALTH_PACK && me.health < 55.0 {
+                    4
+                } else {
+                    0
+                };
+                if prio == 0 {
+                    continue;
+                }
+                if collision::check_wall_segment(me.pos, pk.pos, col).is_some() {
+                    continue;
+                }
+                if best_pk.map_or(true, |(_, bd2, bp)| prio > bp || (prio == bp && d2 < bd2)) {
+                    best_pk = Some((pk.pos, d2, prio));
+                }
+            }
+            if let Some((ppos, _, _)) = best_pk {
+                pickup_goal = Some(ppos);
+            }
+        }
+
         let mut support_fighting_threat = false;
-        let (move_goal, visible, aim_pos, can_shoot) = if let Some((ti, _, _, _)) = flag_blocker {
+        let (move_goal, visible, aim_pos, can_shoot) = if let Some(dg) = dodge_goal {
+            if let Some((ti, _, _, vis)) = best_target {
+                let them = &self.world.bipeds[ti];
+                (dg, vis, if vis { them.pos } else { dg }, vis)
+            } else {
+                (dg, false, dg, false)
+            }
+        } else if let Some(hg) = hog_board_goal {
+            let g = route_mp_goal(me.pos, hg, cache);
+            if let Some((ti, _, _, vis)) = best_target {
+                let them = &self.world.bipeds[ti];
+                (g, vis, if vis { them.pos } else { hg }, vis)
+            } else {
+                (g, false, hg, false)
+            }
+        } else if let Some((ti, _, _, _)) = flag_blocker {
             let them = &self.world.bipeds[ti];
             (them.pos, true, them.pos, false)
         } else if carrying_flag || obj_plan.role == BotObjectiveRole::CtfReturnDropped {
             let og = obj_plan.goal;
-            let g = if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_full(me.pos, og, nav, &[], tps, cache, col)
-            } else {
-                og
-            };
+            let g = route_mp_goal(me.pos, og, cache);
             if let Some((ti, _, _, vis)) = best_target {
                 let them = &self.world.bipeds[ti];
                 if !carrying_flag && vis {
@@ -1249,6 +1526,14 @@ impl<'a> Duel<'a> {
             } else {
                 (g, false, g, false)
             }
+        } else if let Some(pg) = pickup_goal {
+            let g = route_mp_goal(me.pos, pg, cache);
+            if let Some((ti, _, _, vis)) = best_target {
+                let them = &self.world.bipeds[ti];
+                (g, vis, if vis { them.pos } else { g }, vis)
+            } else {
+                (g, false, g, false)
+            }
         } else if let Some((ti, _, d2, vis)) = best_target {
             let them = &self.world.bipeds[ti];
             // In CTF & KotH, keep moving toward objective goal while shooting unless in immediate CQB (< 4.2 wu),
@@ -1264,20 +1549,18 @@ impl<'a> Duel<'a> {
             let nav_dst = if push_obj { obj_plan.goal } else { them.pos };
             let g = if vis && !push_obj {
                 them.pos
-            } else if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_full(me.pos, nav_dst, nav, &[], tps, cache, col)
             } else {
-                nav_dst
+                route_mp_goal(me.pos, nav_dst, cache)
             };
             (g, vis, them.pos, vis)
         } else if obj_active {
             let og = obj_plan.goal;
-            let g = if !nav.is_empty() {
-                crate::ai::compute_nav_waypoint_full(me.pos, og, nav, &[], tps, cache, col)
-            } else {
-                og
-            };
+            let g = route_mp_goal(me.pos, og, cache);
             (g, false, og, false)
+        } else if let Some(cp) = crate::ai::mp_control_point(mission_id, ((tick / 210) as usize + seat * 3) as u8) {
+            // Slayer patrol when all opponents are currently respawning (parity with offline `ai.rs`)!
+            let g = route_mp_goal(me.pos, cp, cache);
+            (g, false, g, false)
         } else {
             return Movement::default();
         };
@@ -1285,7 +1568,6 @@ impl<'a> Duel<'a> {
         // Decouple aim direction (aim at visible threat when shooting, else look along movement route)
         // from movement stick (`forward`/`right` projected into facing frame) so bots can push onto
         // hills and flags while accurately shooting enemies (including airborne Banshees with lead!).
-        let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
         let target_ban_vi = best_target.and_then(|(ti, _, _, vis)| {
             if !vis {
                 return None;
@@ -1330,7 +1612,15 @@ impl<'a> Duel<'a> {
         let mdy = move_goal[1] - me.pos[1];
         let mdist = crate::sqrtf_approx(mdx * mdx + mdy * mdy).max(0.01);
         let (sy, cy) = crate::sim_sin_cos(me.yaw);
-        let (fwd_stick, right_stick) = if obj_plan.role == BotObjectiveRole::KothHoldHill {
+        let force_project_goal = dodge_goal.is_some() || hog_board_goal.is_some() || pickup_goal.is_some();
+        let (mut fwd_stick, mut right_stick) = if me.on_ladder {
+            // Actively climb ladders smoothly when touching climbable surfaces (parity with offline `ai.rs`)!
+            (if move_goal[2] >= me.pos[2] - 0.15 { 112i8 } else { -96i8 }, 0i8)
+        } else if force_project_goal && mdist > 0.35 {
+            let lf = (mdx * cy + mdy * sy) / mdist;
+            let lr = (mdx * sy - mdy * cy) / mdist;
+            ((lf * 118.0).clamp(-118.0, 118.0) as i8, (lr * 118.0).clamp(-118.0, 118.0) as i8)
+        } else if obj_plan.role == BotObjectiveRole::KothHoldHill {
             // Hold ground inside the active KotH hill: gently strafe only if it keeps us inside the hill!
             let s_dir = if ((tick / 32 + seat as u32) & 1) == 0 { 1.0f32 } else { -1.0f32 };
             let probe = [me.pos[0] + sy * s_dir * 0.85, me.pos[1] - cy * s_dir * 0.85];
@@ -1370,7 +1660,162 @@ impl<'a> Duel<'a> {
             };
             (fwd, strafe)
         };
-        let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
+
+        // CTF friendly flag-carrier right-of-way: sidestep out of the carrier's lane so teammates never body-block!
+        if mode == MpMode::CaptureTheFlag && !carrying_flag && !(visible && adist < 3.2) {
+            let eflag = self.world.mp_objective.flags[1 - (me.team as usize).min(1)];
+            if eflag.state == halo_net::play::objective::FLAG_CARRIED
+                && (eflag.carrier as usize) < self.player_count
+                && eflag.carrier as usize != seat
+            {
+                let cb = &self.world.bipeds[eflag.carrier as usize];
+                if cb.active && cb.health > 0.0 && (me.pos[2] - cb.pos[2]).abs() < 1.35 {
+                    let (ox, oy) = (me.pos[0] - cb.pos[0], me.pos[1] - cb.pos[1]);
+                    let od2 = ox * ox + oy * oy;
+                    if od2 > 1e-4 && od2 < 2.1 * 2.1 {
+                        let od = crate::sqrtf_approx(od2);
+                        let (ux, uy) = (ox / od, oy / od);
+                        let lf = ux * cy + uy * sy;
+                        let lr = ux * sy - uy * cy;
+                        fwd_stick = ((fwd_stick as f32) * 0.35 + lf * 95.0).clamp(-110.0, 110.0) as i8;
+                        right_stick = ((right_stick as f32) * 0.35 + lr * 105.0).clamp(-110.0, 110.0) as i8;
+                    }
+                }
+            }
+        }
+
+        // Wall/corner stuck recovery (parity with offline `ai.rs`): sidestep, jump, and refresh nav node when stalled.
+        let mut stuck_jump = false;
+        if !visible
+            && me.on_ground
+            && !me.on_ladder
+            && fwd_stick.abs() > 40
+            && (me.vel[0] * me.vel[0] + me.vel[1] * me.vel[1]) < 0.20
+            && tick > 10
+        {
+            right_stick = if ((tick / 16 + seat as u32) & 1) == 0 { 96 } else { -96 };
+            stuck_jump = (tick % 18) == 0;
+            if (tick % 16) == 0 {
+                *cache = -1;
+            }
+        }
+
+        // Bottomless-chasm cliff guard (parity with offline `ai.rs`): never let online `--bot-backfill`
+        // bots strafe or walk off Damnation's hydro chasm into the void!
+        if me.on_ground && !me.on_ladder && !col.tris.is_empty() && (fwd_stick != 0 || right_stick != 0) {
+            let fn_s = (fwd_stick as f32) / 127.0;
+            let rn_s = (right_stick as f32) / 127.0;
+            let wx = cy * fn_s + sy * rn_s;
+            let wy = sy * fn_s - cy * rn_s;
+            let wl = crate::sqrtf_approx(wx * wx + wy * wy);
+            if wl > 0.15 {
+                let (ux, uy) = (wx / wl, wy / wl);
+                let bsp_only = col.without_props();
+                let is_abyss = |dx: f32, dy: f32| -> bool {
+                    let px = me.pos[0] + dx * 0.85;
+                    let py = me.pos[1] + dy * 0.85;
+                    if collision::check_wall_segment(me.pos, [px, py, me.pos[2]], bsp_only).is_some() {
+                        return false;
+                    }
+                    collision::raycast_world([px, py, me.pos[2] + 1.35], [0.0, 0.0, -1.0], 6.00, bsp_only).is_none()
+                };
+                if is_abyss(ux, uy) {
+                    let cands = [(-uy, ux), (uy, -ux), (-ux, -uy)];
+                    let mut safe = (-ux, -uy);
+                    for &(cx, cy_c) in &cands {
+                        if !is_abyss(cx, cy_c) {
+                            safe = (cx, cy_c);
+                            break;
+                        }
+                    }
+                    let lf = safe.0 * cy + safe.1 * sy;
+                    let lr = safe.0 * sy - safe.1 * cy;
+                    fwd_stick = (lf * 100.0).clamp(-100.0, 100.0) as i8;
+                    right_stick = (lr * 100.0).clamp(-100.0, 100.0) as i8;
+                    *cache = -1;
+                }
+            }
+        }
+
+        // Smart variant & range weapon switching (Shotty Snipers CQB/range, Rocket self-blast safety, Anti-Air, empty mag)
+        let smart_swap = !carrying_flag
+            && me.reload_timer == 0
+            && other_has_ammo
+            && other_w.kind != cur_w.kind
+            && (out_of_ammo
+                || (visible
+                    && cur_w.kind == crate::WeaponKind::RocketLauncher
+                    && adist < 3.8
+                    && other_w.kind != crate::WeaponKind::RocketLauncher)
+                || (visible
+                    && cur_w.kind == crate::WeaponKind::SniperRifle
+                    && adist < 5.5
+                    && matches!(
+                        other_w.kind,
+                        crate::WeaponKind::Shotgun
+                            | crate::WeaponKind::AssaultRifle
+                            | crate::WeaponKind::Pistol
+                            | crate::WeaponKind::PlasmaRifle
+                            | crate::WeaponKind::Needler
+                    ))
+                || (visible
+                    && cur_w.kind == crate::WeaponKind::Shotgun
+                    && adist > 11.5
+                    && matches!(
+                        other_w.kind,
+                        crate::WeaponKind::SniperRifle
+                            | crate::WeaponKind::Pistol
+                            | crate::WeaponKind::AssaultRifle
+                            | crate::WeaponKind::RocketLauncher
+                            | crate::WeaponKind::PlasmaRifle
+                    ))
+                || (target_ban_vi.is_some()
+                    && matches!(
+                        cur_w.kind,
+                        crate::WeaponKind::Shotgun | crate::WeaponKind::PlasmaPistol | crate::WeaponKind::Needler
+                    )
+                    && dist_3d > 14.0
+                    && matches!(
+                        other_w.kind,
+                        crate::WeaponKind::SniperRifle
+                            | crate::WeaponKind::RocketLauncher
+                            | crate::WeaponKind::Pistol
+                            | crate::WeaponKind::AssaultRifle
+                            | crate::WeaponKind::PlasmaRifle
+                    )));
+
+        // Fair grenade throwing (Frag & Plasma): mid-range visible enemies when clear of friendly teammates!
+        let mut want_grenade = false;
+        if !carrying_flag
+            && visible
+            && can_shoot
+            && target_ban_vi.is_none()
+            && me.grenade_cd == 0
+            && (me.grenades > 0 || me.plasma_grenades > 0)
+            && adist >= 4.2
+            && adist <= 13.5
+            && angle.abs() < 0.25
+            && (tick + seat as u32 * 37) % 150 == 0
+        {
+            let mut ally_near_blast = false;
+            if mode.is_team() {
+                for k in 0..self.player_count {
+                    if k == seat || (self.active_mask & (1 << k)) == 0 {
+                        continue;
+                    }
+                    let ob = &self.world.bipeds[k];
+                    if ob.active && ob.health > 0.0 && ob.team == me.team {
+                        let (gx, gy, gz) = (ob.pos[0] - aim_pos[0], ob.pos[1] - aim_pos[1], ob.pos[2] - aim_pos[2]);
+                        if gx * gx + gy * gy + gz * gz < 3.2 * 3.2 {
+                            ally_near_blast = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            want_grenade = !ally_near_blast;
+        }
+
         // Fair Normal-level burst firing (not aimbot laser!)
         let fire_burst = (tick + seat as u32 * 7) % 24 < 14;
         let max_fire_d = if target_ban_vi.is_some() {
@@ -1383,9 +1828,16 @@ impl<'a> Duel<'a> {
                 _ => 22.0f32,
             }
         } else {
-            16.0f32
+            match cur_w.kind {
+                crate::WeaponKind::SniperRifle => 45.0f32,
+                crate::WeaponKind::RocketLauncher => 26.0f32,
+                crate::WeaponKind::Pistol | crate::WeaponKind::PlasmaRifle => 22.0f32,
+                _ => 16.0f32,
+            }
         };
-        let fire_ok = if target_ban_vi.is_some() {
+        let fire_ok = if want_grenade || smart_swap {
+            false
+        } else if target_ban_vi.is_some() {
             can_shoot && fire_burst && angle.abs() < 0.24 && desired_pitch.abs() < 0.28 && dist_3d < max_fire_d
         } else {
             can_shoot && fire_burst && angle.abs() < 0.18 && adist < max_fire_d
@@ -1395,14 +1847,16 @@ impl<'a> Duel<'a> {
             pitch: (desired_pitch * 900.0).clamp(-80.0, 80.0) as i8,
             forward: fwd_stick,
             right: right_stick,
-            jump: (!visible || (move_goal[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
+            jump: dodge_jump || stuck_jump || ((!visible || (move_goal[2] - me.pos[2]) > 0.5) && tick % 53 == 0),
             fire: fire_ok,
+            throw_grenade: want_grenade,
+            use_action: want_board_hog || want_pickup_use,
             melee: if carrying_flag {
                 flag_blocker.is_some() && adist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0
             } else {
                 visible && adist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0
             },
-            change_weapon: !carrying_flag && out_of_ammo && tick % 20 == 0,
+            change_weapon: smart_swap && tick % 15 == 0,
             reload: !carrying_flag && cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,
             ..Movement::default()
         }
@@ -1805,7 +2259,7 @@ impl<'a> Duel<'a> {
             w.respawn_timer = remaining;
             w.death_cam_ticks = w.death_cam_ticks.saturating_add(1);
             w.death_cam_yaw += 0.022;
-            if matches!(remaining, 90 | 60 | 30) {
+            if matches!(remaining, 88 | 60 | 30) {
                 w.audio_queue.push_2d(pack_format::SoundId::RespawnCountdown, 0.92);
             }
         }

@@ -2573,3 +2573,395 @@ fn online_ctf_flag_melee_matches_offline_halo_ce_parity() {
         audio_ids
     );
 }
+
+#[test]
+fn alpha200_online_vs_offline_and_singleplayer_parity_audit() {
+    extern crate std;
+    use halo_net::play;
+    let packs_dir = std::env::var("HALO_TEST_PACKS")
+        .unwrap_or_else(|_| "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs".into());
+
+    // 1. Ghost boost glow/trails, real-terrain hover shadow pinning, Warthog enter/exit SFX, and
+    //    explosive `death_flying` sync on Online dedicated client replica!
+    let bg_bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+    let bg_props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+    if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bg_bsp_p), std::fs::read(&bg_props_p)) {
+        let mut sw = World::new([68.0, -120.0, 2.0], 0.0);
+        let mut cw = World::new([68.0, -120.0, 2.0], 0.0);
+        let rules = Rules {
+            map: Map::BloodGulch,
+            mode: MpMode::TeamSlayer,
+            variant: pack_format::campaign::MpVariant::Classic,
+            score_limit: 25,
+            bots: Bots::Off,
+        };
+        let srv = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
+        let cduel = Duel::from_map_arena(&mut cw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
+        let ticket_cli = LoadTicket {
+            session: 501, attempt: 1, revision: 1, round: 1, seat: Seat::Guest, rules, digest: 0x5011,
+        };
+        let mut client = PreparedDuel { duel: cduel, ticket: ticket_cli }.into_network();
+        client.enable_dedicated_starts();
+        let col = srv.col;
+        let gz = collision::raycast_world([68.0, -120.0, 25.0], [0.0, 0.0, -1.0], 40.0, col).unwrap().point[2];
+
+        // Put Ghost slot high above terrain (`gz + 2.4`) and boost it -> guest must pin `ground_z` to real `gz`
+        // AND activate `boost_cooldown > 0` + `drive_speed >= 1.3`!
+        let gvi = srv.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Ghost).unwrap();
+        let wvi = srv.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Warthog).unwrap();
+        srv.world.vehicles[gvi].pos = [68.0, -120.0, gz + 2.4];
+        srv.world.vehicles[gvi].seats[0] = 0;
+        srv.world.vehicles[gvi].engine_rpm = 0.98;
+        srv.world.vehicles[wvi].seats[0] = -1;
+        let snap1 = srv.arena_snapshot_body(0, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        client.receive(1060, play::Packet { start: 1, tick: 1, body: snap1 });
+        let cg = client.world().vehicles[gvi];
+        assert!(cg.boost_cooldown > 0 && cg.drive_speed >= 1.3, "Online Ghost boost must enable boost glow/trails! cd={} drv={}", cg.boost_cooldown, cg.drive_speed);
+        assert!((cg.ground_z - gz).abs() < 0.25, "Online airborne Ghost hover shadow must pin to real terrain gz={gz}, got {}", cg.ground_z);
+
+        // Warthog driver entry + explosive airborne death -> client gets WarthogEnter SFX & `death_flying == true`!
+        srv.world.vehicles[wvi].seats[0] = 1;
+        srv.world.bipeds[0].health = 0.0;
+        srv.world.bipeds[0].anim_clip = pack_format::ANIM_CLIP_AIRBORNE_DEAD;
+        srv.world.bipeds[0].death_flying = true;
+        let _ = client.step(1093, play::Movement::default());
+        let snap2 = srv.arena_snapshot_body(0, Some(1), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        client.receive(1120, play::Packet { start: 1, tick: 2, body: snap2 });
+        assert!(client.world().bipeds[0].death_flying, "Online guest must sync `death_flying` from ANIM_CLIP_AIRBORNE_DEAD!");
+        assert!(
+            client.world().audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::WarthogEnter),
+            "Online Warthog driver entry must emit WarthogEnter SFX!"
+        );
+
+        // Ghost splatter launches victim (`death_flying`) and emits WarthogImpact SFX!
+        let mut gw = World::new([68.0, -120.0, gz + 0.05], 0.0);
+        gw.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let vi = gw.spawn_vehicle(crate::vehicle::VehicleKind::Ghost, [68.0, -120.0, gz + 0.5], 0.0).unwrap();
+        gw.vehicles[vi].seats[0] = 0;
+        gw.vehicles[vi].vel = [6.5, 0.0, 0.0];
+        let victim = gw.spawn_ai_actor(crate::ai::ACTOR_SPARTAN_BOT, 1, 0, [68.4, -120.0, gz + 0.05], 0.0, 0, 0).unwrap();
+        gw.tick_controls_world(ControlValues { move_forward: 1.0, ..ControlValues::default() }, col);
+        assert!(gw.bipeds[victim].health <= 0.0 && gw.bipeds[victim].death_flying, "Ghost splatter must launch victim with death_flying!");
+    }
+
+    // 2. Online `--bot-backfill` Battle Creek basement routing & Damnation chasm guard parity!
+    let bc_bsp_p = std::path::Path::new(&packs_dir).join("beavercreek/bsp0.hpak");
+    let bc_props_p = std::path::Path::new(&packs_dir).join("beavercreek/props.hpak");
+    if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bc_bsp_p), std::fs::read(&bc_props_p)) {
+        let mut sw = World::new([14.0, 13.7, -0.2], 0.0);
+        let rules = Rules {
+            map: Map::BattleCreek,
+            mode: MpMode::TeamSlayer,
+            variant: pack_format::campaign::MpVariant::Classic,
+            score_limit: 25,
+            bots: Bots::Off,
+        };
+        let mut duel = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
+        duel.set_seat_bot(0, true);
+        // Place Red backfill bot inside Red Base lower basement facing the solid front wall (-X);
+        // route_battlecreek_waypoint must steer it NORTH (+Y) toward Y=16.25 doorway, NOT straight into wall!
+        duel.world.bipeds[0].pos = [22.35, 11.20, -1.35];
+        duel.world.bipeds[0].yaw = core::f32::consts::PI;
+        duel.world.bipeds[1].pos = [6.70, 15.43, -0.17];
+        let mut cache = -1i16;
+        let mv = duel.sample_bot_movement(0, &[], &mut cache, 10);
+        // Looking -X (`yaw = PI`), turning toward +Y (`16.25`) is negative yaw (`PI -> PI/2`)!
+        assert!(mv.yaw < 0, "Online Battle Creek basement backfill bot must turn toward North lower doorway Y=16.25 (mv={mv:?})");
+    }
+
+    let dm_bsp_p = std::path::Path::new(&packs_dir).join("damnation/bsp0.hpak");
+    let dm_props_p = std::path::Path::new(&packs_dir).join("damnation/props.hpak");
+    if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&dm_bsp_p), std::fs::read(&dm_props_p)) {
+        let mut sw = World::new([0.0; 3], 0.0);
+        let rules = Rules {
+            map: Map::Damnation,
+            mode: MpMode::TeamSlayer,
+            variant: pack_format::campaign::MpVariant::Classic,
+            score_limit: 25,
+            bots: Bots::Off,
+        };
+        let mut duel = Duel::from_map_arena(&mut sw, rules, 2, 0, 0b10, &bsp_bytes, &props_bytes).unwrap();
+        duel.set_seat_bot(0, true);
+        // Put bot right at the edge of Damnation's NW balcony facing straight into the bottomless hydro chasm (-X, -Y)
+        duel.world.bipeds[0].pos = [-8.10, 7.55, 3.40];
+        duel.world.bipeds[0].on_ground = true;
+        duel.world.bipeds[0].yaw = -2.35; // facing SW directly over the hydro chasm
+        duel.world.bipeds[1].pos = [-12.0, 4.0, -0.40];
+        let mut cache = -1i16;
+        let mv = duel.sample_bot_movement(0, &[], &mut cache, 10);
+        assert!(
+            mv.forward < 100 || mv.right != 0,
+            "Online Damnation backfill bot must deflect away from bottomless hydro chasm instead of walking straight off! mv={mv:?}"
+        );
+    }
+
+    // 3. Singleplayer Campaign non-regression: Pelican & Dropship remain non-destructible!
+    assert!(!crate::vehicle::VehicleKind::Pelican.is_destructible());
+    assert!(!crate::vehicle::VehicleKind::CovenantDropship.is_destructible());
+}
+
+#[test]
+fn alpha200_online_mp_vs_bot_mp_deep_parity() {
+    extern crate std;
+    use halo_net::lobby::{Bots, LoadTicket, Map, Rules, Seat};
+    use halo_net::play::{
+        objective::{ObjectiveState, WireFlag, FLAG_CARRIED, FLAG_DROPPED},
+        projectiles::{ArenaFlight, ArenaProjectiles, Kind},
+        Driver,
+    };
+    use pack_format::campaign::{MpMode, MpVariant, PlayerProfile};
+    use pack_format::SoundId;
+
+    // 1. Online client CTF/KotH banners MUST fade cleanly (not freeze forever) + "YOUR FLAG MUST BE AT BASE!" parity!
+    let tris = floor();
+    let mut cw = World::new([0.0; 3], 0.0);
+    let ctf_rules = Rules {
+        map: Map::BloodGulch,
+        mode: MpMode::CaptureTheFlag,
+        variant: MpVariant::Classic,
+        score_limit: 3,
+        bots: Bots::Off,
+    };
+    let bases = crate::objective::ctf_flag_bases(Map::BloodGulch as u8);
+    let c_duel = Duel::start_rows_inner(
+        &mut cw,
+        ctf_rules,
+        2,
+        0,
+        0b10,
+        true,
+        [
+            SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
+            SlayerStart { position: [8.0, 0.0, 0.05], facing: 0.0 },
+        ]
+        .into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    c_duel.world.bipeds[0].pos = bases[0];
+    c_duel.world.mp_objective.set_banner(crate::objective::OBJ_BANNER_RED_TAKEN);
+    let c_ticket = LoadTicket { session: 9, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules: ctf_rules };
+    let mut client = PreparedDuel { duel: c_duel, ticket: c_ticket }.into_network();
+    assert_eq!(client.world().mp_objective.banner_ticks, 90);
+    // Advancing 95 client frames must fade banner_ticks all the way to 0 & clear banner!
+    for f in 0..95u32 {
+        let _ = client.step(100 + f * 33, Movement::default());
+    }
+    assert_eq!(client.world().mp_objective.banner_ticks, 0, "Online CTF/KotH banner must fade cleanly instead of freezing forever!");
+    assert_eq!(client.world().mp_objective.banner, crate::objective::OBJ_BANNER_NONE);
+
+    // Online "YOUR FLAG MUST BE AT BASE TO SCORE!" when local seat 0 stands at Red Base carrying Blue Flag while Red Flag is taken!
+    let mut w_obj = World::new(bases[0], 0.0);
+    w_obj.script_vm.mission_id = Map::BloodGulch as u8;
+    w_obj.mp_config.mode = MpMode::CaptureTheFlag;
+    w_obj.init_mp_objective();
+    w_obj.bipeds[0].pos = bases[0];
+    w_obj.bipeds[0].team = 0;
+    w_obj.apply_wire_objective(
+        false,
+        ObjectiveState::Ctf {
+            scores: [0, 0],
+            flags: [
+                WireFlag { state: FLAG_CARRIED, carrier_or_reset: 1, pos: bases[1] },
+                WireFlag { state: FLAG_CARRIED, carrier_or_reset: 0, pos: bases[0] },
+            ],
+        },
+    );
+    assert_eq!(w_obj.mp_objective.banner, crate::objective::OBJ_BANNER_FLAG_MUST_BE_AT_BASE);
+    assert!(
+        w_obj.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::AnnFlagDropped),
+        "Online CTF client must play flag_failure buzzer when own flag is away!"
+    );
+
+    // 2. Online CTF JIP replacement drops the bot's carried flag at its real position instead of teleporting it!
+    let mut jw = World::new([0.0; 3], 0.0);
+    let mut jduel = Duel::start_rows_inner(
+        &mut jw,
+        ctf_rules,
+        2,
+        0,
+        0b10,
+        true,
+        [
+            SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
+            SlayerStart { position: [8.0, 0.0, 0.05], facing: 0.0 },
+        ]
+        .into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    jduel.set_seat_bot(0, true);
+    jduel.world.bipeds[0].pos = [3.5, 1.0, 0.05];
+    jduel.world.mp_objective.flags[1].state = FLAG_CARRIED;
+    jduel.world.mp_objective.flags[1].carrier = 0;
+    assert!(jduel.spawn_jip_seat(0, 0, PlayerProfile::DEFAULT));
+    assert_eq!(
+        jduel.world.mp_objective.flags[1].state, FLAG_DROPPED,
+        "JIP taking over a flag-carrying bot must drop the flag instead of teleporting it!"
+    );
+    assert!(
+        (jduel.world.mp_objective.flags[1].pos[0] - 3.5).abs() < 2.2,
+        "Dropped flag must stay near the outgoing bot's position, not warp to spawn!"
+    );
+
+    // 3. Online Scorpion Coaxial 7.62mm MG vs 90mm Cannon SFX & reload bar disambiguation!
+    let mut sw_sc = World::new([0.0; 3], 0.0);
+    sw_sc.spawn_bloodgulch_mp_vehicles();
+    let sc_i = sw_sc.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Scorpion).unwrap();
+    sw_sc.vehicles[sc_i].seats[0] = 0;
+    sw_sc.vehicles[sc_i].boost_cooldown = 0;
+    let mut flights = projectiles::History::default();
+    // 3a. Coaxial 7.62mm MG (`Bullet`): must play WarthogChaingun and MUST NOT trigger ScorpionCannon or set boost_cooldown!
+    let mut mg_proj = ArenaProjectiles::default();
+    mg_proj.0[0] = Some(ArenaFlight {
+        kind: Kind::Bullet,
+        owner_seat: 0,
+        position: sw_sc.vehicles[sc_i].pos,
+        velocity: [18.5, 0.0, 0.0],
+        remaining: 42,
+    });
+    sw_sc.audio_queue.clear_tick();
+    flights.restore_arena(&mut sw_sc, 2, &mg_proj);
+    assert!(sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::WarthogChaingun));
+    assert!(!sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::ScorpionCannon));
+    assert_eq!(sw_sc.vehicles[sc_i].boost_cooldown, 0, "Coaxial MG must never stomp Scorpion 90mm reload bar!");
+    // 3b. 90mm Cannon (`Rocket`): must play ScorpionCannon AND set boost_cooldown = 105!
+    let mut cannon_proj = ArenaProjectiles::default();
+    cannon_proj.0[1] = Some(ArenaFlight {
+        kind: Kind::Rocket,
+        owner_seat: 0,
+        position: sw_sc.vehicles[sc_i].pos,
+        velocity: [26.0, 0.0, 0.0],
+        remaining: 240,
+    });
+    sw_sc.audio_queue.clear_tick();
+    flights.restore_arena(&mut sw_sc, 4, &cannon_proj);
+    assert!(sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::ScorpionCannon));
+    assert_eq!(sw_sc.vehicles[sc_i].boost_cooldown, 105, "90mm Cannon must set 3.5s client reload bar!");
+
+    // 4. CTF Flag Carrier boarding a driven Warthog prefers Passenger seat (`seats[2]`) to keep the flag!
+    let mut fw = World::new([0.0; 3], 0.0);
+    fw.script_vm.mission_id = Map::BloodGulch as u8;
+    fw.mp_config.mode = MpMode::CaptureTheFlag;
+    fw.init_mp_objective();
+    fw.spawn_bloodgulch_mp_vehicles();
+    let hog_i = fw.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Warthog).unwrap();
+    let hp = fw.vehicles[hog_i].pos;
+    fw.bipeds[1] = Biped::human(hp, 0.0);
+    fw.bipeds[1].team = 0;
+    fw.vehicles[hog_i].seats[0] = 1; // Teammate driving
+    fw.bipeds[0].pos = [hp[0] + 0.5, hp[1] + 0.5, hp[2]];
+    fw.bipeds[0].team = 0;
+    fw.mp_objective.flags[1].state = FLAG_CARRIED;
+    fw.mp_objective.flags[1].carrier = 0;
+    assert!(fw.enter_nearest_vehicle(0));
+    assert_eq!(
+        fw.biped_vehicle(0),
+        Some((hog_i, crate::vehicle::SeatRole::Passenger)),
+        "CTF flag carrier boarding a driven Warthog must take Passenger seat so they keep carrying the flag!"
+    );
+
+    // 5. Respawn countdown & PlayerRespawn audio parity across Bot MP (`step_multiplayer_slayer`) & Online Host!
+    let mut rw = World::new([0.0; 3], 0.0);
+    rw.script_vm.mission_id = Map::BloodGulch as u8;
+    rw.mp_config.mode = MpMode::SlayerFfa;
+    rw.bipeds[0].health = 0.0;
+    rw.death_cam_ticks = 90;
+    rw.audio_queue.clear_tick();
+    rw.step_multiplayer_slayer_with_col(Some(CollisionWorld::from_flat(&tris)));
+    assert!(
+        rw.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::PlayerRespawn),
+        "Local Practice `step_multiplayer_slayer` must emit `PlayerRespawn` audio on tick-90 respawn!"
+    );
+
+    let mut hw = World::new([0.0; 3], 0.0);
+    let mut hduel = duel(&mut hw, &tris, Seat::Host);
+    hduel.world.bipeds[0].health = 0.0;
+    let mut beeps = 0u32;
+    let mut respawns = 0u32;
+    for t in 0..95u32 {
+        hduel.advance(Frame { tick: t, ..Frame::default() }).unwrap();
+        for ev in hduel.world().audio_queue.slice() {
+            if ev.sound_id == SoundId::RespawnCountdown { beeps += 1; }
+            if ev.sound_id == SoundId::PlayerRespawn { respawns += 1; }
+        }
+    }
+    assert_eq!(beeps, 3, "Online Ad Hoc Host must hear all 3 respawn countdown beeps (88, 60, 30)!");
+    assert_eq!(respawns, 1, "Online Ad Hoc Host must hear PlayerRespawn chime!");
+
+    // 6. Online `--bot-backfill` AI parity: smart weapon switching, grenade throwing, hostile vehicle dodge, Warthog turret!
+    let ss_rules = Rules {
+        map: Map::BloodGulch,
+        mode: MpMode::TeamSlayer,
+        variant: MpVariant::ShottySnipers,
+        score_limit: 25,
+        bots: Bots::Off,
+    };
+    let mut bw = World::new([0.0; 3], 0.0);
+    let mut bduel = Duel::start_rows_inner(
+        &mut bw,
+        ss_rules,
+        4,
+        0,
+        0b1100, // Seats 0,1 = Red; Seats 2,3 = Blue
+        true,
+        [
+            SlayerStart { position: [0.0, 0.0, 0.05], facing: 0.0 },
+            SlayerStart { position: [2.0, 0.0, 0.05], facing: 0.0 },
+            SlayerStart { position: [6.0, 0.0, 0.05], facing: core::f32::consts::PI },
+            SlayerStart { position: [12.0, 0.0, 0.05], facing: core::f32::consts::PI },
+        ]
+        .into_iter(),
+        CollisionWorld::from_flat(&tris),
+    )
+    .unwrap();
+    bduel.set_seat_bot(1, true);
+    bduel.set_seat_bot(2, true);
+    bduel.set_seat_bot(3, true);
+    // 6a. Shotty Snipers CQB switch: bot holding Sniper at 3.5 wu from visible enemy switches to Shotgun!
+    bduel.world.bipeds[1].pos = [2.0, 0.0, 0.05];
+    bduel.world.bipeds[1].yaw = 0.0;
+    bduel.world.bipeds[2].pos = [5.5, 0.0, 0.05];
+    bduel.world.bipeds[3].pos = [16.0, 0.0, 0.05];
+    assert_eq!(bduel.world.bipeds[1].weapons[0].kind, crate::WeaponKind::SniperRifle);
+    assert_eq!(bduel.world.bipeds[1].weapons[1].kind, crate::WeaponKind::Shotgun);
+    let mut cache = -1i16;
+    let mv_swap = bduel.sample_bot_movement(1, &[], &mut cache, 15);
+    assert!(mv_swap.change_weapon, "Online Shotty Snipers bot must switch from Sniper to Shotgun in CQB!");
+
+    // 6b. Grenade throw at mid-range visible enemy (8 wu, clear of teammates)
+    bduel.world.bipeds[0].pos = [-8.0, 0.0, 0.05];
+    bduel.world.bipeds[1].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 300 };
+    bduel.world.bipeds[1].weapons[1] = crate::WeaponSlot { kind: crate::WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+    bduel.world.bipeds[2].pos = [10.0, 0.0, 0.05];
+    // (tick + seat*37) % 150 == 0 -> for seat=1, tick = 113
+    let mv_nade = bduel.sample_bot_movement(1, &[], &mut cache, 113);
+    assert!(mv_nade.throw_grenade, "Online backfill bot must throw grenade at visible mid-range enemy!");
+
+    // 6c. Allied human-driven Warthog boarding & LAAG gunning + dismount when driver exits!
+    let bhog = bduel.world.vehicles.iter().position(|v| v.active && v.kind == crate::vehicle::VehicleKind::Warthog).unwrap();
+    bduel.world.vehicles[bhog].pos = [2.8, 0.0, 0.05];
+    bduel.world.vehicles[bhog].seats = [0, -1, -1]; // Human teammate seat 0 driving!
+    bduel.world.bipeds[0].pos = [2.8, 0.0, 0.05];
+    bduel.world.bipeds[1].pos = [1.5, 0.0, 0.05];
+    let mv_board = bduel.sample_bot_movement(1, &[], &mut cache, 4);
+    assert!(mv_board.use_action, "Online backfill bot near human teammate's Warthog must press USE to mount Gunner!");
+    // Put bot on Gunner seat -> aims & fires at visible enemy seat 2!
+    bduel.world.vehicles[bhog].seats[1] = 1;
+    bduel.world.bipeds[1].pos = [2.8, 0.0, 0.6];
+    let mv_gun = bduel.sample_bot_movement(1, &[], &mut cache, 4);
+    assert!(mv_gun.fire, "Online Warthog Gunner bot must fire LAAG at visible enemy!");
+    // Driver exits -> Gunner bot dismounts cleanly!
+    bduel.world.vehicles[bhog].seats[0] = -1;
+    let mv_exit = bduel.sample_bot_movement(1, &[], &mut cache, 4);
+    assert!(mv_exit.use_action, "Online Warthog Gunner bot must dismount when driver leaves!");
+
+    // 6d. Hostile speeding vehicle dodge + jump!
+    bduel.world.vehicles[bhog].seats = [2, -1, -1]; // Enemy seat 2 driving!
+    bduel.world.vehicles[bhog].pos = [6.0, 0.0, 0.05];
+    bduel.world.vehicles[bhog].vel = [-6.0, 0.0, 0.0]; // Charging straight at bot 1 at [2.0, 0.0]
+    bduel.world.bipeds[1].pos = [2.0, 0.0, 0.05];
+    bduel.world.bipeds[1].on_ground = true;
+    let mv_dodge = bduel.sample_bot_movement(1, &[], &mut cache, 4);
+    assert!(mv_dodge.jump, "Online backfill bot must evade & jump perpendicular from speeding hostile vehicle!");
+}

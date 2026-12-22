@@ -856,7 +856,7 @@ fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// Marines, Crewmen, Elites, Grunts, Jackals, and Spartans; `55.0 wu` for Sniper marksmen).
 /// Desirability tier for MP bots choosing floor weapon pickups (`Rocket/Sniper > Shotgun > PR/Needler > AR/Pistol`).
 #[inline]
-fn mp_weapon_tier(wk: u8) -> u8 {
+pub(crate) fn mp_weapon_tier(wk: u8) -> u8 {
     match wk {
         6 => 4, // Rocket Launcher (top power weapon)
         4 => 4, // Sniper Rifle (top power weapon)
@@ -956,7 +956,7 @@ fn wrap_angle_pi(mut a: f32) -> f32 {
     a
 }
 
-fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
+pub(crate) fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
     if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         const PTS: [[f32; 3]; 8] = [
             [86.5, -142.0, 0.50], // Red Base front
@@ -1039,7 +1039,7 @@ fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
 /// (`X = 22.88` / `X = 5.25`) directly behind a narrow `Y = 13.5..14.0` front doorway, connected
 /// to the back rooms only via side corridors (`Y = 17.05` north, `Y = 10.65` south).
 /// Funneling bots through these exact verified portals prevents teammates from ever jamming at the entrance!
-fn route_battlecreek_waypoint(my_pos: [f32; 3], goal: [f32; 3]) -> [f32; 3] {
+pub(crate) fn route_battlecreek_waypoint(my_pos: [f32; 3], goal: [f32; 3]) -> [f32; 3] {
     // Verified exact `beavercreek/bsp0.hpak` base & trapezoidal doorway geometry:
     // - Red Base: baffle wall at X=22.88 (clear at X<=22.52), side corridors Y=17.05 / 10.65,
     //   front doorway X=[20.95..22.00], jambs Y=[13.45..14.05] -> exact center Y=13.75!

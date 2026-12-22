@@ -178,18 +178,44 @@ impl History {
                 active: true, kind, owner_biped: owner, pos: f.position, vel: f.velocity,
                 fuse_ticks: f.remaining, ..Projectile::EMPTY
             };
-            // Sync Banshee secondary Fuel Rod 3D audio + 1.5s HUD recharge bar on online clients.
-            if !is_existing && kind == ProjectileKind::FuelRod && f.remaining >= 110 {
+            // Sync Banshee Fuel Rod + Scorpion 90mm Cannon vs Coaxial 7.62mm MG audio/FX/reload bars on online clients.
+            if !is_existing {
                 let owner_idx = owner as usize;
-                if owner_idx == w.player_index {
-                    w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
-                } else {
-                    w.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, f.position, 0.96);
-                }
-                if owner_idx < crate::MAX_BIPEDS {
+                if kind == ProjectileKind::FuelRod && f.remaining >= 110 {
+                    if owner_idx == w.player_index {
+                        w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
+                    } else {
+                        w.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, f.position, 0.96);
+                    }
+                    if owner_idx < crate::MAX_BIPEDS {
+                        if let Some((vi, crate::vehicle::SeatRole::Driver)) = w.biped_vehicle(owner_idx) {
+                            if w.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee {
+                                w.vehicles[vi].boost_cooldown = 45;
+                            }
+                        }
+                    }
+                } else if owner_idx < crate::MAX_BIPEDS {
                     if let Some((vi, crate::vehicle::SeatRole::Driver)) = w.biped_vehicle(owner_idx) {
-                        if w.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee {
-                            w.vehicles[vi].boost_cooldown = 45;
+                        if w.vehicles[vi].kind == crate::vehicle::VehicleKind::Scorpion {
+                            if kind == ProjectileKind::Rocket && f.remaining >= 225 {
+                                w.vehicles[vi].boost_cooldown = 105; // 3.5s Halo CE 90mm cannon reload
+                                if owner_idx == w.player_index {
+                                    w.audio_queue.push_2d(pack_format::SoundId::ScorpionCannon, 1.0);
+                                    w.hs_vm.add_explosion_shake(0.32);
+                                } else {
+                                    w.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, f.position, 0.98);
+                                }
+                                w.spawn_particle(f.position, [0.0, 0.0, 0.55], 0xF058_B8FF, 0.34, 8);
+                                w.spawn_particle(f.position, [0.0, 0.0, 0.95], 0xB898_A4B0, 0.42, 16);
+                            } else if kind == ProjectileKind::Bullet && f.remaining >= 36 {
+                                // Coaxial 7.62mm MG: crisp chaingun burst without resetting 90mm cannon reload!
+                                if owner_idx == w.player_index {
+                                    w.audio_queue.push_2d(pack_format::SoundId::WarthogChaingun, 0.88);
+                                } else {
+                                    w.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, f.position, 0.88);
+                                }
+                                w.spawn_particle(f.position, [0.0, 0.0, 0.12], 0xE040_D0FF, 0.06, 2);
+                            }
                         }
                     }
                 }

@@ -122,7 +122,7 @@ impl Items {
             ammo_loaded: item.magazine, ammo_reserve: item.reserve, ..SimPickup::EMPTY }
     }
 
-    fn ids(&self) -> impl Iterator<Item = usize> {
+    pub(super) fn ids(&self) -> impl Iterator<Item = usize> {
         (0..self.len).chain(MAP_ITEMS..SLOTS)
     }
 

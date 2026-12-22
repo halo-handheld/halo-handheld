@@ -494,8 +494,11 @@ impl Driver for NetworkDuel<'_> {
                         self.duel.world.mp_notice_ticks = 120;
                     }
                 }
+                let glass = self.duel.world.broken_glass;
+                let glass_len = self.duel.world.broken_glass_count as usize;
+                let vcol = self.duel.col.with_broken_glass(&glass[..glass_len]);
                 self.duel.items.restore(self.duel.world, &pickups);
-                self.duel.world.restore_arena_vehicles(&vehicles);
+                self.duel.world.restore_arena_vehicles_with_col(&vehicles, vcol);
                 self.flights.restore_arena(self.duel.world, tick, &projectiles);
                 self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
                 self.duel.world.apply_wire_objective(first, objective);
@@ -1112,6 +1115,11 @@ impl NetworkDuel<'_> {
         self.particle_frames = self.particle_frames.saturating_add(1);
         w.last_shot_hit = false;
         w.last_damage_ticks = w.last_damage_ticks.saturating_sub(1);
+        w.mp_objective.banner_ticks = w.mp_objective.banner_ticks.saturating_sub(1);
+        if w.mp_objective.banner_ticks == 0 {
+            w.mp_objective.banner = crate::objective::OBJ_BANNER_NONE;
+        }
+        w.mp_objective.flag_failure_cd = w.mp_objective.flag_failure_cd.saturating_sub(1);
         w.step_announcer_and_mp_hud();
     }
 
@@ -1410,6 +1418,7 @@ impl NetworkDuel<'_> {
             b.melee_cooldown = p.melee_cooldown;
             b.anim_clip = p.anim_clip;
             b.anim_phase = p.anim_phase;
+            b.death_flying = p.health <= 0.0 && p.anim_clip == pack_format::ANIM_CLIP_AIRBORNE_DEAD;
             b.name_id = i as u8;
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
@@ -1763,6 +1772,7 @@ impl NetworkDuel<'_> {
             b.melee_cooldown = p.melee_cooldown;
             b.anim_clip = p.anim_clip;
             b.anim_phase = p.anim_phase;
+            b.death_flying = p.health <= 0.0 && p.anim_clip == pack_format::ANIM_CLIP_AIRBORNE_DEAD;
             b.name_id = i as u8;
             let mode = w.mp_config.mode;
             b.team = seat_team(mode, i, team_mask);
