@@ -375,12 +375,13 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     if !menu.status_str().is_empty() {
         draw(Text(121, 195, Gold, menu.status_str()));
     } else if let Some(r) = b.selected() {
-        draw(Text(
-            121,
-            195,
-            HeaderInk,
-            if r.info.team { "TEAM SLAYER" } else { "SLAYER" },
-        ));
+        let mode_str = match r.info.variant {
+            pack_format::campaign::MpVariant::Classic => {
+                if r.info.team { "TEAM SLAYER" } else { "SLAYER" }
+            }
+            v => v.short_name(),
+        };
+        draw(Column(121, 195, 118, HeaderInk, mode_str));
         let mut vbuf = [0u8; 48];
         let status = if !r.info.compatible() {
             super::network::format_version_mismatch(&mut vbuf, r.info.minimum)
@@ -449,6 +450,7 @@ mod tests {
                     players,
                     capacity,
                     team: false,
+                    variant: pack_format::campaign::MpVariant::Classic,
                     playing: false,
                     open,
                     minimum: GAME_VERSION,

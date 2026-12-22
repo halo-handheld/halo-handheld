@@ -2,7 +2,7 @@
 //! change. The server still runs the ordinary 30 Hz duel and score handshake.
 use super::*;
 use halo_sim::{
-    collision::{check_wall_segment, CollisionWorld},
+    collision::{has_line_of_sight, CollisionWorld},
     multiplayer::{Frame, Movement},
 };
 use pack_format::PackNavNode;
@@ -48,7 +48,7 @@ impl<'a> Pads<'a> {
                 self.near_ticks[i] = 0;
                 return Movement::default();
             }
-            let visible = check_wall_segment(me.eye_pos(), them.eye_pos(), self.col).is_none();
+            let visible = has_line_of_sight(me.eye_pos(), them.eye_pos(), self.col);
             let target = if visible {
                 them.pos
             } else {
@@ -206,7 +206,7 @@ fn finish_case(
     }
     now += 33;
     assert!(matches!(round.step(now), Step::Send(_)));
-    for tick in 0..5400 {
+    for tick in 0..6600 {
         now += 33;
         for i in 0..2 {
             let pkt = play::Packet {
@@ -226,7 +226,7 @@ fn finish_case(
     }
     let res = round
         .result
-        .expect("test players must reach the score limit within 5400 ticks");
+        .expect("test players must reach the score limit within 6600 ticks");
     assert_eq!(&res.kills[..2], &[15, 1]);
     assert_eq!(&res.deaths[..2], &[1, 15]);
     assert_eq!(res.winner, 0);

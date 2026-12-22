@@ -121,13 +121,21 @@ fn multiplayer_ui_layout_480x272_with_fallback_and_optional_retail_fonts() {
     for _ in 0..5 { check(&m); tap(&mut m, DOWN); }
     for b in [DOWN, DOWN, CROSS] { tap(&mut m, b); }
     assert!(has(&m, "MATCH RULES"));
-    for _ in 0..6 { check(&m); tap(&mut m, DOWN); }
-    for b in [DOWN, DOWN, DOWN, RIGHT] { tap(&mut m, b); }
-    assert_eq!(m.row_count(), 8);
-    for _ in 0..8 { check(&m); tap(&mut m, DOWN); }
-    for b in [UP, UP, RIGHT] { tap(&mut m, b); }
-    assert!(has(&m, "2V2  /  1 BOT PER SIDE"));
     for _ in 0..7 { check(&m); tap(&mut m, DOWN); }
+    // Cycle Row::Variant (index 2) through SHOTTY SNIPERS -> ROCKETS -> PISTOLS ONLY -> SWAT -> CLASSIC and check layout!
+    for b in [DOWN, DOWN] { tap(&mut m, b); }
+    for _ in 0..5 {
+        tap(&mut m, RIGHT);
+        check(&m);
+    }
+    // Move from Variant (2) to Bots (4) and toggle Bots ON -> 9 rows in FFA
+    for b in [DOWN, DOWN, RIGHT] { tap(&mut m, b); }
+    assert_eq!(m.row_count(), 9);
+    for _ in 0..9 { check(&m); tap(&mut m, DOWN); }
+    // Move from Bots (4) up 3 rows to Mode (1) and switch to Team Slayer -> 8 rows (Count hidden)
+    for b in [UP, UP, UP, RIGHT] { tap(&mut m, b); }
+    assert!(has(&m, "2V2  /  1 BOT PER SIDE"));
+    for _ in 0..8 { check(&m); tap(&mut m, DOWN); }
     for b in [CIRCLE, CIRCLE] { tap(&mut m, b); }
     assert!(has(&m, "LEAVE LOBBY?"));
     check(&m);
@@ -334,7 +342,7 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     for i in 0..7 {
         let info = Info {
             name: *b"WWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
-            players: 5, capacity: 6, team: true, playing: true, open: true,
+            players: 5, capacity: 6, team: true, variant: pack_format::campaign::MpVariant::Classic, playing: true, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
         };
         let addr = format!("192.168.100.200:{}",65535-i).parse().unwrap();
@@ -394,6 +402,7 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
         players: 2,
         capacity: 6,
         team: false,
+        variant: pack_format::campaign::MpVariant::Classic,
         playing: false,
         open: true,
         minimum: newer,

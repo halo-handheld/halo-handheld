@@ -479,10 +479,115 @@ pub struct SlayerStart {
     pub facing: f32,
 }
 
+/// Preset Slayer gameplay variants (Wave 2B): authentic Halo CE weapon/shield rulesets.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpVariant {
+    Classic = 0,
+    ShottySnipers = 1,
+    Rockets = 2,
+    PistolsOnly = 3,
+    Swat = 4,
+}
+
+impl MpVariant {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::ShottySnipers,
+        Self::Rockets,
+        Self::PistolsOnly,
+        Self::Swat,
+    ];
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Classic),
+            1 => Some(Self::ShottySnipers),
+            2 => Some(Self::Rockets),
+            3 => Some(Self::PistolsOnly),
+            4 => Some(Self::Swat),
+            _ => None,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Classic => Self::ShottySnipers,
+            Self::ShottySnipers => Self::Rockets,
+            Self::Rockets => Self::PistolsOnly,
+            Self::PistolsOnly => Self::Swat,
+            Self::Swat => Self::Classic,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Classic => Self::Swat,
+            Self::ShottySnipers => Self::Classic,
+            Self::Rockets => Self::ShottySnipers,
+            Self::PistolsOnly => Self::Rockets,
+            Self::Swat => Self::PistolsOnly,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "CLASSIC",
+            Self::ShottySnipers => "SHOTTY SNIPERS",
+            Self::Rockets => "ROCKETS",
+            Self::PistolsOnly => "PISTOLS ONLY",
+            Self::Swat => "SWAT",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Classic => "",
+            Self::ShottySnipers => "SHOTTY SNIPERS",
+            Self::Rockets => "ROCKETS",
+            Self::PistolsOnly => "PISTOLS",
+            Self::Swat => "SWAT",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("classic") || s.eq_ignore_ascii_case("default") {
+            Some(Self::Classic)
+        } else if s.eq_ignore_ascii_case("shotty-snipers") || s.eq_ignore_ascii_case("shottysnipers") || s.eq_ignore_ascii_case("snipers") {
+            Some(Self::ShottySnipers)
+        } else if s.eq_ignore_ascii_case("rockets") {
+            Some(Self::Rockets)
+        } else if s.eq_ignore_ascii_case("pistols") || s.eq_ignore_ascii_case("pistols-only") {
+            Some(Self::PistolsOnly)
+        } else if s.eq_ignore_ascii_case("swat") {
+            Some(Self::Swat)
+        } else {
+            None
+        }
+    }
+
+    pub const fn no_shields(self) -> bool {
+        matches!(self, Self::Swat)
+    }
+
+    pub const fn no_radar(self) -> bool {
+        matches!(self, Self::Swat)
+    }
+
+    pub const fn no_grenades(self) -> bool {
+        matches!(self, Self::Swat)
+    }
+
+    pub const fn strip_weapon_pickups(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+}
+
 /// Customizable Halo CE PC Multiplayer match setup (shared by `halo-menu`, `halo-sim`, `halo-psp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MpMatchConfig {
     pub mode: MpMode,
+    pub variant: MpVariant,
     /// Score limit to win (`15`, `25`, `50`).
     pub score_limit: u16,
     /// Number of AI bots on Team 1 (`0..=8`; in Team Slayer, excludes player if player is on Team 1).
@@ -505,6 +610,7 @@ pub struct MpMatchConfig {
 impl MpMatchConfig {
     pub const DEFAULT: Self = Self {
         mode: MpMode::TeamSlayer,
+        variant: MpVariant::Classic,
         score_limit: 25,
         team1_bots: 3,
         team2_bots: 4,

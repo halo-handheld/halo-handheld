@@ -354,7 +354,7 @@ impl MenuState {
             MenuScreen::PlayerProfile => self.profile_page.fields().len(),
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 7,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, BACK
-            MenuScreen::MultiplayerSetup => 10,                      // Mode, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
+            MenuScreen::MultiplayerSetup => 11,                      // Mode, Variant, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
                 if MpMatchConfig::is_mp_mission(self.active_mission_id) {
@@ -739,7 +739,7 @@ impl MenuState {
                             if (self.installed_missions_mask & (1u16 << mid)) != 0 {
                                 self.pending_mission_id = mid;
                                 self.screen = MenuScreen::MultiplayerSetup;
-                                self.cursor = 8; // Highlight START MATCH while all options above are directly editable!
+                                self.cursor = 9; // Highlight START MATCH while all options above are directly editable!
                                 self.last_sfx = MenuSfx::Forward;
                             } else {
                                 self.set_status("MAP PACK NOT INSTALLED");
@@ -770,46 +770,54 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         1 if delta != 0 || confirm => {
+                            self.mp_config.variant = if delta < 0 {
+                                self.mp_config.variant.prev()
+                            } else {
+                                self.mp_config.variant.next()
+                            };
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        2 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let opts = [15u16, 25, 50];
                             let cur = opts.iter().position(|&v| v == self.mp_config.score_limit).unwrap_or(1) as i32;
                             self.mp_config.score_limit = opts[(cur + step).rem_euclid(3) as usize];
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        2 if delta != 0 || confirm => {
+                        3 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
                             let d = ((self.selected_difficulty as i32) + step).rem_euclid(4) as u8;
                             self.selected_difficulty = Difficulty::from_u8(d);
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        3 if delta != 0 => {
+                        4 if delta != 0 => {
                             self.mp_config.team1_bots = (self.mp_config.team1_bots as i32 + delta).clamp(0, 8) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        4 if delta != 0 => {
+                        5 if delta != 0 => {
                             self.mp_config.team2_bots = (self.mp_config.team2_bots as i32 + delta).clamp(0, 8) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        5 if delta != 0 || confirm => {
-                            self.mp_config.player_team ^= 1;
-                            self.last_sfx = MenuSfx::Cursor;
-                        }
                         6 if delta != 0 || confirm => {
-                            let step = if delta < 0 { -1 } else { 1 };
-                            self.mp_config.team1_color = ((self.mp_config.team1_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
+                            self.mp_config.player_team ^= 1;
                             self.last_sfx = MenuSfx::Cursor;
                         }
                         7 if delta != 0 || confirm => {
                             let step = if delta < 0 { -1 } else { 1 };
+                            self.mp_config.team1_color = ((self.mp_config.team1_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
+                        8 if delta != 0 || confirm => {
+                            let step = if delta < 0 { -1 } else { 1 };
                             self.mp_config.team2_color = ((self.mp_config.team2_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.last_sfx = MenuSfx::Cursor;
                         }
-                        8 if confirm => {
+                        9 if confirm => {
                             self.screen = MenuScreen::None;
                             self.last_sfx = MenuSfx::Forward;
                             return MenuAction::StartMission(self.pending_mission_id, self.selected_difficulty);
                         }
-                        9 if confirm => {
+                        10 if confirm => {
                             self.screen = MenuScreen::MultiplayerSelect;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Back;

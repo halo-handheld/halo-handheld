@@ -268,6 +268,7 @@ mod tests {
             players: 0,
             capacity: 2,
             team: false,
+            variant: pack_format::campaign::MpVariant::Classic,
             playing: false,
             open: true,
             minimum: GAME_VERSION,
@@ -345,7 +346,7 @@ mod tests {
         scan.saved = Some(server);
         let open = Info {
             name: *b"FOOTHILLS       ", region: 1, map: Map::BattleCreek,
-            players: 1, capacity: 2, team: false, playing: false, open: true,
+            players: 1, capacity: 2, team: false, variant: pack_format::campaign::MpVariant::Classic, playing: false, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
         };
         let mut buf = [0; MAX_PACKET];
@@ -390,6 +391,7 @@ mod tests {
             players: 1,
             capacity: 6,
             team: false,
+            variant: pack_format::campaign::MpVariant::Classic,
             playing: false,
             open: true,
             minimum: GAME_VERSION,

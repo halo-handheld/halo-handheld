@@ -578,46 +578,48 @@ pub unsafe fn draw_menu(
 
             let mut hdr = StackBuf::<48>::new();
             let _ = write!(hdr, "MAP: {}", pm.title);
-            draw_text_small(38, 50, COL_HALO_GOLD, hdr.as_str());
+            draw_text_small(38, 48, COL_HALO_GOLD, hdr.as_str());
 
-            let sy = 67 + (menu.cursor as i16) * 17;
-            draw_selection_bar(34, sy - 2, 446, sy + 14);
+            let sy = 63 + (menu.cursor as i16) * 15;
+            draw_selection_bar(34, sy - 2, 446, sy + 12);
 
             let c1_idx = (cfg.team1_color as usize) % MP_COLOR_COUNT;
             let c2_idx = (cfg.team2_color as usize) % MP_COLOR_COUNT;
             let is_ffa = cfg.mode == MpMode::SlayerFfa;
 
-            // Color preview swatches on rows 6 & 7
+            // Color preview swatches on rows 7 & 8
             begin_2d();
-            draw_rect(352, 67 + 6 * 17 + 1, 368, 67 + 6 * 17 + 11, MP_COLOR_ABGR[c1_idx]);
-            draw_rect(352, 67 + 7 * 17 + 1, 368, 67 + 7 * 17 + 11, MP_COLOR_ABGR[c2_idx]);
+            draw_rect(352, 63 + 7 * 15 + 1, 368, 63 + 7 * 15 + 10, MP_COLOR_ABGR[c1_idx]);
+            draw_rect(352, 63 + 8 * 15 + 1, 368, 63 + 8 * 15 + 10, MP_COLOR_ABGR[c2_idx]);
             end_2d();
 
             let mut r0 = StackBuf::<40>::new();
             let _ = write!(r0, "GAME MODE:      < {} >", cfg.mode.name());
-            let mut r1 = StackBuf::<40>::new();
-            let _ = write!(r1, "SCORE LIMIT:    < {} KILLS >", cfg.score_limit);
+            let mut r1 = StackBuf::<44>::new();
+            let _ = write!(r1, "VARIANT:        < {} >", cfg.variant.name());
             let mut r2 = StackBuf::<40>::new();
-            let _ = write!(r2, "BOT SKILL:      < {} >", menu.selected_difficulty.name());
-            let mut r3 = StackBuf::<44>::new();
-            if is_ffa {
-                let _ = write!(r3, "FFA BOTS A:     < {} >", cfg.team1_bots);
-            } else {
-                let _ = write!(r3, "TEAM 1 BOTS:    < {} >", cfg.team1_bots);
-            }
+            let _ = write!(r2, "SCORE LIMIT:    < {} KILLS >", cfg.score_limit);
+            let mut r3 = StackBuf::<40>::new();
+            let _ = write!(r3, "BOT SKILL:      < {} >", menu.selected_difficulty.name());
             let mut r4 = StackBuf::<44>::new();
             if is_ffa {
-                let _ = write!(r4, "FFA BOTS B:     < {} >", cfg.team2_bots);
+                let _ = write!(r4, "FFA BOTS A:     < {} >", cfg.team1_bots);
             } else {
-                let _ = write!(r4, "TEAM 2 BOTS:    < {} >", cfg.team2_bots);
+                let _ = write!(r4, "TEAM 1 BOTS:    < {} >", cfg.team1_bots);
             }
             let mut r5 = StackBuf::<44>::new();
+            if is_ffa {
+                let _ = write!(r5, "FFA BOTS B:     < {} >", cfg.team2_bots);
+            } else {
+                let _ = write!(r5, "TEAM 2 BOTS:    < {} >", cfg.team2_bots);
+            }
+            let mut r6 = StackBuf::<44>::new();
             let yt = if cfg.player_team == 0 { MP_COLOR_NAMES[c1_idx] } else { MP_COLOR_NAMES[c2_idx] };
-            let _ = write!(r5, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
-            let mut r6 = StackBuf::<40>::new();
-            let _ = write!(r6, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
+            let _ = write!(r6, "YOUR TEAM:      < TEAM {} ({}) >", cfg.player_team + 1, yt);
             let mut r7 = StackBuf::<40>::new();
-            let _ = write!(r7, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
+            let _ = write!(r7, "TEAM 1 COLOR:   < {} >", MP_COLOR_NAMES[c1_idx]);
+            let mut r8 = StackBuf::<40>::new();
+            let _ = write!(r8, "TEAM 2 COLOR:   < {} >", MP_COLOR_NAMES[c2_idx]);
 
             let labels = [
                 r0.as_str(),
@@ -628,14 +630,15 @@ pub unsafe fn draw_menu(
                 r5.as_str(),
                 r6.as_str(),
                 r7.as_str(),
+                r8.as_str(),
                 "START MATCH",
                 "BACK",
             ];
             for (i, txt) in labels.iter().enumerate() {
-                let y = 67 + (i as i16) * 17;
+                let y = 63 + (i as i16) * 15;
                 let col = if i == menu.cursor {
                     COL_HALO_SEL_TEXT
-                } else if i == 8 {
+                } else if i == 9 {
                     COL_HALO_GOLD
                 } else {
                     COL_HALO_TEXT

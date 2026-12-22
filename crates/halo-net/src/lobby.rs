@@ -11,7 +11,7 @@ pub use content::{
 };
 
 use pack_format::campaign::{
-    is_canonical_profile_char, uppercase_latin_char, Difficulty, MpMode, PlayerProfile,
+    is_canonical_profile_char, uppercase_latin_char, Difficulty, MpMode, MpVariant, PlayerProfile,
 };
 
 /// Shared by all platforms. Revision 14 adds lobby countdown, Join-in-Progress, bot backfill,
@@ -397,6 +397,7 @@ pub enum Bots {
 pub struct Rules {
     pub map: Map,
     pub mode: MpMode,
+    pub variant: MpVariant,
     pub score_limit: u16,
     pub bots: Bots,
 }
@@ -405,6 +406,7 @@ impl Rules {
     pub const DUEL: Self = Self {
         map: Map::BattleCreek,
         mode: MpMode::SlayerFfa,
+        variant: MpVariant::Classic,
         score_limit: 15,
         bots: Bots::Off,
     };

@@ -1692,7 +1692,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -1740,6 +1740,10 @@ fn run() -> Result<(), String> {
                     "team" | "teamslayer" => MpMode::TeamSlayer,
                     _ => return Err("Mode must be ffa or team".into()),
                 };
+            }
+            "--variant" => {
+                cfg.rules.variant = pack_format::campaign::MpVariant::parse_cli(&v)
+                    .ok_or("Variant must be classic, shotty-snipers, rockets, pistols, or swat")?;
             }
             "--countdown-secs" => {
                 cfg.countdown_secs = v.parse().map_err(|_| "Invalid countdown-secs")?;

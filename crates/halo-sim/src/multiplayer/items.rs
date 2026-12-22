@@ -58,7 +58,7 @@ fn placement(p: &PackPropPlacement, hdr: &PropPackHeader, map: u8) -> Option<(u8
 }
 
 impl Items {
-    pub(super) fn read(bytes: &[u8], map: u8) -> Result<Self, DuelError> {
+    pub(super) fn read(bytes: &[u8], map: u8, variant: pack_format::campaign::MpVariant) -> Result<Self, DuelError> {
         let mut out = Self { len: 0, records: [Spawn::default(); MAP_ITEMS],
                              models: [u16::MAX; 8], recycle: 0 };
         if bytes.is_empty() { return Ok(out); }
@@ -68,12 +68,21 @@ impl Items {
         if rows.len() != hdr.placement_count as usize { return Err(DuelError::InvalidItems); }
         for (index, p) in rows.iter().enumerate() {
             let Some((sub, period)) = placement(p, hdr, map) else { continue };
+            let weapon = p.kind == PROP_KIND_WEAPON;
+            if weapon && variant.strip_weapon_pickups() {
+                continue;
+            }
+            if !weapon
+                && ((variant.no_grenades() && matches!(sub, EQIP_SUB_FRAG_GRENADE | EQIP_SUB_PLASMA_GRENADE))
+                    || (variant.no_shields() && matches!(sub, EQIP_SUB_OVERSHIELD | EQIP_SUB_ACTIVE_CAMO)))
+            {
+                continue;
+            }
             if out.len == MAP_ITEMS || index > u16::MAX as usize || !(1..=0x7fff).contains(&period)
                 || p.model_index as u32 >= hdr.model_count || !p.rot[0].is_finite()
                 || !p.pos.iter().all(|x| x.is_finite() && x.abs() <= 65536.) {
                 return Err(DuelError::InvalidItems);
             }
-            let weapon = p.kind == PROP_KIND_WEAPON;
             if weapon { out.models[sub as usize] = p.model_index; }
             let (loaded, reserve) = props::initial_quantity(&hdr.gameplay, weapon, sub);
             if loaded.saturating_add(reserve) > 0x7fff { return Err(DuelError::InvalidItems); }
@@ -389,7 +398,7 @@ mod tests {
             let bytes = std::fs::read(std::format!("{packs}/{name}/props.hpak")).unwrap();
             let hdr = parse_prop_header(&bytes).unwrap();
             let rows = prop_placements(&bytes, hdr);
-            let items = Items::read(&bytes, map as u8).unwrap();
+            let items = Items::read(&bytes, map as u8, pack_format::campaign::MpVariant::Classic).unwrap();
             assert!(items.len >= 22 && items.len <= MAP_ITEMS, "{name}: {}", items.len);
             let mut seen = 0;
             for rec in &items.records[..items.len] {

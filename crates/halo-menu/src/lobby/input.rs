@@ -20,7 +20,7 @@ pub enum Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Ready, Team, Vote, Chat, Kick, Bots, Rules, Start, Leave,
-    Map, Mode, Score, Count, Difficulty, Apply, Back, Stay,
+    Map, Mode, Variant, Score, Count, Difficulty, Apply, Back, Stay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,12 +150,12 @@ impl Controller {
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Carnage | Page::Chat | Page::Kick => &[Back],
             Page::Rules => match (self.seat, self.draft.bots, self.draft.mode) {
-                (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Apply, Back],
-                (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Apply, Back],
-                (Seat::Host, _, _) => &[Map, Mode, Score, Bots, Count, Difficulty, Apply, Back],
-                (Seat::Guest, super::Bots::Off, _) => &[Map, Mode, Score, Bots, Back],
-                (Seat::Guest, _, MpMode::TeamSlayer) => &[Map, Mode, Score, Bots, Difficulty, Back],
-                (Seat::Guest, _, _) => &[Map, Mode, Score, Bots, Count, Difficulty, Back],
+                (Seat::Host, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Apply, Back],
+                (Seat::Host, _, MpMode::TeamSlayer) => &[Map, Mode, Variant, Score, Bots, Difficulty, Apply, Back],
+                (Seat::Host, _, _) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Apply, Back],
+                (Seat::Guest, super::Bots::Off, _) => &[Map, Mode, Variant, Score, Bots, Back],
+                (Seat::Guest, _, MpMode::TeamSlayer) => &[Map, Mode, Variant, Score, Bots, Difficulty, Back],
+                (Seat::Guest, _, _) => &[Map, Mode, Variant, Score, Bots, Count, Difficulty, Back],
             },
         }
     }
@@ -431,7 +431,7 @@ impl Controller {
                 self.room_page(Row::Rules);
                 effect
             }
-            Row::Map | Row::Mode | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
+            Row::Map | Row::Mode | Row::Variant | Row::Score | Row::Bots | Row::Count | Row::Difficulty => {
                 if self.seat != Seat::Host { return Effect::Blocked(Block::HostOnly); }
                 let mut next = self.draft;
                 let left = !cross && horizontal == btn::LEFT;
@@ -491,6 +491,9 @@ fn adjust(rules: &mut Rules, row: Row, left: bool) {
             if let (MpMode::TeamSlayer, Bots::One(d)) = (rules.mode, rules.bots) {
                 rules.bots = Bots::Two(d);
             }
+        }
+        Row::Variant => {
+            rules.variant = if left { rules.variant.prev() } else { rules.variant.next() };
         }
         Row::Score => {
             let limits = [15, 25, 50];

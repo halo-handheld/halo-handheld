@@ -369,6 +369,26 @@ pub fn check_wall_segment(
     None
 }
 
+/// True eye-to-eye line-of-sight check rejecting walls, floors, AND ceilings without adding a waist offset.
+pub fn has_line_of_sight(from_eye: [f32; 3], to_eye: [f32; 3], world: CollisionWorld<'_>) -> bool {
+    if world.tris.is_empty() {
+        return true;
+    }
+    let dx = to_eye[0] - from_eye[0];
+    let dy = to_eye[1] - from_eye[1];
+    let dz = to_eye[2] - from_eye[2];
+    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+    if dist < 1e-4 {
+        return true;
+    }
+    let inv = 1.0 / dist;
+    let dir = [dx * inv, dy * inv, dz * inv];
+    match raycast_world(from_eye, dir, dist, world) {
+        Some(hit) if hit.t < dist - 0.05 => false,
+        _ => true,
+    }
+}
+
 /// Swept horizontal wall guard + multi-pass capsule collision for BOTH players and NPCs/AI.
 /// Prevents characters from tunneling through thin interior bulkheads, glass walls, or 90-degree corners.
 /// Returns `(SlideResult, wall_blocked_or_prevented_tunnel)`.

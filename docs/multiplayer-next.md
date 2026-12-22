@@ -187,7 +187,7 @@ ALL             SLAYER          [X] JOIN LOBBY
 ##### Wave 2 · Maps & Mode Variety
 - [x] **New Map — Wizard (`wizard.map`)** — 5th multiplayer map (tight symmetrical arena + 4 corner teleporters) across Local Practice, Ad Hoc, Online Server Browser, Map Voting, and Setup Wizard.
 - [x] **New Map — Damnation (`damnation.map`)** — 6th multiplayer map (multi-tier Covenant shrine, expands rotation from 4 → 6 maps).
-- [ ] **Preset Slayer Variants** — `SHOTTY SNIPERS`, `ROCKETS`, `PISTOLS ONLY`, `SWAT` (server-side loadout presets + lobby/browser tags).
+- [x] **Preset Slayer Variants** — `SHOTTY SNIPERS`, `ROCKETS`, `PISTOLS ONLY`, `SWAT` (server-side `--variant` loadout presets, stripped weapon pickups, SWAT zero-shield/zero-radar/1-shot headshot rules, and Local Practice / Lobby / Server Browser labels).
 
 ##### Wave 3 · Objective Modes
 - [ ] **Capture the Flag (Blood Gulch)** — Flag pickup, drop/reset timer, return, carrier HUD/waypoint, team capture scoring, and authentic Halo CE CTF announcer callouts.

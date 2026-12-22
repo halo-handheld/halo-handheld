@@ -5583,6 +5583,136 @@ impl World {
     /// 2. Keeps AI bipeds loaded into a Covenant Spirit Dropship (`vehicle_load_magic`) locked
     ///    to the dropship's live world position until `vehicle_unload`.
 
+    /// Apply the active `MpVariant` (Classic / Shotty Snipers / Rockets / Pistols Only / SWAT)
+    /// loadout, shields, grenades, and bot `weapon_kind` to biped `idx`.
+    pub fn apply_mp_variant_loadout(&mut self, idx: usize, _is_bg: bool) {
+        use pack_format::campaign::MpVariant;
+        if idx >= MAX_BIPEDS {
+            return;
+        }
+        let variant = self.mp_config.variant;
+        let is_bot = idx != self.player_index && self.ai[idx].enabled;
+        let base_shield = self.gameplay.max_shield.max(75.0);
+        let b = &mut self.bipeds[idx];
+        match variant {
+            MpVariant::Classic => {
+                b.max_shield = base_shield;
+                b.shield = base_shield;
+            }
+            MpVariant::ShottySnipers => {
+                b.max_shield = base_shield;
+                b.shield = base_shield;
+                b.grenades = 2;
+                b.plasma_grenades = 2;
+                b.selected_grenade = 0;
+                if is_bot && (idx & 1) == 1 {
+                    b.weapons[0] = WeaponSlot { kind: WeaponKind::Shotgun, mag_ammo: 12, reserve_ammo: 36 };
+                    b.weapons[1] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
+                } else {
+                    b.weapons[0] = WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 };
+                    b.weapons[1] = WeaponSlot { kind: WeaponKind::Shotgun, mag_ammo: 12, reserve_ammo: 36 };
+                }
+                b.active_weapon = 0;
+                b.zoom_level = 0;
+                b.scoped = false;
+            }
+            MpVariant::Rockets => {
+                b.max_shield = base_shield;
+                b.shield = base_shield;
+                b.grenades = 2;
+                b.plasma_grenades = 2;
+                b.selected_grenade = 0;
+                b.weapons[0] = WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 8 };
+                b.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 60 };
+                b.active_weapon = 0;
+                b.zoom_level = 0;
+                b.scoped = false;
+            }
+            MpVariant::PistolsOnly => {
+                b.max_shield = base_shield;
+                b.shield = base_shield;
+                b.grenades = 2;
+                b.plasma_grenades = 2;
+                b.selected_grenade = 0;
+                b.weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+                b.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+                b.active_weapon = 0;
+                b.zoom_level = 0;
+                b.scoped = false;
+            }
+            MpVariant::Swat => {
+                b.max_shield = 0.0;
+                b.shield = 0.0;
+                b.overshield_charge_ticks = 0;
+                b.shield_delay_ticks = 0;
+                b.shield_depleted_ticks = 0;
+                b.grenades = 0;
+                b.plasma_grenades = 0;
+                b.selected_grenade = 0;
+                b.weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+                b.weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+                b.active_weapon = 0;
+                b.zoom_level = 0;
+                b.scoped = false;
+            }
+        }
+        let primary = self.bipeds[idx].weapons[self.bipeds[idx].active_weapon as usize].kind;
+        if is_bot {
+            self.ai[idx].weapon_kind = match primary {
+                WeaponKind::AssaultRifle => 0,
+                WeaponKind::Pistol => 1,
+                WeaponKind::PlasmaRifle => 2,
+                WeaponKind::PlasmaPistol => 3,
+                WeaponKind::SniperRifle => 4,
+                WeaponKind::Needler => 5,
+                WeaponKind::RocketLauncher => 6,
+                WeaponKind::Shotgun => 7,
+            };
+        }
+        if idx == self.player_index {
+            self.fp_weapon = fp_weapon::FpWeaponController::new(primary);
+        }
+    }
+
+    /// Filter floor pickups for the active `MpVariant` (Local Practice).
+    pub fn apply_mp_variant_pickups(&mut self) {
+        use pack_format::prop_pack::{
+            EQIP_SUB_ACTIVE_CAMO, EQIP_SUB_FRAG_GRENADE, EQIP_SUB_OVERSHIELD,
+            EQIP_SUB_PLASMA_GRENADE,
+        };
+        let variant = self.mp_config.variant;
+        if !variant.strip_weapon_pickups() && !variant.no_grenades() && !variant.no_shields() {
+            return;
+        }
+        for pk in &mut self.pickups {
+            if !pk.active {
+                continue;
+            }
+            let drop_it = if pk.is_weapon {
+                variant.strip_weapon_pickups()
+            } else {
+                (variant.no_grenades()
+                    && matches!(pk.subtype, EQIP_SUB_FRAG_GRENADE | EQIP_SUB_PLASMA_GRENADE))
+                    || (variant.no_shields()
+                        && matches!(pk.subtype, EQIP_SUB_OVERSHIELD | EQIP_SUB_ACTIVE_CAMO))
+            };
+            if drop_it {
+                pk.active = false;
+                pk.respawn_ticks = 0;
+                pk.bsp_mask = 0;
+            }
+        }
+    }
+
+    fn apply_mp_variant_to_all_active(&mut self, is_bg: bool) {
+        for idx in 0..MAX_BIPEDS {
+            if self.bipeds[idx].active {
+                self.apply_mp_variant_loadout(idx, is_bg);
+            }
+        }
+        self.apply_mp_variant_pickups();
+    }
+
     /// Blood Gulch Multiplayer Slayer vs. Spartan Combat Bots (`bloodgulch.map`, mission_id == 10).
     /// Honors `self.mp_config` (Team Slayer / FFA, configurable bot counts per team, custom team armor colors)
     /// and spawns drivable retail Blood Gulch Warthogs AND Ghosts!
@@ -5724,6 +5854,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(true);
         count
     }
 
@@ -5861,6 +5992,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(false);
         count
     }
 
@@ -5992,6 +6124,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(false);
         count
     }
 
@@ -6227,6 +6360,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(false);
         count
     }
 
@@ -6349,6 +6483,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(false);
         count
     }
 
@@ -6471,6 +6606,7 @@ impl World {
                 count += 1;
             }
         }
+        self.apply_mp_variant_to_all_active(false);
         count
     }
 
@@ -6975,7 +7111,7 @@ impl World {
             p.active_weapon = 0;
             p.zoom_level = 0;
             p.scoped = false;
-            self.fp_weapon.visual_weapon = WeaponKind::AssaultRifle;
+            self.apply_mp_variant_loadout(pi, is_bg);
             self.death_cam_ticks = 0;
             self.respawn_timer = 0;
             self.last_damage_ticks = 0;
@@ -7044,6 +7180,7 @@ impl World {
                     self.ai[bi].seen_target = false;
                     self.ai[bi].alert_ticks = 0;
                     self.ai[bi].patrol_wp = (1 + ((bi + (self.tick_count as usize)) % 5)) as u8;
+                    self.apply_mp_variant_loadout(bi, is_bg);
                 }
             }
         }
@@ -13807,6 +13944,79 @@ mod tier2_opence_parity_tests {
             for (bi, b) in w.bipeds.iter().enumerate() {
                 if b.active && b.health > 0.0 {
                     assert!(b.pos[2] > min_z, "{code} biped[{bi}] fell below floor: {:?}", b.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave2b_slayer_variants_loadouts_shields_and_pickup_rules() {
+        use pack_format::campaign::MpVariant;
+        use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, EQIP_SUB_HEALTH_PACK, EQIP_SUB_OVERSHIELD};
+
+        for variant in MpVariant::ALL {
+            let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+            w.script_vm.mission_id = pack_format::campaign::BATTLE_CREEK_MISSION_ID;
+            w.mp_config.variant = variant;
+            w.mp_config.team1_bots = 2;
+            w.mp_config.team2_bots = 2;
+            // Seed synthetic weapon, grenade, overshield, and health pickups before spawning
+            w.pickups[0] = props::SimPickup { active: true, is_weapon: true, subtype: 6, bsp_mask: 1, ..props::SimPickup::EMPTY };
+            w.pickups[1] = props::SimPickup { active: true, is_weapon: false, subtype: EQIP_SUB_FRAG_GRENADE, bsp_mask: 1, ..props::SimPickup::EMPTY };
+            w.pickups[2] = props::SimPickup { active: true, is_weapon: false, subtype: EQIP_SUB_OVERSHIELD, bsp_mask: 1, ..props::SimPickup::EMPTY };
+            w.pickups[3] = props::SimPickup { active: true, is_weapon: false, subtype: EQIP_SUB_HEALTH_PACK, bsp_mask: 1, ..props::SimPickup::EMPTY };
+
+            let spawned = w.spawn_battlecreek_bots();
+            assert_eq!(spawned, 4);
+
+            let p = w.player();
+            match variant {
+                MpVariant::Classic => {
+                    assert_eq!(p.weapons[0].kind, WeaponKind::AssaultRifle);
+                    assert_eq!(p.weapons[1].kind, WeaponKind::Pistol);
+                    assert!(p.max_shield >= 75.0 && p.shield >= 75.0);
+                    assert!(w.pickups[0].active && w.pickups[1].active && w.pickups[2].active && w.pickups[3].active);
+                }
+                MpVariant::ShottySnipers => {
+                    assert_eq!(p.weapons[0].kind, WeaponKind::SniperRifle);
+                    assert_eq!(p.weapons[1].kind, WeaponKind::Shotgun);
+                    assert!(!w.pickups[0].active, "weapon pickups stripped");
+                    assert!(w.pickups[1].active && w.pickups[2].active && w.pickups[3].active);
+                }
+                MpVariant::Rockets => {
+                    assert_eq!(p.weapons[0].kind, WeaponKind::RocketLauncher);
+                    assert_eq!(p.weapons[1].kind, WeaponKind::Pistol);
+                    assert!(!w.pickups[0].active);
+                }
+                MpVariant::PistolsOnly => {
+                    assert_eq!(p.weapons[0].kind, WeaponKind::Pistol);
+                    assert_eq!(p.weapons[1].kind, WeaponKind::Pistol);
+                    assert!(!w.pickups[0].active);
+                }
+                MpVariant::Swat => {
+                    assert_eq!(p.weapons[0].kind, WeaponKind::Pistol);
+                    assert_eq!(p.max_shield, 0.0);
+                    assert_eq!(p.shield, 0.0);
+                    assert_eq!(p.grenades, 0);
+                    assert_eq!(p.plasma_grenades, 0);
+                    assert!(!w.pickups[0].active && !w.pickups[1].active && !w.pickups[2].active);
+                    assert!(w.pickups[3].active, "health pack stays active in SWAT");
+                    // Verify SWAT shield stays 0 after 60 ticks and bots also have 0 shield & pistol
+                    for bi in 1..=4 {
+                        assert_eq!(w.bipeds[bi].max_shield, 0.0);
+                        assert_eq!(w.bipeds[bi].shield, 0.0);
+                        assert_eq!(w.ai[bi].weapon_kind, 1);
+                    }
+                    // Verify 1-shot M6D Pistol headshot instant kill in SWAT!
+                    w.bipeds[0].pos = [0.0, 0.0, 0.0];
+                    w.bipeds[0].yaw = 0.0;
+                    w.bipeds[0].pitch = 0.0;
+                    w.bipeds[1].pos = [3.0, 0.0, 0.0];
+                    w.bipeds[1].team = 1;
+                    let col = CollisionWorld::from_flat(&[]);
+                    w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+                    assert!(w.bipeds[1].health <= 0.0, "SWAT Pistol headshot must 1-shot kill!");
+                    assert_eq!(w.bipeds[0].shield, 0.0, "SWAT shield must never regenerate");
                 }
             }
         }

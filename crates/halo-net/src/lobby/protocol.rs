@@ -18,7 +18,7 @@ use super::{
     ArenaRoster, Bots, CarnageStats, ChatText, GameVersion, LoadFailure, LoadStage, LobbyChat,
     MapVoteState, Rules, LOBBY_CHAT_MAX_LEN, MAX_ARENA_PLAYERS,
 };
-use pack_format::campaign::{Difficulty, MpMode, PlayerProfile};
+use pack_format::campaign::{Difficulty, MpMode, MpVariant, PlayerProfile};
 
 const MAGIC: &[u8; 4] = b"HPLB";
 pub const VERSION: u8 = 1;
@@ -106,23 +106,30 @@ fn write_rules(r: Rules) -> Result<[u8; 5], Error> {
         Bots::One(d) => (1, d as u8),
         Bots::Two(d) => (2, d as u8),
     };
-    let team = r.mode == MpMode::TeamSlayer;
-    Ok([r.map as u8, team as u8, r.score_limit as u8, count, difficulty])
+    let mode_byte = (if r.mode == MpMode::TeamSlayer { 1u8 } else { 0u8 }) | ((r.variant as u8) << 4);
+    Ok([r.map as u8, mode_byte, r.score_limit as u8, count, difficulty])
 }
 
 fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
-    let mode = match bytes[1] {
+    let mode = match bytes[1] & 0x0F {
         0 => MpMode::SlayerFfa,
         1 => MpMode::TeamSlayer,
         _ => return Err(Error::Rules),
     };
+    let variant = MpVariant::from_u8(bytes[1] >> 4).ok_or(Error::Rules)?;
     let bots = match (bytes[3], bytes[4]) {
         (0, 0) => Bots::Off,
         (1, d @ 0..=3) => Bots::One(Difficulty::from_u8(d)),
         (2, d @ 0..=3) => Bots::Two(Difficulty::from_u8(d)),
         _ => return Err(Error::Rules),
     };
-    let rules = Rules { map: Map::from_id(bytes[0]).ok_or(Error::Rules)?, mode, score_limit: bytes[2] as u16, bots };
+    let rules = Rules {
+        map: Map::from_id(bytes[0]).ok_or(Error::Rules)?,
+        mode,
+        variant,
+        score_limit: bytes[2] as u16,
+        bots,
+    };
     if !rules.valid() { return Err(Error::Rules); }
     Ok(rules)
 }

@@ -470,7 +470,7 @@ impl<'a> Duel<'a> {
         if starts.len < player_count {
             return Err(DuelError::NoSpawnPair);
         }
-        let items = items::Items::read(col.prop_bytes, rules.map as u8)?;
+        let items = items::Items::read(col.prop_bytes, rules.map as u8, rules.variant)?;
         let (i0, i1) = (0..starts.len).find_map(|i| {
             starts.pick(i + 1, Some(starts.entries[i].position)).map(|(j, _)| (i, j))
         }).ok_or(DuelError::NoSpawnPair)?;
@@ -510,7 +510,7 @@ impl<'a> Duel<'a> {
         world.player_index = local_seat;
         let default_colors: [u8; MAX_PLAYERS] = [0, 1, 2, 3, 4, 5];
         world.mp_config = MpMatchConfig {
-            mode: rules.mode, score_limit: rules.score_limit,
+            mode: rules.mode, variant: rules.variant, score_limit: rules.score_limit,
             team1_bots: 0, team2_bots: 0,
             player_team: seat_team(rules.mode, local_seat, team_mask),
             team1_color: if rules.mode == MpMode::TeamSlayer { 1 } else { default_colors[0] },
@@ -523,6 +523,7 @@ impl<'a> Duel<'a> {
             let team = seat_team(rules.mode, s, team_mask);
             let color = seat_armor_color(rules.mode, s, team_mask, &default_colors);
             world.bipeds[s] = spawn_seat(s, team, color, 0, starts.entries[index]);
+            world.apply_mp_variant_loadout(s, false);
             humans[s] = Human { next_start: index + 1, ..Human::default() };
         }
         for s in player_count..MAX_PLAYERS {
@@ -609,6 +610,7 @@ impl<'a> Duel<'a> {
             self.world.bipeds[i] = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[index]);
             self.world.bipeds[i].armor_parts = self.parts[i];
             self.world.bipeds[i].visor_color = self.visors[i];
+            self.world.apply_mp_variant_loadout(i, false);
             self.humans[i].next_start = index + 1;
         }
         true
@@ -637,11 +639,13 @@ impl<'a> Duel<'a> {
             let mut b = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[idx]);
             b.armor_parts = self.parts[i];
             b.visor_color = self.visors[i];
-            if (self.active_mask & (1 << i)) == 0 {
-                b.active = false;
-                b.health = 0.0;
-            }
+            let inactive = (self.active_mask & (1 << i)) == 0;
             self.world.bipeds[i] = b;
+            self.world.apply_mp_variant_loadout(i, false);
+            if inactive {
+                self.world.bipeds[i].active = false;
+                self.world.bipeds[i].health = 0.0;
+            }
             self.humans[i].next_start = idx + 1;
         }
         for i in self.player_count..MAX_PLAYERS {
@@ -765,6 +769,7 @@ impl<'a> Duel<'a> {
         self.world.bipeds[seat] = spawn_seat(seat, seat_tm, color, self.helmets[seat], self.starts.entries[idx]);
         self.world.bipeds[seat].armor_parts = self.parts[seat];
         self.world.bipeds[seat].visor_color = self.visors[seat];
+        self.world.apply_mp_variant_loadout(seat, false);
         self.humans[seat] = Human {
             next_start: idx + 1,
             ..Human::default()
@@ -811,7 +816,7 @@ impl<'a> Duel<'a> {
             let dy = them.pos[1] - me.pos[1];
             let dz = them.pos[2] - me.pos[2];
             let d2 = dx * dx + dy * dy + dz * dz;
-            let vis = collision::check_wall_segment(me.eye_pos(), them.eye_pos(), col).is_none();
+            let vis = collision::has_line_of_sight(me.eye_pos(), them.eye_pos(), col);
             let better = match best_target {
                 None => true,
                 Some((_, bd2, bvis)) => (vis && !bvis) || (vis == bvis && d2 < bd2),
@@ -1245,6 +1250,7 @@ impl<'a> Duel<'a> {
         b.melee_kills = melee_kills;
         b.splatter_kills = splatter_kills;
         b.weapon_kills = weapon_kills;
+        w.apply_mp_variant_loadout(i, false);
         h.next_start = index + 1;
         h.respawn = None;
         h.assisted = false;
@@ -1253,7 +1259,6 @@ impl<'a> Duel<'a> {
             w.last_damage_ticks = 0;
             w.audio_queue.shield_low_timer = 0;
             w.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
-            w.fp_weapon = crate::fp_weapon::FpWeaponController::new(b.weapons[b.active_weapon as usize].kind);
         }
     }
 }

@@ -137,6 +137,7 @@ pub struct Info {
     pub team: bool,
     pub playing: bool,
     pub open: bool,
+    pub variant: pack_format::campaign::MpVariant,
     pub minimum: GameVersion,
     pub simulation: u32,
 }
@@ -155,19 +156,23 @@ impl Info {
             self.map as u8,
             self.players,
             self.capacity,
-            self.team as u8 | (self.playing as u8) << 1 | (self.open as u8) << 2,
+            self.team as u8
+                | ((self.playing as u8) << 1)
+                | ((self.open as u8) << 2)
+                | ((self.variant as u8) << 4),
         ]);
         out[21..25].copy_from_slice(&self.minimum.to_wire());
         out[25..29].copy_from_slice(&self.simulation.to_be_bytes());
     }
     fn read(b: &[u8]) -> Option<Self> {
+        let variant = pack_format::campaign::MpVariant::from_u8(b.get(20).copied()? >> 4)?;
         if b.len() != INFO
             || !b[..16].iter().all(|c| (32..=126).contains(c))
             || b[..16].iter().all(|&c| c == 32)
             || b[16] as usize >= REGIONS.len()
             || !(2..=6).contains(&b[19])
             || b[18] > b[19]
-            || b[20] > 7
+            || (b[20] & 0x08) != 0
         {
             return None;
         }
@@ -180,6 +185,7 @@ impl Info {
             team: b[20] & 1 != 0,
             playing: b[20] & 2 != 0,
             open: b[20] & 4 != 0,
+            variant,
             minimum: GameVersion::from_wire(b[21..25].try_into().ok()?)?,
             simulation: u32::from_be_bytes(b[25..29].try_into().ok()?),
         })
@@ -330,6 +336,7 @@ pub fn decode(bytes: &[u8]) -> Option<(u64, Message<'_>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pack_format::campaign::MpVariant;
     #[test]
     fn protocol_is_bounded_and_rejects_bad_data() {
         let info = Info {
@@ -339,6 +346,7 @@ mod tests {
             players: 2,
             capacity: 6,
             team: true,
+            variant: MpVariant::Classic,
             playing: true,
             open: true,
             minimum: GAME_VERSION,

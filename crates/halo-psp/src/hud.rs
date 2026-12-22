@@ -409,7 +409,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let os_layer2 = (vis_ratio - 1.0).clamp(0.0, 1.0); // 1x..2x emerald-green Overshield layer
         let os_layer3 = (vis_ratio - 2.0).clamp(0.0, 1.0); // 2x..3x bright gold-white Overshield layer
         let has_os = raw_shield_ratio > 1.01;
-        let low_shield = shield_frac < 0.25;
+        let low_shield = p.max_shield > 0.0 && shield_frac < 0.25;
         let shield_flash = low_shield && ((world.tick_count / 5) & 1) == 0;
         let shield_fill_col = if shield_flash {
             HALO_RED_ALERT
@@ -540,7 +540,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         //    with FOV cone radius `24px` -> disc, rim, pulse, cone & blips all share `(38, 234)`!
         // -----------------------------------------------------------------
         let (sy_yaw, cy_yaw) = sim_sin_cos(p.yaw);
-        let show_radar = (!world.hs_vm.loaded || world.hs_vm.hud_show_radar) && (!world.hs_vm.hud_blink_radar || blink_on);
+        let no_radar = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+            && world.mp_config.variant.no_radar();
+        let show_radar = !no_radar && (!world.hs_vm.loaded || world.hs_vm.hud_show_radar) && (!world.hs_vm.hud_blink_radar || blink_on);
         let rcx = 38i16;
         let rcy = 234i16;
         let r_rad = 24i16;
@@ -855,7 +857,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    if !is_mp_dead && p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
+    if !is_mp_dead && p.max_shield > 0.0 && p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
         draw_text_hud_compact(386, 37, HALO_RED_ALERT, "Shield Low");
     }
 
@@ -1914,8 +1916,12 @@ pub unsafe fn draw_local_countdown_overlay(
     let mw = measure_text(msg.as_str(), false);
     draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
 
-    let mut sub = StackBuf::<48>::new();
-    let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.mode.name(), cfg.score_limit);
+    let mut sub = StackBuf::<56>::new();
+    if cfg.variant == pack_format::campaign::MpVariant::Classic {
+        let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.mode.name(), cfg.score_limit);
+    } else {
+        let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.variant.name(), cfg.score_limit);
+    }
     let sw = measure_text(sub.as_str(), false);
     draw_text_hud_compact((480 - sw) / 2, 134, HALO_CYAN_BRIGHT, sub.as_str());
 }

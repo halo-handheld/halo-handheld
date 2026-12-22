@@ -298,7 +298,9 @@ fn find_nearest_nav_node_col(pos: [f32; 3], nav_nodes: &[PackNavNode], bsp_col: 
             break;
         }
         let nc = nav_nodes[cand as usize].centroid;
-        if crate::collision::check_wall_segment(pos, nc, bsp_col).is_none() {
+        if (nc[2] - pos[2]).abs() < 1.10
+            && crate::collision::check_wall_segment(pos, nc, bsp_col).is_none()
+        {
             return cand;
         }
     }
@@ -339,9 +341,10 @@ pub fn compute_nav_waypoint_with_doors_col(
     }
     let bsp_col = col.without_props();
     let direct_d2 = dist_sq_3(from_pos, goal_pos);
-    // Only take the direct straight-line shortcut if NO solid BSP wall separates from_pos and goal_pos!
+    // Only take the direct straight-line shortcut if on the SAME floor (`|dz| < 0.55`) AND no solid BSP wall separates them!
+    // (Prevents Battle Creek/Chill Out bots directly above/below a ceiling slab from walking in circles over the target!)
     if direct_d2 < 2.25
-        && (from_pos[2] - goal_pos[2]).abs() < 1.2
+        && (from_pos[2] - goal_pos[2]).abs() < 0.55
         && crate::collision::check_wall_segment(from_pos, goal_pos, bsp_col).is_none()
     {
         return goal_pos;
@@ -362,7 +365,7 @@ pub fn compute_nav_waypoint_with_doors_col(
                 let nb = nav_nodes[cur].neighbors[k] as usize;
                 if nb < nav_nodes.len() {
                     let nc = nav_nodes[nb].centroid;
-                    if (nc[2] - from_pos[2]).abs() < 0.75 {
+                    if (nc[2] - from_pos[2]).abs() < 1.10 {
                         let nd2 = dist_sq_3(nc, from_pos);
                         if nd2 < best_d2 {
                             best_d2 = nd2;
@@ -377,7 +380,7 @@ pub fn compute_nav_waypoint_with_doors_col(
             }
         }
         let cached_clear = best_d2 < 49.0
-            && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 0.75
+            && (nav_nodes[best_i].centroid[2] - from_pos[2]).abs() < 1.10
             && (bsp_col.tris.is_empty()
                 || crate::collision::check_wall_segment(from_pos, nav_nodes[best_i].centroid, bsp_col).is_none());
         if cached_clear {
@@ -494,8 +497,8 @@ pub fn compute_nav_waypoint_with_doors_col(
                     + (nb_c[1] - cur_c[1]) * (nb_c[1] - cur_c[1]),
             );
             // Allow gentle walkable ramps (e.g. Chill Out NE ramp dz=+0.79 over dxy=2.0..3.3 wu)
-            // while still blocking steep vertical ledges/cryo-pedestals!
-            if step_dz > 0.90 || (step_dz > 0.55 && step_dz > step_dxy * 0.62) || step_dz < -1.20 {
+            // and safe 1-story drop-offs (e.g. Battle Creek base roof -> creek dz=-1.35) while blocking steep climbs!
+            if step_dz > 0.90 || (step_dz > 0.55 && step_dz > step_dxy * 0.62) || step_dz < -1.65 {
                 continue;
             }
             let mut step_cost = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);

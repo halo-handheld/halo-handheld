@@ -103,6 +103,7 @@ impl Arena {
             players,
             capacity: self.max_players as u8,
             team: self.rules.mode == MpMode::TeamSlayer,
+            variant: self.rules.variant,
             playing,
             open: self.has_open_seat(playing, jip, players as usize),
             minimum: self.required_version,
