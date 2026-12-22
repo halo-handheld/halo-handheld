@@ -287,6 +287,33 @@ pub unsafe fn draw_menu(
                     draw_profile_emblem(cx, cy, 5, emblem_id, armor);
                     end_2d();
                 }
+                Draw::ScrollBar { x, y0, y1, offset, visible, total } => {
+                    if total > visible && y1 > y0 + 8 {
+                        let track_h = (y1 - y0) as i32;
+                        let vis = visible.max(1) as i32;
+                        let tot = total.max(1) as i32;
+                        let max_off = (tot - vis).max(1);
+                        let off = (offset as i32).min(max_off);
+                        let thumb_h = ((track_h * vis) / tot).clamp(12, track_h - 2);
+                        let travel = (track_h - thumb_h).max(0);
+                        let thumb_y = y0 as i32 + (travel * off) / max_off;
+                        begin_2d();
+                        // Recessed Halo track rail + subtle border
+                        draw_rect(x, y0, x + 5, y1, 0xBB8A_5C2C);
+                        draw_rect(x + 1, y0 + 1, x + 4, y1 - 1, 0xCC24_1206);
+                        // Bright sliding thumb proportional to visible/total rows
+                        draw_rect(x + 1, thumb_y as i16, x + 4, (thumb_y + thumb_h) as i16, COL_HALO_HEADER);
+                        draw_rect(x + 1, thumb_y as i16, x + 4, (thumb_y + 2) as i16, 0xFFFF_F2DC);
+                        // Subtle up/down overflow pips when more items exist above or below
+                        if off > 0 {
+                            draw_rect(x + 1, y0 - 3, x + 4, y0 - 1, COL_HALO_GOLD);
+                        }
+                        if off < max_off {
+                            draw_rect(x + 1, y1 + 1, x + 4, y1 + 3, COL_HALO_GOLD);
+                        }
+                        end_2d();
+                    }
+                }
                 Draw::ChatLine(x, y, max_w, ink, sender, body) => {
                     let sender_color = match ink {
                         Ink::Label => COL_HALO_TEXT,

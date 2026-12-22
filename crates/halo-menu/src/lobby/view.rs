@@ -22,6 +22,8 @@ pub enum Draw<'a> {
     MapThumb(i16, i16, i16, i16, u8),
     /// `(cx, cy, emblem_id, armor_color)` Spartan emblem badge drawn in lobby rows.
     Emblem(i16, i16, u8, u8),
+    /// Vertical browser-style scrollbar `(x, y0, y1, offset, visible, total)` shown when `total > visible`.
+    ScrollBar { x: i16, y0: i16, y1: i16, offset: u16, visible: u16, total: u16 },
 }
 
 /// Fit a remote label using the active font's actual advances.
@@ -294,6 +296,8 @@ fn chat_composer(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut
     let visible_rows = 4usize;
     let cur_row = if cur == 0 { 0 } else { (cur - 1) / 2 };
     let scroll_row = cur_row.saturating_sub(visible_rows - 1).min(total_rows.saturating_sub(visible_rows));
+    let has_scroll = total_rows > visible_rows;
+    let right_x1: i16 = if has_scroll { 444 } else { 452 };
     for vis_r in 0..visible_rows {
         let abs_r = scroll_row + vis_r;
         for col in 0..2usize {
@@ -302,7 +306,7 @@ fn chat_composer(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut
                 continue;
             }
             let x0 = if col == 0 { 28 } else { 244 };
-            let x1 = if col == 0 { 236 } else { 452 };
+            let x1 = if col == 0 { 236 } else { right_x1 };
             let y = 95 + (vis_r as i16) * 19;
             let active = cur == idx + 1;
             if active {
@@ -310,6 +314,16 @@ fn chat_composer(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut
             }
             draw(Text(x0 + 10, y, if active { Selected } else { Label }, LOBBY_CHAT_PRESETS[idx]));
         }
+    }
+    if has_scroll {
+        draw(ScrollBar {
+            x: 450,
+            y0: 93,
+            y1: 170,
+            offset: scroll_row as u16,
+            visible: visible_rows as u16,
+            total: total_rows as u16,
+        });
     }
 }
 

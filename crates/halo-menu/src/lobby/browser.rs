@@ -283,16 +283,21 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     ] {
         draw(Text(x, 50, HeaderInk, title));
     }
+    let total_rows = b.rows().count();
     let index = b
         .rows()
         .position(|r| Some(r.address) == b.focus)
         .unwrap_or(0);
+    let visible_rows = 5usize;
+    let scroll_start = index.saturating_sub(visible_rows - 1).min(total_rows.saturating_sub(visible_rows));
+    let has_scroll = total_rows > visible_rows;
+    let focus_x1: i16 = if has_scroll { 456 } else { 463 };
     let mut buf = [0; 5];
-    for (i, r) in b.rows().skip(index.saturating_sub(4)).take(5).enumerate() {
+    for (i, r) in b.rows().skip(scroll_start).take(visible_rows).enumerate() {
         let y = 72 + i as i16 * 22;
         let active = Some(r.address) == b.focus;
         if active {
-            draw(Focus(17, y - 2, 463, y + 17));
+            draw(Focus(17, y - 2, focus_x1, y + 17));
         }
         let ink = if !r.joinable() {
             Muted
@@ -340,6 +345,16 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         } else {
             draw(Text(396, y, Muted, "--"));
         }
+    }
+    if has_scroll {
+        draw(ScrollBar {
+            x: 460,
+            y0: 70,
+            y1: 179,
+            offset: scroll_start as u16,
+            visible: visible_rows as u16,
+            total: total_rows as u16,
+        });
     }
     if b.focus.is_none() {
         let msg = b.notice.unwrap_or(if b.scan.searching {
