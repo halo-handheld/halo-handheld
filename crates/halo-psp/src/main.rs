@@ -1587,6 +1587,13 @@ unsafe fn psp_main_inner() {
         world.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
         let _ = world.spawn_damnation_bots();
     }
+    if file_exists_z(b"test_ctf_flag.flag\0") {
+        world.mp_config.mode = pack_format::campaign::MpMode::CaptureTheFlag;
+        world.init_mp_objective();
+        world.mp_objective.flags[1].state = halo_net::play::objective::FLAG_CARRIED;
+        world.mp_objective.flags[1].carrier = world.player_index as u8;
+        world.fp_weapon.on_flag_pickup();
+    }
     let start_screen = if test_menu_flag || !automated_run {
         MenuScreen::MainMenu
     } else {
@@ -4633,8 +4640,6 @@ unsafe fn psp_main_inner() {
             let tris_before_fp = triangles_drawn;
             if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
                 // 3rd-person vehicle camera: FP weapon hidden
-            } else if let Some(carried_ft) = world.mp_objective.is_carrying_flag(world.player_index) {
-                triangles_drawn += models::draw_fp_flag_viewmodel(carried_ft, world.tick_count, player.melee_cooldown);
             } else {
                 static mut FP_LM_SMOOTH: [f32; 3] = [0.75, 0.75, 0.78];
                 if let Some(lm) = fp_lm_sample {
@@ -4676,6 +4681,8 @@ unsafe fn psp_main_inner() {
                     &mut texture_changes,
                 ) {
                     triangles_drawn += w_tris;
+                } else if let Some(carried_ft) = world.mp_objective.is_carrying_flag(world.player_index) {
+                    triangles_drawn += models::draw_fp_flag_viewmodel(carried_ft, world.tick_count, player.melee_cooldown);
                 } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
                     triangles_drawn += w_tris;
                 } else {

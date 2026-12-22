@@ -621,7 +621,8 @@ pub unsafe fn draw_fp_weapon_rig(
     }
 
     let (bytes, hdr) = fp_slice()?;
-    let wid = world.fp_weapon.visual_weapon.fp_id();
+    let carrying_flag = world.mp_objective.is_carrying_flag(world.player_index).is_some();
+    let wid = if carrying_flag { 8u8 } else { world.fp_weapon.visual_weapon.fp_id() };
     let weap = fp_weapon_by_id(bytes, hdr, wid)?;
     let nodes = fp_nodes(bytes, weap);
     let parts = fp_parts(bytes, weap);
@@ -1107,6 +1108,9 @@ pub unsafe fn draw_fp_weapon_rig(
             } else if weap.weapon_id == 5 {
                 // Iridescent Covenant Needler shell
                 (0x00B0_80A8, 13.0f32)
+            } else if weap.weapon_id == 8 {
+                // Brushed silver-steel CTF flagpole metallic highlight (1:1 retail Halo CE)
+                (0x008A_8A8A, 16.0f32)
             } else {
                 // Brushed UNSC steel gunmetal (AR / Sniper / SPNKr / Plasma Pistol)
                 (0x008E_8E8E, 11.5f32)
@@ -1415,7 +1419,7 @@ pub unsafe fn draw_fp_weapon_rig(
     let flash_thresh = if weap.weapon_id == 1 { 8 } else { 4 };
     let plasma_charging = weap.weapon_id == 3 && p.plasma_charge > 0.08;
     let plasma_heating = weap.weapon_id == 2 && p.plasma_heat > 0.12;
-    if p.fire_anim_ticks >= flash_thresh || plasma_charging || plasma_heating {
+    if weap.weapon_id != 8 && (p.fire_anim_ticks >= flash_thresh || plasma_charging || plasma_heating) {
         let mtex_idx = hdr.muzzle_flash_tex[if (weap.weapon_id as usize) < 4 { weap.weapon_id as usize } else { 0 }];
         if let Some(td) = textures.get(mtex_idx as usize) {
             // Convert Halo camera space -> PSP View space (`psp_x = -hy, psp_y = +hz, psp_z = -hx`)

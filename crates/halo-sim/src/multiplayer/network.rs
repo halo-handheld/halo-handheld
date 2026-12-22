@@ -758,8 +758,9 @@ impl NetworkDuel<'_> {
         let cur_slot = b.weapons[active_slot];
         let cur_kind = cur_slot.kind;
 
-        // 1. Weapon swap (D-Right tap)
-        if local.change_weapon {
+        let carrying_flag = w.mp_objective.is_carrying_flag(lseat).is_some();
+        // 1. Weapon swap (D-Right tap; drops the carried flag instead of swapping guns)
+        if local.change_weapon && !carrying_flag {
             let next_slot = 1 - active_slot;
             let next_kind = b.weapons[next_slot].kind;
             if next_kind != cur_kind {
@@ -776,8 +777,8 @@ impl NetworkDuel<'_> {
             self.pred.unacked_gswitch = 20;
         }
 
-        // 3. Melee (D-Left)
-        if local.melee && b.melee_cooldown == 0 && self.pred.melee_cd == 0 {
+        // 3. Melee (D-Left, or R trigger while carrying the CTF flag!)
+        if (local.melee || (carrying_flag && local.fire)) && b.melee_cooldown == 0 && self.pred.melee_cd == 0 {
             w.fp_weapon.on_melee(cur_kind);
             self.pred.melee_cd = 20;
             self.pred.unacked_melee = 22;
@@ -799,6 +800,7 @@ impl NetworkDuel<'_> {
 
         // 5. Reload (L hold)
         if local.reload
+            && !carrying_flag
             && b.reload_timer == 0
             && self.pred.unacked_reload == 0
             && !matches!(cur_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol)
@@ -818,6 +820,7 @@ impl NetworkDuel<'_> {
         let busy_reload = b.reload_timer > 0 || self.pred.unacked_reload > 0;
         let busy_melee = self.pred.melee_cd > 8;
         if local.fire
+            && !carrying_flag
             && !busy_throw
             && !busy_reload
             && !busy_melee

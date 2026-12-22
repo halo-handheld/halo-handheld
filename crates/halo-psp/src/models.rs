@@ -5639,8 +5639,8 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
     tris
 }
 
-/// First-person tilted CTF Flag viewmodel when the local Spartan carries the enemy flag (Halo CE melee-bash swing!).
-pub unsafe fn draw_fp_flag_viewmodel(flag_team: u8, tick: u32, melee_cd: u8) -> u32 {
+/// Fallback first-person vertical CTF Flag pole when an older `fp_weapons.hpak` lacks `wid=8` (`weapons\flag\fp\fp`).
+pub unsafe fn draw_fp_flag_viewmodel(_flag_team: u8, tick: u32, melee_cd: u8) -> u32 {
     #[repr(C, align(4))]
     #[derive(Clone, Copy)]
     struct ObjVert {
@@ -5658,29 +5658,25 @@ pub unsafe fn draw_fp_flag_viewmodel(flag_team: u8, tick: u32, melee_cd: u8) -> 
     sys::sceGumMatrixMode(MatrixMode::Model);
     sys::sceGumLoadIdentity();
 
-    let (bob_s, _) = halo_sim::sim_sin_cos((tick as f32) * 0.16);
+    let (bob_s, _) = halo_sim::sim_sin_cos((tick as f32) * 0.14);
     let swing = if melee_cd > 10 {
         ((melee_cd - 10) as f32) * 0.032
     } else {
         0.0
     };
     let pos = ScePspFVector3 {
-        x: 0.24 - swing * 0.55,
-        y: -0.28 + bob_s * 0.012 + swing * 0.18,
-        z: -0.52 - swing * 0.45,
+        x: 0.23 - swing * 0.48,
+        y: -0.05 + bob_s * 0.008 + swing * 0.14,
+        z: -0.52 - swing * 0.35,
     };
     sys::sceGumTranslate(&pos);
-    sys::sceGumRotateZ(0.20 + swing * 1.1);
-    sys::sceGumRotateX(-0.18 - swing * 0.9);
+    sys::sceGumRotateZ(0.03 + swing * 0.9);
+    sys::sceGumRotateX(-0.04 - swing * 0.7);
 
-    let (cloth_hi, cloth_lo) = if flag_team == 0 {
-        (0xFF28_28F0u32, 0xFF18_18A8u32) // Red flag
-    } else {
-        (0xFFF0_6820u32, 0xFFA8_4410u32) // Blue flag
-    };
-    let pole_hi = 0xFFE2_E2E8u32;
-    let pole_lo = 0xFF88_8892u32;
-    let vptr = sys::sceGuGetMemory((18 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+    let pole_hi = 0xFFE8_E2E4u32;
+    let pole_mid = 0xFFB0_AAAEu32;
+    let pole_lo = 0xFF68_6268u32;
+    let vptr = sys::sceGuGetMemory((12 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
     let mut tris = 0u32;
     if !vptr.is_null() {
         let mut vi = 0usize;
@@ -5693,26 +5689,18 @@ pub unsafe fn draw_fp_flag_viewmodel(flag_team: u8, tick: u32, melee_cd: u8) -> 
             *vptr.add(vi + 5) = d;
             vi += 6;
         };
-        // Pole shaft
+        // Brushed vertical cylindrical flagpole shaft (matching retail Halo CE right-hand framing)
         push_quad(
-            ObjVert { color: pole_lo, x: -0.016, y: -0.25, z: 0.0 },
-            ObjVert { color: pole_hi, x: 0.016, y: -0.25, z: 0.0 },
-            ObjVert { color: pole_hi, x: 0.016, y: 0.48, z: 0.0 },
-            ObjVert { color: pole_lo, x: -0.016, y: 0.48, z: 0.0 },
-        );
-        // Flag cloth panel 1 & 2 fluttering to the left of the pole
-        let w1 = bob_s * 0.025;
-        push_quad(
-            ObjVert { color: cloth_hi, x: -0.016, y: 0.14, z: 0.0 },
-            ObjVert { color: cloth_lo, x: -0.18, y: 0.16, z: w1 },
-            ObjVert { color: cloth_lo, x: -0.18, y: 0.45, z: w1 },
-            ObjVert { color: cloth_hi, x: -0.016, y: 0.46, z: 0.0 },
+            ObjVert { color: pole_lo, x: -0.026, y: -0.40, z: 0.0 },
+            ObjVert { color: pole_hi, x: 0.004, y: -0.40, z: 0.015 },
+            ObjVert { color: pole_hi, x: 0.004, y: 0.55, z: 0.015 },
+            ObjVert { color: pole_lo, x: -0.026, y: 0.55, z: 0.0 },
         );
         push_quad(
-            ObjVert { color: cloth_lo, x: -0.18, y: 0.16, z: w1 },
-            ObjVert { color: cloth_hi, x: -0.32, y: 0.20, z: -w1 },
-            ObjVert { color: cloth_hi, x: -0.32, y: 0.42, z: -w1 },
-            ObjVert { color: cloth_lo, x: -0.18, y: 0.45, z: w1 },
+            ObjVert { color: pole_hi, x: 0.004, y: -0.40, z: 0.015 },
+            ObjVert { color: pole_mid, x: 0.028, y: -0.40, z: 0.0 },
+            ObjVert { color: pole_mid, x: 0.028, y: 0.55, z: 0.0 },
+            ObjVert { color: pole_hi, x: 0.004, y: 0.55, z: 0.015 },
         );
         sys::sceGumDrawArray(
             GuPrimitive::Triangles,

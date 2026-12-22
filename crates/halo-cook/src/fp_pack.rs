@@ -373,8 +373,8 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         }
     }
 
-    // Cook all 8 iconic Halo CE FP weapons merged with Master Chief's hands (incl. Sniper, Needler, Rocket Launcher & M90 Shotgun)!
-    let specs: [(u8, &str, &str); 8] = [
+    // Cook all 8 iconic Halo CE FP weapons + CTF Flag pole (`wid=8`) merged with Master Chief's hands!
+    let specs: [(u8, &str, &str); 9] = [
         (0, "AssaultRifle", "weapons\\assault rifle\\fp\\fp"),
         (1, "Pistol", "weapons\\pistol\\fp\\fp"),
         (2, "PlasmaRifle", "weapons\\plasma rifle\\fp\\fp"),
@@ -383,6 +383,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         (5, "Needler", "weapons\\needler\\fp\\fp"),
         (6, "RocketLauncher", "weapons\\rocket launcher\\fp\\fp"),
         (7, "Shotgun", "weapons\\shotgun\\fp\\fp"),
+        (8, "Flag", "weapons\\flag\\fp\\fp"),
     ];
 
     let mut weapon_entries: Vec<FpWeaponEntry> = Vec::new();
@@ -527,6 +528,14 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                         px[0] = ((px[0] as f32 * 1.38).min(255.0)) as u8;
                         px[1] = ((px[1] as f32 * 1.38).min(255.0)) as u8;
                         px[2] = ((px[2] as f32 * 1.44).min(255.0)) as u8;
+                        px[3] = 255;
+                    }
+                } else if wid == 8 {
+                    // Authentic Halo CE brushed silver-steel CTF flagpole metallic finish
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[0] = ((px[0] as f32 * 1.35 + 14.0).min(255.0)) as u8;
+                        px[1] = ((px[1] as f32 * 1.36 + 15.0).min(255.0)) as u8;
+                        px[2] = ((px[2] as f32 * 1.42 + 18.0).min(255.0)) as u8;
                         px[3] = 255;
                     }
                 } else if wid == 2 && (low.contains("gun") || low.contains("dull")) {

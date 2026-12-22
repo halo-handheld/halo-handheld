@@ -160,9 +160,10 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     if !is_mp_dead && begin_hud_atlas() {
         // -----------------------------------------------------------------
         // 1. Top-Left: Sleek Halo CE Weapon / Ammo / Grenade Visor
-        //    Hidden during unarmed `a10` Cryo Bay tutorial (1:1 retail Halo CE parity!).
+        //    Hidden during unarmed `a10` Cryo Bay tutorial and while carrying the CTF Flag (1:1 retail Halo CE!).
         // -----------------------------------------------------------------
-        let unarmed_hud = world.fp_weapon.unarmed;
+        let unarmed_hud = world.fp_weapon.unarmed
+            || world.mp_objective.is_carrying_flag(world.player_index).is_some();
         if !unarmed_hud {
         let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
         let low_mag = w.mag_ammo == 0

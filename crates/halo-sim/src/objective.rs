@@ -326,6 +326,7 @@ impl World {
             ObjectiveState::Ctf { scores, flags } if mode == MpMode::CaptureTheFlag => {
                 let prev_scores = self.mp_objective.ctf_scores;
                 let prev_states = [self.mp_objective.flags[0].state, self.mp_objective.flags[1].state];
+                let local_carried_before = self.mp_objective.is_carrying_flag(self.player_index).is_some();
                 let bases = ctf_flag_bases(self.script_vm.mission_id);
                 self.mp_objective.ctf_scores = [scores[0] as u16, scores[1] as u16];
                 self.mp_scores = self.mp_objective.ctf_scores;
@@ -373,6 +374,9 @@ impl World {
                                     } else {
                                         self.mp_objective.set_banner(OBJ_BANNER_RED_TAKEN);
                                         self.queue_announcer(SoundId::AnnFlagTakenRed);
+                                    }
+                                    if !local_carried_before && flags[ft].carrier_or_reset as usize == self.player_index {
+                                        self.fp_weapon.on_flag_pickup();
                                     }
                                 }
                                 FLAG_DROPPED => {
@@ -555,6 +559,9 @@ impl World {
                     f.reset_ticks = 0;
                     f.pos = pos;
                     f.drop_grace_ticks = 0;
+                    if bi == self.player_index {
+                        self.fp_weapon.on_flag_pickup();
+                    }
                     self.mp_objective.set_banner(if team == 0 {
                         OBJ_BANNER_RED_TAKEN
                     } else {

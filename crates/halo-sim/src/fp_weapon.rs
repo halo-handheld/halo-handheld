@@ -196,6 +196,17 @@ impl FpWeaponController {
         }
     }
 
+    pub fn on_flag_pickup(&mut self) {
+        if self.unarmed {
+            return;
+        }
+        self.pending_weapon = None;
+        self.state = FpAnimState::Ready;
+        self.state_ticks = 0;
+        self.state_duration = 28;
+        self.idle_ticks = 0;
+    }
+
     pub fn on_fire(&mut self, weapon: WeaponKind) {
         if self.unarmed {
             return;
