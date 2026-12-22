@@ -14364,7 +14364,7 @@ mod tier2_opence_parity_tests {
         k.mp_config.team1_bots = 1;
         k.mp_config.team2_bots = 0;
         let _ = k.spawn_bloodgulch_bots();
-        let (h0, _r0) = k.mp_objective.active_hill(BLOOD_GULCH_MISSION_ID);
+        let h0 = k.mp_objective.active_hill(BLOOD_GULCH_MISSION_ID).nav_target;
         assert_eq!(k.mp_objective.hill_owner, HILL_NEUTRAL);
 
         // Sole player stands in hill for 90 ticks (3 seconds) -> +3 hill seconds
@@ -14388,6 +14388,241 @@ mod tier2_opence_parity_tests {
         k.mp_objective.hill_move_ticks = 1;
         k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
         assert_eq!(k.mp_objective.hill_index, 1, "Hill must rotate cleanly to next retail zone");
+    }
+
+    #[test]
+    fn koth_and_ctf_ai_bots_play_objectives_offline_and_online() {
+        use crate::objective::{BotObjectiveRole, koth_hills};
+        use halo_net::play::objective::{FLAG_CARRIED, FLAG_DROPPED};
+        use pack_format::campaign::{
+            MpMode, BLOOD_GULCH_MISSION_ID, HANG_EM_HIGH_MISSION_ID,
+        };
+
+        // 1. Capture the Flag AI role split & priorities
+        let mut ctf = World::new([0.0; 3], 0.0);
+        ctf.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        ctf.mp_config.mode = MpMode::CaptureTheFlag;
+        ctf.mp_config.team1_bots = 2;
+        ctf.mp_config.team2_bots = 2;
+        let _ = ctf.spawn_bloodgulch_bots();
+        // Force distinct known teams on bipeds 1 (Red attacker), 2 (Red defender), 3 (Blue enemy)
+        ctf.bipeds[1].team = 0;
+        ctf.bipeds[2].team = 0;
+        ctf.bipeds[3].team = 1;
+        ctf.bipeds[1].pos = [65.0, -115.0, 0.2];
+        ctf.bipeds[2].pos = [85.0, -145.0, 0.2];
+        ctf.bipeds[3].pos = [72.0, -125.0, 0.2];
+
+        // 1a. Red attacker (biped 1) pushes enemy Blue flag when both flags at base
+        let p_att = ctf.mp_objective_bot_plan(1);
+        assert_eq!(p_att.role, BotObjectiveRole::CtfAttackFlag);
+        assert_eq!(p_att.goal, ctf.mp_objective.flags[1].base_pos);
+        assert!(p_att.commit_to_goal);
+
+        // 1b. Red flag dropped -> Red defender (biped 2) immediately rushes to touch-return it!
+        ctf.mp_objective.flags[0].state = FLAG_DROPPED;
+        ctf.mp_objective.flags[0].pos = [82.0, -140.0, 0.2];
+        let p_ret = ctf.mp_objective_bot_plan(2);
+        assert_eq!(p_ret.role, BotObjectiveRole::CtfReturnDropped);
+        assert_eq!(p_ret.goal, [82.0, -140.0, 0.2]);
+        assert!(p_ret.commit_to_goal);
+
+        // 1c. Blue enemy (biped 3) picks up Red flag -> Red defender intercepts carrier as priority enemy!
+        ctf.mp_objective.flags[0].state = FLAG_CARRIED;
+        ctf.mp_objective.flags[0].carrier = 3;
+        let p_int = ctf.mp_objective_bot_plan(2);
+        assert_eq!(p_int.role, BotObjectiveRole::CtfInterceptCarrier);
+        assert_eq!(p_int.priority_enemy, Some(3));
+        assert!(p_int.commit_to_goal);
+
+        // 1d. Red attacker (biped 1) carries Blue flag -> sprints home (`CtfCarryHome`)!
+        ctf.mp_objective.flags[1].state = FLAG_CARRIED;
+        ctf.mp_objective.flags[1].carrier = 1;
+        let p_car = ctf.mp_objective_bot_plan(1);
+        assert_eq!(p_car.role, BotObjectiveRole::CtfCarryHome);
+        assert_eq!(p_car.goal, ctf.mp_objective.flags[0].base_pos);
+        assert!(p_car.commit_to_goal);
+
+        // 2. King of the Hill AI push, hold, hill-holder focus-fire, and rotation
+        let mut koth = World::new([0.0; 3], 0.0);
+        koth.script_vm.mission_id = HANG_EM_HIGH_MISSION_ID;
+        koth.mp_config.mode = MpMode::KingOfTheHill;
+        koth.mp_config.team1_bots = 2;
+        koth.mp_config.team2_bots = 0;
+        let _ = koth.spawn_hangemhigh_bots();
+        let hill0 = koth_hills(HANG_EM_HIGH_MISSION_ID)[0];
+        let hill1 = koth_hills(HANG_EM_HIGH_MISSION_ID)[1];
+        // Bot 1 outside hill, Player 0 inside hill -> Bot 1 pushes hill & prioritizes Player 0!
+        koth.bipeds[0].pos = hill0.nav_target;
+        koth.bipeds[1].pos = [20.0, 10.0, -7.95];
+        let p_push = koth.mp_objective_bot_plan(1);
+        assert_eq!(p_push.role, BotObjectiveRole::KothPushHill);
+        assert_eq!(p_push.goal, hill0.nav_target);
+        assert_eq!(p_push.priority_enemy, Some(0));
+        assert!(p_push.commit_to_goal);
+
+        // Bot 1 enters hill -> switches to `KothHoldHill` anchored inside the hill!
+        koth.bipeds[1].pos = hill0.nav_target;
+        let p_hold = koth.mp_objective_bot_plan(1);
+        assert_eq!(p_hold.role, BotObjectiveRole::KothHoldHill);
+        assert!(!p_hold.commit_to_goal);
+
+        // Hill rotates to Hill[1] -> Bot 1 immediately switches to `KothPushHill` targeting Hill[1]!
+        koth.mp_objective.hill_index = 1;
+        let p_rot = koth.mp_objective_bot_plan(1);
+        assert_eq!(p_rot.role, BotObjectiveRole::KothPushHill);
+        assert_eq!(p_rot.goal, hill1.nav_target);
+
+        // 3. Live multi-tick simulation verification:
+        //    (a) CTF defender bot walks onto a dropped friendly flag and touch-returns it even with an enemy in sight!
+        //    (b) KotH bot walks into active hill and stays inside scoring seconds!
+        let mut live_ctf = World::new([0.0; 3], 0.0);
+        live_ctf.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        live_ctf.mp_config.mode = MpMode::CaptureTheFlag;
+        live_ctf.mp_config.team1_bots = 1;
+        live_ctf.mp_config.team2_bots = 1;
+        let _ = live_ctf.spawn_bloodgulch_bots();
+        live_ctf.bipeds[0].pos = [120.0, -180.0, 4.0]; // Player out of the way
+        live_ctf.bipeds[1].team = 0; // Red defender (idx=2 or 1 — use idx 2 so (idx&1)==0 is defender)
+        live_ctf.bipeds[2].team = 0;
+        live_ctf.bipeds[2].active = true;
+        live_ctf.bipeds[2].health = 75.0;
+        live_ctf.bipeds[2].pos = [67.0, -116.0, 0.2];
+        live_ctf.ai[2].enabled = true;
+        live_ctf.ai[2].actor_kind = crate::ai::ACTOR_SPARTAN_BOT;
+        live_ctf.mp_objective.flags[0].state = FLAG_DROPPED;
+        live_ctf.mp_objective.flags[0].pos = [67.0, -120.0, 0.2];
+        live_ctf.mp_objective.flags[0].reset_ticks = 600;
+        let empty_col = CollisionWorld::EMPTY;
+        for _ in 0..90 {
+            let v = crate::ai::AiViewParams::from_player(&live_ctf);
+            live_ctf.step_ai(empty_col, &[], &[], v, false);
+            for bi in 1..4 {
+                if live_ctf.bipeds[bi].active {
+                    live_ctf.bipeds[bi].pos[0] += live_ctf.bipeds[bi].vel[0] * (1.0 / 30.0);
+                    live_ctf.bipeds[bi].pos[1] += live_ctf.bipeds[bi].vel[1] * (1.0 / 30.0);
+                }
+            }
+            live_ctf.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+            if live_ctf.mp_objective.flags[0].state == halo_net::play::objective::FLAG_AT_BASE {
+                break;
+            }
+        }
+        assert_eq!(
+            live_ctf.mp_objective.flags[0].state,
+            halo_net::play::objective::FLAG_AT_BASE,
+            "CTF defender bot must walk onto dropped friendly flag and instantly touch-return it!"
+        );
+
+        let mut live_koth = World::new([0.0; 3], 0.0);
+        live_koth.script_vm.mission_id = HANG_EM_HIGH_MISSION_ID;
+        live_koth.mp_config.mode = MpMode::KingOfTheHill;
+        live_koth.mp_config.team1_bots = 1;
+        live_koth.mp_config.team2_bots = 0;
+        let _ = live_koth.spawn_hangemhigh_bots();
+        live_koth.bipeds[0].pos = [5.0, 5.0, -6.4]; // Player far away
+        live_koth.bipeds[1].pos = [hill0.nav_target[0] - 4.0, hill0.nav_target[1], hill0.nav_target[2]];
+        for _ in 0..120 {
+            let v = crate::ai::AiViewParams::from_player(&live_koth);
+            live_koth.step_ai(empty_col, &[], &[], v, false);
+            live_koth.bipeds[1].pos[0] += live_koth.bipeds[1].vel[0] * (1.0 / 30.0);
+            live_koth.bipeds[1].pos[1] += live_koth.bipeds[1].vel[1] * (1.0 / 30.0);
+            live_koth.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        }
+        assert!(
+            live_koth.mp_objective.hill_seconds[1] >= 1,
+            "KotH bot must converge onto active hill and stay inside scoring seconds (got {}s, pos={:?})",
+            live_koth.mp_objective.hill_seconds[1],
+            live_koth.bipeds[1].pos
+        );
+    }
+
+    #[test]
+    fn all_six_mp_maps_koth_hills_are_valid_convex_and_reachable_on_bsp() {
+        use crate::objective::koth_hills;
+        use pack_format::campaign::{
+            BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
+            DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, WIZARD_MISSION_ID,
+        };
+        let maps: [(u8, &str); 6] = [
+            (BLOOD_GULCH_MISSION_ID, "bloodgulch"),
+            (BATTLE_CREEK_MISSION_ID, "beavercreek"),
+            (HANG_EM_HIGH_MISSION_ID, "hangemhigh"),
+            (CHILL_OUT_MISSION_ID, "chillout"),
+            (WIZARD_MISSION_ID, "wizard"),
+            (DAMNATION_MISSION_ID, "damnation"),
+        ];
+        // Pure geometry checks (always run, even without retail packs on CI!)
+        for (mid, name) in maps {
+            let hills = koth_hills(mid);
+            assert!(hills.len() >= 4, "{name} must have >= 4 retail KotH hills");
+            for (hi, h) in hills.iter().enumerate() {
+                assert!(h.pts.len() >= 4, "{name} hill {hi} must have >= 4 polygon verts");
+                assert!(
+                    h.contains_point(h.nav_target),
+                    "{name} hill {hi} nav_target {:?} must lie inside hill polygon!",
+                    h.nav_target
+                );
+                // Verify strict CCW convex winding on every edge
+                for i in 0..h.pts.len() {
+                    let a = h.pts[i];
+                    let b = h.pts[(i + 1) % h.pts.len()];
+                    let c = h.pts[(i + 2) % h.pts.len()];
+                    let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+                    assert!(
+                        cross >= -1e-3,
+                        "{name} hill {hi} edge {i} must be convex CCW (cross={cross})"
+                    );
+                }
+            }
+        }
+
+        // Pack-backed BSP collision + navmesh floor support check when HALO_TEST_PACKS is available
+        extern crate std;
+        let Ok(packs_root) = std::env::var("HALO_TEST_PACKS") else {
+            return;
+        };
+        let mut checked_maps = 0usize;
+        for (mid, name) in maps {
+            let bsp_path = std::path::Path::new(&packs_root).join(name).join("bsp0.hpak");
+            if !bsp_path.exists() {
+                continue;
+            }
+            checked_maps += 1;
+            let bytes = std::fs::read(&bsp_path).expect("read mp bsp0.hpak");
+            let hdr = pack_format::parse_header(&bytes).expect("parse mp pack header");
+            let (chdr, cells, tris) = pack_format::pack_collision(&bytes, hdr).expect("mp collision");
+            let col = CollisionWorld::from_pack(chdr, cells, tris);
+            let (_, nav_nodes, _) = pack_format::pack_pathfinding(&bytes, hdr).expect("mp navmesh");
+            assert!(!nav_nodes.is_empty(), "{name} must have navmesh nodes");
+            for (hi, h) in koth_hills(mid).iter().enumerate() {
+                // 1. Solid walkable floor directly under `nav_target` (never an open drop-pit or air gap!)
+                let hit = collision::raycast_world(
+                    [h.nav_target[0], h.nav_target[1], h.nav_target[2] + 0.75],
+                    [0.0, 0.0, -1.0],
+                    1.60,
+                    col,
+                );
+                assert!(
+                    hit.is_some(),
+                    "{name} hill {hi} nav_target {:?} has NO solid floor underneath!",
+                    h.nav_target
+                );
+                // 2. Navmesh node exists right at `nav_target` inside the hill!
+                let has_nav = nav_nodes.iter().any(|n| {
+                    let dx = n.centroid[0] - h.nav_target[0];
+                    let dy = n.centroid[1] - h.nav_target[1];
+                    let dz = (n.centroid[2] - h.nav_target[2]).abs();
+                    dx * dx + dy * dy <= 0.65 * 0.65 && dz <= 0.45
+                });
+                assert!(
+                    has_nav,
+                    "{name} hill {hi} nav_target {:?} is missing a cooked navmesh node!",
+                    h.nav_target
+                );
+            }
+        }
+        assert_eq!(checked_maps, 6, "Expected all 6 cooked MP bsp0.hpak files under HALO_TEST_PACKS");
     }
 
     #[test]

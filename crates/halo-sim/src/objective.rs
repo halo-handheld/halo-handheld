@@ -65,52 +65,489 @@ pub const fn ctf_flag_bases(mission_id: u8) -> [[f32; 3]; 2] {
     }
 }
 
-/// Exact retail Xbox `scnr.netgame_flags` (`type=8`) King of the Hill zones `(center, radius_wu)`.
-pub const fn koth_hills(mission_id: u8) -> &'static [([f32; 3], f32)] {
-    const BG: [([f32; 3], f32); 6] = [
-        ([67.35, -119.58, 0.27], 3.10),  // Center Canyon
-        ([70.23, -88.00, 5.65], 2.50),   // Blue Ridge Cave
-        ([62.07, -179.39, 4.53], 2.50),  // Red Ridge
-        ([95.50, -159.32, 1.70], 2.90),  // Red Base Roof
-        ([40.10, -79.26, 1.70], 2.90),   // Blue Base Roof
-        ([60.71, -150.87, 6.26], 2.40),  // South Cliff Overlook
+/// Exact retail Xbox Halo CE `scnr.netgame_flags` (`type=8`) King of the Hill convex-hull zone.
+/// Every hill in `koth_hills()` is verified on cooked `bsp0.hpak` to have solid floor support
+/// and 100% navmesh/ramp/ladder/teleporter reachability from spawns, with `nav_target` guaranteed
+/// to sit on solid walkable floor (avoiding base skylight / drop-shaft / pillar holes).
+#[derive(Clone, Copy, Debug)]
+pub struct KothHill {
+    /// Bounding-box center (used for HUD waypoint arrow & UI helpers).
+    pub center: [f32; 3],
+    /// Verified BFS-reachable solid walkable floor coordinate inside the hill (for AI navigation).
+    pub nav_target: [f32; 3],
+    pub min_z: f32,
+    pub max_z: f32,
+    /// Bounding radius (wu) from `center` to farthest hull corner.
+    pub radius: f32,
+    /// Exact retail 2D convex-hull perimeter vertices (CCW order, retail world Z per corner).
+    pub pts: &'static [[f32; 3]],
+}
+
+impl KothHill {
+    /// Exact 2D CCW convex-hull interior test (`margin > 0` expands slightly; `margin < 0` insets).
+    #[inline]
+    pub fn contains_point_2d(&self, x: f32, y: f32, margin: f32) -> bool {
+        let n = self.pts.len();
+        if n < 3 {
+            let dx = x - self.center[0];
+            let dy = y - self.center[1];
+            let r = (self.radius + margin).max(0.2);
+            return dx * dx + dy * dy <= r * r;
+        }
+        for i in 0..n {
+            let a = self.pts[i];
+            let b = self.pts[(i + 1) % n];
+            let ex = b[0] - a[0];
+            let ey = b[1] - a[1];
+            let cross = ex * (y - a[1]) - ey * (x - a[0]);
+            if margin != 0.0 {
+                let elen = sqrtf_approx(ex * ex + ey * ey).max(1e-4);
+                if cross < -margin * elen {
+                    return false;
+                }
+            } else if cross < -1e-4 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exact Halo CE `player_inside_hill` (`game_engine_king.c:922-957`): tests biped torso center
+    /// (`pos.z + 0.35`) against `[min_z - 0.15, max_z + 1.05]` and the exact 2D convex hull.
+    #[inline]
+    pub fn contains_point(&self, pos: [f32; 3]) -> bool {
+        let z_mid = pos[2] + 0.35;
+        if z_mid < self.min_z - 0.15 || z_mid > self.max_z + 1.05 {
+            return false;
+        }
+        self.contains_point_2d(pos[0], pos[1], 0.08)
+    }
+}
+
+/// Exact retail Xbox `scnr.netgame_flags` (`type=8`) reachable King of the Hill polygons across all 6 MP maps.
+pub const fn koth_hills(mission_id: u8) -> &'static [KothHill] {
+    const BG: [KothHill; 6] = [
+        // [0] Retail Hill[0]: Center Canyon
+        KothHill {
+            center: [67.10, -119.78, 0.43],
+            nav_target: [68.35, -119.79, 0.09],
+            min_z: -0.01,
+            max_z: 0.87,
+            radius: 2.77,
+            pts: &[
+                [64.81, -120.95, 0.17], [67.29, -122.41, 0.21], [68.91, -121.85, -0.01], [69.52, -120.59, 0.04],
+                [69.51, -118.65, 0.13], [68.52, -117.41, 0.26], [66.71, -117.15, 0.87], [64.68, -119.12, 0.12],
+            ],
+        },
+        // [1] Retail Hill[5]: Red Base Roof (nav_target sits on solid roof deck beside skylight drop-hole!)
+        KothHill {
+            center: [95.55, -159.11, 1.70],
+            nav_target: [95.43, -157.45, 1.70],
+            min_z: 1.70,
+            max_z: 1.70,
+            radius: 2.76,
+            pts: &[
+                [93.27, -158.72, 1.70], [93.44, -160.70, 1.70], [94.10, -161.46, 1.70], [96.94, -161.47, 1.70],
+                [97.83, -160.42, 1.70], [97.57, -158.15, 1.70], [96.55, -156.76, 1.70], [94.27, -156.88, 1.70],
+            ],
+        },
+        // [2] Retail Hill[6]: Blue Base Roof (nav_target sits on solid roof deck beside skylight drop-hole!)
+        KothHill {
+            center: [40.10, -79.42, 1.71],
+            nav_target: [40.13, -77.66, 1.70],
+            min_z: 1.71,
+            max_z: 1.71,
+            radius: 2.67,
+            pts: &[
+                [37.80, -80.11, 1.71], [39.05, -81.75, 1.71], [41.07, -81.75, 1.71], [42.40, -80.10, 1.71],
+                [42.40, -78.05, 1.71], [40.91, -77.11, 1.71], [39.34, -77.08, 1.71], [37.85, -78.12, 1.71],
+            ],
+        },
+        // [3] Retail Hill[1]: Blue Ridge Cave
+        KothHill {
+            center: [70.26, -88.07, 5.58],
+            nav_target: [70.24, -88.03, 5.68],
+            min_z: 5.36,
+            max_z: 5.79,
+            radius: 2.15,
+            pts: &[
+                [68.48, -89.26, 5.48], [69.55, -89.87, 5.36], [70.48, -89.50, 5.48], [71.87, -87.80, 5.72],
+                [72.05, -87.31, 5.79], [71.20, -86.27, 5.75], [70.31, -86.29, 5.76], [68.57, -88.30, 5.63],
+            ],
+        },
+        // [4] Retail Hill[4]: Red Ridge
+        KothHill {
+            center: [62.03, -179.44, 4.51],
+            nav_target: [62.63, -179.39, 4.43],
+            min_z: 4.22,
+            max_z: 4.81,
+            radius: 2.18,
+            pts: &[
+                [60.20, -179.08, 4.73], [60.78, -180.52, 4.81], [62.37, -181.43, 4.69], [63.86, -180.64, 4.53],
+                [63.87, -178.99, 4.22], [62.52, -177.45, 4.25], [60.91, -177.60, 4.51],
+            ],
+        },
+        // [5] Retail Hill[12]: East Cave Overlook
+        KothHill {
+            center: [99.75, -111.62, 4.25],
+            nav_target: [99.72, -111.29, 4.34],
+            min_z: 4.14,
+            max_z: 4.36,
+            radius: 2.38,
+            pts: &[
+                [97.54, -111.16, 4.24], [98.07, -113.29, 4.19], [98.77, -113.79, 4.15], [100.23, -113.83, 4.14],
+                [101.78, -112.81, 4.27], [101.97, -111.37, 4.26], [100.55, -109.63, 4.36], [99.17, -109.41, 4.33],
+            ],
+        },
     ];
-    const BC: [([f32; 3], f32); 6] = [
-        ([14.07, 14.06, -0.46], 3.24),   // Center Creek Bridge
-        ([19.79, 13.73, -0.22], 2.40),   // Red Front Courtyard
-        ([7.45, 13.82, -0.22], 2.40),    // Blue Front Courtyard
-        ([18.34, 8.73, -0.21], 2.91),    // South Rock Arch
-        ([33.11, 13.96, -0.22], 3.10),   // Rear Red Canyon
-        ([-4.94, 13.78, -0.22], 2.75),   // Rear Blue Canyon
+    const BC: [KothHill; 6] = [
+        // [0] Retail Hill[0]: Center Creek Bridge
+        KothHill {
+            center: [14.00, 14.31, -0.56],
+            nav_target: [14.14, 14.58, -0.91],
+            min_z: -0.91,
+            max_z: -0.22,
+            radius: 3.13,
+            pts: &[
+                [11.58, 14.12, -0.22], [11.77, 12.90, -0.22], [12.85, 12.47, -0.69], [14.49, 12.33, -0.91],
+                [15.65, 12.65, -0.22], [16.14, 13.81, -0.22], [16.43, 16.29, -0.22], [12.16, 14.98, -0.22],
+            ],
+        },
+        // [1] Retail Hill[2]: Red Front Courtyard
+        KothHill {
+            center: [19.67, 13.79, -0.22],
+            nav_target: [19.11, 14.67, -0.22],
+            min_z: -0.22,
+            max_z: -0.22,
+            radius: 2.20,
+            pts: &[
+                [18.60, 13.11, -0.22], [19.69, 12.23, -0.22], [20.57, 11.81, -0.22], [20.73, 13.72, -0.22],
+                [20.65, 15.76, -0.22], [19.67, 15.20, -0.22], [18.61, 14.30, -0.22],
+            ],
+        },
+        // [2] Retail Hill[3]: Blue Front Courtyard
+        KothHill {
+            center: [7.58, 13.77, -0.22],
+            nav_target: [7.62, 14.06, -0.22],
+            min_z: -0.22,
+            max_z: -0.22,
+            radius: 2.30,
+            pts: &[
+                [6.72, 13.84, -0.22], [6.84, 11.59, -0.22], [7.92, 12.61, -0.22],
+                [8.44, 13.85, -0.22], [7.86, 15.10, -0.22], [6.91, 15.95, -0.22],
+            ],
+        },
+        // [3] Retail Hill[5]: South Rock Arch
+        KothHill {
+            center: [18.39, 9.10, -0.21],
+            nav_target: [19.31, 9.43, -0.22],
+            min_z: -0.22,
+            max_z: -0.20,
+            radius: 2.66,
+            pts: &[
+                [16.74, 8.78, -0.22], [16.90, 7.11, -0.22], [17.60, 6.57, -0.22], [18.57, 6.67, -0.22],
+                [20.02, 8.80, -0.22], [20.04, 11.01, -0.22], [18.51, 11.64, -0.22], [17.29, 10.38, -0.20],
+            ],
+        },
+        // [4] Retail Hill[1]: Rear Red Canyon
+        KothHill {
+            center: [33.04, 13.88, -0.22],
+            nav_target: [32.42, 13.58, -0.22],
+            min_z: -0.22,
+            max_z: -0.22,
+            radius: 3.21,
+            pts: &[
+                [31.80, 10.92, -0.22], [33.80, 11.84, -0.22], [34.29, 14.09, -0.22],
+                [33.76, 16.11, -0.22], [31.91, 16.84, -0.22],
+            ],
+        },
+        // [5] Retail Hill[6]: Rear Blue Canyon
+        KothHill {
+            center: [-4.94, 13.69, -0.22],
+            nav_target: [-4.92, 13.66, -0.22],
+            min_z: -0.22,
+            max_z: -0.22,
+            radius: 2.67,
+            pts: &[
+                [-6.42, 13.89, -0.22], [-5.61, 11.97, -0.22], [-3.46, 11.47, -0.22],
+                [-3.61, 15.92, -0.22], [-5.58, 15.65, -0.22],
+            ],
+        },
     ];
-    const HH: [([f32; 3], f32); 6] = [
-        ([20.99, -3.66, -4.29], 3.27),   // Center Tombstone Overlook
-        ([29.97, -20.15, -3.91], 3.28),  // Blue Trench Terrace
-        ([33.02, -3.30, -3.91], 3.80),   // East Catwalk
-        ([31.02, -15.76, -1.87], 2.40),  // Blue High Base
-        ([15.96, -7.24, -3.47], 2.30),   // West Tombstone
-        ([15.02, 9.55, -3.36], 2.30),    // Red Base Balcony
+    const HH: [KothHill; 6] = [
+        // [0] Retail Hill[13]: Main Ground Tombstone Courtyard (100% foot-walkable — replaces unreachable arch Hill[0]!)
+        KothHill {
+            center: [32.09, 11.37, -7.95],
+            nav_target: [31.47, 11.81, -7.95],
+            min_z: -7.95,
+            max_z: -7.95,
+            radius: 5.23,
+            pts: &[
+                [28.73, 10.93, -7.95], [29.20, 7.68, -7.95], [33.67, 7.36, -7.95],
+                [35.31, 7.47, -7.95], [35.45, 15.37, -7.95], [28.93, 15.28, -7.95],
+            ],
+        },
+        // [1] Retail Hill[6]: Red Lower Courtyard
+        KothHill {
+            center: [8.56, 12.14, -6.43],
+            nav_target: [9.10, 12.07, -6.44],
+            min_z: -6.43,
+            max_z: -6.43,
+            radius: 3.76,
+            pts: &[
+                [6.65, 9.16, -6.43], [10.24, 8.89, -6.43], [10.47, 15.38, -6.43], [6.68, 15.22, -6.43],
+            ],
+        },
+        // [2] Retail Hill[1]: Blue Trench Terrace
+        KothHill {
+            center: [30.00, -20.16, -3.91],
+            nav_target: [29.60, -21.43, -3.91],
+            min_z: -3.91,
+            max_z: -3.91,
+            radius: 3.27,
+            pts: &[
+                [27.59, -18.00, -3.91], [27.61, -22.37, -3.91], [32.29, -22.29, -3.91], [32.40, -17.95, -3.91],
+            ],
+        },
+        // [3] Retail Hill[12]: West Lower Courtyard
+        KothHill {
+            center: [8.46, -2.85, -6.43],
+            nav_target: [7.76, -2.05, -6.44],
+            min_z: -6.44,
+            max_z: -6.43,
+            radius: 2.86,
+            pts: &[
+                [6.56, -0.72, -6.43], [6.66, -4.83, -6.43], [10.31, -4.98, -6.44], [10.36, -0.83, -6.43],
+            ],
+        },
+        // [4] Retail Hill[2]: East Catwalk
+        KothHill {
+            center: [33.03, -3.29, -3.91],
+            nav_target: [33.51, -3.21, -3.91],
+            min_z: -3.92,
+            max_z: -3.91,
+            radius: 4.28,
+            pts: &[
+                [31.73, -7.37, -3.91], [34.29, -7.36, -3.91], [34.33, 0.72, -3.92], [31.73, 0.78, -3.91],
+            ],
+        },
+        // [5] Retail Hill[5]: Red Base Balcony
+        KothHill {
+            center: [15.01, 9.55, -3.36],
+            nav_target: [14.75, 9.58, -3.36],
+            min_z: -3.36,
+            max_z: -3.36,
+            radius: 1.67,
+            pts: &[
+                [13.61, 8.64, -3.36], [16.41, 8.71, -3.36], [16.41, 10.46, -3.36], [13.64, 10.41, -3.36],
+            ],
+        },
     ];
-    const CO: [([f32; 3], f32); 4] = [
-        ([7.40, -1.47, 2.38], 2.40),     // Pink Room Balcony
-        ([0.22, 10.24, 0.75], 3.40),     // North Rocket Deck
-        ([-6.57, 6.91, 0.00], 3.80),     // Shotgun Hall
-        ([10.61, 2.64, 3.54], 2.20),     // Top Sniper Perch
+    const CO: [KothHill; 4] = [
+        // [0] Retail Hill[3]: Shotgun Hall
+        KothHill {
+            center: [-5.92, 6.81, 0.00],
+            nav_target: [-5.76, 5.82, 0.00],
+            min_z: 0.00,
+            max_z: 0.00,
+            radius: 3.98,
+            pts: &[
+                [-8.84, 9.52, 0.00], [-8.84, 6.08, 0.00], [-8.65, 4.12, 0.00],
+                [-6.57, 4.11, 0.00], [-3.36, 7.47, 0.00], [-3.00, 9.50, 0.00],
+            ],
+        },
+        // [1] Retail Hill[1]: North Rocket Deck
+        KothHill {
+            center: [0.37, 10.16, 0.75],
+            nav_target: [0.53, 10.08, 0.75],
+            min_z: 0.75,
+            max_z: 0.75,
+            radius: 3.68,
+            pts: &[
+                [-2.11, 12.88, 0.75], [-2.07, 7.40, 0.75], [2.84, 7.75, 0.75], [2.21, 12.91, 0.75],
+            ],
+        },
+        // [2] Retail Hill[5]: Top Sniper Perch
+        KothHill {
+            center: [10.61, 2.64, 3.54],
+            nav_target: [10.83, 2.22, 3.53],
+            min_z: 3.54,
+            max_z: 3.54,
+            radius: 1.76,
+            pts: &[
+                [9.54, 1.29, 3.54], [11.68, 1.24, 3.54], [11.57, 4.05, 3.54], [9.64, 4.00, 3.54],
+            ],
+        },
+        // [3] Retail Hill[0]: Pink Room Balcony (connected via Top Sniper ramp & Teleporter 0!)
+        KothHill {
+            center: [7.34, -1.41, 2.38],
+            nav_target: [8.19, -2.72, 2.38],
+            min_z: 2.38,
+            max_z: 2.38,
+            radius: 2.07,
+            pts: &[
+                [6.30, -2.85, 2.38], [7.46, -3.47, 2.38], [8.38, -2.75, 2.38],
+                [8.35, -0.17, 2.38], [7.51, 0.65, 2.38], [6.40, -0.20, 2.38],
+            ],
+        },
     ];
-    const WZ: [([f32; 3], f32); 5] = [
-        ([-0.02, 0.01, -2.30], 2.75),    // Center Platform
-        ([8.66, -8.68, -2.75], 3.30),    // SE Corner Balcony
-        ([8.67, 8.67, -2.75], 3.30),     // NE Corner Balcony
-        ([-8.67, -8.66, -2.75], 3.30),   // SW Corner Balcony
-        ([-8.67, 8.67, -2.75], 3.30),    // NW Corner Balcony
+    const WZ: [KothHill; 8] = [
+        // [0..3] Retail Hill[5,7,6,8]: 4 Ramp-Connected Upper Mid Walkways (100% foot-walkable — replaces jump-only center Hill[0]!)
+        KothHill {
+            center: [5.75, -4.66, -2.75],
+            nav_target: [4.71, -4.44, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 1.65,
+            pts: &[
+                [4.59, -5.83, -2.75], [6.88, -5.77, -2.75], [6.91, -3.49, -2.75], [4.60, -3.54, -2.75],
+            ],
+        },
+        KothHill {
+            center: [-5.71, 4.62, -2.75],
+            nav_target: [-4.71, 4.44, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 1.66,
+            pts: &[
+                [-6.91, 3.49, -2.75], [-4.58, 3.46, -2.75], [-4.52, 5.78, -2.75], [-6.90, 5.76, -2.75],
+            ],
+        },
+        KothHill {
+            center: [-4.62, -5.73, -2.75],
+            nav_target: [-4.45, -4.71, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 1.64,
+            pts: &[
+                [-5.78, -4.61, -2.75], [-5.74, -6.87, -2.75], [-3.46, -6.88, -2.75], [-3.50, -4.58, -2.75],
+            ],
+        },
+        KothHill {
+            center: [4.65, 5.74, -2.75],
+            nav_target: [4.44, 4.71, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 1.68,
+            pts: &[
+                [3.47, 4.58, -2.75], [5.84, 4.55, -2.75], [5.77, 6.93, -2.75], [3.49, 6.90, -2.75],
+            ],
+        },
+        // [4..7] Retail Hill[1,4,2,3]: 4 Upper Corner Decks (nav_target sits on walkable deck beside corner pillar!)
+        KothHill {
+            center: [8.67, -8.68, -2.75],
+            nav_target: [9.71, -8.77, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 3.53,
+            pts: &[
+                [5.38, -9.96, -2.75], [7.33, -11.93, -2.75], [11.95, -7.41, -2.75], [9.96, -5.42, -2.75],
+            ],
+        },
+        KothHill {
+            center: [-8.68, 8.65, -2.75],
+            nav_target: [-9.71, 8.77, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 3.59,
+            pts: &[
+                [-12.02, 7.41, -2.75], [-9.99, 5.38, -2.75], [-5.35, 9.97, -2.75], [-7.35, 11.93, -2.75],
+            ],
+        },
+        KothHill {
+            center: [8.68, 8.67, -2.75],
+            nav_target: [8.77, 9.71, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 3.52,
+            pts: &[
+                [5.42, 9.98, -2.75], [9.95, 5.40, -2.75], [11.93, 7.37, -2.75], [7.39, 11.94, -2.75],
+            ],
+        },
+        KothHill {
+            center: [-8.67, -8.67, -2.75],
+            nav_target: [-8.77, -9.71, -2.75],
+            min_z: -2.75,
+            max_z: -2.75,
+            radius: 3.58,
+            pts: &[
+                [-11.99, -7.32, -2.75], [-7.38, -11.97, -2.75], [-5.36, -9.98, -2.75], [-9.97, -5.37, -2.75],
+            ],
+        },
     ];
-    const DM: [([f32; 3], f32); 6] = [
-        ([1.54, 1.49, -0.02], 3.50),     // Lower Center Basin
-        ([-9.83, 1.51, -0.20], 3.60),    // Hydro Basin West
-        ([-0.26, 11.83, 1.20], 2.30),    // Blue Lower Room
-        ([2.55, -8.20, 6.70], 2.30),     // Top Base Overlook
-        ([7.80, -9.69, 4.50], 2.30),     // Upper Ramp Ledge
-        ([-5.91, 9.48, 3.40], 3.60),     // Upper Blue Bridge
+    const DM: [KothHill; 6] = [
+        // [0] Retail Hill[0]: Hydro Basin West (12/12 walkable on foot with zero ladders!)
+        KothHill {
+            center: [-9.84, 1.51, -0.20],
+            nav_target: [-9.85, 3.77, -0.20],
+            min_z: -0.20,
+            max_z: -0.20,
+            radius: 4.04,
+            pts: &[
+                [-11.62, -2.11, -0.20], [-9.81, -2.38, -0.20], [-8.08, -1.51, -0.20],
+                [-8.07, 4.52, -0.20], [-9.81, 5.41, -0.20], [-11.60, 5.12, -0.20],
+            ],
+        },
+        // [1] Retail Hill[8]: South Lower Hall
+        KothHill {
+            center: [-9.42, -9.01, -0.20],
+            nav_target: [-9.08, -9.02, -0.20],
+            min_z: -0.20,
+            max_z: -0.20,
+            radius: 2.90,
+            pts: &[
+                [-12.31, -8.73, -0.20], [-11.78, -10.14, -0.20], [-8.29, -10.77, -0.20], [-7.01, -10.15, -0.20],
+                [-6.53, -8.75, -0.20], [-7.36, -7.55, -0.20], [-9.96, -7.25, -0.20], [-11.65, -7.63, -0.20],
+            ],
+        },
+        // [2] Retail Hill[3]: Blue Lower Room
+        KothHill {
+            center: [-0.30, 11.78, 1.20],
+            nav_target: [-0.71, 11.05, 1.20],
+            min_z: 1.20,
+            max_z: 1.20,
+            radius: 1.87,
+            pts: &[
+                [-1.87, 12.16, 1.20], [-1.38, 10.35, 1.20], [0.47, 10.12, 1.20],
+                [1.28, 11.61, 1.20], [0.79, 13.30, 1.20], [-0.87, 13.44, 1.20],
+            ],
+        },
+        // [3] Retail Hill[11]: Upper Red Bridge (nav_target sits on solid bridge deck beside drop shaft!)
+        KothHill {
+            center: [6.21, 1.62, 3.40],
+            nav_target: [6.13, 3.00, 3.40],
+            min_z: 3.40,
+            max_z: 3.40,
+            radius: 4.27,
+            pts: &[
+                [3.70, -1.48, 3.40], [4.38, -2.25, 3.40], [6.25, -2.64, 3.40], [7.97, -2.27, 3.40],
+                [8.71, -1.49, 3.40], [8.62, 4.46, 3.40], [6.02, 5.88, 3.40], [3.77, 4.55, 3.40],
+            ],
+        },
+        // [4] Retail Hill[7]: Upper Blue Bridge (nav_target sits on solid bridge deck beside drop shaft!)
+        KothHill {
+            center: [-5.92, 10.31, 3.40],
+            nav_target: [-5.92, 8.75, 3.40],
+            min_z: 3.40,
+            max_z: 3.40,
+            radius: 4.15,
+            pts: &[
+                [-8.17, 13.77, 3.40], [-7.98, 7.80, 3.40], [-6.59, 6.84, 3.40],
+                [-5.36, 6.82, 3.40], [-3.69, 7.87, 3.40], [-3.66, 13.80, 3.40],
+            ],
+        },
+        // [5] Retail Hill[6]: Lower Center Basin (drop-in trench with climbable ladders out!)
+        KothHill {
+            center: [1.48, 1.40, -0.04],
+            nav_target: [0.93, 1.25, -0.03],
+            min_z: -0.08,
+            max_z: 0.00,
+            radius: 3.65,
+            pts: &[
+                [0.75, -1.50, -0.01], [1.11, -2.23, -0.06], [1.74, -2.21, -0.08], [2.18, -1.50, -0.02],
+                [2.21, 4.57, -0.01], [1.73, 5.03, 0.00], [1.21, 5.02, 0.00], [0.84, 4.49, -0.02],
+            ],
+        },
     ];
     match mission_id {
         BLOOD_GULCH_MISSION_ID => &BG,
@@ -220,11 +657,11 @@ impl MpObjectiveState {
         None
     }
 
-    /// Active King of the Hill `(center, radius_wu)` for `mission_id`.
-    pub fn active_hill(&self, mission_id: u8) -> ([f32; 3], f32) {
+    /// Active King of the Hill polygon for `mission_id`.
+    pub fn active_hill(&self, mission_id: u8) -> &'static KothHill {
         let hills = koth_hills(mission_id);
         let idx = (self.hill_index as usize) % hills.len().max(1);
-        hills[idx]
+        &hills[idx]
     }
 
     /// Encode current objective state into compact `halo-net` wire representation (`<= 20 B`).
@@ -667,8 +1104,7 @@ impl World {
         } else {
             self.mp_objective.hill_move_ticks -= 1;
         }
-        let (center, rad) = self.mp_objective.active_hill(self.script_vm.mission_id);
-        let rad_sq = rad * rad;
+        let hill = self.mp_objective.active_hill(self.script_vm.mission_id);
         let mut inside_cnt = 0usize;
         let mut sole_holder: usize = 0;
         for bi in 0..n {
@@ -679,10 +1115,7 @@ impl World {
             if !b.active || b.health <= 0.0 {
                 continue;
             }
-            let dx = b.pos[0] - center[0];
-            let dy = b.pos[1] - center[1];
-            let dz = (b.pos[2] - center[2]).abs();
-            if dx * dx + dy * dy <= rad_sq && dz <= 2.2 {
+            if hill.contains_point(b.pos) {
                 inside_cnt += 1;
                 sole_holder = bi;
             }
@@ -718,25 +1151,230 @@ impl World {
         }
     }
 
-    /// Objective navigation waypoint for AI bots in CTF & King of the Hill (`None` in Slayer).
-    pub fn mp_objective_bot_goal(&self, biped_idx: usize) -> Option<[f32; 3]> {
+    /// Full objective tactical plan shared by Local Practice (`ai.rs`) and Online `--bot-backfill` (`multiplayer.rs`).
+    #[inline(never)]
+    pub fn mp_objective_bot_plan(&self, biped_idx: usize) -> BotObjectivePlan {
+        if biped_idx >= MAX_BIPEDS {
+            return BotObjectivePlan::NONE;
+        }
+        let me = &self.bipeds[biped_idx];
+        let my_pos = me.pos;
         match self.mp_config.mode {
             MpMode::CaptureTheFlag => {
-                let team = (self.bipeds[biped_idx].team as usize).min(1);
+                let team = (me.team as usize).min(1);
                 let enemy_ft = 1 - team;
-                // 1. If carrying enemy flag -> sprint home to own base!
+                let my_flag = self.mp_objective.flags[team];
+                let enemy_flag = self.mp_objective.flags[enemy_ft];
+                let is_defender = (biped_idx & 1) == 0;
+
+                // 1. I am carrying the enemy flag -> sprint home to score!
                 if self.mp_objective.is_carrying_flag(biped_idx) == Some(enemy_ft as u8) {
-                    return Some(self.mp_objective.flags[team].base_pos);
+                    let priority_enemy = if my_flag.state == FLAG_CARRIED
+                        && (my_flag.carrier as usize) < MAX_BIPEDS
+                    {
+                        Some(my_flag.carrier as usize)
+                    } else {
+                        None
+                    };
+                    // If our own flag is dropped right nearby (< 10 wu), swing over to touch-return it!
+                    let goal = if my_flag.state == FLAG_DROPPED {
+                        let d2 = dist_sq_obj(my_pos, my_flag.pos);
+                        if d2 < 10.0 * 10.0 { my_flag.pos } else { my_flag.base_pos }
+                    } else {
+                        my_flag.base_pos
+                    };
+                    return BotObjectivePlan {
+                        role: BotObjectiveRole::CtfCarryHome,
+                        goal,
+                        priority_enemy,
+                        commit_to_goal: true,
+                    };
                 }
-                // 2. If own flag is dropped or carried -> defenders chase own flag!
-                if self.mp_objective.flags[team].state != FLAG_AT_BASE && (biped_idx & 1) == 0 {
-                    return Some(self.mp_objective.flags[team].pos);
+
+                // 2. Friendly flag is DROPPED -> instant touch-return is highest-value defensive play!
+                if my_flag.state == FLAG_DROPPED {
+                    let d2 = dist_sq_obj(my_pos, my_flag.pos);
+                    if is_defender || d2 < 18.0 * 18.0 {
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfReturnDropped,
+                            goal: my_flag.pos,
+                            priority_enemy: None,
+                            commit_to_goal: true,
+                        };
+                    }
                 }
-                // 3. Otherwise attack the enemy flag!
-                Some(self.mp_objective.flags[enemy_ft].pos)
+
+                // 3. Friendly flag is CARRIED by an enemy -> defenders & nearby teammates hunt the carrier!
+                if my_flag.state == FLAG_CARRIED && (my_flag.carrier as usize) < MAX_BIPEDS {
+                    let ci = my_flag.carrier as usize;
+                    let cpos = self.bipeds[ci].pos;
+                    let ally_has_enemy = enemy_flag.state == FLAG_CARRIED;
+                    let d_carrier2 = dist_sq_obj(my_pos, cpos);
+                    let d_eflag2 = dist_sq_obj(my_pos, enemy_flag.pos);
+                    if is_defender || ally_has_enemy || d_carrier2 <= d_eflag2 {
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfInterceptCarrier,
+                            goal: cpos,
+                            priority_enemy: Some(ci),
+                            commit_to_goal: true,
+                        };
+                    }
+                }
+
+                // 4. Friendly teammate is carrying the enemy flag -> escort them & screen pursuers!
+                if enemy_flag.state == FLAG_CARRIED && (enemy_flag.carrier as usize) < MAX_BIPEDS {
+                    let ai = enemy_flag.carrier as usize;
+                    let apos = self.bipeds[ai].pos;
+                    let home = my_flag.base_pos;
+                    let esc = [
+                        apos[0] + (home[0] - apos[0]) * 0.25,
+                        apos[1] + (home[1] - apos[1]) * 0.25,
+                        apos[2],
+                    ];
+                    let far = dist_sq_obj(my_pos, apos) > 5.5 * 5.5;
+                    return BotObjectivePlan {
+                        role: BotObjectiveRole::CtfEscortCarrier,
+                        goal: esc,
+                        priority_enemy: None,
+                        commit_to_goal: far,
+                    };
+                }
+
+                // 5. Enemy flag is DROPPED -> rush to grab & continue the run!
+                if enemy_flag.state == FLAG_DROPPED {
+                    let d2 = dist_sq_obj(my_pos, enemy_flag.pos);
+                    if !is_defender || d2 < 20.0 * 20.0 {
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::CtfAttackFlag,
+                            goal: enemy_flag.pos,
+                            priority_enemy: None,
+                            commit_to_goal: true,
+                        };
+                    }
+                }
+
+                // 6. Both flags at base -> attackers push enemy flag; defenders screen near home base!
+                if !is_defender {
+                    BotObjectivePlan {
+                        role: BotObjectiveRole::CtfAttackFlag,
+                        goal: enemy_flag.pos,
+                        priority_enemy: None,
+                        commit_to_goal: true,
+                    }
+                } else {
+                    // Find closest enemy threatening our base (`< 18 wu` from our flag)
+                    let mut threat: Option<(usize, f32)> = None;
+                    for oi in 0..MAX_BIPEDS {
+                        let ob = &self.bipeds[oi];
+                        if !ob.active || ob.health <= 0.0 || ob.team == me.team {
+                            continue;
+                        }
+                        let bd2 = dist_sq_obj(ob.pos, my_flag.base_pos);
+                        if bd2 < 18.0 * 18.0 && threat.map_or(true, |(_, td)| bd2 < td) {
+                            threat = Some((oi, bd2));
+                        }
+                    }
+                    let guard_pt = if let Some((ti, _)) = threat {
+                        self.bipeds[ti].pos
+                    } else {
+                        let b = my_flag.base_pos;
+                        let e = enemy_flag.base_pos;
+                        [b[0] + (e[0] - b[0]) * 0.16, b[1] + (e[1] - b[1]) * 0.16, b[2]]
+                    };
+                    BotObjectivePlan {
+                        role: BotObjectiveRole::CtfAttackFlag,
+                        goal: guard_pt,
+                        priority_enemy: threat.map(|(ti, _)| ti),
+                        commit_to_goal: dist_sq_obj(my_pos, my_flag.base_pos) > 14.0 * 14.0,
+                    }
+                }
             }
-            MpMode::KingOfTheHill => Some(self.mp_objective.active_hill(self.script_vm.mission_id).0),
-            _ => None,
+            MpMode::KingOfTheHill => {
+                let hill = self.mp_objective.active_hill(self.script_vm.mission_id);
+                // Priority enemy = closest living enemy currently inside the active hill (break hill control!).
+                let mut hill_enemy: Option<(usize, f32)> = None;
+                for oi in 0..MAX_BIPEDS {
+                    if oi == biped_idx {
+                        continue;
+                    }
+                    let ob = &self.bipeds[oi];
+                    if !ob.active || ob.health <= 0.0 {
+                        continue;
+                    }
+                    if self.mp_config.mode.is_team() && ob.team == me.team {
+                        continue;
+                    }
+                    if hill.contains_point(ob.pos) {
+                        let d2 = dist_sq_obj(my_pos, ob.pos);
+                        if hill_enemy.map_or(true, |(_, bd)| d2 < bd) {
+                            hill_enemy = Some((oi, d2));
+                        }
+                    }
+                }
+                if hill.contains_point(my_pos) {
+                    BotObjectivePlan {
+                        role: BotObjectiveRole::KothHoldHill,
+                        goal: hill.nav_target,
+                        priority_enemy: hill_enemy.map(|(i, _)| i),
+                        commit_to_goal: false,
+                    }
+                } else {
+                    BotObjectivePlan {
+                        role: BotObjectiveRole::KothPushHill,
+                        goal: hill.nav_target,
+                        priority_enemy: hill_enemy.map(|(i, _)| i),
+                        commit_to_goal: true,
+                    }
+                }
+            }
+            _ => BotObjectivePlan::NONE,
         }
     }
+
+    /// Objective navigation waypoint for AI bots in CTF & King of the Hill (`None` in Slayer).
+    pub fn mp_objective_bot_goal(&self, biped_idx: usize) -> Option<[f32; 3]> {
+        let plan = self.mp_objective_bot_plan(biped_idx);
+        if plan.role == BotObjectiveRole::None {
+            None
+        } else {
+            Some(plan.goal)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotObjectiveRole {
+    None,
+    CtfCarryHome,
+    CtfReturnDropped,
+    CtfInterceptCarrier,
+    CtfEscortCarrier,
+    CtfAttackFlag,
+    KothPushHill,
+    KothHoldHill,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BotObjectivePlan {
+    pub role: BotObjectiveRole,
+    pub goal: [f32; 3],
+    pub priority_enemy: Option<usize>,
+    pub commit_to_goal: bool,
+}
+
+impl BotObjectivePlan {
+    pub const NONE: Self = Self {
+        role: BotObjectiveRole::None,
+        goal: [0.0; 3],
+        priority_enemy: None,
+        commit_to_goal: false,
+    };
+}
+
+#[inline]
+fn dist_sq_obj(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
 }

@@ -822,7 +822,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
                 pack_format::campaign::MpMode::KingOfTheHill => {
                     let obj = &world.mp_objective;
-                    let (hpos, _hrad) = obj.active_hill(world.script_vm.mission_id);
+                    let hill = obj.active_hill(world.script_vm.mission_id);
+                    let hpos = hill.nav_target;
                     let hcol = if obj.hill_owner == world.player_index as i8 {
                         0xFF58_FF78 // Emerald: You control the hill
                     } else if obj.hill_owner == halo_net::play::objective::HILL_CONTESTED {
@@ -832,7 +833,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     } else {
                         0xFF40_E0FF // Halo Gold: Neutral hill
                     };
-                    draw_obj_wp([hpos[0], hpos[1], hpos[2] + 1.35], hcol, 24);
+                    draw_obj_wp([hpos[0], hpos[1], hpos[2] + 1.20], hcol, 24);
                 }
                 _ => {}
             }

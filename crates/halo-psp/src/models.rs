@@ -191,6 +191,13 @@ static SHADOW_QUAD: [TexShadowVert; 6] = {
 const MAX_SKEL_NODES: usize = 34;
 const MAX_BIPED_RUN: usize = 16;
 
+const ZERO_PSP_MAT: ScePspFMatrix4 = ScePspFMatrix4 {
+    x: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+    y: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+    z: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+    w: ScePspFVector4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+};
+
 const IDENT_PSP_MAT: ScePspFMatrix4 = ScePspFMatrix4 {
     x: ScePspFVector4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
     y: ScePspFVector4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
@@ -202,7 +209,7 @@ static mut BIPED_RUN_BONES: [[ScePspFMatrix4; MAX_SKEL_NODES]; MAX_BIPED_RUN] =
     [[IDENT_PSP_MAT; MAX_SKEL_NODES]; MAX_BIPED_RUN];
 static mut BIPED_RUN_MATS: [ScePspFMatrix4; MAX_BIPED_RUN] = [IDENT_PSP_MAT; MAX_BIPED_RUN];
 
-/// Direct-mapped 32-slot persistent skeletal bone cache in `.bss` (~54 KB):
+/// Direct-mapped 32-slot persistent skeletal bone cache in `.bss` (~70 KB):
 /// Idle Marines, dead bodies, and 15 Hz distant LOD1 bipeds (`> 18 wu`) reuse their exact
 /// evaluated `ScePspFMatrix4` bones without repeating 24 scalar `pose_mul` + `delta_to_ge_bone_matrix_inv` calls!
 #[derive(Clone, Copy)]
@@ -220,9 +227,9 @@ impl CachedBipedPose {
         key: 0,
         used_bones: 0,
         has_hand: false,
-        hand_local: RigidPose::IDENTITY,
-        head_local: RigidPose::IDENTITY,
-        bones: [IDENT_PSP_MAT; MAX_SKEL_NODES],
+        hand_local: RigidPose { rot: [0.0; 4], pos: [0.0; 3] },
+        head_local: RigidPose { rot: [0.0; 4], pos: [0.0; 3] },
+        bones: [ZERO_PSP_MAT; MAX_SKEL_NODES],
     };
 }
 
@@ -5652,55 +5659,160 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
             }
         }
     } else if mode == MpMode::KingOfTheHill {
-        // Translucent glowing Halo CE King of the Hill perimeter ring + vertical light wall!
-        let (center, rad) = world.mp_objective.active_hill(world.script_vm.mission_id);
+        // Authentic Halo CE King of the Hill perimeter (`ChupathingyCE/source/game/game_engine_king.c:243-325`):
+        // Renders upright glowing Bungie Forerunner notched-shield holographic markers
+        // (`scenery\hilltop\bitmaps\hilltop`) tiled cleanly around EVERY edge of the exact retail
+        // convex-hull hill polygon at `0.85 wu` height (with procedural Forerunner marker fallback
+        // if an older un-recooked `hud.hpak` lacks `KothHilltop`).
+        let hill = world.mp_objective.active_hill(world.script_vm.mission_id);
+        let pts = hill.pts;
         let owner = world.mp_objective.hill_owner;
         let pulse = ((world.tick_count >> 2) & 1) == 0;
-        let (bot_col, top_col) = if owner == HILL_CONTESTED {
-            if pulse { (0x9020_30FFu32, 0x1020_30FFu32) } else { (0x9020_C8FFu32, 0x1020_C8FFu32) }
+        // ABGR (`0xAABBGGRR`): iconic Halo CE translucent sunlit gold by default, clear state tints for hold/enemy/contested.
+        let marker_col = if owner == HILL_CONTESTED {
+            if pulse { 0xDC38_42FFu32 } else { 0xDC58_D2FFu32 }
         } else if owner >= 0 && owner as usize == world.player_index {
-            (0x9044_F858u32, 0x1044_F858u32) // Emerald green: YOU control the hill!
+            0xDC68_F488u32 // Luminous gold-emerald: YOU control the hill
         } else if owner >= 0 {
-            (0x9030_38F8u32, 0x1030_38F8u32) // Crimson red: Enemy controls the hill!
+            0xDC44_52FFu32 // Glowing crimson: Enemy controls the hill
         } else {
-            (0x9028_D4FFu32, 0x1028_D4FFu32) // Halo CE gold: Neutral hill!
+            0xDC54_D2FFu32 // Iconic Halo CE golden-amber Forerunner holo-markers
         };
 
         sys::sceGuEnable(GuState::Blend);
         sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
         sys::sceGuDepthMask(1);
 
-        const SEGS: usize = 16;
-        let wall_h = 1.65f32;
-        let vptr = sys::sceGuGetMemory((SEGS * 6 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
-        if !vptr.is_null() {
-            for s in 0..SEGS {
-                let a0 = (s as f32) * (core::f32::consts::TAU / SEGS as f32);
-                let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SEGS as f32);
-                let (s0, c0) = halo_sim::sim_sin_cos(a0);
-                let (s1, c1) = halo_sim::sim_sin_cos(a1);
-                let x0 = center[0] + c0 * rad;
-                let y0 = center[1] + s0 * rad;
-                let x1 = center[0] + c1 * rad;
-                let y1 = center[1] + s1 * rad;
-                let z0 = center[2] - 0.15;
-                let z1 = center[2] + wall_h;
-                let o = s * 6;
-                *vptr.add(o) = ObjVert { color: bot_col, x: x0, y: y0, z: z0 };
-                *vptr.add(o + 1) = ObjVert { color: bot_col, x: x1, y: y1, z: z0 };
-                *vptr.add(o + 2) = ObjVert { color: top_col, x: x1, y: y1, z: z1 };
-                *vptr.add(o + 3) = ObjVert { color: bot_col, x: x0, y: y0, z: z0 };
-                *vptr.add(o + 4) = ObjVert { color: top_col, x: x1, y: y1, z: z1 };
-                *vptr.add(o + 5) = ObjVert { color: top_col, x: x0, y: y0, z: z1 };
+        let n = pts.len();
+        if n >= 3 {
+            // Compute exact tile counts along each polygon edge (~1.70 wu per Bungie tall+short pylon pair)
+            const MAX_TILES: usize = 48;
+            let mut total_tiles = 0usize;
+            let mut edge_tiles = [1usize; 12];
+            for i in 0..n.min(12) {
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % n];
+                let ex = p1[0] - p0[0];
+                let ey = p1[1] - p0[1];
+                let elen = psp_math::sqrtf_approx(ex * ex + ey * ey);
+                let t = ((elen / 1.70) + 0.45) as usize;
+                let tc = t.clamp(1, 8).min(MAX_TILES.saturating_sub(total_tiles));
+                edge_tiles[i] = tc;
+                total_tiles += tc;
             }
-            sys::sceGumDrawArray(
-                GuPrimitive::Triangles,
-                VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
-                (SEGS * 6) as i32,
-                ptr::null_mut(),
-                vptr as *const c_void,
-            );
-            tris += (SEGS * 2) as u32;
+            let pylon_h = 0.78f32; // Retail Halo CE `game_engine_king.c:294`: `z + 0.8f`
+
+            let hill_tex = crate::hud_assets::sprite_rect(pack_format::hud_pack::HudSpriteId::KothHilltop)
+                .and_then(|rc| crate::hud_assets::bind_hud_atlas_3d().map(|dims| (rc, dims)));
+            if let Some((rc, (aw, ah))) = hill_tex {
+                #[repr(C, align(4))]
+                #[derive(Clone, Copy)]
+                struct HillTexVert {
+                    u: f32,
+                    v: f32,
+                    color: u32,
+                    x: f32,
+                    y: f32,
+                    z: f32,
+                }
+                let inv_w = 1.0f32 / (aw as f32).max(1.0);
+                let inv_h = 1.0f32 / (ah as f32).max(1.0);
+                let u0 = (rc.u as f32 + 0.5) * inv_w;
+                let u1 = ((rc.u + rc.w) as f32 - 0.5) * inv_w;
+                let v0 = (rc.v as f32 + 0.5) * inv_h;
+                let v1 = ((rc.v + rc.h) as f32 - 0.5) * inv_h;
+
+                let vptr = sys::sceGuGetMemory((total_tiles * 6 * core::mem::size_of::<HillTexVert>()) as i32)
+                    as *mut HillTexVert;
+                if !vptr.is_null() && total_tiles > 0 {
+                    let mut vi = 0usize;
+                    for i in 0..n.min(12) {
+                        let tc = edge_tiles[i];
+                        if tc == 0 {
+                            continue;
+                        }
+                        let p0 = pts[i];
+                        let p1 = pts[(i + 1) % n];
+                        let inv_t = 1.0f32 / (tc as f32);
+                        for s in 0..tc {
+                            let f0 = (s as f32) * inv_t;
+                            let f1 = ((s + 1) as f32) * inv_t;
+                            let ax = p0[0] + (p1[0] - p0[0]) * f0;
+                            let ay = p0[1] + (p1[1] - p0[1]) * f0;
+                            let az = p0[2] + (p1[2] - p0[2]) * f0 + 0.02;
+                            let bx = p0[0] + (p1[0] - p0[0]) * f1;
+                            let by = p0[1] + (p1[1] - p0[1]) * f1;
+                            let bz = p0[2] + (p1[2] - p0[2]) * f1 + 0.02;
+                            *vptr.add(vi) = HillTexVert { u: u0, v: v1, color: marker_col, x: ax, y: ay, z: az };
+                            *vptr.add(vi + 1) = HillTexVert { u: u1, v: v1, color: marker_col, x: bx, y: by, z: bz };
+                            *vptr.add(vi + 2) = HillTexVert { u: u1, v: v0, color: marker_col, x: bx, y: by, z: bz + pylon_h };
+                            *vptr.add(vi + 3) = HillTexVert { u: u0, v: v1, color: marker_col, x: ax, y: ay, z: az };
+                            *vptr.add(vi + 4) = HillTexVert { u: u1, v: v0, color: marker_col, x: bx, y: by, z: bz + pylon_h };
+                            *vptr.add(vi + 5) = HillTexVert { u: u0, v: v0, color: marker_col, x: ax, y: ay, z: az + pylon_h };
+                            vi += 6;
+                        }
+                    }
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        vi as i32,
+                        ptr::null_mut(),
+                        vptr as *const c_void,
+                    );
+                    tris += (vi / 3) as u32;
+                }
+                sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+            } else {
+                // Crisp procedural Halo CE Forerunner notched tall-shield + short-chevron marker fallback
+                // (never draws an ugly solid wall even on older un-recooked `hud.hpak` files!)
+                let max_verts = total_tiles * 24;
+                let vptr = sys::sceGuGetMemory((max_verts * core::mem::size_of::<ObjVert>()) as i32)
+                    as *mut ObjVert;
+                if !vptr.is_null() && total_tiles > 0 {
+                    let mut vi = 0usize;
+                    let mut push_rect_along = |p0: [f32; 3], p1: [f32; 3], f0: f32, f1: f32, z_lo: f32, z_hi: f32, col: u32| {
+                        let ax = p0[0] + (p1[0] - p0[0]) * f0;
+                        let ay = p0[1] + (p1[1] - p0[1]) * f0;
+                        let az = p0[2] + (p1[2] - p0[2]) * f0;
+                        let bx = p0[0] + (p1[0] - p0[0]) * f1;
+                        let by = p0[1] + (p1[1] - p0[1]) * f1;
+                        let bz = p0[2] + (p1[2] - p0[2]) * f1;
+                        *vptr.add(vi) = ObjVert { color: col, x: ax, y: ay, z: az + z_lo };
+                        *vptr.add(vi + 1) = ObjVert { color: col, x: bx, y: by, z: bz + z_lo };
+                        *vptr.add(vi + 2) = ObjVert { color: col, x: bx, y: by, z: bz + z_hi };
+                        *vptr.add(vi + 3) = ObjVert { color: col, x: ax, y: ay, z: az + z_lo };
+                        *vptr.add(vi + 4) = ObjVert { color: col, x: bx, y: by, z: bz + z_hi };
+                        *vptr.add(vi + 5) = ObjVert { color: col, x: ax, y: ay, z: az + z_hi };
+                        vi += 6;
+                    };
+                    for i in 0..n.min(12) {
+                        let tc = edge_tiles[i];
+                        if tc == 0 {
+                            continue;
+                        }
+                        let p0 = pts[i];
+                        let p1 = pts[(i + 1) % n];
+                        let inv_t = 1.0f32 / (tc as f32);
+                        for s in 0..tc {
+                            let base = (s as f32) * inv_t;
+                            // Tall notched Forerunner shield: left fin + center core + right fin
+                            push_rect_along(p0, p1, base + 0.08 * inv_t, base + 0.21 * inv_t, 0.02, 0.84, marker_col);
+                            push_rect_along(p0, p1, base + 0.22 * inv_t, base + 0.34 * inv_t, 0.24, 0.72, marker_col);
+                            push_rect_along(p0, p1, base + 0.35 * inv_t, base + 0.48 * inv_t, 0.02, 0.84, marker_col);
+                            // Shorter companion Forerunner chevron beside it
+                            push_rect_along(p0, p1, base + 0.64 * inv_t, base + 0.90 * inv_t, 0.02, 0.48, marker_col);
+                        }
+                    }
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        vi as i32,
+                        ptr::null_mut(),
+                        vptr as *const c_void,
+                    );
+                    tris += (vi / 3) as u32;
+                }
+            }
         }
         sys::sceGuDepthMask(0);
         sys::sceGuDisable(GuState::Blend);

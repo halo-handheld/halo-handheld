@@ -136,6 +136,26 @@ pub unsafe fn end_hud_atlas() {
     sys::sceGuEnable(GuState::CullFace);
 }
 
+/// Bind the already-loaded `512x256` `Psm4444` Bungie HUD atlas for 3D world-space rendering
+/// (used by authentic 3D King of the Hill Forerunner marker polygons with depth test kept active!).
+pub unsafe fn bind_hud_atlas_3d() -> Option<(u16, u16)> {
+    let (bytes, hdr) = hud_slice()?;
+    let pixels = hud_atlas_pixels(bytes, hdr)?;
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 0);
+    sys::sceGuTexImage(
+        MipmapLevel::None,
+        hdr.atlas_width as i32,
+        hdr.atlas_height as i32,
+        hdr.atlas_width as i32,
+        pixels.as_ptr() as *const c_void,
+    );
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    Some((hdr.atlas_width, hdr.atlas_height))
+}
+
 /// Draw a full Bungie HUD sprite from the currently bound HUD atlas.
 pub unsafe fn draw_sprite(
     id: HudSpriteId,

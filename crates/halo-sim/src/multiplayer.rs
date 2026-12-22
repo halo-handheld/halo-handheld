@@ -926,7 +926,14 @@ impl<'a> Duel<'a> {
             .col
             .with_broken_glass(&glass[..self.world.broken_glass_count as usize]);
         let mode = self.world.mp_config.mode;
-        let mut best_target: Option<(usize, f32, bool)> = None;
+        let obj_plan = self.world.mp_objective_bot_plan(seat);
+        let obj_active = obj_plan.role != crate::objective::BotObjectiveRole::None;
+        let active_hill = if mode == MpMode::KingOfTheHill {
+            Some(self.world.mp_objective.active_hill(self.world.script_vm.mission_id))
+        } else {
+            None
+        };
+        let mut best_target: Option<(usize, f32, f32, bool)> = None;
         for j in 0..self.player_count {
             if j == seat || (self.active_mask & (1 << j)) == 0 {
                 continue;
@@ -948,38 +955,61 @@ impl<'a> Duel<'a> {
                 continue;
             }
             let vis = collision::has_line_of_sight(me.eye_pos(), them.eye_pos(), col);
+            // Objective target priority: enemy CTF flag carrier or KotH hill holder gets strong priority!
+            let mut score_d2 = d2;
+            if obj_plan.priority_enemy == Some(j) {
+                score_d2 *= 0.20;
+            } else if active_hill.is_some_and(|h| h.contains_point(them.pos)) {
+                score_d2 *= 0.35;
+            }
             let better = match best_target {
                 None => true,
-                Some((_, bd2, bvis)) => (vis && !bvis) || (vis == bvis && d2 < bd2),
+                Some((_, bscore, _, bvis)) => (vis && !bvis) || (vis == bvis && score_d2 < bscore),
             };
             if better {
-                best_target = Some((j, d2, vis));
+                best_target = Some((j, score_d2, d2, vis));
             }
         }
-        let obj_goal = self.world.mp_objective_bot_goal(seat);
+        use crate::objective::BotObjectiveRole;
         let carrying_flag = self.world.mp_objective.is_carrying_flag(seat).is_some();
         let flag_blocker = carrying_flag
-            .then(|| best_target.filter(|&(_, d2, vis)| vis && d2 < 1.35 * 1.35))
+            .then(|| best_target.filter(|&(_, _, d2, vis)| vis && d2 < 1.35 * 1.35))
             .flatten();
-        let (goal, visible, target_pos, can_shoot) = if let Some((ti, _, _)) = flag_blocker {
+        let (move_goal, visible, aim_pos, can_shoot) = if let Some((ti, _, _, _)) = flag_blocker {
             let them = &self.world.bipeds[ti];
             (them.pos, true, them.pos, false)
-        } else if carrying_flag {
-            if let Some(og) = obj_goal {
-                let g = if !nav.is_empty() {
-                    crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
-                } else {
-                    og
-                };
-                (g, false, og, false)
+        } else if carrying_flag || obj_plan.role == BotObjectiveRole::CtfReturnDropped {
+            let og = obj_plan.goal;
+            let g = if !nav.is_empty() {
+                crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
             } else {
-                return Movement::default();
+                og
+            };
+            if let Some((ti, _, _, vis)) = best_target {
+                let them = &self.world.bipeds[ti];
+                if !carrying_flag && vis {
+                    (g, true, them.pos, true)
+                } else {
+                    (g, false, og, false)
+                }
+            } else {
+                (g, false, og, false)
             }
-        } else if let Some((ti, d2, vis)) = best_target {
+        } else if obj_plan.role == BotObjectiveRole::KothHoldHill {
+            // Inside active KotH hill: stay anchored inside the hill polygon while dueling attackers!
+            let g = obj_plan.goal;
+            if let Some((ti, _, _, vis)) = best_target {
+                let them = &self.world.bipeds[ti];
+                (g, vis, them.pos, vis)
+            } else {
+                (g, false, g, false)
+            }
+        } else if let Some((ti, _, d2, vis)) = best_target {
             let them = &self.world.bipeds[ti];
-            let chase_obj = !vis || (obj_goal.is_some() && d2 > 14.0 * 14.0);
-            let nav_dst = if chase_obj { obj_goal.unwrap_or(them.pos) } else { them.pos };
-            let g = if vis && !chase_obj {
+            // In CTF & KotH, keep moving toward objective goal while shooting unless in immediate CQB (< 4.2 wu)!
+            let push_obj = obj_active && (!vis || (obj_plan.commit_to_goal && d2 > 4.2 * 4.2));
+            let nav_dst = if push_obj { obj_plan.goal } else { them.pos };
+            let g = if vis && !push_obj {
                 them.pos
             } else if !nav.is_empty() {
                 crate::ai::compute_nav_waypoint_with_doors_col(me.pos, nav_dst, nav, &[], cache, col)
@@ -987,7 +1017,8 @@ impl<'a> Duel<'a> {
                 nav_dst
             };
             (g, vis, them.pos, vis)
-        } else if let Some(og) = obj_goal {
+        } else if obj_active {
+            let og = obj_plan.goal;
             let g = if !nav.is_empty() {
                 crate::ai::compute_nav_waypoint_with_doors_col(me.pos, og, nav, &[], cache, col)
             } else {
@@ -997,21 +1028,59 @@ impl<'a> Duel<'a> {
         } else {
             return Movement::default();
         };
-        let dx = goal[0] - me.pos[0];
-        let dy = goal[1] - me.pos[1];
-        let dist = crate::sqrtf_approx(dx * dx + dy * dy).max(0.01);
-        let mut angle = crate::lib_atan2(dy, dx) - me.yaw;
+
+        // Decouple aim direction (aim at visible threat when shooting, else look along movement route)
+        // from movement stick (`forward`/`right` projected into facing frame) so bots can push onto
+        // hills and flags while accurately shooting enemies!
+        let adx = aim_pos[0] - me.pos[0];
+        let ady = aim_pos[1] - me.pos[1];
+        let adist = crate::sqrtf_approx(adx * adx + ady * ady).max(0.01);
+        let mut angle = crate::lib_atan2(ady, adx) - me.yaw;
         while angle > core::f32::consts::PI {
             angle -= core::f32::consts::TAU;
         }
         while angle < -core::f32::consts::PI {
             angle += core::f32::consts::TAU;
         }
-        let desired_pitch = crate::lib_atan2(goal[2] - me.pos[2] - 0.12, dist) - me.pitch;
-        let strafe: i8 = if visible && dist < 8.0 {
-            if ((tick / 35 + seat as u32) & 1) == 0 { 80 } else { -80 }
+        let desired_pitch = crate::lib_atan2(aim_pos[2] - me.pos[2] - 0.12, adist) - me.pitch;
+
+        let mdx = move_goal[0] - me.pos[0];
+        let mdy = move_goal[1] - me.pos[1];
+        let mdist = crate::sqrtf_approx(mdx * mdx + mdy * mdy).max(0.01);
+        let (sy, cy) = crate::sim_sin_cos(me.yaw);
+        let (fwd_stick, right_stick) = if obj_plan.role == BotObjectiveRole::KothHoldHill {
+            // Hold ground inside the active KotH hill: gently strafe only if it keeps us inside the hill!
+            let s_dir = if ((tick / 32 + seat as u32) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            let probe = [me.pos[0] + sy * s_dir * 0.85, me.pos[1] - cy * s_dir * 0.85];
+            let can_strafe = active_hill.is_some_and(|h| h.contains_point_2d(probe[0], probe[1], -0.25));
+            if visible && can_strafe {
+                (0i8, if s_dir > 0.0 { 72 } else { -72 })
+            } else if mdist > 0.75 {
+                let lf = (mdx * cy + mdy * sy) / mdist;
+                let lr = (mdx * sy - mdy * cy) / mdist;
+                ((lf * 92.0).clamp(-100.0, 100.0) as i8, (lr * 92.0).clamp(-100.0, 100.0) as i8)
+            } else {
+                (0, 0)
+            }
+        } else if can_shoot && obj_active && obj_plan.commit_to_goal && mdist > 1.2 {
+            // Move-and-shoot toward objective waypoint projected into our aim frame!
+            let lf = (mdx * cy + mdy * sy) / mdist;
+            let lr = (mdx * sy - mdy * cy) / mdist;
+            ((lf * 114.0).clamp(-114.0, 114.0) as i8, (lr * 105.0).clamp(-105.0, 105.0) as i8)
         } else {
-            0
+            let strafe: i8 = if visible && adist < 8.0 {
+                if ((tick / 35 + seat as u32) & 1) == 0 { 80 } else { -80 }
+            } else {
+                0
+            };
+            let fwd: i8 = if visible && adist < 2.2 {
+                0
+            } else if angle.abs() > 1.1 {
+                32
+            } else {
+                112
+            };
+            (fwd, strafe)
         };
         let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
         let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
@@ -1020,14 +1089,14 @@ impl<'a> Duel<'a> {
         Movement {
             yaw: (angle * 850.0).clamp(-96.0, 96.0) as i8,
             pitch: (desired_pitch * 900.0).clamp(-80.0, 80.0) as i8,
-            forward: if visible && dist < 2.2 { 0 } else if angle.abs() > 1.1 { 32 } else { 112 },
-            right: strafe,
-            jump: (!visible || (target_pos[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
-            fire: can_shoot && fire_burst && angle.abs() < 0.18 && dist < 16.0,
+            forward: fwd_stick,
+            right: right_stick,
+            jump: (!visible || (move_goal[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
+            fire: can_shoot && fire_burst && angle.abs() < 0.18 && adist < 16.0,
             melee: if carrying_flag {
-                flag_blocker.is_some() && dist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0
+                flag_blocker.is_some() && adist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0
             } else {
-                visible && dist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0
+                visible && adist < 0.9 && angle.abs() < 0.35 && tick % 25 == 0
             },
             change_weapon: !carrying_flag && out_of_ammo && tick % 20 == 0,
             reload: !carrying_flag && cur_w.mag_ammo == 0 && cur_w.reserve_ammo > 0 && tick % 20 == 0,

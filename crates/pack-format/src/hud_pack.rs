@@ -73,10 +73,12 @@ pub enum HudSpriteId {
     // Authentic Bungie Retail Scope Magnification Labels (`ui\hud\bitmaps\sniper\hud_reticles_scope`)
     ScopeZoom2x = 49,
     ScopeZoom10x = 50,
+    // Authentic Bungie Retail King of the Hill Forerunner Holo-Pylon Markers (`scenery\hilltop\bitmaps\hilltop`)
+    KothHilltop = 51,
 }
 
 impl HudSpriteId {
-    pub const COUNT: usize = 51;
+    pub const COUNT: usize = 52;
 
     pub const fn digit(d: u8) -> Self {
         match d {

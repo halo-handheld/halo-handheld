@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack_with_extra, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_ui, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack_with_extra, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_extras, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -172,10 +172,25 @@ fn main() {
             if ui_map.is_some() {
                 println!("Loaded sibling ui.map for Bungie MP gametype HUD icons (Slayer/CTF/KOTH/Oddball/Race)");
             }
-            let (hud_bytes, hud_stats, _rgba) = cook_hud_pack_with_ui(&map, ui_map.as_ref()).unwrap_or_else(|e| {
-                eprintln!("HUD pack cook failed: {}", e);
-                process::exit(1);
-            });
+            let mp_map = if map.decode_bitmap_by_path("scenery\\hilltop\\bitmaps\\hilltop", 0).is_some() {
+                None
+            } else {
+                Path::new(&map_path).parent().and_then(|parent| {
+                    ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map", "wizard.map", "damnation.map"]
+                        .iter()
+                        .map(|n| parent.join(n))
+                        .find(|p| p.exists())
+                        .and_then(|p| HaloMap::open(&p).ok())
+                })
+            };
+            if mp_map.is_some() {
+                println!("Loaded sibling MP map for authentic Bungie King of the Hill Forerunner marker texture");
+            }
+            let (hud_bytes, hud_stats, _rgba) =
+                cook_hud_pack_with_extras(&map, ui_map.as_ref(), mp_map.as_ref()).unwrap_or_else(|e| {
+                    eprintln!("HUD pack cook failed: {}", e);
+                    process::exit(1);
+                });
             let hud_path = Path::new(&dir).join("hud.hpak");
             fs::write(&hud_path, &hud_bytes).unwrap();
             println!(

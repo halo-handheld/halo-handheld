@@ -1425,6 +1425,13 @@ impl World {
         // AI vision raycasts against BSP buildings + solid rocks/tree trunks + closed doors + vehicles
         // (leaf canopies & tiny bushes remain non-solid in `classify_prop_model`, while rocks & tree trunks provide real cover!).
         let los_col = col;
+        let obj_plan = if is_mp_bot {
+            self.mp_objective_bot_plan(idx)
+        } else {
+            crate::objective::BotObjectivePlan::NONE
+        };
+        let obj_active = obj_plan.role != crate::objective::BotObjectiveRole::None;
+        let mut obj_commit_nav = false;
 
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         let mut los_verified_tid: Option<usize> = None;
@@ -1510,6 +1517,14 @@ impl World {
                         {
                             ally_attackers += 1;
                         }
+                    }
+                    if obj_plan.priority_enemy == Some(ti) {
+                        // Objective focus-fire: prioritize enemy CTF flag carrier or KotH hill holder!
+                        score -= 18.0;
+                    } else if self.mp_config.mode == pack_format::campaign::MpMode::KingOfTheHill
+                        && self.mp_objective.active_hill(self.script_vm.mission_id).contains_point(tb.pos)
+                    {
+                        score -= 12.0;
                     }
                     if is_revenge_tgt && (is_elevated_sniper || ti == self.player_index) {
                         // Immediately return fire at an elevated/sniper attacker or player who just shot this bot!
@@ -1964,10 +1979,18 @@ impl World {
         // Jackals cover/cower at <30% gauntlet shield until >=85% recharged (or flee if shattered at close range)!
         let cover_enter_frac = if actor_kind == ACTOR_ELITE { 0.42f32 } else if actor_kind == ACTOR_JACKAL { 0.30f32 } else { 0.26f32 };
         let cover_emerge_frac = if actor_kind == ACTOR_ELITE { 0.90f32 } else if actor_kind == ACTOR_JACKAL { 0.85f32 } else { 0.70f32 };
-        let press_cqb_finish = actor_kind == ACTOR_SPARTAN_BOT
-            && best_seen.map_or(false, |(ti, d, _)| {
-                d < 4.5 || (self.bipeds[ti].shield <= 8.0 && self.bipeds[ti].health < 55.0)
-            });
+        let obj_skip_cover = is_mp_bot
+            && matches!(
+                obj_plan.role,
+                crate::objective::BotObjectiveRole::CtfCarryHome
+                    | crate::objective::BotObjectiveRole::CtfReturnDropped
+                    | crate::objective::BotObjectiveRole::KothHoldHill
+            );
+        let press_cqb_finish = obj_skip_cover
+            || (actor_kind == ACTOR_SPARTAN_BOT
+                && best_seen.map_or(false, |(ti, d, _)| {
+                    d < 4.5 || (self.bipeds[ti].shield <= 8.0 && self.bipeds[ti].health < 55.0)
+                }));
 
         let new_behavior = if self.bipeds[idx].retreating {
             AiBehavior::Flee
@@ -2325,53 +2348,57 @@ impl World {
                         self.ai[idx].chosen_fp = fp_idx as i16;
                         Some(firing_positions[fp_idx].pos)
                     } else if is_mp_bot {
-                        let lkp = self.ai[idx].last_known_pos;
-                        let lkp_valid = self.ai[idx].alert_ticks > 0
-                            && dist_sq_3(my_pos, lkp) > 2.5 * 2.5
-                            && dist_sq_3(lkp, self.ai[idx].home_pos) > 1.5 * 1.5
-                            && (lkp[0].abs() + lkp[1].abs()) > 0.5;
-                        if lkp_valid {
-                            Some(lkp)
-                        } else {
+                        if obj_active {
+                            // Dedicated CTF / KotH navigation: never detour chasing stale TDM last_known_pos!
                             self.ai[idx].alert_ticks = 0;
-                            let role = idx % 3;
-                            let mut hunt_pt: Option<[f32; 3]> = None;
-                            if role != 2 || (self.ai[idx].patrol_wp & 1) == 1 {
-                                let mut best_ed2 = f32::MAX;
-                                for oi in 0..MAX_BIPEDS {
-                                    let ob = &self.bipeds[oi];
-                                    if !ob.active || ob.health <= 0.0 || ob.team == my_team {
-                                        continue;
-                                    }
-                                    let mut score_d2 = dist_sq_3(my_pos, ob.pos);
-                                    if oi == self.player_index {
-                                        score_d2 *= 1.35;
-                                    }
-                                    if score_d2 < best_ed2 {
-                                        best_ed2 = score_d2;
-                                        let tight_indoor = matches!(
-                                            self.script_vm.mission_id,
-                                            pack_format::campaign::CHILL_OUT_MISSION_ID
-                                                | pack_format::campaign::BATTLE_CREEK_MISSION_ID
-                                                | pack_format::campaign::WIZARD_MISSION_ID
-                                                | pack_format::campaign::DAMNATION_MISSION_ID
-                                        );
-                                        let flank = if role == 1 && !tight_indoor { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
-                                        hunt_pt = Some([ob.pos[0] + flank, ob.pos[1] - flank * 0.6, ob.pos[2]]);
-                                    }
-                                }
-                            }
-                            if let Some(obj_pt) = self.mp_objective_bot_goal(idx) {
-                                Some(obj_pt)
-                            } else if let Some(hp) = hunt_pt {
-                                Some(hp)
-                            } else if let Some(cp) = mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp) {
-                                if dist_sq_3(my_pos, cp) < 3.5 * 3.5 {
-                                    self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1 + (self.next_rand_u32() % 3) as u8);
-                                }
-                                mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp)
+                            Some(obj_plan.goal)
+                        } else {
+                            let lkp = self.ai[idx].last_known_pos;
+                            let lkp_valid = self.ai[idx].alert_ticks > 0
+                                && dist_sq_3(my_pos, lkp) > 2.5 * 2.5
+                                && dist_sq_3(lkp, self.ai[idx].home_pos) > 1.5 * 1.5
+                                && (lkp[0].abs() + lkp[1].abs()) > 0.5;
+                            if lkp_valid {
+                                Some(lkp)
                             } else {
-                                Some(my_pos)
+                                self.ai[idx].alert_ticks = 0;
+                                let role = idx % 3;
+                                let mut hunt_pt: Option<[f32; 3]> = None;
+                                if role != 2 || (self.ai[idx].patrol_wp & 1) == 1 {
+                                    let mut best_ed2 = f32::MAX;
+                                    for oi in 0..MAX_BIPEDS {
+                                        let ob = &self.bipeds[oi];
+                                        if !ob.active || ob.health <= 0.0 || ob.team == my_team {
+                                            continue;
+                                        }
+                                        let mut score_d2 = dist_sq_3(my_pos, ob.pos);
+                                        if oi == self.player_index {
+                                            score_d2 *= 1.35;
+                                        }
+                                        if score_d2 < best_ed2 {
+                                            best_ed2 = score_d2;
+                                            let tight_indoor = matches!(
+                                                self.script_vm.mission_id,
+                                                pack_format::campaign::CHILL_OUT_MISSION_ID
+                                                    | pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                                                    | pack_format::campaign::WIZARD_MISSION_ID
+                                                    | pack_format::campaign::DAMNATION_MISSION_ID
+                                            );
+                                            let flank = if role == 1 && !tight_indoor { (self.ai[idx].strafe_dir as f32) * 4.0 } else { 0.0 };
+                                            hunt_pt = Some([ob.pos[0] + flank, ob.pos[1] - flank * 0.6, ob.pos[2]]);
+                                        }
+                                    }
+                                }
+                                if let Some(hp) = hunt_pt {
+                                    Some(hp)
+                                } else if let Some(cp) = mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp) {
+                                    if dist_sq_3(my_pos, cp) < 3.5 * 3.5 {
+                                        self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1 + (self.next_rand_u32() % 3) as u8);
+                                    }
+                                    mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp)
+                                } else {
+                                    Some(my_pos)
+                                }
                             }
                         }
                     } else {
@@ -2422,59 +2449,98 @@ impl World {
                             let nx = dx / dist;
                             let ny = dy / dist;
                             if is_mp_bot {
-                                // Preserved Modern FPS Utility-AI spacing for Multiplayer Spartan Bots!
-                                let role = idx % 3;
-                                let tgt_low_shield = best_seen.map_or(false, |(ti, _, _)| {
-                                    (self.bipeds[ti].max_shield > 0.0 && self.bipeds[ti].shield <= 10.0)
-                                        || self.bipeds[ti].health < 45.0
-                                });
-                                let (ideal_min, ideal_max) = match weapon_kind {
-                                    6 => (9.0f32, 26.0f32),
-                                    4 => (12.0f32, 34.0f32),
-                                    1 => (5.5f32, 13.0f32),
-                                    _ => match role {
-                                        0 => (3.0f32, 7.5f32),
-                                        1 => (4.0f32, 9.2f32),
-                                        _ => (4.8f32, 10.5f32),
-                                    },
-                                };
-                                let wants_melee_rush = self.ai[idx].melee_cd == 0
-                                    && ((weapon_kind != 4 && (dist < 3.5 || (dist < 4.6 && tgt_low_shield)))
-                                        || (weapon_kind == 4 && dist < 2.6));
-                                let (push, strafe_w) = if self.bipeds[idx].berserk {
-                                    (1.25, 0.20)
-                                } else if wants_melee_rush {
-                                    (1.18, 0.30)
-                                } else if self.ai[idx].evade_ticks > 0 {
-                                    (-0.25, 1.15)
-                                } else if tgt_low_shield && weapon_kind != 4 && dist < 22.0 && (my_max_shield == 0.0 || my_shield >= my_max_shield * 0.20) {
-                                    (0.95, 0.42)
-                                } else if dist > ideal_max + 6.0 {
-                                    (0.85, if role == 1 { 0.72 } else { 0.52 })
-                                } else if dist > ideal_max {
-                                    (0.58, if role == 1 { 0.88 } else { 0.72 })
-                                } else if dist < ideal_min {
-                                    (-0.45, 0.92)
-                                } else {
-                                    (if role == 0 { 0.16 } else { 0.0 }, if role == 1 { 1.05 } else { 0.95 })
-                                };
-                                if actor_kind == ACTOR_SPARTAN_BOT
-                                    && weapon_kind != 4
-                                    && self.bipeds[idx].on_ground
-                                    && self.ai[idx].jump_cd == 0
-                                    && dist > 3.5
-                                    && dist < 16.0
-                                    && (self.next_rand_u32() % 100) < 6
+                                // Dedicated CTF & King of the Hill objective movement overrides!
+                                use crate::objective::BotObjectiveRole;
+                                if obj_plan.role == BotObjectiveRole::CtfCarryHome {
+                                    // Carrying the flag: sprint straight home along navmesh (only step toward point-blank blockers < 1.35 wu to flag-bash!)
+                                    if dist < 1.35 {
+                                        Some(target_pos)
+                                    } else {
+                                        obj_commit_nav = true;
+                                        Some(obj_plan.goal)
+                                    }
+                                } else if obj_plan.role == BotObjectiveRole::CtfReturnDropped {
+                                    // Dropped friendly flag: touch-return takes priority while shooting threats on the run!
+                                    obj_commit_nav = true;
+                                    Some(obj_plan.goal)
+                                } else if obj_plan.commit_to_goal
+                                    && dist > 3.8
+                                    && dist_sq_3(my_pos, obj_plan.goal) > 1.8 * 1.8
                                 {
-                                    self.bipeds[idx].vel[2] = 2.95;
-                                    self.bipeds[idx].on_ground = false;
-                                    self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
+                                    // Pushing active KotH hill, rushing enemy flag, or hunting enemy flag carrier:
+                                    // keep advancing toward the objective along navmesh while engaging visible enemies!
+                                    obj_commit_nav = true;
+                                    Some(obj_plan.goal)
+                                } else {
+                                    // Preserved Modern FPS Utility-AI spacing for Multiplayer Spartan Bots!
+                                    let role = idx % 3;
+                                    let tgt_low_shield = best_seen.map_or(false, |(ti, _, _)| {
+                                        (self.bipeds[ti].max_shield > 0.0 && self.bipeds[ti].shield <= 10.0)
+                                            || self.bipeds[ti].health < 45.0
+                                    });
+                                    let (ideal_min, ideal_max) = match weapon_kind {
+                                        6 => (9.0f32, 26.0f32),
+                                        4 => (12.0f32, 34.0f32),
+                                        1 => (5.5f32, 13.0f32),
+                                        _ => match role {
+                                            0 => (3.0f32, 7.5f32),
+                                            1 => (4.0f32, 9.2f32),
+                                            _ => (4.8f32, 10.5f32),
+                                        },
+                                    };
+                                    let wants_melee_rush = self.ai[idx].melee_cd == 0
+                                        && ((weapon_kind != 4 && (dist < 3.5 || (dist < 4.6 && tgt_low_shield)))
+                                            || (weapon_kind == 4 && dist < 2.6));
+                                    let (push, strafe_w) = if self.bipeds[idx].berserk {
+                                        (1.25, 0.20)
+                                    } else if wants_melee_rush {
+                                        (1.18, 0.30)
+                                    } else if self.ai[idx].evade_ticks > 0 {
+                                        (-0.25, 1.15)
+                                    } else if tgt_low_shield && weapon_kind != 4 && dist < 22.0 && (my_max_shield == 0.0 || my_shield >= my_max_shield * 0.20) {
+                                        (0.95, 0.42)
+                                    } else if dist > ideal_max + 6.0 {
+                                        (0.85, if role == 1 { 0.72 } else { 0.52 })
+                                    } else if dist > ideal_max {
+                                        (0.58, if role == 1 { 0.88 } else { 0.72 })
+                                    } else if dist < ideal_min {
+                                        (-0.45, 0.92)
+                                    } else {
+                                        (if role == 0 { 0.16 } else { 0.0 }, if role == 1 { 1.05 } else { 0.95 })
+                                    };
+                                    if actor_kind == ACTOR_SPARTAN_BOT
+                                        && weapon_kind != 4
+                                        && self.bipeds[idx].on_ground
+                                        && self.ai[idx].jump_cd == 0
+                                        && dist > 3.5
+                                        && dist < 16.0
+                                        && (self.next_rand_u32() % 100) < 6
+                                    {
+                                        self.bipeds[idx].vel[2] = 2.95;
+                                        self.bipeds[idx].on_ground = false;
+                                        self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
+                                    }
+                                    let cand = [
+                                        my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
+                                        my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
+                                        my_pos[2],
+                                    ];
+                                    // KotH Hold Anchor: stay inside the active hill polygon scoring points instead of strafing out!
+                                    if obj_plan.role == BotObjectiveRole::KothHoldHill {
+                                        let hill = self.mp_objective.active_hill(self.script_vm.mission_id);
+                                        let probe = [
+                                            my_pos[0] + (cand[0] - my_pos[0]) * 0.45,
+                                            my_pos[1] + (cand[1] - my_pos[1]) * 0.45,
+                                        ];
+                                        if hill.contains_point_2d(probe[0], probe[1], -0.25) {
+                                            Some(cand)
+                                        } else {
+                                            Some(obj_plan.goal)
+                                        }
+                                    } else {
+                                        Some(cand)
+                                    }
                                 }
-                                Some([
-                                    my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
-                                    my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
-                                    my_pos[2],
-                                ])
                             } else {
                                 // Authentic Halo CE Campaign Species Combat Spacing (`a10`/`a30`/`b30` retail `actv`!)
                                 // - ONLY Elites (berserk or <2.8 wu) melee-rush; Marines, Grunts, Jackals hold weapon range!
@@ -2627,7 +2693,18 @@ impl World {
 
         // 9. MP Bot floor weapon & equipment pickups (Rocket Launcher, Sniper, Plasma Rifle, Needler, Overshield, Health)!
         let mut pickup_goal: Option<[f32; 3]> = None;
-        if is_mp_bot && !dodging_veh && boarding_veh_idx.is_none() && self.biped_vehicle(idx).is_none() {
+        let obj_no_detour = is_mp_bot
+            && matches!(
+                obj_plan.role,
+                crate::objective::BotObjectiveRole::CtfCarryHome
+                    | crate::objective::BotObjectiveRole::CtfReturnDropped
+                    | crate::objective::BotObjectiveRole::KothHoldHill
+            );
+        if obj_no_detour {
+            boarding_veh_idx = None;
+            hog_board_goal = None;
+        }
+        if is_mp_bot && !obj_no_detour && !dodging_veh && boarding_veh_idx.is_none() && self.biped_vehicle(idx).is_none() {
             let cur_tier = mp_weapon_tier(weapon_kind);
             let mut best_seek: Option<(usize, f32, u8)> = None;
             let mut grab_idx: Option<usize> = None;
@@ -2650,7 +2727,13 @@ impl World {
                 let dx = pk.pos[0] - my_pos[0];
                 let dy = pk.pos[1] - my_pos[1];
                 let d2 = dx * dx + dy * dy;
-                let max_pk_d2 = if is_chill_pk { 5.5 * 5.5 } else { 11.0 * 11.0 };
+                let max_pk_d2 = if obj_plan.commit_to_goal {
+                    3.6 * 3.6 // Only grab powerups right along our objective route!
+                } else if is_chill_pk {
+                    5.5 * 5.5
+                } else {
+                    11.0 * 11.0
+                };
                 if d2 > max_pk_d2 {
                     continue;
                 }
@@ -2729,7 +2812,7 @@ impl World {
 
         if let Some(gp) = goal_pos {
             let mut nav_node = self.ai[idx].nav_node;
-            let use_nav = new_behavior != AiBehavior::Attack
+            let use_nav = (new_behavior != AiBehavior::Attack || obj_commit_nav)
                 && danger_grenade.is_none()
                 && (dist_sq_3(my_pos, gp) > 2.5 * 2.5 || (my_pos[2] - gp[2]).abs() > 0.95)
                 && !nav_nodes.is_empty();

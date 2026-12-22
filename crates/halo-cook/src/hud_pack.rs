@@ -240,14 +240,123 @@ fn extract_gtg_icon(src: &DecodedBitmap, sub_idx: usize) -> Option<DecodedBitmap
     Some(downsample_rgba(&cropped, tw, th))
 }
 
+/// Convert Bungie's retail `scenery\hilltop\bitmaps\hilltop` (`256x256` DXT3/5) into a crisp
+/// `64x48` alpha-cutout hologram sprite for 3D King of the Hill perimeter rendering.
+/// Preserves the exact tall notched Forerunner shield + shorter asymmetric chevron + dark recessed
+/// panel grooves while clearing exterior black pixels to `alpha = 0` and normalizing face luminance
+/// so PSP GE `Modulate` tints cleanly into Halo CE gold (or green/red control states).
+fn extract_hilltop_sprite(src: &DecodedBitmap) -> DecodedBitmap {
+    // Bungie `game_engine_king.c:309` maps `v = 0.2..1.0`; crop top empty margin (`y = 64..256`).
+    let y0 = (src.height / 4).min(src.height.saturating_sub(1));
+    let cropped = crop_rect(src, 0, y0, src.width, src.height);
+    let w = cropped.width as usize;
+    let h = cropped.height as usize;
+
+    // Flood-fill pure-black exterior (`max(r,g,b) <= 6`) from top/left/right borders so internal
+    // recessed dark grooves between the outer frame and inner core stay visible (just like Halo CE!).
+    let mut is_ext = vec![false; w * h];
+    let mut queue: Vec<usize> = Vec::with_capacity(w * 2 + h * 2);
+    let is_bg_px = |idx: usize| -> bool {
+        let o = idx * 4;
+        let m = cropped.rgba[o].max(cropped.rgba[o + 1]).max(cropped.rgba[o + 2]);
+        m <= 8
+    };
+    for x in 0..w {
+        let top = x;
+        if is_bg_px(top) && !is_ext[top] {
+            is_ext[top] = true;
+            queue.push(top);
+        }
+    }
+    for y in 0..h {
+        for x in [0usize, w.saturating_sub(1)] {
+            let idx = y * w + x;
+            if is_bg_px(idx) && !is_ext[idx] {
+                is_ext[idx] = true;
+                queue.push(idx);
+            }
+        }
+    }
+    // Also seed bottom edge black pixels so space between the two pylons & under legs is transparent!
+    if h > 0 {
+        for x in 0..w {
+            let bot = (h - 1) * w + x;
+            if is_bg_px(bot) && !is_ext[bot] {
+                is_ext[bot] = true;
+                queue.push(bot);
+            }
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        let cx = cur % w;
+        let cy = cur / w;
+        let nbrs = [
+            if cx > 0 { Some(cur - 1) } else { None },
+            if cx + 1 < w { Some(cur + 1) } else { None },
+            if cy > 0 { Some(cur - w) } else { None },
+            if cy + 1 < h { Some(cur + w) } else { None },
+        ];
+        for n in nbrs.into_iter().flatten() {
+            if !is_ext[n] && is_bg_px(n) {
+                is_ext[n] = true;
+                queue.push(n);
+            }
+        }
+    }
+
+    let mut out = vec![0u8; w * h * 4];
+    for i in 0..(w * h) {
+        if is_ext[i] {
+            continue;
+        }
+        let o = i * 4;
+        let (r, g, b, a) = (cropped.rgba[o], cropped.rgba[o + 1], cropped.rgba[o + 2], cropped.rgba[o + 3]);
+        let peak = r.max(g).max(b) as f32;
+        if peak <= 8.0 {
+            // Interior recessed panel groove: dark translucent slate-bronze matching Halo CE!
+            out[o] = 92;
+            out[o + 1] = 86;
+            out[o + 2] = 74;
+            out[o + 3] = 175;
+        } else {
+            // Normalize Bungie's dark bronze (`#603800`..`#A06010`) + specular alpha highlights into
+            // luminous warm-white (`185..255`) so PSP vertex tint reproduces Halo CE sunlit gold!
+            let spec = (a as f32) * 0.20;
+            let lum = ((peak * 2.25) + spec).clamp(170.0, 255.0);
+            let rr = lum.min(255.0) as u8;
+            let gg = (lum * 0.96).min(255.0) as u8;
+            let bb = (lum * 0.86).min(255.0) as u8;
+            let aa = (195.0 + (peak / 140.0).clamp(0.0, 1.0) * 55.0).min(250.0) as u8;
+            out[o] = rr;
+            out[o + 1] = gg;
+            out[o + 2] = bb;
+            out[o + 3] = aa;
+        }
+    }
+    downsample_rgba(&DecodedBitmap { width: cropped.width, height: cropped.height, rgba: out }, 128, 96)
+}
+
 /// Cook `packs/ui/hud.hpak` from `a10.map` (or any campaign/MP map containing standard `ui\hud` tags).
 pub fn cook_hud_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>), String> {
-    cook_hud_pack_with_ui(map, None)
+    cook_hud_pack_with_extras(map, None, None)
 }
 
 /// Cook `packs/ui/hud.hpak`, optionally also reading `ui.map`'s `ui\shell\bitmaps\game_type_grafix`
 /// to pack all 5 authentic Bungie multiplayer gametype HUD icons (Slayer, CTF, KOTH, Oddball, Race).
 pub fn cook_hud_pack_with_ui(map: &HaloMap, ui_map: Option<&HaloMap>) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>), String> {
+    cook_hud_pack_with_extras(map, ui_map, None)
+}
+
+/// Cook `packs/ui/hud.hpak` with optional sibling `ui.map` (gametype icons) and MP map
+/// (`scenery\hilltop\bitmaps\hilltop` for authentic 3D King of the Hill Forerunner markers).
+pub fn cook_hud_pack_with_extras(
+    map: &HaloMap,
+    ui_map: Option<&HaloMap>,
+    mp_map: Option<&HaloMap>,
+) -> Result<(Vec<u8>, CookedHudStats, Vec<u8>), String> {
     let atlas_w = 512usize;
     let atlas_h = 256usize;
     let mut atlas_rgba = vec![0u8; atlas_w * atlas_h * 4];
@@ -399,6 +508,20 @@ pub fn cook_hud_pack_with_ui(map: &HaloMap, ui_map: Option<&HaloMap>) -> Result<
                 );
             }
         }
+    }
+
+    // 8. Authentic Bungie 3D King of the Hill Forerunner Holo-Pylon Markers (`scenery\hilltop\bitmaps\hilltop`)
+    if let Some(hill_bm) = map
+        .decode_bitmap_by_path("scenery\\hilltop\\bitmaps\\hilltop", 0)
+        .or_else(|| {
+            mp_map.and_then(|mm| mm.decode_bitmap_by_path("scenery\\hilltop\\bitmaps\\hilltop", 0))
+        })
+    {
+        items.push((
+            HudSpriteId::KothHilltop,
+            extract_hilltop_sprite(&hill_bm),
+            AlphaMode::PreserveRgba,
+        ));
     }
 
     // Sort tallest-first for compact shelf packing inside 512x256!
